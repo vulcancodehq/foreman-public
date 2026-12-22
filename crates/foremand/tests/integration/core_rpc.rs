@@ -79,6 +79,9 @@ async fn start_core_daemon(dir: &Path, clock: Arc<AtomicClock>) -> ForemandDaemo
         .without_lifecycle()
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(clock as Arc<dyn Clock>)
+        .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+            PressureLevel::Normal,
+        )))
         .with_sidecar_endpoints(no_sidecars(dir))
         .start()
         .await
@@ -1128,6 +1131,9 @@ async fn events_batch_starts_once_on_live_or_lag_recovery() {
         .without_lifecycle()
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(Arc::new(AtomicClock::new(2000)))
+        .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+            PressureLevel::Normal,
+        )))
         .start()
         .await
         .unwrap();
@@ -1192,6 +1198,9 @@ async fn events_subscribe_replays_streams_live_recovers_lag_and_releases_permit_
         .without_lifecycle()
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(Arc::new(AtomicClock::new(2_000)))
+        .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+            PressureLevel::Normal,
+        )))
         .start()
         .await
         .unwrap();

@@ -375,6 +375,7 @@ impl ForemandBuilder {
         let enable_webhook = self
             .webhook_enabled
             .unwrap_or_else(|| core.config.webhook.secret.is_some());
+        core.retry_pending_revocations().await;
         let prepared = async {
             let webhook = match sync {
                 Some(ctx) if enable_webhook => Some(WebhookServer::bind(Arc::clone(ctx)).await?),
@@ -391,8 +392,6 @@ impl ForemandBuilder {
                 let _ = lifecycle.shutdown().await;
             }
             let _ = core.shutdown().await;
-        } else {
-            let _ = core.retry_pending_revocations().await;
         }
         prepared
     }

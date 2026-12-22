@@ -78,9 +78,7 @@ impl RpcHandler for LaneRpcHandler {
                     }
                     Err(err) => Err(err),
                 },
-                "lane.park_armed" => {
-                    handle_park_armed(lane, self.lifecycle.as_deref(), params).await
-                }
+                "lane.park_armed" => handle_park_armed(lane, self.lifecycle.as_ref(), params).await,
                 "slot.acquire" => {
                     return handle_slot_acquire_conn(req.id, params, lane.core, conn, Some(lane))
                         .await;
@@ -328,7 +326,7 @@ async fn handle_status(lane: LanePeer<'_>, params: Value) -> Result<Value, RpcEr
 
 async fn handle_park_armed(
     lane: LanePeer<'_>,
-    lifecycle: Option<&LaneLifecycle>,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
     params: Value,
 ) -> Result<Value, RpcError> {
     let p: LaneParkArmedParams = parse(params)?;

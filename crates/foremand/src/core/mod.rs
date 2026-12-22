@@ -415,6 +415,8 @@ impl DaemonCore {
             new_ev.repo = canonical_repo_key(&new_ev.repo);
         }
         let repo = new_ev.repo.clone();
+        let _revocation_wake =
+            matches!(event, WatchEvent::LaneParkedArmed { .. }).then(|| self.revocation_wake());
         let _guard = self.event_publish_lock.lock().await;
         let (value, seq, _) = commit(new_ev, self.clock.now_unix()).await?;
         let persisted = PersistedWatchEvent { seq, repo, event };

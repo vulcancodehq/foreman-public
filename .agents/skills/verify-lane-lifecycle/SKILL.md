@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: d7527f894cad4e648000794d06815a33a05b9341
+sync_commit: bb2aa6464f4fb14c9362d9848a258e3616d011f2
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -27,13 +27,16 @@ mutations:
   - name: LaneLifecycleMut1955
     config: verification/tla/LaneLifecycleMut1955.cfg
     expected_violation: DisarmHoldsUntilArmedOnRequest
+  - name: LaneLifecycleMut1953
+    config: verification/tla/LaneLifecycleMut1953.cfg
+    expected_violation: ParkedCapRevocationSurvivesRestart
 covered_files:
-  crates/foreman-store/src/lanes.rs: "8e8e274662bd8ea36091b87b6eb55149317a8926"
+  crates/foreman-store/src/lanes.rs: "50f9b1b20c25dc77ca83c9e28cec8de589eed747"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
   crates/foremand/src/config/mod.rs: "43c1c47b32c7aec5ef4d80d5858869dd26b1a8c5"
   crates/foremand/src/lifecycle/mod.rs: "32ecb454bccc8375d9e5a0e7512a26123bfeffbd"
   crates/foremand/src/lifecycle/launch.rs: "13a3e30f756858b5115ee55bfcb37bcb47dd7107"
-  crates/foremand/src/lifecycle/resume.rs: "293113f8df9de110ba77abe131f3a2b3521c5c1e"
+  crates/foremand/src/lifecycle/resume.rs: "78dd37a2cbd155a496d741b44502ae9972dd676c"
   crates/foremand/src/lifecycle/supervisor.rs: "2208c90ba82a7360c6733e2746497b9eb88a7a21"
   crates/foremand/src/lifecycle/verify.rs: "100058673216d3b061ed26e3cc7c4301806343f0"
   crates/foremand/src/github_gateway/pulls.rs: "23cc0fa42dc7a3192b578e330c7635d3d5d39759"
@@ -41,8 +44,8 @@ covered_files:
   crates/foremand/src/ingress/engine/auto_arm.rs: "2d34bb6b1bcddb38a99e868a427f30d542560a2b"
   crates/foremand/src/tracker_ops/rearm_disarm.rs: "21b24ee6d0b290be3cf4cfc8c63665ae0bd918b7"
   crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "afda1bec5e54269f57018ec06cf7a0382da4beda"
-  crates/foremand/src/rpc/lane.rs: "d8e1c4a0c05c6020a4f5bee0c2d8fd7c9af39d69"
-  crates/foremand/src/core/auth.rs: "5e457df51719b4c845f72667c8611a7ae9d109de"
+  crates/foremand/src/rpc/lane.rs: "7fe279aa8c54481c302738a0185003ef6b56884c"
+  crates/foremand/src/core/auth.rs: "ae12d39a06aae0c47b0362ec41c589ce292b0e56"
   crates/foreman-brokerd/src/capability.rs: "b1acf7327196cb897cf66bb0f765333296cad976"
 ---
 

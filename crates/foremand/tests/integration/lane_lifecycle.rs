@@ -106,6 +106,7 @@ struct RecordingBroker {
     mint_gates: Mutex<HashMap<u64, CallGate>>,
     revoke_gates: Mutex<HashMap<Uuid, CallGate>>,
     block_revoke: AtomicBool,
+    stall_revokes: AtomicBool,
     revoke_entered: Notify,
     revoke_release: Notify,
     revoked: Mutex<Vec<Uuid>>,
@@ -174,6 +175,10 @@ impl BrokerClient for RecordingBroker {
             let gate = self.revoke_gates.lock().unwrap().remove(&id);
             if let Some(gate) = gate {
                 gate.wait().await;
+            }
+            if self.stall_revokes.load(Ordering::SeqCst) {
+                self.revoke_entered.notify_one();
+                std::future::pending::<()>().await;
             }
             if self.block_revoke.swap(false, Ordering::SeqCst) {
                 self.revoke_entered.notify_one();
@@ -3605,6 +3610,182 @@ async fn restart_preserves_departing_parked_port_lease() {
 }
 
 #[tokio::test]
+async fn stopping_before_a_parked_lane_is_revoked_finishes_the_parking_on_restart() {
+    let tmp = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+    assert!(!cfg.stop_running_lanes_on_shutdown);
+    let rt = GatedPosixRuntime::new(52_900, 1, None);
+    let stalled = RecordingBroker::new();
+    let h = builder(tmp.path(), cfg.clone(), stalled.clone(), rt.clone(), T0)
+        .start()
+        .await
+        .unwrap();
+    register_repo(h.socket_path(), None, &base, CFG_YAML).await;
+    put_issue(&h, ready_issue(42, &base, &["src/a.rs"])).await;
+    let launched = launch_one(h.socket_path(), 42).await;
+    let id = jstr(&launched, "attempt_id");
+    let cap = juuid(&launched, "capability_id");
+    let pid = launched["pid"].as_u64().unwrap() as u32;
+    stalled.stall_revokes.store(true, Ordering::SeqCst);
+    let selector = foremand::LaneSelector::AttemptId(id.clone());
+    tokio::select! {
+        () = stalled.revoke_entered.notified() => {}
+        result = h.try_lifecycle().unwrap().park_lane_armed(&selector, 52) =>
+            panic!("parking finished before revocation: {result:?}"),
+    }
+    assert_eq!(get_lane(&h, &id).await.state, LaneState::ParkedArmed);
+    h.shutdown().await.unwrap();
+    assert!(!stalled.is_revoked(cap));
+    assert!(!rt.stop_calls.lock().unwrap().contains(&pid));
+
+    let broker = RecordingBroker::new();
+    let stopped = rt.stop_notify.notified();
+    let h = builder(tmp.path(), cfg, broker.clone(), rt.clone(), T0 + 1)
+        .start()
+        .await
+        .unwrap();
+    assert!(broker.is_revoked(cap));
+    stopped.await;
+    assert!(rt.stop_calls.lock().unwrap().contains(&pid));
+    h.shutdown().await.unwrap();
+}
+
+struct BlockedWriter {
+    store: Store,
+    release: std::sync::mpsc::Sender<()>,
+    blocked: tokio::task::JoinHandle<()>,
+}
+
+impl BlockedWriter {
+    async fn block(h: &ForemandDaemon) -> Self {
+        let store = h.core().store.clone();
+        let (entered, blocking) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let blocked = tokio::spawn(async move {
+            writer
+                .write_tx(move |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        blocking.await.unwrap();
+        Self {
+            store,
+            release,
+            blocked,
+        }
+    }
+
+    /// Returns once every write queued behind the blocked one has finished.
+    async fn release(self) {
+        self.release.send(()).unwrap();
+        self.blocked.await.unwrap();
+        self.store.write_tx(|_| Ok(())).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn parking_a_lane_without_a_port_lease_stops_its_process_before_forgetting_it() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        AliveAtRestart,
+        ExitsFirst,
+        CallerCancelledThenExits,
+    }
+    use Case::{AliveAtRestart, CallerCancelledThenExits, ExitsFirst};
+
+    for case in [AliveAtRestart, ExitsFirst, CallerCancelledThenExits] {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+        assert!(!cfg.stop_running_lanes_on_shutdown);
+        let rt = GatedPosixRuntime::new(52_900, 1, None);
+        let start = |ts| {
+            builder(
+                tmp.path(),
+                cfg.clone(),
+                RecordingBroker::new(),
+                rt.clone(),
+                ts,
+            )
+            .start()
+        };
+        let h = start(T0).await.unwrap();
+        register_repo(h.socket_path(), None, &"a".repeat(40), CFG_YAML).await;
+        let slot_outside_pool = rt.port_allocator().config().max_slots;
+        let (row, child, exited) = reattach_test_lane(&h, &rt, slot_outside_pool).await;
+        assert_eq!(rt.port_allocator().allocated_count(), 0);
+        let id = row.attempt_id.clone();
+        let selector = foremand::LaneSelector::AttemptId(id.clone());
+        let lifecycle = h.try_lifecycle().unwrap();
+
+        rt.fail_stop_once.lock().unwrap().insert(child);
+        let refused = lifecycle.park_lane_armed(&selector, 52).await;
+        assert!(matches!(
+            refused,
+            Err(ForemandError::Runtime(RuntimeError::SignalFailed { pid, .. })) if pid == child.pid
+        ));
+        assert_eq!(get_lane(&h, &id).await, row);
+
+        let stop = rt.gate_stop(child);
+        {
+            let parking = lifecycle.park_lane_armed(&selector, 52);
+            let mut parking = Box::pin(parking);
+            tokio::select! {
+                entered = stop.entered => entered.unwrap(),
+                result = &mut parking => panic!("parked before the stop finished: {result:?}"),
+            }
+            assert_eq!(get_lane(&h, &id).await, row);
+            if case == CallerCancelledThenExits {
+                let writer = BlockedWriter::block(&h).await;
+                stop.release.send(()).unwrap();
+                tokio::time::pause();
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    result = &mut parking => panic!("parked while the writer was blocked: {result:?}"),
+                }
+                tokio::time::resume();
+                assert_eq!(get_lane(&h, &id).await, row);
+                drop(parking);
+                writer.release().await;
+            } else {
+                stop.release.send(()).unwrap();
+                parking.await.unwrap();
+            }
+        }
+        let parked = get_lane(&h, &id).await;
+        assert_eq!((parked.state, parked.pid), (LaneState::ParkedArmed, None));
+        if case != AliveAtRestart {
+            let settling = rt.stop_notify.notified();
+            exited
+                .send(LaneExitOutcome::Signaled {
+                    signal: libc::SIGTERM,
+                })
+                .unwrap();
+            settling.await;
+            rpc_ok(
+                h.socket_path(),
+                "stop",
+                json!({"attempt_id": id, "dry_run": true}),
+            )
+            .await;
+            assert_eq!(departing(&h, &id).await, 0);
+            assert_eq!(get_lane(&h, &id).await, parked);
+        }
+        h.shutdown().await.unwrap();
+
+        let h = start(T0 + 1).await.unwrap();
+        assert_eq!(get_lane(&h, &id).await, parked);
+        assert!(rt.stop_calls.lock().unwrap().contains(&child.pid));
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn failed_stop_keeps_capability_revoked_across_restart() {
     let tmp = TempDir::new().unwrap();
     let base = "a".repeat(40);
@@ -4119,6 +4300,52 @@ async fn immediate_resume_rollback_restores_the_parked_timestamp() {
 }
 
 #[tokio::test]
+async fn failed_resume_queues_the_restored_lanes_capability_for_revocation() {
+    let tmp = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let (h, broker, _) = start_env(tmp.path(), false, 52_600).await;
+    let sock = h.socket_path();
+    register_repo(sock, None, &base, CFG_YAML).await;
+    put_issue(&h, ready_issue(42, &base, &["src/a.rs"])).await;
+    let file = tmp.path().join("file");
+    fs::write(&file, "").unwrap();
+    let id = Uuid::new_v4().to_string();
+    let cap = Uuid::new_v4();
+    let mut row = lane_row(&id, 42, LaneState::ParkedArmed, cap);
+    row.pr_number = Some(52);
+    row.workspace_path = Some(file.join("workspace").display().to_string());
+    h.core().store.insert_lane(row).await.unwrap();
+    let pending = async || -> Vec<Uuid> {
+        let queue = h.core().pending_revocations().await.unwrap();
+        queue.iter().map(|entry| entry.cap_id).collect()
+    };
+    let revoke = broker.gate_revoke(cap);
+
+    let res = rpc(sock, "resume", json!({"attempt_id":id, "reason":"manual"})).await;
+    assert!(res.error().is_some());
+    let restored = get_lane(&h, &id).await;
+    assert_eq!(restored.state, LaneState::ParkedArmed);
+    assert_eq!(restored.capability_id, Some(cap.to_string()));
+    assert_eq!(pending().await, [cap]);
+
+    revoke.entered.await.unwrap();
+    let next_cap = Uuid::new_v4();
+    let next = broker.gate_revoke(next_cap);
+    h.core()
+        .store
+        .enqueue_pending_revocation(&next_cap.to_string(), T0 + 60)
+        .await
+        .unwrap();
+    h.core().notify_revocation_retry();
+    revoke.release.send(()).unwrap();
+    next.entered.await.unwrap();
+    assert!(broker.is_revoked(cap));
+    assert_eq!(pending().await, [next_cap]);
+    next.release.send(()).unwrap();
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn uncertain_reattachment_blocks_startup_and_preserves_the_lease() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
@@ -4146,16 +4373,23 @@ async fn uncertain_reattachment_blocks_startup_and_preserves_the_lease() {
     store.upsert_repo(make_repo("acme/app")).await.unwrap();
     store.insert_lane(row.clone()).await.unwrap();
     store.upsert_port_lease(lease.clone()).await.unwrap();
+    let parked_cap = Uuid::new_v4();
+    store
+        .enqueue_pending_revocation(&parked_cap.to_string(), T0 + 60)
+        .await
+        .unwrap();
     store.shutdown().await.unwrap();
     rt.fail_stop_once.lock().unwrap().insert(child);
     rt.fail_watch.store(true, Ordering::SeqCst);
-    let result = builder(tmp.path(), cfg.clone(), RecordingBroker::new(), rt, T0)
+    let broker = RecordingBroker::new();
+    let result = builder(tmp.path(), cfg.clone(), broker.clone(), rt, T0)
         .start()
         .await;
     assert!(matches!(
         result,
         Err(ForemandError::Runtime(RuntimeError::Io(_)))
     ));
+    assert!(broker.is_revoked(parked_cap));
     let store = Store::open(&cfg.db_path).unwrap();
     assert_eq!(store.get_lane(&id).await.unwrap(), Some(row));
     assert_eq!(store.list_port_leases().await.unwrap(), vec![lease]);

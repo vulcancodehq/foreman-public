@@ -242,7 +242,7 @@ impl LaneLifecycle {
     }
 
     pub async fn park_lane_armed(
-        &self,
+        self: &Arc<Self>,
         selector: &LaneSelector,
         pr_number: u64,
     ) -> ForemandResult<ParkArmedResult> {
@@ -253,7 +253,7 @@ impl LaneLifecycle {
     }
 
     pub(crate) async fn park_lane_armed_with_capability(
-        &self,
+        self: &Arc<Self>,
         auth: ParkArmedAuthorization,
         pr_number: u64,
     ) -> ForemandResult<ParkArmedResult> {
@@ -264,13 +264,13 @@ impl LaneLifecycle {
     }
 
     async fn park_lane_armed_manually(
-        &self,
+        self: &Arc<Self>,
         attempt: &str,
         pr_number: u64,
         auth: Option<&ParkArmedAuthorization>,
     ) -> ForemandResult<ParkArmedResult> {
         let lock = self.attempt_locks.get(attempt.to_owned());
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let lane = self.require_lane(attempt).await?;
         let already_parked =
             lane.state == LaneState::ParkedArmed && lane.pr_number == Some(pr_number);
@@ -294,19 +294,19 @@ impl LaneLifecycle {
         }
         self.require_parkable(&lane)?;
         let (result, _) = self
-            .park_lane_generation(&lane, pr_number, GenerationPhase::DepartingParked)
+            .park_lane_generation(guard, lane, pr_number, GenerationPhase::DepartingParked)
             .await?;
         Ok(result)
     }
 
     pub(crate) async fn park_lane_armed_auto(
-        &self,
+        self: &Arc<Self>,
         expected: &LaneRecord,
         pr_number: u64,
         arm: impl AsyncFnOnce() -> ForemandResult<()>,
     ) -> ForemandResult<Option<AutoParkedProcess>> {
         let lock = self.attempt_locks.get(expected.attempt_id.clone());
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let lane = self.require_lane(&expected.attempt_id).await?;
         if lane.state == LaneState::ParkedArmed && lane.pr_number == Some(pr_number) {
             return Ok(None);
@@ -322,7 +322,12 @@ impl LaneLifecycle {
         self.require_parkable(&lane)?;
         arm().await?;
         let (_, departing) = self
-            .park_lane_generation(&lane, pr_number, GenerationPhase::DepartingAutoParked)
+            .park_lane_generation(
+                guard,
+                lane.clone(),
+                pr_number,
+                GenerationPhase::DepartingAutoParked,
+            )
             .await?;
         if let Some(identity) = departing {
             return Ok(Some(AutoParkedProcess {
@@ -364,16 +369,49 @@ impl LaneLifecycle {
     }
 
     async fn park_lane_generation(
+        self: &Arc<Self>,
+        attempt: OwnedMutexGuard<()>,
+        lane: LaneRecord,
+        pr_number: u64,
+        phase: GenerationPhase,
+    ) -> ForemandResult<(ParkArmedResult, Option<ProcessIdentity>)> {
+        let cap_id = parse_cap(lane.capability_id.as_deref());
+        let lifecycle = Arc::clone(self);
+        let (_attempt, updated, departing) = Self::run_start(self.start_permit()?, async move {
+            let (updated, departing) = lifecycle
+                .commit_parked_generation(&lane, pr_number, phase)
+                .await?;
+            Ok((attempt, updated, departing))
+        })
+        .await?;
+        let caps: HashSet<Uuid> = cap_id
+            .into_iter()
+            .chain(departing.and_then(|(_, cap)| cap))
+            .collect();
+        let capability_revoked = self.revoke_all(caps).await;
+        Ok((
+            parked_result(updated, pr_number, capability_revoked),
+            departing.map(|(identity, _)| identity),
+        ))
+    }
+
+    /// Commits the park and moves the live generation to departing. Cancelling this in between
+    /// would settle the process's exit as a failed lane.
+    async fn commit_parked_generation(
         &self,
         lane: &LaneRecord,
         pr_number: u64,
         phase: GenerationPhase,
-    ) -> ForemandResult<(ParkArmedResult, Option<ProcessIdentity>)> {
+    ) -> ForemandResult<(LaneRecord, Option<(ProcessIdentity, Option<Uuid>)>)> {
+        let phase = if self.stop_process_without_port(&lane.attempt_id).await? {
+            GenerationPhase::DepartingAutoParked
+        } else {
+            phase
+        };
         let now = self.core.clock.now_unix();
         let attempt_uuid = parse_attempt_uuid(&lane.attempt_id)?;
         let event = parked_event(lane, attempt_uuid, pr_number, now);
-        let cap_id = parse_cap(lane.capability_id.as_deref());
-        if let Some(cap) = cap_id {
+        if let Some(cap) = parse_cap(lane.capability_id.as_deref()) {
             self.core.remember_parked_capability(cap);
         }
         let transition = self
@@ -394,16 +432,26 @@ impl LaneLifecycle {
                 st.departing.push(live_gen);
                 Some(departing)
             });
-        let caps: HashSet<Uuid> = cap_id
-            .into_iter()
-            .chain(departing.and_then(|(_, cap)| cap))
-            .collect();
-        let capability_revoked = self.revoke_all(caps).await;
         self.release_build_slots(&lane.attempt_id).await;
-        Ok((
-            parked_result(updated, pr_number, capability_revoked),
-            departing.map(|(identity, _)| identity),
-        ))
+        Ok((updated, departing))
+    }
+
+    /// Stops a live process that holds no port lease, and returns whether there was one. The
+    /// parking commit clears the lane's process and records a departing one only with its port.
+    async fn stop_process_without_port(&self, attempt_id: &str) -> ForemandResult<bool> {
+        let identity = self
+            .active_lanes
+            .lock()
+            .await
+            .get(attempt_id)
+            .and_then(|lane| lane.live.as_ref())
+            .filter(|live| live.port_lease.is_none())
+            .map(|live| live.identity);
+        let Some(identity) = identity else {
+            return Ok(false);
+        };
+        self.stop_one(identity, self.stop_grace()).await?;
+        Ok(true)
     }
 
     pub async fn resume_lane(
@@ -973,6 +1021,7 @@ impl LaneLifecycle {
     }
 
     async fn restore_parked_after_resume(&self, lane: &LaneRecord) {
+        let _revocation_wake = self.core.revocation_wake();
         let now = self.core.clock.now_unix();
         let id = &lane.attempt_id;
         let transition = self.park_transition(id, lane.pr_number, now, []).await;

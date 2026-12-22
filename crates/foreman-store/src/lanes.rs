@@ -1,6 +1,8 @@
 //! Implementer lane lifecycle persistence and state-transition enforcement (`lanes` table).
 
-use foreman_protocol::{HarnessKind, LaneAccount, LaneState, ParseEnumError};
+use foreman_protocol::{
+    HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError,
+};
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -538,7 +540,8 @@ impl Store {
     ///
     /// Rejects invalid state transitions with [`StoreError::InvalidLaneTransition`] and
     /// guarantees `pid = NULL` (and `start_time_ns = NULL`) upon `parked_armed` and
-    /// non-running states.
+    /// non-running states. Entering `parked_armed` also queues the lane's capability for
+    /// revocation in the same commit.
     pub async fn transition_lane(
         &self,
         attempt_id: &str,
@@ -676,7 +679,7 @@ impl Store {
                 return write_lane_process(tx, attempt_id, target, (pid, start_time_ns), thread_id);
             }
             LaneTransition::ParkedArmed { pr_number } => {
-                return write_parked_lane(tx, attempt_id, pr_number, parked_at);
+                return write_parked_lane(tx, current, pr_number, parked_at);
             }
             LaneTransition::ParkedArmedWithDepartingProcess {
                 pr_number,
@@ -690,7 +693,7 @@ impl Store {
                 if let Some(process) = departing {
                     write_departing_process(tx, attempt_id, process)?;
                 }
-                return write_parked_lane(tx, attempt_id, pr_number, Some(parked_at));
+                return write_parked_lane(tx, current, pr_number, Some(parked_at));
             }
             LaneTransition::Exited {
                 exit_cause,
@@ -1234,7 +1237,7 @@ fn write_departing_process(
 
 fn write_parked_lane(
     tx: &Transaction<'_>,
-    attempt_id: &str,
+    current: &LaneRecord,
     pr_number: Option<u64>,
     parked_at: Option<i64>,
 ) -> StoreResult<()> {
@@ -1248,11 +1251,29 @@ fn write_parked_lane(
              ended_at = COALESCE(?4, ended_at)
          WHERE attempt_id = ?1",
         params![
-            attempt_id,
+            current.attempt_id,
             LaneState::ParkedArmed.as_str(),
             pr_sql,
             parked_at
         ],
+    )?;
+    if let Some(cap_id) = &current.capability_id {
+        let exp_unix = parked_at.map_or(i64::MAX, |at| at.saturating_add(MAX_CAPABILITY_TTL_SECS));
+        queue_capability_revocation(tx, cap_id, exp_unix)?;
+    }
+    Ok(())
+}
+
+fn queue_capability_revocation(
+    tx: &Transaction<'_>,
+    cap_id: &str,
+    exp_unix: i64,
+) -> StoreResult<()> {
+    Store::record_capability_revocation_on(tx, cap_id, exp_unix)?;
+    tx.execute(
+        "INSERT INTO pending_revocations (cap_id, exp_unix) VALUES (?1, ?2)
+         ON CONFLICT(cap_id) DO UPDATE SET exp_unix = MAX(exp_unix, excluded.exp_unix)",
+        params![cap_id, exp_unix],
     )?;
     Ok(())
 }

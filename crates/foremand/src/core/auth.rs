@@ -57,6 +57,15 @@ impl ParkArmedAuthorization {
     }
 }
 
+/// Wakes the revocation retry worker when dropped, including when its holder is cancelled.
+pub(crate) struct RevocationWake<'a>(&'a Notify);
+
+impl Drop for RevocationWake<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 pub(super) struct LaneAuth {
     pending_revocations_fallback: Mutex<BTreeMap<Uuid, i64>>,
     active_lane_caps: Mutex<HashMap<Uuid, RegisteredLaneCap>>,
@@ -500,6 +509,20 @@ impl DaemonCore {
         self.auth.revocation_notify.notify_one();
     }
 
+    pub(crate) fn revocation_wake(&self) -> RevocationWake<'_> {
+        RevocationWake(&self.auth.revocation_notify)
+    }
+
+    /// Returns `true` once every store write queued before this call has finished, including one
+    /// whose caller was cancelled.
+    async fn flush_revocation_writes(&self) -> bool {
+        self.store
+            .prune_expired_pending_revocations(self.clock.now_unix())
+            .await
+            .inspect_err(|err| warn!(error = %err, "failed to prune the pending revocation queue"))
+            .is_ok()
+    }
+
     async fn revoke_and_clear_pending(
         &self,
         cap_id: Uuid,
@@ -551,6 +574,11 @@ impl DaemonCore {
         let Ok(pending) = self.list_pending_revocations_at(now).await else {
             return 0;
         };
+        for entry in &pending {
+            if !self.is_cap_revoked_locally(entry.cap_id) {
+                self.unregister_capability(entry.cap_id, Some(entry.exp_unix));
+            }
+        }
         let mut acked = 0usize;
         for entry in pending {
             match self.retry_revocation(&entry).await {
@@ -615,8 +643,9 @@ async fn run_revocation_retry_loop(core: Arc<DaemonCore>, retry_interval: Durati
         tokio::pin!(notified);
         notified.as_mut().enable();
 
+        let flushed = core.flush_revocation_writes().await;
         let back_off = match core.has_pending_revocations().await {
-            Ok(false) => false,
+            Ok(false) => !flushed,
             Ok(true) => {
                 core.retry_pending_revocations().await;
                 if matches!(core.has_pending_revocations().await, Ok(false)) {
@@ -735,7 +764,95 @@ impl LaneUserUids {
 
 #[cfg(test)]
 mod tests {
+    use foreman_protocol::WatchEvent;
+    use foreman_store::LaneTransition;
+    use foreman_store::test_support::{make_repo, starting_lane};
+    use foreman_test_support::AtomicClock;
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
+
     use super::*;
+    use crate::test_support::{TEST_BASE_UNIX, test_daemon_config};
+    use crate::{ForemandBuilder, InMemoryBrokerClient};
+
+    #[tokio::test]
+    async fn parking_commit_revokes_the_capability_after_its_caller_is_cancelled() {
+        let tmp = TempDir::new().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .without_lifecycle()
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_clock(AtomicClock::arc(TEST_BASE_UNIX))
+            .start()
+            .await
+            .unwrap();
+        let core = daemon.core();
+        let (attempt_id, cap_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let id = attempt_id.to_string();
+        let cap = cap_id.to_string();
+        core.store.upsert_repo(make_repo("acme/app")).await.unwrap();
+        core.store
+            .insert_lane(LaneRecord {
+                state: LaneState::Running,
+                capability_id: Some(cap.clone()),
+                ..starting_lane(&id, "acme/app", 42, 1)
+            })
+            .await
+            .unwrap();
+        let mut revocations = core.subscribe_revocations();
+
+        let (entered, writer_blocked) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = core.store.clone();
+        let blocker = tokio::spawn(async move {
+            store
+                .write_tx(move |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .await
+        });
+        writer_blocked.await.unwrap();
+        let event = WatchEvent::LaneParkedArmed {
+            repo: "acme/app".to_owned(),
+            issue: 42,
+            attempt_id,
+            pr_number: 52,
+            ts_unix: TEST_BASE_UNIX,
+        };
+        let transition = LaneTransition::ParkedArmed {
+            pr_number: Some(52),
+        };
+        {
+            let parking = core.commit_event(event, |row, now| {
+                core.store
+                    .transition_lane_with_event(&id, transition, row, now)
+            });
+            tokio::pin!(parking);
+            tokio::select! {
+                biased;
+                result = &mut parking => panic!("parking committed while the writer was blocked: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::resume();
+        assert!(core.pending_revocations().await.unwrap().is_empty());
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+
+        assert_eq!(revocations.recv().await.unwrap(), cap_id);
+        let lane = core.store.get_lane(&id).await.unwrap().unwrap();
+        assert_eq!(lane.state, LaneState::ParkedArmed);
+        assert!(
+            core.store
+                .is_capability_revoked(&cap, TEST_BASE_UNIX)
+                .await
+                .unwrap()
+        );
+        daemon.shutdown().await.unwrap();
+    }
 
     #[test]
     fn resolves_lane_users_once_and_refuses_unmapped_accounts() {

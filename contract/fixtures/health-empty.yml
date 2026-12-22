@@ -1,0 +1,12 @@
+description: An empty explicit health check list is invalid.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [Pair review]
+  health:
+    required_checks: []
+  control_issue: 1
+snapshot: {}
+expect:
+  - { rule: config-invalid, subject: repo }

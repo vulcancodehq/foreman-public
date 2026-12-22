@@ -1,0 +1,5 @@
+[
+  "test/hermetic.test.ts",
+  "test/mirror-ci.test.ts",
+  "test/native-packaging.test.ts"
+]

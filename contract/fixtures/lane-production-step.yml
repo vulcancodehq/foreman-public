@@ -1,0 +1,247 @@
+description: Synthetic lane production requirements and human-owned or non-operative neighbours.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 2
+      labels: &a1
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Confirm the starting cadence against recorded days.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 3
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Confirm the starting cadence against recorded days.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 4
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Check the result using PRODUCTION DATA.
+    - number: 5
+      labels: *a1
+      body: |
+        ## Goal
+        Production data informs the eventual rollout.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Limit: the lane cannot read production data.
+        - Dropped choice: run against real data. Reason: unavailable to the lane.
+        - Not applicable: Production cost and gates: no live data is needed.
+        - Done-when coverage:
+          - Item 1: post-merge: check production data against stored history.
+        - Implement the isolated scheduler.
+    - number: 6
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ### Decision, 2026-09-27 (founder): verification ownership
+        - Check the production database after deploy.
+    - number: 7
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 8
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 8
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 9
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use a fixture.
+        ```text
+        - Inspect live data.
+        ```
+    - number: 10
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Complete the check with real data.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 11
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Complete the check with live data.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 12
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Complete the check with the production database.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 13
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Complete the check with running against production.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 14
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] Complete the check with checking the cadence against stored history.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 20
+      labels: &a2
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        ### Verification
+        - [ ] Read production data.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 21
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        ### Verification
+        - Read live data.
+    - number: 22
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Keep the interface.
+        ### Decision, 2026-09-27 (founder): ownership
+        - Read production data.
+        #### Detail
+        - Read live data.
+    - number: 23
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Keep the interface.
+        ### Decision, 2026-09-27 (founder): ownership
+        - Read production data.
+        ### Verification
+        - Read live data.
+expect:
+  - rule: lane-production-step
+    subject: "#2"
+  - rule: lane-production-step
+    subject: "#4"
+  - rule: lane-production-step
+    subject: "#10"
+  - rule: lane-production-step
+    subject: "#11"
+  - rule: lane-production-step
+    subject: "#12"
+  - rule: lane-production-step
+    subject: "#13"
+  - rule: lane-production-step
+    subject: "#14"
+  - rule: lane-production-step
+    subject: "#20"
+  - rule: lane-production-step
+    subject: "#21"
+  - rule: lane-production-step
+    subject: "#23"

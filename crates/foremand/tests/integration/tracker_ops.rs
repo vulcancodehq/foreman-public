@@ -1,0 +1,2636 @@
+use std::sync::{Arc, Mutex};
+
+use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
+use foreman_contract::sha256::sha256_hex;
+use foreman_github::GitHubError;
+use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
+use foreman_protocol::{
+    AppendQuestionTarget, AuthorityAction, AuthorityBasis, AuthorityGrantParams, BlockerRef,
+    DecideBodyStep, DecideGateStep, DecideParams, DecideStatus, DesignAction, DesignEligibility,
+    DesignMode, DesignParams, DisarmAction, DisarmParams, ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK,
+    EXIT_USAGE_OR_ERROR, FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldStatus,
+    IssueCloseMode, IssueIntakeAction, IssueIntakeCreation, IssueIntakeParams, IssueIntakeTarget,
+    IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep,
+    IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState,
+    MAX_CONTROL_FRAME_BYTES, MergeableLocal, PrCloseAction, PrCloseParams, PrReadyAction,
+    PrReadyParams, QuestionOwner, RearmAction, RearmParams, RetireAction, RetireParams,
+    TrackerKind,
+};
+use foreman_runtime::{
+    BoxFuture, LaneRuntime, PortAllocator, PortPoolConfig, ProcessIdentity, RuntimeError,
+    SignalAuthority, SpawnSpec, SpawnedLane, StopAction,
+};
+use foreman_store::{
+    IssueRecord, IssueRelation, LaneRecord, PortLeaseRecord, PullRecord, RepoRecord, SchemaProfile,
+    Store, StoreConfig, format_rfc3339_utc,
+};
+use foreman_test_support::AtomicClock as TestClock;
+use foremand::admin::handle_authority_grant;
+use foremand::test_support::{
+    MockIssue, MockPull, MockTrackerClient, RecordedCall, test_daemon_config,
+};
+use foremand::tracker_ops::{
+    handle_decide, handle_design, handle_disarm, handle_hold, handle_issue_intake,
+    handle_issue_write, handle_pr_close, handle_pr_ready, handle_rearm, handle_retire,
+};
+use foremand::{
+    Clock, DaemonCore, ForemandBuilder, ForemandError, InMemoryBrokerClient, LaneLifecycle,
+    SidecarEndpoints, WriteMethod,
+};
+use serde_json::json;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const BASE_CONFIG_YAML: &str = "\
+contract: 2
+areas: [core, ui]
+control_issue: 1
+merge:
+  method: squash
+  auto: true
+  required_checks: [Pair review]
+visual_qa:
+  scenario_dir: docs/scenarios
+  ui_paths:
+    - paths: ['src/ui/**']
+      recipes: ['recipes/ui#main']
+design:
+  skill: visual-design
+  sources: ['docs/design.md']
+";
+
+fn sample_body() -> String {
+    "## Goal\nShip tracker writes.\n\n## Done when\n- [ ] Works end-to-end across live tracker writes.\n\n## Out of scope\nNone.\n\n## Choices made\n- Use REST and GraphQL.\n".to_owned()
+}
+
+fn make_core(
+    dir: &TempDir,
+    clock: Arc<TestClock>,
+    writer: Option<Arc<MockTrackerClient>>,
+) -> Arc<DaemonCore> {
+    let cfg = test_daemon_config(dir.path(), None);
+    let store = Store::open_with_config(
+        &cfg.db_path,
+        StoreConfig {
+            initial_now_unix: Some(clock.now_unix()),
+            ..StoreConfig::default().with_schema_profile(SchemaProfile::Foremand)
+        },
+    )
+    .unwrap();
+    let mut core = DaemonCore::new(
+        cfg,
+        store,
+        Arc::new(InMemoryBrokerClient::new()),
+        clock,
+        SidecarEndpoints::with_broker(dir.path().join("broker.sock")),
+    )
+    .unwrap();
+    if let Some(w) = writer {
+        core = core.with_tracker_write(w);
+    }
+    Arc::new(core)
+}
+
+fn missing_github_issue(writer: &MockTrackerClient, number: u64) {
+    writer.override_response(Arc::new(move |_, _, call| {
+        let RecordedCall::GraphqlQuery(query, variables) = call else {
+            return None;
+        };
+        if !query.contains("issue(number:") || variables["number"].as_u64() != Some(number) {
+            return None;
+        }
+        let errors = serde_json::from_value(json!([{
+            "type": "NOT_FOUND",
+            "path": ["repository", "issue"],
+            "message": format!("Could not resolve to an Issue with the number of {number}.")
+        }]))
+        .unwrap();
+        Some(Err(ForemandError::GitHub(GitHubError::GraphQl { errors })))
+    }));
+}
+
+async fn seed_repo(core: &DaemonCore, repo: &str, config: Option<&str>) {
+    core.store
+        .upsert_repo(RepoRecord {
+            repo: repo.to_owned(),
+            checkout_path: None,
+            default_branch: "main".to_owned(),
+            default_sha: Some("abcdef1234567890abcdef1234567890abcdef12".to_owned()),
+            config_yaml: config.map(ToOwned::to_owned),
+            config_sha: config.map(|_| "1".repeat(40)),
+            release_source_json: None,
+            etag_issues: None,
+            etag_pulls: None,
+            last_sync_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn seed_issue(
+    core: &DaemonCore,
+    writer: Option<&MockTrackerClient>,
+    (repo, number): (&str, u64),
+    (issue_type, labels): (&str, &[&str]),
+    body: &str,
+) {
+    let lbls: Vec<String> = labels.iter().map(|s| (*s).to_owned()).collect();
+    core.store
+        .upsert_issue(IssueRecord {
+            repo: repo.to_owned(),
+            number,
+            state: "open".to_owned(),
+            title: format!("Issue #{number}"),
+            body: body.to_owned(),
+            labels: lbls.clone(),
+            milestone: Some("v1".to_owned()),
+            issue_type: Some(issue_type.to_owned()),
+            foreman_block_json: None,
+            updated_at: core.clock.now_unix(),
+        })
+        .await
+        .unwrap();
+    if let Some(w) = writer {
+        let title = format!("Issue #{number}");
+        let issue = MockIssue::new(&title, body, Some(issue_type), Some("v1"), lbls);
+        w.seed_issue(repo, number, issue);
+    }
+}
+
+struct PullSeed<'a> {
+    number: u64,
+    issue: u64,
+    state: &'a str,
+    draft: bool,
+    auto_merge: bool,
+    checks_json: &'a str,
+}
+
+impl Default for PullSeed<'_> {
+    fn default() -> Self {
+        Self {
+            number: 0,
+            issue: 0,
+            state: "open",
+            draft: false,
+            auto_merge: false,
+            checks_json: "[]",
+        }
+    }
+}
+
+async fn seed_pull(
+    core: &DaemonCore,
+    writer: Option<&MockTrackerClient>,
+    repo: &str,
+    seed: PullSeed<'_>,
+) {
+    let PullSeed {
+        number,
+        issue,
+        state,
+        draft,
+        auto_merge,
+        checks_json,
+    } = seed;
+    let branch = format!("feat/{issue}-work");
+    let head_sha = "b".repeat(40);
+    core.store
+        .upsert_pull(PullRecord {
+            repo: repo.to_owned(),
+            number,
+            head_sha: head_sha.clone(),
+            base_sha: "a".repeat(40),
+            merge_base_sha: None,
+            branch: branch.clone(),
+            state: state.to_owned(),
+            draft,
+            auto_merge,
+            mergeable_local: MergeableLocal::Clean,
+            conflicting_files: None,
+            checks_json: checks_json.to_owned(),
+            reviews_json: "[]".to_owned(),
+            closing_issues: vec![issue],
+            updated_at: core.clock.now_unix(),
+        })
+        .await
+        .unwrap();
+    if let Some(w) = writer {
+        let mut pull = MockPull::open(&branch, &head_sha, vec![issue]);
+        pull.node["state"] = json!(state.to_ascii_uppercase());
+        pull.node["isDraft"] = json!(draft);
+        pull.node["autoMergeRequest"] =
+            json!(auto_merge.then(|| json!({ "mergeMethod": "SQUASH" })));
+        w.seed_pull(repo, number, pull);
+    }
+}
+
+async fn seed_lane(
+    core: &DaemonCore,
+    (repo, issue): (&str, u64),
+    state: LaneState,
+    started_at: i64,
+    exit_cause: Option<&str>,
+) -> String {
+    let attempt_id = Uuid::new_v4().to_string();
+    core.store
+        .insert_lane(LaneRecord {
+            attempt_id: attempt_id.clone(),
+            repo: repo.to_owned(),
+            issue,
+            attempt_num: 1,
+            state,
+            route: "default".to_owned(),
+            account: LaneAccount::Primary,
+            skill: None,
+            role_selection: None,
+            pid: None,
+            start_time_ns: None,
+            thread_id: None,
+            workspace_path: None,
+            port_base: None,
+            capability_id: None,
+            pr_number: None,
+            exit_cause: exit_cause.map(ToOwned::to_owned),
+            started_at,
+            ended_at: None,
+            retirement: None,
+            spawn_attempted: true,
+        })
+        .await
+        .unwrap();
+    attempt_id
+}
+
+#[tokio::test]
+async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let clock = TestClock::arc(1_800_000_000);
+    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, 42),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+    seed_lane(&core, (repo, 42), LaneState::Running, clock.get(), None).await;
+    let head = "c".repeat(40);
+    let earlier_head = "b".repeat(40);
+    let config = format!("{BASE_CONFIG_YAML}\npair:\n  evidence_repeat: once-per-pr\n");
+
+    use RearmAction::{Armed, Refused, Skipped};
+    for (config, failure_sha, dry_run, auto_merge, expected) in [
+        (BASE_CONFIG_YAML, head.as_str(), false, false, Refused),
+        (BASE_CONFIG_YAML, head.as_str(), true, false, Refused),
+        (BASE_CONFIG_YAML, earlier_head.as_str(), false, false, Armed),
+        (
+            config.as_str(),
+            earlier_head.as_str(),
+            false,
+            false,
+            Refused,
+        ),
+        (BASE_CONFIG_YAML, head.as_str(), false, true, Skipped),
+    ] {
+        seed_repo(&core, repo, Some(config)).await;
+        seed_pull(
+            &core,
+            None,
+            repo,
+            PullSeed {
+                number: 7,
+                issue: 42,
+                auto_merge,
+                ..PullSeed::default()
+            },
+        )
+        .await;
+        let mut live = MockPull::open("feat/42-work", &head, vec![42]);
+        live.node["body"] = json!(format!(
+            "## Checks\nEvidence result: fail {failure_sha} cargo test red"
+        ));
+        live.node["autoMergeRequest"] =
+            json!(auto_merge.then(|| json!({ "mergeMethod": "SQUASH" })));
+        writer.seed_pull(repo, 7, live);
+        writer.clear();
+        let result = handle_rearm(
+            &core,
+            RearmParams {
+                repo: repo.into(),
+                pr: None,
+                environment_resolved: false,
+                performance_measured: false,
+                dry_run,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.results[0].action, expected);
+        if expected == Refused {
+            assert_eq!(result.exit_code, EXIT_FINDINGS, "{:?}", result.results);
+            assert_eq!(
+                result.results[0].reason,
+                "evidence result failed: cargo test red"
+            );
+        } else {
+            assert_eq!(result.exit_code, EXIT_OK, "{:?}", result.results);
+        }
+        if expected != Armed {
+            assert_eq!(writer.write_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rearm_requires_design_authority_on_the_linked_product_issue() {
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let clock = TestClock::arc(1_800_000_000);
+    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let repo = "acme/app";
+    let (design, product, pr) = (42, 43, 7);
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, design),
+        ("Task", &["spec: ready"]),
+        &format!(
+            "{}\n## Foreman\n```yaml\ndesign:\n  for: {product}\n```\n",
+            sample_body()
+        ),
+    )
+    .await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, product),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+    seed_lane(&core, (repo, design), LaneState::Running, clock.get(), None).await;
+    seed_pull(
+        &core,
+        Some(&writer),
+        repo,
+        PullSeed {
+            number: pr,
+            issue: design,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    for (subject, expected) in [
+        (design, RearmAction::Skipped),
+        (product, RearmAction::Armed),
+    ] {
+        handle_authority_grant(
+            &core,
+            AuthorityGrantParams {
+                repo: repo.into(),
+                id: format!("design-{subject}"),
+                allow: vec![AuthorityAction::DesignApproval],
+                expires: format_rfc3339_utc(clock.get() + 86_400),
+                actor: None,
+                subjects: vec![subject],
+                retry_allowance: None,
+                intake_org: None,
+                environment: None,
+                workload: None,
+                staging_reasons: vec![],
+                expect_revision: None,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        let result = handle_rearm(
+            &core,
+            RearmParams {
+                repo: repo.into(),
+                pr: Some(pr),
+                environment_resolved: false,
+                performance_measured: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.results[0].action, expected, "{:?}", result.results);
+        assert_eq!(
+            core.store
+                .get_pull(repo, pr)
+                .await
+                .unwrap()
+                .unwrap()
+                .auto_merge,
+            expected == RearmAction::Armed
+        );
+    }
+}
+
+#[tokio::test]
+async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let clock = TestClock::arc(1_800_000_000);
+    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+
+    let clean = json!({"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status"});
+    let github_clean = json!({
+        "type": "UNPROCESSABLE", "path": ["enablePullRequestAutoMerge"],
+        "message": "Pull request Pull request is in clean status",
+    });
+    let conflict = json!({"type": "UNPROCESSABLE", "message": "Pull request has a merge conflict"});
+    let cases = [
+        ("GitHub clean status", json!([github_clean]), true, EXIT_OK),
+        ("clean", json!([clean]), true, EXIT_OK),
+        (
+            "clean status with mixed case and padding",
+            json!([{"type": "UNPROCESSABLE", "message": "  pull REQUEST Pull request is in CLEAN status\n"}]),
+            true,
+            EXIT_OK,
+        ),
+        (
+            "head changed during merge",
+            json!([github_clean]),
+            true,
+            EXIT_USAGE_OR_ERROR,
+        ),
+        ("conflict", json!([conflict]), false, EXIT_USAGE_OR_ERROR),
+        (
+            "multiple errors",
+            json!([clean, conflict]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            "wrong type",
+            json!([{"type": "FORBIDDEN", "message": clean["message"]}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            "wrong operation",
+            json!([{"type": "UNPROCESSABLE", "path": ["repository", "pullRequest"], "message": github_clean["message"]}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            "wrong message",
+            json!([{"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status for another result"}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+        ),
+        ("HTTP error", json!(null), false, EXIT_USAGE_OR_ERROR),
+    ];
+    for (index, (case, errors, attempts_merge, exit)) in cases.into_iter().enumerate() {
+        let pr = 20 + index as u64;
+        let issue = 40 + index as u64;
+        seed_issue(
+            &core,
+            Some(&writer),
+            (repo, issue),
+            ("Task", &[]),
+            &sample_body(),
+        )
+        .await;
+        seed_lane(&core, (repo, issue), LaneState::Running, clock.get(), None).await;
+        seed_pull(
+            &core,
+            Some(&writer),
+            repo,
+            PullSeed {
+                number: pr,
+                issue,
+                auto_merge: case == "GitHub clean status",
+                ..PullSeed::default()
+            },
+        )
+        .await;
+        let before = core.store.get_pull(repo, pr).await.unwrap().unwrap();
+        let head = "c".repeat(40);
+        writer.seed_pull(repo, pr, MockPull::open(&before.branch, &head, vec![issue]));
+        clock.advance(1);
+        writer.clear();
+        refuse_rearm_enable(&writer, errors, case == "head changed during merge");
+
+        let result = handle_rearm(
+            &core,
+            RearmParams {
+                repo: repo.into(),
+                pr: Some(pr),
+                environment_resolved: false,
+                performance_measured: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, exit, "{case}: {:?}", result.results);
+        let merges: Vec<_> = writer
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                RecordedCall::GraphqlMutation { query, variables }
+                    if query.contains("mergePullRequest") =>
+                {
+                    assert!(query.contains("expectedHeadOid: $expectedHeadOid"));
+                    Some(variables)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(merges.len(), usize::from(attempts_merge), "{case}");
+        if let Some(merge) = merges.first() {
+            assert_eq!(
+                merge,
+                &json!({"pullRequestId": format!("PR_{repo}#{pr}"), "expectedHeadOid": head, "mergeMethod": "SQUASH"})
+            );
+        }
+        let after = core.store.get_pull(repo, pr).await.unwrap().unwrap();
+        if exit == EXIT_OK {
+            assert_eq!(result.results[0].action, RearmAction::Armed);
+            assert_eq!(result.results[0].reason, "merged already-clean PR");
+            assert_eq!(
+                after,
+                PullRecord {
+                    head_sha: head,
+                    auto_merge: false,
+                    ..before
+                }
+            );
+        } else {
+            assert_eq!(result.results[0].action, RearmAction::Refused, "{case}");
+            assert_eq!(after, before, "{case}");
+        }
+    }
+}
+
+fn refuse_rearm_enable(writer: &MockTrackerClient, errors: serde_json::Value, moved_head: bool) {
+    writer.override_response(Arc::new(move |_, _, call| {
+        let RecordedCall::GraphqlMutation { query, .. } = call else {
+            return None;
+        };
+        let error = if query.contains("enablePullRequestAutoMerge") {
+            if errors.is_null() {
+                GitHubError::Api { status: 422, message: "Pull request is in clean status".into(), body: None }
+            } else {
+                GitHubError::GraphQl { errors: serde_json::from_value(errors.clone()).unwrap() }
+            }
+        } else if moved_head && query.contains("mergePullRequest") {
+            GitHubError::GraphQl { errors: serde_json::from_value(json!([{
+                "type": "UNPROCESSABLE", "message": "Head SHA was modified. Review and try the merge again."
+            }])).unwrap() }
+        } else {
+            return None;
+        };
+        Some(Err(ForemandError::GitHub(error)))
+    }));
+}
+
+async fn grant(
+    core: &DaemonCore,
+    repo: &str,
+    id: &str,
+    actions: Vec<AuthorityAction>,
+    intake_org: Option<&str>,
+) {
+    let exp = format_rfc3339_utc(core.clock.now_unix() + 86_400);
+    handle_authority_grant(
+        core,
+        AuthorityGrantParams {
+            repo: repo.into(),
+            id: id.into(),
+            allow: actions,
+            expires: exp,
+            actor: None,
+            subjects: vec![],
+            retry_allowance: None,
+            intake_org: intake_org.map(ToOwned::to_owned),
+            environment: None,
+            workload: None,
+            staging_reasons: vec![],
+            expect_revision: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lane_socket_hard_refuses_every_tracker_write_op() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_daemon_config(dir.path(), None);
+    let lane_sock = dir.path().join("run/foremand-lane.sock");
+    cfg.lane_socket_path = Some(lane_sock.clone());
+
+    let daemon = ForemandBuilder::new(cfg)
+        .without_lifecycle()
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .start()
+        .await
+        .unwrap();
+
+    let tracker_ops = [
+        "tracker.issue_write",
+        "tracker.decide",
+        "tracker.hold",
+        "tracker.pr_close",
+        "tracker.pr_ready",
+        "tracker.rearm",
+        "tracker.disarm",
+        "tracker.retire",
+        "tracker.design",
+        "tracker.issue_intake",
+    ];
+
+    tokio::task::spawn_blocking(move || {
+        for op in tracker_ops {
+            let mut client = SyncUnixRpcClient::connect(
+                &lane_sock,
+                SyncRpcConfig {
+                    max_frame_bytes: MAX_CONTROL_FRAME_BYTES,
+                    ..SyncRpcConfig::default()
+                },
+            )
+            .unwrap();
+            let err = client.call(op, json!({})).unwrap_err();
+            assert!(
+                err.to_string().contains(ERR_FORBIDDEN),
+                "expected {ERR_FORBIDDEN} on lane socket for {op}, got: {err}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_writer() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(50));
+    writer.state().milestones = vec![(7, "v1".into())];
+    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 1),
+        ("Task", &["area: core", "priority: p1", "needs: decision"]),
+        &sample_body(),
+    )
+    .await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 2),
+        ("Task", &["area: core", "priority: p2"]),
+        &sample_body(),
+    )
+    .await;
+
+    let create = |dry_run, parent| IssueWriteParams {
+        repo: "acme/app".into(),
+        dry_run,
+        op: IssueWriteOp::Create {
+            basis: FilingBasis::Blocking,
+            title: "New Task".into(),
+            issue_type: "Task".into(),
+            labels: vec!["area: core".into(), "priority: p1".into()],
+            milestone: Some("v1".into()),
+            linkage: IssueLinkage::BlockedBy {
+                blocker: BlockerRef {
+                    number: 1,
+                    repo: None,
+                },
+            },
+            parent,
+            body: sample_body(),
+            incident: None,
+        },
+    };
+    let dry_create = handle_issue_write(&core, create(true, None)).await.unwrap();
+    assert_eq!(dry_create.action, IssueWriteAction::Created);
+    assert!(writer.calls().is_empty());
+
+    let created = handle_issue_write(&core, create(false, Some(2)))
+        .await
+        .unwrap();
+    assert_eq!(created.action, IssueWriteAction::Created);
+    assert_eq!(created.issue, Some(50));
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::Rest {
+            method: WriteMethod::Post,
+            path,
+            body: Some(b),
+        } if path == "/repos/acme/app/issues" && b.get("milestone") == Some(&json!(7))
+    )));
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::GraphqlMutation { query, variables }
+        if query.contains("addBlockedBy") && variables.get("issueId").is_some()
+    )));
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::GraphqlMutation { query, .. } if query.contains("addSubIssue")
+    )));
+
+    writer.clear();
+    let duplicate = handle_issue_write(&core, create(false, Some(2)))
+        .await
+        .unwrap();
+    assert_eq!(duplicate.action, IssueWriteAction::Refused);
+    assert_eq!(duplicate.issue, Some(50));
+    assert_eq!(
+        duplicate.url.as_deref(),
+        Some("https://github.com/acme/app/issues/50")
+    );
+    assert_eq!(writer.write_count(), 0);
+
+    let bad_ms = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Create {
+                basis: FilingBasis::Blocking,
+                title: "Closed milestone task".into(),
+                issue_type: "Task".into(),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: Some("closed-v0".into()),
+                linkage: IssueLinkage::None,
+                parent: None,
+                body: sample_body(),
+                incident: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_ms.action, IssueWriteAction::Refused);
+    assert_eq!(writer.write_count(), 0);
+
+    writer.clear();
+    let conflict = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 1,
+                body: Some(sample_body()),
+                expect_revision: Some("0".repeat(64)),
+                incident: None,
+                add_label: None,
+                remove_label: None,
+                set_labels: vec![],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: None,
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(conflict, Err(ForemandError::Conflict(_))));
+    assert_eq!(writer.write_count(), 0);
+
+    let edit_res = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 1,
+                body: None,
+                expect_revision: None,
+                incident: None,
+                add_label: None,
+                remove_label: Some("needs: decision".into()),
+                set_labels: vec!["priority: p0".into()],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: Some(BlockerRef {
+                    number: 2,
+                    repo: None,
+                }),
+                remove_blocked_by: Some(BlockerRef {
+                    number: 2,
+                    repo: None,
+                }),
+                add_sub_issue: None,
+                parent: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(edit_res.action, IssueWriteAction::Edited);
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::Rest { method: WriteMethod::Delete, path, .. }
+        if path == "/repos/acme/app/issues/1/labels/needs%3A%20decision"
+    )));
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::Rest { method: WriteMethod::Delete, path, .. }
+        if path == "/repos/acme/app/issues/1/labels/priority%3A%20p1"
+    )));
+
+    let q_res = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::AppendQuestion {
+                issue: 1,
+                target: AppendQuestionTarget::Founder {
+                    basis: AuthorityBasis::Founder,
+                },
+                body: "Should we use A or B?".into(),
+                expect_revision: None,
+                add_label: Some("needs: decision".into()),
+                remove_label: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(q_res.action, IssueWriteAction::Appended);
+    assert_eq!(q_res.remaining, vec!["Q1".to_owned()]);
+    let steps = q_res.steps.unwrap();
+    assert_eq!(steps.body, IssueWriteBodyStep::Written);
+    assert_eq!(steps.gate, IssueWriteGateStep::Added);
+
+    let legacy_body = format!(
+        "{}\n### Decision needed, 2026-12-01\nLegacy question?\n",
+        sample_body()
+    );
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 3),
+        ("Task", &["area: core", "priority: p1"]),
+        &legacy_body,
+    )
+    .await;
+    let mig = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::MigrateQuestion {
+                issue: 3,
+                heading: "### Decision needed, 2026-12-01".into(),
+                question: "Q1".into(),
+                owner: QuestionOwner::Coordinator,
+                expect_revision: None,
+                add_label: None,
+                remove_label: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mig.action, IssueWriteAction::Appended);
+    assert_eq!(
+        mig.heading.as_deref(),
+        Some("### Decision needed, 2026-12-01 (Q1; coordinator)")
+    );
+
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 10,
+            issue: 2,
+            state: "merged",
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    let closed = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Close {
+                issue: 2,
+                close_mode: IssueCloseMode::MergedPr { merged_pr: 10 },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed.action, IssueWriteAction::Closed);
+
+    let already_mismatch = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Close {
+                issue: 2,
+                close_mode: IssueCloseMode::NotPlanned {
+                    decision: "2026-12-12".into(),
+                    basis: AuthorityBasis::Founder,
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(already_mismatch.action, IssueWriteAction::Refused);
+
+    let dated_body = format!(
+        "{}\n### Decision, 2026-12-12 (founder; D1): Close duplicate\nApproved.\n",
+        sample_body()
+    );
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 5),
+        ("Task", &["area: core", "priority: p1"]),
+        &dated_body,
+    )
+    .await;
+    missing_github_issue(&writer, 999);
+    for (target, expected) in [
+        (999, IssueWriteAction::Refused),
+        (1, IssueWriteAction::Closed),
+        (2, IssueWriteAction::Refused),
+        (1, IssueWriteAction::AlreadyClosed),
+    ] {
+        writer.clear();
+        let result = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: "acme/app".into(),
+                dry_run: false,
+                op: IssueWriteOp::Close {
+                    issue: 5,
+                    close_mode: IssueCloseMode::Duplicate {
+                        duplicate_of: target,
+                        decision: "2026-12-12".into(),
+                        basis: AuthorityBasis::Founder,
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.action, expected, "target #{target}");
+        if target == 999 {
+            assert_eq!(result.reasons, ["duplicate target #999 does not exist"]);
+            assert_eq!(writer.write_count(), 0);
+        }
+        if expected == IssueWriteAction::Closed {
+            assert!(writer.calls().iter().any(|c| matches!(
+                c,
+                RecordedCall::GraphqlMutation { query, variables }
+                if query.contains("closeIssue")
+                    && variables.get("duplicateIssueId") == Some(&json!("I_acme/app#1"))
+            )));
+            assert!(!writer.calls().iter().any(|c| matches!(
+                c,
+                RecordedCall::Rest { body: Some(b), .. } if b.get("duplicate_of").is_some()
+            )));
+        }
+    }
+    writer.clear_faults();
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 4),
+        ("Task", &["area: core", "priority: p1", "needs: human"]),
+        &dated_body,
+    )
+    .await;
+    let reclass_denied = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::ReclassifyAgent {
+                issue: 4,
+                decision: "2026-12-12".into(),
+                basis: AuthorityBasis::Action {
+                    action: AuthorityAction::IssueReclassification,
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclass_denied.action, IssueWriteAction::Refused);
+
+    let reclass_ok = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::ReclassifyAgent {
+                issue: 4,
+                decision: "2026-12-12".into(),
+                basis: AuthorityBasis::Founder,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclass_ok.action, IssueWriteAction::Reclassified);
+
+    let dir2 = TempDir::new().unwrap();
+    let core_no_writer = make_core(&dir2, Arc::clone(&clock), None);
+    seed_repo(&core_no_writer, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    seed_issue(
+        &core_no_writer,
+        None,
+        ("acme/app", 1),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let no_writer_err = handle_issue_write(
+        &core_no_writer,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 1,
+                body: None,
+                expect_revision: None,
+                incident: None,
+                add_label: Some("needs: decision".into()),
+                remove_label: None,
+                set_labels: vec![],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: None,
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        no_writer_err,
+        Err(ForemandError::InvalidConfig { .. })
+    ));
+}
+
+#[tokio::test]
+async fn live_issue_shape_takes_precedence_over_cached_sub_issues() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(100));
+    let core = make_core(&dir, clock, Some(Arc::clone(&writer)));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, 5),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+    let mut child = core.store.get_issue(repo, 5).await.unwrap().unwrap();
+    child.state = "closed".into();
+    core.store.upsert_issue(child).await.unwrap();
+
+    let dated = format!(
+        "{}\n### Decision, 2026-12-12 (founder; D1): Approved\n\n\
+         ## Closure review\nReviewed 2026-12-12.\nNo gaps found.\n",
+        sample_body()
+    );
+    for (issue, kind, op, expected) in [
+        (
+            2,
+            "Epic",
+            IssueWriteOp::Close {
+                issue: 2,
+                close_mode: IssueCloseMode::CompletedEpic,
+            },
+            IssueWriteAction::Refused,
+        ),
+        (
+            3,
+            "Task",
+            IssueWriteOp::ReclassifyAgent {
+                issue: 3,
+                decision: "2026-12-12".into(),
+                basis: AuthorityBasis::Founder,
+            },
+            IssueWriteAction::Reclassified,
+        ),
+    ] {
+        seed_issue(
+            &core,
+            Some(&writer),
+            (repo, issue),
+            (
+                kind,
+                if kind == "Epic" {
+                    &[]
+                } else {
+                    &["needs: human"]
+                },
+            ),
+            &dated,
+        )
+        .await;
+        core.store
+            .upsert_issue_relation(
+                repo,
+                IssueRelation {
+                    parent_or_blocked: issue,
+                    child_or_blocker: 5,
+                    kind: IssueRelationKind::SubIssue,
+                },
+            )
+            .await
+            .unwrap();
+        writer.clear();
+        let out = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: repo.into(),
+                dry_run: false,
+                op,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.action, expected, "#{}: {:?}", issue, out.reasons);
+        assert_eq!(
+            writer.write_count() > 0,
+            expected == IssueWriteAction::Reclassified
+        );
+    }
+}
+
+#[tokio::test]
+async fn main_revert_requires_live_relanding_state_and_blocker() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(100));
+    let core = make_core(&dir, clock, Some(Arc::clone(&writer)));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    grant(
+        &core,
+        repo,
+        "main-revert-test",
+        vec![AuthorityAction::MainRevert],
+        None,
+    )
+    .await;
+    let incident_marker = foreman_contract::health::incident_marker(
+        &format!("sha256:{}", "a".repeat(64)),
+        &format!("sha256:{}", "b".repeat(64)),
+    );
+    let body = format!(
+        "{}\n### Decision needed, 2026-12-12 (Q1; founder)\n\nRevert?\n\n\
+         <!-- foreman-parked: main-revert -->\n\n{incident_marker}\n",
+        sample_body()
+    );
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, 5),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+    core.store
+        .upsert_issue_relation(
+            repo,
+            IssueRelation {
+                parent_or_blocked: 5,
+                child_or_blocker: 2,
+                kind: IssueRelationKind::BlockedBy,
+            },
+        )
+        .await
+        .unwrap();
+
+    missing_github_issue(&writer, 999);
+    for (number, state, blocked, expected) in [
+        (999, None, false, DecideStatus::Refused),
+        (5, Some("CLOSED"), true, DecideStatus::Refused),
+        (5, Some("OPEN"), false, DecideStatus::Refused),
+        (6, Some("OPEN"), true, DecideStatus::Answered),
+    ] {
+        seed_issue(
+            &core,
+            Some(&writer),
+            (repo, 2),
+            ("Bug", &["priority: p0", "needs: decision"]),
+            &body,
+        )
+        .await;
+        if let Some(state) = state {
+            let mut target = MockIssue::task(number, &sample_body(), &[]);
+            target.node["state"] = json!(state);
+            if blocked {
+                target.node["blockedBy"]["nodes"] =
+                    json!([{ "number": 2, "repository": { "nameWithOwner": repo } }]);
+            }
+            writer.seed_issue(repo, number, target);
+        }
+        writer.clear();
+        let out = handle_decide(
+            &core,
+            DecideParams {
+                repo: repo.into(),
+                issue: 2,
+                question: "Q1".into(),
+                summary: "Revert the breaking change".into(),
+                body: "Restore service.".into(),
+                basis: AuthorityBasis::Action {
+                    action: AuthorityAction::MainRevert,
+                },
+                reland: Some(number),
+                expect_revision: Some(sha256_hex(body.as_bytes())),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.status, expected,
+            "re-landing #{number} state={state:?} blocked={blocked}: {:?}",
+            out.reasons
+        );
+        assert_eq!(writer.write_count() > 0, expected == DecideStatus::Answered);
+        if state.is_none() {
+            assert_eq!(out.reasons, ["re-landing issue is not found"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_retirement_preserves_the_port_lease() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let core = make_core(&dir, clock, None);
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(&core, None, (repo, 2), ("Task", &[]), &sample_body()).await;
+    let attempt = seed_lane(
+        &core,
+        (repo, 2),
+        LaneState::Running,
+        core.clock.now_unix(),
+        None,
+    )
+    .await;
+    let lease = PortLeaseRecord {
+        slot: 1,
+        attempt_id: attempt.clone(),
+        port_base: 55000,
+        port_count: 16,
+        leased_at: format_rfc3339_utc(core.clock.now_unix()),
+    };
+    core.store.upsert_port_lease(lease.clone()).await.unwrap();
+    core.store
+        .write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_retirement BEFORE UPDATE OF state ON lanes
+             WHEN NEW.state = 'retired'
+             BEGIN SELECT RAISE(ABORT, 'reject retirement'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let request = || RetireParams {
+        repo: repo.into(),
+        issue: 2,
+        basis: AuthorityBasis::Founder,
+        dry_run: false,
+    };
+    let result = handle_retire(&core, None, request()).await;
+    assert!(matches!(result, Err(ForemandError::Store(_))));
+    assert_eq!(
+        core.store.get_lane(&attempt).await.unwrap().unwrap().state,
+        LaneState::Running
+    );
+    assert_eq!(core.store.list_port_leases().await.unwrap(), [lease]);
+    core.store
+        .write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER reject_retirement")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        handle_retire(&core, None, request()).await.unwrap().action,
+        RetireAction::Retired
+    );
+    assert!(core.store.list_port_leases().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hold_keeps_a_fresh_spec_ready_after_the_blocker_closes_and_preserves_existing_staleness() {
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(100));
+    let core = make_core(&tmp, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    core.set_relation_completeness(repo, foremand::RelationCompleteness::complete());
+    seed_issue(
+        &core,
+        Some(&writer),
+        (repo, 11),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let spec = sample_body();
+    let fresh_hash = compute_spec_hash(&spec);
+    let stale_hash = compute_spec_hash(&spec.replace("tracker writes", "only tracker reads"));
+    for (issue, hash) in [(12, &fresh_hash), (13, &stale_hash)] {
+        let body = format!(
+            "{spec}\n## Foreman\n~~~yaml\nlane:\n  base: \"abcdef1234567890abcdef1234567890abcdef12\"\n  refreshed_at: 2027-01-15T00:00:00Z\n  touches: [src/{issue}.rs]\n  spec_hash: {hash}\n~~~\n"
+        );
+        seed_issue(
+            &core,
+            Some(&writer),
+            (repo, issue),
+            ("Task", &["area: core", "priority: p1", "spec: ready"]),
+            &body,
+        )
+        .await;
+        let result = handle_hold(
+            &core,
+            HoldParams {
+                repo: repo.into(),
+                issue,
+                until: 11,
+                reason: "wait for schema".into(),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, HoldStatus::Held);
+        let stored = core.store.get_issue(repo, issue).await.unwrap().unwrap();
+        let recorded = valid_foreman_block(&stored.body)
+            .unwrap()
+            .lane
+            .unwrap()
+            .spec_hash
+            .unwrap();
+        let expected = if issue == 12 {
+            compute_spec_hash(&stored.body)
+        } else {
+            stale_hash.clone()
+        };
+        assert_eq!(recorded, expected);
+    }
+
+    let mut blocker = core.store.get_issue(repo, 11).await.unwrap().unwrap();
+    blocker.state = "closed".into();
+    core.store.upsert_issue(blocker).await.unwrap();
+    let plan = core.plan_repo(repo, None, None).await.unwrap().plan;
+    assert!(plan.ready.iter().any(|issue| issue.number == 12));
+    assert!(plan.refinable.iter().any(|issue| issue.number == 13));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(100));
+    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    seed_repo(&core, "acme/other", Some(BASE_CONFIG_YAML)).await;
+
+    let q_body = format!(
+        "{}\n### Decision needed, 2026-12-12 (Q1; coordinator)\nPick A or B?\n",
+        sample_body()
+    );
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 10),
+        ("Task", &["area: core", "priority: p1", "needs: decision"]),
+        &q_body,
+    )
+    .await;
+    let rev = sha256_hex(q_body.as_bytes());
+
+    let denied = handle_decide(
+        &core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            question: "Q1".into(),
+            summary: "Use A".into(),
+            body: "Option A is simpler.".into(),
+            basis: AuthorityBasis::Action {
+                action: AuthorityAction::ImplementationChoice,
+            },
+            reland: None,
+            expect_revision: Some(rev.clone()),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status, DecideStatus::Refused);
+    assert_eq!(writer.write_count(), 0);
+
+    grant(
+        &core,
+        "acme/app",
+        "g-impl",
+        vec![AuthorityAction::ImplementationChoice],
+        None,
+    )
+    .await;
+    let allowed = handle_decide(
+        &core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            question: "Q1".into(),
+            summary: "Use A".into(),
+            body: "Option A is simpler.".into(),
+            basis: AuthorityBasis::Action {
+                action: AuthorityAction::ImplementationChoice,
+            },
+            reland: None,
+            expect_revision: Some(rev),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(allowed.status, DecideStatus::Answered);
+    assert_eq!(allowed.steps.body, DecideBodyStep::Written);
+    assert_eq!(allowed.steps.gate, DecideGateStep::Removed);
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 11),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    writer.clear();
+    for (dry_run, expected) in [
+        (true, HoldStatus::Held),
+        (false, HoldStatus::Held),
+        (false, HoldStatus::AlreadyHeld),
+    ] {
+        let hold = handle_hold(
+            &core,
+            HoldParams {
+                repo: "acme/app".into(),
+                issue: 10,
+                until: 11,
+                reason: "wait for schema".into(),
+                dry_run,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hold.status, expected);
+        if dry_run {
+            assert!(writer.calls().is_empty());
+        }
+    }
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 12),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let _lane12 = seed_lane(
+        &core,
+        ("acme/app", 12),
+        LaneState::Running,
+        1_799_999_000,
+        None,
+    )
+    .await;
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 20,
+            issue: 12,
+            draft: true,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+
+    let not_ready = handle_pr_ready(
+        &core,
+        PrReadyParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_ready.action, PrReadyAction::Refused);
+
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 20,
+            issue: 12,
+            draft: true,
+            checks_json: r#"[{"name":"Pair review","conclusion":"success"}]"#,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    let ready = handle_pr_ready(
+        &core,
+        PrReadyParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ready.action, PrReadyAction::Ready);
+
+    let rearm = handle_rearm(
+        &core,
+        RearmParams {
+            repo: "acme/app".into(),
+            pr: Some(20),
+            environment_resolved: false,
+            performance_measured: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rearm.exit_code, EXIT_OK);
+    assert_eq!(rearm.results[0].action, RearmAction::Armed);
+
+    let _lane11 = seed_lane(
+        &core,
+        ("acme/app", 11),
+        LaneState::Running,
+        1_799_998_000,
+        None,
+    )
+    .await;
+    let disarm = handle_disarm(
+        &core,
+        DisarmParams {
+            repo: "acme/app".into(),
+            pr: Some(20),
+            late_conflict: Some(11),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(disarm.results[0].action, DisarmAction::Disarmed);
+
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 21,
+            issue: 10,
+            auto_merge: true,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    grant(
+        &core,
+        "acme/app",
+        "g-pr",
+        vec![AuthorityAction::PrClosure],
+        None,
+    )
+    .await;
+    let pr_closed = handle_pr_close(
+        &core,
+        PrCloseParams {
+            repo: "acme/app".into(),
+            pr: 21,
+            basis: AuthorityBasis::Action {
+                action: AuthorityAction::PrClosure,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pr_closed.action, PrCloseAction::Closed);
+    assert!(pr_closed.disarmed);
+    assert!(pr_closed.decision_heading.is_some());
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 13),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let lane13 = seed_lane(
+        &core,
+        ("acme/app", 13),
+        LaneState::Running,
+        1_799_999_500,
+        None,
+    )
+    .await;
+    for (basis, expected) in [
+        (
+            AuthorityBasis::Action {
+                action: AuthorityAction::RecoveryFollowup,
+            },
+            RetireAction::Refused,
+        ),
+        (AuthorityBasis::Founder, RetireAction::Retired),
+    ] {
+        let retirement = handle_retire(
+            &core,
+            None,
+            RetireParams {
+                repo: "acme/app".into(),
+                issue: 13,
+                basis,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retirement.action, expected);
+        if expected == RetireAction::Retired {
+            assert!(retirement.stopped_active_lane);
+            assert_eq!(
+                core.store.get_lane(&lane13).await.unwrap().unwrap().state,
+                LaneState::Retired
+            );
+        }
+    }
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 14),
+        ("Feature", &["area: ui", "priority: p1", "spec: draft"]),
+        &sample_body(),
+    )
+    .await;
+    let d_rep = handle_design(
+        &core,
+        DesignParams {
+            repo: "acme/app".into(),
+            product: 14,
+            mode: DesignMode::Report,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(d_rep.configured);
+    assert_eq!(d_rep.eligibility, DesignEligibility::Eligible);
+    assert_eq!(d_rep.action, DesignAction::Reported);
+
+    let d_file = handle_design(
+        &core,
+        DesignParams {
+            repo: "acme/app".into(),
+            product: 14,
+            mode: DesignMode::File { basis: None },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(d_file.action, DesignAction::Created);
+    assert!(
+        d_file
+            .design_issues
+            .iter()
+            .any(|d| d.blocks_product && d.trusted)
+    );
+
+    let intake_denied = handle_issue_intake(
+        &core,
+        IssueIntakeParams {
+            repo: "acme/app".into(),
+            subject: 14,
+            destination: "acme/other".into(),
+            key: "dep-api".into(),
+            action: AuthorityAction::OrganizationIssueIntake,
+            target: IssueIntakeTarget::Create {
+                title: "Expose API".into(),
+                body: sample_body(),
+                issue_type: Some("Task".into()),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: None,
+                tracker: TrackerKind::Managed,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake_denied.action, IssueIntakeAction::Refused);
+    assert_eq!(intake_denied.exit_code, EXIT_FINDINGS);
+
+    grant(
+        &core,
+        "acme/app",
+        "g-intake",
+        vec![AuthorityAction::OrganizationIssueIntake],
+        Some("acme"),
+    )
+    .await;
+    let intake_ok = handle_issue_intake(
+        &core,
+        IssueIntakeParams {
+            repo: "acme/app".into(),
+            subject: 14,
+            destination: "acme/other".into(),
+            key: "dep-api".into(),
+            action: AuthorityAction::OrganizationIssueIntake,
+            target: IssueIntakeTarget::Create {
+                title: "Expose API".into(),
+                body: sample_body(),
+                issue_type: Some("Task".into()),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: None,
+                tracker: TrackerKind::Managed,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake_ok.action, IssueIntakeAction::Completed);
+    assert!(intake_ok.link_confirmed);
+    assert_eq!(intake_ok.exit_code, EXIT_OK);
+    let created_dest = intake_ok.issue.unwrap();
+
+    let intake_again = handle_issue_intake(
+        &core,
+        IssueIntakeParams {
+            repo: "acme/app".into(),
+            subject: 14,
+            destination: "acme/other".into(),
+            key: "dep-api".into(),
+            action: AuthorityAction::OrganizationIssueIntake,
+            target: IssueIntakeTarget::Existing {
+                existing: created_dest,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake_again.action, IssueIntakeAction::AlreadyLinked);
+    assert!(intake_again.link_confirmed);
+    assert_eq!(intake_again.exit_code, EXIT_OK);
+}
+
+#[tokio::test]
+async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_persistence() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(300));
+    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+
+    let orig_body = format!(
+        "{}\n### Decision needed, 2026-12-12 (Q1; coordinator)\nPick X or Y?\n",
+        sample_body()
+    );
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 1),
+        ("Task", &["area: core", "priority: p1", "needs: decision"]),
+        &orig_body,
+    )
+    .await;
+    let stale_rev = sha256_hex(orig_body.as_bytes());
+
+    let newer_body = format!("{orig_body}\nExternal human edit.\n");
+    let labels = vec![
+        "area: core".into(),
+        "priority: p1".into(),
+        "needs: decision".into(),
+    ];
+    let issue = MockIssue::new("Issue #1", &newer_body, Some("Task"), Some("v1"), labels);
+    writer.seed_issue("acme/app", 1, issue);
+    let live_conflict = handle_decide(
+        &core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue: 1,
+            question: "Q1".into(),
+            summary: "Pick X".into(),
+            body: "X is safer.".into(),
+            basis: AuthorityBasis::Founder,
+            reland: None,
+            expect_revision: Some(stale_rev),
+            dry_run: false,
+        },
+    )
+    .await;
+    assert!(matches!(live_conflict, Err(ForemandError::Conflict(_))));
+
+    let live_rev = sha256_hex(newer_body.as_bytes());
+    writer.override_response(Arc::new(|state, _, call| {
+        if matches!(call, RecordedCall::Rest { method: WriteMethod::Patch, path, body: Some(body) }
+            if path == "/repos/acme/app/issues/1" && body["body"].is_string())
+        {
+            state.issues.get_mut("I_acme/app#1").unwrap().node["body"] =
+                json!("overwritten externally");
+            return Some(Ok(json!({ "number": 1 })));
+        }
+        None
+    }));
+    let concurrent = handle_decide(
+        &core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue: 1,
+            question: "Q1".into(),
+            summary: "Pick X".into(),
+            body: "X is safer.".into(),
+            basis: AuthorityBasis::Founder,
+            reland: None,
+            expect_revision: Some(live_rev),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(concurrent.status, DecideStatus::Failed);
+    assert_eq!(concurrent.steps.body, DecideBodyStep::Failed);
+    assert!(!writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::Rest {
+            method: WriteMethod::Delete,
+            ..
+        }
+    )));
+    writer.clear_faults();
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 2),
+        ("Task", &["area: core", "priority: p1", "needs: decision"]),
+        &orig_body,
+    )
+    .await;
+    writer.fail_rest(WriteMethod::Delete, "/labels/");
+    let partial = handle_decide(
+        &core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            question: "Q1".into(),
+            summary: "Pick X".into(),
+            body: "X is safer.".into(),
+            basis: AuthorityBasis::Founder,
+            reland: None,
+            expect_revision: Some(sha256_hex(orig_body.as_bytes())),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial.status, DecideStatus::Partial);
+    assert_eq!(partial.steps.body, DecideBodyStep::Written);
+    assert_eq!(partial.steps.gate, DecideGateStep::Failed);
+    assert!(
+        core.store
+            .get_issue("acme/app", 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .body
+            .contains("Pick X")
+    );
+    writer.clear_faults();
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 3),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 4),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    writer.fail_rest(WriteMethod::Patch, "/issues/3");
+    let hold_partial = handle_hold(
+        &core,
+        HoldParams {
+            repo: "acme/app".into(),
+            issue: 3,
+            until: 4,
+            reason: "wait for 4".into(),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(hold_partial.status, HoldStatus::Partial);
+    assert_eq!(hold_partial.steps.link, HoldLinkStep::Added);
+    assert_eq!(hold_partial.steps.body, HoldBodyStep::Failed);
+    assert!(
+        core.store
+            .list_issue_relations("acme/app", Some(IssueRelationKind::BlockedBy))
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.parent_or_blocked == 3 && r.child_or_blocker == 4)
+    );
+    writer.clear_faults();
+
+    writer.override_response(Arc::new(|_, _, call| {
+        matches!(call, RecordedCall::GraphqlMutation { query, .. } if query.contains("addBlockedBy"))
+            .then(|| Ok(json!({ "addBlockedBy": { "issue": { "id": null } } })))
+    }));
+    let null_id_res = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 4,
+                body: None,
+                expect_revision: None,
+                incident: None,
+                add_label: None,
+                remove_label: None,
+                set_labels: vec![],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: Some(BlockerRef {
+                    number: 3,
+                    repo: None,
+                }),
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(null_id_res.action, IssueWriteAction::Failed);
+    writer.clear_faults();
+
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 40,
+            issue: 4,
+            auto_merge: true,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    grant(
+        &core,
+        "acme/app",
+        "g-pr-fail",
+        vec![AuthorityAction::PrClosure],
+        None,
+    )
+    .await;
+    writer.fail_rest(WriteMethod::Patch, "/pulls/40");
+    let pr_fail = handle_pr_close(
+        &core,
+        PrCloseParams {
+            repo: "acme/app".into(),
+            pr: 40,
+            basis: AuthorityBasis::Action {
+                action: AuthorityAction::PrClosure,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pr_fail.action, PrCloseAction::Failed);
+    assert!(pr_fail.disarmed);
+    assert!(
+        !core
+            .store
+            .get_pull("acme/app", 40)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_merge
+    );
+    writer.clear_faults();
+}
+
+#[tokio::test]
+async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_intake_edge_cases() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_800_000_000));
+    let writer = Arc::new(MockTrackerClient::new(400));
+    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    seed_repo(&core, "acme/other", Some(BASE_CONFIG_YAML)).await;
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 1),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let deleted_dw =
+        sample_body().replace("- [ ] Works end-to-end across live tracker writes.\n", "");
+    for (receipt, reason) in [
+        (
+            "Authority: founder in session",
+            "scope-amendment-missing-receipt",
+        ),
+        (
+            "Authority: revision unknown",
+            "scope-amendment-malformed-receipt",
+        ),
+    ] {
+        let after = format!(
+            "{deleted_dw}\n### Decision, 2026-12-12 (founder; D1): narrow\n\nDeferred \"Works end-to-end across live tracker writes.\" out of scope.\n\n{receipt}\n"
+        );
+        writer.clear();
+        let refusal = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: "acme/app".into(),
+                dry_run: false,
+                op: IssueWriteOp::Edit {
+                    issue: 1,
+                    body: Some(after),
+                    expect_revision: None,
+                    incident: None,
+                    add_label: None,
+                    remove_label: None,
+                    set_labels: vec![],
+                    issue_type: None,
+                    milestone: None,
+                    add_blocked_by: None,
+                    remove_blocked_by: None,
+                    add_sub_issue: None,
+                    parent: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal.action, IssueWriteAction::Refused);
+        assert!(
+            refusal.reasons.iter().any(|r| r.starts_with(reason)),
+            "{receipt}"
+        );
+        assert_eq!(writer.write_count(), 0);
+    }
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 2),
+        (
+            "Task",
+            &["area: core", "priority: p1", "spec: custom/slash"],
+        ),
+        &sample_body(),
+    )
+    .await;
+    writer.clear();
+    let slash_res = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 2,
+                body: None,
+                expect_revision: None,
+                incident: None,
+                add_label: None,
+                remove_label: None,
+                set_labels: vec!["spec: draft".into()],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: None,
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(slash_res.action, IssueWriteAction::Edited);
+    assert!(writer.calls().iter().any(|c| matches!(
+        c,
+        RecordedCall::Rest { method: WriteMethod::Put, path, .. }
+        if path == "/repos/acme/app/issues/2/labels"
+    )));
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 3),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let prereq_resumed = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Create {
+                basis: FilingBasis::Blocking,
+                title: "Issue #3".into(),
+                issue_type: "Task".into(),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: Some("v1".into()),
+                linkage: IssueLinkage::PrerequisiteOf {
+                    issue: 1,
+                    reason: "must land first".into(),
+                },
+                parent: None,
+                body: sample_body(),
+                incident: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(prereq_resumed.action, IssueWriteAction::Created);
+    assert_eq!(prereq_resumed.issue, Some(3));
+    assert_eq!(prereq_resumed.hold.unwrap().status, HoldStatus::Held);
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 20),
+        ("Feature", &["area: ui", "priority: p1", "spec: ready"]),
+        &sample_body(),
+    )
+    .await;
+    let design_body = "## Goal\nDesign #20.\n\n## Foreman\n\n```yaml\ndesign:\n  for: 20\nlane:\n  base: abcdef1\n  refreshed_at: '2026-12-12T00:00:00Z'\n  touches: ['docs/']\n  reads: []\n  resources: []\n  run_surface: none\n```\n";
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 21),
+        ("Task", &["area: ui", "priority: p1", "spec: ready"]),
+        design_body,
+    )
+    .await;
+    core.store
+        .upsert_issue_relation(
+            "acme/app",
+            IssueRelation {
+                parent_or_blocked: 20,
+                child_or_blocker: 21,
+                kind: IssueRelationKind::BlockedBy,
+            },
+        )
+        .await
+        .unwrap();
+    let _lane20 = seed_lane(
+        &core,
+        ("acme/app", 20),
+        LaneState::Running,
+        1_799_999_000,
+        None,
+    )
+    .await;
+    seed_pull(
+        &core,
+        Some(&writer),
+        "acme/app",
+        PullSeed {
+            number: 60,
+            issue: 20,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    let rearm_design = handle_rearm(
+        &core,
+        RearmParams {
+            repo: "acme/app".into(),
+            pr: Some(60),
+            environment_resolved: false,
+            performance_measured: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rearm_design.exit_code, EXIT_FINDINGS);
+    assert_eq!(rearm_design.results[0].action, RearmAction::Refused);
+    assert!(rearm_design.results[0].reason.contains("design_pending"));
+
+    for (issue, number) in [(22, 61), (23, 62)] {
+        seed_issue(
+            &core,
+            Some(&writer),
+            ("acme/app", issue),
+            ("Task", &["area: core", "priority: p1"]),
+            &sample_body(),
+        )
+        .await;
+        let _ = seed_lane(
+            &core,
+            ("acme/app", issue),
+            LaneState::Running,
+            1_799_999_000,
+            None,
+        )
+        .await;
+        seed_pull(
+            &core,
+            Some(&writer),
+            "acme/app",
+            PullSeed {
+                issue,
+                number,
+                ..PullSeed::default()
+            },
+        )
+        .await;
+    }
+    writer.fail_when(|call| matches!(call, RecordedCall::GraphqlMutation { query, variables }
+        if query.contains("enablePullRequestAutoMerge") && variables["pullRequestId"] == "PR_acme/app#61"));
+    let sweep_rearm = handle_rearm(
+        &core,
+        RearmParams {
+            repo: "acme/app".into(),
+            pr: None,
+            environment_resolved: false,
+            performance_measured: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep_rearm.exit_code, EXIT_USAGE_OR_ERROR);
+    assert!(
+        sweep_rearm
+            .results
+            .iter()
+            .any(|e| e.pr == 61 && e.action == RearmAction::Refused)
+    );
+    assert!(
+        sweep_rearm
+            .results
+            .iter()
+            .any(|e| e.pr == 62 && e.action == RearmAction::Armed)
+    );
+    writer.clear_faults();
+
+    for (issue, number) in [(24, 63), (25, 64)] {
+        seed_issue(
+            &core,
+            Some(&writer),
+            ("acme/app", issue),
+            ("Task", &["area: core", "priority: p1", "needs: approval"]),
+            &sample_body(),
+        )
+        .await;
+        seed_pull(
+            &core,
+            Some(&writer),
+            "acme/app",
+            PullSeed {
+                issue,
+                number,
+                auto_merge: true,
+                ..PullSeed::default()
+            },
+        )
+        .await;
+    }
+    writer.fail_when(|call| matches!(call, RecordedCall::GraphqlMutation { query, variables }
+        if query.contains("disablePullRequestAutoMerge") && variables["pullRequestId"] == "PR_acme/app#63"));
+    let sweep_disarm = handle_disarm(
+        &core,
+        DisarmParams {
+            repo: "acme/app".into(),
+            pr: None,
+            late_conflict: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep_disarm.exit_code, EXIT_USAGE_OR_ERROR);
+    assert!(
+        sweep_disarm
+            .results
+            .iter()
+            .any(|e| e.pr == 63 && e.action == DisarmAction::Refused)
+    );
+    assert!(
+        sweep_disarm
+            .results
+            .iter()
+            .any(|e| e.pr == 64 && e.action == DisarmAction::Disarmed)
+    );
+    writer.clear_faults();
+
+    let bad_design_action = handle_design(
+        &core,
+        DesignParams {
+            repo: "acme/app".into(),
+            product: 1,
+            mode: DesignMode::File {
+                basis: Some(AuthorityBasis::Action {
+                    action: AuthorityAction::ImplementationChoice,
+                }),
+            },
+            dry_run: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        bad_design_action,
+        Err(ForemandError::InvalidParams(_))
+    ));
+
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 30),
+        ("Task", &["area: core", "priority: p1"]),
+        &sample_body(),
+    )
+    .await;
+    let live_pid_attempt = Uuid::new_v4().to_string();
+    core.store
+        .insert_lane(LaneRecord {
+            attempt_id: live_pid_attempt.clone(),
+            repo: "acme/app".into(),
+            issue: 30,
+            attempt_num: 1,
+            state: LaneState::Running,
+            route: "default".into(),
+            account: LaneAccount::Primary,
+            skill: None,
+            role_selection: None,
+            pid: Some(42424),
+            start_time_ns: Some(12345),
+            thread_id: None,
+            workspace_path: None,
+            port_base: None,
+            capability_id: None,
+            pr_number: None,
+            exit_cause: None,
+            started_at: 1_799_999_000,
+            ended_at: None,
+            retirement: None,
+            spawn_attempted: true,
+        })
+        .await
+        .unwrap();
+    let fail_closed_retire = handle_retire(
+        &core,
+        None,
+        RetireParams {
+            repo: "acme/app".into(),
+            issue: 30,
+            basis: AuthorityBasis::Founder,
+            dry_run: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        fail_closed_retire,
+        Err(ForemandError::NotImplemented { .. })
+    ));
+
+    struct RecordingRuntime {
+        ports: PortAllocator,
+        stopped_pids: Mutex<Vec<u32>>,
+    }
+    impl RecordingRuntime {
+        fn new() -> Self {
+            Self {
+                ports: PortAllocator::new(PortPoolConfig {
+                    base_port: 55_000,
+                    stride: 16,
+                    max_slots: 4,
+                })
+                .unwrap(),
+                stopped_pids: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl LaneRuntime for RecordingRuntime {
+        fn spawn(&self, _spec: SpawnSpec) -> BoxFuture<'_, Result<SpawnedLane, RuntimeError>> {
+            Box::pin(async { Err(RuntimeError::ProcessNotFound { pid: 0 }) })
+        }
+        fn stop(
+            &self,
+            id: ProcessIdentity,
+            _act: StopAction,
+        ) -> BoxFuture<'_, Result<LaneExitOutcome, RuntimeError>> {
+            Box::pin(async move {
+                self.stopped_pids.lock().unwrap().push(id.pid);
+                Ok(LaneExitOutcome::Unknown)
+            })
+        }
+        fn watch_existing(
+            &self,
+            id: ProcessIdentity,
+        ) -> BoxFuture<'_, Result<tokio::sync::oneshot::Receiver<LaneExitOutcome>, RuntimeError>>
+        {
+            Box::pin(async move { Err(RuntimeError::ProcessNotFound { pid: id.pid }) })
+        }
+        fn register_signal_authority(
+            &self,
+            _id: ProcessIdentity,
+            _auth: SignalAuthority,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn port_allocator(&self) -> &PortAllocator {
+            &self.ports
+        }
+    }
+    let rt = Arc::new(RecordingRuntime::new());
+    let lc = Arc::new(
+        LaneLifecycle::new(
+            Arc::clone(&core),
+            Arc::clone(&rt) as Arc<dyn LaneRuntime>,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let retired_via_lc = handle_retire(
+        &core,
+        Some(&lc),
+        RetireParams {
+            repo: "acme/app".into(),
+            issue: 30,
+            basis: AuthorityBasis::Founder,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(retired_via_lc.action, RetireAction::Retired);
+    assert!(retired_via_lc.stopped_active_lane);
+    assert!(rt.stopped_pids.lock().unwrap().contains(&42424));
+    assert_eq!(
+        core.store
+            .get_lane(&live_pid_attempt)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        LaneState::Retired
+    );
+
+    grant(
+        &core,
+        "acme/app",
+        "g-intake-edge",
+        vec![AuthorityAction::OrganizationIssueIntake],
+        Some("acme"),
+    )
+    .await;
+    core.store
+        .upsert_issue(IssueRecord {
+            repo: "acme/app".into(),
+            number: 31,
+            state: "closed".into(),
+            title: "Closed source".into(),
+            body: sample_body(),
+            labels: vec!["area: core".into()],
+            milestone: None,
+            issue_type: Some("Task".into()),
+            foreman_block_json: None,
+            updated_at: clock.now_unix(),
+        })
+        .await
+        .unwrap();
+    for (subject, key, title, issue_type) in [
+        (31, "closed-src", "Should refuse", Some("Task".into())),
+        (1, "no-type", "Missing type", None),
+    ] {
+        let refusal = handle_issue_intake(
+            &core,
+            IssueIntakeParams {
+                repo: "acme/app".into(),
+                subject,
+                destination: "acme/other".into(),
+                key: key.into(),
+                action: AuthorityAction::OrganizationIssueIntake,
+                target: IssueIntakeTarget::Create {
+                    title: title.into(),
+                    body: sample_body(),
+                    issue_type,
+                    labels: vec!["area: core".into(), "priority: p1".into()],
+                    milestone: None,
+                    tracker: TrackerKind::Managed,
+                },
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal.action, IssueIntakeAction::Refused, "{key}");
+        assert_eq!(refusal.exit_code, EXIT_FINDINGS, "{key}");
+    }
+
+    writer.fail_when(|call| {
+        matches!(call, RecordedCall::GraphqlMutation { query, .. }
+        if query.contains("addBlockedBy"))
+    });
+    let intake_partial = handle_issue_intake(
+        &core,
+        IssueIntakeParams {
+            repo: "acme/app".into(),
+            subject: 1,
+            destination: "acme/other".into(),
+            key: "partial-link".into(),
+            action: AuthorityAction::OrganizationIssueIntake,
+            target: IssueIntakeTarget::Create {
+                title: "Created before link fails".into(),
+                body: sample_body(),
+                issue_type: Some("Task".into()),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: None,
+                tracker: TrackerKind::Managed,
+            },
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(intake_partial.action, IssueIntakeAction::Partial);
+    assert_eq!(intake_partial.exit_code, EXIT_USAGE_OR_ERROR);
+    assert_eq!(intake_partial.issue, Some(400));
+    assert!(intake_partial.url.is_some());
+    assert_eq!(intake_partial.creation, Some(IssueIntakeCreation::Created));
+    assert!(!intake_partial.link_confirmed);
+    writer.clear_faults();
+}

@@ -1,0 +1,25 @@
+[package]
+name = "foreman-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+jsonschema.workspace = true
+regex.workspace = true
+globset.workspace = true
+chrono.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+foreman-host-config.workspace = true

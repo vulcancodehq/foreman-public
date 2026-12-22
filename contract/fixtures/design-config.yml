@@ -1,0 +1,41 @@
+description: Design policy and native product dependency requirements
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  design: {seed_export: qa/seed.json}
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+    - number: 2
+      labels: ["area: app", "priority: p2", "spec: draft"]
+      body: |
+        ## Goal
+        Design the product screen.
+        ## Done when
+        - [ ] The reference is approved.
+        ## Out of scope
+        Implementation.
+        ## Choices made
+        Use the design directory.
+        ## Foreman
+        ```yaml
+        design: {for: 3}
+        ```
+    - number: 3
+      labels: ["area: app", "priority: p2", "spec: draft"]
+      body: |
+        ## Goal
+        Implement the product screen.
+        ## Done when
+        - [ ] The screen follows the design.
+        ## Out of scope
+        Other screens.
+        ## Choices made
+        Use the approved reference.
+expect:
+  - { rule: design-visual-qa-missing, subject: repo }
+  - { rule: design-issue-unblocking, subject: "#2" }

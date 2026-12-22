@@ -1,0 +1,146 @@
+description: Synthetic endpoint root and statement support with durable budgets
+  and production confirmation.
+config: |
+  contract: 2
+  areas:
+    - app
+  merge:
+    required_checks:
+      - check
+  control_issue: 1
+  verification:
+    production_environments:
+      - production
+  performance:
+    workloads:
+      - id: orders-list-endpoint
+        boundary: endpoint
+        measure: &a1
+          - node
+          - scripts/perf.ts
+          - measure
+        input_classes: &a2
+          - broad-filter
+        budgets:
+          broad-filter:
+            metric: response_time
+            unit: s
+            statistic: max
+            ceiling: 0.5
+            samples: 3
+            warmup: 1
+            load: normal
+      - id: orders-list-statement
+        boundary: statement
+        measure: *a1
+        input_classes: *a2
+        budgets:
+          broad-filter:
+            metric: execution_time
+            unit: s
+            statistic: max
+            ceiling: 0.4
+            samples: 3
+            warmup: 1
+            load: normal
+        adapter: postgresql
+        capture:
+          - node
+          - scripts/perf.ts
+          - capture
+        metric_source: operator-probe
+        invalid_run_policy: inconclusive
+        limits:
+          seconds: 30
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+    - number: 2
+      title: Synthetic performance work
+      type: Bug
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "spec: ready"
+      body: >
+        ## Goal
+
+        Make orders faster with equal results.
+
+
+        ## Done when
+
+        - [ ] Orders meet the declared budget.
+
+
+        ## Out of scope
+
+        Other endpoints.
+
+
+        ## Choices made
+
+        - Refinement path: bug.
+
+        - Evidence plan (performance): orders-page; route: indexed read;
+        results: unchanged; same orders.
+
+        - Evidence plan (performance): orders-read; route: indexed read;
+        results: unchanged; same rows.
+
+        - Evidence plan (refactor): characterize the selected rows.
+
+
+        ## Foreman
+
+        ```yaml
+
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-12-03T00:00:00Z
+          touches:
+            - app/orders.ts
+          reads: []
+          resources: []
+          run_surface: none
+          performance:
+            - id: orders-page
+              workload: orders-list-endpoint
+              input_class: broad-filter
+              purpose: regression
+              baseline:
+                value: 4.2
+                bound: exact
+                environment: production
+                at: 2026-12-01
+                source: operator-probe
+              environment: production
+              pre_arm: staged
+              staged:
+                reason: production-only-boundary
+                grant: ship-orders
+              confirm:
+                activation: deployed-revision
+                source: operator-probe
+                window_days: 3
+                owner: coordinator
+                on_fail: fix-forward
+                gates:
+                  - 9
+            - id: orders-read
+              workload: orders-list-statement
+              input_class: broad-filter
+              purpose: regression
+              supports: orders-page
+              baseline:
+                value: 30
+                bound: at-least
+                environment: production
+                at: 2026-12-01
+                source: same-workload
+              environment: production
+              pre_arm: measured
+              improvement: 2
+        ```
+expect: []

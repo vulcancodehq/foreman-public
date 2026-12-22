@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:confirmation-result:1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "ticket": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+      "maxLength": 200
+    },
+    "root": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "obligation": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+      "maxLength": 200
+    },
+    "verdict": {
+      "enum": ["passed", "failed", "inconclusive", "blocked"]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+        "maxLength": 200
+      }
+    },
+    "accepted_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "statistic": {
+          "enum": ["max", "median", "p95"]
+        },
+        "ceiling": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "warmup": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "load": {
+          "enum": ["quiet", "normal"]
+        }
+      },
+      "required": ["statistic", "ceiling", "unit", "samples", "warmup", "load"]
+    },
+    "observed": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "low": {
+              "type": "number",
+              "minimum": 0
+            },
+            "high": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ok": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "censored": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "invalid": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["low", "high", "ok", "censored", "invalid"]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "deployed": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "to": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["from", "to"]
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "imported_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "version",
+    "ticket",
+    "root",
+    "obligation",
+    "verdict",
+    "reasons",
+    "accepted_budget",
+    "observed",
+    "deployed",
+    "window",
+    "issued_at",
+    "imported_at"
+  ]
+}

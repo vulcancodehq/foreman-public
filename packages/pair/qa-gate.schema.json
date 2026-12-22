@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pair:qa-gate:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "dry_run",
+    "repo",
+    "pr",
+    "head_sha",
+    "conclusion",
+    "action",
+    "reasons"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head_sha": {
+      "type": ["string", "null"],
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "conclusion": {
+      "enum": ["success", "failure", "in_progress", "action_required", null]
+    },
+    "action": {
+      "enum": ["published", "unchanged", "updated", "previewed", "refused"]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "refused"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "head_sha": {
+            "type": "null"
+          },
+          "conclusion": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "head_sha": {
+            "type": "string"
+          },
+          "conclusion": {
+            "enum": ["success", "failure", "in_progress", "action_required"]
+          }
+        }
+      }
+    }
+  ]
+}

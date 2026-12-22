@@ -1,0 +1,88 @@
+# Testing
+
+[AGENTS.md](../AGENTS.md#tests) defines the critical paths and testing rules. Use those paths when refining Done-when items and reviewing a change. A Done-when item describes observable behaviour; it does not require a separate test. The existing suite may already cover it.
+
+## Choose the behaviour and boundary
+
+A critical-path change adds or extends a test that fails without the change; a fix reproduces the reported failure. Outside those paths, test logic that is easy to get wrong. Cheap unit tests of tricky pure logic remain welcome anywhere. Docs, skills, prompts, templates, help text and configuration do not get new tests just to pin their contents.
+
+Start with a pure function over a synthetic `Snapshot` or plain data. Give it inputs that distinguish the intended behaviour from a plausible mistake, and assert the returned state, finding or plan. Do not export a private helper solely to test it. If the behaviour belongs to a command, call its `run` function in process. Reserve a CLI process for exit status and stdout/stderr wiring, with one process per mechanism rather than per input variant.
+
+For example, [the tracker operation tests](../crates/foremand/tests/integration/tracker_ops.rs) exercise `foremand`'s RPC handlers with [`foremand::test_support::MockTrackerClient`](../crates/foremand/src/test_support/mod.rs). Reuse that shape:
+
+1. Build synthetic issue, config and response data for the behaviour.
+2. Supply the command's existing dependency object with fake reads and writes; never call the live repository. Use a temporary state directory when the command stores local state, and register cleanup even if an assertion fails.
+3. Await `run` with the actual CLI argument array. Capture console output only when output is part of the behaviour, restoring it in cleanup.
+4. Assert the exit status and resulting state or write arguments. Assert call order or counts only when they define the behaviour, such as read-before-write, one write or no retry.
+
+Commands have different injection seams. Read the adjacent tests and the command's dependency type rather than inventing a common test-only API. Tests never touch the network or write to another repository.
+
+## Assert behaviour, not prose
+
+A sentence check over a skill, prompt, reference, template or document fails when wording improves without detecting whether the system obeys the rule. A rule's enforcer is an observable CLI field, refusal or lint rule. Matching the rule's wording is not an enforcer.
+
+Keep mechanical consistency checks: commands, flags, events, JSON fields and parsed markers named by prose must exist, and links must resolve. [The documentation checks](../test/docs.test.ts) already cover links and the documentation index. Extend [the prose consistency checks](../test/prose-consistency.test.ts) for named schema fields and parsed markers. Extend the relevant consistency check when necessary rather than adding a regex test for each paragraph. Human-readable wording may be asserted only when `docs/` documents it as behaviour.
+
+## Inject time and coordination
+
+Fixed sleeps and wall-clock polling make tests depend on machine load. Pass an injected `now` to the existing seam and derive all dates from it. Advance that clock to exercise expiry or ordering; never compare a fixed fixture date with the real date. Replace waits with an injected sleep or an explicit gate.
+
+[`Clock` and `Sleeper`](../crates/foreman-github/src/clock.rs) supply clock and sleep overrides for GitHub transport calls in [crates/foreman-github](../crates/foreman-github/src/lib.rs) so rate-limit and retry tests exercise reset hints without real sleeps. In Node-based tooling tests, inject a fake `Command` or clock parameter rather than calling live tools or waiting on wall-clock timers.
+
+For ordering, use `Promise.withResolvers` gates instead of hoping a task starts during a sleep:
+
+```ts
+const entered = Promise.withResolvers<void>();
+const release = Promise.withResolvers<void>();
+const pending = operation(async () => {
+  entered.resolve();
+  await release.promise;
+});
+await entered.promise;
+try {
+  assertIntermediateState();
+} finally {
+  release.resolve();
+  await pending;
+}
+```
+
+`operation` and `assertIntermediateState` stand for the existing operation and the assertion at its injected boundary. Release the gate in cleanup so an assertion failure cannot leave work pending.
+
+Tests run on macOS and Linux. Do not assume a particular pid is dead or free, that the test user is not root, or that a process has a particular name. When process identity is the behaviour, own the child or inject identity evidence through the existing seam.
+
+## Extend the nearest table
+
+Add a row to the nearest table-driven test before adding a new `test()`. One behaviour gets one test; variants belong in rows. Name a regression for the behaviour it protects and put it beside that behaviour's tests.
+
+A table can contain input, expected output and a descriptive case name. Loop over its rows, call the public function and include the case name in assertion messages. A new variant should add data, not a second copy of setup and assertions. Keep separate behaviours separate when combining them would hide what failed.
+
+## Use processes and serial execution deliberately
+
+Use real child processes, signals, pipes or lock files only when their interaction is the behaviour under test. Put those test files in [test/support/serial-files.json](../test/support/serial-files.json). A planner branch or argument-validation case belongs in process even when the command can also launch a child.
+
+A crate with more than one Rust integration suite links them into one test executable: `tests/integration/main.rs` declares each suite as a module. Add a suite there rather than as another `tests/*.rs` file, which links a separate executable, and run it alone with `cargo test -p <crate> --test integration <suite>::`. The filter matches substrings, so no other suite name in the crate may end with `<suite>`. Suites share one process, so a Rust integration test must not change process-wide state such as environment variables, the current directory or the umask.
+
+A new shared test should finish well under a second. If it cannot, explain why in the PR body. Prefer one process-boundary test for a mechanism plus fast data-driven coverage of its decisions. See [development](development.md#continuous-integration) for how the shared and serial groups run.
+
+## Formal verification
+
+`pnpm verify:formal` runs every TLA+ baseline and its mutation proofs with Java and the pinned TLC JAR. `pnpm verify:formal:drift` compares working-tree bytes with the Git blob SHA-1 IDs in each manifest's `covered_files` map. It detects uncommitted edits and works in a shallow checkout. Drift diagnostics list each changed path with its audited and current blob IDs.
+
+When changing covered Rust files, use `git diff <recorded-blob> <path>` to audit each change against the model. Update the TLA+ model, statechart, and mutation proofs as needed, then run `pnpm verify:formal`. Use `node scripts/verify-formal.ts --print-covered --model <name>` to refresh `covered_files` in the matching `.agents/skills/verify-*/SKILL.md`. Record the audited Rust commit as `sync_commit` for reference and rerun `pnpm verify:formal:drift`.
+
+Land the Rust and manifest updates in the same PR. A squash merge preserves the audited contents and can pass immediately. If concurrent PRs leave a covered file on `main` with different bytes from the recorded blob, the drift check fails until the combined change is audited.
+
+## Tier 3 impact triage
+
+Run `node scripts/triage-impact.ts --validate` to validate the manifest against Cargo metadata. Add each new workspace crate to [the impact map](../verification/impact-map.yaml).
+
+Evaluate a Git range with `--base <ref> --head <ref>`. Range mode reads the manifest from `--head` and uses live Cargo metadata when that commit matches the checkout's `HEAD`. Supply `--metadata <file>` with Cargo metadata from the head checkout when evaluating another commit. Use `--files <csv>` or repeatable `--file <path>` to evaluate explicit paths. Pass `--repo <dir>` to select the checkout.
+
+Evaluation with `--json` returns the per-path `files`, the ordered `floor_suites`, the `skip_e2e` flag, `unmapped_files`, and `ignored_release_metadata`. Success exits `0`. Usage and execution errors exit `2`.
+
+## Remove obsolete coverage with the change
+
+Delete or rewrite tests of removed behaviour, superseded wording or repeated cases in the same PR, and list them in its body. Never delete or weaken a test of a critical path's current behaviour to make a change pass. Existing tests that this change does not make obsolete stay outside that cleanup.
+
+`pnpm test:changed` also runs the skill inventories for `skills/` changes, the coordinator enforcer inventory for `test/` or `crates/` changes, the skill and CLI consistency inventories for `crates/foreman-cli/src/`, `crates/pair-cli/src/`, `crates/foreman-protocol/src/{events,admin}.rs`, `crates/foreman-contract/src/lint/`, and `crates/foremand/src/refine*`, the workspace, Pair skill, distribution and release inventories for `packages/pair/` changes, the workspace inventory for `packages/workflow/` changes, the contract inventories for `contract/` changes, the distribution and release inventories for `scripts/distribution/` and `scripts/release.ts`, the native packaging and release suites for `.github/workflows/release-binaries.yml`, the native packaging inventory for `scripts/packaging/`, `packaging/`, and `.github/workflows/ci.yml`, the formal verification tests for `crates/`, `verification/`, `.agents/skills/`, `scripts/verify-formal.ts`, and `.github/workflows/ci.yml`, and the documentation inventory for `docs/`, `README.md`, and `AGENTS.md`. Changes to `scripts/check-rust-invariants.ts` or `scripts/rust-source-ratchets.ts` select `test/rust-source-ratchets.test.ts`. Changes to `verification/`, `crates/`, `scripts/triage-impact.ts`, `scripts/impact-map.ts`, `Cargo.toml`, `scripts/packaging/cargo-version.ts`, or `scripts/distribution/json.ts` select the Tier 3 impact map tests. It also selects every repo test (`test/*.test.ts`) that directly imports a changed support file under `test/support/`, including deleted or renamed-away paths. Importer sources come from the working tree and are read only when a support file changed. Selection resolves literal relative static imports, reexports, bare imports and dynamic imports with POSIX path normalisation; transitive imports, computed or template specifiers and filesystem reads do not count. All selection rules merge into one set, so each selected test runs once. Run the checks prescribed by [AGENTS.md](../AGENTS.md#changes-and-checks); this page adds no new check command. The repository's required checks remain required for documentation changes.

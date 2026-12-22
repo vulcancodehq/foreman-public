@@ -1,0 +1,1055 @@
+description: Synthetic post-deploy effects require ordered human verification, whose own effect wording is exempt after an open sibling effect or a closed sibling.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 10
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 11
+        - 12
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 11
+      labels: &a1
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Regrade the stored data after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 12
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Inspect the deployed result.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 20
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 21
+        - 22
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 21
+      labels: *a1
+      body: |
+        ## Goal
+        Regrade stored data once deployed.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 22
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Inspect the deployed result.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy:
+        - 21
+    - number: 30
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 31
+        - 32
+        - 33
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 31
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Check the first live days.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 32
+      labels: *a1
+      body: |
+        ## Goal
+        Preserve production history.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 33
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Inspect the deployed result.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy:
+        - 31
+    - number: 40
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 41
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 41
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Limit: no first live days are visible.
+        - Dropped choice: regrade stored data. Reason: unrelated.
+        - Not applicable: Production cost and gates: no production history is read.
+        - Done-when coverage:
+          - Item 1: post-merge: inspect after deploy.
+    - number: 50
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 51
+        - number: 52
+          state: CLOSED
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 51
+      labels: *a1
+      body: |
+        ## Goal
+        Validate once deployed.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 60
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 61
+        - 62
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 61
+      labels: *a1
+      body: |
+        ## Goal
+        Validate post-deploy outcomes.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 62
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Inspect the result.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy:
+        - number: 61
+          state: OPEN
+          repo: other/repo
+    - number: 70
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 71
+        - 72
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 71
+      labels: &a2
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Validate once deployed.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 72
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "needs: human"
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy:
+        - 71
+      subIssues:
+        - 73
+    - number: 73
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 80
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 81
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 81
+      labels:
+        - "area: app"
+      body: |
+        ## Goal
+        Validate once deployed.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      subIssues:
+        - 83
+    - number: 83
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 90
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 91
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 91
+      labels: *a2
+      body: |
+        ## Goal
+        ### Deployment
+        Keep the result visible in production.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 100
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 101
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 101
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        ### Deployment
+        - [ ] Keep the result visible after deploy.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 110
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 111
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 111
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        ### Deployment
+        - Keep the result visible once deployed.
+    - number: 120
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 121
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 121
+      labels: *a2
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        Keep the result visible in production.
+    - number: 130
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [131]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 131
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check the recalculation outcome.
+        ## Done when
+        - [ ] After all worker updates are deployed to the sandbox host, refresh the sample scores.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 140
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [141]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 141
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check the recalculation outcome.
+        ## Done when
+        - [ ] Once the worker deployment completes, refresh the sample scores.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 150
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [151]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 151
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check the recalculation outcome.
+        ## Done when
+        - [ ] WHEN the worker is DEPLOYED, refresh the sample scores.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 160
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [161]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 161
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Stored source-day history reflects the replacement scorer.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 170
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [171]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 171
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Recorded daily scoring history reflects the replacement scorer.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 180
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [181]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 181
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read production data to inspect scoring.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 190
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [191]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 191
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read real data to inspect scoring.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 200
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [201]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 201
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read live data to inspect scoring.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 210
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [211]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 211
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read the production database to inspect scoring.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 220
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [221]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 221
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect scoring by running against production.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 230
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [231]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 231
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check scoring against recorded days.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 240
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [241]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 241
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check scoring against stored history.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 250
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [251]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 251
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect the query cost.
+        ## Done when
+        - [ ] The query is measured on the sandbox host with EXPLAIN, read-only.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 260
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [261]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 261
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect the query cost.
+        ## Done when
+        - [ ] Read-only EXPLAIN shows the query cost.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 270
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [271]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 271
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect the query cost.
+        ## Done when
+        - [ ] Measure the read-only query on the sandbox host.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 280
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [281]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 281
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        The result is measured from the recorded ledger and pass rows, read-only.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 290
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [291]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 291
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read stored rows to inspect scores.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 300
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [301]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 301
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Read recorded logs to inspect scores.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 310
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [311, 312]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 311
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Stored source-day history reflects the replacement scorer.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 312
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect the scoring result.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [311]
+    - number: 320
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [321, 322, 323, 324, 325, 326]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 321
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] After the unit checks pass. The deployment format is documented.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 322
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] Measure the query cost. The diagnostics are read-only.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 323
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] Read-only diagnostics are available. EXPLAIN the schema separately.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 324
+      labels: *a1
+      body: |
+        ## Goal
+        Stored settings define how the scheduler records its event history.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 325
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] Read the generated ledger from synthetic inputs.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 326
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] Recorded metrics remain stable.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 330
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [331, 332, 333]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 331
+      labels: *a1
+      body: |
+        ## Goal
+        Preserve production history.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 332
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Check the regrade of production data after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [331]
+    - number: 333
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect stored history after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [332]
+    - number: 340
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [341, 342]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 341
+      labels: *a1
+      body: |
+        ## Goal
+        Keep the scheduler deterministic.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 342
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect stored history after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [341]
+    - number: 350
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [{ number: 351, state: CLOSED }, 352]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 352
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect stored history after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [{ number: 351, state: CLOSED }]
+    - number: 360
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [361, 362]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 361
+      labels: *a1
+      body: |
+        ## Goal
+        Preserve production history.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 362
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect stored history after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [{ number: 361, state: OPEN, repo: other/repo }]
+    - number: 370
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [372]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 372
+      labels: ["area: app", "priority: p2", "needs: human"]
+      body: |
+        ## Goal
+        Inspect stored history after deploy.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy: [331]
+expect:
+  - rule: epic-verification-missing
+    subject: "#10"
+  - rule: epic-verification-missing
+    subject: "#30"
+  - rule: epic-verification-missing
+    subject: "#50"
+  - rule: epic-verification-missing
+    subject: "#60"
+  - rule: epic-verification-missing
+    subject: "#70"
+  - rule: parent-not-epic
+    subject: "#72"
+  - rule: parent-not-epic
+    subject: "#81"
+  - rule: epic-verification-missing
+    subject: "#90"
+  - rule: epic-verification-missing
+    subject: "#100"
+  - rule: epic-verification-missing
+    subject: "#110"
+  - rule: epic-verification-missing
+    subject: "#120"
+  - rule: epic-verification-missing
+    subject: "#130"
+  - rule: epic-verification-missing
+    subject: "#140"
+  - rule: epic-verification-missing
+    subject: "#150"
+  - rule: epic-verification-missing
+    subject: "#160"
+  - rule: epic-verification-missing
+    subject: "#170"
+  - rule: epic-verification-missing
+    subject: "#180"
+  - rule: epic-verification-missing
+    subject: "#190"
+  - rule: epic-verification-missing
+    subject: "#200"
+  - rule: epic-verification-missing
+    subject: "#210"
+  - rule: epic-verification-missing
+    subject: "#220"
+  - rule: epic-verification-missing
+    subject: "#230"
+  - rule: epic-verification-missing
+    subject: "#240"
+  - rule: epic-verification-missing
+    subject: "#250"
+  - rule: epic-verification-missing
+    subject: "#260"
+  - rule: epic-verification-missing
+    subject: "#270"
+  - rule: epic-verification-missing
+    subject: "#280"
+  - rule: epic-verification-missing
+    subject: "#290"
+  - rule: epic-verification-missing
+    subject: "#300"
+  - rule: epic-verification-missing
+    subject: "#340"
+  - rule: epic-verification-missing
+    subject: "#360"
+  - rule: epic-verification-missing
+    subject: "#370"

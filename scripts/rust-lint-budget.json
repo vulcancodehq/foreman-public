@@ -1,0 +1,9 @@
+{
+  "allowTooManyArgs": 0,
+  "allowUnnecessaryCast": 0,
+  "allowTypeComplexity": 0,
+  "rustfmtSkip": 0,
+  "fossilComments": 0,
+  "shared": {},
+  "platformDelta": {}
+}

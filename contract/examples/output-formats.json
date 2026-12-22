@@ -1,0 +1,990 @@
+{
+  "events": [
+    {
+      "type": "lane_exited",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt_id": "11111111-2222-4333-8444-555555555555",
+      "exit": {
+        "outcome": "exited",
+        "code": 0
+      },
+      "outcome": "in_review_armed",
+      "pr": 9,
+      "ts_unix": 100
+    },
+    {
+      "type": "lane_overdue",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt": 1,
+      "minutes": 80,
+      "p90_minutes": 40.5,
+      "bound_minutes": 60.75,
+      "samples": 8,
+      "multiple": 1.5,
+      "pr": 9,
+      "command_running": true,
+      "ts_unix": 101
+    },
+    {
+      "type": "lane_parked_armed",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt_id": "11111111-2222-4333-8444-555555555555",
+      "pr_number": 9,
+      "ts_unix": 102
+    },
+    {
+      "type": "lane_resumed",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt_id": "11111111-2222-4333-8444-555555555555",
+      "reason": "conflict",
+      "ts_unix": 103
+    },
+    {
+      "type": "lane_stalled",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt": 1,
+      "minutes": 60,
+      "limit": 60,
+      "ts_unix": 104
+    },
+    {
+      "type": "lane_started",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "attempt_id": "11111111-2222-4333-8444-555555555555",
+      "account": "primary",
+      "ts_unix": 105
+    },
+    {
+      "type": "queued_launch_fired",
+      "repo": "fixture/repo",
+      "issue": 5,
+      "blocker": 4,
+      "pid": 42,
+      "status": "started",
+      "ts_unix": 106
+    },
+    {
+      "type": "queued_launch_held",
+      "repo": "fixture/repo",
+      "issue": 5,
+      "blocker": 4,
+      "reason": "no eligible account",
+      "ts_unix": 107
+    },
+    {
+      "type": "pr_attention_changed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "required-check-missing",
+      "owner_issues": [4],
+      "exited_issues": [4],
+      "missing": ["Pair review"],
+      "ts_unix": 108
+    },
+    {
+      "type": "pr_base_changed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "base_ref": "main",
+      "ts_unix": 109
+    },
+    {
+      "type": "pr_behind",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ts_unix": 110
+    },
+    {
+      "type": "pr_check_held",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "diagnostic slot occupied",
+      "ts_unix": 111
+    },
+    {
+      "type": "pr_check_started",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pid": 42,
+      "ts_unix": 112
+    },
+    {
+      "type": "pr_closed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ts_unix": 113
+    },
+    {
+      "type": "pr_conflict_detected",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ts_unix": 114
+    },
+    {
+      "type": "pr_head_changed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "previous_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ts_unix": 115
+    },
+    {
+      "type": "pr_linked",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "issues": [4, 5],
+      "ts_unix": 116
+    },
+    {
+      "type": "pr_merged",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "issue": 4,
+      "merge_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ts_unix": 117
+    },
+    {
+      "type": "pr_opened",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "issue": 4,
+      "issues": [4],
+      "branch": "feat/4-example",
+      "armed": true,
+      "ts_unix": 118
+    },
+    {
+      "type": "approval_armed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "issue": 4,
+      "ts_unix": 119
+    },
+    {
+      "type": "gate_cleared",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "gate": "needs: approval",
+      "ts_unix": 120
+    },
+    {
+      "type": "became_ready",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "ts_unix": 121
+    },
+    {
+      "type": "refinable_changed",
+      "repo": "fixture/repo",
+      "issues": [4, 5],
+      "candidates": [5],
+      "ts_unix": 122
+    },
+    {
+      "type": "paused",
+      "repo": "fixture/repo",
+      "issue": 4,
+      "ts_unix": 123
+    },
+    {
+      "type": "resumed",
+      "repo": "fixture/repo",
+      "ts_unix": 124
+    },
+    {
+      "type": "health_changed",
+      "repo": "fixture/repo",
+      "status": {
+        "state": "failed",
+        "kind": "source",
+        "detail": "check failed"
+      },
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pr": 9,
+      "kind": "source",
+      "recovered": null,
+      "incident": {
+        "fingerprint": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "repo": "fixture/repo",
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "source",
+        "checks": [
+          {
+            "name": "check",
+            "issuer": "github-actions",
+            "state": "FAILURE",
+            "run": null,
+            "job": null,
+            "url": null
+          }
+        ],
+        "truncated": false
+      },
+      "ts_unix": 125
+    },
+    {
+      "type": "release_changed",
+      "repo": "fixture/repo",
+      "status": "passed",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pr": 9,
+      "kind": "release",
+      "recovered": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ts_unix": 126
+    },
+    {
+      "type": "check_failed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "check_name": "Pair review",
+      "ts_unix": 127
+    },
+    {
+      "type": "checks_passed",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ts_unix": 128
+    },
+    {
+      "type": "review_changes_requested",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "round": 2,
+      "ts_unix": 129
+    },
+    {
+      "type": "visual_default_result",
+      "repo": "fixture/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pr": 9,
+      "status": "passed",
+      "scenarios": [
+        {
+          "scenario": "overview",
+          "review_id": "review-1",
+          "run": "run-1",
+          "verdict": "passed"
+        }
+      ],
+      "run_id": "run-1",
+      "reason": null,
+      "ts_unix": 130
+    },
+    {
+      "type": "visual_qa_held",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "waiting for Pair review",
+      "ts_unix": 131
+    },
+    {
+      "type": "visual_qa_result",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "findings",
+      "reason": "scenario mismatch",
+      "ts_unix": 132
+    },
+    {
+      "type": "visual_qa_started",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "pid": 42,
+      "ts_unix": 133
+    },
+    {
+      "type": "acceptance_gate_held",
+      "repo": "fixture/repo",
+      "pr_number": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "conclusion": "failure",
+      "reasons": ["approval needed"],
+      "ts_unix": 134
+    },
+    {
+      "type": "notice_emitted",
+      "repo": "fixture/repo",
+      "notice_id": "n-1",
+      "kind": "action_required",
+      "message": "Review the release hold",
+      "ts_unix": 135
+    },
+    {
+      "type": "host_pressure_changed",
+      "level": "warn",
+      "free_ratio": 0.125,
+      "swap_used_bytes": 1024,
+      "reason": "vm_pressure_warn",
+      "ts_unix": 136
+    },
+    {
+      "type": "rate_limit_alert",
+      "resource": "graphql",
+      "remaining": 50,
+      "reset_unix": 200,
+      "ts_unix": 137
+    }
+  ],
+  "error": {
+    "error": "fixture unavailable",
+    "exit": 2
+  },
+  "commands": {
+    "v2-roles-show": {
+      "path": "/etc/foreman/roles.json",
+      "version": 1,
+      "revision": 8,
+      "updated_at": "2026-12-22T00:00:00Z",
+      "roles": {
+        "implementer": null,
+        "designer": null,
+        "reviewer": null,
+        "qa": null,
+        "drafter": null,
+        "verifier": null
+      },
+      "harnesses": {},
+      "implementer_harnesses": {
+        "claude": { "model": "sonnet", "effort": "low", "harness": "claude" },
+        "agy": {
+          "model": "gemini-4-carbon",
+          "effort": "high",
+          "harness": "agy"
+        }
+      }
+    },
+    "refine": {
+      "dry_run": true,
+      "issue": 4,
+      "action": "applied",
+      "reasons": [],
+      "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refreshed_at": "2026-10-20T11:00:00Z",
+      "revision_after": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "cleared": [],
+      "dropped": [],
+      "labels": { "add": ["spec: ready"], "remove": ["spec: draft"] },
+      "changes": [
+        { "section": "Choices made", "added_lines": 2, "removed_lines": 1 }
+      ],
+      "choices": { "kept": 1, "added": 1, "dropped": 0 },
+      "decisions": { "kept": 2, "added": 0 },
+      "findings": [],
+      "gaps": [],
+      "warnings": []
+    },
+    "retire": {
+      "issue": 4,
+      "action": "retired",
+      "dry_run": true,
+      "reasons": [],
+      "previous_status": "stopped",
+      "attempts": 1
+    },
+    "pr-close": {
+      "repo": "fixture/repo",
+      "pr": 9,
+      "dry_run": true,
+      "action": "closed",
+      "reasons": [],
+      "authority": "founder in session",
+      "argv": ["gh", "pr", "close", "9", "--repo", "fixture/repo"]
+    },
+    "disarm": [
+      {
+        "pr": 9,
+        "issue": 4,
+        "dry_run": true,
+        "action": "disarmed",
+        "reason": "needs: approval"
+      }
+    ],
+    "bootstrap-startup": {
+      "repo": {
+        "repo": "fixture/repo",
+        "checkout_path": null,
+        "default_branch": "main",
+        "default_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "config_sha": null,
+        "last_sync_at": 1768478400
+      },
+      "status": {
+        "default_branch": "main",
+        "default_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "open_pulls": 0,
+        "active_lanes": 0,
+        "open_notices": 1,
+        "uptime_secs": 60,
+        "webhook_stats": {}
+      },
+      "plan": {
+        "recovery": {
+          "stopped": false,
+          "stops": [],
+          "incidents": [],
+          "associated": false,
+          "eligible": [],
+          "excluded": []
+        },
+        "scope": { "targets": [4] },
+        "goal": {
+          "targets": [4],
+          "prerequisites": [],
+          "excluded": [],
+          "remaining": [
+            {
+              "issue": 4,
+              "role": "target",
+              "closed": false,
+              "verified": null,
+              "state": "refinable",
+              "reasons": []
+            }
+          ],
+          "completed": [],
+          "outcome": "working",
+          "reasons": []
+        },
+        "repo": "fixture/repo",
+        "today": "2026-01-15",
+        "paused": false,
+        "goal_pauses": [],
+        "max_parallel": 3,
+        "refine_ahead": 3,
+        "running": [],
+        "ready": [],
+        "batch": [],
+        "refinable": [{ "number": 4, "title": "Support archived collections" }],
+        "refine_ahead_candidates": [],
+        "refinement": { "count": 1, "candidates": [4] },
+        "paused_refinable": [],
+        "human": []
+      },
+      "has_invalid": false,
+      "pr_attention": [],
+      "lanes": [],
+      "notices": [
+        {
+          "notice_id": "notice-1",
+          "repo": "fixture/repo",
+          "kind": "info",
+          "message": "The refinement notes are ready to read.",
+          "issue": 4,
+          "pr": null,
+          "acknowledged": false,
+          "created_at": 1768478400,
+          "updated_at": 1768478400
+        }
+      ],
+      "rate_limits": [],
+      "sidecars": "reachable",
+      "broker": "available",
+      "event_cursor": 10,
+      "scoped_descendants": [4],
+      "authority": {
+        "revision": 2,
+        "roles": [
+          {
+            "scope": "fixture",
+            "role": "routine",
+            "actor": "founder",
+            "expires_at": "2026-02-15T12:00:00Z",
+            "updated_at": "2026-01-15T12:00:00Z"
+          }
+        ],
+        "grants": []
+      },
+      "readiness": {
+        "profile": "routine",
+        "policy_revision": 2,
+        "ready": true,
+        "covering_grants": ["role:fixture"],
+        "uncovered": [
+          {
+            "action": "design-approval",
+            "subject": 4,
+            "reasons": [
+              { "reason": "role-not-granted", "grant": "role:fixture" }
+            ]
+          }
+        ]
+      },
+      "actions": [
+        {
+          "action": "review_notice",
+          "notice_id": "notice-1",
+          "kind": "info",
+          "guide": "references/playbook-running-lane-notices.md#running-lane-notices"
+        }
+      ]
+    },
+    "v2-reconcile": {
+      "repo": "fixture/repo",
+      "actions": [
+        {
+          "action": "wake_conflict",
+          "pr_number": 9,
+          "issue": 4,
+          "conflicting_files": ["src/lib.rs"],
+          "guide": "references/playbook-stuck-lane-ladder.md#stuck-lane-ladder",
+          "command": "foreman resume fixture/repo 4 --reason conflict --dry-run --json"
+        },
+        {
+          "action": "review_notice",
+          "notice_id": "notice-1",
+          "kind": "action_required",
+          "message": "Review the lane's decision request.",
+          "guide": "references/durable-writes-founder-notification.md#founder-notification"
+        }
+      ]
+    },
+    "verify": {
+      "dry_run": true,
+      "lanes": [
+        {
+          "issue": null,
+          "pr": 9,
+          "mergeCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "ci": "passed",
+          "release": "not configured",
+          "closingIssues": [
+            {
+              "number": 4,
+              "state": "CLOSED"
+            }
+          ],
+          "openIssues": [],
+          "ledger": "no record",
+          "removed": [],
+          "branch": null,
+          "findings": [],
+          "notices": [],
+          "dependents": [
+            {
+              "issue": 6,
+              "status": "running",
+              "started_at": "2026-10-20T11:00:00Z",
+              "started_before_merge": true,
+              "blocked_by": [4]
+            }
+          ],
+          "epic_walk": [
+            {
+              "issue": 4,
+              "parent": 2,
+              "action": "closed",
+              "reasons": []
+            }
+          ]
+        }
+      ],
+      "abandoned": [],
+      "notices": [],
+      "findings": [],
+      "exit": 0
+    },
+    "finding": {
+      "repo": "fixture/repo",
+      "action": "recorded",
+      "reasons": [],
+      "finding": {
+        "issue": 4,
+        "source": "coordinator",
+        "text": "An unrelated cleanup can wait.",
+        "at": "2026-10-21T12:00:00Z"
+      }
+    },
+    "capacity": {
+      "routes": [
+        {
+          "route": "primary",
+          "state": "exhausted",
+          "until": "2026-10-25T13:09:00Z",
+          "reason": "exhausted until 2026-10-25T13:09:00Z"
+        },
+        {
+          "route": "fallback",
+          "state": "available",
+          "remaining_usd": 12,
+          "min_credits_usd": 5
+        }
+      ],
+      "selected": "fallback",
+      "designer": {
+        "routes": [
+          {
+            "route": "primary",
+            "state": "exhausted",
+            "harness": "claude",
+            "until": "2026-10-25T13:09:00Z",
+            "reason": "exhausted until 2026-10-25T13:09:00Z"
+          }
+        ],
+        "selected": null
+      }
+    },
+    "capacity-clear": {
+      "route": "primary",
+      "role": "designer",
+      "dry_run": false,
+      "cleared": true,
+      "mark": {
+        "until": "2026-10-25T13:09:00Z",
+        "at": "2026-10-21T12:00:00Z",
+        "repo": "fixture/repo",
+        "issue": 2,
+        "harness": "claude"
+      }
+    },
+    "alert": {
+      "repo": "fixture/repo",
+      "key": "capacity:primary@none",
+      "action": "recorded",
+      "dry_run": false,
+      "sent_at": "2026-10-21T20:00:00Z",
+      "channel": "push"
+    },
+    "status": {
+      "github_budget": [
+        {
+          "credential": "operator",
+          "bucket": "core",
+          "remaining": 4200,
+          "limit": 5000,
+          "reset": "2026-10-20T13:00:00Z",
+          "calls_last_hour": {
+            "snapshot": 8,
+            "watch-poll": 60
+          },
+          "spent": 68,
+          "by_repo": {
+            "fixture/repo": 68
+          },
+          "by_command": {
+            "status": 8,
+            "watch": 60
+          }
+        }
+      ],
+      "watch": null,
+      "watch_service": null,
+      "repo": "fixture/repo",
+      "at": "2026-10-20T12:00:00Z",
+      "main": null,
+      "health": {
+        "latest": null,
+        "last_completed": null,
+        "release": null
+      },
+      "release_source": {
+        "source": "none",
+        "workflow": null,
+        "checks": [],
+        "reason": null
+      },
+      "paused": false,
+      "goal_pauses": [],
+      "running": [],
+      "ready": 0,
+      "refinable": 0,
+      "founder_queue": {
+        "decision": [],
+        "human": [],
+        "approval": [],
+        "questions": [],
+        "actions": [],
+        "design": [
+          {
+            "pr": 42,
+            "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "Design search filters",
+            "issue": 12,
+            "product": 8
+          }
+        ]
+      },
+      "alerts": [],
+      "founder_notifications": [],
+      "holds": [],
+      "queued": [],
+      "sweep": null,
+      "checks": [],
+      "coordinator_owed": [
+        {
+          "issue": 42,
+          "item": 2,
+          "decision": "D1",
+          "work": "replay synthetic fixtures"
+        }
+      ]
+    },
+    "design": {
+      "version": 1,
+      "repo": "example/tasks",
+      "product": 8,
+      "action": "reported",
+      "configured": true,
+      "eligible": true,
+      "reasons": [],
+      "design_issues": [
+        {
+          "number": 9,
+          "state": "OPEN",
+          "blocks_product": false,
+          "trusted": false
+        }
+      ],
+      "design_directory": "qa/scenarios/designs/8-product-screen/",
+      "scenarios": [],
+      "would_create": {
+        "title": "Design: Product screen",
+        "type": "Task",
+        "labels": ["area: app", "priority: p2", "spec: ready"],
+        "milestone": "M1",
+        "parent": null,
+        "lane": {
+          "base": "abcdef0",
+          "touches": [
+            "qa/scenarios/designs/8-product-screen/",
+            "skills/browser/checks.json",
+            "skills/browser/SKILL.md"
+          ],
+          "reads": [],
+          "resources": [],
+          "run_surface": "none",
+          "refreshed_at": "2026-11-14T16:00:00.000Z"
+        }
+      }
+    },
+    "handover": {
+      "repo": "owner/repo",
+      "at": "2026-11-14T12:00:00Z",
+      "main": {
+        "branch": "main",
+        "sha": null,
+        "ci": "unknown",
+        "last_completed": null
+      },
+      "checkout": {
+        "path": "/checkout",
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "origin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "equals_origin": true,
+        "origin_current": false
+      },
+      "pull_requests": [
+        {
+          "number": 42,
+          "title": "Design search filters",
+          "branch": "feat/12-design",
+          "closing_issues": [12],
+          "armed": false
+        }
+      ],
+      "lanes": [],
+      "findings": [],
+      "omitted_lanes": 0,
+      "worktrees": [],
+      "paused": false,
+      "goal_pauses": [],
+      "ready": [],
+      "refinable": [],
+      "founder_queue": {
+        "decision": [],
+        "human": [],
+        "approval": [],
+        "design": [
+          {
+            "pr": 42,
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "title": "Design search filters",
+            "issue": 12,
+            "product": 8
+          }
+        ]
+      },
+      "visual_findings": []
+    },
+    "pr-ready": {
+      "dry_run": true,
+      "repo": "example/tracker",
+      "pr": 12,
+      "action": "ready",
+      "reasons": []
+    },
+    "measure-ticket": {
+      "repo": "synthetic/measure",
+      "action": "refused",
+      "ticket": null,
+      "reasons": ["ticket-unavailable"],
+      "dry_run": false
+    },
+    "measure-claim": {
+      "repo": "synthetic/measure",
+      "action": "refused",
+      "ticket": null,
+      "reasons": ["ticket-unavailable"],
+      "dry_run": false
+    },
+    "measure-import": {
+      "repo": "synthetic/measure",
+      "action": "refused",
+      "ticket": null,
+      "reasons": ["unclaimed"]
+    },
+    "measure-refresh": {
+      "repo": "synthetic/measure",
+      "action": "previewed",
+      "dry_run": true,
+      "pr": 57,
+      "decision": {
+        "version": 1,
+        "repo": "synthetic/measure",
+        "pr": 57,
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "decided_at": "2026-12-03T12:00:00Z",
+        "declaration_identity": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "verdict": "none",
+        "issues": []
+      }
+    },
+    "measure-open-verification": {
+      "repo": "example/tasks",
+      "action": "previewed",
+      "dry_run": true,
+      "pr": 57,
+      "issues": []
+    },
+    "visual-attest": {
+      "version": 1,
+      "dry_run": true,
+      "repo": "fixture/repo",
+      "pr": 9,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "action": "previewed",
+      "attestation": {
+        "version": 1,
+        "classification": "unknown",
+        "reason": null,
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "policy_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "obligations": [],
+        "reasons": ["dry_run"],
+        "decision_selection": {
+          "applied": ["decision:fixture/repo#4:D3"],
+          "omitted": ["decision:fixture/repo#4:C29"],
+          "bytes": 16000,
+          "entries": 1
+        }
+      },
+      "reasons": ["dry_run"]
+    },
+    "plan": {
+      "recovery": {
+        "stopped": false,
+        "stops": [],
+        "incidents": [],
+        "associated": true,
+        "eligible": [],
+        "excluded": []
+      },
+      "repo": "fixture/repo",
+      "today": "2026-09-28",
+      "paused": false,
+      "goal_pauses": [],
+      "max_parallel": 2,
+      "refine_ahead": 1,
+      "running": [],
+      "ready": [],
+      "batch": [],
+      "refinable": [],
+      "refine_ahead_candidates": [],
+      "refinement": {
+        "count": 3,
+        "candidates": []
+      },
+      "paused_refinable": [],
+      "human": [],
+      "goal": {
+        "goal": {
+          "version": 1,
+          "select": {
+            "milestone": "M1"
+          }
+        },
+        "targets": [],
+        "prerequisites": [],
+        "excluded": [],
+        "remaining": [],
+        "completed": [],
+        "outcome": "completed",
+        "reasons": [],
+        "closure_review": {
+          "status": "owed",
+          "issues": [2, 3],
+          "context": [],
+          "reasons": []
+        }
+      }
+    }
+  },
+  "alert_modes": [
+    {
+      "repo": "fixture/repo",
+      "key": "capacity:primary@none",
+      "action": "new",
+      "dry_run": false
+    },
+    {
+      "repo": "fixture/repo",
+      "key": "capacity:primary@none",
+      "action": "recorded",
+      "dry_run": false,
+      "channel": "push",
+      "sent_at": "2026-10-21T20:00:00Z"
+    },
+    {
+      "repo": "fixture/repo",
+      "key": "capacity:primary@none",
+      "action": "duplicate",
+      "dry_run": false,
+      "channel": "push",
+      "sent_at": "2026-10-21T20:00:00Z"
+    }
+  ],
+  "deferred_error": {
+    "error": "GitHub operator core budget deferred until 2026-10-20T13:00:00Z",
+    "exit": 2,
+    "deferred": {
+      "reason": "github-budget",
+      "credential": "operator",
+      "bucket": "core",
+      "remaining": 20,
+      "limit": 100,
+      "percent": 20,
+      "retry_at": "2026-10-20T13:00:00Z"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+description: visual-exemption-reason-missing.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+    exemptions:
+      - paths: [app/legal/**]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+expect:
+  - rule: visual-exemption-reason-missing
+    subject: repo

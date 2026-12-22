@@ -1,0 +1,58 @@
+{
+  "repository": "synthetic-example/team-schedule",
+  "config": {
+    "contract": 2,
+    "areas": ["app"],
+    "merge": {
+      "method": "squash",
+      "auto": true,
+      "required_checks": ["Pair review", "check"]
+    },
+    "control_issue": 1
+  },
+  "issue_types": ["Task", "Bug", "Feature", "Epic"],
+  "labels": [
+    "area: app",
+    "priority: p0",
+    "priority: p1",
+    "priority: p2",
+    "priority: p3",
+    "needs: decision",
+    "needs: human",
+    "needs: approval",
+    "spec: draft",
+    "spec: ready",
+    "foreman: hold",
+    "foreman: paused"
+  ],
+  "milestones": [
+    {
+      "title": "M1 Existing",
+      "state": "OPEN"
+    }
+  ],
+  "issues": [
+    {
+      "number": 1,
+      "state": "OPEN",
+      "title": "Foreman control",
+      "type": "Task",
+      "labels": ["area: app"],
+      "milestone": null,
+      "body": "",
+      "parent": null,
+      "blocked_by": []
+    },
+    {
+      "number": 42,
+      "state": "OPEN",
+      "title": "Provision test tenant",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "spec: draft"],
+      "milestone": "M1 Existing",
+      "body": "## Goal\nProvision tenant.\n\n## Done when\n- [ ] A tenant exists.\n\n## Out of scope\nOther setup.\n\n## Choices made\nUse test accounts.",
+      "parent": null,
+      "blocked_by": []
+    }
+  ]
+}

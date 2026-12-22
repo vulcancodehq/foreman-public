@@ -1,0 +1,531 @@
+use super::body_merge::{MergedDraft, merge_draft_into_body};
+use super::choices::{classify_choices, contradiction_gaps, own_section_text};
+use super::coverage::coverage_gaps;
+use super::draft::{ParsedDraft, is_valid_dated_decision_heading, parse_draft};
+use super::edit::{
+    check_live_revision, empty_refine_result, has_spec_label, no_config, promote_labels,
+    publish_body, record_gap_findings,
+};
+use super::evidence::{
+    design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
+};
+use super::lane::is_lane_base;
+use super::snapshot::{
+    apply_live_record_to_snapshot_issue, check_goal_scope, ensure_comparison, has_comparison,
+    hydrate_visual_evidence, issue_refusal, load_snapshot_and_running, missing_design_scenarios,
+    replace_issue_in_snapshot, resolve_today, short_sha,
+};
+use super::visual::{
+    visual_acceptance_inputs, visual_draft_gap, visual_evidence_gaps, visual_required_recipes,
+};
+use crate::admin::handle_authority_check;
+use crate::core::DaemonCore;
+use crate::error::ForemandResult;
+use crate::github_gateway::GitHubGateway;
+use crate::snapshot_builder::base_names_commit;
+use crate::tracker_body::{added_amendments, amendment_notices, amendment_refusals, body_revision};
+use crate::tracker_ops::{
+    check_rev_format, eval_authority, load_issue_for_write, norm_repo, require_pos,
+};
+use foreman_contract::body::{PerformanceObligation, heading_matches, headings};
+use foreman_contract::config::ForemanConfig;
+use foreman_contract::lint::{Severity, lint_snapshot};
+use foreman_contract::planner::state::stale_base_reasons;
+use foreman_contract::snapshot::{Issue, Snapshot};
+use foreman_protocol::{
+    AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, RefineAction, RefineApplyParams,
+    RefineChoiceChanges, RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult,
+    StagingReason,
+};
+use foreman_store::{IssueRecord, format_rfc3339_utc};
+use std::sync::Arc;
+
+use crate::tracker_body::DetectedAmendment;
+
+pub async fn handle_refine_apply(
+    core: &Arc<DaemonCore>,
+    p: RefineApplyParams,
+) -> ForemandResult<RefineResult> {
+    let repo = norm_repo(&p.repo)?;
+    require_pos(p.issue, "issue")?;
+    let expect_rev = check_rev_format(p.expect_revision.as_deref())?;
+    resolve_today(core, p.today.as_deref())?;
+    let (_repo_rec, config, mut snapshot, running) = load_snapshot_and_running(core, &repo).await?;
+    let cfg = config.ok_or_else(no_config)?;
+    let base = short_sha(snapshot.default_branch_sha.as_deref());
+    let mut result = empty_refine_result(p.issue, base, p.dry_run);
+    if let Some(outside) = check_goal_scope(&snapshot, p.goal.as_ref(), p.issue)? {
+        result.reasons.push(outside);
+        return Ok(result);
+    }
+
+    let (draft, design_needed) = parse_draft(&p.draft_body, cfg.design.is_some());
+    let design_gaps = design_needed_gaps(core, &repo, p.issue, &cfg, &design_needed).await?;
+    let draft = match draft {
+        Ok(draft) => draft,
+        Err(findings) => {
+            result.gaps = design_gaps;
+            record_gap_findings(&mut result);
+            result.findings.extend(findings);
+            return Ok(result);
+        }
+    };
+    let prior = snapshot.issues.iter().find(|i| i.number == p.issue);
+    result.reasons = issue_refusal(prior, &running, &snapshot, Some(&cfg), true);
+    let Some(prior) = prior.filter(|_| result.reasons.is_empty()) else {
+        return Ok(result);
+    };
+
+    let (live_rec, _) = load_issue_for_write(core, &repo, p.issue, p.dry_run).await?;
+    if let Some(reason) = check_live_revision(&live_rec.body, expect_rev, &mut result) {
+        result.reasons.push(reason);
+        return Ok(result);
+    }
+    let live_issue = live_rec
+        .state
+        .eq_ignore_ascii_case("open")
+        .then(|| apply_live_record_to_snapshot_issue(prior, &live_rec));
+    result.reasons = issue_refusal(live_issue.as_ref(), &running, &snapshot, Some(&cfg), true);
+    let Some(live_issue) = live_issue.filter(|_| result.reasons.is_empty()) else {
+        return Ok(result);
+    };
+
+    let review = ApplyReview {
+        core,
+        snapshot: &mut snapshot,
+        cfg: &cfg,
+        draft: &draft,
+        validate_visual: p.validate_visual,
+    };
+    review.run(live_issue, live_rec, design_gaps, result).await
+}
+
+struct ApplyReview<'a> {
+    core: &'a DaemonCore,
+    snapshot: &'a mut Snapshot,
+    cfg: &'a ForemanConfig,
+    draft: &'a ParsedDraft,
+    validate_visual: bool,
+}
+
+impl ApplyReview<'_> {
+    async fn run(
+        mut self,
+        live_issue: Issue,
+        live_rec: IssueRecord,
+        design_gaps: Vec<RefineDraftGap>,
+        mut result: RefineResult,
+    ) -> ForemandResult<RefineResult> {
+        if !is_lane_base(&result.base) {
+            result
+                .reasons
+                .push("default branch SHA unavailable".to_owned());
+            return Ok(result);
+        }
+        let repo = live_rec.repo.as_str();
+        let visual_gaps = self
+            .visual_gaps(&live_issue, design_gaps.is_empty())
+            .await?;
+        result.gaps = design_gaps;
+        result.gaps.extend(draft_structural_gaps(
+            self.draft,
+            &live_issue,
+            self.cfg,
+            self.snapshot.visual_evidence.as_ref(),
+        ));
+        result.gaps.extend(visual_gaps);
+        if let Some(gap) = self.stale_draft(&result.base).await {
+            result.gaps.push(gap);
+        }
+        validate_staging(
+            self.core,
+            repo,
+            live_rec.number,
+            self.draft.lane.performance.as_deref().unwrap_or_default(),
+            &mut result,
+        )
+        .await?;
+
+        if !result.gaps.is_empty() {
+            record_gap_findings(&mut result);
+            return Ok(result);
+        }
+        let Some(edit) = self.prepare_edit(&live_issue, &mut result).await? else {
+            return Ok(result);
+        };
+        result.action = RefineAction::Applied;
+        if !result.dry_run {
+            publish_apply(self.core, live_rec, edit, &mut result).await?;
+        }
+        Ok(result)
+    }
+
+    async fn visual_gaps(
+        &mut self,
+        live_issue: &Issue,
+        check_design: bool,
+    ) -> ForemandResult<Vec<RefineDraftGap>> {
+        let Some(policy) = self.cfg.visual_qa.as_ref().filter(|_| self.validate_visual) else {
+            return Ok(Vec::new());
+        };
+        let issue = live_issue.number;
+        let declared = &self.draft.declared;
+        let mut gaps: Vec<_> = missing_design_scenarios(
+            self.core,
+            self.snapshot,
+            &policy.scenario_dir,
+            issue,
+            declared,
+        )
+        .await?
+        .into_iter()
+        .map(|path| visual_draft_gap("visual-design-undeclared", path))
+        .collect();
+        let touches = &self.draft.lane.touches;
+        let acceptance = visual_acceptance_inputs(touches, policy);
+        let required = visual_required_recipes(touches, policy);
+        if !declared.is_empty() {
+            hydrate_visual_evidence(
+                self.core,
+                self.snapshot,
+                &policy.scenario_dir,
+                declared,
+                &required,
+            )
+            .await?;
+        } else if required.is_empty() || acceptance.len() == touches.len() {
+            return Ok(gaps);
+        }
+        gaps.extend(visual_evidence_gaps(
+            self.snapshot.visual_evidence.as_ref(),
+            declared,
+            issue,
+            acceptance.is_empty().then_some(&required),
+        ));
+        let repo = &self.snapshot.repo;
+        if check_design
+            && self.cfg.design.is_some()
+            && !is_bug(live_issue)
+            && let Some(evidence) = &self.snapshot.visual_evidence
+            && !design_issue_exists(self.core, repo, issue).await?
+        {
+            gaps.extend(design_extension_gaps(
+                self.draft, live_issue, policy, evidence, repo,
+            ));
+        }
+        Ok(gaps)
+    }
+
+    async fn stale_draft(&mut self, current_base: &str) -> Option<RefineDraftGap> {
+        let base = &self.draft.lane.base;
+        let head = self.snapshot.default_branch_sha.as_deref();
+        if head.is_some_and(|head| base_names_commit(base, head)) {
+            return None;
+        }
+        if let Err(error) =
+            ensure_comparison(self.core, self.snapshot, &self.draft.lane, self.cfg).await
+        {
+            tracing::warn!(repo = %self.snapshot.repo, %base, head = current_base, %error, "lane base comparison unavailable");
+        }
+        if !has_comparison(self.snapshot, base) {
+            return Some(stale_gap(format!(
+                "draft stale: lane base freshness comparison unavailable for {base} against {current_base}; re-draft or compare live"
+            )));
+        }
+        let stale = stale_base_reasons(self.snapshot, &self.draft.lane, Some(self.cfg));
+        (!stale.is_empty())
+            .then(|| stale_gap(format!("draft stale: {}; re-draft", stale.join("; "))))
+    }
+
+    async fn prepare_edit(
+        &self,
+        live_issue: &Issue,
+        result: &mut RefineResult,
+    ) -> ForemandResult<Option<ApplyEdit>> {
+        let draft = self.draft;
+        let Some(choices) = check_body_choices(&live_issue.body, draft, result) else {
+            return Ok(None);
+        };
+        let refreshed_at = format_rfc3339_utc(self.core.clock.now_unix());
+        let MergedDraft {
+            body,
+            changes,
+            skipped,
+            decisions,
+        } = match merge_draft_into_body(&live_issue.body, draft, &result.base, &refreshed_at)? {
+            Ok(merged) => merged,
+            Err(findings) => {
+                result.findings = findings;
+                return Ok(None);
+            }
+        };
+        result.gaps = coverage_gaps(&body, &draft.own_choices, &draft.lane, &body);
+        if !result.gaps.is_empty() {
+            record_gap_findings(result);
+            return Ok(None);
+        }
+
+        let amendments = added_amendments(&live_issue.body, &body);
+        if !amendments.is_empty() {
+            let auth = eval_authority(
+                self.core,
+                &self.snapshot.repo,
+                AuthorityAction::ScopeAmendment,
+                Some(live_issue.number),
+                None,
+            )
+            .await?;
+            result.gaps.extend(
+                amendment_refusals(&amendments, Some(&auth))
+                    .into_iter()
+                    .map(|message| RefineDraftGap {
+                        section: RefineGapSection::ChoicesMade,
+                        rule: "scope-amendment-unauthorized".to_owned(),
+                        message,
+                    }),
+            );
+            if !result.gaps.is_empty() {
+                record_gap_findings(result);
+                return Ok(None);
+            }
+        }
+
+        let labels = ready_labels(live_issue);
+        result.findings = edited_lint(self.snapshot, live_issue, &body, labels.as_deref());
+        if !result.findings.is_empty() {
+            return Ok(None);
+        }
+        result.refreshed_at = Some(refreshed_at);
+        result.revision_after = Some(body_revision(&body));
+        result.choices = choices;
+        result.decisions = Some(decisions);
+        result.changes = changes;
+        if draft.has_decisions {
+            result.dropped.push("Decisions".to_owned());
+        }
+        result
+            .dropped
+            .extend(skipped.into_iter().map(|h| format!("Decision: {h}")));
+        if draft.has_open_questions {
+            result.dropped.push("Open questions".to_owned());
+        }
+        let promote = labels.is_some();
+        if promote {
+            result.labels = RefineLabelChanges {
+                add: vec!["spec: ready".to_owned()],
+                remove: vec!["spec: draft".to_owned()],
+            };
+        }
+        Ok(Some(ApplyEdit {
+            body,
+            amendments,
+            promote,
+        }))
+    }
+}
+
+fn stale_gap(message: String) -> RefineDraftGap {
+    RefineDraftGap {
+        section: RefineGapSection::Foreman,
+        rule: "draft-stale".to_owned(),
+        message,
+    }
+}
+
+fn check_body_choices(
+    body: &str,
+    draft: &ParsedDraft,
+    result: &mut RefineResult,
+) -> Option<RefineChoiceChanges> {
+    let live_headings = headings(body);
+    for name in ["Choices made", "Foreman"] {
+        if live_headings
+            .iter()
+            .filter(|h| h.level == 2 && heading_matches(&h.text, name))
+            .count()
+            > 1
+        {
+            result.findings.push(format!("ambiguous {name} sections"));
+            return None;
+        }
+    }
+
+    if let Some(dw) = draft.done_when.as_ref()
+        && !draft
+            .decisions
+            .iter()
+            .any(|decision| is_valid_dated_decision_heading(&decision.heading))
+        && own_section_text(body, "Done when").unwrap_or_default() != dw.trim()
+    {
+        result.gaps.push(RefineDraftGap {
+            section: RefineGapSection::DoneWhen,
+            rule: "done-when-decision".to_owned(),
+            message: "changed Done when needs a dated Decision".to_owned(),
+        });
+        record_gap_findings(result);
+        return None;
+    }
+
+    let existing = own_section_text(body, "Choices made").unwrap_or_default();
+    let (choices, missing) = classify_choices(&existing, &draft.own_choices);
+    if !missing.is_empty() {
+        result.findings = missing.into_iter().map(|t| format!(
+            r#"missing existing choice: "{t}"; keep it or declare a Dropped choice with a reason"#
+        )).collect();
+        return None;
+    }
+
+    let dw_source = draft.done_when.as_ref().map(|dw| {
+        format!(
+            "## Done when
+{dw}"
+        )
+    });
+    result.gaps = coverage_gaps(
+        dw_source.as_deref().unwrap_or(body),
+        &draft.own_choices,
+        &draft.lane,
+        body,
+    );
+    result.gaps.extend(contradiction_gaps(&choices));
+    if result.gaps.is_empty() {
+        Some(choices)
+    } else {
+        record_gap_findings(result);
+        None
+    }
+}
+
+fn ready_labels(issue: &Issue) -> Option<Vec<String>> {
+    has_spec_label(&issue.labels, "spec: draft").then(|| {
+        let mut labels: Vec<_> = issue
+            .labels
+            .iter()
+            .filter(|lbl| !lbl.eq_ignore_ascii_case("spec: draft"))
+            .cloned()
+            .collect();
+        if !has_spec_label(&labels, "spec: ready") {
+            labels.push("spec: ready".to_owned());
+        }
+        labels
+    })
+}
+
+fn edited_lint(
+    snapshot: &Snapshot,
+    issue: &Issue,
+    body: &str,
+    labels: Option<&[String]>,
+) -> Vec<String> {
+    let mut patched_issue = issue.clone();
+    patched_issue.body = body.to_owned();
+    if let Some(labels) = labels {
+        patched_issue.labels = labels.to_vec();
+    }
+    let snapshot = replace_issue_in_snapshot(snapshot, &patched_issue);
+    let subject = format!("#{}", issue.number);
+    lint_snapshot(&snapshot, None)
+        .findings
+        .into_iter()
+        .filter(|f| f.subject == subject && f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.rule.as_str(), f.message))
+        .collect()
+}
+
+struct ApplyEdit {
+    body: String,
+    amendments: Vec<DetectedAmendment>,
+    promote: bool,
+}
+
+async fn publish_apply(
+    core: &DaemonCore,
+    mut issue: IssueRecord,
+    edit: ApplyEdit,
+    result: &mut RefineResult,
+) -> ForemandResult<()> {
+    let repo = issue.repo.clone();
+    let github = GitHubGateway::for_repo(core, &repo)?;
+    if !publish_body(core, &github, &mut issue, edit.body, result).await? {
+        return Ok(());
+    }
+    result.founder_notices = amendment_notices(&repo, issue.number, &edit.amendments);
+    if edit.promote {
+        promote_labels(core, &github, issue, result).await?;
+    }
+    Ok(())
+}
+
+async fn validate_staging(
+    core: &DaemonCore,
+    repo: &str,
+    issue: u64,
+    obligations: &[PerformanceObligation],
+    result: &mut RefineResult,
+) -> ForemandResult<()> {
+    for ob in obligations {
+        if ob.pre_arm != "staged" {
+            continue;
+        }
+        let reason_enum = ob
+            .staged
+            .as_ref()
+            .and_then(|s| s.reason.as_deref())
+            .and_then(|r| r.parse::<StagingReason>().ok());
+        match reason_enum {
+            None => result.gaps.push(RefineDraftGap {
+                section: RefineGapSection::Foreman,
+                rule: "performance-grant-missing".to_owned(),
+                message: format!(
+                    "performance-grant-missing: {}: invalid or missing staging reason",
+                    ob.id
+                ),
+            }),
+            Some(sr) => {
+                let auth = handle_authority_check(
+                    core,
+                    AuthorityCheckParams {
+                        repo: repo.to_owned(),
+                        action: AuthorityAction::StagedVerification,
+                        subject: Some(issue),
+                        destination: None,
+                        environment: None,
+                        workload: None,
+                        staging_reason: Some(sr),
+                    },
+                )
+                .await?;
+                if auth.decision != AuthorityDecisionKind::Allow || auth.grant_id.is_none() {
+                    let detail = auth
+                        .reasons
+                        .iter()
+                        .map(|r| r.reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    result.gaps.push(RefineDraftGap {
+                        section: RefineGapSection::Foreman,
+                        rule: "performance-grant-missing".to_owned(),
+                        message: format!(
+                            "performance-grant-missing: {}: {}",
+                            ob.id,
+                            if detail.is_empty() {
+                                "no covering grant"
+                            } else {
+                                detail.as_str()
+                            }
+                        ),
+                    });
+                } else {
+                    result.warnings.push(format!(
+                        "performance staging {}: grant {} revision {}",
+                        ob.id,
+                        auth.grant_id.as_deref().unwrap_or(""),
+                        auth.policy_revision
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

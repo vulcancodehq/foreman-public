@@ -1,0 +1,11 @@
+description: pair.evidence_repeat accepts only every-head or once-per-pr
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  pair:
+    evidence_repeat: once
+  control_issue: 1
+expect:
+  - { rule: config-invalid, subject: repo }

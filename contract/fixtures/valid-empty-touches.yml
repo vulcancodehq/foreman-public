@@ -1,0 +1,65 @@
+description: A lane that edits no file can run alongside a lane editing a hotspot.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  hotspots: [src/shared.ts]
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+    - number: 2
+      type: Task
+      title: Update the shared helper
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        Update the shared helper.
+        ## Done when
+        - [ ] The helper handles an empty input.
+        ## Out of scope
+        Other helpers.
+        ## Choices made
+        Keep the existing API.
+        ## Foreman
+        ```yaml
+        lane:
+          base: b2899ef
+          refreshed_at: 2026-10-02T15:01:52Z
+          touches: [src/shared.ts]
+          reads: [src/config.ts]
+          resources: []
+          run_surface: none
+        ```
+    - number: 3
+      type: Task
+      title: Record investigation findings
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        Record the investigation findings in this issue body.
+        ## Done when
+        - [ ] This body records the findings and their limits.
+        ## Out of scope
+        Implementation.
+        ## Choices made
+        The lane edits no repository file; findings go in the issue body.
+        ## Foreman
+        ```yaml
+        lane:
+          base: b2899ef
+          refreshed_at: 2026-10-02T15:01:52Z
+          touches: []
+          reads: []
+          resources: []
+          run_surface: none
+        ```
+  pullRequests:
+    - number: 20
+      headRefName: feat/2-shared
+      closingIssues: [2]
+      files: [src/shared.ts, changes/2-shared.md]
+      autoMerge: true
+expect: []

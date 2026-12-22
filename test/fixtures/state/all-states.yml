@@ -1,0 +1,155 @@
+description: All derived states, with open and closed blockers and overlapping gates.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+today: "2026-09-27"
+running: [2, 10]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+    - number: 2
+      title: Invalid item
+      labels: [area: app]
+      body: '## Goal\nNeeds a spec.'
+    - number: 3
+      title: Epic
+      type: Epic
+      labels: [area: app]
+      milestone: null
+      subIssues: [4]
+      body: |
+        ## Goal
+        Ship the feature.
+    - number: 4
+      title: Child and open blocker
+      parent: 3
+      labels: [area: app, priority: p1, spec: ready]
+      body: &agent |
+        ## Goal
+        Deliver a useful change.
+
+        ## Done when
+        - [ ] A focused check passes.
+
+        ## Out of scope
+        Nothing else.
+
+        ## Choices made
+        Use the existing interface.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [src/feature.ts]
+        ```
+    - number: 5
+      title: Human item
+      labels: [area: app, priority: p1, needs: human, foreman: hold]
+      body: |
+        ## Goal
+        Provision the account.
+
+        ## Done when
+        - [ ] Account exists.
+    - number: 6
+      title: Held item
+      labels:
+        [area: app, priority: p1, spec: ready, foreman: hold, needs: decision]
+      body: *agent
+    - number: 7
+      title: Decision gate
+      labels: [area: app, priority: p1, spec: ready, needs: decision]
+      body: |
+        ## Goal
+        Deliver a useful change.
+
+        ## Done when
+        - [ ] A focused check passes.
+
+        ## Out of scope
+        Nothing else.
+
+        ## Choices made
+        Pending.
+
+        ### Decision needed, 2026-09-27
+        Choose the option.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [src/feature.ts]
+        ```
+    - number: 8
+      title: Future date gate
+      labels: [area: app, priority: p1, spec: ready]
+      body: |
+        ## Goal
+        Deliver a useful change.
+
+        ## Done when
+        - [ ] A focused check passes.
+
+        ## Out of scope
+        Nothing else.
+
+        ## Choices made
+        Use the existing interface.
+
+        ## Foreman
+        ```yaml
+        not_before: 2026-09-28
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [src/feature.ts]
+        ```
+    - number: 9
+      title: In review
+      labels: [area: app, priority: p1, spec: ready]
+      blockedBy: [4]
+      body: *agent
+    - number: 10
+      title: In progress
+      labels: [area: app, priority: p1, spec: ready]
+      blockedBy: [4]
+      body: *agent
+    - number: 11
+      title: Blocked
+      labels: [area: app, priority: p1, spec: ready]
+      blockedBy: [90, 4, 4]
+      body: *agent
+    - number: 12
+      title: Refinable
+      labels: [area: app, priority: p2, spec: draft]
+      blockedBy: [90]
+      body: *agent
+    - number: 13
+      title: Ready despite approval label
+      labels: [area: app, priority: p1, spec: ready, needs: approval]
+      blockedBy: [90]
+      body: *agent
+  pullRequests:
+    - number: 91
+      closingIssues: [2, 7, 8, 9]
+expect:
+  - { number: 2, state: invalid }
+  - { number: 3, state: container, reasons: [Epic] }
+  - { number: 4, state: ready, reasons: ["spec: ready"] }
+  - { number: 5, state: human, reasons: ["needs: human"] }
+  - { number: 6, state: held, reasons: ["foreman: hold"] }
+  - { number: 7, state: gated, reasons: ["needs: decision"] }
+  - { number: 8, state: gated, reasons: ["not_before 2026-09-28"] }
+  - { number: 9, state: in_review, reasons: ["open PR #91"] }
+  - { number: 10, state: in_progress, reasons: ["running lane"] }
+  - { number: 11, state: blocked, reasons: ["blocked by #4"] }
+  - { number: 12, state: refinable, reasons: ["spec: draft"] }
+  - { number: 13, state: ready, reasons: ["spec: ready"] }

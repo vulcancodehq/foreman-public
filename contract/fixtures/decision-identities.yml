@@ -1,0 +1,217 @@
+description: Identified questions require explicitly linked answers.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 10
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        q
+        ### Decision, 2026-10-16 (founder; D1): hold until #42
+    - number: 11
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        ### Decision, 2026-10-16 (founder; D1; answers Q1)
+    - number: 12
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision, 2026-10-16 (founder; D1; answers Q99; supersedes D99)
+    - number: 13
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        ### Decision, 2026-10-16 (coordinator; D1; answers Q1)
+    - number: 14
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15
+        ### Decision, 2026-10-16 (founder): hold
+    - number: 15
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        ### Decision, 2026-10-16 (founder; D1; answers Q1)
+    - number: 16
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; investigation; source: specification.md#Q-001)
+        ### Decision needed, 2026-10-15 (Q2; coordinator; source: specification.md#Q-001)
+    - number: 17
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q01; founder)
+    - number: 18
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        ### Decision, 2026-10-16 (founder; D1; answers Q1)
+        ### Decision, 2026-10-16 (founder; D2; supersedes D1)
+    - number: 19
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        q
+        <!-- foreman-parked: implementation-choice -->
+        ### Decision, 2026-10-16 (coordinator; D1; answers Q1)
+        Authority: grant routine revision 1, action implementation-choice, decision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+    - number: 20
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        ### Decision needed, 2026-10-15 (Q1; founder)
+        q
+        <!-- foreman-parked: implementation-choice -->
+        ### Decision, 2026-10-16 (coordinator; D1; answers Q1)
+        Authority: grant routine revision 1, action scope-amendment, decision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+    - number: 21
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        Preserve filed delivery.
+        ## Done when
+        - [ ] The first request includes all recorded events.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        ### Decision, 2026-10-20 (coordinator): delivery boundary
+        "The first request includes all recorded events" is clarified.
+    - number: 22
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        Preserve filed delivery.
+        ## Done when
+        - [ ] Archived entries display a notes badge.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        ### Decision, 2026-10-20 (coordinator): delivery boundary
+        "Archived entries display a notes badge" is out of this lane.
+    - number: 23
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        Preserve filed delivery.
+        ## Done when
+        - [ ] The review page offers a complete pass.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        ### Decision, 2026-10-20 (coordinator): delivery boundary
+        "The review page offers a complete pass" is outside this issue.
+
+    - number: 24
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        Preserve filed delivery.
+        ## Done when
+        - [ ] Status shows "paused" for held lanes.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        ### Design
+        - Defer "Status shows "paused" for held lanes" until status indicators ship.
+
+expect:
+  - { rule: decision-ungated, subject: "#10" }
+  - { rule: decision-id-duplicate, subject: "#11" }
+  - { rule: decision-link-invalid, subject: "#12" }
+  - { rule: decision-gate-unexplained, subject: "#12" }
+  - { rule: decision-owner-mismatch, subject: "#13" }
+  - { rule: decision-unidentified, subject: "#14" }
+  - { rule: decision-gate-unexplained, subject: "#15" }
+  - { rule: decision-id-duplicate, subject: "#16" }
+  - { rule: decision-heading-format, subject: "#17" }
+  - { rule: decision-owner-mismatch, subject: "#20" }
+  - { rule: done-when-amendment-unauthorized, subject: "#21" }
+  - { rule: done-when-amendment-unauthorized, subject: "#22" }
+  - { rule: done-when-amendment-unauthorized, subject: "#23" }
+  - { rule: done-when-amendment-unauthorized, subject: "#24" }

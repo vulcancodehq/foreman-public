@@ -1,0 +1,17 @@
+description: valid-release-policy.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  health:
+    required_checks: [{name: check, app: github-actions}]
+  release:
+    checks: [{name: release, app: github-actions}]
+  control_issue: 1
+snapshot:
+  requiredChecks: [check]
+  issues:
+    - number: 1
+      title: Control
+expect: []

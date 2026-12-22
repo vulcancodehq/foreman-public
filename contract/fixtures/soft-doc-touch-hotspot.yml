@@ -1,0 +1,12 @@
+description: A soft doc selector cannot cover a file protected by a hotspot.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  lanes:
+    soft_doc_touches: [docs/setup.md#roles-file]
+  hotspots: ['docs/*.md']
+snapshot: {}
+expect:
+  - { rule: config-invalid, subject: repo }

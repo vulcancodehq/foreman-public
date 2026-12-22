@@ -1,0 +1,15 @@
+description: Health checks are independent of required PR checks.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [Pair review]
+  health:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  requiredChecks: [Pair review]
+  issues:
+    - number: 1
+      title: Control
+expect: []

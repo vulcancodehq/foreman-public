@@ -1,0 +1,34 @@
+description: A linked PR without a change fragment warns; unlinked PRs use their own rule.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - { number: 1, title: control }
+  pullRequests:
+    - {
+        number: 20,
+        headRefName: feat/2-one,
+        closingIssues: [2],
+        files: [src/one.ts],
+      }
+    - {
+        number: 21,
+        headRefName: feat/3-two,
+        closingIssues: [3],
+        files: [src/two.ts, changes/3-two.md],
+      }
+    - {
+        number: 22,
+        headRefName: feat/4-three,
+        closingIssues: [4],
+        files: [changes/nested/4-three.md],
+      }
+    - { number: 23, headRefName: feat/5-four, closingIssues: [], files: [] }
+expect:
+  - { rule: pr-change-fragment-missing, subject: "PR #20" }
+  - { rule: pr-change-fragment-missing, subject: "PR #22" }
+  - { rule: pr-unlinked, subject: "PR #23" }

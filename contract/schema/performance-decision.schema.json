@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:performance-decision:1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9_.-]+/[a-z0-9_.-]+$"
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "decided_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "declaration_identity": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "verdict": {
+      "enum": ["passed", "failed", "inconclusive", "blocked", "staged", "none"]
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "block_digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "obligations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                  "maxLength": 200
+                },
+                "workload": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                  "maxLength": 200
+                },
+                "input_class": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                  "maxLength": 200
+                },
+                "verdict": {
+                  "enum": [
+                    "passed",
+                    "failed",
+                    "inconclusive",
+                    "blocked",
+                    "staged"
+                  ]
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                    "maxLength": 200
+                  }
+                },
+                "ticket": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                      "maxLength": 200
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "workload_digest": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "budget": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "statistic": {
+                          "enum": ["max", "median", "p95"]
+                        },
+                        "ceiling": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "unit": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "samples": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "warmup": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "load": {
+                          "enum": ["quiet", "normal"]
+                        }
+                      },
+                      "required": [
+                        "statistic",
+                        "ceiling",
+                        "unit",
+                        "samples",
+                        "warmup",
+                        "load"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "parameter_set": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                          "maxLength": 200
+                        },
+                        "version": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      },
+                      "required": ["id", "version"]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "staging_grant": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+                          "maxLength": 200
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      },
+                      "required": ["id", "revision"]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "observed": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "low": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "high": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "ok": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "censored": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "invalid": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": ["low", "high", "ok", "censored", "invalid"]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "improvement": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "id",
+                "workload",
+                "input_class",
+                "verdict",
+                "reasons",
+                "ticket",
+                "workload_digest",
+                "budget",
+                "parameter_set",
+                "staging_grant",
+                "observed"
+              ]
+            }
+          }
+        },
+        "required": ["number", "block_digest", "obligations"]
+      }
+    }
+  },
+  "required": [
+    "version",
+    "repo",
+    "pr",
+    "head",
+    "decided_at",
+    "declaration_identity",
+    "verdict",
+    "issues"
+  ]
+}

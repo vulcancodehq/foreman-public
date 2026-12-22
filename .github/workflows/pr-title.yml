@@ -1,0 +1,29 @@
+name: PR title
+
+# pull_request_target runs this file from the default branch, never from the
+# PR branch, and the checkout below is the base branch, never the PR head.
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  title:
+    name: Conventional PR title
+    # The org variable CI_RUNS_ON routes this job to the llm-box runners;
+    # clearing it falls back to hosted runners (docs/development.md).
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Validate PR title
+        run: node scripts/check-pr-title.ts
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}

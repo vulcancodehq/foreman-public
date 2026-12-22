@@ -1,0 +1,308 @@
+name: Release Native Binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      local_fallback:
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      MIRROR_PUSH_TOKEN:
+        required: false
+    outputs:
+      promotion_gate_bypassed:
+        value: ${{ jobs.publish.outputs.promotion_gate_bypassed }}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish or repair (e.g. v0.266.5)"
+        required: true
+        type: string
+      local_fallback:
+        description: Build native binaries in the private repository
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foreman-release-binaries-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mirror-build:
+    if: ${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    outputs:
+      mirror_run_id: ${{ steps.sync.outputs.mirror_run_id }}
+      mirror_tag_sha: ${{ steps.sync.outputs.mirror_tag_sha }}
+      mirror_expected_event: ${{ steps.sync.outputs.mirror_expected_event }}
+    steps:
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          tag: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - id: sync
+        run: node scripts/mirror-ci.ts sync-release --tag "$TAG"
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          MIRROR_PUSH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
+
+  build:
+    if: ${{ github.repository == 'vulcancodehq/foreman' && (vars.MIRROR_CI_ENABLED == 'false' || inputs.local_fallback == true) }}
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runs_on: ${{ fromJSON(vars.CI_MACOS_RUNS_ON || '"macos-15"') }}
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ${{ fromJSON(vars.CI_LINUX_ARM_RUNS_ON || '"ubuntu-24.04-arm"') }}
+    steps:
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          tag: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build native release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" \
+            -p foreman-cli \
+            -p foreman-roles-helper \
+            -p pair-cli \
+            -p foremand \
+            -p foreman-brokerd \
+            -p foreman-relayd \
+            -p foreman-reviewerd \
+            -p foreman-qad \
+            -p foreman-diagd
+      - name: Smoke-check binary versions
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin_dir="target/$TARGET/release"
+          foreman_json=$("$bin_dir/foreman" --version --json)
+          foreman_ver=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$foreman_json")
+          test "$foreman_ver" = "$VERSION"
+          for bin in pair foremand foreman-brokerd foreman-relayd foreman-reviewerd foreman-qad foreman-diagd; do
+            out=$("$bin_dir/$bin" --version)
+            echo "$out"
+            test "$out" = "$bin $VERSION"
+          done
+      - name: Stage native release bundle
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/packaging/native-release.ts bundle \
+            --target-dir "target/$TARGET/release" \
+            --version "$VERSION" \
+            --target "$TARGET" \
+            --out-dir dist-native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: dist-native/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [mirror-build, build]
+    if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && ((needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}
+    outputs:
+      promotion_gate_bypassed: ${{ steps.publish.outputs.promotion_gate_bypassed }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: foreman-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          tag: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Download verified mirror artifacts
+        if: ${{ needs.mirror-build.result == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          MIRROR_RUN_ID: ${{ needs.mirror-build.outputs.mirror_run_id }}
+          MIRROR_TAG_SHA: ${{ needs.mirror-build.outputs.mirror_tag_sha }}
+          MIRROR_EXPECTED_EVENT: ${{ needs.mirror-build.outputs.mirror_expected_event }}
+        run: |
+          node scripts/mirror-ci.ts download-release --tag "$TAG" \
+            --run-id "$MIRROR_RUN_ID" --expected-sha "$MIRROR_TAG_SHA" \
+            --expected-event "$MIRROR_EXPECTED_EVENT" --out-dir dist-native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.build.result == 'success' }}
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist-native
+      - name: Verify checksums and render release metadata
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist-native
+            for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+              sha256sum -c "foreman-${VERSION}-${target}.tar.gz.sha256"
+            done
+          )
+          node scripts/packaging/native-release.ts checksums \
+            --out dist-native/SHA256SUMS \
+            "dist-native/foreman-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            "dist-native/foreman-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "dist-native/foreman-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+          node scripts/packaging/native-release.ts formula \
+            --version "$VERSION" \
+            --checksums-dir dist-native \
+            --out dist-native/foreman.rb
+      - name: Upload native assets and publish release
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_PROMOTION_GATE: ${{ vars.RELEASE_PROMOTION_GATE }}
+        run: |
+          set -euo pipefail
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+          [[ "$draft" == true || "$draft" == false ]]
+          native=()
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            archive="foreman-${VERSION}-${target}.tar.gz"
+            native+=("$archive" "$archive.sha256")
+          done
+          native+=(SHA256SUMS foreman.rb)
+          gh release upload "$TAG" "${native[@]/#/dist-native/}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          inventory=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '
+            .assets[] | select(.state == "uploaded" and (.size | type) == "number" and .size > 0) | .name
+          ')
+          distribution="foreman-distribution-${VERSION}.tar.gz"
+          for name in "${native[@]}" "$distribution" "$distribution.sha256" release.json; do
+            if ! grep -Fxq -- "$name" <<< "$inventory"; then
+              echo "Missing or incomplete release asset $name on $TAG" >&2
+              exit 1
+            fi
+          done
+          # An interrupted retry can leave two uploaded files from different builds.
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf -- "$verify_dir"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$verify_dir" \
+            --pattern "$distribution" --pattern "$distribution.sha256"
+          (
+            cd "$verify_dir"
+            for path in "$distribution" "$distribution.sha256"; do
+              if [[ -L "$path" || ! -f "$path" || ! -s "$path" ]]; then
+                echo "Expected a nonempty regular file for $path" >&2
+                exit 1
+              fi
+            done
+            if [[ ! $(cat "$distribution.sha256") =~ ^[0-9a-f]{64}"  $distribution"$ ]]; then
+              echo "Invalid checksum file for $distribution" >&2
+              exit 1
+            fi
+            sha256sum -c "$distribution.sha256"
+          )
+          publish_flags=(--prerelease --latest=false)
+          promotion_gate_bypassed=false
+          if [[ "${RELEASE_PROMOTION_GATE:-}" == false ]]; then
+            publish_flags=(--latest)
+            promotion_gate_bypassed=true
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${publish_flags[@]}"
+          fi
+          echo "promotion_gate_bypassed=$promotion_gate_bypassed" >> "$GITHUB_OUTPUT"

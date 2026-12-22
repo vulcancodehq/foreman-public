@@ -1,0 +1,29 @@
+[package]
+name = "pair-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pair"
+path = "src/bin/pair.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-protocol.workspace = true
+foreman-ipc.workspace = true
+foreman-host-config.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+secrecy.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+foreman-test-support.workspace = true
+tempfile.workspace = true

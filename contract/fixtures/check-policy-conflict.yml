@@ -1,0 +1,18 @@
+description: check-policy-conflict.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  release:
+    checks: [check]
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  requiredChecks: [check]
+  issues:
+    - number: 1
+      title: Control
+expect:
+  - rule: check-policy-conflict
+    subject: repo

@@ -1,0 +1,988 @@
+//! Contract fixture, schema, and example verification suite.
+//! Exercises all 60 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
+//! all `contract/examples/*.json`, and every documented rule in `contract/CONTRACT.md`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use foreman_contract::lint::{RuleId, lint_snapshot};
+use foreman_contract::schema::{
+    SCHEMA_FILES, schema_document, validate_command_error, validate_command_result,
+    validate_confirmation_result, validate_foreman_block, validate_measure_observation,
+    validate_measure_observation_paths, validate_performance_decision, validate_schema,
+    validate_snapshot, validate_watch_event, validate_watch_event_envelope,
+};
+use foreman_contract::snapshot::{
+    BlockerRef, Issue, IssueState, parse_fixture_yaml, parse_snapshot_json,
+};
+use foreman_protocol::admin::FounderNoticeRecordResult;
+use foreman_protocol::{RefineNextResult, RefineResult, RepoStateResult, WatchEvent};
+use regex::Regex;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+fn contract_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contract")
+}
+
+#[test]
+fn lint_warns_about_each_retired_role_setting() {
+    let fixture = parse_fixture_yaml(include_str!(
+        "../../../../contract/fixtures/pair-settings.yml"
+    ))
+    .expect("parse fixture");
+    let report = lint_snapshot(&fixture.snapshot, None);
+    let warnings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.rule.as_str() == "pair-role-key-ignored")
+        .collect();
+    assert_eq!(warnings.len(), 2);
+    for key in ["implementer_effort", "reviewer_model"] {
+        let warning = warnings
+            .iter()
+            .find(|f| f.message.contains(key))
+            .expect(key);
+        assert_eq!(warning.subject, "repo");
+        assert_eq!(warning.severity.to_string(), "warning");
+        assert!(warning.message.contains("foreman roles set"));
+    }
+}
+
+#[test]
+fn all_60_contract_fixtures_match_expected_findings_and_schema() {
+    let fixtures_dir = contract_dir().join("fixtures");
+    let mut files: Vec<PathBuf> = fs::read_dir(&fixtures_dir)
+        .expect("read contract/fixtures")
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|e| e.to_str()) == Some("yml")).then_some(path)
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files.len(),
+        60,
+        "expected exactly 60 YAML fixtures in contract/fixtures"
+    );
+
+    let loaded: Vec<(String, String)> = files
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let text = fs::read_to_string(path).expect("read fixture file");
+            (name, text)
+        })
+        .collect();
+
+    let _ = foreman_contract::schema::validate_run_surface_reference("skills/x#y");
+    let _ = validate_snapshot(&serde_json::json!({}));
+    let _ = foreman_contract::parse_config(
+        "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\n",
+    );
+    let _ = foreman_contract::body::read_foreman_block(
+        "## Foreman\n```yaml\nnot_before: 2026-01-01\n```\n",
+    );
+
+    let start = Instant::now();
+    let mut exercised: HashSet<RuleId> = HashSet::new();
+
+    for (name, text) in &loaded {
+        let fixture = parse_fixture_yaml(text)
+            .unwrap_or_else(|e| panic!("failed to parse fixture {name}: {e}"));
+
+        let snap_val = serde_json::to_value(&fixture.snapshot).expect("serialize snapshot");
+        validate_snapshot(&snap_val)
+            .unwrap_or_else(|e| panic!("fixture {name} snapshot violates schema: {e}"));
+
+        let report = lint_snapshot(&fixture.snapshot, None);
+        let payload = serde_json::to_value(report.to_cli_json()).expect("serialize lint payload");
+        validate_command_result("lint", &payload)
+            .unwrap_or_else(|e| panic!("fixture {name} lint payload violates schema: {e}"));
+        for f in &report.findings {
+            exercised.insert(f.rule);
+            assert_eq!(
+                f.severity,
+                f.rule.severity(),
+                "fixture {name}: severity mismatch for {}",
+                f.rule
+            );
+        }
+
+        let mut actual: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| format!("{} {}", f.rule.as_str(), f.subject))
+            .collect();
+        actual.sort();
+
+        let mut expected: Vec<String> = fixture
+            .expect
+            .iter()
+            .map(|f| format!("{} {}", f.rule, f.subject))
+            .collect();
+        expected.sort();
+
+        assert_eq!(
+            actual,
+            expected,
+            "fixture {name} mismatch.\nActual detailed findings:\n{}",
+            report
+                .findings
+                .iter()
+                .map(|f| format!("  {} {}: {}", f.rule.as_str(), f.subject, f.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    let elapsed = start.elapsed();
+    eprintln!(
+        "60 contract fixtures parsed + schema-validated + linted in {:.2}ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
+
+    let unexercised: Vec<&str> = RuleId::ALL
+        .iter()
+        .filter(|(rule, _)| !exercised.contains(rule))
+        .map(|(rule, _)| rule.as_str())
+        .collect();
+    assert!(
+        unexercised.is_empty(),
+        "rules not exercised by any fixture: {unexercised:?}"
+    );
+}
+
+#[test]
+fn lint_reports_ui_leaves_without_native_seed_ordering() {
+    let fixture = parse_fixture_yaml(include_str!(
+        "../../../../contract/fixtures/synthetic-seed-unordered.yml"
+    ))
+    .expect("parse fixture");
+    fn native_blocker(number: u64) -> BlockerRef {
+        BlockerRef {
+            number,
+            state: IssueState::Open,
+            repo: None,
+        }
+    }
+    type Case = (&'static str, u64, fn(&mut Issue), &'static [u64]);
+    let cases: &[Case] = &[
+        ("reversed and unordered", 5, |_| {}, &[4, 5]),
+        (
+            "local native blocker",
+            5,
+            |ui| ui.blocked_by.push(native_blocker(3)),
+            &[4],
+        ),
+        (
+            "same issue number in another repository",
+            5,
+            |ui| {
+                ui.blocked_by.push(BlockerRef {
+                    repo: Some("example/other".into()),
+                    ..native_blocker(3)
+                })
+            },
+            &[4, 5],
+        ),
+        (
+            "path through an issue outside the Epic",
+            2,
+            |epic| {
+                epic.sub_issues.retain(|child| child.number != 6);
+            },
+            &[4, 5, 7],
+        ),
+        (
+            "incomplete Epic hierarchy",
+            2,
+            |epic| epic.hierarchy_complete = Some(false),
+            &[],
+        ),
+        (
+            "incomplete blocker evidence on an intermediary",
+            6,
+            |leaf| leaf.blockers_complete = Some(false),
+            &[],
+        ),
+        (
+            "closed seed leaf",
+            2,
+            |epic| {
+                epic.sub_issues
+                    .iter_mut()
+                    .find(|child| child.number == 3)
+                    .unwrap()
+                    .state = IssueState::Closed;
+            },
+            &[],
+        ),
+        (
+            "design leaf with a seed goal",
+            3,
+            |seed| {
+                seed.body
+                    .push_str("\n## Foreman\n```yaml\ndesign: {for: 4}\n```\n");
+            },
+            &[],
+        ),
+        (
+            "design leaf with a UI path",
+            5,
+            |ui| {
+                ui.body
+                    .push_str("\n## Foreman\n```yaml\ndesign: {for: 4}\n```\n");
+            },
+            &[4],
+        ),
+        (
+            "seed phrases in a fence or dated subsection",
+            3,
+            |seed| {
+                seed.body = "## Goal\nKeep the demo data.\n\n```text\nsynthetic seed\n```\n\n### Decision, 2026-09-27\nInvestigate a synthetic fixture.\n".into();
+            },
+            &[],
+        ),
+    ];
+    let issue_number = Regex::new(r"#(\d+)").unwrap();
+    for &(name, number, edit, expected) in cases {
+        let mut snapshot = fixture.snapshot.clone();
+        edit(
+            snapshot
+                .issues
+                .iter_mut()
+                .find(|i| i.number == number)
+                .unwrap(),
+        );
+        let report = lint_snapshot(&snapshot, None);
+        let findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule.as_str() == "synthetic-seed-unordered")
+            .collect();
+        if expected.is_empty() {
+            assert!(findings.is_empty(), "{name}: {findings:?}");
+            continue;
+        }
+        assert_eq!(findings.len(), 1, "{name}: {findings:?}");
+        assert_eq!(findings[0].subject, "#3", "{name}");
+        assert_eq!(findings[0].severity.as_str(), "warning", "{name}");
+        let named_ui_leaves: Vec<u64> = issue_number
+            .captures_iter(&findings[0].message)
+            .map(|capture| capture[1].parse().unwrap())
+            .collect();
+        assert_eq!(named_ui_leaves, expected, "{name}");
+    }
+
+    let config_without_qa =
+        "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1";
+    let report = lint_snapshot(&fixture.snapshot, Some(config_without_qa));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn lint_validates_soft_doc_touch_paths_and_protected_overlap() {
+    let fixture = parse_fixture_yaml(include_str!(
+        "../../../../contract/fixtures/valid-soft-doc-touches.yml"
+    ))
+    .expect("parse fixture");
+    let cases = [
+        ("docs/commands.md", "contract/CONTRACT.md", true),
+        ("*.md", "contract/CONTRACT.md", true),
+        ("docs/**/*.md", "src/**", true),
+        ("docs/**/*.md", "docs/**/*.rs", true),
+        ("docs/setup.md#roles-file", "docs/generated/**", true),
+        ("docs/guides/*.mdx", "docs/generated/**", true),
+        ("docs/deep/overview.markdown", "src/**", true),
+        ("src/lib.rs", "docs/**", false),
+        ("src/index.ts#main", "docs/**", false),
+        ("Cargo.toml", "docs/**", false),
+        ("package.json", "docs/**", false),
+        ("*", "src/**", false),
+        ("**", "src/**", false),
+        ("docs/**", "src/**", false),
+        ("", "src/**", false),
+        ("#only", "src/**", false),
+        (".md", "src/**", false),
+        ("docs/.md", "src/**", false),
+        (".mdx", "src/**", false),
+        ("docs/.mdx", "src/**", false),
+        (".markdown", "src/**", false),
+        ("docs/.markdown", "src/**", false),
+        ("../foo.md", "src/**", false),
+        ("docs/../foo.md", "src/**", false),
+        ("/docs/foo.md", "src/**", false),
+        (" docs/foo.md", "src/**", false),
+        ("docs/foo.md ", "src/**", false),
+        ("docs/foo.md #a", "src/**", false),
+        ("docs/foo.md#sec#extra", "src/**", false),
+        ("docs/foo.md# a ", "src/**", false),
+        ("docs/foo.md#a b", "src/**", false),
+        ("docs/setup.md#", "src/**", false),
+        ("docs/setup.md#roles-file", "docs/setup.md", false),
+        ("docs/commands.md", "docs/**", false),
+        ("docs/**/*.md", "docs/commands.md", false),
+        ("docs/**/*.md", "docs/guides/**", false),
+    ];
+    for (selector, hotspot, valid) in cases {
+        let config = format!(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nlanes:\n  soft_doc_touches: {}\nhotspots: {}\n",
+            json!([selector]),
+            json!([hotspot]),
+        );
+        let report = lint_snapshot(&fixture.snapshot, Some(&config));
+        assert_eq!(report.has_errors(), !valid, "{selector:?}: {report:?}");
+        if !valid {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == RuleId::ConfigInvalid)
+            );
+        }
+    }
+
+    let serial = r#"contract: 2
+areas: [app]
+merge:
+  required_checks: [check]
+control_issue: 1
+lanes:
+  soft_doc_touches: ['docs/migrations/*.md']
+serial_resources:
+  - name: migrations
+    paths: ['docs/migrations/**']
+"#;
+    let report = lint_snapshot(&fixture.snapshot, Some(serial));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == RuleId::ConfigInvalid)
+    );
+}
+
+#[test]
+fn every_rule_is_documented_in_contract_md_with_matching_severity() {
+    let contract_md =
+        fs::read_to_string(contract_dir().join("CONTRACT.md")).expect("read contract/CONTRACT.md");
+    assert_eq!(RuleId::ALL.len(), 70);
+    for &(rule, severity) in RuleId::ALL {
+        let pat = format!(
+            r"\| `{}` +\| {} +\|",
+            regex::escape(rule.as_str()),
+            severity.as_str()
+        );
+        let re = Regex::new(&pat).expect("valid regex");
+        assert!(
+            re.is_match(&contract_md),
+            "rule {} ({}) not documented in contract/CONTRACT.md",
+            rule.as_str(),
+            severity.as_str()
+        );
+    }
+}
+
+#[test]
+fn finding_rule_schema_matches_lint_rule_ids() {
+    let schema = schema_document("command-results").expect("parse command-results schema");
+    let mut schema_rules: Vec<&str> = schema
+        .pointer("/$defs/Finding/properties/rule/enum")
+        .and_then(Value::as_array)
+        .expect("Finding.rule enum")
+        .iter()
+        .map(|value| value.as_str().expect("string Finding.rule enum entry"))
+        .collect();
+    let mut lint_rules: Vec<&str> = RuleId::ALL.iter().map(|(rule, _)| rule.as_str()).collect();
+    schema_rules.sort_unstable();
+    lint_rules.sort_unstable();
+    assert_eq!(
+        schema_rules, lint_rules,
+        "Finding.rule enum must match RuleId"
+    );
+}
+
+#[test]
+fn all_9_schemas_compile_offline_and_validate_all_contract_examples() {
+    assert_eq!(SCHEMA_FILES.len(), 9);
+    jsonschema::meta::validate(&schema_document("command-results").unwrap()).unwrap();
+    for &(name, _) in SCHEMA_FILES {
+        let _ = validate_schema(name, &serde_json::json!({}));
+    }
+
+    let examples_dir = contract_dir().join("examples");
+    let read_json = |file: &str| -> Value {
+        let text = fs::read_to_string(examples_dir.join(file))
+            .unwrap_or_else(|e| panic!("read example {file}: {e}"));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse example {file}: {e}"))
+    };
+
+    assert!(
+        validate_confirmation_result(&read_json("confirmation-result-valid.json")).is_ok(),
+        "confirmation-result-valid.json should pass"
+    );
+    assert!(
+        validate_confirmation_result(&read_json("confirmation-result-invalid.json")).is_err(),
+        "confirmation-result-invalid.json should fail"
+    );
+
+    assert!(
+        validate_measure_observation(&read_json("measure-observation-valid.json")).is_ok(),
+        "measure-observation-valid.json should pass"
+    );
+    assert!(
+        validate_measure_observation(&read_json("measure-observation-invalid.json")).is_err(),
+        "measure-observation-invalid.json should fail"
+    );
+    let mut observation = read_json("measure-observation-valid.json");
+    assert_eq!(validate_measure_observation_paths(&observation), Ok(()));
+    observation["private"]["a/b~c"] = Value::Null;
+    observation["public"]["attempts"] = serde_json::json!([
+        {"n": 1, "warmup": false, "outcome": "ok", "lower_bound_ms": 4},
+        {"n": 2, "warmup": false, "outcome": "skipped", "elapsed_ms": -1, "lower_bound_ms": 4},
+        {"n": 3, "warmup": false, "outcome": "timeout", "elapsed_ms": 9}
+    ]);
+    assert_eq!(
+        validate_measure_observation_paths(&observation).unwrap_err(),
+        [
+            "/private/a~1b~0c",
+            "/public/attempts/0/elapsed_ms",
+            "/public/attempts/0/lower_bound_ms",
+            "/public/attempts/1/elapsed_ms",
+            "/public/attempts/1/lower_bound_ms",
+            "/public/attempts/2/elapsed_ms",
+            "/public/attempts/2/lower_bound_ms",
+        ]
+    );
+    assert_eq!(
+        validate_measure_observation_paths(&Value::Null).unwrap_err(),
+        [""]
+    );
+
+    assert!(
+        validate_performance_decision(&read_json("performance-decision-valid.json")).is_ok(),
+        "performance-decision-valid.json should pass"
+    );
+    assert!(
+        validate_performance_decision(&read_json("performance-decision-invalid.json")).is_err(),
+        "performance-decision-invalid.json should fail"
+    );
+
+    let snapshot_text =
+        fs::read_to_string(examples_dir.join("snapshot.json")).expect("read snapshot.json");
+    let snapshot = parse_snapshot_json(&snapshot_text).expect("valid example snapshot.json");
+    let report = lint_snapshot(&snapshot, None);
+    assert!(
+        report.findings.is_empty(),
+        "example snapshot.json should lint cleanly, got: {:?}",
+        report.findings
+    );
+
+    let outputs = read_json("output-formats.json");
+    for (idx, event) in outputs["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .enumerate()
+    {
+        validate_watch_event(event)
+            .unwrap_or_else(|e| panic!("output-formats.json events[{idx}] failed: {e}"));
+        let mut extra = event.clone();
+        extra["unknown"] = true.into();
+        assert!(
+            validate_watch_event(&extra).is_err(),
+            "events[{idx}] accepts an unknown field"
+        );
+        let mut missing = event.clone();
+        missing.as_object_mut().unwrap().remove("ts_unix");
+        assert!(
+            validate_watch_event(&missing).is_err(),
+            "events[{idx}] accepts a missing timestamp"
+        );
+        let mut envelope = serde_json::json!({
+            "seq": idx + 1,
+            "repo": event["repo"].as_str().unwrap_or("_global"),
+            "event": event,
+        });
+        validate_watch_event_envelope(&envelope).unwrap();
+        envelope["created_at"] = "2026-01-01T00:00:00Z".into();
+        assert!(validate_watch_event_envelope(&envelope).is_err());
+    }
+    validate_command_error(&outputs["error"]).expect("output-formats.json error valid");
+    validate_command_error(&outputs["deferred_error"])
+        .expect("output-formats.json deferred_error valid");
+    for (idx, mode) in outputs["alert_modes"]
+        .as_array()
+        .expect("alert_modes array")
+        .iter()
+        .enumerate()
+    {
+        validate_command_result("alert", mode)
+            .unwrap_or_else(|e| panic!("output-formats.json alert_modes[{idx}] failed: {e}"));
+    }
+    for (cmd_name, payload) in outputs["commands"].as_object().expect("commands object") {
+        validate_command_result(cmd_name, payload)
+            .unwrap_or_else(|e| panic!("output-formats.json commands.{cmd_name} failed: {e}"));
+    }
+}
+
+fn protocol_json<T: DeserializeOwned + Serialize>(value: Value) -> Value {
+    serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+}
+
+#[test]
+fn check_events_round_trip_typed_gates_and_legacy_payloads() {
+    for kind in ["check_failed", "checks_passed"] {
+        let mut event = json!({
+            "type": kind, "repo": "acme/app", "pr_number": 7, "head_sha": "abc", "ts_unix": 1,
+        });
+        if kind == "check_failed" {
+            event["check_name"] = json!("Visual QA");
+        }
+        validate_watch_event(&event).unwrap();
+        assert_eq!(protocol_json::<WatchEvent>(event.clone()), event);
+
+        for state in [
+            "passed",
+            "pending",
+            "failed",
+            "changes_requested",
+            "waived",
+            "blocked",
+        ] {
+            event["gates"] = json!([{
+                "gate_id": "visual_qa", "check_name": "Visual QA", "head_sha": "abc",
+                "state": state, "lacks": ["qa_receipt"], "artifacts_url": null,
+            }]);
+            validate_watch_event(&event).unwrap();
+            assert_eq!(protocol_json::<WatchEvent>(event.clone()), event);
+        }
+
+        event["gates"][0]["state"] = json!("unknown");
+        assert!(validate_watch_event(&event).is_err());
+        assert!(serde_json::from_value::<WatchEvent>(event).is_err());
+    }
+}
+
+#[test]
+fn v2_protocol_results_match_the_command_schema() {
+    let refine_outcome = |action| {
+        protocol_json::<RefineResult>(json!({
+            "dry_run": false, "issue": 1, "action": action, "base": "a".repeat(40),
+            "revision_before": "b".repeat(64), "revision_after": "c".repeat(64)
+        }))
+    };
+    for (command, result) in [
+        (
+            "refine",
+            protocol_json::<RefineNextResult>(json!({
+                "repo": "acme/app", "count": 1, "candidates": [1], "complete": false,
+                "next": [{"issue": 1, "disposition": "redraft", "draft_path": "draft.md"}]
+            })),
+        ),
+        ("refine", refine_outcome("partial")),
+        ("refine", refine_outcome("failed")),
+        (
+            "state",
+            protocol_json::<RepoStateResult>(json!({
+                "repo": "acme/app", "today": "2026-01-01", "has_invalid": true,
+                "issues": [{"number": 1, "title": "Work", "state": "invalid", "design_product": 2}],
+                "rendered": "Work: invalid"
+            })),
+        ),
+        (
+            "founder-notice",
+            protocol_json::<FounderNoticeRecordResult>(json!({
+                "repo": "acme/app", "dry_run": false, "action": "refused", "reason": "Scope",
+                "authority": {
+                    "repo": "acme/app", "action": "recovery-followup", "decision": "refuse",
+                    "reasons": [{"reason": "outside-subject", "grant": "narrow"}],
+                    "policy_revision": 1, "decision_id": "refused-1"
+                }
+            })),
+        ),
+    ] {
+        validate_command_result(command, &result)
+            .unwrap_or_else(|error| panic!("{command} rejected {result}: {error}"));
+    }
+}
+
+#[test]
+fn foreman_block_accepts_only_lowercase_sha256_spec_hashes() {
+    let mut block = serde_json::json!({
+        "lane": {
+            "base": "ac39c32",
+            "refreshed_at": "2026-09-27T10:12:00Z",
+            "touches": []
+        }
+    });
+    assert!(validate_foreman_block(&block).is_ok());
+    for (hash, valid) in [
+        ("abc01234".repeat(8), true),
+        ("a".repeat(63), false),
+        ("a".repeat(65), false),
+        ("A".repeat(64), false),
+        ("g".repeat(64), false),
+    ] {
+        block["lane"]["spec_hash"] = hash.clone().into();
+        assert_eq!(validate_foreman_block(&block).is_ok(), valid, "{hash}");
+    }
+}
+
+#[test]
+fn timestamp_format_accepts_date_parse_compatible_iso_without_seconds_and_rejects_invalid() {
+    let make_attempt = |started_at: &str| {
+        serde_json::json!({
+            "attempt": 1,
+            "run_id": "11111111-2222-3333-4444-555555555555",
+            "started_at": started_at,
+            "finished_at": null,
+            "fingerprint": null,
+            "status": null,
+            "reason": null
+        })
+    };
+
+    for valid in [
+        "2026-09-27T10:12Z",
+        "2026-09-27T10:12+02:00",
+        "2026-09-27T10:12-0500",
+        "2026-09-27 10:12Z",
+        "2026-09-27T10:12:00Z",
+        "2026-09-27T10:12:34.567Z",
+        "2026-09-27",
+    ] {
+        validate_command_result("VisualQaLedgerAttempt", &make_attempt(valid))
+            .unwrap_or_else(|e| panic!("expected timestamp {valid:?} to be valid: {e}"));
+    }
+
+    for invalid in [
+        "",
+        "later",
+        "not-a-timestamp",
+        "2026-13-01T10:12Z",
+        "2026-09-27T25:00Z",
+        "2026-09-27T10:60Z",
+        "2026-09-27T10:12+25:00",
+        "2026-09-27T10:12.5Z",
+        "2026-09-27T10:12+1é0",
+    ] {
+        assert!(
+            validate_command_result("VisualQaLedgerAttempt", &make_attempt(invalid)).is_err(),
+            "expected timestamp {invalid:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn leading_dot_globs_do_not_falsely_flag_dot_prefixed_visual_companions() {
+    let fixture = r#"description: dot-prefixed visual companion under **/*.json
+config: |
+  contract: 2
+  areas: [app]
+  control_issue: 1
+  merge:
+    required_checks: [check]
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: ["**/*.json"]
+        recipes: ["skills/browser#home"]
+    generated_acceptance:
+      - path: .github/visual-companion.json
+        recipes: ["skills/browser#home"]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios:
+      - path: qa/scenarios/home.json
+        text: '{"recipe":{"reference":"skills/browser#home"}}'
+        reference: null
+    recipes:
+      skills/browser: [home]
+"#;
+    let parsed = parse_fixture_yaml(fixture).expect("parse fixture");
+    let report = lint_snapshot(&parsed.snapshot, None);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.rule != RuleId::VisualCompanionInvalid),
+        "expected **/*.json NOT to match .github/visual-companion.json, got: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn milestone_pattern_supports_js_lookahead_and_rejects_invalid_regex() {
+    let fixture = r#"description: milestone lookahead pattern
+config: |
+  contract: 2
+  areas: [app]
+  control_issue: 1
+  merge:
+    required_checks: [check]
+  milestones:
+    pattern: "^(?!M0$)M[0-9]+$"
+snapshot:
+  milestones:
+    - number: 1
+      title: M1
+      state: OPEN
+    - number: 2
+      title: M0
+      state: OPEN
+    - number: 3
+      title: Backlog
+      state: OPEN
+  issues:
+    - number: 1
+      title: Control
+"#;
+    let parsed = parse_fixture_yaml(fixture).expect("parse fixture");
+    let report = lint_snapshot(&parsed.snapshot, None);
+    let unordered: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == RuleId::MilestoneUnordered)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(unordered.len(), 2, "got findings: {:?}", report.findings);
+    assert!(unordered.iter().any(|m| m.contains("\"M0\"")));
+    assert!(unordered.iter().any(|m| m.contains("\"Backlog\"")));
+    assert!(!unordered.iter().any(|m| m.contains("\"M1\"")));
+
+    let bad_fixture = r#"description: invalid milestone regex
+config: |
+  contract: 2
+  areas: [app]
+  control_issue: 1
+  merge:
+    required_checks: [check]
+  milestones:
+    pattern: "[unclosed"
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+"#;
+    let bad = parse_fixture_yaml(bad_fixture).expect("parse fixture");
+    let bad_report = lint_snapshot(&bad.snapshot, None);
+    assert!(
+        bad_report
+            .findings
+            .iter()
+            .any(|f| f.rule == RuleId::ConfigInvalid),
+        "expected config-invalid for invalid milestones.pattern, got: {:?}",
+        bad_report.findings
+    );
+}
+
+#[test]
+fn pair_config_schema_matches_model_catalogue_and_effort_matrix() {
+    use foreman_host_config::models::{ALL_EFFORTS, MODEL_CATALOGUE};
+    use foreman_protocol::HarnessKind;
+
+    let pair_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/pair");
+    let cfg_schema: Value = serde_json::from_str(
+        &fs::read_to_string(pair_dir.join("config.schema.json")).expect("read config.schema.json"),
+    )
+    .expect("parse config.schema.json");
+    let validator = jsonschema::options()
+        .build(&cfg_schema)
+        .expect("compile packages/pair/config.schema.json");
+
+    let enum_ids = |prop: &str| -> Vec<String> {
+        cfg_schema["properties"][prop]["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing enum for {prop}"))
+            .iter()
+            .map(|v| v.as_str().expect("string enum entry").to_owned())
+            .collect()
+    };
+
+    let all_ids: Vec<String> = MODEL_CATALOGUE.iter().map(|m| m.id.to_owned()).collect();
+    let designer_ids: Vec<String> = MODEL_CATALOGUE
+        .iter()
+        .filter(|m| m.designer_allowed)
+        .map(|m| m.id.to_owned())
+        .collect();
+    assert_eq!(enum_ids("reviewer_model"), all_ids);
+    assert_eq!(enum_ids("implementer_model"), all_ids);
+    assert_eq!(enum_ids("designer_model"), designer_ids);
+    let expected_efforts: Vec<String> = ALL_EFFORTS.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(enum_ids("reviewer_effort"), expected_efforts);
+    assert_eq!(enum_ids("implementer_effort"), expected_efforts);
+    assert_eq!(enum_ids("designer_effort"), expected_efforts);
+
+    for model in MODEL_CATALOGUE {
+        let roles: &[&str] = if model.designer_allowed {
+            &["reviewer", "implementer", "designer"]
+        } else {
+            &["reviewer", "implementer"]
+        };
+        for &role in roles {
+            let model_key = format!("{role}_model");
+            let effort_key = format!("{role}_effort");
+            let mut base = serde_json::Map::new();
+            base.insert(model_key.clone(), Value::String(model.id.to_owned()));
+            assert!(
+                validator.is_valid(&Value::Object(base.clone())),
+                "config.schema.json rejected {model_key}={}",
+                model.id
+            );
+            for &effort in ALL_EFFORTS {
+                let mut with_effort = base.clone();
+                with_effort.insert(effort_key.clone(), Value::String(effort.to_owned()));
+                assert_eq!(
+                    validator.is_valid(&Value::Object(with_effort)),
+                    model.supports_effort(effort),
+                    "schema/catalogue mismatch for {model_key}={} {effort_key}={effort}",
+                    model.id
+                );
+            }
+        }
+    }
+
+    let qa_schema: Value = serde_json::from_str(
+        &fs::read_to_string(pair_dir.join("qa-assessment.schema.json"))
+            .expect("read qa-assessment.schema.json"),
+    )
+    .expect("parse qa-assessment.schema.json");
+    let qa_harnesses: Vec<&str> =
+        qa_schema["properties"]["reviewer"]["properties"]["harness"]["enum"]
+            .as_array()
+            .expect("qa reviewer.harness enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    let expected_harnesses: Vec<&str> = HarnessKind::ALL.iter().map(|h| h.as_str()).collect();
+    assert_eq!(qa_harnesses, expected_harnesses);
+}
+
+#[test]
+fn context_schema_accepts_optional_refinement_roles() {
+    let mut context = json!({
+        "skill": "coordinator",
+        "sources": {"repo": "origin", "checkout": "cwd"},
+    });
+    validate_command_result("v2-context", &context).unwrap();
+    context["roles"] = json!({
+        "drafter": {
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "harness": "agy",
+            "subagent_model": "Gemini Neon (High)",
+        },
+        "verifier": null,
+    });
+    validate_command_result("v2-context", &context).unwrap();
+
+    let mut scoped = context.clone();
+    scoped["roles"]["harnesses"] = json!({
+        "agy": {"drafter": context["roles"]["drafter"], "verifier": null},
+    });
+    validate_command_result("v2-context", &scoped).unwrap();
+    scoped["roles"]["harnesses"]["unknown"] = json!({"drafter": null, "verifier": null});
+    assert!(validate_command_result("v2-context", &scoped).is_err());
+
+    for (key, value) in [
+        ("harness", json!("unknown")),
+        ("subagent_model", Value::Null),
+        ("source", json!("local")),
+    ] {
+        let mut invalid = context.clone();
+        invalid["roles"]["drafter"][key] = value;
+        assert!(validate_command_result("v2-context", &invalid).is_err());
+    }
+    context["roles"].as_object_mut().unwrap().remove("verifier");
+    assert!(validate_command_result("v2-context", &context).is_err());
+}
+
+#[test]
+fn agy_fallback_schema_and_command_results_enforce_constraints_and_compat() {
+    use foreman_host_config::models::{ALL_EFFORTS, fallback_efforts};
+    use foreman_protocol::HarnessKind;
+
+    for &harness in HarnessKind::ALL {
+        let h_str = harness.as_str();
+        for &effort in ALL_EFFORTS {
+            let yaml = format!(
+                "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - name: {h_str}-route\n      provider: openrouter\n      harness: {h_str}\n      model: provider/model\n      effort: {effort}\n"
+            );
+            let res = foreman_contract::parse_config(&yaml);
+            let expected_ok = fallback_efforts(harness).contains(&effort);
+            assert_eq!(
+                res.is_ok(),
+                expected_ok,
+                "fallback harness={h_str} effort={effort} expected_ok={expected_ok}"
+            );
+            if let Ok(parsed) = res {
+                let fb = &parsed.implementer.fallbacks.expect("fallbacks")[0];
+                assert_eq!(fb.harness, harness);
+                assert_eq!(fb.effort.as_deref(), Some(effort));
+            }
+        }
+    }
+
+    for bad_extra in [
+        "context_window_tokens: 100000",
+        "auto_compact_window_tokens: 100000",
+        "max_output_tokens: 4096",
+    ] {
+        let yaml = format!(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - name: agy-bad\n      provider: openrouter\n      harness: agy\n      model: google/gemini-4-neon\n      {bad_extra}\n"
+        );
+        assert!(
+            foreman_contract::parse_config(&yaml).is_err(),
+            "expected agy fallback with `{bad_extra}` to fail schema validation"
+        );
+    }
+
+    validate_command_result(
+        "DoctorCheck",
+        &serde_json::json!({
+            "check": "agy-plugin",
+            "group": "machine",
+            "status": "ok",
+            "owner": "human",
+            "detail": "installed",
+            "fix": null
+        }),
+    )
+    .expect("DoctorCheck accepts agy-plugin");
+    validate_command_result(
+        "CapacityResult",
+        &serde_json::json!({
+            "routes": [{ "route": "primary", "state": "available", "harness": "agy" }],
+            "selected": "primary"
+        }),
+    )
+    .expect("CapacityResult accepts agy harness");
+    validate_command_result(
+        "capacity-clear",
+        &serde_json::json!({
+            "route": "primary",
+            "role": "implementer",
+            "dry_run": true,
+            "cleared": true,
+            "mark": {
+                "until": null,
+                "at": "2026-12-13T18:00:00Z",
+                "repo": "example/app",
+                "issue": 1,
+                "harness": "agy"
+            }
+        }),
+    )
+    .expect("capacity-clear accepts agy harness");
+}

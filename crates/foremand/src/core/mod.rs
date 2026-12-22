@@ -1,0 +1,538 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, MutexGuard};
+
+use foreman_git::RepoSlug;
+use foreman_github::GitHubError;
+use foreman_protocol::{NotifyParams, WatchEvent};
+use foreman_store::{
+    EventPruneStats, GLOBAL_EVENT_REPO, NewEvent, NoticeRecord, PullRecord, Store, StoreResult,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as TokioMutex, Notify, broadcast};
+use tracing::info;
+use uuid::Uuid;
+
+use crate::broker::BrokerClient;
+use crate::config::DaemonConfig;
+use crate::error::{ForemandError, ForemandResult};
+use crate::peer::Clock;
+use crate::scheduler::ResourceGovernor;
+use crate::sidecar::{
+    DEFAULT_SIDECAR_PROBE_TIMEOUT, SidecarEndpoints, SidecarProbe, probe_all_sidecars,
+};
+use crate::snapshot_builder::RelationCompleteness;
+use crate::tracker_write::TrackerWriteClient;
+
+mod auth;
+mod base_comparisons;
+mod planning;
+pub(crate) mod reconcile_guide;
+mod repositories;
+pub(crate) mod wakes;
+
+pub use auth::PendingRevocation;
+pub(crate) use auth::{
+    ParkArmedAuthorization, lane_matches_capability, spawn_revocation_retry_loop,
+};
+pub(crate) use foreman_runtime::WeakLockMap;
+pub(crate) use planning::LoadedRepoState;
+pub(crate) use repositories::validate_checkout_path;
+
+use auth::LaneAuth;
+use base_comparisons::BaseComparisonCache;
+use wakes::{Raised, Schedule, Wake, WakeCause, WakeKey};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedWatchEvent {
+    pub seq: i64,
+    pub repo: String,
+    pub event: WatchEvent,
+}
+
+#[derive(Debug, Default)]
+pub struct WebhookStats {
+    deliveries_total: AtomicU64,
+    duplicates_total: AtomicU64,
+    last_delivery_unix: AtomicI64,
+    last_webhook_at_by_repo: std::sync::Mutex<HashMap<String, i64>>,
+}
+
+impl WebhookStats {
+    pub fn record_delivery(&self, now_unix: i64) {
+        self.deliveries_total.fetch_add(1, Ordering::Relaxed);
+        self.last_delivery_unix.store(now_unix, Ordering::Release);
+    }
+    /// Records a processed webhook delivery for a registered repository, updating ONLY that
+    /// repository's canonical silence timestamp without affecting any other repository.
+    pub fn record_repo_delivery(&self, repo: &str, now_unix: i64) {
+        self.deliveries_total.fetch_add(1, Ordering::Relaxed);
+        self.last_delivery_unix.store(now_unix, Ordering::Release);
+        let key = canonical_repo_key(repo);
+        let mut guard = self
+            .last_webhook_at_by_repo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(key)
+            .and_modify(|ts| *ts = (*ts).max(now_unix))
+            .or_insert(now_unix);
+    }
+    pub fn record_duplicate(&self) {
+        self.duplicates_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn last_delivery_unix(&self) -> Option<i64> {
+        let ts = self.last_delivery_unix.load(Ordering::Acquire);
+        (ts > 0).then_some(ts)
+    }
+    pub fn last_delivery_unix_for_repo(&self, repo: &str) -> Option<i64> {
+        let key = canonical_repo_key(repo);
+        self.last_webhook_at_by_repo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+    }
+    pub fn last_delivery_by_repo(&self) -> HashMap<String, i64> {
+        self.last_webhook_at_by_repo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub fn snapshot(&self) -> WebhookStatsSnapshot {
+        WebhookStatsSnapshot {
+            deliveries_total: self.deliveries_total.load(Ordering::Relaxed),
+            duplicates_total: self.duplicates_total.load(Ordering::Relaxed),
+            last_delivery_unix: self.last_delivery_unix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookStatsSnapshot {
+    pub deliveries_total: u64,
+    pub duplicates_total: u64,
+    pub last_delivery_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyResult {
+    pub dry_run: bool,
+    pub notice: NoticeRecord,
+}
+
+pub use foreman_protocol::{
+    ReconcileAction, ReconcileActionEntry, ReconcileResult, RegisterRepoParams as RegisterRepoInput,
+};
+
+/// The daemon's wake schedule. Raising a wake never blocks.
+#[derive(Default)]
+pub(crate) struct Wakes {
+    schedule: std::sync::Mutex<Schedule>,
+    moved: Notify,
+}
+
+impl Wakes {
+    pub(crate) fn schedule(&self) -> MutexGuard<'_, Schedule> {
+        self.schedule.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Completes once a due time has moved forward since the last call.
+    pub(crate) async fn moved(&self) {
+        self.moved.notified().await;
+    }
+
+    pub(crate) fn raise(&self, key: &WakeKey, wake: Wake) {
+        let Wake { at: due, cause } = wake;
+        let (change, replaced_due) = match self.schedule().raise(key, wake) {
+            Raised::Scheduled => ("scheduled", None),
+            Raised::Replaced(later) => ("replaced", Some(later.at)),
+            Raised::Kept => return,
+        };
+        info!(%key, ?cause, due, replaced_due, "wake {change}");
+        self.moved.notify_one();
+    }
+
+    /// Retries a failed run when GitHub's quota resets, or on the key's backoff.
+    pub(crate) fn raise_after_failure(&self, key: &WakeKey, now: i64, error: &ForemandError) {
+        let backoff = self.schedule().back_off(key, now);
+        let at = quota_reset(error).filter(|reset| *reset > now);
+        self.raise(
+            key,
+            Wake {
+                at: at.unwrap_or(backoff),
+                cause: WakeCause::PassFailed,
+            },
+        );
+    }
+
+    pub(crate) fn recovered(&self, key: &WakeKey) {
+        self.schedule().recovered(key);
+    }
+}
+
+fn quota_reset(error: &ForemandError) -> Option<i64> {
+    let ForemandError::GitHub(error) = error else {
+        return None;
+    };
+    match error.root_cause() {
+        GitHubError::RateLimited { retry_at, .. }
+        | GitHubError::SecondaryRateLimited { retry_at, .. } => {
+            Some(retry_at.timestamp() + i64::from(retry_at.timestamp_subsec_nanos() > 0))
+        }
+        _ => None,
+    }
+}
+
+/// Shared control-plane state for founder and lane RPCs.
+pub struct DaemonCore {
+    pub config: DaemonConfig,
+    pub store: Store,
+    pub broker: Arc<dyn BrokerClient>,
+    pub clock: Arc<dyn Clock>,
+    pub governor: Arc<ResourceGovernor>,
+    tracker_write: Option<Arc<dyn TrackerWriteClient>>,
+    github_sync_configured: bool,
+    sidecar_endpoints: SidecarEndpoints,
+    auth: LaneAuth,
+    relation_completeness: std::sync::Mutex<HashMap<String, RelationCompleteness>>,
+    base_comparisons: BaseComparisonCache,
+    head_observed_at: std::sync::Mutex<HashMap<(String, u64), i64>>,
+    pr_locks: WeakLockMap<(String, u64)>,
+    repo_sync_locks: WeakLockMap<String>,
+    watch_reconcile_locks: WeakLockMap<String>,
+    pub(crate) wakes: Arc<Wakes>,
+    event_publish_lock: TokioMutex<()>,
+    event_tx: broadcast::Sender<PersistedWatchEvent>,
+    pub webhook_stats: WebhookStats,
+    pub started_at_unix: i64,
+}
+
+pub(crate) struct CoreServices {
+    pub broker: Arc<dyn BrokerClient>,
+    pub clock: Arc<dyn Clock>,
+    pub sidecar_endpoints: SidecarEndpoints,
+    pub pressure_probe: Arc<dyn foreman_runtime::HostPressureProbe>,
+}
+
+impl DaemonCore {
+    pub fn new(
+        config: DaemonConfig,
+        store: Store,
+        broker: Arc<dyn BrokerClient>,
+        clock: Arc<dyn Clock>,
+        sidecar_endpoints: SidecarEndpoints,
+    ) -> ForemandResult<Self> {
+        Self::with_services(
+            config,
+            store,
+            CoreServices {
+                broker,
+                clock,
+                sidecar_endpoints,
+                pressure_probe: Arc::new(foreman_runtime::NativePressureProbe),
+            },
+        )
+    }
+
+    pub(crate) fn with_services(
+        config: DaemonConfig,
+        store: Store,
+        services: CoreServices,
+    ) -> ForemandResult<Self> {
+        let CoreServices {
+            broker,
+            clock,
+            sidecar_endpoints,
+            pressure_probe,
+        } = services;
+        let (event_tx, _) = broadcast::channel(config.event_broadcast_capacity.max(1));
+        let auth = LaneAuth::new(&config.lane_identity);
+        let started_at_unix = clock.now_unix();
+        let governor = Arc::new(ResourceGovernor::new(
+            config.governor.clone(),
+            store.clone(),
+            Arc::clone(&clock),
+            pressure_probe,
+        ));
+        Ok(Self {
+            config,
+            store,
+            broker,
+            clock,
+            governor,
+            tracker_write: None,
+            github_sync_configured: false,
+            sidecar_endpoints,
+            auth,
+            relation_completeness: std::sync::Mutex::new(HashMap::new()),
+            base_comparisons: BaseComparisonCache::default(),
+            head_observed_at: std::sync::Mutex::default(),
+            pr_locks: WeakLockMap::new(256),
+            repo_sync_locks: WeakLockMap::new(128),
+            watch_reconcile_locks: WeakLockMap::new(128),
+            wakes: Arc::default(),
+            event_publish_lock: TokioMutex::new(()),
+            event_tx,
+            webhook_stats: WebhookStats::default(),
+            started_at_unix,
+        })
+    }
+
+    pub(crate) fn with_github_sync_configured(mut self, configured: bool) -> Self {
+        self.github_sync_configured = configured;
+        self
+    }
+
+    pub(crate) fn github_sync_configured(&self) -> bool {
+        self.github_sync_configured
+    }
+
+    pub fn with_tracker_write(mut self, client: Arc<dyn TrackerWriteClient>) -> Self {
+        self.tracker_write = Some(client);
+        self
+    }
+
+    pub fn tracker_write(&self) -> Option<&Arc<dyn TrackerWriteClient>> {
+        self.tracker_write.as_ref()
+    }
+
+    pub fn with_pressure_probe(
+        mut self,
+        probe: Arc<dyn foreman_runtime::HostPressureProbe>,
+    ) -> Self {
+        self.governor = Arc::new(ResourceGovernor::new(
+            self.config.governor.clone(),
+            self.store.clone(),
+            Arc::clone(&self.clock),
+            probe,
+        ));
+        self
+    }
+
+    pub fn sidecar_endpoints(&self) -> &SidecarEndpoints {
+        &self.sidecar_endpoints
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.clock
+            .now_unix()
+            .saturating_sub(self.started_at_unix)
+            .max(0) as u64
+    }
+
+    pub async fn probe_sidecars(&self) -> Vec<SidecarProbe> {
+        probe_all_sidecars(&self.sidecar_endpoints, DEFAULT_SIDECAR_PROBE_TIMEOUT).await
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<PersistedWatchEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn event_subscriber_count(&self) -> usize {
+        self.event_tx.receiver_count()
+    }
+
+    /// Returns a per-PR async mutex serializing read-modify-write mutations for `(repo, pr_number)`.
+    pub fn pr_lock(&self, repo: &str, pr_number: u64) -> Arc<TokioMutex<()>> {
+        self.pr_locks.get((canonical_repo_key(repo), pr_number))
+    }
+
+    /// GitHub's latest time at which an open PR's stored head was known to be current. Nothing
+    /// older may move that head. Read and write it under [`Self::pr_lock`].
+    pub(crate) fn head_observed_at(&self, repo: &str, pr: u64) -> Option<i64> {
+        self.head_times()
+            .get(&(canonical_repo_key(repo), pr))
+            .copied()
+    }
+
+    /// Ignores a time of 0, which means GitHub sent none.
+    pub(crate) fn record_head_observed(&self, repo: &str, pr: u64, updated_at: i64) {
+        if updated_at > 0 {
+            let mut times = self.head_times();
+            let latest = times
+                .entry((canonical_repo_key(repo), pr))
+                .or_insert(updated_at);
+            *latest = (*latest).max(updated_at);
+        }
+    }
+
+    pub(crate) fn forget_head_observed(&self, repo: &str, pr: u64) {
+        self.head_times().remove(&(canonical_repo_key(repo), pr));
+    }
+
+    /// Records the head GitHub returned for a stored PR, unless a push has moved it since. With no
+    /// earlier observation, the head is current at least up to the row's own time.
+    pub(crate) fn confirm_head(&self, stored: &PullRecord, head_sha: &str, updated_at: i64) {
+        if !stored.state.eq_ignore_ascii_case("open") {
+            self.forget_head_observed(&stored.repo, stored.number);
+        } else if stored.head_sha.eq_ignore_ascii_case(head_sha) {
+            let floor = match self.head_observed_at(&stored.repo, stored.number) {
+                Some(known) => known,
+                None => stored.updated_at,
+            };
+            self.record_head_observed(&stored.repo, stored.number, updated_at.max(floor));
+        }
+    }
+
+    fn head_times(&self) -> std::sync::MutexGuard<'_, HashMap<(String, u64), i64>> {
+        self.head_observed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns a per-repository async mutex serializing `sync_repo` operations for `repo`.
+    pub fn repo_sync_lock(&self, repo: &str) -> Arc<TokioMutex<()>> {
+        self.repo_sync_locks.get(canonical_repo_key(repo))
+    }
+
+    pub(crate) fn watch_reconcile_lock(&self, repo: &str) -> Arc<TokioMutex<()>> {
+        self.watch_reconcile_locks.get(canonical_repo_key(repo))
+    }
+
+    pub async fn emit_event(&self, event: WatchEvent) -> ForemandResult<PersistedWatchEvent> {
+        let (_, persisted) = self
+            .commit_event(event, |row, now| async move {
+                let (seq, stats) = self.store.append_event_and_prune(row, now).await?;
+                Ok(((), seq, stats))
+            })
+            .await?;
+        Ok(persisted)
+    }
+
+    pub(crate) async fn commit_event<T, F, Fut>(
+        &self,
+        event: WatchEvent,
+        commit: F,
+    ) -> ForemandResult<(T, PersistedWatchEvent)>
+    where
+        F: FnOnce(NewEvent, i64) -> Fut,
+        Fut: Future<Output = StoreResult<(T, i64, EventPruneStats)>>,
+    {
+        let mut new_ev = NewEvent::from_watch_event(&event)?;
+        if new_ev.repo != GLOBAL_EVENT_REPO {
+            new_ev.repo = canonical_repo_key(&new_ev.repo);
+        }
+        let repo = new_ev.repo.clone();
+        let _guard = self.event_publish_lock.lock().await;
+        let (value, seq, _) = commit(new_ev, self.clock.now_unix()).await?;
+        let persisted = PersistedWatchEvent { seq, repo, event };
+        let _ = self.event_tx.send(persisted.clone());
+        Ok((value, persisted))
+    }
+
+    pub(crate) async fn commit_watch_state<S, F>(
+        &self,
+        repo: &str,
+        now: i64,
+        compute: F,
+    ) -> ForemandResult<()>
+    where
+        S: serde::de::DeserializeOwned + serde::Serialize,
+        F: FnOnce(Option<S>) -> (S, Vec<WatchEvent>) + Send + 'static,
+    {
+        let repo = canonical_repo_key(repo);
+        let _guard = self.event_publish_lock.lock().await;
+        let committed = self
+            .store
+            .reconcile_watch_state_with_events(&repo, now, compute)
+            .await?;
+        for (seq, event) in committed {
+            let _ = self.event_tx.send(PersistedWatchEvent {
+                seq,
+                repo: repo.clone(),
+                event,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn persist_notice(&self, notice: NoticeRecord) -> ForemandResult<()> {
+        self.commit_event(notice_event(&notice), |row, now| {
+            self.store.upsert_notice_with_event(notice, row, now)
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn latest_event_cursor(&self) -> ForemandResult<i64> {
+        self.latest_event_cursor_for_repo(None).await
+    }
+
+    pub async fn latest_event_cursor_for_repo(&self, repo: Option<&str>) -> ForemandResult<i64> {
+        Ok(self.store.latest_event_cursor_for_repo(repo).await?)
+    }
+
+    pub async fn emit_notice(&self, params: NotifyParams) -> ForemandResult<NotifyResult> {
+        let NotifyParams {
+            repo,
+            kind,
+            message,
+            issue,
+            pr,
+            dry_run,
+        } = params;
+        let slug = RepoSlug::parse(&repo)?.canonical();
+        let name = slug.as_str();
+        if message.trim().is_empty() {
+            return Err(ForemandError::InvalidParams(
+                "notice message must not be empty".to_owned(),
+            ));
+        }
+        if issue == Some(0) {
+            return Err(ForemandError::InvalidParams(
+                "notice issue must be positive".to_owned(),
+            ));
+        }
+        if pr == Some(0) {
+            return Err(ForemandError::InvalidParams(
+                "notice pr must be positive".to_owned(),
+            ));
+        }
+        self.store
+            .get_repo(name)
+            .await?
+            .ok_or_else(|| ForemandError::NotFound {
+                entity: "repo",
+                key: name.to_owned(),
+            })?;
+        let now = self.clock.now_unix();
+        let notice = NoticeRecord {
+            notice_id: format!("notice-{}", Uuid::new_v4()),
+            repo: name.to_owned(),
+            kind,
+            message,
+            issue,
+            pr,
+            acknowledged: false,
+            created_at: now,
+            updated_at: now,
+        };
+        if !dry_run {
+            self.persist_notice(notice.clone()).await?;
+        }
+        Ok(NotifyResult { dry_run, notice })
+    }
+
+    pub async fn shutdown(&self) -> ForemandResult<()> {
+        self.store.shutdown().await?;
+        Ok(())
+    }
+}
+
+pub(crate) fn notice_event(notice: &NoticeRecord) -> WatchEvent {
+    WatchEvent::NoticeEmitted {
+        repo: notice.repo.clone(),
+        notice_id: notice.notice_id.clone(),
+        kind: notice.kind,
+        message: notice.message.clone(),
+        ts_unix: notice.created_at,
+    }
+}
+
+fn canonical_repo_key(repo: &str) -> String {
+    RepoSlug::parse(repo)
+        .map(|s| s.canonical().as_str().to_owned())
+        .unwrap_or_else(|_| repo.to_ascii_lowercase())
+}

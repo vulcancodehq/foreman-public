@@ -1,0 +1,3 @@
+---- MODULE LaneLifecycleMutRevoke ----
+EXTENDS LaneLifecycle
+====

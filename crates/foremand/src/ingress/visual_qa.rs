@@ -1,0 +1,1025 @@
+mod acceptance;
+mod default_branch;
+mod dispatch;
+mod evidence;
+mod scenario;
+mod steps;
+mod tree;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use foreman_contract::config::{ForemanConfig, VisualQaPolicy, parse_config};
+use foreman_contract::sha256::canonical_json_digest;
+use foreman_ipc::peer::{SidecarPeerUidError, resolve_sidecar_expected_peer_uid};
+use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
+use foreman_protocol::{
+    MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
+};
+use foreman_runtime::BoxFuture;
+use foreman_store::{RepoRecord, u64_to_sql};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::warn;
+
+use crate::core::wakes::{Wake, WakeCause, WakeKey, WakeRun};
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{ChangedFile, CheckRun, GitHubGateway};
+use crate::refine::{visual_acceptance_matcher, visual_recipes_for_paths};
+
+pub(super) use self::default_branch::{DefaultHead, reconcile_default_visual_qa};
+pub(super) use self::dispatch::AssessmentJobs;
+use self::dispatch::{Assessment, Availability, cancel_superseded};
+use self::evidence::{Evidence, EvidenceKey};
+use super::sync::RefreshedPullFiles;
+use super::{MergePlanRequest, SyncContext};
+
+pub(super) const CLASSIFICATION_CHECK: &str = "Visual QA classification";
+pub(super) const GATE_CHECK: &str = "Visual QA";
+const ATTESTATION_MARKER: &str = "<!-- foreman-visual-attest:v1 -->\n";
+
+pub(super) enum VisualQaTrigger {
+    PullUpdated(Option<RefreshedPullFiles>),
+    Backfill,
+    RetryAttempt,
+}
+
+enum Pass {
+    Settled,
+    Deferred(i64),
+    Arm { head: String },
+}
+
+impl VisualQaTrigger {
+    fn is_retry(&self) -> bool {
+        matches!(self, Self::RetryAttempt)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PullRevision<'a> {
+    pr: u64,
+    head: &'a str,
+    base: &'a str,
+    base_ref: &'a str,
+}
+
+impl PullRevision<'_> {
+    fn attestation_id(self) -> String {
+        format!("foreman-visual-attest:v1:{}:{}", self.pr, self.head)
+    }
+
+    async fn is_current(self, github: &GitHubGateway<'_>) -> ForemandResult<bool> {
+        Ok(github
+            .pull_base_ref_at_revision(self.pr, self.head, self.base)
+            .await?
+            .as_deref()
+            == Some(self.base_ref))
+    }
+}
+
+pub(super) async fn reconcile_pull_visual_qa(
+    ctx: &SyncContext,
+    repo: &RepoRecord,
+    pr: u64,
+    head: &str,
+    trigger: VisualQaTrigger,
+) {
+    if repo.config_yaml.is_none() || ctx.core.tracker_write().is_none() {
+        return;
+    }
+    let repo = &repo.repo;
+    let key = WakeKey::VisualQaPass {
+        repo: repo.clone(),
+        pr,
+    };
+    match Box::pin(reconcile(ctx, repo, pr, head, trigger)).await {
+        Ok(pass) => {
+            ctx.core.wakes.recovered(&key);
+            match pass {
+                Pass::Settled => {}
+                Pass::Deferred(at) => keep_deadline(ctx, repo, pr, at),
+                Pass::Arm { head } => {
+                    ctx.tracker().maybe_auto_arm_and_park(repo, pr, &head).await;
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%repo, pr, %error, "could not reconcile pull request Visual QA");
+            let now = ctx.core.clock.now_unix();
+            ctx.core.wakes.raise_after_failure(&key, now, &error);
+        }
+    }
+}
+
+pub(super) async fn wake_pull_visual_qa(
+    ctx: Arc<SyncContext>,
+    repo: String,
+    pr: u64,
+    trigger: VisualQaTrigger,
+) -> ForemandResult<WakeRun> {
+    let mut run = WakeRun::default();
+    let Some(pull) = ctx.core.store.get_pull(&repo, pr).await? else {
+        return Ok(run);
+    };
+    let retry = trigger.is_retry();
+    match Box::pin(reconcile(&ctx, &repo, pr, &pull.head_sha, trigger)).await? {
+        Pass::Settled => {}
+        Pass::Deferred(at) if retry => run.next = Some(at),
+        Pass::Deferred(at) => keep_deadline(&ctx, &repo, pr, at),
+        Pass::Arm { head } => {
+            let arm: BoxFuture<'static, ()> = Box::pin(async move {
+                ctx.tracker()
+                    .maybe_auto_arm_and_park(&repo, pr, &head)
+                    .await;
+            });
+            run.follow_up = Some(arm);
+        }
+    }
+    Ok(run)
+}
+
+fn keep_deadline(ctx: &SyncContext, repo: &str, pr: u64, at: i64) {
+    let cause = WakeCause::DeadlineStands;
+    ctx.core
+        .wakes
+        .raise(&attempt_key(repo, pr), Wake { at, cause });
+}
+
+fn attempt_key(repo: &str, pr: u64) -> WakeKey {
+    WakeKey::VisualQaAttempt {
+        repo: repo.to_owned(),
+        pr,
+    }
+}
+
+pub(super) async fn cancel_closed_visual_qa(ctx: &SyncContext, repo: &str, pr: u64) {
+    let _guard = ctx
+        .visual_qa_locks
+        .get((repo.to_owned(), pr))
+        .lock_owned()
+        .await;
+    let result = async {
+        if ctx
+            .core
+            .store
+            .get_pull(repo, pr)
+            .await?
+            .is_some_and(|pull| !pull.state.eq_ignore_ascii_case("open"))
+        {
+            cancel_superseded(ctx, repo, pr, None).await?;
+        }
+        Ok::<(), ForemandError>(())
+    }
+    .await;
+    if let Err(error) = result {
+        warn!(repo, pr, %error, "could not cancel closed pull Visual QA");
+    }
+}
+
+#[derive(Deserialize)]
+struct QaPing {
+    app_identities: AppPins,
+}
+
+#[derive(Deserialize)]
+struct AppPins {
+    foreman_app_id: u64,
+    qa_app_id: u64,
+    reviewer_app_id: Option<u64>,
+}
+
+async fn reconcile(
+    ctx: &SyncContext,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    trigger: VisualQaTrigger,
+) -> ForemandResult<Pass> {
+    let Some(head) = validate_commit_sha(head).filter(|sha| !is_zero_sha(sha)) else {
+        return Ok(Pass::Settled);
+    };
+    let _guard = ctx
+        .visual_qa_locks
+        .get((repo.to_owned(), pr))
+        .lock_owned()
+        .await;
+    let store = &ctx.core.store;
+    let Some(record) = store.get_repo(repo).await?.filter(|record| {
+        record
+            .config_yaml
+            .as_deref()
+            .and_then(|yaml| parse_config(yaml).ok())
+            .is_some_and(|config| config.visual_qa.is_some())
+    }) else {
+        return Ok(Pass::Settled);
+    };
+    let Some(pull) = store.get_pull(repo, pr).await?.filter(|pull| {
+        pull.state.eq_ignore_ascii_case("open") && pull.head_sha.eq_ignore_ascii_case(&head)
+    }) else {
+        return Ok(Pass::Settled);
+    };
+    let github = GitHubGateway::for_repo(&ctx.core, repo)?;
+    let Some(live) = github.pull_revision_at_head(pr, &head).await? else {
+        return Ok(Pass::Settled);
+    };
+    let revision = PullRevision {
+        pr,
+        head: &head,
+        base: &live.base_sha,
+        base_ref: &live.base_ref,
+    };
+    let default_target = revision.base_ref == record.default_branch;
+    cancel_superseded(ctx, repo, pr, default_target.then_some(revision)).await?;
+    if trigger.is_retry() {
+        match ctx.visual_qa_jobs.owed_attempt(repo, pr) {
+            None => return Ok(Pass::Settled),
+            Some(at) if ctx.core.clock.now_unix() < at => return Ok(Pass::Deferred(at)),
+            Some(_) => {}
+        }
+    }
+    if !pull.base_sha.eq_ignore_ascii_case(revision.base)
+        && !refresh_cached_base(ctx, repo, revision, &pull.base_sha).await?
+    {
+        return Ok(Pass::Settled);
+    }
+    let (pool, pins) = qa_peer(ctx).await?;
+    let runs = github.all_commit_check_runs(&head).await?;
+    let (previous_pass, revocable_pass) =
+        automatic_gate_passes(&runs, revision, pins.qa_app_id, default_target);
+    let default_config = if default_target {
+        github
+            .file_at_ref(revision.base, ".github/foreman.yml")
+            .await?
+            .and_then(|text| parse_config(&text).ok())
+    } else {
+        None
+    };
+    reconcile_gate(
+        ctx,
+        &github,
+        revision,
+        GateInputs {
+            pool,
+            pins,
+            runs,
+            previous_pass,
+            revocable_pass,
+            config: default_config,
+            issues: pull.closing_issues,
+        },
+        trigger,
+    )
+    .await
+}
+
+async fn refresh_cached_base(
+    ctx: &SyncContext,
+    repo: &str,
+    PullRevision { pr, head, base, .. }: PullRevision<'_>,
+    cached_base: &str,
+) -> ForemandResult<bool> {
+    let _guard = ctx.core.pr_lock(repo, pr).lock_owned().await;
+    let pr = u64_to_sql(pr, "pulls.number")?;
+    let repo = repo.to_owned();
+    let head = head.to_owned();
+    let base = base.to_owned();
+    let cached_base = cached_base.to_owned();
+    Ok(ctx
+        .core
+        .store
+        .write_tx(move |tx| {
+            let matched = tx.execute(
+                "UPDATE pulls SET base_sha = ?4
+                 WHERE repo = ?1 AND number = ?2 AND state = 'open' COLLATE NOCASE
+                   AND head_sha = ?3 COLLATE NOCASE
+                   AND base_sha COLLATE NOCASE IN (?4, ?5)",
+                (repo, pr, head, base, cached_base),
+            )?;
+            Ok(matched > 0)
+        })
+        .await?)
+}
+
+struct GateInputs<'a> {
+    pool: &'a UnixRpcPool,
+    pins: AppPins,
+    runs: Vec<CheckRun>,
+    previous_pass: bool,
+    revocable_pass: bool,
+    config: Option<ForemanConfig>,
+    issues: Vec<u64>,
+}
+
+async fn reconcile_gate(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: GateInputs<'_>,
+    trigger: VisualQaTrigger,
+) -> ForemandResult<Pass> {
+    let Some(policy) = inputs
+        .config
+        .as_ref()
+        .and_then(|cfg| cfg.visual_qa.as_ref())
+    else {
+        revoke_gate(inputs.pool, github.repo(), revision, inputs.revocable_pass).await?;
+        return Ok(Pass::Settled);
+    };
+    let digest = canonical_json_digest(&serde_json::to_value(policy)?);
+    let attestation =
+        current_attestation(&inputs.runs, inputs.pins.foreman_app_id, revision, &digest);
+    if matches!(
+        trigger,
+        VisualQaTrigger::Backfill
+            | VisualQaTrigger::RetryAttempt
+            | VisualQaTrigger::PullUpdated(None)
+    ) && inputs.previous_pass
+        && attestation
+            .as_ref()
+            .is_some_and(|att| att["classification"] == "non-ui")
+    {
+        return Ok(Pass::Settled);
+    }
+    let retry = trigger.is_retry();
+    let Some(files) = confirmed_files(ctx, github, revision, trigger).await? else {
+        revoke_gate(inputs.pool, github.repo(), revision, inputs.revocable_pass).await?;
+        return Ok(Pass::Settled);
+    };
+    let paths: Vec<_> = files.iter().flat_map(ChangedFile::paths).collect();
+    let recipes = visual_recipes_for_paths(paths.iter().copied(), policy);
+    let reasons = classification_reasons(&paths, policy, !recipes.is_empty());
+    let classification = Classification {
+        digest: &digest,
+        previous: attestation.as_ref(),
+        reasons,
+        policy,
+        files: &files,
+    };
+    if classification.reasons.is_empty() {
+        reconcile_non_ui(github, revision, &inputs, classification).await?;
+        return Ok(Pass::Settled);
+    }
+    if classification.reasons == ["acceptance_inputs_changed"] {
+        return reconcile_acceptance(ctx, github, revision, &inputs, classification).await;
+    }
+    revoke_gate(inputs.pool, github.repo(), revision, inputs.revocable_pass).await?;
+    reconcile_owed(
+        ctx,
+        github,
+        revision,
+        &inputs,
+        Owed {
+            classification,
+            recipes,
+            retry,
+        },
+    )
+    .await
+}
+
+fn current_attestation(
+    runs: &[CheckRun],
+    foreman_app_id: u64,
+    revision: PullRevision<'_>,
+    digest: &str,
+) -> Option<Value> {
+    latest_check(
+        runs,
+        (CLASSIFICATION_CHECK, &revision.attestation_id()),
+        revision.head,
+        foreman_app_id,
+    )
+    .filter(|run| run.status.as_deref() == Some("completed"))
+    .and_then(|run| run.output.text.as_deref())
+    .and_then(attestation_payload)
+    .filter(|att| {
+        att["head_sha"] == revision.head
+            && att["base_sha"] == revision.base
+            && att["policy_digest"] == digest
+    })
+}
+
+struct Classification<'a> {
+    digest: &'a str,
+    previous: Option<&'a Value>,
+    reasons: Vec<&'static str>,
+    policy: &'a VisualQaPolicy,
+    files: &'a [ChangedFile],
+}
+
+async fn reconcile_acceptance(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: &GateInputs<'_>,
+    classification: Classification<'_>,
+) -> ForemandResult<Pass> {
+    let repo = github.repo();
+    let Classification {
+        digest,
+        previous,
+        reasons,
+        policy,
+        files,
+    } = classification;
+    let mut payload = classification_payload(revision, digest, "unknown", &reasons);
+    let approved = pair_review_approved(&inputs.runs, revision.head, &inputs.pins);
+    let mut withheld = None;
+    if approved {
+        let seed_export = inputs
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.design.as_ref())
+            .and_then(|design| design.seed_export.as_deref());
+        let validation = acceptance::Validation {
+            policy,
+            seed_export,
+            files,
+        };
+        let outcome =
+            acceptance::evaluate(&ctx.core, github, revision, validation, previous).await?;
+        match outcome {
+            acceptance::Outcome::Delegated(delegation) => {
+                payload["delegation"] = delegation;
+                payload["reasons"] = json!([
+                    "acceptance_inputs_changed",
+                    "acceptance_only: reviewed inputs covered by delegated authority"
+                ]);
+            }
+            acceptance::Outcome::Withheld(reason) => {
+                payload["reasons"] = json!([
+                    "acceptance_inputs_changed",
+                    format!("acceptance_only: {reason}")
+                ]);
+                withheld = Some(reason);
+            }
+        }
+    }
+    if !revision.is_current(github).await? {
+        return Ok(Pass::Settled);
+    }
+    let changed = previous != Some(&payload);
+    let delegated = payload.get("delegation").is_some();
+    let already_delegated = previous.is_some_and(|att| att.get("delegation").is_some());
+    if inputs.revocable_pass && (!delegated || !already_delegated || inputs.previous_pass) {
+        revoke_gate(inputs.pool, repo, revision, true).await?;
+    }
+    publish_classification(github, revision, previous, &payload).await?;
+    if changed && let Some(reason) = withheld {
+        warn_unclassified(repo, revision.pr, &reason);
+    }
+    let (conclusion, reason) = if delegated {
+        ("success", "delegated_acceptance_only")
+    } else {
+        ("action_required", "visual_classification_unknown")
+    };
+    if approved
+        && (changed || !gate_has_outcome(&inputs.runs, revision, &inputs.pins, conclusion, reason))
+    {
+        call_gate(inputs.pool, "qa.gate", repo, revision).await?;
+        if delegated {
+            return Ok(Pass::Arm {
+                head: revision.head.to_owned(),
+            });
+        }
+    }
+    Ok(Pass::Settled)
+}
+
+pub(super) async fn acceptance_arming_blocked(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    request: &MergePlanRequest,
+    config: &ForemanConfig,
+) -> ForemandResult<bool> {
+    if request.base_ref_name != request.default_branch
+        || config.visual_qa.is_none()
+        || !config
+            .merge
+            .required_checks
+            .iter()
+            .any(|name| name == GATE_CHECK)
+    {
+        return Ok(false);
+    }
+    let revision = PullRevision {
+        pr: request.pr,
+        head: &request.head_sha,
+        base: &request.base_sha,
+        base_ref: &request.base_ref_name,
+    };
+    let Some(policy) = github
+        .file_at_ref(revision.base, ".github/foreman.yml")
+        .await?
+        .and_then(|text| parse_config(&text).ok())
+        .and_then(|cfg| cfg.visual_qa)
+    else {
+        return Ok(false);
+    };
+    let Some(files) = github
+        .compare(revision.base, revision.head)
+        .await?
+        .complete_files()
+    else {
+        return Ok(false);
+    };
+    let recipes = visual_recipes_for_paths(files.iter().map(String::as_str), &policy);
+    let files: Vec<_> = files.iter().map(String::as_str).collect();
+    if classification_reasons(&files, &policy, !recipes.is_empty()) != ["acceptance_inputs_changed"]
+    {
+        return Ok(false);
+    }
+    let (_, pins) = qa_peer(ctx).await?;
+    let runs = github.all_commit_check_runs(revision.head).await?;
+    let digest = canonical_json_digest(&serde_json::to_value(policy)?);
+    let delegated = current_attestation(&runs, pins.foreman_app_id, revision, &digest)
+        .is_some_and(|att| att["classification"] == "unknown" && att.get("delegation").is_some());
+    Ok(!(delegated
+        && pair_review_approved(&runs, revision.head, &pins)
+        && gate_has_outcome(
+            &runs,
+            revision,
+            &pins,
+            "success",
+            "delegated_acceptance_only",
+        )))
+}
+
+async fn reconcile_non_ui(
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: &GateInputs<'_>,
+    classification: Classification<'_>,
+) -> ForemandResult<()> {
+    let repo = github.repo();
+    if classification.previous.is_some_and(richer_attestation) {
+        return revoke_gate(inputs.pool, repo, revision, inputs.revocable_pass).await;
+    }
+    if !classification.previous.is_some_and(|att| {
+        att["classification"] == "non-ui" && att["reason"] == "no_ui_paths_touched"
+    }) {
+        let payload = classification_payload(
+            revision,
+            classification.digest,
+            "non-ui",
+            &classification.reasons,
+        );
+        publish_classification(github, revision, classification.previous, &payload).await?;
+    }
+    call_gate(inputs.pool, "qa.gate", repo, revision).await
+}
+
+struct Owed<'a> {
+    classification: Classification<'a>,
+    recipes: BTreeSet<String>,
+    retry: bool,
+}
+
+async fn reconcile_owed(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: &GateInputs<'_>,
+    owed: Owed<'_>,
+) -> ForemandResult<Pass> {
+    let repo = github.repo();
+    let digest = owed.classification.digest;
+    let review_approved = pair_review_approved(&inputs.runs, revision.head, &inputs.pins);
+    let availability = ctx.visual_qa_jobs.availability(repo, revision, digest);
+    if owed.retry && availability == Availability::Ready {
+        return Ok(Pass::Settled);
+    }
+    let pass = || match availability {
+        Availability::Deferred(at) => Pass::Deferred(at),
+        _ => Pass::Settled,
+    };
+    if owed.classification.previous.is_some_and(current_ui) {
+        let completed = availability == Availability::Completed;
+        if availability != Availability::Active
+            && gate_waits_for_review(&inputs.runs, revision, &inputs.pins, completed)
+        {
+            call_gate(inputs.pool, "qa.gate", repo, revision).await?;
+            if availability != Availability::RetryDue {
+                return Ok(pass());
+            }
+        }
+        if !availability.can_start() || !review_approved {
+            return Ok(pass());
+        }
+    }
+    let evidence = owed_evidence(ctx, github, revision, &owed, &inputs.issues).await
+        .inspect_err(|error| warn!(repo, pr = revision.pr, %error, "could not read pinned Visual QA evidence"))
+        .unwrap_or_default();
+    let Classification {
+        digest,
+        previous,
+        reasons,
+        ..
+    } = owed.classification;
+    let ui = !evidence.screens.rows.is_empty();
+    let mut payload = classification_payload(
+        revision,
+        digest,
+        if ui { "ui" } else { "unknown" },
+        &reasons,
+    );
+    payload["obligations"] = serde_json::to_value(
+        evidence
+            .screens
+            .rows
+            .iter()
+            .map(|screen| screen.obligation(revision.head))
+            .collect::<Vec<_>>(),
+    )?;
+    evidence.add_uncertified(&mut payload)?;
+    if let Some(att) = previous.filter(|att| richer_attestation(att)) {
+        if !ui || att.get("delegation").is_some() {
+            return Ok(pass());
+        }
+        if att["obligations"] == payload["obligations"] {
+            payload = att.clone();
+        }
+    }
+    if !revision.is_current(github).await? {
+        return Ok(Pass::Settled);
+    }
+    publish_classification(github, revision, previous, &payload).await?;
+    if !ui || !review_approved {
+        return Ok(pass());
+    }
+    let deferred = ctx.visual_qa_jobs.pull(
+        ctx,
+        inputs.pool,
+        repo,
+        Assessment {
+            revision,
+            policy: digest,
+            screens: evidence.screens.clone(),
+        },
+    );
+    Ok(deferred.map_or(Pass::Settled, Pass::Deferred))
+}
+
+async fn owed_evidence(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    owed: &Owed<'_>,
+    issues: &[u64],
+) -> ForemandResult<Arc<Evidence>> {
+    if owed.classification.reasons != ["ui_paths_touched"] {
+        if !owed
+            .classification
+            .previous
+            .is_some_and(|att| att["reasons"] == json!(owed.classification.reasons))
+        {
+            warn_unclassified(
+                github.repo(),
+                revision.pr,
+                &format!("{:?}", owed.classification.reasons),
+            );
+        }
+        return Ok(Arc::default());
+    }
+    if !same_head_repository(github, revision.pr).await? {
+        warn_unclassified(github.repo(), revision.pr, "unverified head repository");
+        return Ok(Arc::default());
+    }
+    let key = EvidenceKey {
+        repo: github.repo().to_owned(),
+        base: revision.base.to_owned(),
+        policy_digest: owed.classification.digest.to_owned(),
+        recipes: owed.recipes.clone(),
+        issues: issues.iter().copied().collect(),
+    };
+    ctx.visual_qa_jobs
+        .evidence
+        .get_or_load(github, owed.classification.policy, key)
+        .await
+}
+
+async fn same_head_repository(github: &GitHubGateway<'_>, pr: u64) -> ForemandResult<bool> {
+    const QUERY: &str = "query VisualQaHeadRepository($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { headRepository { nameWithOwner } } } }";
+    let data = github.repo_query(QUERY, json!({"pr": pr})).await?;
+    Ok(data
+        .pointer("/repository/pullRequest/headRepository/nameWithOwner")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(github.repo())))
+}
+
+fn warn_unclassified(repo: &str, pr: u64, reason: &str) {
+    warn!(%repo, pr, %reason, "Visual QA classification withheld");
+}
+
+fn current_ui(payload: &Value) -> bool {
+    payload["version"] == 1
+        && payload["classification"] == "ui"
+        && payload["obligations"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+}
+
+fn richer_attestation(payload: &Value) -> bool {
+    payload["classification"] == "ui" || payload.get("delegation").is_some()
+}
+
+fn classification_payload(
+    PullRevision { head, base, .. }: PullRevision<'_>,
+    digest: &str,
+    classification: &str,
+    reasons: &[&str],
+) -> Value {
+    let non_ui = classification == "non-ui";
+    json!({
+        "version": 1, "classification": classification,
+        "reason": non_ui.then_some("no_ui_paths_touched"),
+        "head_sha": head, "base_sha": base, "policy_digest": digest,
+        "obligations": [], "reasons": reasons,
+    })
+}
+
+async fn publish_classification(
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    previous: Option<&Value>,
+    payload: &Value,
+) -> ForemandResult<()> {
+    if previous == Some(payload) {
+        return Ok(());
+    }
+    let (conclusion, summary) = match payload["classification"].as_str() {
+        Some("non-ui") => ("success", "No UI paths touched".to_owned()),
+        Some("ui") => ("success", "Visual QA assessment required".to_owned()),
+        _ => (
+            "neutral",
+            payload["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    };
+    let text = format!("{ATTESTATION_MARKER}{payload}");
+    github
+        .create_check_run(json!({
+            "name": CLASSIFICATION_CHECK, "head_sha": revision.head, "external_id": revision.attestation_id(),
+            "status": "completed", "conclusion": conclusion,
+            "output": {
+                "title": CLASSIFICATION_CHECK,
+                "summary": summary,
+                "text": text,
+            },
+        }))
+        .await?;
+    Ok(())
+}
+
+fn gate_waits_for_review(
+    runs: &[CheckRun],
+    revision: PullRevision<'_>,
+    pins: &AppPins,
+    completed_assessment: bool,
+) -> bool {
+    let head = revision.head;
+    let external_id = format!("pair-qa-gate:v1:{}:{head}", revision.pr);
+    let waiting =
+        latest_check(runs, (GATE_CHECK, &external_id), head, pins.qa_app_id).is_some_and(|run| {
+            (completed_assessment && run.status.as_deref() == Some("in_progress"))
+                || (run.conclusion.as_deref() != Some("success")
+                    && gate_payload(run).is_some_and(|payload| {
+                        payload["reasons"].as_array().is_some_and(|reasons| {
+                            reasons.iter().any(|reason| {
+                                matches!(
+                                    reason.as_str(),
+                                    Some("pair_review_not_approved" | "pair_review_in_progress")
+                                )
+                            })
+                        })
+                    }))
+        });
+    waiting && pair_review_approved(runs, head, pins)
+}
+
+fn pair_review_approved(runs: &[CheckRun], head: &str, pins: &AppPins) -> bool {
+    pins.reviewer_app_id.is_some_and(|app| {
+        runs.iter()
+            .filter(|run| {
+                run.name.as_deref() == Some("Pair review")
+                    && run.head_sha.as_deref() == Some(head)
+                    && run.app.as_ref().is_some_and(|identity| identity.id == app)
+            })
+            .max_by_key(|run| run.id)
+            .is_some_and(|run| {
+                run.status.as_deref() == Some("completed")
+                    && run.conclusion.as_deref() == Some("success")
+            })
+    })
+}
+
+async fn confirmed_files(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    trigger: VisualQaTrigger,
+) -> ForemandResult<Option<Vec<ChangedFile>>> {
+    let PullRevision { pr, head, base, .. } = revision;
+    let files = match trigger {
+        VisualQaTrigger::PullUpdated(Some(files)) if files.base_sha.eq_ignore_ascii_case(base) => {
+            Some(files)
+        }
+        VisualQaTrigger::PullUpdated(None) => return Ok(None),
+        VisualQaTrigger::PullUpdated(Some(_))
+        | VisualQaTrigger::Backfill
+        | VisualQaTrigger::RetryAttempt => {
+            let Some(syncer) = &ctx.delta_syncer else {
+                return Ok(None);
+            };
+            syncer
+                .refresh_pull_files(&ctx.core, github.repo(), pr, head)
+                .await?
+        }
+    };
+    let Some(mut files) = files.filter(|files| files.base_sha.eq_ignore_ascii_case(base)) else {
+        return Ok(None);
+    };
+    files.files.sort_unstable();
+    files.files.dedup();
+    let pinned = github.compare(base, head).await?.complete_changes();
+    if !revision.is_current(github).await? {
+        return Ok(None);
+    }
+    Ok(pinned.filter(|pinned| {
+        pinned
+            .iter()
+            .flat_map(ChangedFile::paths)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .eq(files.files.iter().map(String::as_str))
+    }))
+}
+
+fn latest_check<'a>(
+    runs: &'a [CheckRun],
+    (name, external_id): (&str, &str),
+    head: &str,
+    app_id: u64,
+) -> Option<&'a CheckRun> {
+    runs.iter()
+        .filter(|run| {
+            run.name.as_deref() == Some(name)
+                && run.external_id.as_deref() == Some(external_id)
+                && run.head_sha.as_deref() == Some(head)
+                && run.app.as_ref().is_some_and(|app| app.id == app_id)
+        })
+        .max_by_key(|run| run.id)
+}
+
+fn gate_payload(run: &CheckRun) -> Option<Value> {
+    let payload = run
+        .output
+        .text
+        .as_deref()?
+        .split_once("<!-- pair-qa-gate:v1 -->\n")?
+        .1
+        .lines()
+        .next()?;
+    serde_json::from_str(payload).ok()
+}
+
+fn gate_outcome(run: &CheckRun, conclusion: &str, reason: &str) -> bool {
+    run.status.as_deref() == Some("completed")
+        && run.conclusion.as_deref() == Some(conclusion)
+        && gate_payload(run).is_some_and(|payload| payload["reasons"] == json!([reason]))
+}
+
+fn gate_has_outcome(
+    runs: &[CheckRun],
+    revision: PullRevision<'_>,
+    pins: &AppPins,
+    conclusion: &str,
+    reason: &str,
+) -> bool {
+    let id = format!("pair-qa-gate:v1:{}:{}", revision.pr, revision.head);
+    latest_check(runs, (GATE_CHECK, &id), revision.head, pins.qa_app_id)
+        .is_some_and(|run| gate_outcome(run, conclusion, reason))
+}
+
+fn automatic_gate_passes(
+    runs: &[CheckRun],
+    PullRevision { pr, head, .. }: PullRevision<'_>,
+    qa_app_id: u64,
+    default_target: bool,
+) -> (bool, bool) {
+    let gate_id = format!("pair-qa-gate:v1:{pr}:{head}");
+    let mut latest = BTreeMap::new();
+    for run in runs {
+        if run.name.as_deref() == Some(GATE_CHECK)
+            && run.head_sha.as_deref() == Some(head)
+            && run.app.as_ref().is_some_and(|app| app.id == qa_app_id)
+            && let Some(external_id) = run.external_id.as_deref()
+            && (default_target || external_id == gate_id)
+        {
+            let current = latest.entry(external_id).or_insert(run);
+            if run.id > current.id {
+                *current = run;
+            }
+        }
+    }
+    let previous_pass = latest
+        .get(gate_id.as_str())
+        .is_some_and(|run| gate_outcome(run, "success", "non_ui_classification"));
+    (
+        previous_pass,
+        latest.into_values().any(|run| {
+            gate_outcome(run, "success", "non_ui_classification")
+                || gate_outcome(run, "success", "delegated_acceptance_only")
+        }),
+    )
+}
+
+async fn revoke_gate(
+    pool: &UnixRpcPool,
+    repo: &str,
+    revision: PullRevision<'_>,
+    previous_pass: bool,
+) -> ForemandResult<()> {
+    if previous_pass {
+        call_gate(pool, "qa.revoke_non_ui_gate", repo, revision).await?;
+    }
+    Ok(())
+}
+
+fn classification_reasons(
+    files: &[&str],
+    policy: &VisualQaPolicy,
+    touches_ui: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if touches_ui {
+        reasons.push("ui_paths_touched");
+    }
+    let is_acceptance_input = visual_acceptance_matcher(policy);
+    if files.iter().any(|file| is_acceptance_input(file)) {
+        reasons.push("acceptance_inputs_changed");
+    }
+    reasons
+}
+
+fn attestation_payload(text: &str) -> Option<Value> {
+    serde_json::from_str(text.split_once(ATTESTATION_MARKER)?.1.lines().next()?).ok()
+}
+
+async fn qa_peer(ctx: &SyncContext) -> ForemandResult<(&UnixRpcPool, AppPins)> {
+    let pool = qa_gate_pool(ctx)
+        .await
+        .map_err(|error| ForemandError::Plan(error.to_string()))?;
+    let ping: QaPing = pool
+        .call_typed("qa.ping", json!({}))
+        .await
+        .map_err(|error| ForemandError::Plan(error.to_string()))?;
+    let pins = ping.app_identities;
+    if pins.foreman_app_id == 0 || pins.qa_app_id == 0 || pins.foreman_app_id == pins.qa_app_id {
+        return Err(ForemandError::Plan(
+            "invalid Visual QA App identities".into(),
+        ));
+    }
+    Ok((pool, pins))
+}
+
+async fn call_gate(
+    pool: &UnixRpcPool,
+    op: &str,
+    repo: &str,
+    PullRevision { pr, head, base, .. }: PullRevision<'_>,
+) -> ForemandResult<()> {
+    pool.call(
+        op,
+        json!({"repo": repo, "pr": pr, "head_sha": head, "base_sha": base}),
+    )
+    .await
+    .map_err(|error| ForemandError::Plan(error.to_string()))?;
+    Ok(())
+}
+
+async fn qa_gate_pool(ctx: &SyncContext) -> Result<&UnixRpcPool, SidecarPeerUidError> {
+    ctx.qa_gate_pool
+        .get_or_try_init(|| async {
+            let path = &ctx.core.sidecar_endpoints().qa_founder;
+            let uid = resolve_sidecar_expected_peer_uid(path, SocketEndpoint::QaFounder, None)?;
+            Ok(UnixRpcPool::new(
+                path.clone(),
+                UnixRpcPoolConfig {
+                    max_idle: 2,
+                    max_write_frame_bytes: MAX_ARTIFACT_FRAME_BYTES,
+                    timeout: Duration::from_secs(15),
+                    expected_peer_uid: Some(uid),
+                    ..UnixRpcPoolConfig::default()
+                },
+            ))
+        })
+        .await
+}

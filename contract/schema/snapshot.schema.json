@@ -1,0 +1,372 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:snapshot:1",
+  "title": "Foreman tracker snapshot, format 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "repo",
+    "fetchedAt",
+    "defaultBranch",
+    "settings",
+    "requiredChecks",
+    "issueTypes",
+    "labels",
+    "milestones",
+    "pinnedIssues",
+    "config",
+    "issues",
+    "pullRequests"
+  ],
+  "properties": {
+    "visualEvidence": {
+      "$ref": "#/$defs/visualEvidence"
+    },
+    "formatVersion": { "const": 1 },
+    "repo": { "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$" },
+    "fetchedAt": { "type": "string", "format": "date-time" },
+    "defaultBranch": { "type": "string" },
+    "defaultBranchSha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+    "mainCommits": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["oid", "checks"],
+        "properties": {
+          "oid": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+          "checks": { "type": "array", "items": { "$ref": "#/$defs/check" } }
+        }
+      }
+    },
+    "baseComparisons": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "files", "truncated"],
+        "properties": {
+          "status": {
+            "enum": ["identical", "ahead", "behind", "diverged", "unknown"]
+          },
+          "files": { "type": "array", "items": { "type": "string" } },
+          "truncated": { "type": "boolean" },
+          "texts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["base", "main"],
+              "properties": {
+                "base": { "type": ["string", "null"] },
+                "main": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["autoMergeAllowed", "mergeMethodsAllowed"],
+      "properties": {
+        "autoMergeAllowed": { "type": "boolean" },
+        "mergeMethodsAllowed": {
+          "type": "array",
+          "items": { "enum": ["squash", "merge", "rebase"] }
+        }
+      }
+    },
+    "requiredChecks": { "type": "array", "items": { "type": "string" } },
+    "issueTypes": { "type": "array", "items": { "type": "string" } },
+    "labels": { "type": "array", "items": { "type": "string" } },
+    "milestones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "title", "state"],
+        "properties": {
+          "number": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string" },
+          "state": { "enum": ["OPEN", "CLOSED"] }
+        }
+      }
+    },
+    "pinnedIssues": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "config": { "type": ["string", "null"] },
+    "issues": { "type": "array", "items": { "$ref": "#/$defs/issue" } },
+    "goalIssues": { "type": "array", "items": { "$ref": "#/$defs/goalIssue" } },
+    "pullRequests": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/pullRequest" }
+    }
+  },
+  "$defs": {
+    "visualEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarios", "recipes"],
+      "properties": {
+        "scenarios": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "text", "reference"],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "text": {
+                "type": ["string", "null"]
+              },
+              "error": {
+                "type": "string"
+              },
+              "reference": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "digest"],
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "digest": {
+                        "type": ["string", "null"],
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "error": {
+                        "type": "string"
+                      },
+                      "image": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["width", "height"],
+                            "properties": {
+                              "width": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "height": {
+                                "type": "integer",
+                                "minimum": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "recipes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "designDirectories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["directory", "images"],
+            "properties": {
+              "directory": {
+                "type": "string",
+                "minLength": 1
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^/\\\\]+\\.png$"
+                }
+              },
+              "uncertified": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["text"],
+                "properties": {
+                  "text": {
+                    "type": ["string", "null"],
+                    "maxLength": 65536
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "fullViewportChecks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "issueRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "state"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["OPEN", "CLOSED"] }
+      }
+    },
+    "blockerRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "state"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["OPEN", "CLOSED"] },
+        "repo": { "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$" }
+      }
+    },
+    "issueFields": {
+      "type": "object",
+      "required": [
+        "number",
+        "title",
+        "body",
+        "type",
+        "labels",
+        "milestone",
+        "parent",
+        "subIssues",
+        "blockedBy"
+      ],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "type": { "type": ["string", "null"] },
+        "labels": { "type": "array", "items": { "type": "string" } },
+        "milestone": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title", "state"],
+              "properties": {
+                "title": { "type": "string" },
+                "state": { "enum": ["OPEN", "CLOSED"] }
+              }
+            }
+          ]
+        },
+        "parent": { "type": ["integer", "null"], "minimum": 1 },
+        "subIssues": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/issueRef" }
+        },
+        "blockedBy": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/blockerRef" }
+        },
+        "hierarchyComplete": { "type": "boolean" },
+        "blockersComplete": { "type": "boolean" },
+        "selectionComplete": { "type": "boolean" }
+      }
+    },
+    "issue": {
+      "type": "object",
+      "$ref": "#/$defs/issueFields",
+      "unevaluatedProperties": false
+    },
+    "goalIssue": {
+      "type": "object",
+      "$ref": "#/$defs/issueFields",
+      "required": ["state"],
+      "properties": {
+        "state": { "enum": ["OPEN", "CLOSED"] },
+        "closingPulls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["number", "state", "checks"],
+            "properties": {
+              "number": { "type": "integer", "minimum": 1 },
+              "state": { "type": "string" },
+              "checks": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/check" }
+              }
+            }
+          }
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "state"],
+      "properties": {
+        "name": { "type": "string" },
+        "state": { "type": "string" },
+        "issuer": { "type": "string" }
+      }
+    },
+    "pullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "title",
+        "headRefName",
+        "closingIssues",
+        "files",
+        "autoMerge"
+      ],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string" },
+        "headRefName": { "type": "string" },
+        "headSha": { "type": "string" },
+        "isCrossRepository": { "type": "boolean" },
+        "closingIssues": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "files": { "type": "array", "items": { "type": "string" } },
+        "autoMerge": { "type": "boolean" },
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/check" } },
+        "checksComplete": { "type": "boolean" },
+        "mergeStateStatus": { "type": "string" }
+      }
+    }
+  }
+}

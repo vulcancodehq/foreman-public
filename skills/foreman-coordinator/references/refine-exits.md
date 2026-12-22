@@ -1,0 +1,17 @@
+## Exits
+
+If the draft file is missing, run apply with the expected path to report the unusable draft.
+
+If the verdict calls for structural re-drafting, end the candidate for this wake, keep it in `--tried`, remove it from `--in-progress`, and return to `--next`.
+
+If a question stays open, including a parked founder call or a falsified Investigation, end the candidate as for structural re-drafting.
+
+If the correcting subagent errors, returns no change list, or leaves `draft_path` missing, end the candidate as for structural re-drafting.
+
+If the final dry run reports findings or refuses, end the candidate the same way.
+
+If live apply refuses without writing, end the candidate the same way.
+
+### Redesign
+
+After successful apply, file any `Redesign proposal:` from the verifier's reply through [Follow-ups](playbook-follow-ups-not-scope-creep.md#follow-ups-not-scope-creep) as a `spec: draft` Task in the source issue's area and milestone, with no blocking relation.

@@ -1,0 +1,6 @@
+{
+  "ts/poll.ts": "// SPDX-License-Identifier: MIT\n// fixed per review: finding 4\n// Return the value\nexport const value = () => 1;\n// GitHub returns 202 while statistics are computed; poll until 200.\nexport const pending = status => status === 202;\n// eslint-disable-next-line no-await-in-loop -- ordered protocol\nexport async function poll(fetch) { while (await fetch() === 202) {} }\n",
+  "py/client.py": "# noqa: F401\n# The proxy may need sequential retries; no evidence yet.\ndef request():\n    \"\"\"Public client request contract.\"\"\"\n    return 1\n",
+  "go/main.go": "//go:build linux\npackage main\n// Use a flag because the mode name is unclear\nfunc run(b bool) int { if b { return 1 }; return 0 }\n",
+  "sh/run.sh": "#!/bin/sh\n# shellcheck disable=SC2086\nprintf \"%s\" \"$1\"\n"
+}

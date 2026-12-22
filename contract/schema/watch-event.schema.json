@@ -1,0 +1,1779 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:output:2:watch-event",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_exited"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "exit": {
+          "$ref": "#/$defs/lane-exit-outcome"
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cause": { "type": "string" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "questions": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "properties": {
+              "owner": { "enum": ["coordinator", "founder", "investigation"] },
+              "question": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "options": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 6,
+                "items": { "type": "string", "minLength": 1, "maxLength": 300 }
+              },
+              "recommendation": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            },
+            "required": ["owner", "question", "options", "recommendation"],
+            "additionalProperties": false
+          }
+        },
+        "disagreements": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": ["type", "repo", "issue", "attempt_id", "exit", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_overdue"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bound_minutes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "p90_minutes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "multiple": {
+          "type": "number",
+          "minimum": 0
+        },
+        "pr": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "command_running": {
+          "type": ["boolean", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "issue",
+        "attempt",
+        "minutes",
+        "bound_minutes",
+        "p90_minutes",
+        "samples",
+        "multiple",
+        "pr",
+        "command_running",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_parked_armed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "issue",
+        "attempt_id",
+        "pr_number",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_resumed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/lane-resume-reason"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issue", "attempt_id", "reason", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_stalled"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "issue",
+        "attempt",
+        "minutes",
+        "limit",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "lane_started"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "attempt_id": {
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/lane-account"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issue", "attempt_id", "account", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "queued_launch_fired"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "blocker": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pid": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "status": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "issue",
+        "blocker",
+        "pid",
+        "status",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "queued_launch_held"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "blocker": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issue", "blocker", "reason", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_attention_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/pr-attention-reason"
+            }
+          ]
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "owner_issues": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "minutes": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "alert": {
+          "type": "boolean"
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "exited_issues": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "required": ["type", "repo", "pr_number", "ts_unix"],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "reason": {
+            "const": "required-check-missing"
+          }
+        },
+        "required": ["reason"]
+      },
+      "then": {
+        "required": ["missing"]
+      }
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_base_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "base_ref": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "base_ref", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_behind"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "head_sha",
+        "base_sha",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_check_held"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "head_sha",
+        "reason",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_check_started"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "head_sha", "pid", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_closed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "head_sha", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_conflict_detected"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "base_sha",
+        "head_sha",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_head_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous_head_sha": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "previous_head_sha",
+        "head_sha",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_linked"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "issues",
+        "head_sha",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_merged"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": ["integer", "null"]
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "merge_sha": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "pr_opened"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": ["integer", "null"]
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "branch": {
+          "type": "string"
+        },
+        "armed": {
+          "type": "boolean"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "head_sha", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "approval_armed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "issue", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "gate_cleared"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "gate": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issue", "gate", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "became_ready"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issue", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "refinable_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "issues", "candidates", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "paused"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["type", "repo", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "resumed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["type", "repo", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "health_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/health-status"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "pr": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/health-failure-kind"
+        },
+        "recovered": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        },
+        "incident": {
+          "$ref": "#/$defs/health-incident"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "status",
+        "commit",
+        "pr",
+        "kind",
+        "recovered",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "release_changed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/release-lifecycle-state"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "pr": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/health-failure-kind"
+        },
+        "recovered": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "status",
+        "commit",
+        "pr",
+        "kind",
+        "recovered",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "check_failed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": ["integer", "null"]
+        },
+        "check_name": {
+          "type": "string"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "gates": {
+          "$ref": "#/$defs/gate-statuses"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "check_name", "head_sha", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "checks_passed"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "gates": {
+          "$ref": "#/$defs/gate-statuses"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "head_sha", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "review_changes_requested"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "round", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "visual_default_result"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string"
+        },
+        "scenarios": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/visual-default-scenario"
+          }
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "commit",
+        "pr",
+        "status",
+        "scenarios",
+        "run_id",
+        "reason",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "visual_qa_held"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "head_sha",
+        "reason",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "visual_qa_result"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "head_sha",
+        "status",
+        "reason",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "visual_qa_started"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "pr_number", "head_sha", "pid", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "acceptance_gate_held"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pr_number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "conclusion": {
+          "type": "string"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "repo",
+        "pr_number",
+        "head_sha",
+        "conclusion",
+        "reasons",
+        "ts_unix"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "notice_emitted"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "notice_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/notice-kind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "repo", "notice_id", "kind", "message", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "host_pressure_changed"
+        },
+        "level": {
+          "$ref": "#/$defs/pressure-level"
+        },
+        "free_ratio": {
+          "type": "number"
+        },
+        "swap_used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "level", "free_ratio", "swap_used_bytes", "ts_unix"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "rate_limit_alert"
+        },
+        "resource": {
+          "type": "string"
+        },
+        "remaining": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reset_unix": {
+          "type": "integer"
+        },
+        "ts_unix": {
+          "type": "integer"
+        }
+      },
+      "required": ["type", "resource", "remaining", "reset_unix", "ts_unix"],
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "pr-attention-detail": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "disarmed"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            },
+            "minutes": {
+              "type": "integer"
+            },
+            "limit": {
+              "type": "integer"
+            }
+          },
+          "required": ["reason", "pr", "owner", "head", "minutes", "limit"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "clean-disarmed"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            }
+          },
+          "required": ["reason", "pr", "owner", "head"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "review-rounds-exceeded"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            },
+            "rounds": {
+              "type": "integer"
+            },
+            "limit": {
+              "type": "integer"
+            }
+          },
+          "required": ["reason", "pr", "owner", "head", "rounds", "limit"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "review-blocked"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            },
+            "exitedIssues": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": ["reason", "pr", "owner", "head", "exitedIssues"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "required-check-missing"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            },
+            "missing": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "exitedIssues": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": [
+            "reason",
+            "pr",
+            "owner",
+            "head",
+            "missing",
+            "exitedIssues"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "const": "review-stalled"
+            },
+            "pr": {
+              "type": "integer"
+            },
+            "owner": {
+              "type": "object",
+              "properties": {
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "lane": {
+                  "enum": ["running", "exited", "none"]
+                }
+              },
+              "required": ["issues", "lane"],
+              "additionalProperties": false
+            },
+            "head": {
+              "type": "string"
+            },
+            "minutes": {
+              "type": "integer"
+            },
+            "limit": {
+              "type": "integer"
+            },
+            "since": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "reason",
+            "pr",
+            "owner",
+            "head",
+            "minutes",
+            "limit",
+            "since"
+          ]
+        }
+      ]
+    },
+    "gate-statuses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "gate_id": {
+            "type": "string"
+          },
+          "check_name": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": ["string", "null"]
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "passed",
+              "failed",
+              "changes_requested",
+              "waived",
+              "blocked"
+            ]
+          },
+          "lacks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "artifacts_url": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": [
+          "gate_id",
+          "check_name",
+          "head_sha",
+          "state",
+          "lacks",
+          "artifacts_url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "lane-account": {
+      "enum": ["primary", "routed"]
+    },
+    "lane-exit-outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "exited"
+            },
+            "code": {
+              "type": "integer"
+            }
+          },
+          "required": ["outcome", "code"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "signaled"
+            },
+            "signal": {
+              "type": "integer"
+            }
+          },
+          "required": ["outcome", "signal"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "unknown"
+            }
+          },
+          "required": ["outcome"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "lane-resume-reason": {
+      "enum": [
+        "conflict",
+        "check_failed",
+        "review_changes_requested",
+        "stalled",
+        "manual",
+        "retry"
+      ]
+    },
+    "pr-attention-reason": {
+      "enum": [
+        "disarmed",
+        "clean-disarmed",
+        "review-rounds-exceeded",
+        "review-blocked",
+        "review-stalled",
+        "required-check-missing",
+        "conflicting"
+      ]
+    },
+    "health-status": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": ["passed", "pending", "missing", "none"]
+            }
+          },
+          "required": ["state"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "failed"
+            },
+            "kind": {
+              "$ref": "#/$defs/health-failure-kind"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": ["state", "kind", "detail"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "release-lifecycle-state": {
+      "enum": ["none", "pending", "missing", "passed", "failed"]
+    },
+    "notice-kind": {
+      "enum": [
+        "info",
+        "warning",
+        "action_required",
+        "stall",
+        "health",
+        "release",
+        "rate_limit"
+      ]
+    },
+    "pressure-level": {
+      "enum": ["normal", "warn", "critical"]
+    },
+    "health-failure-kind": {
+      "enum": ["source", "infrastructure", "release"]
+    },
+    "health-incident": {
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/health-failure-kind"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "issuer": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "run": {
+                "type": ["integer", "null"],
+                "minimum": 1
+              },
+              "job": {
+                "type": ["integer", "null"],
+                "minimum": 1
+              },
+              "url": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["name", "issuer", "state", "run", "job", "url"],
+            "additionalProperties": false
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fingerprint",
+        "repo",
+        "commit",
+        "kind",
+        "checks",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "visual-default-scenario": {
+      "type": "object",
+      "properties": {
+        "scenario": {
+          "type": "string"
+        },
+        "review_id": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "verdict": {
+          "enum": ["passed", "failed", "blocked", "inconclusive"]
+        }
+      },
+      "required": ["scenario", "review_id", "run", "verdict"],
+      "additionalProperties": false
+    },
+    "event-envelope": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#"
+        }
+      },
+      "required": ["seq", "repo", "event"],
+      "additionalProperties": false
+    }
+  }
+}

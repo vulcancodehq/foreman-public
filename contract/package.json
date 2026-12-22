@@ -1,0 +1,58 @@
+{
+  "name": "@vulcancodehq/foreman-contract",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "files": [
+    "CONTRACT.md",
+    "schema",
+    "examples"
+  ],
+  "exports": {
+    "./CONTRACT.md": "./CONTRACT.md",
+    "./schema/*": "./schema/*",
+    "./examples/*": "./examples/*",
+    "./package.json": "./package.json"
+  },
+  "interfaces": {
+    "provides": [
+      {
+        "id": "foreman-contract",
+        "schema": "schema/foreman-config.schema.json"
+      },
+      {
+        "id": "foreman-block",
+        "schema": "schema/foreman-block.schema.json"
+      },
+      {
+        "id": "foreman-snapshot",
+        "schema": "schema/snapshot.schema.json"
+      },
+      {
+        "id": "foreman-watch-event",
+        "schema": "schema/watch-event.schema.json"
+      },
+      {
+        "id": "foreman-command-results",
+        "schema": "schema/command-results.schema.json"
+      },
+      {
+        "id": "foreman-command-error",
+        "schema": "schema/command-error.schema.json"
+      },
+      {
+        "id": "foreman-measure-observation",
+        "schema": "schema/measure-observation.schema.json"
+      },
+      {
+        "id": "foreman-performance-decision",
+        "schema": "schema/performance-decision.schema.json"
+      },
+      {
+        "id": "foreman-confirmation-result",
+        "schema": "schema/confirmation-result.schema.json"
+      }
+    ],
+    "requires": []
+  }
+}

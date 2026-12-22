@@ -1,0 +1,387 @@
+use foreman_store::sql::{RowExt, query_opt};
+use foreman_store::{StoreResult, u64_to_sql};
+use rusqlite::Connection;
+use uuid::Uuid;
+
+use super::history::{latest_reviewed_job, reviewed_loop, round_record, spent_reviews};
+use super::{
+    DiscussionActor, DiscussionTurnRecord, JobKind, ReviewFinding, ReviewRoundRecord, ReviewScope,
+    ReviewerStore, is_closed_by,
+};
+
+pub const PRIMARY_REVIEWER: &str = "primary";
+
+#[derive(Clone, Copy)]
+pub struct ReviewTrackKey<'a> {
+    pub repo: &'a str,
+    pub pr_number: u64,
+    pub reviewer_id: &'a str,
+}
+
+impl<'a> ReviewTrackKey<'a> {
+    pub const fn primary(repo: &'a str, pr_number: u64) -> Self {
+        Self {
+            repo,
+            pr_number,
+            reviewer_id: PRIMARY_REVIEWER,
+        }
+    }
+
+    pub(super) fn db(self) -> StoreResult<TrackInDb> {
+        Ok(TrackInDb {
+            repo: self.repo.to_ascii_lowercase(),
+            pr_number: u64_to_sql(self.pr_number, "pr_number")?,
+            reviewer_id: self.reviewer_id.to_owned(),
+        })
+    }
+}
+
+pub(super) struct TrackInDb {
+    repo: String,
+    pr_number: i64,
+    reviewer_id: String,
+}
+
+impl TrackInDb {
+    pub(super) fn params(&self) -> (&str, i64, &str) {
+        (&self.repo, self.pr_number, &self.reviewer_id)
+    }
+
+    pub(super) fn active_job(&self, conn: &Connection) -> StoreResult<Option<String>> {
+        query_opt(
+            conn,
+            "SELECT job_id FROM review_jobs
+             WHERE repo = ?1 AND pr_number = ?2 AND reviewer_id = ?3
+               AND state IN ('queued', 'running')",
+            self.params(),
+            |row| Ok(row.get(0)?),
+        )
+    }
+
+    pub(super) fn loop_refusal<T>(
+        &self,
+        conn: &Connection,
+        loop_id: &str,
+    ) -> StoreResult<Option<AdmitOutcome<T>>> {
+        let owner = query_opt(
+            conn,
+            "SELECT repo, pr_number, reviewer_id FROM review_loops WHERE loop_id = ?1",
+            (loop_id,),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        Ok(match owner {
+            None => Some(AdmitOutcome::LoopNotFound),
+            Some((repo, pr, reviewer))
+                if !repo.eq_ignore_ascii_case(&self.repo)
+                    || pr != self.pr_number
+                    || reviewer != self.reviewer_id =>
+            {
+                Some(AdmitOutcome::LoopWrongPr)
+            }
+            Some(_) => None,
+        })
+    }
+
+    fn next_loop(
+        &self,
+        conn: &Connection,
+        scope: ReviewScope,
+        latest: Option<String>,
+        (base_ref, now): (&str, i64),
+    ) -> StoreResult<String> {
+        if scope != ReviewScope::NewLoop {
+            if let Some(loop_id) = latest {
+                return Ok(loop_id);
+            }
+            if let Some(loop_id) = query_opt(
+                conn,
+                "SELECT loop_id FROM review_jobs
+                 WHERE repo = ?1 AND pr_number = ?2 AND reviewer_id = ?3 AND kind = 'review'
+                 ORDER BY rowid DESC LIMIT 1",
+                self.params(),
+                |row| Ok(row.get(0)?),
+            )? {
+                return Ok(loop_id);
+            }
+        }
+        let loop_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO review_loops (loop_id, repo, pr_number, reviewer_id, base_ref_name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            (&loop_id, &self.repo, self.pr_number, &self.reviewer_id, base_ref, now),
+        )?;
+        Ok(loop_id)
+    }
+
+    fn insert_job(&self, conn: &Connection, job: QueuedJob<'_>) -> StoreResult<String> {
+        let job_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO review_jobs (
+                 job_id, loop_id, repo, pr_number, reviewer_id, kind, scope, round, state,
+                 head_sha, base_sha, base_ref_name, merge_base_sha, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?13)",
+            (
+                &job_id,
+                job.loop_id,
+                &self.repo,
+                self.pr_number,
+                &self.reviewer_id,
+                job.kind.as_str(),
+                job.scope.as_str(),
+                i64::from(job.round),
+                job.head,
+                job.base,
+                job.base_ref,
+                job.merge_base,
+                job.now,
+            ),
+        )?;
+        conn.execute(
+            "UPDATE review_loops SET updated_at = ?1 WHERE loop_id = ?2",
+            (job.now, job.loop_id),
+        )?;
+        Ok(job_id)
+    }
+}
+
+struct QueuedJob<'a> {
+    loop_id: &'a str,
+    kind: JobKind,
+    scope: ReviewScope,
+    round: u32,
+    head: &'a str,
+    base: &'a str,
+    base_ref: &'a str,
+    merge_base: &'a str,
+    now: i64,
+}
+
+pub struct ReviewAdmission<'a> {
+    pub track: ReviewTrackKey<'a>,
+    pub scope: ReviewScope,
+    pub loop_id: Option<&'a str>,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+    pub base_ref_name: &'a str,
+    pub max_rounds: u32,
+    pub now: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct FindingTarget<'a> {
+    pub track: ReviewTrackKey<'a>,
+    pub loop_id: &'a str,
+    pub round: u32,
+    pub finding_id: &'a str,
+}
+
+impl<'a> FindingTarget<'a> {
+    pub const fn primary(
+        repo: &'a str,
+        pr: u64,
+        loop_id: &'a str,
+        round: u32,
+        finding_id: &'a str,
+    ) -> Self {
+        Self {
+            track: ReviewTrackKey::primary(repo, pr),
+            loop_id,
+            round,
+            finding_id,
+        }
+    }
+}
+
+impl ReviewerStore {
+    pub async fn admit_review_job(
+        &self,
+        input: ReviewAdmission<'_>,
+    ) -> StoreResult<AdmitOutcome<AdmittedReviewJob>> {
+        let track = input.track.db()?;
+        let head = input.head_sha.to_ascii_lowercase();
+        let base = input.base_sha.to_ascii_lowercase();
+        let base_ref = input.base_ref_name.to_owned();
+        let explicit = input.loop_id.map(ToOwned::to_owned);
+        let ReviewAdmission {
+            scope,
+            max_rounds,
+            now,
+            ..
+        } = input;
+        self.store
+            .write_tx(move |tx| {
+                if let Some(existing_job_id) = track.active_job(tx)? {
+                    return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
+                }
+                let latest = latest_reviewed_job(tx, &track, None)?;
+                let loop_id = if let Some(lid) = explicit {
+                    if let Some(refusal) = track.loop_refusal(tx, &lid)? {
+                        return Ok(refusal);
+                    }
+                    if latest.is_some_and(|job| job.loop_id != lid) {
+                        return Ok(AdmitOutcome::LoopSuperseded);
+                    }
+                    lid
+                } else {
+                    track.next_loop(tx, scope, latest.map(|job| job.loop_id), (&base_ref, now))?
+                };
+
+                let reviewed = reviewed_loop(tx, &track, &loop_id)?;
+                if let Some(refusal) = round_limit(&reviewed, scope, max_rounds) {
+                    return Ok(refusal);
+                }
+                let prior = query_opt(
+                    tx,
+                    "SELECT COALESCE(MAX(round), 0) FROM review_jobs
+                     WHERE loop_id = ?1 AND kind = 'review'",
+                    (&loop_id,),
+                    |row| row.get_u32(0, "round"),
+                )?
+                .unwrap_or(0);
+                let round = prior.saturating_add(1);
+
+                let job_id = track.insert_job(
+                    tx,
+                    QueuedJob {
+                        loop_id: &loop_id,
+                        kind: JobKind::Review,
+                        scope,
+                        round,
+                        head: &head,
+                        base: &base,
+                        base_ref: &base_ref,
+                        merge_base: "",
+                        now,
+                    },
+                )?;
+                Ok(AdmitOutcome::Admitted(AdmittedReviewJob {
+                    job_id,
+                    loop_id,
+                    round,
+                }))
+            })
+            .await
+    }
+
+    pub async fn admit_discuss_job(
+        &self,
+        target: FindingTarget<'_>,
+        max_exchanges: u32,
+        now: i64,
+    ) -> StoreResult<AdmitOutcome<AdmittedDiscussJob>> {
+        let track = target.track.db()?;
+        let lid = target.loop_id.to_owned();
+        let fid = target.finding_id.to_owned();
+        let round = target.round;
+        self.store
+            .write_tx(move |tx| {
+                if let Some(refusal) = track.loop_refusal(tx, &lid)? {
+                    return Ok(refusal);
+                }
+                if let Some(existing_job_id) = track.active_job(tx)? {
+                    return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
+                }
+                let Some(round_record) = round_record(tx, &lid, round)? else {
+                    return Ok(AdmitOutcome::RoundNotFound);
+                };
+                let Some(finding) = round_record.findings.iter().find(|f| f.id == fid).cloned()
+                else {
+                    return Ok(AdmitOutcome::FindingNotFound);
+                };
+
+                let latest = latest_reviewed_job(tx, &track, None)?;
+                if latest.as_ref().is_some_and(|job| job.loop_id != lid) {
+                    return Ok(AdmitOutcome::LoopSuperseded);
+                }
+                let in_latest = latest.is_some_and(|job| {
+                    !job.approves() && job.record.is_some_and(|r| r.round == round)
+                });
+                let existing_turns = super::discussions::finding_turns(tx, &lid, round, &fid)?;
+                if !in_latest || is_closed_by(&existing_turns) {
+                    return Ok(AdmitOutcome::FindingNotOpen);
+                }
+                let reviewer_turns = existing_turns
+                    .iter()
+                    .filter(|t| t.actor == DiscussionActor::Reviewer)
+                    .count();
+                if reviewer_turns >= max_exchanges as usize {
+                    return Ok(AdmitOutcome::MaxExchangesReached { max_exchanges });
+                }
+
+                let job_id = track.insert_job(
+                    tx,
+                    QueuedJob {
+                        loop_id: &lid,
+                        kind: JobKind::Discuss,
+                        scope: ReviewScope::Discuss,
+                        round,
+                        head: &round_record.head_sha,
+                        base: &round_record.base_sha,
+                        base_ref: &round_record.base_ref_name,
+                        merge_base: &round_record.merge_base_sha,
+                        now,
+                    },
+                )?;
+                Ok(AdmitOutcome::Admitted(AdmittedDiscussJob {
+                    job_id,
+                    round_record,
+                    finding,
+                    existing_turns,
+                }))
+            })
+            .await
+    }
+}
+
+fn round_limit(
+    jobs: &[super::ReviewedJob],
+    scope: ReviewScope,
+    max_rounds: u32,
+) -> Option<AdmitOutcome<AdmittedReviewJob>> {
+    let spent = spent_reviews(jobs).of_scope(scope);
+    if let Some(limit) = scope.after_approval_limit() {
+        if !jobs.last().is_some_and(super::ReviewedJob::approves) {
+            return Some(AdmitOutcome::ApprovalRequired);
+        }
+        return (spent >= limit).then_some(AdmitOutcome::ScopeLimitReached { scope, limit });
+    }
+    (spent >= max_rounds).then_some(AdmitOutcome::MaxRoundsReached { max_rounds })
+}
+
+/// Discriminated result of atomic SQLite job admission (`admit_review_job` / `admit_discuss_job`).
+#[derive(Debug, Clone)]
+pub enum AdmitOutcome<T> {
+    Admitted(T),
+    ActiveJobExists { existing_job_id: String },
+    LoopNotFound,
+    LoopWrongPr,
+    LoopSuperseded,
+    RoundNotFound,
+    FindingNotFound,
+    FindingNotOpen,
+    MaxRoundsReached { max_rounds: u32 },
+    ApprovalRequired,
+    ScopeLimitReached { scope: ReviewScope, limit: u32 },
+    MaxExchangesReached { max_exchanges: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct AdmittedReviewJob {
+    pub job_id: String,
+    pub loop_id: String,
+    pub round: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdmittedDiscussJob {
+    pub job_id: String,
+    pub round_record: ReviewRoundRecord,
+    pub finding: ReviewFinding,
+    pub existing_turns: Vec<DiscussionTurnRecord>,
+}

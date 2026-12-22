@@ -1,0 +1,5 @@
+interface:
+  display_name: Foreman setup
+  short_description: Interactively onboard a repository with Foreman
+policy:
+  allow_implicit_invocation: false

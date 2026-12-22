@@ -1,0 +1,43 @@
+[package]
+name = "foreman-qad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-harness.workspace = true
+foreman-host-config.workspace = true
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-store.workspace = true
+foreman-github.workspace = true
+foreman-qa.workspace = true
+foreman-runtime.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+strum.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+clap.workspace = true
+url.workspace = true
+base64.workspace = true
+secrecy.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+foreman-qa = { path = "../foreman-qa", features = ["test-support"] }
+foreman-test-support.workspace = true
+foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
+foreman-diagd = { path = "../foreman-diagd", features = ["test-support"] }
+nix.workspace = true
+tracing-subscriber.workspace = true
+wiremock.workspace = true

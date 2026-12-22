@@ -1,0 +1,18 @@
+description: >
+  No .github/foreman.yml. Lint reports it once, and issue rules still run with the repository's
+  own `area:` labels as the vocabulary.
+snapshot:
+  issues:
+    - number: 3
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+expect:
+  - { rule: config-missing, subject: repo }

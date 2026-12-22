@@ -1,0 +1,98 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "verdict", "findings", "resolutions", "verification"],
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["comment", "request_changes", "approve"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "line",
+          "severity",
+          "category",
+          "title",
+          "body",
+          "previous"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer"
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["critical", "high", "medium", "low"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "previous": {
+            "type": ["string", "null"]
+          },
+          "category": {
+            "type": "string",
+            "enum": ["defect", "divergence"]
+          }
+        }
+      }
+    },
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding", "decision", "reply"],
+        "properties": {
+          "finding": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": ["accepted", "maintained", "withdrawn"]
+          },
+          "reply": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "verification": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "decision", "reason", "merged_into"],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": ["kept", "duplicate", "rejected"]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "merged_into": {
+            "type": ["integer", "null"]
+          }
+        }
+      }
+    }
+  }
+}

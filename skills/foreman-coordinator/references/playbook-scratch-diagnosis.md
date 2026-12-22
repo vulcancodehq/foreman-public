@@ -1,0 +1,3 @@
+### Scratch diagnosis
+
+**Scratch diagnosis.** Run `foreman run-diagnostic <repo> --ref <sha> --json -- <argv>...` via [Background commands](../SKILL.md#background-commands) only to test a hypothesis about a commit on the isolated `foreman-diagd` sidecar. Diagnostics supply hypothesis evidence; lanes own reproduction and PR checks, and [Post-merge checks](post-merge-checks.md#post-merge-checks) owns post-merge verification. Report a missing-isolation or sidecar refusal once and do not work around it. Read `job_id`, `exit_code`, `timed_out`, and `stdout_summary` against the written criterion; zero reproductions never proves absence.

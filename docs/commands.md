@@ -1,0 +1,919 @@
+# Command reference
+
+## Commands
+
+The native Rust `foreman` CLI (`crates/foreman-cli`) is a thin, synchronous binary (no async runtime) with `<5ms` cold-start latency. Local commands (`context`, `routes`, `skills`, `ci-profile`, `upgrade`, and offline `lint`/`state`/`plan`/`config`) run with no daemon. Control-plane commands communicate with `foremand` over a founder-only Unix domain socket. `run-diagnostic` connects to `foreman-diagd` and `relay-gh` connects to `foreman-relayd`.
+
+Top-level `-v`, `-V`, or `--version` prints the CLI, contract, and supported snapshot format versions (add `--json` for `version`, `contract`, and `snapshotFormats`). Pass `-h` or `--help` on the root binary or any subcommand for usage.
+
+### Global options and socket resolution
+
+```sh
+foreman [--json] [--socket <PATH>] [--timeout-ms <MS>] <COMMAND> [ARGS...]
+```
+
+- `--json` — emit structured JSON on stdout (valid globally on every subcommand and with `--version`).
+- `--socket <PATH>` — override the `foremand` Unix domain socket path.
+- `--timeout-ms <MS>` — unary RPC read/write timeout in milliseconds (`1..=3600000`, default `30000`; `stop --grace-ms` extends the read timeout automatically when `--timeout-ms` is omitted; streaming `events` uses no read timeout).
+
+Control-plane connections verify via kernel peer credentials (`LOCAL_PEERCRED` / `getpeereid` on macOS, `SO_PEERCRED` on Linux) that `foremand`'s UID matches the caller's effective UID. Socket resolution fails closed if no override or absolute state root is available:
+
+1. `--socket <PATH>`
+2. `FOREMAN_SOCKET` environment variable
+3. `FOREMAN_DAEMON_SOCKET` environment variable (legacy alias)
+4. `$XDG_STATE_HOME/foreman/control/foremand.sock` (when `XDG_STATE_HOME` is absolute)
+5. `$HOME/.local/state/foreman/control/foremand.sock` (when `HOME` is absolute)
+
+Exit status follows the Foreman CLI contract:
+
+| Exit | Meaning                                                                                                                                      |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Success (including `--help`, `--version`, clean read-only queries, and accepted previews/writes)                                             |
+| `1`  | Findings or refusal (lint errors, `invalid` derived state, owed `reconcile` actions, `doctor` failures, authority denials, tracker refusals) |
+| `2`  | Usage error or runtime/transport failure (usage errors write stderr only; runtime errors under `--json` also emit `{"error":…,"exit":2}`)    |
+
+### Command table
+
+| Group       | Command                                       | Mode          | Writes / side effects                                                                      | Dry run     |
+| ----------- | --------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------ | ----------- |
+| Setup       | [init](#foreman-init)                         | Daemon RPC    | Creates missing contract labels via `foremand` (`FOREMAN_GITHUB_TOKEN`) and registers repo | `--dry-run` |
+| Setup       | [register](#foreman-register)                 | Daemon RPC    | Registers or updates repository metadata and config in `foremand` SQLite                   | None        |
+| Setup       | [doctor](#foreman-doctor)                     | Local + RPC   | Read-only probes                                                                           | Read-only   |
+| Setup       | [skills](#foreman-skills)                     | Offline       | Installs host-specific Foreman skills or checks their status                               | `--dry-run` |
+| Setup       | [roles](#foreman-roles)                       | Offline       | `show` reads `/etc/foreman/roles.json`; `set` writes it through the root roles helper      | `--dry-run` |
+| Setup       | [upgrade](#foreman-upgrade)                   | Local + RPC   | Installs releases, refreshes roles-helper and unedited sidecar LaunchDaemon plists         | `--dry-run` |
+| Setup       | [ping](#foreman-ping)                         | Daemon RPC    | None; checks `foremand` liveness                                                           | Read-only   |
+| Setup       | [config](#foreman-config)                     | Offline / RPC | None; validates and explains `.github/foreman.yml`                                         | Read-only   |
+| Setup       | [ci-profile](#foreman-ci-profile)             | Offline       | None; parses `.github/workflows/*.yml` locally                                             | Read-only   |
+| Setup       | [lint](#foreman-lint)                         | Offline / RPC | None; checks tracker or fixture/snapshot against Contract v2                               | Read-only   |
+| Setup       | [context](#foreman-context)                   | Offline       | None; detects local git checkout/origin and reads bounded `--args-file`                    | Read-only   |
+| Setup       | [routes](#foreman-routes)                     | Offline       | None; resolves host routes, skill locations and plugin enablement                          | Read-only   |
+| Main loop   | [bootstrap](#foreman-bootstrap)               | Daemon RPC    | None; single-call warm coordinator startup bundle and event cursor                         | Read-only   |
+| Main loop   | [state](#foreman-state)                       | Offline / RPC | None; derives per-issue workflow state                                                     | Read-only   |
+| Main loop   | [refine](#foreman-refine)                     | Daemon RPC    | `--next` and briefs are read-only; `--apply` and `--refresh` update GitHub issues          | `--dry-run` |
+| Main loop   | [plan](#foreman-plan)                         | Offline / RPC | None; computes ready queues, parallel batches, and refinement candidates                   | Read-only   |
+| Main loop   | [launch](#foreman-launch)                     | Daemon RPC    | Provisions CoW workspaces, mints lane capabilities, and spawns implementer lanes           | `--dry-run` |
+| Main loop   | [park-armed](#foreman-park-armed)             | Daemon RPC    | Transitions lane to `parked_armed` and revokes `FOREMAN_LANE_CAP`                          | None        |
+| Main loop   | [events](#foreman-events)                     | Daemon RPC    | None; replays persisted events and streams live push events                                | Read-only   |
+| Main loop   | [verify](#foreman-verify)                     | Daemon RPC    | Marks lanes merged or retired, revokes tokens, and reclaims workspaces in O(1)             | `--dry-run` |
+| Main loop   | [reconcile](#foreman-reconcile)               | Daemon RPC    | None; lists owed reconciliation actions from SQLite state                                  | Read-only   |
+| Main loop   | [exec](#foreman-exec)                         | Daemon RPC    | Acquires a resource slot lease, runs command with heartbeats, and releases on exit         | None        |
+| Supervision | [status](#foreman-status)                     | Daemon RPC    | None; global or single-repo daemon status, lanes, notices, and webhook stats               | Read-only   |
+| Supervision | [lanes](#foreman-lanes)                       | Daemon RPC    | None; lists active or all implementer lanes for a repository                               | Read-only   |
+| Supervision | [stop](#foreman-stop)                         | Daemon RPC    | Signals lane process group and revokes capability token                                    | `--dry-run` |
+| Supervision | [resume](#foreman-resume)                     | Daemon RPC    | Wakes a `parked_armed` or `exited` lane and spawns a resumed run                           | `--dry-run` |
+| Supervision | [retire](#foreman-retire)                     | Daemon RPC    | Retires a lane cleanly under founder or `recovery-followup` authority                      | `--dry-run` |
+| Supervision | [notify](#foreman-notify)                     | Daemon RPC    | Persists an operator/coordinator notice and broadcasts `notice_emitted`                    | `--dry-run` |
+| Supervision | [handover](#foreman-handover)                 | Daemon RPC    | None; generates structured coordinator handover Markdown and JSON                          | Read-only   |
+| Supervision | [recovery-prompt](#foreman-recovery-prompt)   | Daemon RPC    | None; generates concise post-compaction recovery prompt                                    | Read-only   |
+| Supervision | [run-diagnostic](#foreman-run-diagnostic)     | Sidecar RPC   | Runs bounded diagnostic command on `foreman-diagd` (`diag.sock`)                           | None        |
+| Lane        | [relay-gh](#foreman-relay-gh)                 | Sidecar RPC   | Runs allowlisted reads and writes in the lane's GitHub repository                          | None        |
+| Governance  | [authority](#foreman-authority)               | Daemon RPC    | `show`/`check`/`readiness` read-only; `role`/`grant`/`update`/`revoke` write SQLite        | `--dry-run` |
+| Governance  | [capacity](#foreman-capacity)                 | Daemon RPC    | None; shows governor pressure, quotas, and active route exhaustions                        | Read-only   |
+| Governance  | [capacity-clear](#foreman-capacity-clear)     | Daemon RPC    | Clears active route exhaustion marks (`--founder` required)                                | `--dry-run` |
+| Governance  | [quota](#foreman-quota)                       | Daemon RPC    | `list` read-only; `set` updates per-repo lane/build quotas and weights                     | None        |
+| Governance  | [route-exhaust](#foreman-route-exhaust)       | Daemon RPC    | Records a route exhaustion window in `foremand`                                            | None        |
+| Governance  | [alert](#foreman-alert)                       | Daemon RPC    | `--list`/`--check` read-only; record/delivered updates deduplicated alert state            | `--dry-run` |
+| Governance  | [founder-notice](#foreman-founder-notice)     | Daemon RPC    | Lists, records, or acknowledges structured founder notices                                 | `--dry-run` |
+| Governance  | [founder-approval](#foreman-founder-approval) | Daemon RPC    | `--list`/`--check` read-only; requests or transitions founder approval lifecycle           | `--dry-run` |
+| Governance  | [finding](#foreman-finding)                   | Daemon RPC    | `--list` read-only; records non-blocking coordinator finding in SQLite                     | None        |
+| Tracker     | [issue-write](#foreman-issue-write)           | Daemon RPC    | Creates, edits, appends decisions/questions, migrates, closes, or reclassifies issue       | `--dry-run` |
+| Tracker     | [issue-intake](#foreman-issue-intake)         | Daemon RPC    | Files or links cross-repository dependency under `organization-issue-intake` grant         | `--dry-run` |
+| Tracker     | [decide](#foreman-decide)                     | Daemon RPC    | Answers an identified decision question and updates `needs: decision` gate                 | `--dry-run` |
+| Tracker     | [hold](#foreman-hold)                         | Daemon RPC    | Links local blocker and records dated coordinator hold decision                            | `--dry-run` |
+| Tracker     | [design](#foreman-design)                     | Daemon RPC    | Default read-only report; `--file` or `--adopt` writes design issue and blocker link       | `--dry-run` |
+| Tracker     | [pr-ready](#foreman-pr-ready)                 | Daemon RPC    | Marks draft PR ready for review after Pair review succeeds on head                         | `--dry-run` |
+| Tracker     | [pr-close](#foreman-pr-close)                 | Daemon RPC    | Closes superseded PR under founder or `pr-closure` authority                               | `--dry-run` |
+| Tracker     | [rearm](#foreman-rearm)                       | Daemon RPC    | Re-arms GitHub auto-merge on eligible open pull requests                                   | `--dry-run` |
+| Tracker     | [disarm](#foreman-disarm)                     | Daemon RPC    | Disables auto-merge on approval-gated or late-conflicting pull requests                    | `--dry-run` |
+| Tracker     | [measure](#foreman-measure)                   | Daemon RPC    | Issues/claims performance tickets, imports observations, verifies, or refreshes PRs        | `--dry-run` |
+| Reporting   | [activity](#foreman-activity)                 | Daemon RPC    | None; summarizes bounded lane and event activity over a time window                        | Read-only   |
+| Reporting   | [project-sync](#foreman-project-sync)         | Daemon RPC    | Syncs derived issue states to a GitHub ProjectV2 board via GraphQL                         | `--dry-run` |
+
+### GitHub calls
+
+The control plane uses `crates/foreman-github` for GitHub API calls. `foremand` authenticates control-plane reads and tracker writes with `FOREMAN_GITHUB_TOKEN` (or `--github-token-env <VAR>`) and keeps SQLite (`control/state.db`) synchronized through two complementary channels:
+
+- **Tailscale Funnel webhooks:** `foremand` binds a loopback-only HTTP receiver (`127.0.0.1:7432`, `POST /foreman/webhooks`, 1 MiB body limit), verifies `X-Hub-Signature-256` in constant time, deduplicates on `X-GitHub-Delivery`, updates SQLite state, and runs parallel `git merge-tree --write-tree` conflict detection on every default-branch push.
+- **Conditional `ETag` catch-up:** On boot, wake-from-sleep jumps, or webhook silence, `foremand` issues HTTP/2 conditional requests with persisted `If-None-Match` ETags (`etag_issues`, `etag_pulls`), taking zero rate-limit cost on `304 Not Modified` responses.
+
+Rate-limit telemetry is tracked per bucket (`core`, `graphql`) and surfaced in `bootstrap` and `status` (`rate_limits`, `rate_limit_alert` watch events). `foreman-brokerd` mints scoped installation tokens in `mlock`-hardened memory. `foreman-relayd` handles allowlisted GraphQL and GitHub CLI requests and scrubs token values from responses to lanes.
+
+### Output formats
+
+[Output formats](../contract/CONTRACT.md#12-output-formats) are versioned independently of the tracker contract and snapshot format. The [command result schemas](../contract/schema/command-results.schema.json) define JSON results under `$defs`, the [v2 watch event schema](../contract/schema/watch-event.schema.json#/$defs/event-envelope) defines `events --json` NDJSON entries, and the [command error schema](../contract/schema/command-error.schema.json) defines runtime error envelopes (`{"error": "...", "exit": 2}`). Synthetic [examples](../contract/examples/output-formats.json) illustrate the shapes.
+
+Every mutating command supporting `--dry-run` emits boolean `dry_run` on both preview (`true`) and live (`false`) JSON results.
+
+Contract lineage budgets and lane failure evidence use the following shared schema fields across lane/resume results:
+
+- `budget.host_failures` and `budget.host_limit`: cumulative uncharged host/transport failure count and cap (`host_failures` entries classify recognized exits such as `capacity`, `usage_limit`, `credits_exhausted`, `provider_rejected`, `not_logged_in`, `network`, `github_transient`, `relay_refusal`, `pair_helper`, and `relay_config`).
+- `evidence.host_failure.reset_at`: UTC ISO timestamp (or `null`) recording when a `usage_limit` cooldown resets.
+- `evidence.base_failure`: base-failure Bug exemption evidence (or `null`) on a lane resume.
+
+---
+
+### Setup & diagnostics
+
+#### foreman init
+
+```sh
+foreman init <REPO> [--cwd <PATH>] [--default-branch <BRANCH>] [--area <NAME>...] [--dry-run] [--json]
+```
+
+Idempotently creates missing contract labels via `foremand` (`repo.init`) and registers `<REPO>` in SQLite. Pass repeatable `--area <NAME>` for `area:` labels, optional `--cwd <PATH>` to record the local checkout path, and `--default-branch <BRANCH>` to set the branch name. `--dry-run` previews without writing to GitHub or SQLite. Exits `1` if initialization reports failures.
+
+#### foreman register
+
+```sh
+foreman register <REPO> [--checkout-path <PATH_OR_URL>] [--default-branch <BRANCH>] [--default-sha <SHA>] [--config <PATH>] [--config-sha <SHA>] [--json]
+```
+
+Registers or updates `<REPO>` in `foremand` (`repo.register`). `--config <PATH>` uploads a local `.github/foreman.yml` file. Omitted optional fields preserve existing daemon metadata and sync cursors.
+
+#### foreman doctor
+
+```sh
+foreman doctor [--strict] [--run-dir <PATH>] [--skip-tailscale] [--skip-seatbelt] [--json]
+```
+
+Runs native diagnostics covering:
+
+1. **Control plane (`control_plane`):** `<state>/control` permissions (`0700`, fail-closed ancestors), `foremand.sock` (`0600`, founder UID `LOCAL_PEERCRED`), `ping`/`status`, and `foremand-lane.sock` when present. The `github_sync` check reads `github_sync_configured` from `status`. A value of `false` fails even without `--strict`. [Configure the token](setup.md#4-create-and-install-the-github-app-identity) and restart the LaunchAgent. An older daemon that omits the field triggers a warning to restart `foremand` on the installed version. If status is unavailable, the check skips. The `recent_launch_failures` check warns about pre-spawn launch failures in the last 24 hours. It reports the count, the latest issue and its cause when available, points to `foreman lanes <REPO> --all` and `foreman reconcile <REPO>`, and skips when the status summary is unavailable. On macOS, `launchd_process_type` reads the installed Foreman LaunchAgent and sidecar LaunchDaemon XML plists directly. It warns if a plist specifies `ProcessType` `Background` or cannot be read or parsed.
+2. **Security sidecars (`sidecars`):** `--run-dir` (default `/var/run/foreman`) ownership/mode and live kernel-credential probes of `broker.sock`, `relay.sock`, `reviewer.sock`, `qa-lane.sock`, `qa-founder.sock`, and `diag.sock`.
+3. **Host pressure & governor (`pressure`):** zero-subprocess CPU and VM pressure sampling cross-checked against `foremand`'s governor caps and route exhaustions.
+4. The **Tailscale Funnel check (`webhooks`)** reads `foremand` webhook stats and checks `tailscale funnel status --json` for a public `/foreman/webhooks` handler that proxies to `http://<bind>/foreman/webhooks` (skip with `--skip-tailscale`). A wrong or unreadable target produces a warning with the expected target and a repair command. For the default bind, run `tailscale funnel --bg --set-path /foreman/webhooks http://127.0.0.1:7432/foreman/webhooks`.
+5. **APFS CoW storage (`filesystem`):** verifies `mirrors_dir` and `bases_dir` permissions and CoW filesystem support. The `lane_root_access` check verifies in-process that the primary and any installed routed user can traverse `workspaces_dir` and read `mirrors_dir`, `bases_dir` and their code directories. It checks paths, ownership, modes and ACLs and runs `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l` once per installed lane account to verify the stop helper without sending a signal. An absent optional routed user passes this check when the primary user meets the requirements. It skips when `foremand` is unreachable or lanes do not use `restricted_users`. The `lane_caches` check verifies configured `caches_dir` and installed per-account toolchain cache directories (`0711` account roots and lane-owned non-group/other-writable subdirectories) for ownership, permissions and symlink safety. It verifies only the primary account directory when both routes name the same user. It skips when `caches_root` is unconfigured or `foremand` is unreachable, and passes `--strict` when an optional routed account is absent. On macOS, `spotlight_indexing` inspects deduplicated `workspaces_dir`, `mirrors_dir`, `bases_dir` and `trash_dir` paths using read-only Metadata APIs with a 250 ms deadline, warning with `System Settings → Spotlight → Search Privacy` remediation when indexing is active, passing when excluded or volume indexing is disabled, and skipping on indeterminate results or non-macOS without failing `--strict`.
+6. The **Lane Pair plugins check (`plugins/lane_pair`)** reads the last [`foreman upgrade`](#foreman-upgrade) result from `<state>/lane-pair.json` in-process. It fails when the record is missing, belongs to another release, omits an existing lane account reported by `foremand`, or lists a failed lane plugin step. It skips when `foremand` is unreachable or lanes do not use `restricted_users`.
+7. The **Lane GitHub CLI wrapper check (`sidecars/lane_gh_wrapper`)** uses the same record as `lane_pair`. It requires a record for the installed release with `gh_wrapper_checked` set, every existing lane account listed, and no failed `gh-wrapper@<lane-user>` steps for those accounts. It uses the same skip conditions as `lane_pair`. Run `foreman upgrade` to repair either check or `foreman upgrade --check` to inspect the lane accounts now.
+8. **macOS Seatbelt write-fence (`sandbox`):** checks that `/usr/bin/sandbox-exec` is executable and renders a write-fence profile without starting a subprocess (emits `skip` on Linux; skip with `--skip-seatbelt`).
+9. The **roles file check (`roles/roles_file`)** reads `/etc/foreman/roles.json` directly. It warns when the file is absent or any of `implementer`, `designer`, `reviewer` and `qa` are unset or invalid. An untrusted or invalid file fails the check. A passing check reports the file revision. See the [roles file setup](setup.md#roles-file).
+10. The **leftover role keys check (`roles/leftover_role_keys`)** warns about retired role settings in machine and founder Pair files and the reviewer and Visual QA daemon configs. It lists each path and key once. An untrusted or invalid Pair config also warns. See the [roles file setup](setup.md#roles-file).
+
+On macOS, `launchd_process_type` also inspects the installed `com.vulcancodehq.foreman.rundir.plist`. For a lane socket in a direct child of `/var/run/foreman`, `foremand_lane_socket` warns when the boot plist is missing or its root ownership, mode, or contents differ from the expected configuration. If `foremand_socket` fails and the configured lane directory is missing or has drifted, it points to `foreman upgrade` to restore the directory after a reboot, including on the installed version.
+
+For a `Background` setting, run `plutil -replace ProcessType -string Interactive <PLIST>` for the `foremand` LaunchAgent, or `sudo plutil -replace ProcessType -string Standard <PLIST>` for a system LaunchDaemon. Run `launchctl bootout <DOMAIN> <PLIST>` if the job is loaded, then `launchctl bootstrap <DOMAIN> <PLIST>` to read the updated manifest. Use `gui/<FOUNDER_UID>` for the LaunchAgent. For a LaunchDaemon, use `system` and run both commands with `sudo`. This repair applies to up-to-date installs as well. If a valid plist is binary, use `plutil -convert xml1 <PLIST>` to convert it to XML.
+
+Exits `0` when all checks pass (or only `warn`/`skip` without `--strict`), `1` on any `fail` (or any `warn` with `--strict`), and `2` on usage or runtime error.
+
+#### foreman skills
+
+```sh
+foreman skills install [--host <claude|codex|agy>...] [--source <DIR>] [--dry-run] [--json]
+foreman skills status [--host <claude|codex|agy>...] [--source <DIR>] [--json]
+```
+
+By default, render each Foreman skill for all three hosts. Repeat `--host` to select a subset. The source defaults to `share/foreman/skills` beneath the executable prefix, then `/opt/homebrew`, then `/usr/local`. Use an absolute `--source` directory with one subdirectory per skill. Each needs a regular `SKILL.md`. Symlinks, traversal, special files and malformed host blocks fail validation before publication.
+
+The installer stages each render in `<state>/rendered-skills/<host>` and swaps it atomically. State uses absolute `XDG_STATE_HOME` or `~/.local/state`, followed by `foreman`. See [host links](setup.md#3-link-the-coordinator-skill). Only managed renders and links, including legacy links to the packaged skills, are refreshed.
+
+The coordinator's `references/enforcers.md` inventory is used by CI. Host renders omit it.
+
+JSON includes `source`, `dry_run` and `skills[]` with `host`, `skill`, `path`, `target` and `status`. Current skills are `done`, changes are `pending` in read-only mode or `applied` after installation. Operator-owned paths are `refused` with a `fix` and exit `1`. Both `status` and `install --dry-run` avoid writes. Pending changes exit `1` for `status` and `0` for a successful preview.
+
+#### foreman roles
+
+```sh
+foreman roles show [--json]
+foreman roles set <ROLE> --model <MODEL> [--effort <EFFORT>] [--dry-run] [--json]
+```
+
+Read and change the model and effort of the `implementer`, `designer`, `reviewer`, `qa`, `drafter` and `verifier` roles in the root-owned roles file. Both commands run locally. See [Roles file](setup.md#roles-file).
+
+`show` reads `/etc/foreman/roles.json` and prints each role's model, effort and harness, with the file's revision and update time. It lists the implementer, drafter and verifier once per configured harness. The harness comes from the model catalogue. A role the file does not set is `unset`. A missing, untrusted or invalid file, or a stored role that this build refuses, exits `2` and names the file and the reason.
+
+`set` validates the role, model and effort before anything runs. Every role needs an exact model catalogue id, and a versioned id or an id with an effort suffix is refused. `designer` accepts only designer models. `reviewer` needs an effort from `low`, `medium`, `high` and `xhigh` that the model supports. `qa` accepts Claude and Codex models with an optional `low`, `medium`, `high` or `xhigh` effort that the model supports. `implementer` and `designer` need an effort when the model has efforts, and refuse one when it has none. A refused request exits `2` and writes nothing. `--dry-run` prints the entry without running the helper and needs no `sudo`. A live run starts `sudo -n /usr/local/libexec/foreman/roles-helper` with the request on stdin. The helper updates the selected role entry, increments the revision and sets `updated_at`. A helper refusal exits `2` with its reason. When `sudo` refuses or the helper is not installed, the command prints the exact `sudo` command to run and exits `2`.
+
+`drafter` and `verifier` accept catalogue models that their host's subagent tool can select. Claude uses the `haiku`, `sonnet`, `opus` and `fable` aliases. The roles require a supported effort when the model offers efforts, and refuse an effort for models such as `haiku`. For these two roles, the helper updates the entry for the selected model's harness and preserves the other harness entries. Finish `foreman upgrade` with service restarts before setting either role. See [Refinement drafter and verifier](setup.md#refinement-drafter-and-verifier).
+
+`roles set implementer` writes the entry for the model's harness and preserves the other harness entries. The selection rules for `default`, `primary`, failover and explicit routes are in [Roles file](setup.md#roles-file).
+
+`show --json` returns `path`, `version`, `revision`, `updated_at`, `roles` and `harnesses`. The `roles` object has all six roles. Each role is `null` when unset or `{model, effort, harness}` with `effort` `null` when the model has none. In `roles`, `implementer`, `drafter` and `verifier` are also `null` when configured for multiple harnesses. When present, `implementer_harnesses` maps each configured implementer harness to its role object. The `harnesses` object has one `{drafter, verifier}` pair per configured refinement harness, or `{}` when neither role is set. Each entry in the pair is a role object or `null` when unset.
+
+`set --json` returns `dry_run`, `role`, `model`, `effort`, `harness`, `revision` and `updated_at`, the last two `null` on a dry run. Neither command exits `1`. See the [show schema](../contract/schema/command-results.schema.json#/$defs/v2-roles-show) and the [set schema](../contract/schema/command-results.schema.json#/$defs/v2-roles-set).
+
+#### foreman upgrade
+
+```sh
+foreman upgrade [--check | --dry-run] [--release <VERSION>] [--repo <OWNER/NAME>] [--prefix <PATH>] [--releases-dir <PATH>] [--skip-services] [--skip-doctor] [--force] [--json]
+```
+
+Upgrades Foreman or repairs the installed release in one command.
+
+1. Checks `foremand` for active `running`/`starting`/`resuming` lanes (refusing with exit `1` unless `--force` is set; ignored if `foremand` is not running).
+2. Resolves the published GitHub release via `gh`. It uses the release GitHub marks as `latest` in `--repo` (default `vulcancodehq/foreman`) or the version pinned with `--release <VERSION>`. Before downloads or repairs, it checks that every directory from `/` to `<releases-dir>/<version>/` and every entry in an existing distribution are owned by you or root and writable only by their owner. It refuses symlinks apart from the macOS system aliases for `/var`, `/tmp` and `/etc`. It creates a missing target version directory with mode `0700` beneath the checked directories. The same trust rules apply to an older release passed as `--previous`. A trust failure reports a `fix:` and prevents execution from that release.
+3. Downloads the platform native bundle (`foreman-<ver>-<target>.tar.gz`) and distribution bundle (`foreman-distribution-<ver>.tar.gz`) plus their `.sha256` files into an exclusive `0700` staging directory, verifies streaming SHA-256 digests in pure Rust, and rejects absolute or traversing tar entries before extraction.
+4. Atomically installs all 8 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-diagd`) and `share/foreman/` into `--prefix` (inferred from the running `foreman` binary or `/usr/local`). Then `roles-helper` refreshes an existing roles helper from the verified bundle when its bytes or mode differ. Initial helper and sudoers setup is manual. On macOS, one `plist-<service>` step per installed sidecar LaunchDaemon replaces a plist only when it matches the previous release's template and the new template differs. Comparison uses parsed plists with the executable path adjusted for `--prefix`. The step reloads a loaded daemon and restores the previous plist if reload fails. If the daemon cannot be started from the restored plist, the step reports an incomplete rollback and prints recovery commands. A plist with local edits reports `differs` and prints commands for updating it by hand. The founder's `foremand` LaunchAgent refresh preserves local settings, including log paths. Foreman prompts for `sudo` when a write or service operation needs root access.
+5. Refreshes the packaged Foreman skills for all three hosts (the `foreman-skills` step). A same-version run reads the skills from the checked share directory, including a Homebrew Cellar directory, and skips this step if the skills directory is absent.
+6. Extracts the distribution into `--releases-dir` (default `$XDG_DATA_HOME/vulcancode/releases` or `~/.local/share/vulcancode/releases`), verifies it with `install.mjs verify`, links workflow skills via `install.mjs link-skills`, and refreshes Claude Code, Codex, and Antigravity (`agy`) Pair plugins (passing `--previous` when an earlier release is present).
+7. Restarts loaded services when installing binaries. On macOS, the upgrade runs `launchctl bootout`, waits for the job to unload, and runs `launchctl bootstrap`. This refreshes the managed launch constraints (`managed LWCR`) for the new binary and avoids `OS_REASON_CODESIGNING` launch failures and the resulting 10-second respawn delay. A sidecar already reloaded by its plist step reports that reload. If `foremand` is installed, unloaded and unreachable, it starts automatically with `launchctl bootstrap` on macOS or `systemctl --user start` on Linux. A daemon already answering `status` outside the service manager keeps running. Unloaded sidecars are skipped. After starting or restarting `foremand`, the upgrade queries its status to discover the lane accounts. It retries unavailable responses and connection errors up to 6 times, waiting 500 ms before each retry. Each retry probe uses a five-second timeout unless `--timeout-ms` sets one explicitly.
+8. Updates the Pair plugins of each lane account that `foremand` reports in `status.lane_users`. A missing primary account fails its `lane-plugins@<lane-user>` step, and a missing routed account is skipped. Lane accounts cannot read the founder's home, so it verifies the release in `--releases-dir` with `install.mjs verify` and copies it afresh to `/Users/Shared/vulcancode/releases/<version>/` (directories `0755`, files `0644` or `0755`). Every directory down to that one must be owned by you or root and writable only by its owner. A trust failure skips lane plugin commands and fails the `lane-plugins` step. Host probes use the executable named by `harness_commands` or search the base `lane_path` from `status` (an older daemon: `/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin`). For each host found that way, it runs `<host> plugin list --json` as the account through `sudo -n -H -u <lane-user> -- /usr/bin/env` (Codex with `--marketplace vulcancode-local`, so it never waits for Codex's remote catalog) and compares the plugin's regular files with the digests in your copy of the release. Where they differ, it runs `install.mjs plan <host> --json` from the shared copy and the printed commands as the account, then checks the files again. For Claude Code and Codex it passes `--previous` with the release that the account's `vulcancode-local` marketplace is registered from, after the same check as step 2; a registration outside `/Users/Shared/vulcancode/releases/<version>/`, or of a release no longer there, fails that host's step with a `fix:` to remove it, and nothing outside that tree is looked at. Each lane command stops after 120 seconds. Each step is `plugin-<host>@<lane-user>`. A lane account or host that cannot be updated fails its step with the reason and a `fix:`, which quotes the command that failed, and the other accounts and hosts are still updated. When that command cannot run or exits non-zero, the fix is the `sudoers` rule that lets it run; when it runs but prints what foreman cannot use, the fix is for that host, and duplicate `vulcancode-local` marketplace registrations get a fix that removes the extras. The result is recorded in `<state>/lane-pair.json` for `foreman doctor`. If `foremand` remains unreachable, the `lane-plugins` step is skipped.
+9. Installs or refreshes `~/.local/bin/gh` as each existing lane account through the same non-interactive `sudo` rule. The `gh-wrapper@<lane-user>` step manages a mode-`0700` wrapper that executes `<prefix>/bin/foreman relay-gh` and forwards its arguments. It reuses a current wrapper and removes a regular `git-remote-foreman-relay` file when it finds `credential-relay/git-remote.js` in the first 64 KiB. Both `.local` and `.local/bin` must be owned by the lane account or root, with group and world write bits cleared. Symlinks at `.local`, `.local/bin`, or `gh` are refused. The step also runs on same-version upgrades and records the result alongside the Pair checks in `<state>/lane-pair.json`.
+10. Runs `foreman doctor --json`. If a socket check fails for a restarted service, the upgrade retries doctor up to 6 times, waiting 500 ms before each retry. Use `--skip-doctor` to skip this step.
+
+A same-version run skips native bundle downloads and installation unless you pass `--force`. Before repairs it checks that the share assets are owned by you or root and writable only by their owner. It accepts a group-writable Homebrew `share` directory and a single `<prefix>/share/foreman` symlink owned by you or root that points to a trusted directory strictly inside the prefix. The target path must resolve without chaining through another install symlink, and the share asset tree must contain only directories and single-link regular files. Foreman uses the checked assets to refresh the roles helper and the founder LaunchAgent. A sidecar plist that differs from the installed template gets manual update commands. The run relinks workflow skills from a verified local distribution and leaves the founder plugins in place. If the distribution is missing or fails verification in a trusted directory, Foreman downloads only its archive and checksum, validates both, replaces the local distribution and refreshes the founder plugins. Loaded sidecars keep running. A loaded `foremand` restarts only if it was unreachable or its manifest changed. On macOS, a changed LaunchAgent plist uses the reload in step 7. An unreachable loaded LaunchAgent with an unchanged plist uses `launchctl kickstart -k`. A healthy same-version run downloads no release assets and requires no privileged repair or service commands. Lane and doctor probes still use their documented non-interactive `sudo` rules.
+
+On macOS, the `rundir` step runs after the service plist steps. It applies when `lane_socket_path` is in a direct child of `/var/run/foreman`, such as `/var/run/foreman/lane/foremand-lane.sock`. The child directory name accepts ASCII letters, digits, underscores and hyphens, with no leading hyphen. The step uses the running daemon's status or reads the config named by the `foremand` LaunchAgent. If the LaunchAgent has no config argument, the offline lookup uses `$XDG_CONFIG_HOME/foreman/foremand.yaml` or `~/.config/foreman/foremand.yaml`. The step provisions the founder-owned mode-`0755` lane directory before restarting the founder LaunchAgent and installs a one-shot `com.vulcancodehq.foreman.rundir.plist` to recreate the directory on reboot. It uses `sudo` only when the directory or boot plist needs repair.
+
+Pass `--check` for a read-only inspection and best-effort release lookup. `roles-helper` and the installed `plist-<service>` steps compare against the assets in `<prefix>/share/foreman/`. They report `current` for a match, `differs` for a mismatch, and `unknown` when an asset is missing or cannot be read. An uninstalled helper reports `absent`. Use `foreman upgrade` to repair a differing helper. A differing plist shows the manual update commands. On macOS, `rundir` reports `current` when the directory owner and mode and the boot plist match, or `differs` with the reason and the upgrade command to repair it. The inspection exits `0`.
+
+Pass `--dry-run` to resolve the release and preview the upgrade without downloading it. The helper is `planned` when installed and `skipped` when absent. Installed sidecar plists and applicable `rundir` provisioning are `planned`. `--skip-services` omits LaunchDaemon plist and `rundir` steps and skips LaunchAgent refresh, service starts and restarts in apply and dry-run mode. The helper step and read-only comparisons still run. If a changed template ships during a skipped refresh, the next upgrade reports the old plist as `differs` and shows how to update it by hand.
+
+The read-only modes list each lane account host and its `gh-wrapper@<lane-user>` step. `--check` compares the plugins with the installed release in `--releases-dir` and `--dry-run` uses the target release there. Both modes inspect the wrapper bytes, mode, and retired helper. A current step is `ok`. Drift is `behind` in `--check` and `planned` in `--dry-run`. An installed Foreman binary that predates the wrapper helper counts as wrapper drift. An unavailable executable is `skipped`.
+
+Apply exits `0` with `upgraded` after a successful binary installation or `up-to-date` after a successful same-version run. It exits `1` on active-lane refusal or `doctor`/`foreman-skills`/`link-skills` findings, and `2` on usage, verification, or runtime failure. A `differs` plist step is informational. A `failed` helper, plist, `rundir`, service, plugin, or wrapper step makes the run exit `2` after the remaining steps run. See [setup step 2](setup.md#2-install-foreman) for initial installation and manual fallback steps.
+
+#### foreman ping
+
+```sh
+foreman ping [--json]
+```
+
+Checks liveness of `foremand` (`ping` RPC), reporting `version`, `pid`, and `uptime_secs`.
+
+#### foreman config
+
+```sh
+foreman config (<REPO> | --file <PATH> | --cwd <PATH>) [--explain [--route <ROUTE>]] [--json]
+```
+
+Validates `.github/foreman.yml` offline from `--file <PATH>` or `--cwd <PATH>`, or online via `foremand` (`repo.config`) for `<REPO>`. Add `--explain` to print effective settings and their derivation sources. Exits `1` when missing or invalid.
+
+With `--explain`, both modes include `implementer.route`, `implementer.model` and `implementer.effort` for the selected route, and `designer.model` and `designer.effort` from `/etc/foreman/roles.json`. A host with multiple configured implementer harnesses also shows `implementer.<harness>.model` and `implementer.<harness>.effort`. An unsupported effort is a role error, and a model without effort settings shows `null` for effort. When route resolution or a role read fails, affected rows show `null` and the error.
+
+Online explain uses the same failover order and active route exhaustions as launch. Offline explain looks up a requested primary harness in the roles file and a named fallback or `openrouter` in the loaded repository configuration. With the default route, offline explain selects a sole configured implementer harness. For multiple entries, pass `--route <harness>` or run online. A blank route or `--route` without `--explain` exits `2`. With `--cwd`, explain also reports each retired role key in the checkout’s `.pair.json` with its value, source and warning. Configuration status and findings reflect `.github/foreman.yml`.
+
+#### foreman ci-profile
+
+```sh
+foreman ci-profile [--cwd <PATH>] [--json]
+```
+
+Offline local parser for `.github/workflows/*.yml` and `*.yaml` (rejecting symlinks, non-regular files, and files `> 1 MiB`), reporting configured profile, required checks, workflow triggers, jobs, and check names.
+
+#### foreman lint
+
+JSON: [lint result schema](../contract/schema/command-results.schema.json#/$defs/lint).
+
+```sh
+foreman lint (<REPO> | --fixture <PATH> | --snapshot <PATH>) [--config <PATH>] [--json]
+```
+
+Checks a repository via `foremand` (`<REPO>`), a YAML contract fixture (`--fixture <PATH>`), or a format-1 JSON snapshot (`--snapshot <PATH>`) against [Contract v2](../contract/CONTRACT.md). `--config <PATH>` supplies an override `.github/foreman.yml`. Exits `0` with no errors, `1` on errors, `2` on invalid input or transport failure.
+
+#### foreman context
+
+```sh
+foreman context [--skill <NAME>] [--args-file <PATH|->] [--cwd <PATH>] [--repo <REPO>] [--checkout <PATH>] [--json]
+```
+
+Resolves the Git checkout root, origin slug, branch and HEAD locally with `GIT_*` environment variables scrubbed. `--checkout` selects the directory to inspect. Relative checkout paths resolve from `--cwd`, which defaults to the current directory.
+
+`--args-file` accepts a regular file up to 1 MiB or `-` for stdin. It reads leading `--repo` and `--checkout` as `--flag value` or `--flag=value`, with shell-style single and double quotes. Double quotes support escaped double quotes and backslashes. Any target flag after another argument exits `2`. Use a standalone `--` to end flag scanning. For `--skill setup`, use either target flags or `<owner/repo> [<checkout>]`. Mixed forms and extra arguments before `--` exit `2`. JSON keeps the entire input verbatim in `args_raw` and identifies resolved targets from the file as `args-file` in `sources`.
+
+Missing flag values, unterminated quotes in target arguments and conflicting target values exit `2`. When a resolved checkout has no matching GitHub origin for the explicit repo, context exits `1` with `origin_mismatch`. With `--skill issue` and no explicit `--checkout`, that repository can be used on its own. In that case `checkout`, `branch`, `head` and `origin` are null and `sources.checkout` is `none`.
+
+`--skill coordinator` also reads the trusted root-owned `/etc/foreman/roles.json`. Its JSON includes `roles.harnesses` with one `{drafter, verifier}` pair per configured refinement harness. Each role is `null` when unset or `{model, effort, harness, subagent_model}`, where `subagent_model` is the host tool selector and `effort` is `null` for models without effort settings. When the file is missing or both roles are unset, `roles.harnesses` is `{}`. The fields `roles.drafter` and `roles.verifier` show the role's entry when exactly one harness has it, and `null` otherwise. Human output lists the selection for each configured harness. An untrusted or invalid file, or an invalid configured drafter or verifier, exits `2` and names the file. Other skills omit `roles`. See the [context schema](../contract/schema/command-results.schema.json#/$defs/v2-context).
+
+#### foreman routes
+
+```sh
+foreman routes [--cwd <PATH>] [--host <claude|codex|agy>] [--route <ID>] [--json]
+```
+
+With `--host`, the offline report lists the twelve entry routes in order. Use `--route` to confirm one logical ID or a raw name such as `foreman-coordinator` or `pair:review`. Without `--host`, discovery retains the raw inventory of local and user skills and plugins. Listing exits `0` even with missing capabilities. A single unavailable or unknown route exits `1` with `available: false` and `source: "not-found"`. An invalid host exits `2`.
+
+| ID           | Workflow              | ID            | Workflow                     |
+| ------------ | --------------------- | ------------- | ---------------------------- |
+| `coordinate` | `foreman-coordinator` | `publish`     | `publish-backlog`            |
+| `status`     | Built-in CLI          | `review`      | `pair:review`                |
+| `setup`      | `foreman-setup`       | `audit`       | `audit-comments`             |
+| `issue`      | `foreman-issue`       | `investigate` | `foreman-investigate`        |
+| `file`       | `foreman-file`        | `verify`      | `create-verification-recipe` |
+| `product`    | `develop-product`     | `lessons`     | `learn-from-failures`        |
+
+JSON returns `cwd`, the selected `host` when supplied and `routes[]`. Every row has `id`, `kind`, `available` and `source`. With `--host`, listing rows also include `summary` and include `fix` only for an unavailable route. Confirming a logical route with `--host` and `--route` returns its full entry, including `workflow`, `owner`, `target`, `summary`, `handoff`, `writes`, `invoke` and `fix`. Only the full `issue` entry includes `handoff_repo_only`. Only `product` has an optional target. Invocation uses `/` on Claude Code and Antigravity and `$` on Codex. The built-in `status` route has source `cli` and null workflow and handoff. A missing capability supplies an install or repair command in `fix`.
+
+The first matching skill directory containing `SKILL.md` wins. Within the Foreman checkout, `skills/` and `packages/workflow/skills/` are fallbacks after the host locations.
+
+| Host     | Skill directories in order                                                                |
+| -------- | ----------------------------------------------------------------------------------------- |
+| `agy`    | `<cwd>/.agents/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.agents/skills` |
+| `claude` | `<cwd>/.claude/skills`, `~/.claude/skills`                                                |
+| `codex`  | `<cwd>/.agents/skills`, `~/.agents/skills`, `~/.codex/skills`                             |
+
+Pair review requires an installed plugin. Antigravity reads `~/.gemini/config/plugins/pair` and applies `config.json` plugin overrides to the manifest default. Claude Code checks `~/.claude/settings.json` and `plugins/installed_plugins.json` for the enabled user installation. Claude command routes return the directory containing the command file, such as `commands/review.md`. Codex checks for a single cached Pair installation and an explicit `enabled = true` under `[plugins."pair@vulcancode-local"]` in `~/.codex/config.toml`. Its local reader supports standard tables, arrays of tables, inline tables, dotted keys, multiline strings, comments, and array settings. Unsupported syntax, ambiguous installations, invalid configuration or missing manifests leave review unavailable. No host command runs.
+
+---
+
+### Main loop & daemon control
+
+#### foreman bootstrap
+
+```sh
+foreman bootstrap <REPO> [goal selectors] [--today <YYYY-MM-DD>] [--startup] [--json]
+```
+
+Single-call warm coordinator startup for `<REPO>`. Returns repository metadata, status summary, computed work `plan`, `has_invalid`, `pr_attention`, active `lanes`, open `notices`, `rate_limits`, `sidecars`, `broker` health, latest SQLite `event_cursor`, and `scoped_descendants`: the transitive descendants of every `--under` root outside a `not`. If the broker ping times out after 250 ms, `broker` is `{ "available": false, "retryable": true, "error": "timeout" }`.
+
+Use the returned `plan` for the first admission pass. The `event_cursor` includes repository events and host-wide `_global` events. The `repo` object contains `repo`, `checkout_path`, `default_branch`, `default_sha`, `config_sha`, and `last_sync_at`. `--json` emits a single compact line by default. Set `FOREMAN_PRETTY_JSON=1` to indent shared CLI JSON results.
+
+`--startup` selects a compact coordinator digest with active authority roles and grants, routine readiness, and owed reconcile actions. Readiness reports covering grant IDs and uncovered action and subject pairs. The digest drops the repeated input goal and puts each notice message in `notices`, where actions can find it by `notice_id`. Healthy probes collapse to `"reachable"` for sidecars and `"available"` for the broker. Unhealthy probes retain their full detail.
+
+The digest makes no GitHub reads. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
+
+#### foreman state
+
+JSON: [state result schema](../contract/schema/command-results.schema.json#/$defs/state).
+
+```sh
+foreman state (<REPO> | --fixture <PATH> | --snapshot <PATH>) [--today <YYYY-MM-DD>] [--config <PATH>] [--json]
+```
+
+Derives per-issue workflow state (`DerivedState`) offline from `--fixture`/`--snapshot` or online via `foremand` (`repo.state`). Exits `1` when any issue derives `invalid`, `0` otherwise.
+
+#### foreman refine
+
+JSON: [refine result schema](../contract/schema/command-results.schema.json#/$defs/refine).
+
+```sh
+foreman refine <REPO> --next [--tried <ISSUES>] [--written <ISSUES>] [--in-progress <ISSUES>] [--count <N>] [--limit <N>] [goal selectors] [--today <YYYY-MM-DD>] [--json]
+foreman refine <REPO> <ISSUE> [--force] [--brief-file <PATH> [--host <claude|codex|agy>] [--checkout <PATH>]] [goal selectors] [--today <YYYY-MM-DD>] [--json]
+foreman refine <REPO> <ISSUE> --apply <FILE|-> [--validate-visual] [--expect-revision <SHA256>] [--founder | --action <CLASS>] [goal selectors] [--today <YYYY-MM-DD>] [--dry-run] [--diff] [--json]
+foreman refine <REPO> <ISSUE> --refresh [--expect-revision <SHA256>] [goal selectors] [--today <YYYY-MM-DD>] [--dry-run] [--json]
+```
+
+Four mutually exclusive modes via `foremand`:
+
+- `--next`: selects the next refinement candidates (`redraft`, `refresh`, or `adopt` for design issues) using caller-supplied wake state (`--tried`, `--written`, `--in-progress`, `--count`, `--limit`).
+- `<ISSUE>` (brief): read-only drafting brief including current default SHA, issue context, parent Epic/siblings/blockers, hotspots, lane note, production gates, and draft template (`--force` bypasses non-existence refusals).
+- `--apply <FILE|->`: reads the draft locally (`<= 1 MiB` or stdin `-`), validates structural/Done-when coverage/choice-preservation/authority/visual rules, and writes the updated body and `spec: ready` label. `--expect-revision` guards against concurrent body edits. In repositories with Visual QA configured, `--validate-visual` checks declared scenario files, PNG references, scenario ownership, recipe check IDs, and coverage of each required recipe at the pinned default-branch SHA. It also requires the product's owned design scenarios. Dry runs and live applies use the same visual checks. When the draft declares no scenarios, validation skips non-UI and acceptance-only drafts only if the product owns no design scenarios. With `design` also configured, `--validate-visual` refuses a non-Bug draft with `design-needed` when it declares another design's `approved_design` scenario with a non-regression or missing `Rendered element:`. A product design issue or a live dated coordinator or founder Decision recording `existing design holds` for the exact scenario path satisfies the design requirement. For copy, label, or data changes within `acceptance.details` that preserve the approved layout, use `foreman issue-write <repo> <issue> --append-decision --by coordinator --body-file -` to record the Decision and run the apply dry run again. For a new design, the refusal points to `foreman design <repo> <issue> --file`.
+- `--refresh`: refreshes `lane.base` and `lane.refreshed_at` on a valid ready lane. On a product with an active lane or an open closing PR, it can declare missing design scenarios from the default branch and reports `design-declared`. It verifies the issue body revision before publishing those declarations.
+
+`--apply --dry-run` and `--refresh --dry-run` use the same GitHub base comparison as their live forms. Dry runs are read-only for GitHub and SQLite. An unavailable comparison makes apply refuse with `lane base freshness comparison unavailable`. Refresh propagates comparison read errors.
+
+A draft can carry recorded `Decision needed`, `Decision`, and `Resolved by #N` subsections under `## Decisions`. Apply preserves each recorded subsection in the issue body and adds new dated `Decision` subsections. Apply refuses draft questions that are unresolved or absent from the issue, and `Resolved by #N` markers absent from the issue.
+
+`--brief-file <PATH>` in brief mode writes the rendered brief and three sibling assignment files named `<stem>.drafter.md`, `<stem>.verifier.md`, and `<stem>.correction.md`. The stem removes a final `.md` from the brief name when it leaves a nonempty name. All four files are local `0600` regular files in an existing trusted parent directory. The command refuses symlink destinations, stages all files before publication, and publishes the brief last. A write failure exits `2` without publishing a brief that lacks its assignments. A blank path or `-` is a usage error. Without `--brief-file`, stdout carries the full brief.
+
+The assignments name the brief, draft, checkout, and default-branch commit. Drafter and correction assignments allow writes only to the draft. The verifier is read-only and gets the checklist path. Replies are limited to ten lines plus open questions and redesign proposals quoted verbatim.
+
+`--checkout <PATH>` sets the absolute checkout path for the assignments. It defaults to the registered local absolute checkout and exits `2` when neither is available. `--host <claude|codex|agy>` selects the host instructions and its installed verification checklist under the absolute `HOME` directory. Omit `--host` for host-neutral instructions listing all three checklist paths. Both options require `--brief-file` and stay local to the CLI.
+
+Human and JSON receipts list `brief_path`, `draft_path`, `drafter_assignment_path`, `verifier_assignment_path`, `correction_assignment_path`, `main`, and `base` when the issue has a lane base. JSON also emits `version`, `repo`, `issue`, `action`, `reasons`, `truncated`, and `visual_qa` when present. The `validate_visual` boolean is true exactly when the brief contains `visual_qa` metadata. The assignment paths and `validate_visual` remain optional in the output format 1 schema so older receipts still validate.
+
+Human `--apply` output reports the action, issue, base and refresh timestamp when available, revision, choice and label counts, findings, warnings, and founder notices. Compact output includes `decisions: N kept, N new` after the choice counts. By default, a dry run also lists each changed section as `Section (+added, -removed)`, counting the nonempty lines in the after and before ranges. For both dry runs and live applies, JSON defaults to `changes` entries with `section`, `added_lines`, and `removed_lines`, a `choices` object with `kept`, `added`, and `dropped` counts, and an optional `decisions` object with `kept` and `added` counts. Kept decisions count the live issue's decision subsections even when the draft omits them. Pass `--diff` with either format to see the full before/after section diff without decision counts. With `--json --diff`, each `changes` entry contains `section`, `before`, and `after`, and `choices` lists the kept and added text and the dropped `{text, reason}` entries. Both JSON forms use output format 1.
+
+`--apply` records `lane.spec_hash` for the merged specification. Edits to Goal, Done when, Out of scope, or Choices made can make a ready issue refinable again. Checking a Done-when box preserves the digest. A base refresh clears Git-base staleness and preserves the recorded digest. Declaring design scenarios updates the digest when it matched the body before the edit.
+
+Exits `0` on applied/refreshed/design-declared/current/brief, `1` on refusal, `2` on usage, partial, or runtime failure.
+
+#### foreman plan
+
+JSON: [plan result schema](../contract/schema/command-results.schema.json#/$defs/plan).
+
+```sh
+foreman plan (<REPO> | --fixture <PATH> | --snapshot <PATH>) [goal selectors] [--running <NUMBERS>] [--today <YYYY-MM-DD>] [--config <PATH>] [--json]
+```
+
+Computes deterministic ready queues, parallel admission batches, recovery sets, and refinement candidates offline from `--fixture`/`--snapshot` or online via `foremand` (`plan`). `--running` (comma-separated open issue numbers) and `--config` apply to offline mode only. Exits `1` if any issue derives `invalid`, `0` otherwise.
+
+Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` names the default-branch head, in full or abbreviated to at least seven hex characters as `refine` writes it (compared case-insensitively). For older bases, `foremand` reads and caches GitHub comparisons for the current default-branch head. It checks changes against each lane's touches and reads, including both paths of a rename. Where complete file text is available, it can also distinguish symbol, Markdown section and release-only changes. `state`, `handover`, `refine` and repository watch use the same comparisons. GitHub responses that identify a missing base make the issue refinable with `stale: base <sha> not found`. If a comparison is unavailable, the issue stays out of the batch with `lane base freshness comparison unavailable`.
+
+#### Goal selectors
+
+```text
+[--type <TYPE>...] [--priority <p0..p3>...] [--label <LABEL>...] [--milestone <TITLE>...] [--issue <ISSUE>...] [--under <ISSUE>...]
+[--goal <PATH>]
+```
+
+`bootstrap`, `plan`, `refine`, `reconcile`, `handover`, `recovery-prompt`, `launch` and `resume` accept the same goal selectors. Each selector flag is repeatable. Different dimensions are ANDed; repeated values within one dimension are ORed. `--type` matches the exact native issue type, `--priority` takes `p0` to `p3`, `--label` is case-insensitive, `--milestone` matches the exact title, and `--issue` and `--under` take positive repository-local issue numbers. `--issue <N>` selects issue N itself; `--under <N>` selects the recursive native sub-issue descendants of N, not N. Omit every selector to use the whole repository.
+
+`--goal <path>` reads a version 1 JSON object with `select` (at most 128 KiB) for nested combinations; it cannot be combined with the selector flags. Pass an absolute path in a coordinator session. The expression uses `all`, `any`, `not` and the selectors above, for example:
+
+```json
+{
+  "version": 1,
+  "select": { "all": [{ "under": 10 }, { "not": { "label": "blocked" } }] }
+}
+```
+
+The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), supporting design issues and coordinator hold blockers, and any main-incident recovery members (`scope.targets`, `scope.prerequisites`, `scope.recovery`). An invalid goal, or one that cannot be resolved (an unknown type, label, priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors.
+
+`launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal, its recovery members, and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
+
+Coordinator sessions pass the same selectors when invoking `/foreman-coordinator` or `$foreman-coordinator`; for example the entry route's `--issue N` handoff reaches `bootstrap` and `plan` unchanged.
+
+When a scoped plan reaches `goal.outcome: "completed"`, it adds `goal.closure_review` and prints `Closure review: <status> — <issues or reason>` in human output. The review field leaves the outcome and exit status unchanged.
+
+- `not-needed` gives a reason of `single-target`, `epic-review`, or `no-targets`. At most one completed target needs no extra review. An Epic review can also cover every completed target.
+- `owed` lists issues without valid records, Epic-covered `context` for interaction checks, and any record validation `reasons`.
+- `recorded` lists reviewed `issues` and the carrier issue numbers in `records`.
+- `unavailable` gives `reason.kind` and `reason.detail`. Retry a `transient` failure on a later wake, honoring an optional `reason.retry_at`. A `permanent` failure identifies a blocker such as `unbounded-expression` or more than 1000 candidates.
+
+Online reads enumerate closed explicit issues, recursive `--under` descendants, and closed issues from positive milestone, label, priority, and type selectors. Each disjunct must be bounded by a positive selector. Foreman filters the candidates through the whole expression and excludes the control issue. Only non-Epic issues with GitHub state reason `COMPLETED` qualify. Open Epic ancestors and closed Epic ancestors with a Closure review section cover descendants. Foreman follows up to 256 ancestor links. Failed or incomplete reads produce `unavailable` while the rest of the plan remains available.
+
+With `--snapshot` or `--fixture`, a goal bounded by explicit issues or `--under` descendants needs no additional review when it has at most one closed candidate. Goals that require dimension enumeration or have multiple closed candidates report permanent `offline`.
+
+Append an identified coordinator Decision titled `goal closure review` using `foreman issue-write <repo> <issue> --append-decision --by coordinator --summary 'goal closure review' --body-file -`, dry run then live. The title is case-insensitive and whitespace is collapsed. The last matching Decision in body order wins. One reviewed target with exactly one Choices made section carries the full record.
+
+```markdown
+Covers: #2, #3.
+
+- product: <gap>. Resolved: #123
+- product: <gap>. Resolved: accepted D4
+- production: <outcome>. Resolved: #130
+- production: <outcome>. Resolved: observed 2026-12-09 <evidence>
+- foreman: <observation>
+```
+
+Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue with complete labels carrying `needs: human`. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion.
+
+#### foreman launch
+
+```sh
+foreman launch <REPO> <ISSUE>... [--account <primary|routed>] [--route <ROUTE>] [--base-sha <SHA>] [--command <PATH>] [--arg <ARG>...] [--env <KEY=VALUE>...] [goal selectors] [--dry-run] [--json]
+```
+
+Launches one or more positive `<ISSUE>` numbers concurrently via `foremand`: provisions APFS/CoW workspaces from immutable base trees, allocates deterministic ephemeral port slices (`FOREMAN_PORT_BASE`), mints per-lane `FOREMAN_LANE_CAP` tokens via `foreman-brokerd`, and spawns lanes under the selected account (`primary` or `routed`). `--dry-run` previews without writing SQLite, provisioning workspaces, or spawning processes.
+
+Native launches use one revision of `/etc/foreman/roles.json` for the whole request. A missing, untrusted or invalid file or an unset or invalid entry for a requested role exits `2` and names the file before reserving any lanes. Set the role with `foreman roles set`. Dry runs use the same validation. Explicit programs use their supplied command and arguments.
+
+Restricted launches and resumes put the lane account's passwd home `.local/bin` first on `PATH`. Non-login shells inherit it, so `gh` resolves to the wrapper provisioned by [`foreman upgrade`](#foreman-upgrade).
+
+Native lane prompts include `Allocated resources:` for sequential resources declared by the lane or implied by its touched paths. Foreman assigns the next number using matching filename prefixes in the launch base and open PRs, excluding PRs that close the lane's issue. It also accounts for earlier allocations in the batch and refuses a live launch if it cannot read the required base tree. Dry runs skip the allocation tree read.
+
+The launch RPC timeout defaults to 480 seconds plus 30 seconds for each additional issue, up to 3,600 seconds. `--timeout-ms` sets an explicit deadline. If the RPC times out, the launch outcome is unknown. Run `foreman lanes <REPO> --all` to inspect lane state before retrying.
+
+A failed batch reports each failed issue, attempt ID, stage, and cause. Foreman rolls back sibling launches when any lane fails. A starting lane rolled back after a launch failure records a warning notice visible in `reconcile` and emits `notice_emitted`.
+
+An issue gets three automatic attempts: launch refuses it with `attempt limit reached` once three of its lanes are `exited`. A launch that fails before the lane process is created (capability mint, workspace provisioning, private tmpdir or launcher file preparation, or a runtime error raised before the process exists) leaves that lane `retired` with the failure in `exit_cause`, so it does not spend an attempt. A Claude, Codex or Antigravity lane that stops because its account has no login ends `exited` with an `exit_cause` that starts with `not_logged_in` and does not spend an attempt either, unless it was a resume of an attempt already spent. The exemption also holds when `foremand` restarts during a resume, before it has asked for the new process. Any other lane whose process was created still ends `exited` and counts, even if the runtime or `foremand` then fails to supervise or record it and kills it. When `foremand` restarts and finds a lane still `starting`, it retires the lane the same way if it had not yet asked the runtime to create the process. Otherwise the process may exist: `foremand` kills any process it recorded for the lane and ends the lane `exited`, so it counts. If that kill fails, the lane stays `starting` or `resuming` and keeps its recorded process, its port block and its active slot, and its capability is revoked. `foremand` watches the process and ends the lane `exited` when it exits; `foreman stop` kills it, and the next restart tries again. `resume` first kills a process the lane still records and refuses with a conflict while that process survives. Commands that select a lane by `<REPO> <ISSUE>` (`stop`, `resume`, `park-armed` and `retire`) pass over lanes retired before their process existed when they choose the issue's lane, and refuse as before when the issue has no other lane.
+
+#### foreman park-armed
+
+```sh
+foreman park-armed (--attempt-id <UUID> | <REPO> <ISSUE>) --pr <PR> [--json]
+```
+
+On repositories with `merge.auto: true`, `foremand` evaluates the current-head merge plan when it observes a passing `Pair review` check or when all required checks first pass. It also evaluates the plan when an approval or dismissal clears the last active request for changes, `Pair review` has passed on the current head, and no required check is failing. For an eligible live implementer lane, it confirms the repository arming gates and enables GitHub auto-merge with `merge.method` as needed. If GitHub reports that the PR is already `CLEAN`, Foreman tries to merge the evaluated head using that method. Once GitHub confirms arming or the merge, Foreman parks the lane, revokes its capability, emits `lane_parked_armed`, and stops the departing process in the background. The merge webhook or catch-up sync records a merged PR and verifies its lane. A failed required check, an active request for changes, or a refused arming gate or plan leaves the lane running.
+
+Use `foreman park-armed` to park an active lane for an armed pull request. It revokes `FOREMAN_LANE_CAP` via `foreman-brokerd` and emits `lane_parked_armed`. A repeat for the same attempt and PR succeeds without another transition or event. `pair land --park-armed` accepts the same retry with the attempt's unexpired capability. Other lane operations continue to require an active capability.
+
+If `foremand` restarts before a departing process exits, it keeps that process's port block reserved, stops the process in the background, and releases the block after the process exits.
+
+#### foreman events
+
+```sh
+foreman events [REPO] [--since <SEQ>] [--limit <N>] [--wait-batch] [--batch-ms <MS>] [--max-wait-secs <SECS>] [--json]
+```
+
+Subscribes to `foremand`'s persisted and live Unix-socket push stream (`events.subscribe`), optionally filtered by `[REPO]`, starting strictly after `--since <SEQ>` and stopping after `--limit <N>`. Under `--json`, emits compact NDJSON (flushed per line). Exits `0` cleanly on `StreamDone` or downstream `BrokenPipe`, and `2` on daemon disconnect.
+
+Repository-scoped replay and live streams deliver repository events and host-wide `_global` events such as `rate_limit_alert`. Use the unscoped stream for `host_pressure_changed`.
+
+The default stream stays open. `--wait-batch` sets both of these independent timers unless overridden.
+
+- `--batch-ms <MS>` (`0..=30000`, default with `--wait-batch` is `250`) starts a fixed window after the first matching live event or nonempty replay. Later events do not extend it. Zero drains the replay or delivers one live event and returns immediately.
+- `--max-wait-secs <SECS>` (`1..=3600`, default with `--wait-batch` is `1800`) ends an idle subscription. First delivery cancels this timer, even when used alone.
+
+Batch completion (`batch_complete`) and idle expiry (`heartbeat_timeout`) both exit `0`. The terminal frame stays off stdout, so a heartbeat produces zero lines. Resume from the highest processed `seq`, retaining the previous cursor on a heartbeat. Invalid values and socket or daemon errors exit `2`.
+
+The v2 envelope carries `seq`, `repo`, and `event`. The event payload supplies the `type` and `ts_unix` fields.
+
+- Lane and queue events include `lane_started`, `lane_exited`, `lane_parked_armed`, `lane_resumed`, `lane_stalled`, `lane_overdue`, `queued_launch_held`, and `queued_launch_fired`.
+- Pull request events include `pr_opened`, `pr_linked`, `pr_merged`, `pr_closed`, `pr_head_changed`, `pr_base_changed`, `pr_conflict_detected`, `pr_behind`, `pr_attention_changed`, and `approval_armed`. A `pr_behind` event reflects GitHub's reported `BEHIND` merge state.
+- Repository events include `gate_cleared`, `became_ready`, `refinable_changed`, `paused`, `resumed`, `health_changed`, and `release_changed`.
+- Verification events include `check_failed`, `checks_passed`, `review_changes_requested`, `pr_check_started`, `pr_check_held`, `visual_qa_started`, `visual_qa_result`, `visual_default_result`, `visual_qa_held`, and `acceptance_gate_held`.
+- Operational events include `notice_emitted`, `rate_limit_alert`, and `host_pressure_changed`.
+
+`lane_exited` includes the resolved `outcome` and the linked open or merged `pr` when available. It retains the process `exit` and `attempt_id`. For an attempt without a recorded PR, an open PR takes precedence over a merge, and a merged PR is eligible only when its update is at or after the attempt started.
+
+On a watched exit from a live generation or a parked generation that still owns the attempt, `foremand` reads `$FOREMAN_RESULT` before reclaiming the private temporary directory. It accepts regular UTF-8 files of up to 64 KiB.
+
+A verified merge resolves to `completed` and drops the reported cause. Foreman then gives stops, kills and login failures precedence over an armed PR or a lane report. An open PR with auto-merge armed otherwise resolves to `exited_with_pr` and treats a `merged` report as compatible. In the remaining cases, a lane can report `hand_back`, `ask_user`, `not_actionable` or `failed`. A `merged` report in those cases records a disagreement and resolves to `exited_with_pr` for an open unarmed PR or `failed` when there is no linked PR.
+
+The event includes optional `cause`, `notes` (trimmed and limited to 2,000 characters), `questions` (each with `owner`, `question`, `options` and `recommendation`), and `disagreements`. Disagreements describe invalid results or conflicts with observed outcomes and PRs. A missing result file needs no report.
+
+The lane monitor reports stalls after `lanes.stalled_alert_minutes` without a linked open PR or recent changes to the lane's child processes. A stable set of resident children can still stall. The monitor reports overdue attempts at `lanes.overdue_p90_multiple` times the nearest-rank p90 from up to 20 completed attempts of at least one minute in the last 30 days, with at least four samples. Each alert fires once per attempt during the daemon session.
+
+Queued launch events follow explicit requests on the founder socket. `launch.queue` takes `repo`, `issue`, `blocker`, `reviewed_running` and `reviewed_open_prs`. The review fields are arrays of issue and PR numbers. `launch.queue_cancel` takes `repo` and `issue`. Both accept `dry_run`. The daemon holds these requests in memory, checks current admission and reviewed context when the blocker closes, and emits one result for the request. The request stays queued while host pressure blocks launches and admission is retried when pressure clears. A fresh request while the blocker is open replaces the review.
+
+The daemon reads diagnostic and QA observations through their founder-authenticated sockets. It retries unavailable sidecars on subsequent polls and skips individual observations it cannot decode. `acceptance_gate_held` reflects a gate conclusion of `failure` or `action_required`. On configured Visual QA repositories, `visual_default_result` reconciles both the QA daemon's default-branch assessment feed and observed `Visual QA (default branch)` checks on merge commits into one event per outcome. Check-derived results without feed detail identify the check by commit and context and have an empty `scenarios` array.
+
+On repositories with `visual_qa`, open, synchronize, reopen and base-change webhooks publish `Visual QA classification` immediately for eligible PRs targeting the default branch. The policy, scenario evidence and changed files are pinned to the live trusted PR base and revision. A trusted `non-ui` classification publishes `Visual QA` immediately through the QA daemon's founder socket. Eligible same-repository UI PRs dispatch background Visual QA assessments only after the configured Reviewer App's `Pair review` check succeeds on the current head. A head change or PR closure cancels an in-flight PR assessment. Catch-up sync and successful check completions can start an assessment or refresh a `Visual QA` gate waiting on `Pair review`. Verified default-branch merges trigger default-branch Visual QA, which publishes `Visual QA (default branch)`. The QA daemon retires an earlier automatic pass when the revision no longer qualifies.
+
+A QA daemon refusal with `invalid_params` ends retries for the current PR head, base and Visual QA policy. A change to any of the three allows another assessment.
+
+`foremand` retries other failed PR assessments when their backoff ends: 60 seconds after the first failure, doubling to 30 minutes. It stops after six failures for the same head, base and policy. A retry never starts the first assessment of a new head or base; webhooks, catch-up sync and retried passes do. An assessment that the QA daemon refuses for capacity, cancels, or never accepts because it is unreachable or shutting down does not count as a failure. It is retried after 15 seconds, doubling to 5 minutes. A Visual QA pass that fails on a GitHub or sidecar error uses the same 15-second backoff, or waits until GitHub's quota resets when the error gives a reset time. Unrelated webhooks and host pressure do not postpone these retries. `foremand` logs each one as `wake scheduled`, `wake replaced`, `wake run` and `wake settled`, with its key, cause and due time.
+
+#### foreman verify
+
+```sh
+foreman verify <REPO> [--dry-run] [--json]
+```
+
+Verifies terminal PRs for `<REPO>`, revokes remaining capability tokens, and reclaims merged or retired workspaces in O(1) via `rename`-and-reap. `--dry-run` reports pending transitions and reclaims without mutating state.
+
+On a closed issue, a lane without a recorded PR can transition to `merged` by matching the highest-numbered linked merged PR updated at or after the lane started. Verify records the matched `pr_number`. Without a matching merge, verify retires exited lanes on closed issues once any bound or linked PRs have closed. Verify uses the issue and PR records Foreman has ingested.
+
+Live verification emits `pr_merged` and `pr_closed` for lane transitions only before a repository has a persisted watch baseline. With a baseline, the shared webhook and catch-up transition engine emits these PR events.
+
+#### foreman reconcile
+
+```sh
+foreman reconcile <REPO> [goal selectors] [--json]
+```
+
+Computes read-only owed reconciliation actions from SQLite state (`wake_conflict`, `wake_check_failed`, `wake_review_changes_requested`, `inspect_stalled_lane`, `verify_merged_pr`, `review_notice`). Open notices, including launch failures and informational notices, appear in the output. Exits `0` when the output is empty or contains only `info` notices. Every other finding causes exit `1`.
+
+Each action includes a `guide` with the reference path and heading anchor relative to the installed coordinator skill. `command` gives the Foreman command when one handles the action. For `verify_merged_pr`, it is `foreman verify <REPO> --json`. A `wake_*` action with a linked issue gives a `foreman resume` preview with its corresponding `--reason` and `--dry-run --json`. The unlinked wake, stalled-lane inspection and notice actions omit `command`. See the [reconcile result schema](../contract/schema/command-results.schema.json#/$defs/v2-reconcile).
+
+Lane results yield `action_required` notices for decision questions, resolved `hand_back`, `ask_user` and `not_actionable` outcomes, reported failures with a cause or notes, and disagreements. The `review_notice` action carries the notice ID and message, including any question owner, options and recommendation.
+
+#### foreman exec
+
+```sh
+foreman exec --slot <KIND> [--wait-timeout-ms <MS>] [--lease-ttl-secs <SECS>] [--json] -- <COMMAND>...
+```
+
+Acquires a named resource slot lease (for example `--slot build`) from `foremand`, runs `<COMMAND>...` in its own process group with background lease heartbeats, and releases the lease on exit (propagating the child's exit code). `--lease-ttl-secs` is clamped by `foremand` to `10..=600`.
+
+- Human mode inherits stdin, stdout, and stderr directly for live streaming. `--json` captures up to a 1 MiB tail ring per stream (draining to EOF and trimming split leading UTF-8 bytes when truncated) and emits `lease`, `exit_code`, `stdout`, `stderr`, `stdout_truncated`, and `stderr_truncated`.
+- `SIGTERM` and `SIGINT` are forwarded to the child process group (escalating to `SIGKILL` after a short grace period if any group member survives), the lease is released, and `foreman exec` exits `128 + signal` (suppressing `--json` stdout output on signal termination).
+- Terminal `slot.heartbeat` errors (such as a revoked capability or missing/expired lease) immediately terminate the child process group, emit the scrubbed error on stderr (plus the standard CLI JSON error envelope on stdout when `--json` is set), and exit `2`.
+
+---
+
+### Supervision & lifecycle
+
+#### foreman status
+
+```sh
+foreman status [REPO] [--json]
+```
+
+Reports global daemon status or single-repository status when `[REPO]` is given, including tracked repositories, active lanes, open notices, governor pressure, sidecar health, `event_cursor`, `webhook_stats`, and `uptime_secs`.
+
+The repository-scoped `event_cursor` includes that repository's events and host-wide `_global` events.
+
+JSON `repos[]` entries use the same metadata fields as `bootstrap.repo`. Use `foreman config <REPO>` to inspect repository configuration.
+
+With or without `[REPO]`, `--json` includes the top-level boolean `github_sync_configured`. It reports whether `foremand` has a GitHub sync client. A value of `true` does not verify token permissions or indicate that a repository has finished syncing.
+
+`recent_launch_failures` counts attempts that failed before creating a lane process in the last 24 hours. With `[REPO]`, the summary covers that repository. Intentional stops, retirements, shutdowns and restart cancellations are excluded. The summary contains `count`, `latest_issue` in `OWNER/REPO#ISSUE` form, `latest_at` in Unix seconds, and `latest_cause`. When the count is zero the three latest fields are `null`.
+
+`governor.pressure` includes `cpu_load_1m` and `cpu_cores` when available. The governor uses the higher of current kernel memory pressure and confirmed CPU pressure. It applies memory pressure immediately on each successful sample.
+
+The governor compares one-minute load divided by available CPU cores with `governor.cpu_load_warn_per_core` and `governor.cpu_load_critical_per_core`. The defaults are `2.5` for `warn` and `3.5` for `critical`, inclusive. Each boundary recovers at or below its entry threshold multiplied by `governor.cpu_load_recovery_ratio` (default `0.8`, strictly between zero and one). Crossing either boundary in either direction requires `governor.cpu_load_confirm_polls` consecutive qualifying readings (default `3`, valid range `2..=60`). The initial reading counts toward confirmation. The default poll interval is five seconds.
+
+An unavailable CPU reading interrupts confirmation and retains the last confirmed CPU level. A failed host sample also retains the previous pressure reading and sample timestamp.
+
+#### foreman lanes
+
+```sh
+foreman lanes <REPO> [--all] [--json]
+```
+
+Lists active implementer lanes for `<REPO>` (add `--all` to include terminal `exited`, `merged`, and `retired` attempts). JSON `lanes[]` rows expose `attempt_id`, `repo`, `issue`, `attempt_num`, `state`, `route`, `account`, `pid`, `thread_id`, `workspace_path`, `port_base`, `pr_number`, `exit_cause`, `started_at`, and `ended_at`.
+
+When Foreman observes a linked PR at exit, it fills an empty `pr_number`. Ingest can also fill this field for an opened, reopened or newly linked PR that points to exactly one issue whose latest lane is exited and started by the time the PR was updated. Foreman passes over lanes retired before a process was created when choosing that attempt.
+
+Rows with a recorded `skill` include it in JSON. Resume uses that skill for the lane prompt. Older rows omit `skill`. On resume, they use `design.skill` for design issues and `implementer.skill` for other issues.
+
+When Foreman accepts a lane-reported outcome, `exit_cause` appends it to the process cause, for example `exited(0): hand_back (spec_gap)` when the lane also reports a valid cause.
+
+#### foreman stop
+
+```sh
+foreman stop (--attempt-id <UUID> | <REPO> <ISSUE>) [--kill | --term | --grace-ms <MS>] [--dry-run] [--json]
+```
+
+Stops a lane process group and revokes its capability token synchronously. Defaults to `SIGTERM` followed by `SIGKILL` after `--grace-ms <MS>` (max `3600000`, daemon default 10s); `--kill` sends `SIGKILL` immediately; `--term` sends `SIGTERM` without escalation.
+
+Stopping a reservation before it has tried to spawn a process returns `new_state: "retired"` in JSON. The reservation does not spend an automatic attempt.
+
+During daemon shutdown, exit watchers and any configured stop-on-shutdown operations share a 10-second deadline. Active lane attempts are stopped concurrently when stop-on-shutdown is enabled.
+
+#### foreman resume
+
+```sh
+foreman resume (--attempt-id <UUID> | <REPO> <ISSUE>) [--reason <conflict|check_failed|review_changes_requested|stalled|manual|retry>] [--command <PATH>] [--arg <ARG>...] [--env <KEY=VALUE>...] [goal selectors] [--dry-run] [--json]
+```
+
+Wakes a `parked_armed` or `exited` lane (`parked_armed`/`exited` → `resuming` → `running`). `--reason` defaults to `manual`. Resume evidence distinguishes `capacity` host failures from `usage_limit` cooldowns (`evidence.host_failure.reset_at`) and base-failure exemptions (`evidence.base_failure`).
+
+Native resume applies the recorded model and effort to the recorded harness, including when the roles file has changed or become unreadable. A different primary harness or a lane with no recorded selection uses the current roles file.
+
+Live resume recomputes sequential resource numbers against the default-branch tree and open PR files. It excludes PRs that close the resumed issue and refuses to resume if the required tree cannot be read. Dry runs skip the allocation tree read.
+
+After stopping a recorded process, `foremand` checks admission again before starting its replacement. If admission refuses an interrupted resume, the lane returns to `parked_armed` when it has a pull request and moves to `exited` otherwise.
+
+#### foreman retire
+
+```sh
+foreman retire <REPO> <ISSUE> (--founder | --action <CLASS>) [--dry-run] [--json]
+```
+
+Retires the issue's latest lane cleanly in `foremand` under direct `--founder` or delegated `--action recovery-followup` authority while preserving attempt history. It passes over lanes retired by a launch that failed before the lane process existed. Exits `1` on refusal.
+
+#### foreman notify
+
+```sh
+foreman notify <REPO> --kind <info|warning|action_required|stall|health|release|rate_limit> --message <TEXT> [--issue <ISSUE>] [--pr <PR>] [--dry-run] [--json]
+foreman notify --ack <NOTICE_ID> [--dry-run] [--json]
+```
+
+Persists an operator/coordinator notice in SQLite and emits `notice_emitted`.
+
+`--ack` acknowledges any open notice by its ID via `notice.ack`. The JSON result contains `notice_id`, `acknowledged` and `dry_run`. Use `--dry-run` for a read-only check of whether the notice is open. A missing or already acknowledged ID returns `acknowledged: false`.
+
+Foreman acknowledges all notices linked directly to an issue when it closes (and whenever sync later receives that closed issue), and all notices linked directly to a PR when it closes or merges (and whenever sync later receives that merged PR). A merged PR also acknowledges all notices on the issues it closes. Closing an unmerged PR acknowledges only operational notices on those issues. Launching, resuming, or retiring a lane acknowledges its operational notices.
+
+#### foreman handover
+
+```sh
+foreman handover <REPO> [goal selectors] [--today <YYYY-MM-DD>] [--json]
+```
+
+Generates a structured coordinator handover summary (Markdown and JSON) covering open PRs, lanes, queues, and open questions.
+
+Unacknowledged lane-result notices appear in `open_notices`. Valid lane findings appear in `findings` with category `lane` and are deduplicated by repository, issue and text.
+
+#### foreman recovery-prompt
+
+```sh
+foreman recovery-prompt [REPO] [goal selectors] [--cwd <PATH>] [--today <YYYY-MM-DD>] [--json]
+```
+
+Generates a concise post-compaction recovery prompt for coordinator `SessionStart` hooks. Auto-detects `<REPO>` from `--cwd` git origin when omitted.
+
+#### foreman run-diagnostic
+
+```sh
+foreman run-diagnostic <REPO> [--ref <SHA>] (--command <CMD> | -- <ARGV>...) [--diag-socket <PATH>] [--json]
+```
+
+Connects synchronously to `foreman-diagd` (`--diag-socket`, `FOREMAN_DIAG_SOCKET`, or `/var/run/foreman/diag.sock`) and invokes `diag.pr_check` at `--ref <40-hex-sha>` (defaulting to the repository's `default_sha` from `foremand status`). Exits `0` on clean exit, `1` on non-zero exit or timeout, and `2` on usage or transport error.
+
+#### foreman relay-gh
+
+```sh
+foreman [--timeout-ms <MS>] relay-gh <GH_ARG>...
+foreman relay-gh pr view 42 --json number,title
+```
+
+Sends the GitHub CLI arguments and `FOREMAN_LANE_CAP` to `relay.gh` at `FOREMAN_RELAY_SOCKET` or `/var/run/foreman/relay.sock`. The client checks the socket peer UID. The relay takes the repository from the capability and validates any explicit repository or URL against it. Supply the branch with `pr create --head` and a selector for commands that otherwise infer a PR from a checkout. [GitHub CLI command reference](https://cli.github.com/manual/gh_pr_create).
+
+For `gh api`, `GET` and `HEAD` can read paths in the lane repository. `POST` is limited to creating issue comments, PR review comments, and replies to PR review comments. Field and input flags select `POST` unless an explicit method is passed. `--input` requires `POST`. [GitHub CLI API reference](https://cli.github.com/manual/gh_api).
+
+The client forwards up to 1 MiB from a pipe for `--body-file -`, `api --input -`, or `api --field name=@-`. It writes GitHub CLI output bytes to their original streams and propagates the GitHub CLI exit code. A missing capability, relay refusal, or RPC error exits `2` with a diagnostic on stderr. The default RPC read timeout is 75 seconds.
+
+---
+
+### Governance, capacity & alerts
+
+#### foreman authority
+
+```sh
+foreman authority show [REPO] [--all] [--json]
+foreman authority role set <SCOPE> <ROLE> [--expires <DATE_OR_DATETIME>] [--retry-cap <N>] [--expect-revision <REV>] [--dry-run] [--json]
+foreman authority role clear <SCOPE> [--expect-revision <REV>] [--dry-run] [--json]
+foreman authority readiness <REPO> --profile <PROFILE> [--subject <ISSUE>...] [--json]
+foreman authority check <REPO> --action <CLASS> [--subject <ISSUE>] [--destination <REPO>] [--environment <NAME>] [--workload <NAME>] [--staging-reason <REASON>] [--json]
+foreman authority grant <REPO> --id <ID> --allow <CLASS>... --expires <DATE_OR_DATETIME> [--subject <ISSUE>...] [--retry-allowance <N>] [--intake-org <ORG>] [--environment <NAME>] [--workload <NAME>] [--staging-reason <REASON>...] [--expect-revision <REV>] [--dry-run] [--json]
+foreman authority update <REPO> --id <ID> --expect-revision <REV> [--allow <CLASS>...] [--add-allow <CLASS>...] [--expires <DATE_OR_DATETIME>] [--subject <ISSUE>...] [--no-goal] [--retry-allowance <N>] [--intake-org <ORG>] [--environment <NAME>] [--workload <NAME>] [--staging-reason <REASON>...] [--dry-run] [--json]
+foreman authority revoke <REPO> --id <ID> [--expect-revision <REV>] [--dry-run] [--json]
+```
+
+Manages founder-delegated authority roles (`routine`, `autonomous`) and fine-grained grants in `foremand`. `readiness` exits `0` when ready and `1` when uncovered; `check` exits `0` on `allow` and `1` on refusal. `role set`, `grant`, `update`, and `revoke` support `--dry-run` and optimistic concurrency via `--expect-revision`. See [setup step 13](setup.md#13-delegated-authority) for profiles, action classes, and founder terminal confirmation rules.
+
+#### foreman capacity
+
+```sh
+foreman capacity [REPO] [--json]
+```
+
+Shows resource governor pressure (`normal`/`warn`/`critical`), active lane and build-slot utilization, per-repository quotas, and active route exhaustion windows. The JSON `governor.pressure` and `governor.build_slots` fields show the same current readings as [status](#foreman-status). At `warn`, `foremand` holds new launches and allows only parked-armed lanes to resume, subject to capacity. At `critical`, it holds all launches and resumes.
+
+#### foreman capacity-clear
+
+```sh
+foreman capacity-clear --route <NAME> [--role <ROLE>] --founder [--dry-run] [--json]
+```
+
+Clears active route exhaustion marks for `--route <NAME>` (optionally scoped to `--role`). Requires `--founder`.
+
+#### foreman quota
+
+```sh
+foreman quota list [--json]
+foreman quota set <REPO> [--max-lanes <N>] [--max-builds <N>] [--weight <N>] [--json]
+```
+
+Views or updates per-repository admission quotas and scheduling weights in `foremand`.
+
+#### foreman route-exhaust
+
+```sh
+foreman route-exhaust --route <NAME> --reason <REASON> --retry-after-secs <SECS> [--json]
+```
+
+Reports a provider route exhaustion window to `foremand` so admission avoids the exhausted route until reset.
+
+#### foreman alert
+
+```sh
+foreman alert <REPO> --key <KEY> (--message <TEXT> | --message-file <PATH>) [--dry-run] [--json]
+foreman alert <REPO> --key <KEY> --check [--json]
+foreman alert <REPO> --key <KEY> --delivered <CHANNEL> [--dry-run] [--json]
+foreman alert [REPO] --list [--all] [--json]
+```
+
+Records, checks, marks delivered, or lists deduplicated operator outage alerts in `foremand`. `--message-file` is read locally (`<= 1 MiB` regular file).
+
+#### foreman founder-notice
+
+```sh
+foreman founder-notice <REPO> --cause <CAUSE> --message <TEXT> [--action <CLASS>] [--issue <N>] [--pr <N>] [--head <SHA>] [--subject <TEXT>] [--dry-run] [--json]
+foreman founder-notice [REPO] --list [--all] [--json]
+foreman founder-notice --ack <NOTICE_ID> [--dry-run] [--json]
+```
+
+Records structured founder notices for durable deduplication. Use `--list --json` to see open notices or `--list --all --json` to include acknowledged notices. A refused recording exits `1`.
+
+Copy a `notice_id` from `foreman founder-notice --list --json` and pass it to `--ack` to remove that notice from the open list. The command exits `2` if the ID is blank or if you combine `--ack` with a repository argument, list options, or record options.
+
+Acknowledgement prints the notice ID. With `--json`, the result contains `notice_id`, `dry_run`, and `acknowledged`. For an open notice, `acknowledged` is `true`. With `--dry-run`, the result previews the change and leaves the notice open. An unknown or already acknowledged ID returns `acknowledged: false` and exits `0`.
+
+#### foreman founder-approval
+
+```sh
+foreman founder-approval <REPO> --request --action <CLASS> --kind <KIND> [--issue <N>] [--pr <N>] [--head <SHA>] [--command <JSON_ARGV>] [--dry-run] [--json]
+foreman founder-approval <REPO> (--check <ID> | --attempted <ID> | --delivered <ID> | --authorize <ID> | --execute <ID>) [--dry-run] [--json]
+foreman founder-approval [REPO] --list [--issue <N>] [--pr <N>] [--json]
+```
+
+Manages bounded founder-login approval requests and lifecycle transitions (`request` → `attempted` / `delivered` → `authorize` → `execute`). Exits `1` on refusal.
+
+#### foreman finding
+
+```sh
+foreman finding <REPO> --text <TEXT> [--issue <N>] [--category <CATEGORY>] [--json]
+foreman finding [REPO] --list [--issue <N>] [--limit <N>] [--json]
+```
+
+Records or lists non-blocking coordinator observations (`--message` is accepted as an alias for `--text`). Exits `1` on refusal.
+
+---
+
+### Tracker writes & measurement
+
+#### foreman issue-write
+
+```sh
+foreman issue-write <REPO> --create --basis <blocking|incident|founder-request> --title <TEXT> --body-file <PATH|-> [--type <Task|Bug|Feature|Epic>] [--label <LABEL>...] [--milestone <TITLE>] [--blocked-by <TARGET>] [--parent <ISSUE>] [--prerequisite-of <ISSUE> --reason <TEXT>] [--incident <SHA256> --incident-key <SHA256>] [--unmanaged] [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> --append-decision --by <founder|coordinator> --body-file <PATH|-> [--summary <TEXT>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> --append-question --owner <founder|coordinator|investigation> --body-file <PATH|-> [--founder | --action <CLASS>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> --migrate-question <HEADING> --question <Q<N>> --owner <founder|coordinator|investigation> [--expect-revision <SHA256>] [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> --close (--merged-pr <PR> | --completed-epic | --not-planned --decision <YYYY-MM-DD> (--founder | --action <CLASS>) | --duplicate-of <ISSUE> --decision <YYYY-MM-DD> (--founder | --action <CLASS>)) [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> --reclassify-agent --decision <YYYY-MM-DD> (--founder | --action <CLASS>) [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> [--type <TYPE>] [--set-label <LABEL>...] [--add-label <LABEL>] [--remove-label <LABEL>] [--milestone <TITLE>] [--body-file <PATH|->] [--expect-revision <SHA256>] [--add-blocked-by <TARGET>] [--remove-blocked-by <TARGET>] [--add-sub-issue <ISSUE>] [--parent <ISSUE>] [--incident <SHA256> --incident-key <SHA256>] [--dry-run] [--json]
+```
+
+Performs audited GitHub issue mutations through `foremand`. `--body-file <PATH|->` is read locally in `foreman-cli` (`<= 1 MiB` regular file or stdin `-`); host paths are never sent to `foremand`. Closing with `--not-planned` or `--duplicate-of`, as well as `--reclassify-agent`, requires both `--decision <YYYY-MM-DD>` and `--founder` or `--action <CLASS>`. Exits `0` on success/preview, `1` on refusal or revision conflict, `2` on usage, uncertain, or runtime failure.
+
+#### foreman issue-intake
+
+```sh
+foreman issue-intake <SOURCE_REPO> <SOURCE_ISSUE> --destination <OWNER/REPO> --key <SLUG> --action organization-issue-intake (--existing <ISSUE> | --title <TEXT> --body-file <PATH|-> [--type <TYPE>] [--label <LABEL>...] [--milestone <TITLE>] [--unmanaged]) [--dry-run] [--json]
+```
+
+Creates or links an existing cross-repository dependency issue in `--destination` and records the native blocked-by relation on `<SOURCE_REPO>#<SOURCE_ISSUE>` under an active `organization-issue-intake` authority grant.
+
+#### foreman decide
+
+```sh
+foreman decide <REPO> <ISSUE> --question <Q<N>> --summary <TEXT> --body-file <PATH|-> (--founder | --action <CLASS>) [--reland <ISSUE>] [--expect-revision <SHA256>] [--dry-run] [--json]
+```
+
+Records an authorized answer to open decision question `Q<N>` and clears `needs: decision` once all open founder questions are resolved. Exits `0` on answered/already answered, `1` on refused or gate kept, `2` on usage, partial, or runtime failure.
+
+#### foreman hold
+
+```sh
+foreman hold <REPO> <ISSUE> --until <BLOCKER> --reason <TEXT> [--dry-run] [--json]
+```
+
+Links local open blocker `--until <BLOCKER>` natively and appends a dated coordinator hold decision to `<ISSUE>`. The same edit updates `lane.spec_hash` when the saved digest matched the issue before the hold. Exits `0` on held/already held, `1` on refusal, `2` on partial or runtime failure.
+
+#### foreman design
+
+```sh
+foreman design <REPO> <ISSUE> [--file | --adopt <ISSUE>] [--founder | --action design-adoption] [--dry-run] [--json]
+```
+
+Without `--file` or `--adopt`, reports visual design eligibility for product `<ISSUE>`. With `--file`, files a new design issue and links it as a native blocker; with `--adopt <ISSUE>`, adopts an existing design issue under `--founder` or `--action design-adoption`.
+
+#### foreman pr-ready
+
+```sh
+foreman pr-ready <REPO> <PR> [--dry-run] [--json]
+```
+
+Marks a draft pull request ready for review via `foremand` after successful `Pair review` on its current head.
+
+#### foreman pr-close
+
+```sh
+foreman pr-close <REPO> <PR> (--founder | --action pr-closure) [--dry-run] [--json]
+```
+
+Closes a superseded pull request under `--founder` or delegated `--action pr-closure` authority.
+
+#### foreman rearm
+
+```sh
+foreman rearm <REPO> [--pr <PR>] [--environment-resolved | --performance-measured] [--dry-run] [--json]
+```
+
+Re-arms GitHub auto-merge on eligible open pull requests (`--environment-resolved` and `--performance-measured` require `--pr <PR>` and are mutually exclusive).
+
+The manual sweep shares repository arming gates with post-approval arming and serializes changes to each PR with that path. If GitHub reports that the PR is already `CLEAN` when enabling auto-merge, Foreman tries to merge the evaluated head using the repository's configured merge method. GitHub rejects the merge if the head has changed. A successful direct merge returns `armed` with the reason `merged already-clean PR`. The merge webhook or catch-up sync records the merged state.
+
+After a person or `foreman disarm` switches auto-merge off, Foreman does not arm or merge the PR on its own while its head stays the same. `foreman rearm` without `--pr` returns `skipped` for that PR with a reason that names the `--pr` command. Any of these ends the hold:
+
+- someone arms the PR on GitHub, its lane arms it, or `foreman rearm --pr <PR>` does;
+- a new head is approved, and GitHub shows that it was force-pushed or committed after the disarm. The sweep requires a passing `Pair review` on that head and no outstanding request for changes.
+
+A lane that disarms its own PR and then hands it back does not hold it, as long as the stored events of that run show both. A crash is not a hand-back. If GitHub's history is unreadable or does not show whether the disarm still applies, Foreman leaves the PR disarmed. `foreman rearm --pr <PR>` does not read that history. A `--dry-run` sweep without GitHub access cannot read it either, so it reports unarmed PRs as `skipped`.
+
+#### foreman disarm
+
+```sh
+foreman disarm <REPO> [--pr <PR>] [--late-conflict <ISSUE>] [--dry-run] [--json]
+```
+
+Disables auto-merge on approval-gated or late-conflicting pull requests (`--late-conflict <ISSUE>` requires `--pr <PR>`).
+
+The PR stays disarmed after the gate or conflict clears. See [foreman rearm](#foreman-rearm).
+
+#### foreman measure
+
+```sh
+foreman measure ticket <REPO> --issue <ISSUE> --obligation <ID> --stage <STAGE> [--pr <PR>] [--root-issue <ISSUE>] [--deployed <SHA>] [--parameters <FILE|->] [--capture-file <FILE|->] [--dry-run] [--json]
+foreman measure claim <REPO> <TICKET_ID> [--claimer <NAME>] [--ttl-secs <SECS>] [--dry-run] [--json]
+foreman measure import <REPO> <TICKET_ID> --observation <FILE|-> [--publish] [--dry-run] [--json]
+foreman measure open-verification <REPO> --pr <PR> [--publish] [--dry-run] [--founder | --action <CLASS>] [--json]
+foreman measure refresh <REPO> --pr <PR> [--publish] [--dry-run] [--json]
+```
+
+Manages bounded performance measurement tickets, atomic claims, versioned observation imports (`--observation <FILE|->`, read locally `<= 1 MiB`), post-merge verification issue filing (`open-verification`), and SHA-anchored PR performance decision refreshes (`refresh`). On `import`, `open-verification`, and `refresh`, `--publish` and `--dry-run` are mutually exclusive.
+
+---
+
+### Reporting & projection
+
+#### foreman activity
+
+```sh
+foreman activity [--since <ISO|DATE>] [--repo <REPO>] [--limit <N>] [--json]
+```
+
+Summarizes bounded lane and event activity across repositories (or one `--repo`) from `--since` (`YYYY-MM-DD` or RFC 3339, default last 24h), capped by `--limit` (`1..=1000`, default `200`). Reports `truncated` when capped.
+
+#### foreman project-sync
+
+```sh
+foreman project-sync <REPO> --project <N|OWNER/N> [--dry-run] [--today <YYYY-MM-DD>] [--json]
+```
+
+Synchronizes derived issue states for `<REPO>` to a GitHub ProjectV2 board via parameterized GraphQL queries/mutations. `--dry-run` previews without mutating GitHub.
+
+---
+
+## Pair CLI (`pair`)
+
+The native Rust `pair` binary (`crates/pair-cli`) owns the implementer, reviewer, merge, and Visual QA command surface. Global socket override flags (`--foremand-socket`, `--relay-socket`, `--reviewer-socket`, `--qa-socket`, `--timeout-ms`, `--json`) apply across commands. See [packages/pair/README.md](../packages/pair/README.md) for the full lifecycle specification and schemas.
+
+- **Local helpers:**
+  - `pair comment-check [--base <REF> | --staged | --files <PATH>...] [--cwd <PATH>] [--json]` — checks diffs or files for numbered-finding or reviewer-attribution comments (exits `1` on findings).
+  - `pair attribution [--implementer | --reviewer] [--cwd <PATH>] [--json]` — emits attribution from the launcher’s implementer section and the roles file’s `reviewer` entry.
+  - `pair config show --json`, `pair config get`, `pair config set`, `pair config unset` (accepting `--config <PATH>` and `--cwd <PATH>`) — reads Pair settings and atomically updates user config (`0600`). `set` refuses role model and effort keys with exit `2` and directs the caller to `foreman roles set <role>`. `unset` can remove those legacy keys from the user file.
+- **Review & landing lifecycle (via `foreman-reviewerd`, `foreman-relayd`, and `foremand`):**
+  - `pair ping`, `pair review`, `pair wait`, `pair status`, `pair result`, `pair respond`, `pair discuss`, `pair cancel`
+  - `pair push`, `pair merge-plan`, `pair wait-checks`, `pair land`
+- **Visual QA & design mockups (via `foreman-qad`):**
+  - `pair qa-ping`, `pair qa-assess`, `pair qa-publish`, `pair qa-gate`, `pair status-qa`
+  - `pair qa-scenario validate`, `pair qa-mockup render`
+
+For failed split reviews, `pair result --json` includes bounded, redacted backend diagnostics in `error_message`. The reviewer daemon records the diagnostics with the job ID and error code.
+
+`pair config show --json` includes `roles_file` (`path`, `state` and `error`), `roles` (the four daemon roles as `{model, effort, harness}` or `null`), `implementer_harnesses` (the implementer choices keyed by harness), and `leftover_role_keys` (an array of `{path, key}`). With multiple implementer harnesses, `roles.implementer` is `null`. An unusable roles file appears in the report. The human output prints a warning for each leftover.
+
+`pair ping --json` and `pair qa-ping --json` report `backend`, `model`, `effort`, `roles_file` and `leftover_role_keys` for their respective daemon. See [Reviewer isolation](setup.md#reviewer-isolation) and [QA isolation](setup.md#qa-isolation).
+
+When GitHub reports that the branch is missing, `pair push` creates it at `--expected-head` through `relay.graphql` and retries the commit once with the same expected head. A concurrently created branch still has to match that head. `--dry-run` previews the commit without a relay call.
+
+After a GitHub `createRef` permission refusal, Pair compares `.github/workflows` at `--expected-head` and at the default branch head. If they differ, Pair exits 3 with `code: stale_workflow_base` under `--json`. The diagnostic names both heads and tells the lane to rebase its unpublished commits onto the default branch and use the new head as `--expected-head`. For an equal or unreadable comparison, or an unrelated GitHub refusal, Pair exits 2 with GitHub's original error.
+
+`pair status-qa --json` derives the `code` role from the configured Reviewer App's `Pair review` check on the supplied head when no code job is available. A completed success reports `approved`, an unfinished check reports `pending`, and a completed non-success reports `changes_requested`. QA has its own role state.

@@ -1,0 +1,3 @@
+### Uncovered authority call
+
+For an uncovered call, report its class and every `reasons[].reason`. For a grantable class provide the exact founder-terminal `foreman authority grant <repo> --id <id> --allow <class> --expires <date> --dry-run --json` or `foreman authority update <repo> --id <id> --expect-revision <n> --add-allow <class> --expires <date> --dry-run --json`. Organization intake also needs `--intake-org <organization>` and source scope; retry extensions need `--retry-allowance <n>`. For reserved classes say “founder-only; no grant covers it”. Never run `foreman authority grant`, `update`, or `revoke`, supply their confirmation, or edit the authority store.

@@ -1,0 +1,55 @@
+[package]
+name = "foreman-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+soak = [
+    "dep:chrono",
+    "dep:clap",
+    "dep:foreman-git",
+    "dep:foreman-ipc",
+    "dep:foreman-store",
+    "dep:foreman-test-support",
+    "dep:foremand",
+    "dep:secrecy",
+    "dep:serde_json",
+    "dep:tempfile",
+    "dep:thiserror",
+    "dep:tokio",
+    "foreman-protocol/async-io",
+    "foremand/test-support",
+]
+
+[[bin]]
+name = "foreman-bench"
+path = "src/main.rs"
+required-features = ["soak"]
+
+[dependencies]
+foremand = { path = "../foremand", optional = true }
+foreman-protocol.workspace = true
+foreman-store = { workspace = true, optional = true }
+foreman-git = { workspace = true, optional = true }
+foreman-ipc = { workspace = true, features = ["async-server"], optional = true }
+foreman-runtime.workspace = true
+foreman-test-support = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"], optional = true }
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+libc.workspace = true
+chrono = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+foreman-bench = { path = ".", features = ["soak"] }
+foreman-protocol = { workspace = true, features = ["test-support"] }

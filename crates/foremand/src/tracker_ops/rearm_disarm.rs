@@ -1,0 +1,268 @@
+mod disarm;
+mod rearm;
+
+use foreman_contract::config::MergeMethod;
+use foreman_github::GitHubError;
+use foreman_protocol::events::LaneExitDetails;
+use foreman_protocol::{LaneExitOutcome, WatchEvent};
+use foreman_store::{EventRecord, PullRecord, format_rfc3339_utc};
+use uuid::Uuid;
+
+use crate::core::DaemonCore;
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{Disarm, DisarmState, GitHubGateway, PullWrite};
+use crate::snapshot_builder::{StoredReview, parse_snapshot_checks, summarize_reviews};
+
+use super::write_tx::{apply_live_pull, store_written_pull};
+
+pub use disarm::handle_disarm;
+pub use rearm::handle_rearm;
+pub(crate) use rearm::{ArmingGates, ArmingMode};
+
+const MAX_LANE_HISTORY_EVENTS: usize = 10_000;
+
+async fn automatic_arming_refusal(
+    core: &DaemonCore,
+    pull: &PullRecord,
+    disarm: &DisarmState,
+) -> ForemandResult<Option<String>> {
+    let reason = match disarm {
+        DisarmState::NotDisarmed => return Ok(None),
+        DisarmState::NewerHead if approved_at_head(pull) => return Ok(None),
+        DisarmState::NewerHead => {
+            "auto-merge was switched off and the newer head is not approved yet".to_owned()
+        }
+        DisarmState::Standing(disarm) if handed_back_after(core, pull, disarm).await? => {
+            return Ok(None);
+        }
+        DisarmState::Standing(disarm) => {
+            let actor = match disarm.actor.as_str() {
+                "" => "a deleted account",
+                login => login,
+            };
+            let at = format_rfc3339_utc(disarm.at);
+            format!("{actor} switched auto-merge off at {at}")
+        }
+        DisarmState::Unknown => "cannot tell whether an earlier disarm still applies".to_owned(),
+    };
+    let PullRecord { repo, number, .. } = pull;
+    Ok(Some(format!(
+        "{reason}; arm it with `foreman rearm {repo} --pr {number}`"
+    )))
+}
+
+/// The stored checks belong to the stored head, and a head change discards them.
+fn approved_at_head(pull: &PullRecord) -> bool {
+    let reviews = pull.reviews_json.trim();
+    if !reviews.is_empty() && serde_json::from_str::<Vec<StoredReview>>(reviews).is_err() {
+        return false;
+    }
+    let checks = parse_snapshot_checks(&pull.checks_json);
+    let mut pair_reviews = checks
+        .iter()
+        .filter(|check| check.name.eq_ignore_ascii_case("Pair review"))
+        .peekable();
+    pair_reviews.peek().is_some()
+        && pair_reviews.all(|check| check.state == "SUCCESS")
+        && !summarize_reviews(reviews).has_active_changes_requested
+}
+
+/// Whether a lane made this disarm and then handed the PR back. All lanes act as one GitHub App, so
+/// only stored events show whose run the disarm fell in.
+async fn handed_back_after(
+    core: &DaemonCore,
+    pull: &PullRecord,
+    disarm: &Disarm,
+) -> ForemandResult<bool> {
+    if !disarm.by_opening_bot {
+        return Ok(false);
+    }
+    let oldest = core.store.query_events_since(None, 0, 1).await?;
+    if oldest
+        .first()
+        .is_none_or(|event| event.seq > 1 && event.created_at >= disarm.at)
+    {
+        return Ok(false);
+    }
+    let lanes = core.store.list_lanes_for_repo(&pull.repo).await?;
+    for lane in lanes
+        .iter()
+        .filter(|lane| lane.pr_number == Some(pull.number) && lane.started_at <= disarm.at)
+    {
+        let Ok(attempt) = lane.attempt_id.parse() else {
+            continue;
+        };
+        let newest_first = core
+            .store
+            .query_events_since_time(Some(&pull.repo), lane.started_at, MAX_LANE_HISTORY_EVENTS)
+            .await?;
+        if newest_first.len() < MAX_LANE_HISTORY_EVENTS
+            && handed_back_from_run_at(disarm.at, &newest_first, attempt, pull.number)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the attempt was running at `at` and every run it had in that second handed the PR back.
+/// A run counts only if its start is still stored.
+fn handed_back_from_run_at(at: i64, newest_first: &[EventRecord], attempt: Uuid, pr: u64) -> bool {
+    let mut since = i64::MIN;
+    let mut running = false;
+    let mut handed_back = false;
+    for record in newest_first.iter().rev() {
+        let Ok(event) = serde_json::from_str(&record.payload_json) else {
+            return false;
+        };
+        let (attempt_id, ended) = match event {
+            WatchEvent::LaneStarted { attempt_id, .. }
+            | WatchEvent::LaneResumed { attempt_id, .. } => (attempt_id, None),
+            WatchEvent::LaneParkedArmed { attempt_id, .. } => (attempt_id, Some(false)),
+            WatchEvent::LaneExited {
+                attempt_id,
+                exit,
+                outcome,
+                pr: exit_pr,
+                details,
+                ..
+            } => {
+                let returned = exit_pr == Some(pr) && is_hand_back(outcome, exit, &details);
+                (attempt_id, Some(returned))
+            }
+            _ => continue,
+        };
+        if attempt_id != attempt {
+            continue;
+        }
+        if since <= at && record.created_at >= at && (running || ended.is_some()) {
+            if !running || ended != Some(true) {
+                return false;
+            }
+            handed_back = true;
+        }
+        since = record.created_at;
+        running = ended.is_none();
+    }
+    handed_back && !(running && since <= at)
+}
+
+/// A lane that hands back before foremand sees its disarm is stored as `exited_with_pr`, with its
+/// report among the disagreements.
+fn is_hand_back(outcome: Option<String>, exit: LaneExitOutcome, details: &LaneExitDetails) -> bool {
+    if exit != (LaneExitOutcome::Exited { code: 0 }) {
+        return false;
+    }
+    match outcome.as_deref() {
+        Some("hand_back" | "ask_user") => true,
+        Some("exited_with_pr") => details.disagreements.iter().flatten().any(|reason| {
+            matches!(
+                reason.as_str(),
+                "lane reported outcome hand_back, resolved exited_with_pr"
+                    | "lane reported outcome ask_user, resolved exited_with_pr"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Returns GitHub's time for the read, or 0 for a dry run.
+async fn refresh_pull(
+    core: &DaemonCore,
+    pull: &mut PullRecord,
+    dry_run: bool,
+) -> ForemandResult<Result<i64, ForemandError>> {
+    if dry_run {
+        return Ok(Ok(0));
+    }
+    let live = GitHubGateway::for_repo(core, &pull.repo)?
+        .live_pull(pull.number)
+        .await;
+    Ok(live.map(|live| {
+        core.confirm_head(pull, &live.head_sha, live.updated_at);
+        apply_live_pull(pull, &live);
+        live.updated_at
+    }))
+}
+
+pub(crate) enum AutoMerge {
+    Enable(MergeMethod),
+    Disable,
+}
+
+pub(crate) enum AutoMergeOutcome {
+    Armed,
+    Merged,
+    Disabled,
+}
+
+/// Changes auto-merge on GitHub and records it. GitHub returned the head of `pull` at `read_at`,
+/// and the caller holds the PR lock from before that read.
+pub(crate) async fn change_auto_merge(
+    core: &DaemonCore,
+    pull: &mut PullRecord,
+    read_at: i64,
+    change: AutoMerge,
+) -> ForemandResult<Result<AutoMergeOutcome, ForemandError>> {
+    let github = GitHubGateway::for_repo(core, &pull.repo)?;
+    let result = match change {
+        AutoMerge::Enable(method) => enable_or_merge(&github, pull, method).await,
+        AutoMerge::Disable => github
+            .disable_auto_merge(pull.number)
+            .await
+            .map(|written| (AutoMergeOutcome::Disabled, written)),
+    };
+    let (outcome, written) = match result {
+        Ok(changed) => changed,
+        Err(err) => return Ok(Err(err)),
+    };
+    pull.auto_merge = matches!(outcome, AutoMergeOutcome::Armed);
+    store_written_pull(core, pull, read_at, &written).await?;
+    Ok(Ok(outcome))
+}
+
+async fn enable_or_merge(
+    github: &GitHubGateway<'_>,
+    pull: &PullRecord,
+    method: MergeMethod,
+) -> ForemandResult<(AutoMergeOutcome, PullWrite)> {
+    match github
+        .enable_auto_merge(pull.number, &pull.head_sha, method)
+        .await
+    {
+        Ok(written) => Ok((AutoMergeOutcome::Armed, written)),
+        Err(error) if is_clean_status_error(&error) => github
+            .merge_pull(pull.number, &pull.head_sha, method)
+            .await
+            .map(|written| (AutoMergeOutcome::Merged, written)),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_clean_status_error(error: &ForemandError) -> bool {
+    let ForemandError::GitHub(error) = error else {
+        return false;
+    };
+    let GitHubError::GraphQl { errors } = error.root_cause() else {
+        return false;
+    };
+    let [error] = errors.as_slice() else {
+        return false;
+    };
+    error.error_type.as_deref() == Some("UNPROCESSABLE")
+        && error
+            .path
+            .as_deref()
+            .is_none_or(|path| path == ["enablePullRequestAutoMerge"])
+        && has_clean_status_message(error.message.trim())
+}
+
+fn has_clean_status_message(message: &str) -> bool {
+    const PREFIX: &str = "Pull request ";
+    const CLEAN_STATUS: &str = "Pull request is in clean status";
+
+    // GitHub can duplicate the leading "Pull request " in this error.
+    let (prefix, rest) = message.split_at_checked(PREFIX.len()).unwrap_or_default();
+    message.eq_ignore_ascii_case(CLEAN_STATUS)
+        || (prefix.eq_ignore_ascii_case(PREFIX) && rest.eq_ignore_ascii_case(CLEAN_STATUS))
+}

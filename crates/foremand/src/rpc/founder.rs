@@ -1,0 +1,828 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use foreman_contract::goal::{GoalInput, positive_under_roots};
+use foreman_git::RepoSlug;
+use foreman_ipc::{
+    BoxFuture as IpcBoxFuture, PeerAuthenticator, PeerCredentials, RpcAction, RpcConnection,
+    RpcHandler, serve_unix_rpc_with_authenticator,
+};
+use foreman_protocol::{
+    AuthorityAction, AuthorityDecisionKind, AuthorityReadinessParams, AuthorityReadinessProfile,
+    AuthorityReadinessResult, AuthorityRefusalEntry, AuthorityShowParams, ERR_SHUTTING_DOWN,
+    LaunchParams, LaunchQueueCancelParams, LaunchQueueParams, MAX_STOP_GRACE_MS, ParkArmedParams,
+    ReconcileParams, RegisterRepoParams, RepoScopeParams, ResumeParams, RpcError, RpcRequest,
+    SidecarHealthState, StatusParams, StopParams, VerifyParams, WireStopAction, parse_empty_params,
+    resolve_lane_selector,
+};
+use foreman_runtime::StopAction;
+use foreman_store::snapshots::{RepoSnapshot, StatusSnapshot};
+use foreman_store::{NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_state};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::events::{handle_events_subscribe_conn, parse_subscribe_params};
+use super::slots::{handle_governor_unary, handle_slot_acquire_conn, handle_slot_unary};
+use super::{
+    ipc_server_config, map_err, map_serve_result, parse, respond, to_rpc_json, unknown_op,
+    wait_for_shutdown,
+};
+use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_authority_show};
+use crate::core::{DaemonCore, LoadedRepoState};
+use crate::error::{
+    ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
+    ForemandResult,
+};
+use crate::lifecycle::{LaneLifecycle, ResumeLaneRequest};
+use crate::measure::dispatch_measure_unary;
+use crate::ops::dispatch_parity_unary;
+use crate::peer::{BoundUnixListener, FounderPeerPolicy, bind_founder_unix_listener};
+use crate::refine::dispatch_refine_unary;
+use crate::snapshot_builder::{ComputedRepoPlan, parse_goal_param};
+use crate::tracker_ops::dispatch_tracker_unary;
+
+struct FounderRpcHandler {
+    shutdown: watch::Receiver<bool>,
+    core: Arc<DaemonCore>,
+    founder_policy: FounderPeerPolicy,
+    boot_sync: Option<watch::Receiver<BTreeSet<String>>>,
+    lifecycle: Option<Arc<LaneLifecycle>>,
+}
+
+impl RpcHandler for FounderRpcHandler {
+    fn authorize_peer(&self, peer: PeerCredentials) -> Result<(), RpcError> {
+        if self.founder_policy.is_allowed(peer) {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                ERR_FORBIDDEN,
+                format!(
+                    "peer uid {} is not founder uid {}",
+                    peer.uid,
+                    self.founder_policy.expected_uid()
+                ),
+            ))
+        }
+    }
+
+    fn handle_request<'a>(
+        &'a self,
+        _peer: PeerCredentials,
+        mut req: RpcRequest,
+        conn: &'a mut RpcConnection,
+    ) -> IpcBoxFuture<'a, RpcAction> {
+        Box::pin(async move {
+            let params = req.params.take();
+            let op = req.op().unwrap_or("");
+            match op {
+                "events.subscribe" => {
+                    let params = match parse_subscribe_params(params) {
+                        Ok(params) => params,
+                        Err(err) => return respond(req.id, Err(err)),
+                    };
+                    handle_events_subscribe_conn(req.id, params, &self.core, None, conn).await;
+                    RpcAction::Close
+                }
+                "slot.acquire" => {
+                    handle_slot_acquire_conn(req.id, params, &self.core, conn, None).await
+                }
+                _ => {
+                    if matches!(
+                        op,
+                        "launch" | "launch.queue" | "bootstrap" | "bootstrap.startup"
+                    ) && let Err(err) = self.wait_for_boot_sync(&params).await
+                    {
+                        let err = if op == "bootstrap.startup" {
+                            startup_error("bootstrap", err)
+                        } else {
+                            err
+                        };
+                        return respond(req.id, Err(err));
+                    }
+                    respond(
+                        req.id,
+                        dispatch_unary(&self.core, self.lifecycle.as_ref(), op, params).await,
+                    )
+                }
+            }
+        })
+    }
+}
+
+impl FounderRpcHandler {
+    async fn wait_for_boot_sync(&self, params: &Value) -> Result<(), RpcError> {
+        let Some(pending) = &self.boot_sync else {
+            return Ok(());
+        };
+        if pending.borrow().is_empty() {
+            return Ok(());
+        }
+        let repo = params
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let ready = |repos: &BTreeSet<String>| match &repo {
+            Some(name) => !repos.contains(name),
+            None => repos.is_empty(),
+        };
+        if ready(&pending.borrow()) {
+            return Ok(());
+        }
+        let mut pending = pending.clone();
+        let synced = tokio::select! {
+            biased;
+            () = wait_for_shutdown(self.shutdown.clone()) => false,
+            result = pending.wait_for(ready) => result.is_ok(),
+        };
+        if *self.shutdown.borrow() {
+            return Err(RpcError::new(ERR_SHUTTING_DOWN, "daemon is shutting down"));
+        }
+        if !synced {
+            return Err(RpcError::new(
+                ERR_INTERNAL,
+                "startup sync ended before admission was ready",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Founder-only (`0600`) Unix-domain socket JSON-RPC server.
+pub struct RpcServer {
+    socket_path: PathBuf,
+    bound: BoundUnixListener,
+    core: Arc<DaemonCore>,
+    authenticator: Arc<dyn PeerAuthenticator>,
+    founder_policy: FounderPeerPolicy,
+    boot_sync: Option<watch::Receiver<BTreeSet<String>>>,
+    lifecycle: Option<Arc<LaneLifecycle>>,
+}
+
+impl RpcServer {
+    pub fn bind(
+        socket_path: impl Into<PathBuf>,
+        core: Arc<DaemonCore>,
+        authenticator: Arc<dyn PeerAuthenticator>,
+        founder_policy: FounderPeerPolicy,
+    ) -> ForemandResult<Self> {
+        let socket_path = socket_path.into();
+        let bound = bind_founder_unix_listener(&socket_path)?;
+        Ok(Self::from_bound(
+            socket_path,
+            bound,
+            core,
+            authenticator,
+            founder_policy,
+        ))
+    }
+
+    pub fn from_bound(
+        socket_path: impl Into<PathBuf>,
+        bound: BoundUnixListener,
+        core: Arc<DaemonCore>,
+        authenticator: Arc<dyn PeerAuthenticator>,
+        founder_policy: FounderPeerPolicy,
+    ) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            bound,
+            core,
+            authenticator,
+            founder_policy,
+            boot_sync: None,
+            lifecycle: None,
+        }
+    }
+
+    pub(crate) fn with_boot_sync(mut self, pending: watch::Receiver<BTreeSet<String>>) -> Self {
+        self.boot_sync = Some(pending);
+        self
+    }
+
+    pub fn with_lifecycle(mut self, lifecycle: Arc<LaneLifecycle>) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> io::Result<()> {
+        let (listener, _cleanup) = self.bound.into_parts();
+        let cfg = ipc_server_config(&self.core.config);
+        let handler = Arc::new(FounderRpcHandler {
+            core: self.core,
+            founder_policy: self.founder_policy,
+            boot_sync: self.boot_sync,
+            shutdown: shutdown.clone(),
+            lifecycle: self.lifecycle,
+        });
+        let res = serve_unix_rpc_with_authenticator(
+            listener,
+            cfg,
+            handler,
+            self.authenticator,
+            wait_for_shutdown(shutdown),
+        )
+        .await;
+        drop(_cleanup);
+        map_serve_result(res)
+    }
+}
+
+fn require_lifecycle<'a>(
+    lifecycle: Option<&'a Arc<LaneLifecycle>>,
+    op: &str,
+) -> Result<&'a Arc<LaneLifecycle>, RpcError> {
+    lifecycle
+        .ok_or_else(|| RpcError::new(ERR_NOT_IMPLEMENTED, format!("lifecycle op {op} not wired")))
+}
+
+async fn dispatch_unary(
+    core: &Arc<DaemonCore>,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match op {
+        "ping" => {
+            parse_empty_params(params, "ping")?;
+            Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "uptime_secs": core.uptime_secs(),
+            }))
+        }
+        "repo.register" => {
+            let saved = core
+                .register_repo(parse::<RegisterRepoParams>(params)?)
+                .await
+                .map_err(map_err)?;
+            Ok(json!({ "repo": saved }))
+        }
+        "bootstrap" => handle_bootstrap(core, parse(params)?)
+            .await
+            .map_err(map_err),
+        "bootstrap.startup" => {
+            let p = parse(params).map_err(|error| startup_error("bootstrap", error))?;
+            handle_bootstrap_startup(core, lifecycle, p).await
+        }
+        "status" => handle_status(core, parse(params)?).await.map_err(map_err),
+        "plan" => handle_plan(core, parse(params)?).await.map_err(map_err),
+        "reconcile" => handle_reconcile(core, lifecycle, parse(params)?)
+            .await
+            .map_err(map_err),
+        "notify" => {
+            let res = core.emit_notice(parse(params)?).await.map_err(map_err)?;
+            to_rpc_json(res).map_err(map_err)
+        }
+        "launch" => {
+            let lc = require_lifecycle(lifecycle, op)?;
+            let res = lc
+                .launch_batch(parse::<LaunchParams>(params)?)
+                .await
+                .map_err(map_err)?;
+            to_rpc_json(res).map_err(map_err)
+        }
+        "lane.park_armed" => {
+            let lc = require_lifecycle(lifecycle, op)?;
+            let p: ParkArmedParams = parse(params)?;
+            let sel = resolve_lane_selector(p.attempt_id, p.repo, p.issue)?;
+            let res = lc
+                .park_lane_armed(&sel, p.pr_number)
+                .await
+                .map_err(map_err)?;
+            to_rpc_json(res).map_err(map_err)
+        }
+        "resume" => handle_resume(require_lifecycle(lifecycle, op)?, parse(params)?).await,
+        "stop" => handle_stop(core, require_lifecycle(lifecycle, op)?, parse(params)?).await,
+        "verify" => {
+            let lc = require_lifecycle(lifecycle, op)?;
+            let p: VerifyParams = parse(params)?;
+            let res = lc.verify_repo(&p.repo, p.dry_run).await.map_err(map_err)?;
+            to_rpc_json(res).map_err(map_err)
+        }
+        _ => dispatch_by_namespace(core, lifecycle, op, params).await,
+    }
+}
+
+async fn dispatch_by_namespace(
+    core: &Arc<DaemonCore>,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let namespace = op.split_once('.').map_or(op, |(namespace, _)| namespace);
+    let response = match namespace {
+        "lint" | "authority" | "alert" | "founder_notice" | "founder_approval" | "capacity"
+        | "finding" | "notice" => dispatch_admin_unary(core, op, params).await,
+        "slot" => return handle_slot_unary(core, op, params, None).await,
+        "quota" | "route" => return handle_governor_unary(core, op, params).await,
+        "launch" => return handle_launch_queue(lifecycle, op, params).await,
+        "tracker" => dispatch_tracker_unary(core, lifecycle, op, params).await,
+        "refine" => dispatch_refine_unary(core, op, params).await,
+        "measure" => Box::pin(dispatch_measure_unary(core, op, params)).await,
+        "repo" | "activity" | "handover" | "recovery_prompt" | "project" => {
+            dispatch_parity_unary(core, op, params).await
+        }
+        _ => None,
+    };
+    response.unwrap_or_else(|| Err(unknown_op(op)))
+}
+
+async fn handle_launch_queue(
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match op {
+        "launch.queue" => {
+            let lc = require_lifecycle(lifecycle, op)?;
+            let result = lc
+                .queued_launches
+                .enqueue(lc, parse::<LaunchQueueParams>(params)?)
+                .await
+                .map_err(map_err)?;
+            to_rpc_json(result).map_err(map_err)
+        }
+        "launch.queue_cancel" => {
+            let lc = require_lifecycle(lifecycle, op)?;
+            let result = lc
+                .queued_launches
+                .cancel(parse::<LaunchQueueCancelParams>(params)?)
+                .await
+                .map_err(map_err)?;
+            to_rpc_json(result).map_err(map_err)
+        }
+        _ => Err(unknown_op(op)),
+    }
+}
+
+async fn handle_plan(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult<Value> {
+    let goal = parse_goal_param(p.goal.as_ref())?;
+    let c = core
+        .plan_repo(&p.repo, goal.as_ref(), p.today.as_deref())
+        .await?;
+    Ok(json!({
+        "repo": c.plan.repo,
+        "plan": c.plan,
+        "has_invalid": c.has_invalid,
+        "pr_attention": c.pr_attention,
+    }))
+}
+
+async fn handle_reconcile(
+    core: &DaemonCore,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    p: ReconcileParams,
+) -> ForemandResult<Value> {
+    let goal = parse_goal_param(p.goal.as_ref())?;
+    let res = if let Some(lc) = lifecycle {
+        core.reconcile_with_tracker(&p.repo, goal.as_ref(), || lc.tracked_attempt_ids())
+            .await?
+    } else {
+        core.reconcile(&p.repo, goal.as_ref()).await?
+    };
+    to_rpc_json(res)
+}
+
+async fn handle_resume(lifecycle: &Arc<LaneLifecycle>, p: ResumeParams) -> Result<Value, RpcError> {
+    let selector = resolve_lane_selector(p.attempt_id, p.repo, p.issue)?;
+    let goal = parse_goal_param(p.goal.as_ref()).map_err(map_err)?;
+    let res = lifecycle
+        .resume_lane(ResumeLaneRequest {
+            selector,
+            reason: p.reason,
+            command: p.command,
+            args: p.args,
+            env: p.env,
+            dry_run: p.dry_run,
+            goal,
+        })
+        .await
+        .map_err(map_err)?;
+    to_rpc_json(res).map_err(map_err)
+}
+
+async fn handle_stop(
+    core: &DaemonCore,
+    lifecycle: &LaneLifecycle,
+    p: StopParams,
+) -> Result<Value, RpcError> {
+    let sel = resolve_lane_selector(p.attempt_id, p.repo, p.issue)?;
+    if let Some(ms) = p.grace_ms
+        && ms > MAX_STOP_GRACE_MS
+    {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!("grace_ms must be <= {MAX_STOP_GRACE_MS}"),
+        ));
+    }
+    let grace = p
+        .grace_ms
+        .map(Duration::from_millis)
+        .unwrap_or(core.config.default_stop_grace);
+    let act = match p.action {
+        Some(WireStopAction::Term) => StopAction::Term,
+        Some(WireStopAction::Kill) => StopAction::Kill,
+        Some(WireStopAction::TermThenKill) | None => StopAction::TermThenKill { grace },
+    };
+    let res = lifecycle
+        .stop_lane(&sel, act, p.dry_run)
+        .await
+        .map_err(map_err)?;
+    to_rpc_json(res).map_err(map_err)
+}
+
+#[derive(Serialize)]
+struct RepoSummary<'a> {
+    repo: &'a str,
+    checkout_path: Option<&'a str>,
+    default_branch: &'a str,
+    default_sha: Option<&'a str>,
+    config_sha: Option<&'a str>,
+    last_sync_at: Option<i64>,
+}
+
+impl<'a> From<&'a RepoRecord> for RepoSummary<'a> {
+    fn from(record: &'a RepoRecord) -> Self {
+        Self {
+            repo: &record.repo,
+            checkout_path: record.checkout_path.as_deref(),
+            default_branch: &record.default_branch,
+            default_sha: record.default_sha.as_deref(),
+            config_sha: record.config_sha.as_deref(),
+            last_sync_at: record.last_sync_at,
+        }
+    }
+}
+
+struct BootstrapData {
+    repo: RepoRecord,
+    state: LoadedRepoState,
+    goal: Option<GoalInput>,
+    computed: ComputedRepoPlan,
+    notices: Vec<NoticeRecord>,
+    rate_limits: Vec<RateLimitRecord>,
+    scoped_descendants: BTreeSet<u64>,
+    event_cursor: i64,
+}
+
+async fn load_bootstrap(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult<BootstrapData> {
+    let slug = RepoSlug::parse(&p.repo)?.canonical();
+    let goal = parse_goal_param(p.goal.as_ref());
+    let under = goal
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|g| positive_under_roots(&g.goal.select))
+        .unwrap_or_default();
+    let RepoSnapshot {
+        repo: repo_rec,
+        plan,
+        pr_timestamps,
+        open_notices: notices,
+        rate_limits,
+        scoped_descendants,
+        event_cursor,
+    } = core
+        .store
+        .load_repo_snapshot_tx(slug.as_str(), under)
+        .await?;
+    let goal = goal?;
+    let pr_timestamps = core
+        .store
+        .observe_open_pulls_from_snapshot(
+            &repo_rec.repo,
+            &plan.pulls,
+            pr_timestamps,
+            core.clock.now_unix(),
+        )
+        .await?;
+    let state = core.prepare_repo_state(&repo_rec, plan, pr_timestamps);
+    let computed = state.plan(&repo_rec, goal.as_ref(), p.today.as_deref())?;
+    Ok(BootstrapData {
+        repo: repo_rec,
+        state,
+        goal,
+        computed,
+        notices,
+        rate_limits,
+        scoped_descendants,
+        event_cursor,
+    })
+}
+
+impl BootstrapData {
+    async fn bootstrap_payload(self, core: &DaemonCore, startup: bool) -> ForemandResult<Value> {
+        let mut lanes = self.state.lanes;
+        lanes.retain(|lane| is_active_lane_state(lane.state));
+        lanes.sort_unstable_by(|a, b| {
+            (&a.started_at, &a.attempt_id).cmp(&(&b.started_at, &b.attempt_id))
+        });
+        let open_pulls = self
+            .state
+            .pulls
+            .iter()
+            .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+            .count();
+        let (mut sidecars, broker_ping) = tokio::join!(
+            core.probe_sidecars(),
+            tokio::time::timeout(Duration::from_millis(250), core.broker.ping()),
+        );
+        let broker_health = match broker_ping {
+            Ok(Ok(_)) if startup => json!("available"),
+            Ok(Ok(info)) => json!({ "available": true, "info": info }),
+            Ok(Err(e)) => {
+                json!({ "available": false, "retryable": e.is_retryable(), "error": e.to_rpc_error().code })
+            }
+            Err(_) => json!({ "available": false, "retryable": true, "error": "timeout" }),
+        };
+        let mut payload = json!({
+            "repo": RepoSummary::from(&self.repo),
+            "status": {
+                "default_branch": self.repo.default_branch,
+                "default_sha": self.repo.default_sha,
+                "open_pulls": open_pulls,
+                "active_lanes": lanes.len(),
+                "open_notices": self.notices.len(),
+                "uptime_secs": core.uptime_secs(),
+                "webhook_stats": core.webhook_stats.snapshot(),
+            },
+            "plan": self.computed.plan,
+            "has_invalid": self.computed.has_invalid,
+            "pr_attention": self.computed.pr_attention,
+            "lanes": lanes,
+            "notices": self.notices,
+            "rate_limits": self.rate_limits,
+            "event_cursor": self.event_cursor,
+            "scoped_descendants": self.scoped_descendants,
+        });
+        if startup {
+            sidecars.retain(|probe| probe.state != SidecarHealthState::Reachable);
+            for section in ["scope", "goal"] {
+                if let Some(fields) = payload["plan"]
+                    .get_mut(section)
+                    .and_then(Value::as_object_mut)
+                {
+                    fields.remove("goal");
+                }
+            }
+        }
+        payload["sidecars"] = if startup && sidecars.is_empty() {
+            json!("reachable")
+        } else {
+            to_rpc_json(sidecars)?
+        };
+        payload["broker"] = broker_health;
+        Ok(payload)
+    }
+}
+
+async fn handle_bootstrap(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult<Value> {
+    load_bootstrap(core, p)
+        .await?
+        .bootstrap_payload(core, false)
+        .await
+}
+
+async fn handle_bootstrap_startup(
+    core: &DaemonCore,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    p: RepoScopeParams,
+) -> Result<Value, RpcError> {
+    let data = load_bootstrap(core, p)
+        .await
+        .map_err(|error| startup_error("bootstrap", map_err(error)))?;
+    let repo = &data.repo.repo;
+    let authority = handle_authority_show(
+        core,
+        AuthorityShowParams {
+            repo: Some(repo.clone()),
+            include_inactive: false,
+        },
+    )
+    .await
+    .map_err(|error| startup_error("authority.show", map_err(error)))?;
+    let subjects = data
+        .computed
+        .plan
+        .scope
+        .as_ref()
+        .map(|scope| scope.targets.clone())
+        .unwrap_or_default();
+    let readiness = handle_authority_readiness(
+        core,
+        AuthorityReadinessParams {
+            repo: repo.clone(),
+            profile: AuthorityReadinessProfile::Routine,
+            subjects,
+        },
+    )
+    .await
+    .map_err(|error| startup_error("authority.readiness", map_err(error)))?;
+    let rows = data
+        .state
+        .reconcile_rows(&data.repo, data.goal.as_ref(), &data.scoped_descendants)
+        .map_err(|error| startup_error("reconcile", map_err(error)))?;
+    let tracked = if let Some(lifecycle) = lifecycle {
+        lifecycle.tracked_attempt_ids().await
+    } else {
+        Default::default()
+    };
+    let mut actions = to_rpc_json(rows.result(repo, &data.notices, &tracked).actions)
+        .map_err(|error| startup_error("reconcile", map_err(error)))?;
+    if let Some(entries) = actions.as_array_mut() {
+        for action in entries {
+            if action["action"] == "review_notice"
+                && let Some(fields) = action.as_object_mut()
+            {
+                fields.remove("message");
+            }
+        }
+    }
+
+    let mut payload = data
+        .bootstrap_payload(core, true)
+        .await
+        .map_err(|error| startup_error("bootstrap", map_err(error)))?;
+    payload["authority"] = json!({
+        "revision": authority.revision,
+        "roles": authority.roles,
+        "grants": authority.grants,
+    });
+    payload["readiness"] = startup_readiness(readiness);
+    payload["actions"] = actions;
+    Ok(payload)
+}
+
+#[derive(Serialize)]
+struct UncoveredAuthority {
+    action: AuthorityAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<u64>,
+    reasons: Vec<AuthorityRefusalEntry>,
+}
+
+fn startup_readiness(readiness: AuthorityReadinessResult) -> Value {
+    let mut covering_grants = BTreeSet::new();
+    let mut uncovered = Vec::new();
+    for row in readiness.coverage {
+        match row.decision {
+            AuthorityDecisionKind::Allow => covering_grants.extend(row.grant_id),
+            AuthorityDecisionKind::Refuse => uncovered.push(UncoveredAuthority {
+                action: row.action,
+                subject: row.subject,
+                reasons: row.reasons,
+            }),
+        }
+    }
+    json!({
+        "profile": readiness.profile,
+        "policy_revision": readiness.policy_revision,
+        "ready": readiness.ready,
+        "covering_grants": covering_grants,
+        "uncovered": uncovered,
+    })
+}
+
+fn startup_error(part: &str, mut error: RpcError) -> RpcError {
+    error.message = format!("{part}: {}", error.message);
+    error
+}
+
+async fn handle_status(core: &DaemonCore, p: StatusParams) -> ForemandResult<Value> {
+    const RECENT_LAUNCH_FAILURES_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+    let filter = p
+        .repo
+        .as_deref()
+        .map(|raw| Ok::<_, ForemandError>(RepoSlug::parse(raw)?.canonical().as_str().to_owned()))
+        .transpose()?;
+    let StatusSnapshot {
+        repos,
+        mut active_lanes,
+        open_notices,
+        event_cursor,
+    } = core.store.load_status_snapshot(filter.as_deref()).await?;
+    let governor = core.governor.status_view_with_lanes(&active_lanes).await?;
+    let now = core.clock.now_unix();
+    let recent_launch_failures = core
+        .store
+        .recent_launch_failures(
+            filter.as_deref(),
+            now.saturating_sub(RECENT_LAUNCH_FAILURES_WINDOW_SECS),
+            now,
+        )
+        .await?;
+    if let Some(repo) = filter.as_deref() {
+        active_lanes.retain(|lane| lane.repo == repo);
+    }
+    let mut status = json!({
+        "repos": repos.iter().map(RepoSummary::from).collect::<Vec<_>>(),
+        "lanes": active_lanes,
+        "open_notices": open_notices,
+        "sidecars": core.probe_sidecars().await,
+        "governor": governor,
+        "recent_launch_failures": recent_launch_failures,
+        "event_cursor": event_cursor,
+        "webhook_stats": core.webhook_stats.snapshot(),
+        "uptime_secs": core.uptime_secs(),
+        "seatbelt_write_fence": core.config.seatbelt_write_fence,
+        "mirrors_dir": core.config.mirrors_root,
+        "bases_dir": core.config.bases_root,
+        "workspaces_dir": core.config.workspaces_root,
+        "trash_dir": core.config.trash_root,
+        "lane_users": core.config.lane_identity.restricted_users(),
+        "lane_path": core.config.default_lane_env.get("PATH"),
+        "harness_commands": core.config.harness_commands,
+        "lane_socket_path": core.config.lane_socket_path,
+        "webhook_bind_addr": core.config.webhook.bind_addr.to_string(),
+        "webhook_configured": core.config.webhook.secret.is_some(),
+        "github_sync_configured": core.github_sync_configured(),
+    });
+    if let Some(dir) = &core.config.caches_root {
+        status["caches_dir"] = json!(dir);
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use foreman_contract::schema::validate_command_result;
+    use foreman_protocol::PressureLevel;
+    use foreman_runtime::StaticPressureProbe;
+    use foreman_store::test_support::TempStore;
+    use foreman_test_support::FixedClock;
+
+    use super::*;
+    use crate::{DaemonConfig, InMemoryBrokerClient, SidecarEndpoints};
+
+    #[tokio::test]
+    async fn founder_status_reports_caches_dir_only_when_configured() {
+        let store = TempStore::open().unwrap();
+        let root = store.path().parent().unwrap();
+        let mut cfg = DaemonConfig::in_dir(root);
+        cfg.lane_socket_path = Some(root.join("foremand-lane.sock"));
+        let sidecars = SidecarEndpoints {
+            broker: root.join("broker.sock"),
+            relay: root.join("relay.sock"),
+            reviewer: root.join("reviewer.sock"),
+            qa_lane: root.join("qa-lane.sock"),
+            qa_founder: root.join("qa-founder.sock"),
+            diag: root.join("diag.sock"),
+        };
+        let clock = FixedClock::arc(1_700_000_000);
+        let broker = Arc::new(InMemoryBrokerClient::with_clock(clock.clone()));
+        for caches_root in [Some(root.join("caches")), None] {
+            let expected = caches_root.as_ref().map(|dir| json!(dir));
+            cfg.caches_root = caches_root;
+            let core = DaemonCore::new(
+                cfg.clone(),
+                store.store().clone(),
+                broker.clone(),
+                clock.clone(),
+                sidecars.clone(),
+            )
+            .unwrap()
+            .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+                PressureLevel::Normal,
+            )));
+            let status = handle_status(&core, StatusParams::default()).await.unwrap();
+            assert_eq!(status.get("caches_dir"), expected.as_ref());
+            validate_command_result("v2-status", &status).unwrap();
+        }
+    }
+
+    #[test]
+    fn repo_summary_preserves_metadata_without_config_or_sync_internals() {
+        let record = RepoRecord {
+            repo: "acme/app".into(),
+            checkout_path: Some("/tmp/app".into()),
+            default_branch: "trunk".into(),
+            default_sha: Some("abc1234".into()),
+            config_yaml: Some("contract: 2".into()),
+            config_sha: Some("def5678".into()),
+            release_source_json: Some("{}".into()),
+            etag_issues: Some("issues".into()),
+            etag_pulls: Some("pulls".into()),
+            last_sync_at: Some(123),
+        };
+        assert_eq!(
+            json!(RepoSummary::from(&record)),
+            json!({
+                "repo": "acme/app",
+                "checkout_path": "/tmp/app",
+                "default_branch": "trunk",
+                "default_sha": "abc1234",
+                "config_sha": "def5678",
+                "last_sync_at": 123,
+            })
+        );
+    }
+}

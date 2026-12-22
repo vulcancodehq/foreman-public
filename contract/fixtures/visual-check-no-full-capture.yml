@@ -1,0 +1,28 @@
+description: A scenario check with only regional screenshots cannot certify coverage.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios:
+      - path: qa/scenarios/home.json
+        text: '{"recipe":{"reference":"qa/browser#home"}}'
+        reference: null
+    recipes:
+      qa/browser: [home]
+    fullViewportChecks:
+      qa/browser: []
+expect:
+  - rule: visual-check-no-full-capture
+    subject: repo

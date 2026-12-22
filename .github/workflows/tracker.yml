@@ -1,0 +1,104 @@
+name: Tracker
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+# Lint's snapshot reads the default branch's check rollup, including each
+# check suite's workflow run, so the token also needs actions, checks and
+# statuses read access.
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+concurrency:
+  group: tracker
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    if: ${{ github.repository == 'vulcancodehq/foreman' }}
+    name: Tracker lint
+    # The org variable CI_RUNS_ON routes this job to the llm-box runners;
+    # clearing it falls back to hosted runners (docs/development.md).
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build foreman and foremand
+        run: cargo build --locked -p foreman-cli -p foremand
+      - name: Lint tracker
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d /tmp/tracker-lint.XXXXXX)
+          sock="$tmp/control/foremand.sock"
+          db="$tmp/control/state.db"
+          log="$tmp/foremand.log"
+          pid=""
+          cleanup() {
+            if [ -n "$pid" ]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          wait_ready() {
+            for _ in $(seq 1 240); do
+              if target/debug/foreman --socket "$sock" ping >/dev/null 2>&1; then
+                return 0
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then
+                cat "$log" >&2 || true
+                echo "foremand exited before becoming ready" >&2
+                return 1
+              fi
+              sleep 0.5
+            done
+            cat "$log" >&2 || true
+            echo "Timed out waiting for foremand" >&2
+            return 1
+          }
+          daemon_args=(
+            --socket "$sock"
+            --db "$db"
+            --mirrors-root "$tmp/git"
+            --bases-root "$tmp/git"
+            --workspaces-root "$tmp/workspaces"
+            --trash-root "$tmp/trash"
+          )
+          target/debug/foremand "${daemon_args[@]}" >"$log" 2>&1 &
+          pid=$!
+          wait_ready
+          target/debug/foreman --socket "$sock" register "$GITHUB_REPOSITORY"
+          kill "$pid"
+          wait "$pid" || true
+          pid=""
+          target/debug/foremand "${daemon_args[@]}" --github-token-env GH_TOKEN >"$log" 2>&1 &
+          pid=$!
+          wait_ready
+          if grep -q "initial startup delta sync failed" "$log"; then
+            cat "$log" >&2
+            exit 2
+          fi
+          target/debug/foreman --socket "$sock" lint "$GITHUB_REPOSITORY"

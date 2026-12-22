@@ -1,0 +1,9 @@
+{
+  "name": "pair",
+  "description": "Issue implementation and independent PR review workflows for Claude Code.",
+  "author": {
+    "name": "Vulcancode"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/vulcancodehq/agent-plugins"
+}

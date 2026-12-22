@@ -1,0 +1,22 @@
+description: visual-affects-orphan.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+    shared_paths:
+      - paths: [shared/**]
+        affects: [qa/other#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+expect:
+  - rule: visual-affects-orphan
+    subject: repo

@@ -1,0 +1,3 @@
+## Adopt
+
+For `adopt`, use the returned `command` instead of requesting a brief or draft. Check `foreman authority check <repo> --action design-adoption --subject <product> --json`, then run the adoption dry run and live command with `--action design-adoption` on allow. Use `--founder` only for an interactive founder decision in this session under [Decided founder step](durable-writes-decided-founder-step.md#decided-founder-step). Under AFK use a covering grant. Without coverage or that session decision, leave the design untouched and follow the [founder-call path](durable-writes-escalation.md#escalation). Add the attempted issue to `--tried` and any successful live adoption write to `--written` before returning to `--next`.

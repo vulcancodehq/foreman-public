@@ -1,0 +1,138 @@
+description: The foreman block, decisions, and pull-request rules.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  serial_resources:
+    - { name: migrations, paths: ["migrations/*.sql"] }
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 30
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Foreman
+        not_before: 2026-10-01 (no fence)
+    - number: 31
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Foreman
+        ```yaml
+        not_before: [unclosed
+        ```
+    - number: 32
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Foreman
+        ```yaml
+        not_before: next week
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: []
+        ```
+    - number: 33
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [src/a.ts]
+          resources: [migrations, lockfile]
+        ```
+    - number: 34
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Decision needed
+        Which option?
+    - number: 35
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ### Decision needed, 2026-09-20
+        Which option?
+        ### Decision, 2026-09-22: option 2
+        Option 2.
+    - number: 36
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ### Decision, 2026-09-22 (coordinator): use option 2
+        Option 2.
+  pullRequests:
+    - { number: 40, headRefName: feat/34-thing, closingIssues: [] }
+    - {
+        number: 41,
+        headRefName: feat/35-thing,
+        closingIssues: [35],
+        files: [changes/35-thing.md],
+      }
+expect:
+  - { rule: foreman-block-invalid, subject: "#30" }
+  - { rule: foreman-block-invalid, subject: "#31" }
+  - { rule: foreman-block-invalid, subject: "#32" }
+  - { rule: foreman-block-invalid, subject: "#33" }
+  - { rule: decision-ungated, subject: "#34" }
+  - { rule: decision-heading-format, subject: "#34" }
+  - { rule: decision-unidentified, subject: "#35" }
+  - { rule: decision-heading-format, subject: "#35" }
+  - { rule: pr-unlinked, subject: "PR #40" }

@@ -1,0 +1,117 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/foreman-protocol",
+    "crates/foreman-host-config",
+    "crates/foreman-harness",
+    "crates/foreman-ipc",
+    "crates/foreman-contract",
+    "crates/foreman-store",
+    "crates/foreman-github",
+    "crates/foreman-git",
+    "crates/foreman-runtime",
+    "crates/foreman-qa",
+    "crates/foreman-brokerd",
+    "crates/foreman-relayd",
+    "crates/foreman-reviewerd",
+    "crates/foreman-qad",
+    "crates/foreman-diagd",
+    "crates/foremand",
+    "crates/foreman-cli",
+    "crates/foreman-roles-helper",
+    "crates/pair-cli",
+    "crates/foreman-e2e",
+    "crates/foreman-bench",
+    "crates/foreman-test-support",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.317.2"
+license = "UNLICENSED"
+publish = false
+rust-version = "1.100"
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
+unused_dependencies = "deny"
+
+[workspace.dependencies]
+foreman-protocol = { path = "crates/foreman-protocol" }
+foreman-host-config = { path = "crates/foreman-host-config" }
+foreman-harness = { path = "crates/foreman-harness" }
+foreman-ipc = { path = "crates/foreman-ipc" }
+foreman-contract = { path = "crates/foreman-contract" }
+foreman-store = { path = "crates/foreman-store" }
+foreman-github = { path = "crates/foreman-github" }
+foreman-git = { path = "crates/foreman-git" }
+foreman-runtime = { path = "crates/foreman-runtime" }
+foreman-qa = { path = "crates/foreman-qa" }
+foreman-test-support = { path = "crates/foreman-test-support" }
+
+tokio = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+plist = { version = "1", default-features = false }
+thiserror = "2"
+strum = { version = "0.28", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+hmac = "0.12"
+sha2 = "0.10"
+ring = "0.17"
+subtle = "2"
+base64 = "0.22"
+data-encoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+jsonwebtoken = "9"
+zeroize = { version = "1", features = ["derive"] }
+secrecy = { version = "0.10", features = ["serde"] }
+rand = "0.9"
+fastrand = "2"
+
+rusqlite = { version = "0.43", features = ["bundled"] }
+jsonschema = { version = "0.65", default-features = false }
+regex = "1"
+memchr = "2"
+apollo-parser = "0.8"
+globset = "0.4"
+hashlink = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["std", "now", "serde"] }
+clap = { version = "4", features = ["derive"] }
+
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "gzip", "json", "stream"] }
+http = "1"
+httpdate = "1"
+percent-encoding = "2"
+url = "2"
+axum = "0.8"
+
+libc = "0.2"
+nix = { version = "0.32", features = ["user", "socket", "mman", "signal", "process", "fs", "dir"] }
+png = "0.18"
+rayon = "1"
+
+tempfile = "3"
+wiremock = "0.6"
+
+# `profile.test` inherits both settings.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "symbols"

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "public": {
+    "ticket": "synthetic-ticket",
+    "claim": "synthetic-claim",
+    "workload": "search",
+    "input_class": "broad",
+    "parameter_set": {
+      "id": "synthetic-parameters",
+      "version": 1
+    },
+    "unit": "ms",
+    "run_conditions": {
+      "load": "normal",
+      "environment": "isolated"
+    },
+    "attempts": [
+      {
+        "n": 1,
+        "warmup": false,
+        "outcome": "ok",
+        "elapsed_ms": 12
+      }
+    ]
+  },
+  "private": {
+    "capture_output": "synthetic workload",
+    "parameters": {}
+  }
+}

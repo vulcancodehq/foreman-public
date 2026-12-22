@@ -1,0 +1,387 @@
+use foreman_contract::body::{
+    AbsentSection, ForemanBlockRead, list_items, outside_fences, read_foreman_block, section,
+};
+use foreman_contract::config::{MergeMethod, parse_config};
+use foreman_contract::evidence::EvidenceRepeat;
+use foreman_protocol::{LaneState, MergeableLocal};
+use foreman_store::{IssueRecord, LaneRecord, PullRecord};
+use tracing::{debug, info, warn};
+
+use super::TrackerStateEngine;
+use super::verification::verification_blocks_parking;
+use crate::core::{DaemonCore, LoadedRepoState};
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{DisarmState, GitHubGateway, LivePull};
+use crate::ingress::visual_qa::acceptance_arming_blocked;
+use crate::ingress::{MergePlanIssue, MergePlanRequest, is_zero_sha, sync_sha};
+use crate::measure::{declaration_identity, spec_digest};
+use crate::tracker_body::branch_issue;
+use crate::tracker_ops::{ArmingGates, ArmingMode, AutoMerge, apply_live_pull, change_auto_merge};
+
+struct ApprovalPlan {
+    lane: LaneRecord,
+    method: MergeMethod,
+    pull: PullRecord,
+    read_at: i64,
+    request: MergePlanRequest,
+}
+
+impl TrackerStateEngine<'_> {
+    pub(in crate::ingress) async fn maybe_auto_arm_and_park(
+        &self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+    ) {
+        if let Err(error) = self.auto_arm_and_park_for_pr(repo, pr, head_sha).await {
+            warn!(repo, pr, head_sha, %error, "post-approval arming failed");
+        }
+    }
+
+    async fn auto_arm_and_park_for_pr(
+        &self,
+        name: &str,
+        pr: u64,
+        expected_head: &str,
+    ) -> ForemandResult<()> {
+        let core = &self.ctx.core;
+        if core.tracker_write().is_none() {
+            return Ok(());
+        }
+        let github = GitHubGateway::for_repo(core, name)?;
+        let lock = core.pr_lock(name, pr);
+        let guard = lock.lock().await;
+        let Some(ApprovalPlan {
+            lane,
+            method,
+            mut pull,
+            read_at,
+            request,
+        }) = Box::pin(self.approval_plan(&github, name, pr, expected_head)).await?
+        else {
+            return Ok(());
+        };
+        let base_ref_name = request.base_ref_name.clone();
+        let decision = self.ctx.merge_planner.evaluate(request).await?;
+        if !decision.authorizes(name, pr, expected_head) {
+            info!(repo = name, pr, reasons = ?decision.reasons, "merge plan did not authorize post-approval arming");
+            return Ok(());
+        }
+        let stop = self
+            .ctx
+            .lifecycle
+            .park_lane_armed_auto(&lane, pr, async || {
+                arm_or_confirm(core, &mut pull, read_at, &base_ref_name, method).await
+            })
+            .await?;
+        drop(guard);
+        if let Some(process) = stop {
+            self.ctx
+                .lifecycle
+                .stop_auto_parked_generation(&lane, process)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn approval_plan(
+        &self,
+        github: &GitHubGateway<'_>,
+        name: &str,
+        pr: u64,
+        expected_head: &str,
+    ) -> ForemandResult<Option<ApprovalPlan>> {
+        let core = &self.ctx.core;
+        let Some(repo) = core.store.get_repo(name).await? else {
+            return Ok(None);
+        };
+        let Some(config_yaml) = &repo.config_yaml else {
+            return Ok(None);
+        };
+        let cfg =
+            parse_config(config_yaml).map_err(|error| ForemandError::Plan(error.to_string()))?;
+        if !cfg.merge.auto {
+            return Ok(None);
+        }
+        let state = core.load_repo_state(&repo, false).await?;
+        let Some(mut pull) = approval_candidate(&state, pr, expected_head)
+            .filter(|pull| !verification_blocks_parking(pull, &cfg.merge.required_checks))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+
+        let Some((live, disarm)) = refresh_approval_pull(core, github, &mut pull).await? else {
+            return Ok(None);
+        };
+        let gates = ArmingGates::new(&repo, &state, Some(&cfg));
+        let plan = match gates
+            .authorize(
+                core,
+                &pull,
+                live.body.as_deref(),
+                ArmingMode::AfterReview(&disarm),
+            )
+            .await?
+        {
+            Ok(plan) => plan,
+            Err(gate) => {
+                info!(
+                    repo = name,
+                    pr,
+                    reason = gate.reason,
+                    "post-approval arming skipped"
+                );
+                return Ok(None);
+            }
+        };
+        let issues = plan
+            .closing
+            .iter()
+            .filter_map(|&number| merge_plan_issue(number, gates.issue(number)))
+            .collect();
+        let request = MergePlanRequest {
+            repo: repo.repo.clone(),
+            pr: pull.number,
+            head_sha: merge_plan_sha(&pull.head_sha, "merge plan head")?,
+            base_sha: merge_plan_sha(&pull.base_sha, "merge plan base")?,
+            base_ref_name: live
+                .base_ref_name
+                .or_else(|| self.base_ref(&repo.repo, pull.number))
+                .unwrap_or_else(|| repo.default_branch.clone()),
+            default_branch: repo.default_branch.clone(),
+            declaration_identity: declaration_identity(config_yaml),
+            issues,
+            evidence_repeat: EvidenceRepeat::from_config(&cfg),
+        };
+        if acceptance_arming_blocked(self.ctx, github, &request, &cfg).await? {
+            return Ok(None);
+        }
+        Ok(Some(ApprovalPlan {
+            lane: plan.lane.clone(),
+            method: plan.method,
+            pull,
+            read_at: live.updated_at,
+            request,
+        }))
+    }
+}
+
+async fn refresh_approval_pull(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    pull: &mut PullRecord,
+) -> ForemandResult<Option<(LivePull, DisarmState)>> {
+    let (live, disarm) = github.arming_pull(pull.number).await?;
+    if !is_current_open_pull(&live, &pull.head_sha) || live.closing_issues_truncated {
+        debug!(
+            repo = pull.repo,
+            pr = pull.number,
+            "post-approval arming skipped for stale, closed, or incompletely read PR"
+        );
+        return Ok(None);
+    }
+    core.confirm_head(pull, &live.head_sha, live.updated_at);
+    apply_live_pull(pull, &live);
+    Ok(Some((live, disarm)))
+}
+
+fn approval_candidate<'a>(
+    state: &'a LoadedRepoState,
+    pr: u64,
+    head: &str,
+) -> Option<&'a PullRecord> {
+    let pull = state.pulls.iter().find(|pull| {
+        pull.number == pr && pull.state == "open" && pull.head_sha.eq_ignore_ascii_case(head)
+    })?;
+    let branch = pull
+        .closing_issues
+        .is_empty()
+        .then(|| branch_issue(&pull.branch))
+        .flatten();
+    state
+        .lanes
+        .iter()
+        .any(|lane| {
+            matches!(lane.state, LaneState::Running | LaneState::Resuming)
+                && lane.pr_number.is_none_or(|number| number == pr)
+                && (lane.pr_number == Some(pr)
+                    || pull.closing_issues.contains(&lane.issue)
+                    || branch == Some(lane.issue))
+        })
+        .then_some(pull)
+}
+
+fn is_current_open_pull(live: &LivePull, head: &str) -> bool {
+    live.state == "open" && live.head_sha.eq_ignore_ascii_case(head)
+}
+
+fn merge_plan_sha(sha: &str, field: &'static str) -> ForemandResult<String> {
+    let sha = sync_sha(sha, field)?;
+    if is_zero_sha(&sha) {
+        return Err(ForemandError::Plan(format!("missing {field} SHA")));
+    }
+    Ok(sha)
+}
+
+fn merge_plan_issue(number: u64, issue: Option<&IssueRecord>) -> Option<MergePlanIssue> {
+    let body = issue.map_or("", |issue| issue.body.as_str());
+    let has_bullet = section(body, "Choices made").is_some_and(|choices| {
+        list_items(&outside_fences(&choices.content))
+            .iter()
+            .any(|item| {
+                item.trim_start()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(_, text)| {
+                        text.trim_start()
+                            .starts_with("Evidence plan (performance):")
+                    })
+            })
+    });
+    let (block_digest, block_unreadable) = match read_foreman_block(body) {
+        ForemanBlockRead::Valid { fence, block } => {
+            let has_obligations = block
+                .lane
+                .and_then(|lane| lane.performance)
+                .is_some_and(|obligations| !obligations.is_empty());
+            if !has_bullet && !has_obligations {
+                return None;
+            }
+            (has_obligations.then(|| spec_digest(&fence)), false)
+        }
+        ForemanBlockRead::Absent {
+            section: AbsentSection::Missing,
+        } if issue.is_some() => {
+            if !has_bullet {
+                return None;
+            }
+            (None, false)
+        }
+        ForemanBlockRead::Absent { .. } | ForemanBlockRead::Invalid { .. } => (None, true),
+    };
+    Some(MergePlanIssue {
+        number,
+        has_bullet,
+        block_unreadable,
+        block_digest,
+    })
+}
+
+async fn arm_or_confirm(
+    core: &DaemonCore,
+    pull: &mut PullRecord,
+    read_at: i64,
+    base_ref_name: &str,
+    method: MergeMethod,
+) -> ForemandResult<()> {
+    let refused = if pull.auto_merge {
+        None
+    } else {
+        match change_auto_merge(core, pull, read_at, AutoMerge::Enable(method)).await? {
+            Ok(_) => return Ok(()),
+            Err(error) => Some(error),
+        }
+    };
+    let live = GitHubGateway::for_repo(core, &pull.repo)?
+        .live_pull(pull.number)
+        .await?;
+    if !is_current_open_pull(&live, &pull.head_sha)
+        || !live.auto_merge
+        || live.draft
+        || live.mergeable == MergeableLocal::Conflicting
+        || live.closing_issues_truncated
+        || live.closing_issues.len() != pull.closing_issues.len()
+        || !live
+            .closing_issues
+            .iter()
+            .all(|issue| pull.closing_issues.contains(issue))
+        || live
+            .base_sha
+            .as_ref()
+            .is_some_and(|sha| !sha.eq_ignore_ascii_case(&pull.base_sha))
+        || live
+            .base_ref_name
+            .as_deref()
+            .is_some_and(|branch| branch != base_ref_name)
+    {
+        return Err(refused.unwrap_or_else(|| {
+            ForemandError::Plan("auto-merge is no longer armed on the evaluated PR revision".into())
+        }));
+    }
+    apply_live_pull(pull, &live);
+    core.store.upsert_pull(pull.clone()).await?;
+    core.confirm_head(pull, &live.head_sha, live.updated_at);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use foreman_store::RepoRecord;
+    use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
+    use foreman_test_support::AtomicClock;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::test_support::{MockPull, MockTrackerClient, TEST_BASE_UNIX, test_daemon_config};
+    use crate::{ForemandBuilder, InMemoryBrokerClient};
+
+    #[tokio::test]
+    async fn post_approval_plan_requires_live_evidence_to_pass() {
+        let tmp = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(1));
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_clock(AtomicClock::arc(TEST_BASE_UNIX))
+            .with_tracker_write(writer.clone())
+            .start()
+            .await
+            .unwrap();
+        let core = daemon.core();
+        let repo = "acme/app";
+        let head = "b".repeat(40);
+        let base = "a".repeat(40);
+        core.store.upsert_repo(RepoRecord {
+            config_yaml: Some("contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\npair:\n  evidence_repeat: once-per-pr\n".into()),
+            ..make_repo(repo)
+        }).await.unwrap();
+        core.store
+            .upsert_issue(make_issue(repo, 42, "open"))
+            .await
+            .unwrap();
+        core.store
+            .insert_lane(LaneRecord {
+                state: LaneState::Running,
+                pr_number: Some(7),
+                ..starting_lane("attempt-42", repo, 42, 1)
+            })
+            .await
+            .unwrap();
+        let pull = PullRecord {
+            closing_issues: vec![42],
+            ..make_pull(repo, 7, &head, &base)
+        };
+        let branch = pull.branch.clone();
+        core.store.upsert_pull(pull).await.unwrap();
+        let engine = daemon.sync_context().unwrap().tracker();
+        let github = GitHubGateway::for_repo(core, repo).unwrap();
+        let failure = format!("## Checks\nEvidence result: fail {base} cargo test red");
+        let passed = format!("{failure}\nEvidence result: pass {head} cargo test red");
+
+        for (body, allowed) in [(failure, false), (passed, true)] {
+            let mut live = MockPull::open(&branch, &head, vec![42]);
+            live.node["body"] = json!(body);
+            writer.seed_pull(repo, 7, live);
+            let plan = engine.approval_plan(&github, repo, 7, &head).await.unwrap();
+            assert_eq!(plan.is_some(), allowed, "{body}");
+            if let Some(plan) = plan {
+                let request = serde_json::to_value(plan.request).unwrap();
+                assert_eq!(request["evidence_repeat"], "once-per-pr");
+                assert!(request.get("pr_body").is_none());
+            }
+        }
+        daemon.shutdown().await.unwrap();
+    }
+}

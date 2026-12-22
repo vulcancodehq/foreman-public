@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template LaunchAgent for foremand. launchd does not expand '~'.
+  Render an installed copy with resolved absolute paths and 0700 log directory via:
+    foremand render-launchagent --home "$HOME" --create-log-dir > "$HOME/Library/LaunchAgents/com.vulcancodehq.foreman.foremand.plist"
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.vulcancodehq.foreman.foremand</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/foremand</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/REPLACE_WITH_USER/Library/Logs/foreman/foremand.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/REPLACE_WITH_USER/Library/Logs/foreman/foremand.err.log</string>
+</dict>
+</plist>

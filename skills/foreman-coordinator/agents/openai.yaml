@@ -1,0 +1,5 @@
+interface:
+  display_name: Foreman coordinator
+  short_description: Interactively supervise Foreman lanes with the founder
+policy:
+  allow_implicit_invocation: false

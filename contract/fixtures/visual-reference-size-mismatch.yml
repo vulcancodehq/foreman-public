@@ -1,0 +1,31 @@
+description: visual-reference-size-mismatch.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios:
+      - path: qa/scenarios/home.json
+        text: '{"recipe":{"reference":"qa/browser#home"},"viewport":{"width":100,"height":50,"scale":2}}'
+        reference:
+          path: qa/scenarios/home.png
+          digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          image: { width: 100, height: 50 }
+    recipes:
+      qa/browser: [home]
+    fullViewportChecks:
+      qa/browser: [home]
+expect:
+  - rule: visual-reference-size-mismatch
+    subject: repo

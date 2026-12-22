@@ -1,0 +1,107 @@
+description: Completed non-Epic parents need a label that says why they remain open.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 2
+      type: Feature
+      labels: [area: app]
+      subIssues: [90]
+      body: "## Goal\nThe work is delivered."
+    - number: 3
+      type: Feature
+      labels: [area: app, priority: p2, needs: human]
+      subIssues: [91]
+      body: &human |
+        ## Goal
+        Complete the live check.
+        ## Done when
+        - [ ] A person confirms the result.
+    - number: 4
+      type: Feature
+      labels: [area: app, priority: p2, spec: draft, needs: decision]
+      subIssues: [92]
+      body: &decision |
+        ## Goal
+        Resolve the remaining question.
+        ## Done when
+        - [ ] The choice is recorded.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        Awaiting the decision.
+        ### Decision needed, 2026-09-27
+        Which option?
+    - number: 5
+      type: Feature
+      labels: [area: app, priority: p2, spec: draft, foreman: hold]
+      subIssues: [93]
+      body: &agent |
+        ## Goal
+        Complete the remaining work.
+        ## Done when
+        - [ ] The result is verified.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        None.
+    - number: 6
+      type: Feature
+      labels: [area: app]
+      subIssues: [7]
+      body: "## Goal\nThe child is still open."
+    - number: 7
+      labels: [area: app, priority: p2, spec: draft]
+      parent: 6
+      body: *agent
+    - number: 8
+      type: Feature
+      labels: [area: app, priority: p2, spec: draft]
+      subIssues: [94]
+      body: |
+        ## Goal
+        Complete the remaining work.
+        ## Done when
+        - [ ] The result is verified.
+        ## Out of scope
+        Other changes.
+        ## Choices made
+        None.
+        ## Foreman
+        ```yaml
+        not_before: 2026-10-01
+        ```
+    - number: 9
+      type: Feature
+      labels: [area: app, priority: p2, spec: draft, needs: approval]
+      subIssues: [95]
+      body: *agent
+    - number: 10
+      type: null
+      labels: [area: app, priority: p2, spec: draft]
+      subIssues: [96]
+      body: *agent
+expect:
+  - { rule: parent-not-epic, subject: "#2" }
+  - { rule: parent-complete-ungated, subject: "#2" }
+  - { rule: priority-missing, subject: "#2" }
+  - { rule: spec-state-missing, subject: "#2" }
+  - { rule: section-missing, subject: "#2" }
+  - { rule: section-missing, subject: "#2" }
+  - { rule: section-missing, subject: "#2" }
+  - { rule: parent-not-epic, subject: "#3" }
+  - { rule: parent-not-epic, subject: "#4" }
+  - { rule: parent-not-epic, subject: "#5" }
+  - { rule: parent-not-epic, subject: "#6" }
+  - { rule: parent-not-epic, subject: "#8" }
+  - { rule: parent-complete-ungated, subject: "#8" }
+  - { rule: parent-not-epic, subject: "#9" }
+  - { rule: parent-complete-ungated, subject: "#9" }
+  - { rule: type-missing, subject: "#10" }
+  - { rule: parent-complete-ungated, subject: "#10" }

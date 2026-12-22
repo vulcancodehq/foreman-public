@@ -1,0 +1,100 @@
+description: Hierarchy and dependency rules.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 2
+      type: Epic
+      labels: [area: app]
+      body: "## Goal\ng"
+    - number: 3
+      type: Epic
+      labels: [area: app]
+      subIssues: [{ number: 90, state: CLOSED }]
+      body: "## Goal\ng"
+    - number: 4
+      type: Feature
+      labels: [area: app]
+      subIssues: [5]
+      body: "## Goal\ng"
+    - number: 5
+      parent: 4
+      blockedBy: [6]
+      labels: [area: app, priority: p2, spec: draft]
+      body: &complete |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+    - number: 6
+      blockedBy: [7]
+      labels: [area: app, priority: p2, spec: draft]
+      body: *complete
+    - number: 7
+      blockedBy: [5]
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Depends on
+        #5 and #8. Related to #4.
+
+        ### 2026-09-26 update
+        #99 is blocked by this issue.
+    - number: 8
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        This depends on #6, and is blocked by #2 and #3.
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+    - number: 9
+      blockedBy: [{ number: 10, state: OPEN, repo: other/lib }]
+      labels: [area: app, priority: p2, spec: draft]
+      body: *complete
+    - number: 10
+      blockedBy: [9]
+      labels: [area: app, priority: p2, spec: draft]
+      body: *complete
+    - number: 11
+      blockedBy: [{ number: 8, state: OPEN, repo: other/lib }]
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+        ## Depends on
+        other/lib#8 and #8.
+expect:
+  - { rule: epic-empty, subject: "#2" }
+  - { rule: epic-complete, subject: "#3" }
+  - { rule: parent-not-epic, subject: "#4" }
+  - { rule: dependency-cycle, subject: "#5" }
+  - { rule: prose-dependency-drift, subject: "#7" }
+  - { rule: prose-dependency-drift, subject: "#8" }
+  - { rule: prose-dependency-drift, subject: "#11" }

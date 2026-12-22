@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pair:qa-scenario:1",
+  "title": "Pair visual QA scenario version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "repository",
+    "implementation",
+    "reference",
+    "state",
+    "fixture",
+    "recipe",
+    "acceptance"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+(?![\\s\\S])"
+    },
+    "implementation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit"],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}(?![\\s\\S])"
+        }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "revision", "sha256"],
+      "properties": {
+        "kind": {
+          "enum": ["approved_design", "accepted_regression_baseline"]
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "scope": {
+          "enum": ["viewport"]
+        },
+        "unavailable": {
+          "const": true
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["path"],
+          "not": {
+            "anyOf": [
+              {
+                "required": ["unavailable"],
+                "properties": {
+                  "unavailable": {}
+                },
+                "type": "object"
+              },
+              {
+                "required": ["reason"],
+                "properties": {
+                  "reason": {}
+                },
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "path": {}
+          },
+          "type": "object"
+        },
+        {
+          "required": ["unavailable", "reason"],
+          "not": {
+            "required": ["path"],
+            "properties": {
+              "path": {}
+            },
+            "type": "object"
+          },
+          "properties": {
+            "unavailable": {},
+            "reason": {}
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario", "id"],
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "viewport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "scale"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scale": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "native": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platform", "device_profile", "os_version"],
+      "properties": {
+        "platform": {
+          "enum": ["ios", "android"]
+        },
+        "device_profile": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "os_version": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["identity"],
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "revision"],
+      "properties": {
+        "reference": {
+          "type": "string",
+          "pattern": "^(?:(?!\\.{1,2}/)[^\\s/#\\\\]+/)*(?!\\.{1,2}#)[^\\s/#\\\\]+#[a-z0-9]+(?:-[a-z0-9]+)*(?![\\s\\S])"
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|declaration)(?![\\s\\S])"
+        }
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["details", "accepted_differences"],
+      "properties": {
+        "details": {
+          "$ref": "#/$defs/text_list"
+        },
+        "accepted_differences": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "reason"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "owner": {
+                "type": "string",
+                "pattern": "^#[1-9][0-9]*(?![\\s\\S])"
+              }
+            }
+          }
+        },
+        "data_bound": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "where"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "kind": {
+                "enum": [
+                  "tint",
+                  "unknown_value",
+                  "number",
+                  "date",
+                  "seeded_text",
+                  "count"
+                ]
+              },
+              "where": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "values": {
+                "$ref": "#/$defs/text_list"
+              }
+            }
+          }
+        },
+        "collections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "where", "record", "source", "measurement"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "where": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "record": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "measurement": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "ordered": {
+                "type": "boolean",
+                "default": false
+              },
+              "expected": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["digest", "members"],
+                "properties": {
+                  "digest": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+                  },
+                  "members": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_digest", "key_ref"],
+      "properties": {
+        "key_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        },
+        "key_ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": ["viewport"],
+      "properties": {
+        "viewport": {}
+      },
+      "type": "object"
+    },
+    {
+      "required": ["native"],
+      "properties": {
+        "native": {}
+      },
+      "type": "object"
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "reference": {
+            "properties": {
+              "kind": {
+                "const": "accepted_regression_baseline"
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          }
+        },
+        "required": ["reference"],
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "acceptance": {
+            "properties": {
+              "accepted_differences": {
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ],
+  "$defs": {
+    "text_list": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "minItems": 1
+    }
+  }
+}

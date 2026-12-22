@@ -1,0 +1,3 @@
+## Prerequisites
+
+When refinement needs a separate prerequisite, use [Separate prerequisite](playbook-own-pr-separate-prerequisite.md#separate-prerequisite): create it with `foreman issue-write <repo> --create --basis blocking --prerequisite-of <target> --reason <text>` and the usual create fields, or `foreman hold <repo> <target> --until <P> --reason <text> --json` for an existing blocker. Creation and hold are recoverable by rerunning the identical command. The same wake's `plan`, `refine --next`, and launch passes include the held blocker and its open local prerequisites under the original goal selectors.

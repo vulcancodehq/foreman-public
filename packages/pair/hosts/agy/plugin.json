@@ -1,0 +1,8 @@
+{
+  "name": "pair",
+  "description": "Issue implementation and independent PR review workflows for Antigravity.",
+  "author": {
+    "name": "Vulcancode"
+  },
+  "repository": "https://github.com/vulcancodehq/foreman"
+}

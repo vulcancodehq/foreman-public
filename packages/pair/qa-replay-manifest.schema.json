@@ -1,0 +1,717 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pair:qa-replay-manifest:1",
+  "title": "Pair historical replay evidence version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "session_id",
+    "review_id",
+    "repository",
+    "implementation",
+    "reference",
+    "recipe",
+    "environment",
+    "profile_sha256",
+    "profile",
+    "state",
+    "dimensions",
+    "fixture",
+    "started_at",
+    "ended_at",
+    "outcome",
+    "termination",
+    "cleanup",
+    "artifacts",
+    "diagnostics"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9-]+$"
+    },
+    "review_id": {
+      "$ref": "#/$defs/optional_sha256"
+    },
+    "repository": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "implementation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "checkout_head"],
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/optional_commit"
+        },
+        "checkout_head": {
+          "$ref": "#/$defs/optional_commit"
+        }
+      }
+    },
+    "reference": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "revision", "sha256"],
+          "properties": {
+            "kind": {
+              "enum": ["approved_design", "accepted_regression_baseline"]
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "revision", "configuration_sha256"],
+      "properties": {
+        "reference": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "$ref": "#/$defs/optional_commit"
+        },
+        "configuration_sha256": {
+          "$ref": "#/$defs/optional_sha256"
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runner",
+        "node",
+        "os",
+        "playwright",
+        "browser",
+        "browser_executable"
+      ],
+      "properties": {
+        "runner": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "playwright": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "browser": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "browser_executable": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "profile_sha256": {
+      "$ref": "#/$defs/optional_sha256"
+    },
+    "profile": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/profile"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/state"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "dimensions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/viewport"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "fixture": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "ended_at": {
+      "type": "string"
+    },
+    "outcome": {
+      "enum": [
+        "passed",
+        "unavailable_prerequisite",
+        "wrong_state",
+        "timed_out",
+        "cancelled",
+        "failed",
+        "cleanup_failed"
+      ]
+    },
+    "termination": {
+      "enum": [
+        "run_completed",
+        "finalize",
+        "stdin_close",
+        "cancelled",
+        "timed_out",
+        "failed"
+      ]
+    },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "diagnostics"],
+      "properties": {
+        "status": {
+          "enum": ["done", "failed"]
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256",
+          "kind",
+          "captured_at",
+          "request",
+          "session_id",
+          "checkout_head",
+          "state"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9.-]+$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "kind": {
+            "enum": [
+              "screenshot",
+              "measurement",
+              "navigation",
+              "trace",
+              "video",
+              "diagnostic",
+              "route",
+              "release",
+              "wait",
+              "hover",
+              "focus",
+              "press"
+            ]
+          },
+          "captured_at": {
+            "type": "string"
+          },
+          "request": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op"],
+            "properties": {
+              "op": {
+                "enum": [
+                  "screenshot",
+                  "measure",
+                  "navigate",
+                  "recording",
+                  "log",
+                  "route",
+                  "release",
+                  "wait",
+                  "hover",
+                  "focus",
+                  "press"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "region": {
+                "type": "string"
+              },
+              "scroll": {
+                "type": "string",
+                "minLength": 1
+              },
+              "click": {
+                "type": "string",
+                "minLength": 1
+              },
+              "key": {
+                "$ref": "#/$defs/key"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "enum": ["route", "release", "wait", "hover", "focus"]
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "required": ["name"],
+                  "properties": {
+                    "name": {
+                      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["scroll"]
+                },
+                "then": {
+                  "properties": {
+                    "op": {
+                      "const": "screenshot"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["click"]
+                },
+                "then": {
+                  "properties": {
+                    "op": {
+                      "const": "screenshot"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "hover"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["op", "name"],
+                  "properties": {
+                    "op": {
+                      "const": "hover"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "focus"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["op", "name"],
+                  "properties": {
+                    "op": {
+                      "const": "focus"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "op": {
+                      "const": "press"
+                    }
+                  },
+                  "required": ["op"]
+                },
+                "then": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["op", "key"],
+                  "properties": {
+                    "op": {
+                      "const": "press"
+                    },
+                    "key": {
+                      "$ref": "#/$defs/key"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "required": ["key"]
+                },
+                "then": {
+                  "properties": {
+                    "op": {
+                      "const": "press"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "checkout_head": {
+            "$ref": "#/$defs/optional_commit"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/state"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "degraded_waits": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "timings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["setup_ms", "replay_ms", "expired_wait_ms", "cleanup_ms"],
+      "properties": {
+        "setup_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replay_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expired_wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cleanup_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "passed"
+          }
+        },
+        "required": ["outcome"]
+      },
+      "then": {
+        "properties": {
+          "review_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "implementation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["commit", "checkout_head"],
+            "properties": {
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "checkout_head": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              }
+            }
+          },
+          "profile_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "profile": {
+            "$ref": "#/$defs/profile"
+          },
+          "state": {
+            "$ref": "#/$defs/state"
+          },
+          "dimensions": {
+            "$ref": "#/$defs/viewport"
+          },
+          "cleanup": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "diagnostics"],
+            "properties": {
+              "status": {
+                "const": "done"
+              },
+              "diagnostics": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "locale",
+        "timezone",
+        "theme",
+        "fonts",
+        "playwright_version",
+        "browser_version",
+        "viewport",
+        "reduced_motion",
+        "browser",
+        "headless",
+        "service_workers"
+      ],
+      "properties": {
+        "locale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "theme": {
+          "enum": ["light", "dark", "no-preference"]
+        },
+        "fonts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "playwright_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "browser_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "viewport": {
+          "$ref": "#/$defs/viewport"
+        },
+        "reduced_motion": {
+          "const": "reduce"
+        },
+        "browser": {
+          "const": "chromium"
+        },
+        "headless": {
+          "const": true
+        },
+        "service_workers": {
+          "const": "block"
+        }
+      }
+    },
+    "viewport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "scale"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scale": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario", "id"],
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "key": {
+      "type": "string",
+      "enum": [
+        "Tab",
+        "Shift+Tab",
+        "Escape",
+        "Enter",
+        "Space",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight"
+      ]
+    },
+    "optional_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "optional_commit": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

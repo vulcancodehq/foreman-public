@@ -1,0 +1,1505 @@
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use foreman_protocol::{
+    HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind, WatchEvent,
+};
+use foreman_runtime::{
+    OutputChunk, OutputStream, OutputTailBuffer, PortLease, ProcessIdentity, RuntimeError,
+    StopAction,
+};
+use foreman_store::{
+    LaneRecord, LaneThreadIdUpdate, LaneTransition, NewFinding, NoticeRecord, PullRecord,
+    can_transition_lane_state, format_rfc3339_utc,
+};
+use nix::errno::Errno;
+use nix::sys::signal::killpg;
+use nix::unistd::Pid;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::error::{ForemandError, ForemandResult};
+use crate::harness::{
+    FOREMAN_RESULT_FILENAME, NOT_LOGGED_IN_CAUSE, ThreadIdStreamScanner, ended_not_logged_in,
+};
+use crate::workspace_access::{
+    LaneResultFile, LaneResultFileError, account_dir, is_lane_tmp_name, lane_tmp_prefix,
+};
+
+use super::lane_result::{ExitLane, ResolvedExit};
+use super::linked_pulls::linked_pull;
+use super::{
+    AutoParkedProcess, GenerationHandle, GenerationPhase, LaneLifecycle, LaneSelector,
+    RetireLaneOutcome, StopResult, is_terminal_state, parse_attempt_uuid, parse_cap,
+    persisted_identity,
+};
+
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+const SHUTDOWN_KILL_WINDOW: Duration = Duration::from_secs(1);
+const SHUTDOWN_SETTLEMENT_WINDOW: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+enum Teardown {
+    Normal {
+        action: StopAction,
+        revoke: RevokeTiming,
+    },
+    Shutdown {
+        grace: Duration,
+        deadline: Instant,
+    },
+}
+
+enum TmpdirSweep<'a> {
+    AccountRoot(&'a Path),
+    WorkspaceSiblings(&'a Path),
+}
+
+impl Teardown {
+    fn revoke_timing(self) -> RevokeTiming {
+        match self {
+            Self::Normal { revoke, .. } => revoke,
+            Self::Shutdown { .. } => RevokeTiming::AfterExit,
+        }
+    }
+
+    fn action(self) -> StopAction {
+        match self {
+            Self::Normal { action, .. } => action,
+            Self::Shutdown { grace, deadline } => {
+                let grace = grace.min(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .saturating_sub(SHUTDOWN_KILL_WINDOW),
+                );
+                if grace.is_zero() {
+                    StopAction::Kill
+                } else {
+                    StopAction::TermThenKill { grace }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RevokeTiming {
+    BeforeSignal,
+    AfterSignal,
+    AfterExit,
+}
+
+struct ProcessTarget {
+    identity: ProcessIdentity,
+    generation: Option<u64>,
+}
+
+impl From<&GenerationHandle> for ProcessTarget {
+    fn from(generation: &GenerationHandle) -> Self {
+        Self {
+            identity: generation.identity,
+            generation: Some(generation.watch_generation),
+        }
+    }
+}
+
+struct StopTargets {
+    live: Option<ProcessTarget>,
+    departing: Vec<ProcessTarget>,
+    caps: HashSet<Uuid>,
+}
+
+#[derive(Default)]
+struct StopProgress {
+    primary_exit: Option<LaneExitOutcome>,
+    stopped_live: Option<LaneExitOutcome>,
+    survivors_remain: bool,
+    first_err: Option<ForemandError>,
+    leases: Vec<PortLease>,
+}
+
+pub(super) struct StoppedGenerations {
+    exit: Option<LaneExitOutcome>,
+    survivors_remain: bool,
+    pub(super) capability_revoked: bool,
+    pub(super) leases: Vec<PortLease>,
+}
+
+pub(super) struct WatchTarget {
+    pub(super) phase: GenerationPhase,
+    pub(super) attempt_id: Uuid,
+    pub(super) repo: String,
+    pub(super) issue: u64,
+    pub(super) account: LaneAccount,
+    pub(super) cap_id: Option<Uuid>,
+    pub(super) cap_exp_unix: Option<i64>,
+}
+
+pub(super) struct GenerationAttachment {
+    pub(super) target: WatchTarget,
+    pub(super) identity: ProcessIdentity,
+    pub(super) port_lease: Option<PortLease>,
+    pub(super) tmpdir: Option<PathBuf>,
+    pub(super) exit_rx: oneshot::Receiver<LaneExitOutcome>,
+    pub(super) output_pump: Option<OutputPumpConfig>,
+}
+
+struct ExitedGeneration {
+    lane: Option<LaneRecord>,
+    departing: bool,
+    lease: Option<PortLease>,
+    result: LaneResultFile,
+}
+
+struct ExitWatcher {
+    target: WatchTarget,
+    identity: ProcessIdentity,
+    attempt_key: String,
+    generation: u64,
+    exit_rx: oneshot::Receiver<LaneExitOutcome>,
+    output_tasks: JoinSet<()>,
+    login_check: Option<LoginCheck>,
+}
+
+impl ExitWatcher {
+    async fn drain_output(&mut self) -> Option<bool> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let login_failure = match self.login_check.take() {
+            Some(check) => check.login_failure(deadline).await,
+            None => None,
+        };
+        let _ = timeout_at(deadline, self.output_tasks.join_next()).await;
+        login_failure
+    }
+}
+
+pub(super) struct OutputPumpConfig {
+    pub(super) output_rx: mpsc::Receiver<OutputChunk>,
+    pub(super) login_check: Option<LoginCheck>,
+    pub(super) active_harness: Option<HarnessKind>,
+    pub(super) expected_route: String,
+    pub(super) expected_capability_id: String,
+}
+
+struct ThreadIdTarget {
+    attempt_key: String,
+    generation: u64,
+    route: String,
+    pid: u32,
+    capability_id: String,
+}
+
+pub(super) struct LoginCheck {
+    pub(super) harness: HarnessKind,
+    pub(super) tail: OutputTailBuffer,
+    pub(super) drained: watch::Receiver<bool>,
+    pub(super) attempt_spent: bool,
+}
+
+impl LoginCheck {
+    async fn login_failure(mut self, deadline: Instant) -> Option<bool> {
+        let _ = timeout_at(deadline, self.drained.wait_for(|done| *done)).await;
+        let tail = |stream| self.tail.snapshot(stream);
+        ended_not_logged_in(
+            self.harness,
+            &tail(OutputStream::Stdout),
+            &tail(OutputStream::Stderr),
+        )
+        .then_some(self.attempt_spent)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StopSettlement {
+    Operator,
+    Shutdown,
+}
+
+impl StopSettlement {
+    fn default_cause(self) -> &'static str {
+        match self {
+            Self::Operator => "stopped",
+            Self::Shutdown => "daemon_shutdown",
+        }
+    }
+}
+
+impl LaneLifecycle {
+    pub(crate) fn signal_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+    pub async fn tracked_attempt_ids(&self) -> HashSet<String> {
+        let mut set: HashSet<String> = self
+            .active_lanes
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, s)| s.live.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        set.extend(self.in_flight_attempts.lock().await.iter().cloned());
+        set
+    }
+    pub(super) async fn live_phase(&self, attempt_id: &str) -> Option<GenerationPhase> {
+        self.active_lanes
+            .lock()
+            .await
+            .get(attempt_id)?
+            .live
+            .as_ref()
+            .map(|g| g.phase)
+    }
+    pub async fn departing_generation_count(&self, attempt_id: &str) -> usize {
+        self.active_lanes
+            .lock()
+            .await
+            .get(attempt_id)
+            .map_or(0, |s| s.departing.len())
+    }
+    pub(super) fn stop_grace(&self) -> StopAction {
+        StopAction::TermThenKill {
+            grace: self.core.config.default_stop_grace,
+        }
+    }
+    async fn release_departing_lease(&self, id: &str, lease: &PortLease) {
+        if let Err(err) = self
+            .core
+            .store
+            .delete_matching_port_lease(id, lease.base_port())
+            .await
+        {
+            warn!(attempt_id = id, error = %err, "failed to release departing generation lease");
+        }
+    }
+
+    pub(super) async fn try_transition_lane(&self, attempt_id: &str, transition: LaneTransition) {
+        let target = transition.target_state();
+        if let Err(err) = self
+            .core
+            .store
+            .transition_lane(attempt_id, transition)
+            .await
+        {
+            warn!(attempt_id, ?target, error = %err, "failed to persist lane transition");
+        }
+    }
+    pub(super) async fn transition_exited(&self, attempt_id: &str, cause: impl Into<String>) {
+        let tr = LaneTransition::Exited {
+            exit_cause: Some(cause.into()),
+            ended_at: self.core.clock.now_unix(),
+            pr_number: None,
+        };
+        self.try_transition_lane(attempt_id, tr).await;
+    }
+    pub(super) async fn try_reclaim_workspace(&self, path: &Path, account: LaneAccount) -> bool {
+        self.reclaimer
+            .reclaim(path, account)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(path = %path.display(), error = %err, "failed to reclaim workspace");
+                false
+            })
+    }
+    pub(super) async fn reclaim_tmpdir(&self, tmpdir: Option<PathBuf>, account: LaneAccount) {
+        if let Some(path) = tmpdir {
+            self.try_reclaim_workspace(&path, account).await;
+        }
+    }
+
+    /// Preserves the attempt's tmpdirs while any attached generation has an unknown tmpdir.
+    pub(super) async fn sweep_orphaned_lane_tmpdirs(
+        &self,
+        ws_path: Option<&str>,
+        attempt_id: &str,
+        account: LaneAccount,
+    ) {
+        let live_tmpdirs = {
+            let map = self.active_lanes.lock().await;
+            map.get(attempt_id).map_or_else(
+                || Some(Vec::new()),
+                |st| {
+                    st.live
+                        .iter()
+                        .chain(&st.departing)
+                        .map(|g| g.tmpdir.clone())
+                        .collect::<Option<Vec<_>>>()
+                },
+            )
+        };
+        let Some(live_tmpdirs) = live_tmpdirs else {
+            return;
+        };
+        if let Ok(id) = Uuid::try_parse(attempt_id) {
+            self.sweep_account_tmpdirs(attempt_id, account, lane_tmp_prefix(id))
+                .await;
+        }
+        let Some(ws) = ws_path.map(Path::new) else {
+            return;
+        };
+        let prefix = format!(".tmp-{attempt_id}-");
+        self.sweep_tmpdirs(
+            TmpdirSweep::WorkspaceSiblings(ws),
+            account,
+            &prefix,
+            live_tmpdirs,
+        )
+        .await;
+    }
+
+    async fn sweep_account_tmpdirs(&self, attempt_id: &str, account: LaneAccount, prefix: String) {
+        let lock = self.lane_tmpdir_locks.get((account, prefix.clone()));
+        let _guard = lock.lock().await;
+        match self
+            .has_tmpdir_prefix_collision(attempt_id, account, &prefix[1..])
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(error) => {
+                warn!(attempt_id, %error, "failed to check for lane tmpdir prefix collisions");
+                return;
+            }
+        }
+        let root = self.reclaimer.workspaces_root().join(account_dir(account));
+        let live_tmpdirs = self
+            .active_lanes
+            .lock()
+            .await
+            .values()
+            .flat_map(|lane| lane.live.iter().chain(&lane.departing))
+            .filter_map(|generation| generation.tmpdir.as_ref())
+            .filter(|path| path.parent() == Some(root.as_path()))
+            .cloned()
+            .collect();
+        self.sweep_tmpdirs(
+            TmpdirSweep::AccountRoot(&root),
+            account,
+            &prefix,
+            live_tmpdirs,
+        )
+        .await;
+    }
+
+    async fn sweep_tmpdirs(
+        &self,
+        source: TmpdirSweep<'_>,
+        account: LaneAccount,
+        prefix: &str,
+        live_tmpdirs: Vec<PathBuf>,
+    ) {
+        let keep = live_tmpdirs
+            .iter()
+            .filter_map(|dir| dir.file_name()?.to_str())
+            .filter(|name| name.starts_with(prefix))
+            .map(str::to_owned)
+            .collect();
+        let (parent, restricted) = match source {
+            TmpdirSweep::WorkspaceSiblings(ws) => {
+                let Some(parent) = ws.parent() else {
+                    return;
+                };
+                (
+                    parent,
+                    self.reclaimer
+                        .reclaim_restricted_siblings(ws, account, prefix, keep)
+                        .await,
+                )
+            }
+            TmpdirSweep::AccountRoot(root) => (
+                root,
+                self.reclaimer
+                    .reclaim_restricted_lane_tmpdirs(account, prefix, keep)
+                    .await,
+            ),
+        };
+        if let Some(result) = restricted {
+            if let Err(error) = result {
+                warn!(path = %parent.display(), %error, "failed to reclaim orphaned lane tmpdirs");
+            }
+            return;
+        }
+        self.sweep_local_tmpdirs(parent, account, live_tmpdirs, |name| {
+            (matches!(source, TmpdirSweep::WorkspaceSiblings(_)) || is_lane_tmp_name(name))
+                && name.to_str().is_some_and(|s| s.starts_with(prefix))
+        })
+        .await;
+    }
+
+    async fn has_tmpdir_prefix_collision(
+        &self,
+        attempt_id: &str,
+        account: LaneAccount,
+        hex_prefix: &str,
+    ) -> ForemandResult<bool> {
+        let store = &self.core.store;
+        let collides = |other: &str| {
+            other != attempt_id
+                && other
+                    .get(..hex_prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(hex_prefix))
+        };
+        if store
+            .list_active_lanes(None)
+            .await?
+            .iter()
+            .any(|lane| lane.account == account && collides(&lane.attempt_id))
+        {
+            return Ok(true);
+        }
+        for (other, _) in store.list_departing_lane_processes().await? {
+            if collides(&other)
+                && store
+                    .get_lane(&other)
+                    .await?
+                    .is_none_or(|lane| lane.account == account)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn sweep_local_tmpdirs(
+        &self,
+        parent: &Path,
+        account: LaneAccount,
+        live_tmpdirs: Vec<PathBuf>,
+        selected: impl Fn(&OsStr) -> bool,
+    ) {
+        let mut preserved = HashSet::new();
+        for td in live_tmpdirs {
+            if let Ok(canon) = fs::canonicalize(&td) {
+                preserved.insert(canon);
+            }
+            preserved.insert(td);
+        }
+        let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            if !selected(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let is_preserved = preserved.contains(&path)
+                || fs::canonicalize(&path).is_ok_and(|c| preserved.contains(&c));
+            if !is_preserved {
+                let _ = self.try_reclaim_workspace(&path, account).await;
+            }
+        }
+    }
+    pub(super) async fn revoke_cap(&self, cap_id: Uuid, exp_unix: Option<i64>) -> bool {
+        self.core
+            .revoke_or_enqueue_capability(cap_id, exp_unix)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(%cap_id, error = %err, "failed to persist queued revocation");
+                false
+            })
+    }
+    pub(super) async fn revoke_all(&self, caps: impl IntoIterator<Item = Uuid>) -> bool {
+        let mut any = false;
+        for id in caps {
+            any |= self.revoke_cap(id, None).await;
+        }
+        any
+    }
+    async fn snapshot_targets(&self, lane: &LaneRecord) -> StopTargets {
+        let mut caps: HashSet<Uuid> = parse_cap(lane.capability_id.as_deref())
+            .into_iter()
+            .collect();
+        let map = self.active_lanes.lock().await;
+        let Some(st) = map.get(&lane.attempt_id) else {
+            return StopTargets {
+                live: None,
+                departing: Vec::new(),
+                caps,
+            };
+        };
+        caps.extend(st.live.as_ref().and_then(|g| g.capability_id));
+        caps.extend(st.departing.iter().filter_map(|g| g.capability_id));
+        StopTargets {
+            live: st.live.as_ref().map(ProcessTarget::from),
+            departing: st.departing.iter().map(ProcessTarget::from).collect(),
+            caps,
+        }
+    }
+
+    async fn persist_generation_thread_id(&self, target: &ThreadIdTarget, thread_id: &str) -> bool {
+        let key = target.attempt_key.as_str();
+        let should_persist = {
+            let map = self.active_lanes.lock().await;
+            map.get(key).is_some_and(|lane| match &lane.live {
+                Some(live) => live.watch_generation == target.generation,
+                None => lane
+                    .departing
+                    .iter()
+                    .any(|generation| generation.watch_generation == target.generation),
+            })
+        };
+        if !should_persist {
+            return false;
+        }
+        self.core
+            .store
+            .update_lane_thread_id_if_matches(LaneThreadIdUpdate {
+                attempt_id: key,
+                thread_id,
+                expected_route: &target.route,
+                expected_pid: target.pid,
+                expected_capability_id: &target.capability_id,
+            })
+            .await
+            .inspect_err(|err| {
+                warn!(attempt_id = key, error = %err, "failed to persist captured lane thread_id");
+            })
+            .unwrap_or(false)
+    }
+
+    pub(super) async fn attach_generation(self: &Arc<Self>, attachment: GenerationAttachment) {
+        let GenerationAttachment {
+            target,
+            identity,
+            port_lease,
+            tmpdir,
+            exit_rx,
+            output_pump,
+        } = attachment;
+        let attempt_key = target.attempt_id.to_string();
+        let generation = self.next_watch_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = GenerationHandle {
+            identity,
+            port_lease,
+            capability_id: target.cap_id,
+            cap_exp_unix: target.cap_exp_unix,
+            tmpdir,
+            watch_generation: generation,
+            phase: target.phase,
+        };
+        self.active_lanes
+            .lock()
+            .await
+            .entry(attempt_key.clone())
+            .or_default()
+            .attach(handle);
+
+        let mut output_tasks = JoinSet::new();
+        let login_check = output_pump.and_then(|pump| {
+            let OutputPumpConfig {
+                output_rx,
+                login_check,
+                active_harness,
+                expected_route,
+                expected_capability_id,
+            } = pump;
+            let target = ThreadIdTarget {
+                attempt_key: attempt_key.clone(),
+                generation,
+                route: expected_route,
+                pid: identity.pid,
+                capability_id: expected_capability_id,
+            };
+            let lc = Arc::clone(self);
+            output_tasks
+                .spawn(async move { lc.read_thread_id(target, active_harness, output_rx).await });
+            login_check
+        });
+        let watcher = ExitWatcher {
+            target,
+            identity,
+            attempt_key,
+            generation,
+            exit_rx,
+            output_tasks,
+            login_check,
+        };
+        let lc = Arc::clone(self);
+        let shutdown = self.shutdown_tx.subscribe();
+        let mut tasks = self.exit_tasks.lock().await;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let _ = lc.run_exit_watcher(watcher, shutdown).await;
+        });
+    }
+
+    async fn read_thread_id(
+        &self,
+        target: ThreadIdTarget,
+        harness: Option<HarnessKind>,
+        mut output: mpsc::Receiver<OutputChunk>,
+    ) {
+        let mut scanner = ThreadIdStreamScanner::new(harness);
+        while let Some(chunk) = output.recv().await {
+            if let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
+                && self.persist_generation_thread_id(&target, tid).await
+            {
+                return;
+            }
+        }
+        if let Some(tid) = scanner.finish() {
+            self.persist_generation_thread_id(&target, tid).await;
+        }
+    }
+
+    async fn take_generation(&self, key: &str, watch_gen: u64) -> (Option<GenerationHandle>, bool) {
+        let mut map = self.active_lanes.lock().await;
+        let Some(st) = map.get_mut(key) else {
+            return (None, false);
+        };
+        let g = if st
+            .live
+            .as_ref()
+            .is_some_and(|g| g.watch_generation == watch_gen)
+        {
+            st.live.take()
+        } else if let Some(pos) = st
+            .departing
+            .iter()
+            .position(|g| g.watch_generation == watch_gen)
+        {
+            Some(st.departing.remove(pos))
+        } else {
+            None
+        };
+        let live_now = st.live.is_some();
+        if st.live.is_none() && st.departing.is_empty() {
+            map.remove(key);
+        }
+        (g, live_now)
+    }
+    async fn run_exit_watcher(
+        &self,
+        mut watcher: ExitWatcher,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Option<()> {
+        let outcome = until_shutdown(&mut shutdown, &mut watcher.exit_rx)
+            .await?
+            .unwrap_or(LaneExitOutcome::Unknown);
+        let lock = self.attempt_locks.get(watcher.attempt_key.clone());
+        let _guard = lock.lock().await;
+        self.confirm_watched_exit(&watcher).await?;
+        let login_failure = watcher.drain_output().await;
+        let _ = self.settle_watched_exit(watcher.target, watcher.generation, outcome, login_failure)
+            .await.inspect_err(|err| {
+                warn!(attempt_id = %watcher.attempt_key, error = %err, "failed to settle watched lane exit");
+            });
+        Some(())
+    }
+
+    async fn confirm_watched_exit(&self, watcher: &ExitWatcher) -> Option<()> {
+        let key = &watcher.attempt_key;
+        let tracked_cap = self
+            .active_lanes
+            .lock()
+            .await
+            .get(key)
+            .and_then(|lane| lane.generation(watcher.generation))
+            .map(|generation| generation.capability_id);
+        let Some(cap) = tracked_cap else {
+            self.revoke_all(watcher.target.cap_id).await;
+            return None;
+        };
+        let identity = watcher.identity;
+        if let Err(err) = self.stop_one(identity, self.stop_grace()).await {
+            warn!(attempt_id = %key, pid = identity.pid, error = %err, "PGID survivor cleanup failed; retaining stop target");
+            self.revoke_all(cap.or(watcher.target.cap_id)).await;
+            return None;
+        }
+        Some(())
+    }
+
+    async fn collect_exited_generation(
+        &self,
+        target: &WatchTarget,
+        generation: u64,
+    ) -> Option<ExitedGeneration> {
+        let attempt_key = target.attempt_id.to_string();
+        let (removed, replacement) = self.take_generation(&attempt_key, generation).await;
+        let removed = removed?;
+        let lane = self.core.store.get_lane(&attempt_key).await;
+        let unreadable = lane.is_err();
+        let lane = lane.inspect_err(|err| warn!(attempt_id = %attempt_key, error = %err, "failed to load lane for exit settlement"))
+            .ok().flatten();
+        let row_cap = lane
+            .as_ref()
+            .and_then(|lane| parse_cap(lane.capability_id.as_deref()));
+        let departing = removed.phase.is_departing();
+        let owned_cap = removed.capability_id.or(target.cap_id);
+        let settle_exit = !(unreadable
+            || removed.phase == GenerationPhase::DepartingAutoParked
+            || departing && (replacement || owned_cap != row_cap));
+        let read_result = settle_exit
+            && matches!(
+                removed.phase,
+                GenerationPhase::Live | GenerationPhase::DepartingParked
+            );
+        let sweep_tmpdirs = !departing || removed.tmpdir.is_some();
+        self.revoke_all(if departing {
+            owned_cap
+        } else {
+            owned_cap.or(row_cap)
+        })
+        .await;
+        let result = match removed.tmpdir {
+            Some(path) if read_result => self
+                .reclaimer
+                .reclaim_and_read_file(&path, target.account, FOREMAN_RESULT_FILENAME)
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(path = %path.display(), error = %err, "failed to reclaim workspace and read lane result");
+                    LaneResultFile::Invalid(LaneResultFileError::Unreadable)
+                }),
+            tmpdir => {
+                self.reclaim_tmpdir(tmpdir, target.account).await;
+                LaneResultFile::Absent
+            }
+        };
+        if sweep_tmpdirs && let Some(lane) = &lane {
+            self.sweep_orphaned_lane_tmpdirs(
+                lane.workspace_path.as_deref(),
+                &attempt_key,
+                target.account,
+            )
+            .await;
+        }
+        let lease = removed.port_lease;
+        if !settle_exit {
+            if let Some(lease) = lease.as_ref() {
+                self.release_departing_lease(&attempt_key, lease).await;
+            }
+            return None;
+        }
+        Some(ExitedGeneration {
+            lane,
+            departing,
+            lease,
+            result,
+        })
+    }
+
+    async fn settle_watched_exit(
+        &self,
+        target: WatchTarget,
+        generation: u64,
+        outcome: LaneExitOutcome,
+        login_failure: Option<bool>,
+    ) -> ForemandResult<()> {
+        let Some(ExitedGeneration {
+            lane,
+            departing,
+            lease,
+            result,
+        }) = self.collect_exited_generation(&target, generation).await
+        else {
+            return Ok(());
+        };
+        let attempt_key = target.attempt_id.to_string();
+        self.release_build_slots(&attempt_key).await;
+        let now = self.core.clock.now_unix();
+        if let Some(lane) = &lane
+            && !departing
+            && matches!(lane.state, LaneState::Starting | LaneState::Resuming)
+        {
+            self.settle_interrupted_lane(lane, now, Some(outcome), lease.into_iter().collect())
+                .await?;
+            return Ok(());
+        }
+        let subject = ExitLane {
+            repo: &target.repo,
+            issue: target.issue,
+            id: target.attempt_id,
+            pr: lane.as_ref().and_then(|row| row.pr_number),
+            started_at: lane.as_ref().map(|row| row.started_at),
+        };
+        let cause = watched_exit_cause(outcome, login_failure);
+        let resolved = self.resolve_exit(&subject, outcome, &cause, result).await;
+        self.persist_lane_result(&subject, &resolved, now).await;
+        let cause = resolved.exit_cause(cause);
+        let pr_number = resolved.pr();
+        let event = resolved.event(&subject, outcome, now);
+        match lane {
+            Some(lane) if should_persist_watched_exit(lane.state, departing, outcome) => {
+                let transition = LaneTransition::Exited {
+                    exit_cause: Some(cause),
+                    ended_at: now,
+                    pr_number,
+                };
+                self.commit_lane_transition(
+                    &attempt_key,
+                    transition,
+                    Some(event),
+                    lease.into_iter().collect(),
+                )
+                .await?;
+            }
+            _ => {
+                self.core
+                    .commit_event(event, |row, now| async move {
+                        let result = self
+                            .core
+                            .store
+                            .release_port_lease_with_event(&attempt_key, row, now)
+                            .await;
+                        drop(lease);
+                        result
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_lane_result(&self, lane: &ExitLane<'_>, result: &ResolvedExit, now: i64) {
+        self.persist_lane_findings(lane, result.findings(), now)
+            .await;
+        let Some(message) = result.notice_message(lane.issue) else {
+            return;
+        };
+        let notice = NoticeRecord {
+            notice_id: format!("lane-result:{}", lane.id),
+            repo: lane.repo.to_owned(),
+            kind: NoticeKind::ActionRequired,
+            message,
+            issue: Some(lane.issue),
+            pr: None,
+            acknowledged: false,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(err) = self.core.persist_notice(notice).await {
+            warn!(attempt_id = %lane.id, error = %err, "failed to persist lane result notice");
+        }
+    }
+
+    async fn persist_lane_findings(&self, lane: &ExitLane<'_>, findings: &[String], now: i64) {
+        for message in findings {
+            let finding = NewFinding {
+                repo: lane.repo.to_owned(),
+                issue: Some(lane.issue),
+                category: "lane".to_owned(),
+                message: message.clone(),
+                created_at: format_rfc3339_utc(now),
+            };
+            if let Err(err) = self.core.store.insert_finding_if_unique(finding).await {
+                warn!(attempt_id = %lane.id, error = %err, "failed to persist lane finding");
+            }
+        }
+    }
+
+    pub(super) async fn exited_event(
+        &self,
+        lane: ExitLane<'_>,
+        exit: LaneExitOutcome,
+        cause: &str,
+        now: i64,
+    ) -> WatchEvent {
+        self.resolve_exit(&lane, exit, cause, LaneResultFile::Absent)
+            .await
+            .event(&lane, exit, now)
+    }
+
+    pub(super) async fn resolve_exit(
+        &self,
+        lane: &ExitLane<'_>,
+        exit: LaneExitOutcome,
+        cause: &str,
+        file: LaneResultFile,
+    ) -> ResolvedExit {
+        let pulls = self.core.store.list_pulls(lane.repo, None).await;
+        if let Err(error) = &pulls {
+            warn!(repo = lane.repo, issue = lane.issue, %error, "could not read linked PR for lane exit");
+        }
+        let pull = pulls
+            .as_deref()
+            .ok()
+            .and_then(|pulls| exit_pull(lane, pulls));
+        ResolvedExit::resolve(file, exit, cause, pull)
+    }
+
+    pub async fn stop_lane(
+        &self,
+        selector: &LaneSelector,
+        action: StopAction,
+        dry_run: bool,
+    ) -> ForemandResult<StopResult> {
+        let initial = self.resolve_lane(selector).await?;
+        let lock = self.attempt_locks.get(initial.attempt_id.clone());
+        let _guard = lock.lock().await;
+        let lane = self.require_lane(&initial.attempt_id).await?;
+        let mut result = StopResult {
+            attempt_id: lane.attempt_id.clone(),
+            repo: lane.repo.clone(),
+            issue: lane.issue,
+            dry_run,
+            previous_state: lane.state,
+            new_state: lane.state,
+            capability_revoked: lane.capability_id.is_some(),
+            exit: None,
+        };
+        if dry_run {
+            result.new_state = stop_target_state(&lane);
+            return Ok(result);
+        }
+        let stopped = self
+            .teardown_generations(&lane, action, RevokeTiming::BeforeSignal)
+            .await?;
+        result.exit = stopped.exit;
+        result.capability_revoked = stopped.capability_revoked;
+        let latest = self
+            .core
+            .store
+            .get_lane(&lane.attempt_id)
+            .await?
+            .unwrap_or(lane);
+        let settled = self
+            .settle_stopped_lane(&latest, stopped, StopSettlement::Operator)
+            .await;
+        result.new_state = match settled {
+            Ok(state) => state,
+            Err(ForemandError::Store(foreman_store::StoreError::InvalidLaneTransition {
+                from,
+                ..
+            })) if is_terminal_state(from) => from,
+            Err(err) => return Err(err),
+        };
+        Ok(result)
+    }
+
+    /// Retires a lane while holding the attempt lock through process teardown and the state commit.
+    pub async fn retire_lane(
+        &self,
+        attempt_id: &str,
+        now: i64,
+    ) -> ForemandResult<RetireLaneOutcome> {
+        let lock = self.attempt_locks.get(attempt_id.to_owned());
+        let _guard = lock.lock().await;
+        let lane = self.require_lane(attempt_id).await?;
+        if matches!(lane.state, LaneState::Merged | LaneState::Retired) {
+            return Ok(RetireLaneOutcome::AlreadyTerminal(lane.state));
+        }
+        let stopped = self
+            .teardown_generations(&lane, self.stop_grace(), RevokeTiming::BeforeSignal)
+            .await?;
+        let was_active = lane.state.is_live();
+        let event = if was_active && let Ok(id) = Uuid::parse_str(attempt_id) {
+            Some(
+                self.exited_event(
+                    ExitLane::from_record(&lane, id),
+                    stopped.exit.unwrap_or(LaneExitOutcome::Unknown),
+                    "stopped",
+                    now,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        match self
+            .commit_lane_transition(
+                attempt_id,
+                LaneTransition::Retired { ended_at: now },
+                event,
+                stopped.leases,
+            )
+            .await
+        {
+            Ok(_) => Ok(RetireLaneOutcome::Retired {
+                previous_state: lane.state,
+                stopped_active_lane: was_active,
+            }),
+            Err(ForemandError::Store(foreman_store::StoreError::InvalidLaneTransition {
+                from,
+                ..
+            })) if matches!(from, LaneState::Merged | LaneState::Retired) => {
+                Ok(RetireLaneOutcome::AlreadyTerminal(from))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn stop_one(
+        &self,
+        id: ProcessIdentity,
+        action: StopAction,
+    ) -> ForemandResult<LaneExitOutcome> {
+        match self.runtime.stop(id, action).await {
+            Ok(o) => Ok(o),
+            Err(RuntimeError::ProcessNotFound { .. } | RuntimeError::PidReused { .. }) => {
+                Ok(LaneExitOutcome::Unknown)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) async fn stop_auto_parked_generation(
+        self: &Arc<Self>,
+        lane: &LaneRecord,
+        process: AutoParkedProcess,
+    ) {
+        let lc = Arc::clone(self);
+        let lane = lane.clone();
+        let mut tasks = self.exit_tasks.lock().await;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let id = process.identity;
+            if let Err(error) = lc.stop_one(id, lc.stop_grace()).await {
+                warn!(attempt_id = lane.attempt_id, pid = id.pid, %error, "auto-parked process stop failed");
+            } else if !process.attached {
+                lc.reclaim_unattached_auto_park(&lane).await;
+            }
+        });
+    }
+
+    async fn reclaim_unattached_auto_park(&self, lane: &LaneRecord) {
+        let key = &lane.attempt_id;
+        let lock = self.attempt_locks.get(key.clone());
+        let _guard = lock.lock().await;
+        if let Some(port) = lane.port_base
+            && self.core.store.get_lane(key).await.is_ok_and(|row| {
+                row.is_some_and(|row| {
+                    row.state == LaneState::ParkedArmed && row.capability_id == lane.capability_id
+                })
+            })
+            && let Err(error) = self.core.store.delete_matching_port_lease(key, port).await
+        {
+            warn!(attempt_id = key, %error, "failed to release auto-parked process port lease");
+        }
+        self.sweep_orphaned_lane_tmpdirs(lane.workspace_path.as_deref(), key, lane.account)
+            .await;
+    }
+
+    pub(super) async fn teardown_generations(
+        &self,
+        lane: &LaneRecord,
+        action: StopAction,
+        revoke: RevokeTiming,
+    ) -> ForemandResult<StoppedGenerations> {
+        self.teardown_lane(lane, Teardown::Normal { action, revoke })
+            .await
+    }
+
+    async fn teardown_lane(
+        &self,
+        lane: &LaneRecord,
+        teardown: Teardown,
+    ) -> ForemandResult<StoppedGenerations> {
+        let revoke = teardown.revoke_timing();
+        let snap = self.snapshot_targets(lane).await;
+        let mut caps = snap.caps;
+        let mut capability_revoked = false;
+        if revoke == RevokeTiming::BeforeSignal {
+            capability_revoked = self.revoke_all(caps.drain()).await;
+        }
+        let live = snap.live.or_else(|| self.recorded_stop_target(lane));
+        let mut progress = StopProgress::default();
+        for target in live.into_iter().chain(snap.departing) {
+            self.stop_generation(lane, target, teardown, &mut progress)
+                .await;
+        }
+        if progress.first_err.is_some() || progress.survivors_remain {
+            self.settle_partial_stop(lane, &mut progress).await;
+        } else {
+            self.release_build_slots(&lane.attempt_id).await;
+            self.sweep_orphaned_lane_tmpdirs(
+                lane.workspace_path.as_deref(),
+                &lane.attempt_id,
+                lane.account,
+            )
+            .await;
+        }
+        if revoke == RevokeTiming::AfterSignal
+            || (revoke == RevokeTiming::AfterExit && progress.first_err.is_none())
+        {
+            capability_revoked = self
+                .revoke_all(caps.into_iter().filter(|id| {
+                    revoke != RevokeTiming::AfterExit || !self.core.is_cap_revoked_locally(*id)
+                }))
+                .await;
+        }
+        if let Some(err) = progress.first_err {
+            return Err(err);
+        }
+        Ok(StoppedGenerations {
+            exit: progress.primary_exit,
+            survivors_remain: progress.survivors_remain,
+            capability_revoked,
+            leases: progress.leases,
+        })
+    }
+
+    fn recorded_stop_target(&self, lane: &LaneRecord) -> Option<ProcessTarget> {
+        let id = persisted_identity(lane).filter(|_| lane.state.is_live())?;
+        self.restore_signal_authority(lane, id);
+        Some(ProcessTarget {
+            identity: id,
+            generation: None,
+        })
+    }
+
+    pub(super) fn restore_signal_authority(&self, lane: &LaneRecord, id: ProcessIdentity) {
+        let authority = self
+            .core
+            .config
+            .lane_identity
+            .signal_authority_for(lane.account);
+        if let Err(err) = self.runtime.register_signal_authority(id, authority) {
+            warn!(attempt_id = %lane.attempt_id, pid = id.pid, error = %err, "signal authority restore failed");
+        }
+    }
+
+    async fn stop_generation(
+        &self,
+        lane: &LaneRecord,
+        target: ProcessTarget,
+        teardown: Teardown,
+        progress: &mut StopProgress,
+    ) {
+        let ProcessTarget {
+            identity: id,
+            generation,
+        } = target;
+        let action = teardown.action();
+        let stop = self.stop_one(id, action);
+        let outcome = match match teardown {
+            Teardown::Normal { .. } => stop.await,
+            Teardown::Shutdown { deadline, .. } => {
+                timeout_at(deadline, stop).await.unwrap_or_else(|_| {
+                    Err(ForemandError::TaskJoin(format!(
+                        "shutdown stop timed out for process {}",
+                        id.pid
+                    )))
+                })
+            }
+        } {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                progress.first_err.get_or_insert(err);
+                return;
+            }
+        };
+        progress.primary_exit.get_or_insert(outcome);
+        if matches!(action, StopAction::Term) && pgid_has_survivors(id) {
+            progress.survivors_remain = true;
+            return;
+        }
+        if let Some(generation) = generation
+            && let (Some(removed), _) = self.take_generation(&lane.attempt_id, generation).await
+        {
+            if !removed.phase.is_departing() {
+                if teardown.revoke_timing() == RevokeTiming::AfterExit
+                    && let Some(cap) = removed.capability_id
+                {
+                    self.revoke_cap(cap, removed.cap_exp_unix).await;
+                }
+                progress.stopped_live = Some(outcome);
+            }
+            progress.leases.extend(removed.port_lease);
+            self.reclaim_tmpdir(removed.tmpdir, lane.account).await;
+        }
+    }
+
+    async fn settle_partial_stop(&self, lane: &LaneRecord, progress: &mut StopProgress) {
+        if let Some(outcome) = progress.stopped_live {
+            self.release_build_slots(&lane.attempt_id).await;
+            let now = self.core.clock.now_unix();
+            let leases = std::mem::take(&mut progress.leases);
+            if let Err(err) = self
+                .settle_interrupted_lane(lane, now, Some(outcome), leases)
+                .await
+            {
+                warn!(attempt_id = %lane.attempt_id, error = %err, "failed to settle live generation after partial stop");
+                progress.first_err.get_or_insert(err);
+            }
+        }
+        for lease in progress.leases.drain(..) {
+            self.release_departing_lease(&lane.attempt_id, &lease).await;
+        }
+    }
+
+    async fn settle_stopped_lane(
+        &self,
+        lane: &LaneRecord,
+        stopped: StoppedGenerations,
+        mode: StopSettlement,
+    ) -> ForemandResult<LaneState> {
+        let id = &lane.attempt_id;
+        let can_exit = can_transition_lane_state(lane.state, LaneState::Exited);
+        let shutdown = matches!(mode, StopSettlement::Shutdown);
+        if stopped.survivors_remain || !can_exit || shutdown && !lane.state.is_live() {
+            if shutdown && !stopped.survivors_remain {
+                self.core.store.delete_port_lease_by_attempt(id).await?;
+            } else {
+                for lease in stopped.leases {
+                    self.release_departing_lease(id, &lease).await;
+                }
+            }
+            return Ok(lane.state);
+        }
+        let now = self.core.clock.now_unix();
+        if matches!(lane.state, LaneState::Starting | LaneState::Resuming) && stopped.exit.is_some()
+            || !shutdown && lane.state == LaneState::Resuming
+        {
+            return self
+                .settle_interrupted_lane(
+                    lane,
+                    now,
+                    Some(stopped.exit.unwrap_or(LaneExitOutcome::Unknown)),
+                    stopped.leases,
+                )
+                .await;
+        }
+        let cause = stopped
+            .exit
+            .map(format_exit_outcome)
+            .unwrap_or_else(|| mode.default_cause().to_owned());
+        let (pr_number, event) = if shutdown {
+            (None, None)
+        } else {
+            let subject = ExitLane::from_record(lane, parse_attempt_uuid(id)?);
+            let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
+            let resolved = self
+                .resolve_exit(&subject, exit, mode.default_cause(), LaneResultFile::Absent)
+                .await;
+            (resolved.pr(), Some(resolved.event(&subject, exit, now)))
+        };
+        let transition = if is_unspawned(lane) {
+            LaneTransition::RetiredWithoutProcess {
+                exit_cause: cause,
+                ended_at: now,
+            }
+        } else {
+            LaneTransition::Exited {
+                exit_cause: Some(cause),
+                ended_at: now,
+                pr_number,
+            }
+        };
+        self.commit_lane_transition(id, transition, event, stopped.leases)
+            .await
+            .map(|row| row.state)
+    }
+
+    pub(super) async fn release_build_slots(&self, attempt_id: &str) {
+        let _ = self
+            .core
+            .governor
+            .release_slots_for_holder(attempt_id)
+            .await;
+    }
+
+    /// Leaves surviving lanes recoverable with their process identity and capability intact.
+    pub async fn shutdown(&self) -> ForemandResult<()> {
+        *self.starts_open.write().await = false;
+        self.signal_shutdown();
+        let deadline = Instant::now() + SHUTDOWN_DRAIN;
+        if self.core.config.stop_running_lanes_on_shutdown {
+            tokio::join!(
+                self.drain_exit_tasks(deadline),
+                self.terminate_all_running_lanes_for_shutdown(deadline)
+            );
+        } else {
+            self.drain_exit_tasks(deadline).await;
+        }
+        self.persist_interrupted_survivors().await?;
+        self.active_lanes.lock().await.clear();
+        self.in_flight_attempts.lock().await.clear();
+        self.reclaimer.shutdown().await
+    }
+
+    async fn drain_exit_tasks(&self, deadline: Instant) {
+        let mut tasks = std::mem::take(&mut *self.exit_tasks.lock().await);
+        if timeout_at(deadline, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            warn!("lane exit watchers exceeded shutdown drain deadline");
+        }
+    }
+
+    async fn persist_interrupted_survivors(&self) -> ForemandResult<()> {
+        let pending: Vec<_> = self
+            .active_lanes
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, state)| {
+                let generation = state.live.as_ref()?;
+                match generation.phase {
+                    GenerationPhase::Interrupted {
+                        pending_port_base: Some(base),
+                    } => Some((id.clone(), generation.identity, base)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut failure = None;
+        for (id, identity, base) in pending {
+            let start = i64::try_from(identity.start_time_ns).ok();
+            if let Err(err) = self
+                .core
+                .store
+                .record_lane_process(&id, identity.pid, start, base)
+                .await
+            {
+                warn!(attempt_id = %id, pid = identity.pid, error = %err, "cannot persist surviving lane at shutdown");
+                failure.get_or_insert(err);
+            }
+        }
+        match failure {
+            Some(err) => Err(err.into()),
+            None => Ok(()),
+        }
+    }
+
+    async fn terminate_all_running_lanes_for_shutdown(&self, deadline: Instant) {
+        if timeout_at(deadline, self.stop_shutdown_lanes(deadline))
+            .await
+            .is_err()
+        {
+            warn!("lane termination exceeded shutdown drain deadline");
+        }
+    }
+
+    async fn stop_shutdown_lanes(&self, deadline: Instant) {
+        let mut ids: HashSet<String> = self.active_lanes.lock().await.keys().cloned().collect();
+        if let Ok(rows) = self.core.store.list_active_lanes(None).await {
+            ids.extend(
+                rows.into_iter()
+                    .filter(|row| row.state.is_live())
+                    .map(|row| row.attempt_id),
+            );
+        }
+        let stops = ids.into_iter().map(|id| async move {
+            if let Err(err) = self.stop_shutdown_lane(&id, deadline).await {
+                warn!(attempt_id = id, error = %err, "failed to settle lane during shutdown");
+            }
+        });
+        await_stops(stops).await;
+    }
+
+    async fn stop_shutdown_lane(&self, attempt_id: &str, deadline: Instant) -> ForemandResult<()> {
+        let lock = self.attempt_locks.get(attempt_id.to_owned());
+        let _guard = lock.lock().await;
+        let Some(lane) = self.core.store.get_lane(attempt_id).await? else {
+            return Ok(());
+        };
+        let teardown = Teardown::Shutdown {
+            grace: self.core.config.default_stop_grace,
+            deadline: deadline
+                .checked_sub(SHUTDOWN_SETTLEMENT_WINDOW)
+                .unwrap_or(deadline),
+        };
+        let stopped = self.teardown_lane(&lane, teardown).await?;
+        self.settle_stopped_lane(&lane, stopped, StopSettlement::Shutdown)
+            .await?;
+        Ok(())
+    }
+}
+
+async fn until_shutdown<T>(
+    shutdown: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|done| *done) => None,
+        result = work => Some(result),
+    }
+}
+
+async fn await_stops(stops: impl Iterator<Item = impl Future<Output = ()>>) {
+    let mut stops: Vec<_> = stops.map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        stops.retain_mut(|stop| stop.as_mut().poll(cx).is_pending());
+        if stops.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+pub(super) fn is_unspawned(lane: &LaneRecord) -> bool {
+    lane.state == LaneState::Starting && !lane.spawn_attempted && lane.pid.is_none()
+}
+
+fn stop_target_state(lane: &LaneRecord) -> LaneState {
+    if is_unspawned(lane) {
+        LaneState::Retired
+    } else if lane.state == LaneState::Resuming && lane.pr_number.is_some() {
+        LaneState::ParkedArmed
+    } else if can_transition_lane_state(lane.state, LaneState::Exited) {
+        LaneState::Exited
+    } else {
+        lane.state
+    }
+}
+
+fn pgid_has_survivors(id: ProcessIdentity) -> bool {
+    i32::try_from(id.pgid).is_ok_and(|pgid| {
+        pgid > 1
+            && matches!(
+                killpg(Pid::from_raw(pgid), None),
+                Ok(()) | Err(Errno::EPERM)
+            )
+    })
+}
+
+fn should_persist_watched_exit(
+    state: LaneState,
+    departing: bool,
+    outcome: LaneExitOutcome,
+) -> bool {
+    can_transition_lane_state(state, LaneState::Exited)
+        && !(state == LaneState::ParkedArmed
+            && matches!(outcome, LaneExitOutcome::Exited { code: 0 }))
+        && !(departing && matches!(state, LaneState::Resuming | LaneState::Running))
+}
+
+fn watched_exit_cause(outcome: LaneExitOutcome, login_failure: Option<bool>) -> String {
+    let cause = format_exit_outcome(outcome);
+    match login_failure {
+        Some(false) => format!("{NOT_LOGGED_IN_CAUSE}: {cause}"),
+        Some(true) => format!("{cause}: {NOT_LOGGED_IN_CAUSE}"),
+        None => cause,
+    }
+}
+
+fn exit_pull<'a>(lane: &ExitLane<'_>, pulls: &'a [PullRecord]) -> Option<&'a PullRecord> {
+    pulls
+        .iter()
+        .filter(|pr| linked_pull(pr, lane.issue, lane.pr))
+        .filter(|pr| {
+            pr.state.eq_ignore_ascii_case("open")
+                || (pr.state.eq_ignore_ascii_case("merged")
+                    && (lane.pr == Some(pr.number)
+                        || lane.started_at.is_some_and(|start| pr.updated_at >= start)))
+        })
+        .max_by_key(|pr| {
+            (
+                lane.pr == Some(pr.number),
+                pr.state.eq_ignore_ascii_case("open"),
+                pr.number,
+            )
+        })
+}
+
+pub(super) fn format_exit_outcome(outcome: LaneExitOutcome) -> String {
+    match outcome {
+        LaneExitOutcome::Exited { code } => format!("exited({code})"),
+        LaneExitOutcome::Signaled { signal } => format!("signaled({signal})"),
+        LaneExitOutcome::Unknown => "unknown".to_owned(),
+    }
+}

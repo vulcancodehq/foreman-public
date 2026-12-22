@@ -1,0 +1,44 @@
+{
+  "formatVersion": 1,
+  "repo": "synthetic-example/pocket-log",
+  "fetchedAt": "2026-09-30T00:00:00.000Z",
+  "defaultBranch": "main",
+  "defaultBranchSha": "4f26207556830ff71d9be7b5a30f7c493c446525",
+  "baseComparisons": {},
+  "settings": { "autoMergeAllowed": true, "mergeMethodsAllowed": ["squash"] },
+  "requiredChecks": ["Pair review", "check"],
+  "issueTypes": ["Task", "Bug", "Feature", "Epic"],
+  "labels": [
+    "area: app",
+    "priority: p0",
+    "priority: p1",
+    "priority: p2",
+    "priority: p3",
+    "needs: decision",
+    "needs: human",
+    "needs: approval",
+    "spec: draft",
+    "spec: ready",
+    "foreman: hold",
+    "foreman: paused"
+  ],
+  "milestones": [],
+  "pinnedIssues": [1],
+  "config": "contract: 2\nareas:\n  - app\nmerge:\n  method: squash\n  auto: true\n  required_checks:\n    - Pair review\n    - check\ncontrol_issue: 1\n",
+  "issues": [
+    {
+      "number": 1,
+      "title": "Foreman control",
+      "body": "",
+      "type": "Task",
+      "labels": ["area: app"],
+      "milestone": null,
+      "parent": null,
+      "subIssues": [],
+      "blockedBy": [],
+      "hierarchyComplete": true,
+      "selectionComplete": true
+    }
+  ],
+  "pullRequests": []
+}

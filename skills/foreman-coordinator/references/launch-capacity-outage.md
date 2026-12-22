@@ -1,0 +1,5 @@
+## Launch capacity outage
+
+On a route-exhaustion or capacity refusal from launch, read `foreman capacity <repo> --json`. Compose the outage key as `capacity:` plus the comma-joined sorted names of exhausted routes, then `@` plus their earliest `reset_at`, or `@none` when none has a reset time. Compose a message naming the repository, routes, reasons, and reset times, without issue bodies or transcripts. Run `foreman alert <repo> --key <key> --check --json` first. On `duplicate`, continue supervision with no notification. On `new`, try push when the host offers it. After a delivered push, run `foreman alert <repo> --key <key> --delivered push --json`; when push is skipped or unavailable, run `foreman alert <repo> --key <key> --message <text> --json`. Keep supervising active lanes and PRs, and launch again on a later wake once capacity recovers. Alert delivery failure does not stop supervision.
+
+Never infer founder consent from coordinator execution. When a route exhaustion mark must be cleared early by a founder, report the founder-terminal command `foreman capacity-clear --route <route> --founder --dry-run --json`.

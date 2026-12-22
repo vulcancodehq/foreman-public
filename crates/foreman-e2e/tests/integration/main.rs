@@ -1,0 +1,9 @@
+mod admin_cli;
+mod foreman_daemon_e2e;
+mod pair_daemon_e2e;
+mod parity_cli;
+mod qad_e2e;
+mod refine_measure_cli;
+mod relay_broker_e2e;
+mod support;
+mod tracker_cli;

@@ -1,0 +1,27 @@
+description: valid-generated-acceptance.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [skills/browser#home]
+    generated_acceptance:
+      - path: e2e/display.json
+        recipes: [skills/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    recipes:
+      skills/browser: [home]
+    scenarios:
+      - path: qa/scenarios/home.json
+        text: '{"recipe":{"reference":"skills/browser#home"}}'
+        reference: null
+expect: []

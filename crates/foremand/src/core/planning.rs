@@ -1,0 +1,693 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use foreman_contract::config::ForemanConfig;
+use foreman_contract::goal::{
+    ClosedGoalSelection, GoalInput, effective_goal, offline_goal_closure_review, resolve_goal,
+    resolve_goal_including_closed, under_only_roots,
+};
+use foreman_contract::planner::GoalOutcome;
+use foreman_contract::snapshot::{BaseComparison, MainCommit, Snapshot};
+use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureReview, goal_closure_review};
+use foreman_git::RepoSlug;
+use foreman_github::GitHubError;
+use foreman_protocol::{LaneState, MergeableLocal};
+use foreman_store::snapshots::{RepoPlanRows, RepoSnapshot};
+use foreman_store::{
+    IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PullRecord, RepoRecord,
+    can_transition_lane_state,
+};
+
+use super::reconcile_guide::reconcile_action_entry;
+use super::{DaemonCore, ReconcileAction, ReconcileResult, canonical_repo_key};
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::GitHubGateway;
+use crate::scheduler::is_coding_lane_state;
+use crate::sidecar::{PrAttentionTimestamp, main_commits_from_stored};
+use crate::snapshot_builder::{
+    ComputedRepoPlan, RelationCompleteness, RepoPlanInput, SnapshotInput, build_snapshot,
+    build_snapshot_with_config, compute_repo_plan, extract_failed_check_names, summarize_reviews,
+};
+
+pub(crate) struct LoadedRepoState {
+    pub issues: Vec<IssueRecord>,
+    pub relations: Vec<IssueRelation>,
+    pub pulls: Vec<PullRecord>,
+    pub lanes: Vec<LaneRecord>,
+    pub pr_files: HashMap<u64, Vec<String>>,
+    pub pr_timestamps: HashMap<u64, PrAttentionTimestamp>,
+    pub base_comparisons: HashMap<String, BaseComparison>,
+    pub main_commits: Option<Vec<MainCommit>>,
+    pub relation_completeness: RelationCompleteness,
+    pub now_utc: DateTime<Utc>,
+}
+
+impl LoadedRepoState {
+    pub(crate) fn build_snapshot(&self, repo: &RepoRecord) -> Snapshot {
+        build_snapshot(self.snapshot_input(repo))
+    }
+
+    pub(crate) fn build_snapshot_with_config(
+        &self,
+        repo: &RepoRecord,
+        config: Option<&ForemanConfig>,
+    ) -> Snapshot {
+        build_snapshot_with_config(self.snapshot_input(repo), config)
+    }
+
+    fn snapshot_input<'a>(&'a self, repo: &'a RepoRecord) -> SnapshotInput<'a> {
+        SnapshotInput {
+            repo,
+            issues: &self.issues,
+            relations: &self.relations,
+            pulls: &self.pulls,
+            pr_files: &self.pr_files,
+            base_comparisons: (!self.base_comparisons.is_empty()).then_some(&self.base_comparisons),
+            main_commits: self.main_commits.as_deref(),
+            relation_completeness: self.relation_completeness,
+            now_utc: self.now_utc,
+        }
+    }
+
+    pub(crate) fn plan(
+        &self,
+        repo: &RepoRecord,
+        goal: Option<&GoalInput>,
+        today: Option<&str>,
+    ) -> ForemandResult<ComputedRepoPlan> {
+        compute_repo_plan(RepoPlanInput {
+            repo,
+            issues: &self.issues,
+            relations: &self.relations,
+            pulls: &self.pulls,
+            pr_files: &self.pr_files,
+            pr_timestamps: &self.pr_timestamps,
+            base_comparisons: (!self.base_comparisons.is_empty()).then_some(&self.base_comparisons),
+            main_commits: self.main_commits.as_deref(),
+            lanes: &self.lanes,
+            goal,
+            today_override: today,
+            now_utc: self.now_utc,
+            relation_completeness: self.relation_completeness,
+        })
+    }
+
+    pub(crate) fn reconcile_rows(
+        &self,
+        repo: &RepoRecord,
+        goal: Option<&GoalInput>,
+        scoped_descendants: &BTreeSet<u64>,
+    ) -> ForemandResult<ReconcileRows<'_>> {
+        let issues = if let Some(goal) = goal {
+            let snapshot = self.build_snapshot(repo);
+            let roots = under_only_roots(&goal.goal);
+            let scope = if roots.is_some() {
+                resolve_goal(&snapshot, goal)
+            } else {
+                resolve_goal_including_closed(&snapshot, goal)
+            }
+            .map_err(|e| ForemandError::Plan(e.to_string()))?;
+            let mut issues = effective_goal(&scope);
+            issues.extend(scope.recovery.iter().flatten().map(|item| item.issue));
+            if let Some(roots) = roots {
+                issues.extend(roots);
+                issues.extend(scoped_descendants.iter().copied());
+            }
+            Some(issues)
+        } else {
+            None
+        };
+        Ok(ReconcileRows {
+            issues,
+            pulls: &self.pulls,
+            lanes: &self.lanes,
+        })
+    }
+}
+
+impl DaemonCore {
+    pub fn relation_completeness(&self, repo: &str) -> RelationCompleteness {
+        let key = canonical_repo_key(repo);
+        let guard = self
+            .relation_completeness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).copied().unwrap_or_default()
+    }
+
+    pub fn set_relation_completeness(&self, repo: &str, completeness: RelationCompleteness) {
+        let key = canonical_repo_key(repo);
+        let mut guard = self
+            .relation_completeness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, completeness);
+    }
+
+    pub(crate) async fn load_repo_state(
+        &self,
+        repo_rec: &RepoRecord,
+        observe_timestamps: bool,
+    ) -> ForemandResult<LoadedRepoState> {
+        let (rows, pr_timestamps) = self.repo_plan_rows(repo_rec, observe_timestamps).await?;
+        Ok(self.prepare_repo_state(repo_rec, rows, pr_timestamps))
+    }
+
+    pub(crate) async fn load_repo_state_with_freshness(
+        &self,
+        repo_rec: &RepoRecord,
+        observe_timestamps: bool,
+        config_override: Option<&str>,
+    ) -> ForemandResult<LoadedRepoState> {
+        let (rows, pr_timestamps) = self.repo_plan_rows(repo_rec, observe_timestamps).await?;
+        self.hydrate_repo_base_comparisons(repo_rec, &rows.issues, config_override)
+            .await?;
+        Ok(self.prepare_repo_state(repo_rec, rows, pr_timestamps))
+    }
+
+    async fn repo_plan_rows(
+        &self,
+        repo_rec: &RepoRecord,
+        observe_timestamps: bool,
+    ) -> ForemandResult<(RepoPlanRows, HashMap<u64, PrAttentionTimestamp>)> {
+        let name = &repo_rec.repo;
+        let rows = self.store.load_repo_plan_rows(name).await?;
+        let pr_timestamps = if observe_timestamps {
+            self.store
+                .observe_open_pulls(name, rows.pulls.clone(), self.clock.now_unix())
+                .await?
+        } else {
+            HashMap::new()
+        };
+        Ok((rows, pr_timestamps))
+    }
+
+    pub(crate) fn prepare_repo_state(
+        &self,
+        repo_rec: &RepoRecord,
+        rows: RepoPlanRows,
+        pr_timestamps: HashMap<u64, PrAttentionTimestamp>,
+    ) -> LoadedRepoState {
+        let RepoPlanRows {
+            issues,
+            relations,
+            pulls,
+            lanes,
+            pr_files: mut cached,
+            main_commits,
+        } = rows;
+        let pr_files: HashMap<u64, Vec<String>> = pulls
+            .iter()
+            .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+            .filter_map(|pr| {
+                let e = cached.remove(&pr.number)?;
+                e.head_sha
+                    .eq_ignore_ascii_case(&pr.head_sha)
+                    .then_some((pr.number, e.files))
+            })
+            .collect();
+        LoadedRepoState {
+            issues,
+            relations,
+            pulls,
+            lanes,
+            pr_files,
+            pr_timestamps,
+            base_comparisons: self.cached_base_comparisons(repo_rec),
+            main_commits: main_commits.map(main_commits_from_stored),
+            relation_completeness: self.relation_completeness(&repo_rec.repo),
+            now_utc: self.clock.now_utc(),
+        }
+    }
+
+    pub async fn plan_repo(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+        today: Option<&str>,
+    ) -> ForemandResult<ComputedRepoPlan> {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        let name = slug.as_str();
+        let repo_rec = self
+            .store
+            .get_repo(name)
+            .await?
+            .ok_or_else(|| ForemandError::NotFound {
+                entity: "repo",
+                key: name.to_owned(),
+            })?;
+        let loaded = self
+            .load_repo_state_with_freshness(&repo_rec, true, None)
+            .await?;
+        let mut computed = loaded.plan(&repo_rec, goal, today)?;
+        if let Some(goal) = goal {
+            let snapshot = loaded.build_snapshot(&repo_rec);
+            let verification = goal_verification(&loaded.lanes);
+            computed.plan.apply_goal_verification(&snapshot, |issue| {
+                verification
+                    .get(&issue)
+                    .map(|lane| lane.state == LaneState::Merged)
+            });
+            if let Some(progress) = computed
+                .plan
+                .goal
+                .as_mut()
+                .filter(|goal| goal.outcome == GoalOutcome::Completed)
+            {
+                let gateway = self
+                    .tracker_write()
+                    .map(|client| GitHubGateway::new(client.as_ref(), name));
+                progress.closure_review = Some(
+                    read_goal_closure(&snapshot, goal, &computed.plan.today, gateway.as_ref())
+                        .await,
+                );
+            }
+        }
+        Ok(computed)
+    }
+
+    pub async fn reconcile(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+    ) -> ForemandResult<ReconcileResult> {
+        self.reconcile_with_tracked(repo, goal, &HashSet::new())
+            .await
+    }
+
+    pub async fn reconcile_with_tracked(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+        tracked: &HashSet<String>,
+    ) -> ForemandResult<ReconcileResult> {
+        let owned = tracked.clone();
+        self.reconcile_with_tracker(repo, goal, || async move { owned })
+            .await
+    }
+
+    pub async fn reconcile_with_tracker<F, Fut>(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+        snapshot_tracked: F,
+    ) -> ForemandResult<ReconcileResult>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = HashSet<String>>,
+    {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        let name = slug.as_str();
+        if let Some(goal) = goal {
+            let roots = under_only_roots(&goal.goal).unwrap_or_default();
+            let RepoSnapshot {
+                repo,
+                plan,
+                pr_timestamps,
+                open_notices,
+                scoped_descendants,
+                ..
+            } = self.store.load_repo_snapshot_tx(name, roots).await?;
+            let state = self.prepare_repo_state(&repo, plan, pr_timestamps);
+            let rows = state.reconcile_rows(&repo, Some(goal), &scoped_descendants)?;
+            let tracked = snapshot_tracked().await;
+            return Ok(rows.result(name, &open_notices, &tracked));
+        }
+        if self.store.get_repo(name).await?.is_none() {
+            return Err(ForemandError::NotFound {
+                entity: "repo",
+                key: name.to_owned(),
+            });
+        }
+        let pulls = self.store.list_pulls(name, None).await?;
+        let lanes = self.list_all_lanes_for_repo(name).await?;
+        let tracked = snapshot_tracked().await;
+        let notices = self.store.list_notices(Some(name), false).await?;
+        Ok(ReconcileRows {
+            issues: None,
+            pulls: &pulls,
+            lanes: &lanes,
+        }
+        .result(name, &notices, &tracked))
+    }
+
+    pub async fn list_all_lanes_for_repo(&self, repo: &str) -> ForemandResult<Vec<LaneRecord>> {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        Ok(self.store.list_lanes_for_repo(slug.as_str()).await?)
+    }
+}
+
+fn goal_verification(lanes: &[LaneRecord]) -> HashMap<u64, &LaneRecord> {
+    let mut latest = HashMap::<u64, &LaneRecord>::new();
+    for lane in lanes.iter().filter(|lane| lane.state != LaneState::Retired) {
+        if latest.get(&lane.issue).is_none_or(|current| {
+            (lane.attempt_num, lane.started_at) > (current.attempt_num, current.started_at)
+        }) {
+            latest.insert(lane.issue, lane);
+        }
+    }
+    latest
+}
+
+async fn read_goal_closure(
+    snapshot: &Snapshot,
+    goal: &GoalInput,
+    today: &str,
+    gateway: Option<&GitHubGateway<'_>>,
+) -> GoalClosureReview {
+    let Some(gateway) = gateway else {
+        return offline_goal_closure_review(snapshot, goal);
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_live_goal_closure(snapshot, goal, today, gateway),
+    )
+    .await
+    {
+        Ok(Ok(review)) => review,
+        Ok(Err(error)) => unavailable_goal_closure(error),
+        Err(_) => GoalClosureReview::transient("closed-issue read timed out", None),
+    }
+}
+
+async fn read_live_goal_closure(
+    snapshot: &Snapshot,
+    goal: &GoalInput,
+    today: &str,
+    gateway: &GitHubGateway<'_>,
+) -> ForemandResult<GoalClosureReview> {
+    let Some(selection) = ClosedGoalSelection::resolve(snapshot, goal)
+        .map_err(|e| ForemandError::Plan(e.to_string()))?
+    else {
+        return Ok(GoalClosureReview::permanent("unbounded-expression"));
+    };
+    let limit = || GoalClosureReview::permanent("more than 1000 candidates");
+    if selection.numbers.len() > GOAL_CLOSURE_CANDIDATE_LIMIT {
+        return Ok(limit());
+    }
+    let mut evidence = BTreeMap::new();
+    for dimension in &selection.dimensions {
+        let Some(issues) = gateway.closed_goal_dimension(dimension).await? else {
+            return Ok(limit());
+        };
+        evidence.extend(issues);
+        if evidence.len() > GOAL_CLOSURE_CANDIDATE_LIMIT {
+            return Ok(limit());
+        }
+    }
+    let numbers: Vec<_> = selection
+        .numbers
+        .iter()
+        .copied()
+        .filter(|number| !evidence.contains_key(number))
+        .collect();
+    if numbers.len() + evidence.len() > GOAL_CLOSURE_CANDIDATE_LIMIT {
+        return Ok(limit());
+    }
+    evidence.extend(gateway.goal_closure_issues(&numbers).await?);
+    let targets: Vec<_> = evidence
+        .values()
+        .filter(|issue| selection.matches(&issue.issue))
+        .map(|issue| issue.issue.number)
+        .collect();
+    loop {
+        match goal_closure_review(&targets, &evidence, today) {
+            Ok(review) => return Ok(review),
+            Err(missing) => {
+                let missing: Vec<_> = missing.into_iter().collect();
+                evidence.extend(gateway.goal_closure_issues(&missing).await?);
+            }
+        }
+    }
+}
+
+fn unavailable_goal_closure(error: ForemandError) -> GoalClosureReview {
+    let retry_at = match &error {
+        ForemandError::GitHub(error) => match error.root_cause() {
+            GitHubError::RateLimited { retry_at, .. }
+            | GitHubError::SecondaryRateLimited { retry_at, .. } => {
+                Some(retry_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    GoalClosureReview::transient(error.to_string(), retry_at)
+}
+
+pub(crate) struct ReconcileRows<'a> {
+    issues: Option<HashSet<u64>>,
+    pulls: &'a [PullRecord],
+    lanes: &'a [LaneRecord],
+}
+
+impl ReconcileRows<'_> {
+    pub(crate) fn result(
+        &self,
+        repo: &str,
+        notices: &[NoticeRecord],
+        tracked: &HashSet<String>,
+    ) -> ReconcileResult {
+        let mut actions = self.pull_actions(tracked);
+        actions.extend(
+            self.lanes
+                .iter()
+                .filter(|lane| {
+                    self.in_scope(Some(lane.issue))
+                        && is_coding_lane_state(lane.state)
+                        && !tracked.contains(&lane.attempt_id)
+                })
+                .map(|lane| ReconcileAction::InspectStalledLane {
+                    attempt_id: lane.attempt_id.clone(),
+                    issue: lane.issue,
+                    state: lane.state,
+                }),
+        );
+        actions.extend(
+            notices
+                .iter()
+                .filter(|notice| self.in_scope(notice.issue))
+                .map(|notice| ReconcileAction::ReviewNotice {
+                    notice_id: notice.notice_id.clone(),
+                    kind: notice.kind,
+                    message: notice.message.clone(),
+                }),
+        );
+        ReconcileResult {
+            repo: repo.to_owned(),
+            actions: actions
+                .into_iter()
+                .map(|action| reconcile_action_entry(repo, action))
+                .collect(),
+        }
+    }
+
+    fn in_scope(&self, issue: Option<u64>) -> bool {
+        issue.is_none_or(|number| {
+            self.issues
+                .as_ref()
+                .is_none_or(|scope| scope.contains(&number))
+        })
+    }
+
+    fn pull_actions(&self, tracked: &HashSet<String>) -> Vec<ReconcileAction> {
+        let tracked_active_issues: HashSet<_> = self
+            .lanes
+            .iter()
+            .filter(|lane| is_coding_lane_state(lane.state) && tracked.contains(&lane.attempt_id))
+            .map(|lane| lane.issue)
+            .collect();
+        let mut actions = Vec::new();
+        for pr in self.pulls {
+            if pr.state.eq_ignore_ascii_case("open") {
+                if self
+                    .issues
+                    .as_ref()
+                    .is_none_or(|scope| pr.closing_issues.iter().any(|issue| scope.contains(issue)))
+                    && !pr
+                        .closing_issues
+                        .iter()
+                        .any(|issue| tracked_active_issues.contains(issue))
+                {
+                    add_open_pull_actions(pr, &mut actions);
+                }
+            } else if pr.state.eq_ignore_ascii_case("merged") {
+                actions.extend(
+                    self.lanes
+                        .iter()
+                        .filter(|lane| {
+                            lane.pr_number == Some(pr.number)
+                                && self.in_scope(Some(lane.issue))
+                                && can_transition_lane_state(lane.state, LaneState::Merged)
+                        })
+                        .map(|lane| ReconcileAction::VerifyMergedPr {
+                            pr_number: pr.number,
+                            attempt_id: lane.attempt_id.clone(),
+                            issue: lane.issue,
+                        }),
+                );
+            }
+        }
+        actions
+    }
+}
+
+fn add_open_pull_actions(pr: &PullRecord, actions: &mut Vec<ReconcileAction>) {
+    let issue = pr.closing_issues.first().copied();
+    if pr.mergeable_local == MergeableLocal::Conflicting {
+        actions.push(ReconcileAction::WakeConflict {
+            pr_number: pr.number,
+            issue,
+            conflicting_files: pr.conflicting_files.clone().unwrap_or_default(),
+        });
+    }
+    let failed_checks = extract_failed_check_names(&pr.checks_json);
+    if !failed_checks.is_empty() {
+        actions.push(ReconcileAction::WakeCheckFailed {
+            pr_number: pr.number,
+            issue,
+            failed_checks,
+        });
+    }
+    if summarize_reviews(&pr.reviews_json).has_active_changes_requested {
+        actions.push(ReconcileAction::WakeReviewChangesRequested {
+            pr_number: pr.number,
+            issue,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockTrackerClient, RecordedCall, test_daemon_config};
+    use crate::{Clock, InMemoryBrokerClient, SidecarEndpoints};
+    use foreman_contract::goal::{Expression, Goal};
+    use foreman_contract::schema::validate_command_result;
+    use foreman_github::{Priority, RateLimitBucket, RateLimitReason};
+    use foreman_store::{RepoRegistration, SchemaProfile, Store, StoreConfig};
+    use foreman_test_support::AtomicClock;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn closed_node(number: u64) -> Value {
+        json!({
+            "number":number, "state":"CLOSED", "stateReason":"COMPLETED", "title":"Closed issue",
+            "body":"", "issueType":{"name":"Task"}, "milestone":null, "parent":null,
+            "labels":{"nodes":[{"name":"ship"}], "totalCount":1, "pageInfo":{"hasNextPage":false}}
+        })
+    }
+
+    #[tokio::test]
+    async fn scoped_plan_isolates_bounded_goal_closure_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = "fixture/repo";
+        let dir = TempDir::new()?;
+        let config = test_daemon_config(dir.path(), None);
+        let clock = AtomicClock::arc(1_776_000_000);
+        let store = Store::open_with_config(
+            &config.db_path,
+            StoreConfig::default().with_schema_profile(SchemaProfile::Foremand),
+        )?;
+        store
+            .register_repo(RepoRegistration {
+                repo: repo.into(),
+                checkout_path: None,
+                default_branch: Some("main".into()),
+                default_sha: None,
+                config_yaml: Some("contract: 2\nareas: [app]\ncontrol_issue: 1\nmerge:\n  required_checks: [Pair review]\n".into()),
+                config_sha: None,
+            })
+            .await?;
+        store
+            .upsert_issue(IssueRecord {
+                repo: repo.into(),
+                number: 2,
+                state: "closed".into(),
+                issue_type: Some("Task".into()),
+                title: "Closed issue".into(),
+                body: String::new(),
+                labels: vec!["ship".into()],
+                milestone: None,
+                foreman_block_json: None,
+                updated_at: clock.now_unix(),
+            })
+            .await?;
+        let writer = Arc::new(MockTrackerClient::new(1));
+        let core = DaemonCore::new(
+            config,
+            store,
+            Arc::new(InMemoryBrokerClient::new()),
+            clock.clone(),
+            SidecarEndpoints::default(),
+        )?
+        .with_tracker_write(writer.clone());
+        writer.override_response(Arc::new(|_, _, call| {
+            let RecordedCall::GraphqlQuery(query, vars) = call else {
+                return None;
+            };
+            if query.contains("filterBy:") && vars["filter"]["labels"] == json!(["ship"]) {
+                let first = vars["after"].is_null();
+                return Some(Ok(json!({"repository":{"issues":{
+                    "totalCount":2, "nodes":[closed_node(if first { 2 } else { 3 })],
+                    "pageInfo":{"hasNextPage":first,"endCursor":first.then_some("next")}
+                }}})));
+            }
+            if query.contains("i2: issue(") {
+                return Some(Ok(json!({"repository":{"i2":closed_node(2)}})));
+            }
+            None
+        }));
+        let select = |select| GoalInput {
+            goal: Goal { version: 1, select },
+        };
+        let label = select(Expression::Label("ship".into()));
+        for (goal, expected) in [
+            (
+                &label,
+                json!({"status":"owed","issues":[2,3],"context":[],"reasons":[]}),
+            ),
+            (
+                &select(Expression::Issue(2)),
+                json!({"status":"not-needed","reason":"single-target"}),
+            ),
+        ] {
+            let plan = serde_json::to_value(core.plan_repo(repo, Some(goal), None).await?.plan)?;
+            assert_eq!(plan["goal"]["outcome"], "completed");
+            assert_eq!(plan["goal"]["closure_review"], expected);
+            validate_command_result("GoalProgress", &plan["goal"])?;
+        }
+        let retry_at = clock.now_utc();
+        writer.override_response(Arc::new(move |_, _, _| {
+            Some(Err(GitHubError::RateLimited {
+                bucket: RateLimitBucket::Graphql,
+                priority: Priority::Normal,
+                retry_at,
+                reason: RateLimitReason::PrimaryExhausted,
+            }
+            .into()))
+        }));
+        let plan = serde_json::to_value(core.plan_repo(repo, Some(&label), None).await?.plan)?;
+        assert_eq!(plan["goal"]["outcome"], "completed");
+        let review = &plan["goal"]["closure_review"];
+        assert_eq!(review["status"], "unavailable");
+        assert_eq!(review["reason"]["kind"], "transient");
+        assert_eq!(
+            review["reason"]["retry_at"],
+            retry_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+        validate_command_result("GoalClosureReview", review)?;
+        let unbounded = select(Expression::Not(Box::new(label.goal.select)));
+        let plan = serde_json::to_value(core.plan_repo(repo, Some(&unbounded), None).await?.plan)?;
+        assert_eq!(
+            plan["goal"]["closure_review"],
+            json!({
+                "status":"unavailable","reason":{"kind":"permanent","detail":"unbounded-expression"}
+            })
+        );
+        Ok(())
+    }
+}

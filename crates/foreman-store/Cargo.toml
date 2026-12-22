@@ -1,0 +1,33 @@
+[package]
+name = "foreman-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = ["dep:tempfile"]
+
+[dependencies]
+foreman-protocol.workspace = true
+foreman-ipc.workspace = true
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+fastrand.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+foreman-store = { path = ".", features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

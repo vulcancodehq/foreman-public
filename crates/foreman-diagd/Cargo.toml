@@ -1,0 +1,36 @@
+[package]
+name = "foreman-diagd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-git.workspace = true
+foreman-runtime.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+clap.workspace = true
+nix.workspace = true
+
+[dev-dependencies]
+foreman-diagd = { path = ".", features = ["test-support"] }
+foreman-test-support.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

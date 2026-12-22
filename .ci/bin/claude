@@ -1,0 +1,4 @@
+#!/bin/sh
+# Use the vendor's documented fallback without running its postinstall script.
+set -eu
+exec node "$(dirname "$0")/../node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs" "$@"

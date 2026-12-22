@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:output:1:command-error",
+  "type": "object",
+  "properties": {
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!foreman: )"
+    },
+    "exit": {
+      "const": 2
+    },
+    "deferred": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "const": "github-budget"
+        },
+        "credential": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bucket": {
+          "enum": ["core", "graphql"]
+        },
+        "remaining": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "retry_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "required": [
+        "reason",
+        "credential",
+        "bucket",
+        "remaining",
+        "limit",
+        "percent",
+        "retry_at"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": ["error", "exit"],
+  "additionalProperties": false
+}

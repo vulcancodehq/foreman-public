@@ -1,0 +1,28 @@
+description: A zero running cap fails the schema.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  lanes:
+    max_running: 0
+snapshot:
+  issues:
+    - number: 3
+      labels:
+        - area: app
+        - priority: p2
+        - spec: draft
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+expect:
+  - rule: config-invalid
+    subject: repo

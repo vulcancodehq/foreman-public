@@ -1,0 +1,86 @@
+description: One issue per issue-level rule on types, milestones, labels and sections.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  pinnedIssues: []
+  milestones:
+    - { number: 1, title: M1, state: OPEN }
+    - { number: 2, title: M0, state: CLOSED }
+  issues:
+    - number: 1
+      title: control
+    - number: 10
+      type: null
+      labels: [area: app, priority: p2, spec: draft]
+      body: &complete |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+    - number: 12
+      milestone: { title: M0, state: CLOSED }
+      labels: [area: app, priority: p2, spec: draft]
+      body: *complete
+    - number: 13
+      labels: [priority: p2, spec: draft]
+      body: *complete
+    - number: 14
+      labels: [area: app, spec: draft]
+      body: *complete
+    - number: 15
+      labels: [area: app, priority: p1, priority: p2, spec: draft, spec: ready]
+      body: *complete
+    - number: 16
+      labels: [area: app, priority: p2]
+      body: *complete
+    - number: 17
+      labels: [area: app, priority: p2, needs: human, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+    - number: 18
+      labels: [area: app, priority: p2, spec: draft, blocked, In Progress]
+      body: *complete
+    - number: 19
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        Everything works.
+        ## Out of scope
+        o
+        ```md
+        ## Choices made
+        (inside a code fence, so it does not count)
+        ```
+    - number: 20
+      labels: [area: app, priority: p2, needs: human]
+      body: |
+        ## Goal
+        g
+expect:
+  - { rule: control-issue-unpinned, subject: repo }
+  - { rule: type-missing, subject: "#10" }
+  - { rule: milestone-closed, subject: "#12" }
+  - { rule: area-missing, subject: "#13" }
+  - { rule: priority-missing, subject: "#14" }
+  - { rule: label-conflict, subject: "#15" }
+  - { rule: label-conflict, subject: "#15" }
+  - { rule: lane-spec-missing, subject: "#15" }
+  - { rule: spec-state-missing, subject: "#16" }
+  - { rule: spec-on-non-agent-item, subject: "#17" }
+  - { rule: label-derived-state, subject: "#18" }
+  - { rule: done-when-empty, subject: "#19" }
+  - { rule: section-missing, subject: "#19" }
+  - { rule: section-missing, subject: "#20" }

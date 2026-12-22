@@ -1,0 +1,26 @@
+description: visual-recipe-unresolved.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios:
+      - path: qa/scenarios/home.json
+        text: '{"recipe": {"reference": "qa/browser#home"}}'
+        reference: null
+    recipes:
+      qa/browser: null
+expect:
+  - rule: visual-recipe-unresolved
+    subject: repo

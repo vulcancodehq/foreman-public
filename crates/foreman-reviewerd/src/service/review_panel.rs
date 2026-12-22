@@ -1,0 +1,445 @@
+use std::future::Future;
+use std::sync::Arc;
+
+use foreman_protocol::{RpcError, RpcResponse};
+use foreman_store::StoreResult;
+use serde_json::Value;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::ReviewerService;
+use super::job_lifecycle::{
+    JobFailure, JobRun, JobSuccess, check_not_cancelled, map_admit_error, map_backend_failure,
+    run_cancellable, store_failed, wrong_answer,
+};
+use super::review_track::{ReviewMaterials, ReviewRun, ReviewTrack};
+use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
+use crate::config::ReviewerProfile;
+use crate::context::{ReviewContext, clip_middle};
+use crate::decision::after_review;
+use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
+use crate::prompt::{ReviewTask, build_verification_prompt};
+use crate::rpc::{
+    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS,
+    ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary, parse_review_params,
+};
+use crate::split::{self, Concern, ReviewStrategy};
+use crate::store::{
+    AdmitOutcome, JobPayload, JobState, PRIMARY_REVIEWER, PendingReply, ReviewAdmission,
+    ReviewRoundRecord, ReviewTrackKey, ReviewVerdict, ReviewerStore, VerifiedCandidate,
+};
+use crate::workspace::DiffSummary;
+
+const SPLIT_FAILURE_DETAIL_BYTES: usize = 4 * 1024;
+
+impl ReviewerService {
+    pub(super) fn panel<'a>(&'a self, repo: &'a str, pr: u64) -> ReviewPanel<'a> {
+        ReviewPanel::new(&self.config.secondary_panel, repo, pr)
+    }
+
+    pub(super) fn select_job_reviewer<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        reviewer_id: Option<&str>,
+    ) -> Result<(ReviewTrackKey<'a>, ReviewerProfile), RpcError> {
+        let key = self.panel(repo, pr).select_key(reviewer_id)?;
+        let secondary = self
+            .config
+            .secondary_panel
+            .iter()
+            .find(|profile| profile.reviewer_id == key.reviewer_id);
+        let profile = self
+            .config
+            .select_reviewer(secondary)
+            .map_err(|error| RpcError::new(ERR_ROLES_FILE, error.message))?;
+        Ok((key, profile))
+    }
+
+    pub(super) async fn handle_review(self: &Arc<Self>, id: Uuid, params: Value) -> RpcResponse {
+        let (parsed, slug) = match parse_review_params(params) {
+            Ok(v) => v,
+            Err(err) => return RpcResponse::err(id, err),
+        };
+        let repo = parsed.repo.clone();
+        let (key, profile) =
+            match self.select_job_reviewer(&repo, parsed.pr, parsed.reviewer_id.as_deref()) {
+                Ok(selection) => selection,
+                Err(err) => return RpcResponse::err(id, err),
+            };
+        let permits = match self.try_acquire_job_permits(&parsed.repo) {
+            Ok(p) => p,
+            Err(err) => return RpcResponse::err(id, err),
+        };
+        let admitted = match self
+            .store
+            .admit_review_job(ReviewAdmission {
+                track: key,
+                scope: parsed.scope,
+                loop_id: parsed.loop_id.as_deref(),
+                head_sha: &parsed.head_sha,
+                base_sha: &parsed.base_sha,
+                base_ref_name: &parsed.base_ref_name,
+                max_rounds: self.config.max_rounds,
+                now: self.clock.now_unix(),
+            })
+            .await
+        {
+            Ok(AdmitOutcome::Admitted(a)) => a,
+            Ok(other) => return RpcResponse::err(id, map_admit_error(other)),
+            Err(err) => return RpcResponse::err(id, RpcError::new(ERR_INTERNAL, err.to_string())),
+        };
+        self.spawn_tracked_job((id, key), admitted, permits, move |svc, run| async move {
+            ReviewRun {
+                svc: &svc,
+                job: &run.admitted,
+                params: &parsed,
+                slug: &slug,
+                track: ReviewTrack::new(&profile, &parsed.repo, parsed.pr),
+            }
+            .execute(&run)
+            .await
+        })
+        .await
+    }
+}
+
+pub(super) struct ReviewPanel<'a> {
+    tracks: Vec<ReviewTrackKey<'a>>,
+}
+
+impl<'a> ReviewPanel<'a> {
+    fn new(secondary: &'a [ReviewerProfile], repo: &'a str, pr: u64) -> Self {
+        let primary = ReviewTrackKey::primary(repo, pr);
+        Self {
+            tracks: std::iter::once(primary)
+                .chain(secondary.iter().map(|profile| ReviewTrackKey {
+                    reviewer_id: &profile.reviewer_id,
+                    ..primary
+                }))
+                .collect(),
+        }
+    }
+
+    pub(super) fn select_key(
+        &self,
+        reviewer_id: Option<&str>,
+    ) -> Result<ReviewTrackKey<'a>, RpcError> {
+        let reviewer_id = reviewer_id.unwrap_or(PRIMARY_REVIEWER);
+        self.tracks
+            .iter()
+            .copied()
+            .find(|key| key.reviewer_id == reviewer_id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!("unknown reviewer ID {reviewer_id:?}"),
+                )
+            })
+    }
+
+    pub(super) async fn summarize(
+        &self,
+        store: &ReviewerStore,
+        head: &str,
+    ) -> StoreResult<(Option<ReviewRoundRecord>, Option<ReviewPanelSummary>)> {
+        let mut primary = None;
+        let mut tracks = Vec::with_capacity(self.tracks.len());
+        for &key in &self.tracks {
+            let round = store.latest_round_for_head(key, head).await?;
+            tracks.push(ReviewTrackSummary {
+                reviewer_id: key.reviewer_id.to_owned(),
+                verdict: round.as_ref().map(|round| round.verdict),
+            });
+            if key.reviewer_id == PRIMARY_REVIEWER {
+                primary = round;
+            }
+        }
+        let panel = (tracks.len() > 1).then(|| ReviewPanelSummary {
+            approvals: tracks
+                .iter()
+                .filter(|track| track.verdict == Some(ReviewVerdict::Approve))
+                .count(),
+            tracks,
+        });
+        Ok((primary, panel))
+    }
+}
+
+pub(super) struct PanelResult {
+    pub(super) summary: String,
+    pub(super) settled: SettledReview,
+    pub(super) payload: JobPayload,
+    pub(super) session_id: Option<String>,
+}
+
+impl ReviewRun<'_> {
+    async fn execute(&self, run: &JobRun) -> Result<JobSuccess, JobFailure> {
+        let ReviewRun {
+            svc, params, job, ..
+        } = *self;
+        let mut cancel = run.cancel_rx.clone();
+        check_not_cancelled(&cancel)?;
+        let prepared = self.prepare(run).await?;
+        let open = open_findings(&prepared.history.rounds);
+        let task = run_cancellable(&mut cancel, self.task(&prepared, open.len()), |failure| {
+            failure
+        })
+        .await?;
+
+        if let Some(mode) = task.mode() {
+            svc.store
+                .record_review_mode(&job.job_id, mode.clone())
+                .await
+                .map_err(store_failed)?;
+        }
+        let context = run_cancellable(
+            &mut cancel,
+            ReviewContext::fetch(&svc.github, &prepared.token, &params.repo, params.pr),
+            |error| JobFailure::failed(ERR_GITHUB_ERROR, error.to_string()),
+        )
+        .await?;
+        let credentials = svc
+            .broker
+            .reviewer_credential()
+            .await
+            .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
+            .env;
+        let inputs = ReviewMaterials {
+            prepared: &prepared,
+            context: &context,
+            task: &task,
+            tracked_files: svc
+                .review_tracked_files(self.track, &prepared.workspace, &mut cancel)
+                .await?,
+            credentials,
+        };
+        let (out, verification) = match &task {
+            ReviewTask::Whole { diff, mode, .. } if mode.mode == ReviewStrategy::Split => {
+                self.split(&inputs, diff, &cancel).await?
+            }
+            _ => (self.review(&inputs, None, &cancel).await?, Vec::new()),
+        };
+
+        let result = self.settle(&inputs, &open, (out, verification))?;
+        self.publish(&inputs, result, &cancel).await
+    }
+
+    fn settle(
+        &self,
+        inputs: &ReviewMaterials<'_>,
+        open: &[OpenFinding<'_>],
+        (out, verification): (ReviewBackendOutput, Vec<VerifiedCandidate>),
+    ) -> Result<PanelResult, JobFailure> {
+        let ReviewRun {
+            svc, params, job, ..
+        } = *self;
+        let ReviewerAnswer::Review {
+            summary,
+            findings,
+            resolutions,
+            ..
+        } = out.answer
+        else {
+            return Err(wrong_answer());
+        };
+        let settled = settle_review(job.round, findings, resolutions, open);
+        let history = &inputs.prepared.history;
+        let payload = JobPayload {
+            findings: settled.findings.clone(),
+            resolutions: settled
+                .resolutions
+                .iter()
+                .map(|finding| finding.resolution.clone())
+                .collect(),
+            decision: Some(after_review(
+                history,
+                params.scope,
+                job.round,
+                &settled,
+                svc.config.max_rounds,
+            )),
+            pending_replies: settled
+                .resolutions
+                .iter()
+                .filter(|finding| argued_before(&history.rounds, &finding.resolution.finding))
+                .map(PendingReply::of)
+                .collect(),
+            review_mode: inputs.task.mode().cloned(),
+            verification,
+        };
+        svc.ensure_readable(&summary, &payload)?;
+        Ok(PanelResult {
+            summary,
+            settled,
+            payload,
+            session_id: out.session_id,
+        })
+    }
+
+    async fn split(
+        &self,
+        inputs: &ReviewMaterials<'_>,
+        diff: &DiffSummary,
+        cancel: &watch::Receiver<Option<String>>,
+    ) -> Result<(ReviewBackendOutput, Vec<VerifiedCandidate>), JobFailure> {
+        let results = run_concerns(|concern| self.review(inputs, Some(concern), cancel)).await;
+        check_not_cancelled(cancel)?;
+        let SplitResponses {
+            summaries,
+            candidates,
+            failures,
+        } = SplitResponses::aggregate(&self.job.job_id, results)?;
+        let (mut summary, findings, verification, session_id) = if candidates.is_empty() {
+            let summary = format!(
+                "No split reviewer reported a candidate finding, so no verifier ran.\n\n{}",
+                summaries.join("\n\n")
+            );
+            (summary, Vec::new(), Vec::new(), None)
+        } else {
+            let out = self.verify(inputs, diff, &candidates, cancel).await?;
+            let ReviewerAnswer::Verification {
+                summary,
+                findings,
+                verification,
+            } = out.answer
+            else {
+                return Err(wrong_answer());
+            };
+            let (findings, verification) = split::verified(&candidates, findings, verification)
+                .map_err(|error| JobFailure::failed(ERR_BACKEND_ERROR, error))?;
+            (summary, findings, verification, out.session_id)
+        };
+        if !failures.is_empty() {
+            let failed = failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            summary = format!(
+                "These concerns were not reviewed, because their reviewers failed: {failed}.\n\n{summary}"
+            );
+        }
+        let answer = ReviewerAnswer::Review {
+            verdict: ReviewVerdict::Comment,
+            summary,
+            findings,
+            resolutions: Vec::new(),
+        };
+        Ok((ReviewBackendOutput { answer, session_id }, verification))
+    }
+
+    async fn verify(
+        &self,
+        inputs: &ReviewMaterials<'_>,
+        diff: &DiffSummary,
+        candidates: &[split::Candidate],
+        cancel: &watch::Receiver<Option<String>>,
+    ) -> Result<ReviewBackendOutput, JobFailure> {
+        let ReviewRun {
+            svc, job, params, ..
+        } = *self;
+        let setup = inputs.prepared;
+        let prompt =
+            build_verification_prompt(params, &setup.anchor, inputs.context, diff, candidates)
+                .with_tracked_files(inputs.tracked_files.as_ref());
+        let id = format!("{}-verifier", job.job_id);
+        let request = svc.backend_request(
+            (self.track, id, Question::Verification),
+            &setup.workspace.path,
+            (prompt, None),
+            inputs.credentials.clone(),
+        );
+        match svc.execute_backend(request, cancel).await {
+            Ok(out) => Ok(out),
+            Err(error) => {
+                check_not_cancelled(cancel)?;
+                let failure = map_backend_failure(error, cancel);
+                let message = format!("the split review's verifier failed: {}", failure.code);
+                if failure.state != JobState::Failed {
+                    return Err(JobFailure { message, ..failure });
+                }
+                let detail = clip_middle(&failure.message, SPLIT_FAILURE_DETAIL_BYTES);
+                tracing::warn!(job_id = %job.job_id, code = failure.code, ?detail, "the split review's verifier failed");
+                let message = format!("{message}: {detail}");
+                Err(JobFailure { message, ..failure })
+            }
+        }
+    }
+}
+
+struct SplitResponses {
+    summaries: Vec<String>,
+    candidates: Vec<split::Candidate>,
+    failures: Vec<Concern>,
+}
+
+impl SplitResponses {
+    fn aggregate(
+        job_id: &str,
+        results: Vec<(Concern, Result<ReviewBackendOutput, JobFailure>)>,
+    ) -> Result<Self, JobFailure> {
+        let (mut summaries, mut finds, mut failures) = (Vec::new(), Vec::new(), Vec::new());
+        for (concern, result) in results {
+            match result.and_then(|out| match out.answer {
+                ReviewerAnswer::Review {
+                    summary, findings, ..
+                } => Ok((summary, findings)),
+                _ => Err(wrong_answer()),
+            }) {
+                Ok((summary, findings)) => {
+                    summaries.push(format!("{concern}: {summary}"));
+                    finds.push((concern, findings));
+                }
+                Err(mut failure) => {
+                    let detail = clip_middle(&failure.message, SPLIT_FAILURE_DETAIL_BYTES);
+                    tracing::warn!(%job_id, %concern, code = failure.code, ?detail, "a split reviewer failed");
+                    if let std::borrow::Cow::Owned(detail) = detail {
+                        failure.message = detail;
+                    }
+                    failures.push((concern, failure));
+                }
+            }
+        }
+        if summaries.is_empty() {
+            let first = &failures.first().ok_or_else(wrong_answer)?.1;
+            let details = failures
+                .iter()
+                .map(|(concern, failure)| {
+                    if first.state == JobState::Failed {
+                        format!("{concern} ({}): {}", failure.code, failure.message)
+                    } else {
+                        format!("{concern} ({})", failure.code)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (_, first) = failures.swap_remove(0);
+            return Err(JobFailure {
+                message: format!("every split reviewer failed: {details}"),
+                ..first
+            });
+        }
+        let failures = failures.into_iter().map(|(concern, _)| concern).collect();
+        Ok(Self {
+            summaries,
+            candidates: split::candidates(finds),
+            failures,
+        })
+    }
+}
+
+async fn run_concerns<T, F: Future<Output = T>>(run: impl Fn(Concern) -> F) -> Vec<(Concern, T)> {
+    let [correctness, security, compatibility] = Concern::ALL;
+    let (correctness_result, security_result, compatibility_result) =
+        tokio::join!(run(correctness), run(security), run(compatibility));
+    vec![
+        (correctness, correctness_result),
+        (security, security_result),
+        (compatibility, compatibility_result),
+    ]
+}
+
+#[cfg(test)]
+#[path = "review_panel_tests.rs"]
+mod tests;

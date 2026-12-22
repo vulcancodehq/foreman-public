@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "ticket": "confirm-ticket",
+  "root": 42,
+  "obligation": "search-time",
+  "verdict": "passed",
+  "reasons": [],
+  "accepted_budget": {
+    "statistic": "max",
+    "ceiling": 500,
+    "unit": "ms",
+    "samples": 2,
+    "warmup": 1,
+    "load": "normal"
+  },
+  "observed": {
+    "low": 200,
+    "high": 200,
+    "ok": 2,
+    "censored": 0,
+    "invalid": 0
+  },
+  "deployed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "window": {
+    "from": "2026-12-01T00:00:00Z",
+    "to": "2026-12-04T00:00:00Z"
+  },
+  "issued_at": "2026-12-01T00:00:00Z",
+  "imported_at": "2026-12-04T00:00:00Z",
+  "private": {
+    "statement": "not public"
+  }
+}

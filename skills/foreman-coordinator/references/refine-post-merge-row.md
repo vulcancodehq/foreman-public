@@ -1,0 +1,3 @@
+## Post-merge
+
+For coordinator-owned work moved after merge, use `post-merge: coordinator D<n>: <owed work>` only when the live issue already has the identified dated Decision with a scope-amendment receipt that quotes the corresponding Done-when item with amendment vocabulary. Leave the Done-when text unchanged. Obtain the scope-amendment receipt through [Authorized amendment](playbook-own-pr-authorized-amendment.md#authorized-amendment), then append the Decision with `foreman issue-write <repo> <issue> --append-decision --by coordinator --body-file -`, including that receipt as its `Authority:` line. Do not approve a coordinator row without that live receipted item amendment.

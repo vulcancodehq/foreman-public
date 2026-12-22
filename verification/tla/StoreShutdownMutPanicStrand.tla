@@ -1,0 +1,3 @@
+---- MODULE StoreShutdownMutPanicStrand ----
+EXTENDS StoreShutdown
+====

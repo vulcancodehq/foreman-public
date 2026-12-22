@@ -1,0 +1,39 @@
+[package]
+name = "foreman-relayd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-github.workspace = true
+foreman-runtime.workspace = true
+tokio = { workspace = true, features = ["net", "process", "sync"] }
+reqwest.workspace = true
+memchr.workspace = true
+apollo-parser.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+clap.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
+foreman-test-support.workspace = true
+nix.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "test-util", "time"] }
+wiremock.workspace = true

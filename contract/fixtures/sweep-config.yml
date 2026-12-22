@@ -1,0 +1,33 @@
+description: A deprecated sweep policy without its required model still fails the schema.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  sweep:
+    every: 24h
+    when: new-or-uncovered
+    effort: medium
+    max_areas: 3
+    max_issues: 3
+    max_usd_per_week: 25
+snapshot:
+  issues:
+    - number: 3
+      labels:
+        - area: app
+        - priority: p2
+        - spec: draft
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+expect:
+  - rule: config-invalid
+    subject: repo

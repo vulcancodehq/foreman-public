@@ -1,0 +1,73 @@
+{
+  "version": 2,
+  "repository": "synthetic-example/decisions",
+  "foreman_contract": 2,
+  "batch": {
+    "key": "decisions-r1",
+    "title": "Decision product"
+  },
+  "source": {
+    "specification": "decisions/specification.md",
+    "revision": "sha256:14748c3e3901588b73ef287b32641fed6e9c0780bd036ab5dfab02e36050d704"
+  },
+  "milestones": [
+    {
+      "title": "M1 Decision product"
+    }
+  ],
+  "open_questions": [
+    {
+      "id": "Q-001",
+      "summary": "Choose offer terms",
+      "requirements": ["REQ-001"],
+      "owner": "founder"
+    },
+    {
+      "id": "Q-002",
+      "summary": "Choose storage internals",
+      "requirements": ["REQ-001"],
+      "owner": "coordinator",
+      "delegation": "D-002"
+    }
+  ],
+  "delegations": [
+    {
+      "decision": "D-002",
+      "summary": "Delegate storage implementation choices",
+      "actions": ["implementation-choice"],
+      "grant": "routine"
+    }
+  ],
+  "items": [
+    {
+      "key": "release",
+      "title": "Decision product release",
+      "type": "Epic",
+      "labels": ["area: app"],
+      "body": "## Goal\n\nGroup the release.\n\n## Done when\n\n- [ ] Declining preserves access; retry preserves the draft.\n\n## Out of scope\n\nSync.\n\n## Choices made\n\nPublication carries intent only.\n\n## Requirements\n\n- None; see enabling rationale. Source: decisions/specification.md @ sha256:14748c3e3901588b73ef287b32641fed6e9c0780bd036ab5dfab02e36050d704",
+      "requirements": [],
+      "enabling": "Groups the release."
+    },
+    {
+      "key": "offer",
+      "title": "Deliver the optional offer",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "spec: draft", "needs: decision"],
+      "milestone": "M1 Decision product",
+      "parent": "release",
+      "requirements": ["REQ-001"],
+      "questions": ["Q-001", "Q-002"],
+      "body": "## Goal\n\nDeliver the offer and recoverable storage.\n\n## Done when\n\n- [ ] Declining preserves access; retry preserves the draft.\n\n## Out of scope\n\nSync.\n\n## Choices made\n\nPublication carries intent only.\n\n## Requirements\n\n- REQ-001: decisions/specification.md @ sha256:14748c3e3901588b73ef287b32641fed6e9c0780bd036ab5dfab02e36050d704\n\n## Decision needed, 2026-10-15 (Q1; founder; source: decisions/specification.md#Q-001)\n\nChoose offer terms.\n\n## Decision needed, 2026-10-15 (Q2; coordinator; source: decisions/specification.md#Q-002)\n\nChoose storage internals within D-002.\n\n## Decision, 2026-10-15 (founder; D1; source: decisions/specification.md#D-002): Delegate storage implementation choices\n\nDelegates: implementation-choice. Intent only; no runtime authority."
+    },
+    {
+      "key": "store-submission",
+      "title": "Submit to the store",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "needs: human"],
+      "milestone": "M1 Decision product",
+      "parent": "release",
+      "requirements": ["REQ-002"],
+      "body": "## Goal\n\nA person submits and records the store result.\n\n## Done when\n\n- [ ] Record the store result or rejection.\n\n## Out of scope\n\nSync.\n\n## Choices made\n\nPublication carries intent only.\n\n## Requirements\n\n- REQ-002: decisions/specification.md @ sha256:14748c3e3901588b73ef287b32641fed6e9c0780bd036ab5dfab02e36050d704"
+    }
+  ]
+}

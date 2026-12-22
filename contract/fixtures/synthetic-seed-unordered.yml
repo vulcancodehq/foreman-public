@@ -1,0 +1,114 @@
+description: An Epic's seed leaf must block UI leaves through local native dependencies.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**/*.ts]
+        recipes: [qa/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+    - number: 2
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [5, 3, 7, 4, 6, 8]
+      body: |
+        ## Goal
+        Show task history and activity.
+    - number: 3
+      labels: &draft ["area: app", "priority: p2", "spec: draft"]
+      blockedBy: [4]
+      body: |
+        ## Goal
+        Populate SYNTHETIC-FIXTURES for task history.
+        ## Done when
+        - [ ] Demo history includes completed tasks.
+        ## Out of scope
+        Task history UI.
+        ## Choices made
+        - Use generated tasks.
+    - number: 4
+      labels: ["area: app", "priority: p2", "spec: ready"]
+      body: |
+        ## Goal
+        Show completed tasks.
+        ## Done when
+        - [ ] Completed tasks appear in history.
+        ## Out of scope
+        Data generation.
+        ## Choices made
+        - Render tasks newest first.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["app/history.ts#render"]
+          run_surface: none
+        ```
+    - number: 5
+      labels: *draft
+      body: |
+        ## Goal
+        Add activity to `app/views/activity.ts#render` for the state named in `qa/scenarios/designs/activity/uncertified.yml`.
+        ## Done when
+        - [ ] Recent activity appears.
+        ## Out of scope
+        Data generation.
+        ## Choices made
+        - Use a timeline.
+    - number: 6
+      labels: *draft
+      blockedBy: [3]
+      body: |
+        ## Goal
+        Expose demo task counts through the reporting API.
+        ## Done when
+        - [ ] The API returns one count per status.
+        ## Out of scope
+        Activity timeline.
+        ## Choices made
+        - Group by status.
+    - number: 7
+      labels: *draft
+      blockedBy: [6]
+      body: |
+        ## Goal
+        Show totals from the synthetic seed in `app/views/totals.ts`.
+        ## Done when
+        - [ ] Totals match the API response.
+        ## Out of scope
+        Changes to the reporting API.
+        ## Choices made
+        - Show totals by status.
+    - number: 8
+      labels: *draft
+      body: |
+        ## Goal
+        Adapt the task service used by #4 in `app/history.ts`.
+        ## Done when
+        - [ ] The task service returns archived task records.
+        ## Out of scope
+        Changes to the history page.
+        ## Choices made
+        - Include the archive timestamp.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: [server/history.ts]
+          reads: [app/history.ts]
+          run_surface: none
+        ```
+expect:
+  - rule: synthetic-seed-unordered
+    subject: "#3"

@@ -1,0 +1,54 @@
+description: "A control pause and goal pause are valid; a paused leaf warns"
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+      labels: [foreman: paused]
+    - number: 2
+      type: Epic
+      title: Paused goal
+      labels: [area: app, foreman: paused]
+      milestone: null
+      subIssues: [3]
+      body: |
+        ## Goal
+        Deliver the goal.
+    - number: 3
+      title: Draft child
+      labels: [area: app, priority: p2, spec: draft]
+      parent: 2
+      body: |
+        ## Goal
+        Deliver the child.
+
+        ## Done when
+        - [ ] The child works.
+
+        ## Out of scope
+        Other work.
+
+        ## Choices made
+        Use the existing approach.
+    - number: 4
+      title: Paused leaf
+      labels: [area: app, priority: p2, spec: draft, foreman: paused]
+      body: |
+        ## Goal
+        Deliver the leaf.
+
+        ## Done when
+        - [ ] The leaf works.
+
+        ## Out of scope
+        Other work.
+
+        ## Choices made
+        Use the existing approach.
+expect:
+  - { rule: paused-not-parent, subject: "#4" }

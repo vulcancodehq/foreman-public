@@ -1,0 +1,115 @@
+description: A named recipe check and none are valid; legacy free text warns.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+      body: "Add `foreman: paused` to pause new lanes."
+    - number: 2
+      type: Task
+      title: Named verification
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        A named recipe check verifies the merge.
+
+        ## Done when
+        - [ ] The feature check passes.
+
+        ## Out of scope
+        None.
+
+        ## Choices made
+        Use the reviewed web smoke recipe.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [app/login.ts]
+          run_surface: skills/verify-notes#create-note
+        ```
+    - number: 3
+      type: Task
+      title: No verification
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        No post-merge check is required.
+
+        ## Done when
+        - [ ] The unit test passes.
+
+        ## Out of scope
+        None.
+
+        ## Choices made
+        No run surface.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [app/copy.ts]
+          run_surface: none
+        ```
+    - number: 4
+      type: Task
+      title: Legacy free-text verification
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        An old lane still parses.
+
+        ## Done when
+        - [ ] The unit test passes.
+
+        ## Out of scope
+        None.
+
+        ## Choices made
+        Migrate the old value through refinement.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [app/legacy.ts]
+          run_surface: "check the app live"
+        ```
+    - number: 5
+      type: Task
+      title: Invalid parent segment
+      labels: [area: app, priority: p2, spec: ready]
+      body: |
+        ## Goal
+        A parent path segment cannot name a recipe.
+
+        ## Done when
+        - [ ] The reference is rejected.
+
+        ## Out of scope
+        None.
+
+        ## Choices made
+        Keep repository paths relative.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [app/invalid.ts]
+          run_surface: skills/../verify-notes#create-note
+        ```
+expect:
+  - { rule: run-surface-free-text, subject: "#4" }
+  - { rule: run-surface-free-text, subject: "#5" }

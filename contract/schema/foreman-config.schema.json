@@ -1,0 +1,781 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:contract:2:foreman-config",
+  "title": "Foreman repository configuration (.github/foreman.yml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "areas", "merge"],
+  "$defs": {
+    "check_reference": {
+      "description": "Named check in a reviewed repository recipe directory: <recipe-dir>#<check-id>.",
+      "type": "string",
+      "pattern": "^(?:(?!\\.{1,2}/)[^\\s/#\\\\]+/)*(?!\\.{1,2}#)[^\\s/#\\\\]+#[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "checkEntry": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "app"],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "app": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]*$"
+            }
+          }
+        }
+      ]
+    },
+    "argv": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000]+$"
+      }
+    }
+  },
+  "properties": {
+    "visual_qa": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario_dir", "ui_paths"],
+      "properties": {
+        "scenario_dir": {
+          "type": "string",
+          "pattern": "^(?:(?!\\.{1,2}/)[^\\s/#\\\\]+/)*(?!\\.{1,2}$)[^\\s/#\\\\]+$"
+        },
+        "ui_paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths", "recipes"],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "recipes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/check_reference"
+                }
+              }
+            }
+          }
+        },
+        "shared_paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths", "affects"],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "affects": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/check_reference"
+                }
+              }
+            }
+          },
+          "default": []
+        },
+        "exemptions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["paths"],
+            "properties": {
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          "default": []
+        },
+        "incremental_rounds": {
+          "type": "boolean"
+        },
+        "generated_acceptance": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "recipes"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^(?:(?!\\.{1,2}/)[^\\s\\u0000-\\u001f\\u007f/#\\\\*?\\[\\]{}()!+:]+/)*(?!\\.{1,2}$)[^\\s\\u0000-\\u001f\\u007f/#\\\\*?\\[\\]{}()!+:]+\\.json$"
+              },
+              "recipes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                  "$ref": "#/$defs/check_reference"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "contract": {
+      "description": "Contract version this repository conforms to.",
+      "const": 2
+    },
+    "areas": {
+      "description": "The allowed values of the `area:` label family, without the prefix.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9 -]*$"
+      }
+    },
+    "milestones": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pattern": {
+          "description": "Regex every open milestone title must match. Milestones are ordered by natural sort of the title.",
+          "type": "string",
+          "default": "^(v\\d+|M\\d+)"
+        }
+      }
+    },
+    "implementer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skill": {
+          "type": "string",
+          "default": "pair:implement"
+        },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "provider", "harness", "model"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]+$",
+                "not": {
+                  "const": "primary"
+                }
+              },
+              "provider": {
+                "enum": ["openrouter"]
+              },
+              "harness": {
+                "enum": ["claude", "codex", "agy"]
+              },
+              "model": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "effort": {
+                "type": "string"
+              },
+              "min_credits_usd": {
+                "type": "number",
+                "minimum": 0
+              },
+              "context_window_tokens": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "auto_compact_window_tokens": {
+                "type": "integer",
+                "minimum": 100000,
+                "maximum": 1000000
+              },
+              "max_output_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 128000
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "harness": {
+                      "const": "claude"
+                    }
+                  },
+                  "required": ["harness"]
+                },
+                "then": {
+                  "properties": {
+                    "effort": {
+                      "enum": ["low", "medium", "high", "xhigh", "max"]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "harness": {
+                      "const": "codex"
+                    }
+                  },
+                  "required": ["harness"]
+                },
+                "then": {
+                  "properties": {
+                    "effort": {
+                      "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]
+                    },
+                    "context_window_tokens": false,
+                    "auto_compact_window_tokens": false,
+                    "max_output_tokens": false
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "harness": {
+                      "const": "agy"
+                    }
+                  },
+                  "required": ["harness"]
+                },
+                "then": {
+                  "properties": {
+                    "effort": {
+                      "enum": ["low", "medium", "high", "xhigh"]
+                    },
+                    "context_window_tokens": false,
+                    "auto_compact_window_tokens": false,
+                    "max_output_tokens": false
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "lanes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit_statuses": {
+          "description": "Whether lanes post commit statuses through the lanes App.",
+          "type": "boolean",
+          "default": false
+        },
+        "max_parallel": {
+          "description": "The WIP limit.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 2
+        },
+        "max_running": {
+          "description": "Maximum process-running lanes, separately from PRs awaiting review.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "refine_ahead": {
+          "description": "Issues refinement keeps ready beyond the free lane slots.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 1
+        },
+        "soft_doc_touches": {
+          "description": "Additive Markdown paths, globs, or sections exempt from lane overlap and base staleness.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "review_round_alert": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5
+        },
+        "stalled_alert_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 240
+        },
+        "overdue_p90_multiple": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        },
+        "review_stalled_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30
+        },
+        "disarmed_alert_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30
+        }
+      }
+    },
+    "merge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required_checks"],
+      "properties": {
+        "method": {
+          "enum": ["squash", "merge", "rebase"],
+          "default": "squash"
+        },
+        "auto": {
+          "type": "boolean",
+          "default": true
+        },
+        "required_checks": {
+          "description": "Status check contexts the default branch must require. Foreman never arms auto-merge unless all are required.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/checkEntry"
+          }
+        }
+      }
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checks"],
+      "properties": {
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/checkEntry"
+          }
+        },
+        "required_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/checkEntry"
+          }
+        }
+      }
+    },
+    "pair": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "properties": {
+        "auto_merge": {
+          "enum": ["off", "squash", "merge", "rebase"]
+        },
+        "post_as": {
+          "enum": ["self", "bot"]
+        },
+        "implementer_model": {
+          "deprecated": true,
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "implementer_effort": {
+          "deprecated": true,
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "designer_model": { "deprecated": true },
+        "designer_effort": { "deprecated": true },
+        "reviewer_model": { "deprecated": true },
+        "reviewer_effort": { "deprecated": true },
+        "evidence_repeat": {
+          "description": "When a lane repeats refactor and risky-change evidence after its first pushed head (§2 Pair settings). Omitted means every-head.",
+          "enum": ["every-head", "once-per-pr"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "serial_resources": {
+      "description": "Resources at most one open PR may hold at a time.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "paths"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "allocate": {
+            "description": "`sequential`: foreman assigns the next number (e.g. migrations).",
+            "enum": ["sequential", "none"],
+            "default": "none"
+          }
+        }
+      }
+    },
+    "hotspots": {
+      "description": "Globs where any two lanes run serially.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verification": {
+      "description": "Post-merge verification target settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "production_environments": {
+          "description": "Environment identities outside isolated test environments that checks may target.",
+          "type": "array",
+          "default": [],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ci_minutes_stop": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "github_defer_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 20
+        }
+      }
+    },
+    "sweep": {
+      "description": "Deprecated: the Pair codebase sweep was removed. The policy is still validated so conforming files stay conforming, and Foreman ignores it.",
+      "deprecated": true,
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["every", "model", "max_usd_per_week"],
+      "properties": {
+        "every": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*[hd]$"
+        },
+        "when": {
+          "enum": ["new-or-uncovered"],
+          "default": "new-or-uncovered"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "effort": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "max_areas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 3
+        },
+        "max_issues": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 3
+        },
+        "max_usd_per_week": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "control_issue": {
+      "description": "Open, pinned issue whose foreman: paused label pauses the whole repository; the same label on a parent issue pauses only that goal (\u00a75). Foreman may set the control issue body at creation, then reads the label without editing the body.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "pr_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commands"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "\\S",
+          "default": "check"
+        },
+        "setup": {
+          "enum": ["auto", "none"],
+          "default": "auto"
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/argv"
+          }
+        },
+        "budget_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 30
+        }
+      }
+    },
+    "ci": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile"],
+      "properties": {
+        "profile": {
+          "enum": ["main-gated", "pr-gated"]
+        },
+        "check": {
+          "type": "string",
+          "pattern": "\\S",
+          "default": "check"
+        },
+        "commands": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/argv"
+          }
+        },
+        "setup": {
+          "enum": ["auto", "none"]
+        },
+        "doc_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "schedule": {
+          "type": "string",
+          "pattern": "^\\S+ \\S+ \\S+ \\S+ \\S+$"
+        },
+        "release": {
+          "$ref": "#/$defs/argv"
+        },
+        "body_check": {
+          "type": "boolean",
+          "default": false
+        },
+        "title_check": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "design": {
+      "description": "Optional design policy. New optional keys preserve contract version 2.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skill": {
+          "type": "string",
+          "pattern": "\\S",
+          "default": "pair:design"
+        },
+        "seed_export": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Committed seed export path, read from the trusted default-branch commit."
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        }
+      }
+    },
+    "performance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workloads"],
+      "properties": {
+        "workloads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "boundary",
+              "measure",
+              "input_classes",
+              "budgets"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "adapter": {
+                "type": "string",
+                "minLength": 1
+              },
+              "boundary": {
+                "enum": ["statement", "step", "endpoint", "interaction"]
+              },
+              "capture": {
+                "$ref": "#/$defs/argv"
+              },
+              "measure": {
+                "$ref": "#/$defs/argv"
+              },
+              "input_classes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "budgets": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "metric",
+                    "unit",
+                    "statistic",
+                    "ceiling",
+                    "samples",
+                    "warmup",
+                    "load"
+                  ],
+                  "properties": {
+                    "metric": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "unit": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "statistic": {
+                      "enum": ["max", "median", "p95"]
+                    },
+                    "ceiling": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "samples": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "warmup": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "load": {
+                      "enum": ["quiet", "normal"]
+                    }
+                  }
+                }
+              },
+              "metric_source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "invalid_run_policy": {
+                "type": "string",
+                "minLength": 1
+              },
+              "limits": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

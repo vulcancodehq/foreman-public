@@ -1,0 +1,18 @@
+description: A conforming tracker opts additive Markdown paths and sections into soft overlap checks.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  lanes:
+    soft_doc_touches:
+      - docs/commands.md
+      - 'docs/guides/**/*.md'
+      - docs/setup.md#roles-file
+  hotspots: [contract/CONTRACT.md]
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+expect: []

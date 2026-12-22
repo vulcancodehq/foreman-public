@@ -1,0 +1,499 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV, RpcError};
+use foreman_test_support::{MockUnixRpcServer as MockRpcServer, create_fifo};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn pair_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_pair"))
+}
+
+fn run_pair(cmdline: &str, extra: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(pair_bin());
+    cmd.args(cmdline.split_whitespace()).args(extra);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn pair")
+}
+
+fn run_pair_json(cmdline: &str, extra: &[&str], envs: &[(&str, &str)]) -> (i32, Value, String) {
+    let out = run_pair(cmdline, extra, envs);
+    let code = out.status.code().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON for `{cmdline}` (exit={code}): {e}\nstdout={}\nstderr={stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    (code, val, stderr)
+}
+
+#[test]
+fn pair_version_and_forbidden_override_flags_fail_closed() {
+    let ver = run_pair("--version", &[], &[]);
+    assert_eq!(ver.status.code(), Some(EXIT_OK));
+    assert!(String::from_utf8_lossy(&ver.stdout).starts_with("pair "));
+
+    for cmd in [
+        "review --reviewer-model gpt-4o",
+        "review --reviewer-effort low",
+        "review --post-as admin",
+        "review --app-id 12345",
+        "review --private-key-path /etc/secret.pem",
+        "discuss --reviewer-model gpt-4o",
+        "merge-plan --app-id 12345",
+    ] {
+        assert_eq!(
+            run_pair(cmd, &[], &[]).status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "cmd={cmd}"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let big = tmp.path().join("huge.txt");
+    fs::write(&big, vec![b'x'; 64 * 1024 + 1]).unwrap();
+    let real_ctx = tmp.path().join("ctx.txt");
+    fs::write(&real_ctx, "valid context").unwrap();
+    let sym_ctx = tmp.path().join("ctx-link.txt");
+    std::os::unix::fs::symlink(&real_ctx, &sym_ctx).unwrap();
+    let loop_dir = tmp.path().join("loop");
+    std::os::unix::fs::symlink("loop", &loop_dir).unwrap();
+    let loop_ctx = loop_dir.join("ctx.txt");
+    let fifo_ctx = tmp.path().join("ctx.fifo");
+    create_fifo(&fifo_ctx).unwrap();
+    let (h40, b40) = ("1".repeat(40), "2".repeat(40));
+    for (label, path) in [
+        ("oversized", &big),
+        ("symlink", &sym_ctx),
+        ("ancestor symlink loop", &loop_ctx),
+        ("fifo", &fifo_ctx),
+    ] {
+        let out = run_pair(
+            &format!(
+                "--json --reviewer-socket /nonexistent/reviewer.sock review --repo acme/app --pr 7 --head {h40} --base {b40} --base-ref main"
+            ),
+            &["--context-file", path.to_str().unwrap()],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(EXIT_USAGE_OR_ERROR), "{label}");
+        assert!(
+            out.stdout.is_empty(),
+            "{label} context should fail locally before RPC"
+        );
+    }
+
+    let decl = "a".repeat(64);
+    for cmd in [
+        "--json --reviewer-socket /nonexistent/r.sock review --repo acme/app --pr 7 --head 1111111 --base 2222222 --base-ref main",
+        &format!(
+            "--json --reviewer-socket /nonexistent/r.sock merge-plan --repo acme/app --pr 7 --head 1111111 --base {b40} --base-ref main --default-branch main --declaration-identity {decl}"
+        ),
+        "--json --foremand-socket /nonexistent/f.sock land --repo acme/app --pr 7 --head 1111111",
+        "--json --foremand-socket /nonexistent/f.sock wait-checks --repo acme/app --pr 7 --head 1111111",
+        "--json --reviewer-socket /nonexistent/r.sock discuss --repo acme/app --pr 7 --loop-id l1 --round 1 --finding f-1 --input - --context-file -",
+    ] {
+        let r = run_pair(cmd, &[], &[]);
+        assert_eq!(r.status.code(), Some(EXIT_USAGE_OR_ERROR), "cmd={cmd}");
+        assert!(
+            r.stdout.is_empty(),
+            "expected local usage error for cmd={cmd}"
+        );
+    }
+}
+
+#[test]
+fn pair_ping_reports_roles_file_errors() {
+    for message in [None, Some("roles file /etc/foreman/roles.json is missing")] {
+        let reply = move |op: &str, _: &Value| {
+            assert_eq!(op, "reviewer.ping");
+            let mut status = json!({ "status": "ok", "backend": "codex", "model": "gpt-6.2-sol" });
+            if let Some(error) = message {
+                status["roles_file"] = json!({
+                    "path": "/etc/foreman/roles.json", "state": "missing", "error": error
+                });
+            }
+            Ok(status)
+        };
+        let server = MockRpcServer::start("reviewer.sock", reply);
+        let socket = server.socket_path.to_str().unwrap();
+        let out = run_pair("ping", &["--reviewer-socket", socket], &[]);
+        assert_eq!(out.status.code(), Some(EXIT_OK));
+        let human = String::from_utf8(out.stdout).unwrap();
+        assert!(human.contains("gpt-6.2-sol"));
+        assert_eq!(
+            human.contains("roles file /etc/foreman/roles.json is missing"),
+            message.is_some(),
+            "{human}"
+        );
+    }
+}
+
+#[test]
+fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
+    let files_tmp = TempDir::new().unwrap();
+    let local_file = files_tmp.path().join("hello.txt");
+    fs::write(&local_file, b"hello relay\n").unwrap();
+    let head = "a".repeat(40);
+    let add_spec = format!("src/hello.txt={}", local_file.display());
+
+    let dry = Command::new(pair_bin())
+        .env_remove(FOREMAN_LANE_CAP_ENV)
+        .args(format!("--relay-socket /nonexistent/relay.sock --json push --repo acme/app --branch feat/123 --expected-head {head} --delete old.txt --dry-run").split_whitespace())
+        .args(["--message", "feat: demo\n\nBody", "--add", &add_spec])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(EXIT_OK));
+    let dj: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(
+        (dj["dry_run"].as_bool(), dj["mutation"].as_str()),
+        (Some(true), Some("createCommitOnBranch"))
+    );
+
+    let empty_file = files_tmp.path().join("empty.bin");
+    let bin_file = files_tmp.path().join("bin.dat");
+    let link_file = files_tmp.path().join("link.txt");
+    fs::write(&empty_file, b"").unwrap();
+    fs::write(&bin_file, [0x00u8, 0xff, 0x01, 0x80]).unwrap();
+    std::os::unix::fs::symlink(&local_file, &link_file).unwrap();
+
+    let wf_cmd = format!(
+        "push --repo acme/app --branch feat/123 --expected-head {head} --message bad --dry-run"
+    );
+    for bad_repo_path in [
+        ".github/workflows/ci.yml",
+        ".GitHub/workflows/ci.yml",
+        ".git/config",
+        "sub/.GIT/HEAD",
+    ] {
+        let bad_add = format!("{bad_repo_path}={}", local_file.display());
+        assert_eq!(
+            run_pair(&wf_cmd, &["--add", &bad_add], &[]).status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "path={bad_repo_path}"
+        );
+    }
+    let sym_add = format!("src/link.txt={}", link_file.display());
+    assert_eq!(
+        run_pair(&wf_cmd, &["--add", &sym_add], &[]).status.code(),
+        Some(EXIT_USAGE_OR_ERROR),
+        "symlink local file must fail closed"
+    );
+
+    let secret = "cap_v1_top_secret_never_leak_xyz123";
+    let oid = "9".repeat(40);
+    let oid_srv = oid.clone();
+    let relay = MockRpcServer::start("relay.sock", move |op, p| {
+        assert_eq!(op, "relay.graphql");
+        let br = p["variables"]["input"]["branch"]["branchName"].as_str();
+        if br == Some("trigger-error") {
+            let tok = p["capability"].as_str().unwrap();
+            return Err(RpcError::new(
+                format!("unauthorized_{tok}"),
+                format!("rejected {tok}"),
+            ));
+        }
+        if br == Some("trigger-gql-error") {
+            let tok = p["capability"].as_str().unwrap();
+            return Ok(json!({
+                "status": 200,
+                "headers": {},
+                "body": {"data": null, "errors": [{"message": format!("head mismatch for {tok}")}]}
+            }));
+        }
+        Ok(json!({
+            "status": 200,
+            "headers": {},
+            "body": {"data": {"createCommitOnBranch": {"commit": {"oid": oid_srv, "url": "https://github.com/acme/app/commit/9999"}}}}
+        }))
+    });
+
+    let envs = [
+        ("FOREMAN_RELAY_SOCKET", relay.socket_path.to_str().unwrap()),
+        (FOREMAN_LANE_CAP_ENV, secret),
+    ];
+    let add_empty = format!("src/empty.bin={}", empty_file.display());
+    let add_bin = format!("src/bin.dat={}", bin_file.display());
+    let live_cmd = format!(
+        "--json push --repo acme/app --branch feat/123 --expected-head {head} --delete obsolete.txt"
+    );
+    let (c, live, err) = run_pair_json(
+        &live_cmd,
+        &[
+            "--message",
+            "feat: push via relay",
+            "--add",
+            &add_spec,
+            "--add",
+            &add_empty,
+            "--add",
+            &add_bin,
+        ],
+        &envs,
+    );
+    assert_eq!(
+        (c, live["oid"].as_str()),
+        (EXIT_OK, Some(oid.as_str())),
+        "err={err}"
+    );
+
+    let reqs = relay.captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let fc = &reqs[0].1["variables"]["input"]["fileChanges"];
+    assert_eq!(reqs[0].1["capability"], secret);
+    assert_eq!(fc["additions"][0]["contents"], "aGVsbG8gcmVsYXkK");
+    assert_eq!(fc["additions"][1]["contents"], "");
+    assert_eq!(fc["additions"][2]["contents"], "AP8BgA==");
+    assert_eq!(fc["deletions"][0]["path"], "obsolete.txt");
+    drop(reqs);
+
+    for bad_branch in ["trigger-error", "trigger-gql-error"] {
+        let err_cmd = format!(
+            "--json push --repo acme/app --branch {bad_branch} --expected-head {head} --message trigger"
+        );
+        let err_out = run_pair(&err_cmd, &[], &envs);
+        assert_eq!(
+            err_out.status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "branch={bad_branch}"
+        );
+        let out_txt = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&err_out.stdout),
+            String::from_utf8_lossy(&err_out.stderr)
+        );
+        assert!(
+            !out_txt.contains(secret),
+            "FOREMAN_LANE_CAP leaked on {bad_branch}: {out_txt}"
+        );
+        assert!(out_txt.contains("[REDACTED]"), "branch={bad_branch}");
+    }
+}
+
+#[test]
+fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
+    let head = "a".repeat(40);
+    let default_head = "b".repeat(40);
+    let attempt = "1777e0fa-7704-4f4e-91f7-72b788c3c6b0";
+    let cap = "fixture-cap-for-branch-create";
+    let missing = json!({"message": "Branch not found"});
+    let repository_id = (
+        "PushRepositoryId",
+        Ok(json!({"data": {"repository": {"id": "R_acme_app"}}})),
+    );
+    let created = (
+        "CreateBranch",
+        Ok(json!({"data": {"createRef": {"ref": {"name": "refs/heads/feat/123"}}}})),
+    );
+    let retry = (
+        "CreateCommit",
+        Ok(json!({"data": {"createCommitOnBranch": {"commit": {"oid": "9".repeat(40)}}}})),
+    );
+    let create_ref_errors = |errors| ("CreateBranch", Ok(json!({"errors": errors})));
+    let race = |message| create_ref_errors(json!([{"message": message}]));
+    let permission_message = "Resource not accessible by integration";
+    let forbidden = json!({"type": "FORBIDDEN", "message": permission_message});
+    let denied = create_ref_errors(json!([forbidden]));
+    let tree = |digit: &str| json!({"oid": digit.repeat(40)});
+    let comparison = |base, default| {
+        (
+            "PushWorkflowBase",
+            Ok(json!({"data": {"repository": {
+                "base": {"workflows": base},
+                "defaultBranchRef": {
+                    "name": "main",
+                    "target": {"oid": default_head, "workflows": default},
+                },
+            }}})),
+        )
+    };
+    for (error, branch_operations, expected) in [
+        (
+            json!({"message": "No ref found for 'refs/heads/feat/123'"}),
+            vec![created.clone(), retry.clone()],
+            EXIT_OK,
+        ),
+        (
+            json!({"message": "Could not resolve to a Ref with the name feat/123"}),
+            vec![race("Reference already exists"), retry.clone()],
+            EXIT_OK,
+        ),
+        (
+            missing.clone(),
+            vec![
+                race("A ref named refs/heads/feat/123 ALREADY EXISTS."),
+                retry.clone(),
+            ],
+            EXIT_OK,
+        ),
+        (
+            missing.clone(),
+            vec![
+                created.clone(),
+                (
+                    "CreateCommit",
+                    Ok(json!({"errors": [{"message": format!("head mismatch for {cap}")}]})),
+                ),
+            ],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            json!({"type": "NOT_FOUND", "path": ["createCommitOnBranch", "branch"]}),
+            vec![created, retry],
+            EXIT_OK,
+        ),
+        (
+            json!({"type": "NOT_FOUND", "message": "Repository not found"}),
+            vec![],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            missing.clone(),
+            vec![denied.clone(), comparison(tree("c"), tree("d"))],
+            3,
+        ),
+        (
+            missing.clone(),
+            vec![
+                create_ref_errors(json!([{
+                    "message": format!("Cannot update a workflow without `WORKFLOWS` permission ({cap})")
+                }])),
+                comparison(Value::Null, tree("d")),
+            ],
+            3,
+        ),
+        (
+            missing.clone(),
+            vec![denied.clone(), comparison(tree("c"), tree("c"))],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            missing.clone(),
+            vec![
+                denied.clone(),
+                (
+                    "PushWorkflowBase",
+                    Ok(json!({"data": {"repository": {"defaultBranchRef": null}}})),
+                ),
+            ],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            missing.clone(),
+            vec![
+                denied.clone(),
+                (
+                    "PushWorkflowBase",
+                    Err(RpcError::new("upstream_error", "comparison unavailable")),
+                ),
+            ],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            missing.clone(),
+            vec![create_ref_errors(
+                json!([forbidden, {"message": "Invalid ref"}]),
+            )],
+            EXIT_USAGE_OR_ERROR,
+        ),
+        (
+            missing,
+            vec![(
+                "CreateBranch",
+                Err(RpcError::new(
+                    "disallowed_operation",
+                    "createRef cannot target a protected branch",
+                )),
+            )],
+            EXIT_USAGE_OR_ERROR,
+        ),
+    ] {
+        let last_operation = branch_operations.last().map(|(op, _)| *op);
+        let operations: Vec<_> = std::iter::once(("CreateCommit", Ok(json!({"errors": [error]}))))
+            .chain((!branch_operations.is_empty()).then(|| repository_id.clone()))
+            .chain(branch_operations)
+            .collect();
+        let expected_operations: Vec<_> = operations.iter().map(|(op, _)| *op).collect();
+        let call_index = AtomicUsize::new(0);
+        let relay = MockRpcServer::start("relay.sock", move |op, _| {
+            assert_eq!(op, "relay.graphql");
+            let (_, response) = &operations[call_index.fetch_add(1, Ordering::SeqCst)];
+            response
+                .clone()
+                .map(|body| json!({"status": 200, "body": body}))
+        });
+        let envs = [
+            ("FOREMAN_RELAY_SOCKET", relay.socket_path.to_str().unwrap()),
+            (FOREMAN_LANE_CAP_ENV, cap),
+        ];
+        let (exit, result, stderr) = run_pair_json(
+            &format!(
+                "--json push --repo acme/app --branch feat/123 --expected-head {head} --issue 123 --attempt-id {attempt} --delete old.txt"
+            ),
+            &["--message", "feature commit"],
+            &envs,
+        );
+        assert_eq!(exit, expected, "{result} {stderr}");
+        assert!(!stderr.contains(cap));
+        assert!(!result.to_string().contains(cap));
+        if expected == 3 {
+            assert_eq!(result["code"], "stale_workflow_base");
+            let message = result["error"].as_str().unwrap();
+            for detail in [
+                "feat/123",
+                "--expected-head",
+                &head[..7],
+                "main",
+                &default_head[..7],
+                ".github/workflows",
+                "rebase",
+            ] {
+                assert!(message.to_ascii_lowercase().contains(detail), "{message}");
+            }
+        } else if last_operation == Some("PushWorkflowBase") {
+            assert_eq!(result["error"], format!("createRef: {permission_message}"));
+        }
+
+        let calls = relay.captured.lock().unwrap();
+        let actual_operations: Vec<_> = calls
+            .iter()
+            .map(|(_, params)| params["operation_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_operations, expected_operations, "{error} {stderr}");
+        if last_operation.is_none() {
+            continue;
+        }
+        if last_operation == Some("CreateCommit") {
+            assert_eq!(calls[0].1, calls[3].1);
+        }
+        if last_operation == Some("PushWorkflowBase") {
+            assert_eq!(
+                calls[3].1["variables"],
+                json!({"owner": "acme", "name": "app", "expectedHead": head})
+            );
+        }
+        for (_, params) in calls.iter() {
+            assert_eq!(params["capability"], cap);
+            assert_eq!(params["repo"], "acme/app");
+            assert_eq!(params["issue"], 123);
+            assert_eq!(params["attempt_id"], attempt);
+        }
+        assert_eq!(calls[0].1["variables"]["input"]["expectedHeadOid"], head);
+        assert_eq!(
+            calls[1].1["variables"],
+            json!({"owner": "acme", "name": "app"})
+        );
+        assert_eq!(
+            calls[2].1["variables"]["input"],
+            json!({
+                "repositoryId": "R_acme_app", "name": "refs/heads/feat/123", "oid": head,
+            })
+        );
+    }
+}

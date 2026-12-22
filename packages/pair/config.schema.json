@@ -1,0 +1,526 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pair configuration",
+  "description": "Partial global config.json, repository .pair.json, or launcher config. Foreman launcher integration will supply its Pair settings through launcher config, above .pair.json and the global file. Omitted keys inherit lower-precedence settings, then runner defaults. Compatibility is checked again after merging layers. Defaults are annotations, not inserted settings. Only split_min_lines accepts explicit null. Deprecated keys of removed features are accepted with any value and ignored. QA evidence delivery fields describe only the QA account file consumed by qa-publish; they are not general Pair CLI or launcher settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional editor schema reference (local path or URI). Preserved on disk, excluded from effective config and sources; never fetched by Pair. Not accepted as a CLI key=value setting.",
+      "minLength": 1
+    },
+    "reviewer_model": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Configure the reviewer role with foreman roles set reviewer.",
+      "enum": [
+        "haiku",
+        "sonnet",
+        "opus",
+        "fable",
+        "claude-fable-5-2",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-helium"
+      ]
+    },
+    "reviewer_effort": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Configure the reviewer role with foreman roles set reviewer.",
+      "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    "implementer_model": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Foreman includes the configured value in launcher config. Configure the implementer role with foreman roles set implementer.",
+      "enum": [
+        "haiku",
+        "sonnet",
+        "opus",
+        "fable",
+        "claude-fable-5-2",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-helium"
+      ]
+    },
+    "implementer_effort": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Foreman includes the configured value in launcher config. Configure the implementer role with foreman roles set implementer.",
+      "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    "implementer_attribution": {
+      "type": "string",
+      "description": "Publish the implementer footer in the attribution command and at every review start. off preserves the supplied PR body without attribution reads or writes; implementer facts remain available. Omitted: inherit, otherwise on.",
+      "enum": ["on", "off"],
+      "default": "on"
+    },
+    "post_as": {
+      "type": "string",
+      "description": "GitHub posting identity. self uses the authenticated gh user with COMMENT; bot uses a GitHub App and can approve or request changes. Bot review start requires App credentials.",
+      "enum": ["self", "bot"],
+      "default": "self"
+    },
+    "app_id": {
+      "type": "string",
+      "description": "Numeric GitHub App ID as a string, matching ^[1-9]\\d*$. Used for bot posting. Omitted: inherit, otherwise unset (effective null). PAIR_APP_ID overrides files. CLI app_id= deletes the global key; saved null is invalid.",
+      "minLength": 1,
+      "pattern": "^[1-9]\\d*$"
+    },
+    "private_key_path": {
+      "type": "string",
+      "description": "GitHub App private key path: absolute POSIX path or starts with ~/. Used for bot posting, where ~ expands to the user home. Omitted: inherit, otherwise github-app.pem beside the global config. PAIR_APP_PRIVATE_KEY_PATH overrides files. CLI private_key_path= deletes the global key; saved null is invalid.",
+      "minLength": 1,
+      "pattern": "^(?:/|~/)"
+    },
+    "max_rounds": {
+      "type": "integer",
+      "description": "Review loop round cap, 1 through 10. Omitted: inherit, otherwise 5. Saved into a new loop; changing config does not change an existing cap. --max-rounds overrides one new loop.",
+      "minimum": 1,
+      "maximum": 10,
+      "default": 5
+    },
+    "qa_wait_seconds": {
+      "type": "integer",
+      "description": "Total Visual QA wait after approval, 60 through 7200 seconds. Omitted: inherit, otherwise 1800. CI discovery and other checks keep their separate 600-second budget. Not clearable.",
+      "minimum": 60,
+      "maximum": 7200,
+      "default": 1800
+    },
+    "auto_merge": {
+      "type": "string",
+      "description": "Implementer auto-merge policy. off leaves merging to the user; squash, merge, or rebase selects the GitHub auto-merge method when repository conditions permit.",
+      "enum": ["off", "squash", "merge", "rebase"],
+      "default": "off"
+    },
+    "evidence_repeat": {
+      "type": "string",
+      "description": "When a lane repeats refactor characterization and risky-change evidence after its first pushed head. every-head runs the characterization on every pushed commit and the risky-change command at every new head. once-per-pr runs them on the base and the first implementation head only, repeats a command only when a review finding asks for it or its latest Evidence result failed, and makes merge-plan carry a command's latest failure on any head. Under PAIR_LAUNCHER_FILE only the launcher's value counts. Omitted: inherit, otherwise every-head.",
+      "enum": ["every-head", "once-per-pr"],
+      "default": "every-head"
+    },
+    "review_mode": {
+      "type": "string",
+      "description": "Review strategy: single reviewer; split runs three concern reviewers and a verifier; auto selects from complexity labels or the optional changed-line rule.",
+      "enum": ["single", "split", "auto"],
+      "default": "single"
+    },
+    "triage": {
+      "deprecated": true,
+      "description": "Removed complexity triage setting. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
+    },
+    "split_threshold": {
+      "deprecated": true,
+      "description": "Removed triage threshold. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
+    },
+    "split_min_lines": {
+      "type": ["integer", "null"],
+      "description": "Changed-line floor (additions plus deletions) for review_mode=auto after human complexity labels and docs-only rules. Positive safe integer or null. Omitted: inherit, otherwise disabled (null); explicit null overrides an inherited floor. Ignored outside auto. CLI split_min_lines= deletes the global key.",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "default": null
+    },
+    "reviewer_runner": {
+      "type": "string",
+      "description": "Absolute path of the fixed helper that runs the reviewer account's Pair serve mode. With reviewer_user, review, wait, status, result, respond, discuss and cancel forward to it through sudo -n -u reviewer_user. Read only from the user config and the launcher file, never from .pair.json. Omitted: run the commands directly. CLI reviewer_runner= deletes the global key.",
+      "minLength": 1,
+      "pattern": "^/"
+    },
+    "reviewer_user": {
+      "type": "string",
+      "description": "User name of the reviewer account that serves delegated commands. Must be set together with reviewer_runner. Omitted: run the commands directly. CLI reviewer_user= deletes the global key.",
+      "pattern": "^[a-z_][a-z0-9_-]*$"
+    },
+    "broker_runner": {
+      "type": "string",
+      "description": "Absolute path of the credential broker helper that serve mode calls through sudo for reviewer tokens and the reviewer credential. Read only in the serving user's config. Omitted: inherit, otherwise /usr/local/libexec/foreman/broker.",
+      "minLength": 1,
+      "pattern": "^/",
+      "default": "/usr/local/libexec/foreman/broker"
+    },
+    "broker_user": {
+      "type": "string",
+      "description": "User name of the credential broker account that serve mode calls. Read only in the serving user's config. Omitted: inherit, otherwise foreman-broker.",
+      "pattern": "^[a-z_][a-z0-9_-]*$",
+      "default": "foreman-broker"
+    },
+    "sweep_model": {
+      "deprecated": true,
+      "description": "Removed codebase sweep model. Accepted with any value so existing files, including the machine file, keep loading, then ignored; not a CLI setting."
+    },
+    "sweep_effort": {
+      "deprecated": true,
+      "description": "Removed codebase sweep effort. Accepted with any value so existing files, including the machine file, keep loading, then ignored; not a CLI setting."
+    },
+    "qa_runner": {
+      "type": "string",
+      "pattern": "^/",
+      "minLength": 1,
+      "description": "Fixed protected QA helper. With qa_user, ping, publish and gate delegate through sudo; qa-assess run requires the founder hand-off. Read from launcher config only."
+    },
+    "qa_user": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_-]*$",
+      "description": "QA account user; set together with qa_runner."
+    },
+    "qa_evidence_root": {
+      "type": "string",
+      "pattern": "^/",
+      "description": "Absolute existing private evidence root; publisher reads this only from the QA account's own ~/.config/pair/config.json."
+    },
+    "qa_evidence_base_url": {
+      "type": "string",
+      "pattern": "^https?://[^/?#]+(?:/[^?#]*)?$",
+      "description": "Read-only private-network file server URL without credentials, query or fragment; QA account configuration only."
+    },
+    "reviewer_app_id": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$",
+      "description": "Reviewer App id trusted by the QA gate (QA account only)."
+    },
+    "foreman_app_id": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$",
+      "description": "Foreman App id trusted for classification attestations (QA account only)."
+    },
+    "qa_evidence_repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "description": "Private image repository owner/name, distinct from the product repository; read only from the QA account's own ~/.config/pair/config.json."
+    },
+    "designer_model": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Foreman includes the configured value in launcher config. Configure the designer role with foreman roles set designer.",
+      "enum": [
+        "haiku",
+        "sonnet",
+        "opus",
+        "fable",
+        "gpt-6.3-astra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-helium"
+      ]
+    },
+    "designer_effort": {
+      "type": "string",
+      "description": "Deprecated in saved Pair files. Pair reports the key as a leftover. Foreman includes the configured value in launcher config. Configure the designer role with foreman roles set designer.",
+      "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    "performance_app_id": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "description": "Launcher-only Foreman App issuer for performance decisions; refused in saved Pair configuration and CLI overrides."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "implementer_effort": {}
+        },
+        "required": ["implementer_effort"]
+      },
+      "then": {
+        "properties": {
+          "implementer_model": {}
+        },
+        "required": ["implementer_model"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer_model": {
+            "enum": ["haiku"]
+          }
+        },
+        "required": ["reviewer_model"]
+      },
+      "then": {
+        "properties": {
+          "reviewer_effort": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer_model": {
+            "enum": ["sonnet", "opus", "fable", "claude-fable-5-2"]
+          }
+        },
+        "required": ["reviewer_model"]
+      },
+      "then": {
+        "properties": {
+          "reviewer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer_model": {
+            "enum": ["gpt-6-luna", "gpt-5.6-luna"]
+          }
+        },
+        "required": ["reviewer_model"]
+      },
+      "then": {
+        "properties": {
+          "reviewer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer_model": {
+            "enum": ["gemini-4-neon", "gemini-helium"]
+          }
+        },
+        "required": ["reviewer_model"]
+      },
+      "then": {
+        "properties": {
+          "reviewer_effort": {
+            "enum": ["low", "medium", "high", "xhigh"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer_model": {
+            "enum": ["gemini-4-carbon"]
+          }
+        },
+        "required": ["reviewer_model"]
+      },
+      "then": {
+        "properties": {
+          "reviewer_effort": {
+            "enum": ["low", "medium", "high"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "implementer_model": {
+            "enum": ["haiku"]
+          }
+        },
+        "required": ["implementer_model"]
+      },
+      "then": {
+        "properties": {
+          "implementer_effort": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "implementer_model": {
+            "enum": ["sonnet", "opus", "fable", "claude-fable-5-2"]
+          }
+        },
+        "required": ["implementer_model"]
+      },
+      "then": {
+        "properties": {
+          "implementer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "implementer_model": {
+            "enum": ["gpt-6-luna", "gpt-5.6-luna"]
+          }
+        },
+        "required": ["implementer_model"]
+      },
+      "then": {
+        "properties": {
+          "implementer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "implementer_model": {
+            "enum": ["gemini-4-neon", "gemini-helium"]
+          }
+        },
+        "required": ["implementer_model"]
+      },
+      "then": {
+        "properties": {
+          "implementer_effort": {
+            "enum": ["low", "medium", "high", "xhigh"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "implementer_model": {
+            "enum": ["gemini-4-carbon"]
+          }
+        },
+        "required": ["implementer_model"]
+      },
+      "then": {
+        "properties": {
+          "implementer_effort": {
+            "enum": ["low", "medium", "high"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_effort": {}
+        },
+        "required": ["designer_effort"]
+      },
+      "then": {
+        "properties": {
+          "designer_model": {}
+        },
+        "required": ["designer_model"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_model": {
+            "enum": ["haiku"]
+          }
+        },
+        "required": ["designer_model"]
+      },
+      "then": {
+        "properties": {
+          "designer_effort": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_model": {
+            "enum": ["sonnet", "opus", "fable"]
+          }
+        },
+        "required": ["designer_model"]
+      },
+      "then": {
+        "properties": {
+          "designer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_model": {
+            "enum": ["gpt-6-luna", "gpt-5.6-luna"]
+          }
+        },
+        "required": ["designer_model"]
+      },
+      "then": {
+        "properties": {
+          "designer_effort": {
+            "enum": ["low", "medium", "high", "xhigh", "max"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_model": {
+            "enum": ["gemini-4-neon", "gemini-helium"]
+          }
+        },
+        "required": ["designer_model"]
+      },
+      "then": {
+        "properties": {
+          "designer_effort": {
+            "enum": ["low", "medium", "high", "xhigh"]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "designer_model": {
+            "enum": ["gemini-4-carbon"]
+          }
+        },
+        "required": ["designer_model"]
+      },
+      "then": {
+        "properties": {
+          "designer_effort": {
+            "enum": ["low", "medium", "high"]
+          }
+        }
+      }
+    }
+  ],
+  "dependentRequired": {
+    "qa_runner": ["qa_user"],
+    "qa_user": ["qa_runner"]
+  }
+}

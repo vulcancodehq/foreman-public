@@ -1,0 +1,5 @@
+interface:
+  display_name: Foreman
+  short_description: Route founder requests to the installed Foreman workflows
+policy:
+  allow_implicit_invocation: false

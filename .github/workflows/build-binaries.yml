@@ -1,0 +1,120 @@
+name: Build Native Binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foreman-mirror-build-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.repository == 'vulcancodehq/foreman-public' }}
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runs_on: macos-15
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-24.04-arm
+    steps:
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          tag: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Build native release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" \
+            -p foreman-cli \
+            -p foreman-roles-helper \
+            -p pair-cli \
+            -p foremand \
+            -p foreman-brokerd \
+            -p foreman-relayd \
+            -p foreman-reviewerd \
+            -p foreman-qad \
+            -p foreman-diagd
+      - name: Smoke-check binary versions
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin_dir="target/$TARGET/release"
+          foreman_json=$("$bin_dir/foreman" --version --json)
+          foreman_ver=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$foreman_json")
+          test "$foreman_ver" = "$VERSION"
+          for bin in pair foremand foreman-brokerd foreman-relayd foreman-reviewerd foreman-qad foreman-diagd; do
+            out=$("$bin_dir/$bin" --version)
+            echo "$out"
+            test "$out" = "$bin $VERSION"
+          done
+      - name: Stage native release bundle
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/packaging/native-release.ts bundle \
+            --target-dir "target/$TARGET/release" \
+            --version "$VERSION" \
+            --target "$TARGET" \
+            --out-dir dist-native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: dist-native/*
+          if-no-files-found: error
+          retention-days: 1

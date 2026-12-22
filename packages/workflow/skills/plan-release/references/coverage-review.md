@@ -1,0 +1,11 @@
+# Semantic coverage review
+
+Read before handing over a manifest. Record a requirement-to-item matrix and findings in the release plan. Check the actual `Done when` text against the specification's behavior examples; an ID mention alone is not coverage.
+
+1. **Forward:** For every active `release-1` requirement, identify leaf keys and exact acceptance lines verifying its success, failure, and recovery behavior. Record a gap when a behavior has no feasible check.
+2. **Backward:** For every item, name the requirement it serves or the independently verifiable `enabling` outcome and downstream consumer. Keep `later`, withdrawn, and superseded requirements out of the manifest.
+3. **Integration:** Walk the complete release journey across slices, including access, failure, retry, human launch work, and named checks on agent leaves. Put an end-to-end journey check on the agent leaf completing that journey; it must be blocked directly or transitively by every leaf whose output the check uses. If no issue verifies the integrated journey, or necessary human launch work is absent, raise the gap to the founder instead of silently inventing scope.
+4. **Dependencies and gates:** For each `blocked_by` edge, state the consumed output. Find missing edges, cycles, and question-affected work that can proceed without its decision gate. Check external issue numbers are founder-supplied same-repository facts and mark them unverified until preview. Do not create edges solely because two tasks touch the same code.
+5. **Question mirror:** Compare the IDs and active affected requirements in `manifest.open_questions` with every consequential unresolved `Q-` row in the final specification. Check each item's `questions` IDs against that set and verify each question-affected item's decision gate. If they disagree, correct the source and manifest before hashing and handoff, or leave the manifest unfinalized as the intake guidance directs.
+
+Fix findings before handoff where the specification and founder authority permit. An unresolvable consequential finding becomes an open `Q-` row with affected requirements and a gate. Report residual gaps and unverified facts. Structural validity and a later Foreman lint do not establish product correctness; the planner does not run that preview.

@@ -1,0 +1,32 @@
+---
+name: {{recipe_name}}
+description: {{recipe_description}}
+---
+
+# Verify {{app}}
+
+Use a unique absolute `VERIFY_RUN_DIR` at {{run_location}} outside version control. This recipe targets an isolated local or test instance only. Its disposable data is at {{scratch_location}}; state is at `$VERIFY_RUN_DIR/state/`, and retained proof is at `$VERIFY_RUN_DIR/evidence/`. If no ignored location is available, ask for one before writing the recipe.
+
+## Launch
+
+From this recipe directory run `VERIFY_RUN_DIR=<dir> {{launch_command}}`. {{readiness_signal}} Wait at most {{launch_timeout}} seconds; timeout means blocked. The matching teardown is `VERIFY_RUN_DIR=<dir> {{cleanup_command}}`.
+
+## Doctor
+
+Run `VERIFY_RUN_DIR=<dir> {{doctor_command}}`. {{doctor_assertions}} {{authentication_statement}} The check only reads state.
+
+## Drive
+
+Read [the feature map](features/README.md). {{user_surface}} Run `VERIFY_RUN_DIR=<dir> {{drive_command}}` for the selected check. {{stable_handles}}
+
+## Evidence
+
+{{evidence_description}} Capture the action, result, a second read-only view of the value, and side effects through the real user path. Keep the listed files after cleanup.
+
+## Cleanup
+
+Run `VERIFY_RUN_DIR=<dir> {{cleanup_command}}` after success or failure. Confirm the recorded command still matches before stopping a process; remove scratch data and retain evidence. Confirm no run-owned process remains and all listed evidence survives.
+
+## Checks
+
+{{check_entries}}

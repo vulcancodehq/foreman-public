@@ -1,0 +1,22 @@
+description: >
+  A config that fails the schema. Issue rules still run, with the repository's own `area:`
+  labels as the vocabulary.
+config: |
+  contract: 2
+  areas: []
+  merge: {}
+snapshot:
+  issues:
+    - number: 3
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        g
+        ## Done when
+        - [ ] t
+        ## Out of scope
+        o
+        ## Choices made
+        None.
+expect:
+  - { rule: config-invalid, subject: repo }

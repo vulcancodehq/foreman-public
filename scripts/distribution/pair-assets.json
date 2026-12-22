@@ -1,0 +1,22 @@
+{
+  "directories": ["skills"],
+  "files": [
+    "config.schema.json",
+    "launcher.schema.json",
+    "qa-scenario.schema.json",
+    "qa-replay-manifest.schema.json",
+    "qa-assessment.schema.json",
+    "qa-publication.schema.json",
+    "qa-attestation.schema.json",
+    "qa-gate.schema.json",
+    "qa-status.schema.json",
+    "LICENSE"
+  ],
+  "entrypoints": [
+    "skills/implement/SKILL.md",
+    "skills/land/SKILL.md",
+    "skills/design/SKILL.md",
+    "skills/coding-principles.md",
+    "skills/review-rubric.md"
+  ]
+}

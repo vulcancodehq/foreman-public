@@ -1,0 +1,5 @@
+interface:
+  display_name: "Foreman issue"
+  short_description: "Draft and file one issue at the founder's request"
+policy:
+  allow_implicit_invocation: false

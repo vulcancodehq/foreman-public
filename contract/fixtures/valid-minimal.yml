@@ -1,0 +1,132 @@
+description: >
+  A small conforming tracker: control issue, one epic with a refined item and a draft item it
+  blocks, a human item, an unmilestoned Bug, and an item waiting on a decision.
+config: |
+  contract: 2
+  areas: [app, api]
+  merge:
+    required_checks: [check]
+  serial_resources:
+    - { name: migrations, paths: ["migrations/*.sql"], allocate: sequential }
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+      body: "Add `foreman: paused` to pause new lanes."
+    - number: 2
+      type: Epic
+      title: Sign-in
+      labels: [area: app]
+      milestone: null
+      subIssues: [3, 4]
+      body: |
+        ## Goal
+        People can sign in with email.
+    - number: 3
+      type: Feature
+      title: Email sign-in API
+      parent: 2
+      labels: [area: api, priority: p1, spec: ready]
+      body: |
+        ## Goal
+        The API issues a session for a valid email code.
+
+        ## Done when
+        - [ ] `pnpm test api/session` covers a valid and an expired code.
+
+        ## Out of scope
+        - Social sign-in.
+
+        ## Choices made
+        - Codes expire after 10 minutes.
+
+        ## Foreman
+        ```yaml
+        deadline: 2026-10-10
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          spec_hash: ae52828a9605e830f8adedc78cf82e1025598f9fd105a3a4747f4b89f49229ef
+          touches: [api/session.ts, "api/auth.ts#issueSession"]
+          reads: [db/schema.ts]
+          resources: [migrations]
+          run_surface: none
+        ```
+    - number: 4
+      type: Feature
+      title: Email sign-in screen
+      parent: 2
+      blockedBy: [3]
+      labels: [area: app, priority: p2, spec: draft]
+      body: |
+        ## Goal
+        A sign-in screen that requests and accepts a code.
+
+        ## Done when
+        - [ ] A component test enters a code and lands on Home.
+
+        ## Out of scope
+        - Password reset.
+
+        ## Choices made
+        None.
+    - number: 5
+      type: Task
+      title: Create the Apple developer account
+      labels: [area: app, priority: p0, needs: human]
+      body: |
+        ## Goal
+        The team can sign builds.
+
+        ## Done when
+        - [ ] The account is active and the team id is in the repository secrets.
+    - number: 6
+      type: Task
+      title: Pick the analytics provider
+      labels: [area: app, priority: p3, needs: decision, spec: draft]
+      body: |
+        ## Goal
+        Events reach one analytics provider.
+
+        ## Done when
+        - [ ] The first screen view event is visible in the provider.
+
+        ## Out of scope
+        - Dashboards.
+
+        ## Choices made
+        Pending the decision below.
+
+        ### Decision needed, 2026-09-27
+        Provider A (free tier) or provider B (EU hosting)?
+    - number: 7
+      type: Bug
+      title: Crash on empty code
+      milestone: null
+      labels: [area: app, priority: p1, spec: draft]
+      body: |
+        ## Goal
+        Submitting an empty code shows a validation message.
+
+        ## Done when
+        - [ ] A test submitting "" expects the message and no crash.
+
+        ## Out of scope
+        - Rate limiting.
+
+        ## Choices made
+        None.
+
+        ### Decision needed, 2026-09-20 (Q1; founder)
+        Inline message or toast?
+
+        ### Decision, 2026-09-21 (founder; D1; answers Q1)
+        Inline message.
+  pullRequests:
+    - number: 20
+      headRefName: feat/3-email-sign-in-api
+      closingIssues: [3]
+      files: [api/session.ts, changes/3-email-sign-in-api.md]
+      autoMerge: true
+expect: []

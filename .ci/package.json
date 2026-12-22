@@ -1,0 +1,9 @@
+{
+  "name": "agent-plugins-ci-hosts",
+  "private": true,
+  "description": "Pinned host CLIs for isolated validation; never part of a plugin release",
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.287",
+    "@openai/codex": "0.160.0"
+  }
+}

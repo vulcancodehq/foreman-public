@@ -1,0 +1,2148 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
+
+use foreman_protocol::LaneAccount;
+use foreman_runtime::seatbelt::LANE_TOOLCHAIN_CACHES;
+use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH, SudoSignalAuthority};
+use foreman_test_support::{create_fifo, git};
+use foremand::workspace_access::{
+    LaneResultFile, LaneResultFileError, WorkspaceOpStatus, run_workspace_op,
+    run_workspace_op_with_output,
+};
+use foremand::{
+    CommandOutput, CommandRunner, ForemandError, ForemandResult, LaneIdentityPolicy,
+    OsCommandRunner, OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer,
+    RestrictedGitCheckout, RestrictedWorkspaceDeleter, WorkspaceAccessPreparer,
+    WorkspaceProvisioningMode, WorkspaceReclaimManager,
+};
+use nix::fcntl::{Flock, FlockArg};
+use nix::sys::stat::{Mode, umask};
+use nix::unistd;
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+
+const ENV_BIN_PATH: &str = "/usr/bin/env";
+const STAGE_DIR_NAME: &str = ".trash";
+const MAX_COMMAND_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_COMMAND_STDERR_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+struct Call {
+    program: String,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+}
+
+impl Call {
+    fn lane_args(&self) -> &[String] {
+        assert_eq!(self.program, SUDO_BIN_PATH);
+        assert_eq!(self.args[..2], ["-n", "-u"]);
+        assert_eq!(self.args[3..5], ["--", ENV_BIN_PATH]);
+        assert_eq!(self.args[6], "workspace-op");
+        &self.args[7..]
+    }
+}
+
+type Run = dyn Fn(&Call) -> ForemandResult<CommandOutput> + Send + Sync;
+
+struct FakeRunner {
+    calls: Mutex<Vec<(Call, bool)>>,
+    run: Box<Run>,
+}
+
+impl FakeRunner {
+    fn new(
+        run: impl Fn(&Call) -> ForemandResult<CommandOutput> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::default(),
+            run: Box::new(run),
+        })
+    }
+
+    fn lane() -> Arc<Self> {
+        Self::new(run_lane)
+    }
+
+    fn recording() -> Arc<Self> {
+        Self::new(|_| Ok(command_output(true, "")))
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(call, _)| call.clone())
+            .collect()
+    }
+
+    fn take_calls(&self) -> Vec<Call> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+            .into_iter()
+            .map(|(call, _)| call)
+            .collect()
+    }
+
+    fn invoke(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> ForemandResult<CommandOutput> {
+        let call = Call {
+            program: program.to_owned(),
+            args: args.to_vec(),
+            stdin: stdin.map(<[u8]>::to_vec),
+            timeout,
+        };
+        let result = (self.run)(&call);
+        self.calls
+            .lock()
+            .unwrap()
+            .push((call, result.as_ref().is_ok_and(|out| out.success)));
+        result
+    }
+}
+
+impl CommandRunner for FakeRunner {
+    fn run(&self, program: &str, args: &[String]) -> ForemandResult<CommandOutput> {
+        self.invoke(program, args, None, None)
+    }
+
+    fn run_with_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> ForemandResult<CommandOutput> {
+        self.invoke(program, args, None, Some(timeout))
+    }
+
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> ForemandResult<CommandOutput> {
+        self.invoke(program, args, Some(stdin), None)
+    }
+}
+
+fn command_output(success: bool, stdout: impl Into<String>) -> CommandOutput {
+    CommandOutput {
+        success,
+        exit_code: Some(i32::from(!success)),
+        stdout: stdout.into(),
+        stderr: String::new(),
+    }
+}
+
+fn run_lane(call: &Call) -> ForemandResult<CommandOutput> {
+    let args = call.lane_args();
+    let input = call.stdin.as_deref().unwrap_or_default();
+    if args[0] == "provision" && args.len() > 3 {
+        let runner = call
+            .timeout
+            .map(OsCommandRunner::with_timeout)
+            .unwrap_or_default();
+        return runner.run(env!("CARGO_BIN_EXE_foremand"), &call.args[6..]);
+    }
+    let mut output = Vec::new();
+    let result = run_workspace_op_with_output(args, input, &mut output);
+    match result {
+        Ok(WorkspaceOpStatus::Done) => Ok(command_output(true, String::from_utf8(output).unwrap())),
+        Ok(WorkspaceOpStatus::Staged) => {
+            output.extend_from_slice(b"staged\n");
+            Ok(command_output(true, String::from_utf8(output).unwrap()))
+        }
+        Ok(WorkspaceOpStatus::Missing) => Ok(command_output(false, "missing\n")),
+        Err(err) => Ok(CommandOutput {
+            exit_code: Some(if matches!(err, ForemandError::WorkspaceEntryExists(_)) {
+                3
+            } else {
+                2
+            }),
+            stderr: err.to_string(),
+            ..command_output(false, "")
+        }),
+    }
+}
+
+fn sudo_lane() -> PrivilegeStrategy {
+    PrivilegeStrategy::SudoOnce {
+        target_user: "foreman-lane".into(),
+        wrapper_path: None,
+        signal_authority: SudoSignalAuthority::default(),
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn private_dir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn paths(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn run_op(args: &[&str], input: &[u8]) -> ForemandResult<(WorkspaceOpStatus, String)> {
+    let mut output = Vec::new();
+    let status = run_workspace_op_with_output(&paths(args), input, &mut output)?;
+    Ok((status, String::from_utf8(output).unwrap()))
+}
+
+fn prepare_checkout_fixture(base: &Path, mirror: &Path) -> String {
+    fs::create_dir(base).unwrap();
+    fs::create_dir(mirror).unwrap();
+    fs::write(base.join("tracked"), b"fixture").unwrap();
+    git(mirror, &["init", "-b", "main"]);
+    fs::copy(base.join("tracked"), mirror.join("tracked")).unwrap();
+    git(mirror, &["add", "tracked"]);
+    git(mirror, &["commit", "-m", "fixture"]);
+    fs::set_permissions(base.join("tracked"), Permissions::from_mode(0o444)).unwrap();
+    git(mirror, &["rev-parse", "HEAD"])
+}
+
+fn install_provision_helper(root: &Path) -> PathBuf {
+    let helper = root.join("provision-helper");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+/bin/cp -RP "$@" || exit
+case "$3" in
+  */racing)
+    dest="${2%/*}/ws/primary/acme/app/racing"
+    /bin/mkdir -m 0700 -- "$dest" || exit
+    printf 'reserved' > "$dest/keep"
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, Permissions::from_mode(0o700)).unwrap();
+    helper
+}
+
+#[test]
+fn restricted_provision_creates_private_checkouts_in_one_sudo_and_rolls_back_failures() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (ws_root, base, mirror) = (root.join("ws"), root.join("base"), root.join("mirror"));
+    fs::create_dir(&ws_root).unwrap();
+    let sha = prepare_checkout_fixture(&base, &mirror);
+    let checkout = RestrictedGitCheckout {
+        base_tree: &base,
+        mirror_path: &mirror,
+        origin_url: "https://example.invalid/acme/app.git",
+        base_sha: &sha,
+    };
+
+    let account = ws_root.join("primary");
+    let ws = account.join("acme/app/issue-7");
+    fs::create_dir(&account).unwrap();
+    fs::set_permissions(&account, Permissions::from_mode(0o755)).unwrap();
+    let lane = sudo_lane();
+    let runner = FakeRunner::lane();
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
+    let provision =
+        |ws: &Path, git| prep.provision_workspace_for_privilege(ws, &ws_root, git, &lane);
+    assert!(provision(&ws, Some(checkout)).is_err());
+    assert!(runner.calls().is_empty());
+
+    fs::set_permissions(&account, Permissions::from_mode(0o700)).unwrap();
+    assert!(provision(&ws, Some(checkout)).unwrap());
+    assert!(provision(&ws.with_file_name(".tmp-7"), None).unwrap());
+    let calls = runner.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].timeout, Some(Duration::from_secs(450)));
+    assert_eq!(calls[1].timeout, None);
+    for call in &calls {
+        assert_eq!(call.lane_args()[0], "provision");
+    }
+    for dir in [
+        &account,
+        &account.join("acme"),
+        ws.parent().unwrap(),
+        &ws,
+        &ws.with_file_name(".tmp-7"),
+    ] {
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+    }
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(
+        git(&ws, &["remote", "get-url", "origin"]),
+        checkout.origin_url
+    );
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert_eq!(mode(&ws.join("tracked")), 0o644);
+    assert_eq!(mode(&base.join("tracked")), 0o444);
+
+    let short_tmp = account.join(".123abc42");
+    assert!(provision(&short_tmp, None).unwrap());
+    assert_eq!(mode(&short_tmp), 0o700);
+    fs::write(short_tmp.join("keep"), b"reserved").unwrap();
+    let duplicate = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"))
+        .args(["workspace-op", "provision"])
+        .arg(&account)
+        .arg(&short_tmp)
+        .output()
+        .unwrap();
+    assert_eq!(duplicate.status.code(), Some(3), "{duplicate:?}");
+    assert_eq!(fs::read(short_tmp.join("keep")).unwrap(), b"reserved");
+
+    let dangling = ws.with_file_name("dangling");
+    symlink("missing", &dangling).unwrap();
+    for existing in [&ws, &dangling] {
+        assert!(provision(existing, Some(checkout)).is_err());
+    }
+    assert!(dangling.is_symlink());
+    assert_eq!(fs::read(ws.join("tracked")).unwrap(), b"fixture");
+
+    for bad_mirror in [root.as_path(), &root.join("missing")] {
+        let failed = ws.with_file_name("failed");
+        assert!(
+            provision(
+                &failed,
+                Some(RestrictedGitCheckout {
+                    mirror_path: bad_mirror,
+                    ..checkout
+                })
+            )
+            .is_err()
+        );
+        assert!(!failed.exists());
+    }
+    let helper = install_provision_helper(&root);
+    let helper_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner, Some(helper));
+    let via_helper = |ws: &Path| {
+        helper_prep.provision_workspace_for_privilege(ws, &ws_root, Some(checkout), &lane)
+    };
+    let copied = ws.with_file_name("copied");
+    assert!(via_helper(&copied).unwrap());
+    assert_eq!(fs::read(copied.join("tracked")).unwrap(), b"fixture");
+    let racing = ws.with_file_name("racing");
+    assert!(via_helper(&racing).is_err());
+    assert_eq!(fs::read(racing.join("keep")).unwrap(), b"reserved");
+    assert_eq!(
+        fs::read_dir(account.join(STAGE_DIR_NAME)).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn restricted_provision_refuses_to_publish_after_the_founder_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let account = root.join("primary");
+    private_dir(&account);
+    let ws = account.join("acme/app/expired");
+    let (base, mirror) = (root.join("base"), root.join("mirror"));
+    let sha = prepare_checkout_fixture(&base, &mirror);
+    let checkout = RestrictedGitCheckout {
+        base_tree: &base,
+        mirror_path: &mirror,
+        origin_url: "https://example.invalid/acme/app.git",
+        base_sha: &sha,
+    };
+    let runner = FakeRunner::new(|call| {
+        let mut call = call.clone();
+        let deadline = call
+            .args
+            .iter_mut()
+            .find(|arg| arg.starts_with("--deadline-ms="))
+            .unwrap();
+        *deadline = "--deadline-ms=0".into();
+        run_lane(&call)
+    });
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner, None);
+    assert!(
+        prep.provision_workspace_for_privilege(&ws, &root, Some(checkout), &sudo_lane())
+            .is_err()
+    );
+    assert!(!ws.exists());
+    assert_eq!(
+        fs::read_dir(account.join(STAGE_DIR_NAME)).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn restricted_provision_git_failure_names_fetch_and_redacts_checkout_arguments()
+-> ForemandResult<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let account = root.join("primary");
+    private_dir(&account);
+    let (base, mirror) = (root.join("base"), root.join("mirror"));
+    let sha = prepare_checkout_fixture(&base, &mirror);
+    let non_repo = root.join("not-a-git-repo");
+    fs::create_dir(&non_repo)?;
+    let ws = account.join("acme/app/check-out");
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(FakeRunner::lane(), None);
+    let result = prep.provision_workspace_for_privilege(
+        &ws,
+        &root,
+        Some(RestrictedGitCheckout {
+            base_tree: &base,
+            mirror_path: &non_repo,
+            origin_url: "https://user:synthetic-secret@example.invalid/acme/app.git",
+            base_sha: &sha,
+        }),
+        &sudo_lane(),
+    );
+    assert!(
+        matches!(result, Err(ForemandError::WorkspaceProvision { ref reason })
+        if reason.contains("git fetch") && reason.contains("arguments redacted")
+            && reason.contains("does not appear to be a git repository")
+            && !reason.contains("synthetic-secret"))
+    );
+    assert!(!ws.exists());
+    assert_eq!(fs::read_dir(account.join(STAGE_DIR_NAME))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn restricted_provision_never_follows_a_symlink_in_the_workspace_parent() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let account = root.join("primary");
+    let outside = root.join("outside");
+    private_dir(&account);
+    private_dir(&outside);
+    symlink(&outside, account.join("owner")).unwrap();
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(FakeRunner::lane(), None);
+    let ws = account.join("owner/repo/ws");
+    assert!(
+        prep.provision_workspace_for_privilege(&ws, root, None, &sudo_lane())
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "macos")]
+const ROOT_GRANT: &str = "user:foreman-lane allow list,search,readattr,readextattr,readsecurity";
+#[cfg(target_os = "macos")]
+const DIR_GRANT: &str = "user:foreman-lane allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit";
+#[cfg(target_os = "macos")]
+const FILE_GRANT: &str = "user:foreman-lane allow read,readattr,readextattr,readsecurity";
+#[cfg(not(target_os = "macos"))]
+const ROOT_GRANT: &str = "u:foreman-lane:rX";
+#[cfg(not(target_os = "macos"))]
+const DIR_GRANT: &str = "u:foreman-lane:rX,d:u:foreman-lane:rX";
+#[cfg(not(target_os = "macos"))]
+const FILE_GRANT: &str = "u:foreman-lane:rX";
+
+type Hook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+impl FakeRunner {
+    fn acl(fail_on: Option<PathBuf>, hook: Option<Hook>) -> Arc<Self> {
+        let hook = Mutex::new(hook);
+        Self::new(move |call| {
+            let paths: Vec<&Path> = call.args[3..].iter().map(Path::new).collect();
+            let mut hook = hook.lock().unwrap();
+            if hook
+                .as_ref()
+                .is_some_and(|(path, _)| paths.contains(&path.as_path()))
+            {
+                let (_, act) = hook.take().unwrap();
+                act();
+            }
+            let fail = fail_on
+                .as_ref()
+                .is_some_and(|p| paths.contains(&p.as_path()))
+                || paths.iter().any(|p| fs::symlink_metadata(p).is_err());
+            Ok(CommandOutput {
+                stderr: if fail {
+                    "injected".into()
+                } else {
+                    String::new()
+                },
+                ..command_output(!fail, "")
+            })
+        })
+    }
+
+    fn grants(&self) -> BTreeSet<(PathBuf, String)> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, ok)| *ok)
+            .flat_map(|(call, _)| {
+                let grant = &call.args[if cfg!(target_os = "macos") { 2 } else { 1 }];
+                call.args[3..]
+                    .iter()
+                    .map(|p| (PathBuf::from(p), grant.clone()))
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn lane_code_grant_keeps_roots_private_and_lets_lane_read_code_created_later() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("git");
+    let (mirrors, bases) = (root.join("mirrors"), root.join("bases"));
+    let pack_dir = mirrors.join("acme/app.git/objects/pack");
+    let pack = pack_dir.join("pack-1.pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::create_dir_all(root.join(".auth")).unwrap();
+    fs::write(&pack, "pack").unwrap();
+    symlink(dir.path(), mirrors.join("acme/escape")).unwrap();
+    fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+    for d in [&mirrors, &mirrors.join("acme")] {
+        fs::set_permissions(d, Permissions::from_mode(0o755)).unwrap();
+    }
+    let user = "foreman-lane";
+    let pairs = |v: &[(&Path, &str)]| -> std::collections::BTreeSet<(PathBuf, String)> {
+        v.iter()
+            .map(|(p, g)| (p.to_path_buf(), (*g).to_owned()))
+            .collect()
+    };
+
+    let r = FakeRunner::acl(None, None);
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(r.clone(), None);
+    prep.grant_lane_code_access(user, &[&mirrors, &bases])
+        .unwrap();
+    let app = mirrors.join("acme/app.git");
+    assert_eq!(
+        r.grants(),
+        pairs(&[
+            (&root, ROOT_GRANT),
+            (&mirrors, DIR_GRANT),
+            (&mirrors.join("acme"), DIR_GRANT),
+            (&app, DIR_GRANT),
+            (&app.join("objects"), DIR_GRANT),
+            (&pack_dir, DIR_GRANT),
+            (&pack, FILE_GRANT),
+            (&bases, DIR_GRANT),
+        ])
+    );
+    assert_eq!(
+        fs::symlink_metadata(&bases).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+
+    r.calls.lock().unwrap().clear();
+    let other = mirrors.join("acme/other.git");
+    fs::create_dir_all(&other).unwrap();
+    prep.grant_lane_code_access(user, &[&mirrors, &bases])
+        .unwrap();
+    assert_eq!(r.grants(), pairs(&[(&other, DIR_GRANT)]));
+
+    fs::set_permissions(&root, Permissions::from_mode(0o750)).unwrap();
+    prep.grant_lane_code_access(user, &[&mirrors, &bases])
+        .unwrap();
+    r.calls.lock().unwrap().clear();
+    fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+    prep.grant_lane_code_access(user, &[&mirrors, &bases])
+        .unwrap();
+    assert_eq!(r.grants(), pairs(&[(&root, ROOT_GRANT)]));
+}
+
+#[test]
+fn lane_code_grant_walks_again_until_complete_and_skips_vanished_entries() {
+    let dir = TempDir::new().unwrap();
+    let mirrors = dir.path().canonicalize().unwrap().join("git/mirrors");
+    let objects = mirrors.join("acme/app.git/objects");
+    fs::create_dir_all(&objects).unwrap();
+    let (a, b) = (objects.join("a"), objects.join("b"));
+    for f in [&a, &b] {
+        fs::write(f, "obj").unwrap();
+    }
+    let user = "foreman-lane";
+    let walked = |r: &FakeRunner| r.grants().contains(&(b.clone(), FILE_GRANT.to_owned()));
+
+    let broken = FakeRunner::acl(Some(a.clone()), None);
+    assert!(matches!(
+        OsWorkspaceAccessPreparer::with_runner_for_tests(broken.clone(), None)
+            .grant_lane_code_access(user, &[&mirrors]),
+        Err(ForemandError::WorkspaceProvision { .. })
+    ));
+    assert!(
+        broken
+            .grants()
+            .contains(&(mirrors.clone(), DIR_GRANT.to_owned()))
+    );
+
+    let gone = a.clone();
+    let vanish: Hook = (a.clone(), Box::new(move || fs::remove_file(gone).unwrap()));
+    let vanishing = FakeRunner::acl(None, Some(vanish));
+    OsWorkspaceAccessPreparer::with_runner_for_tests(vanishing.clone(), None)
+        .grant_lane_code_access(user, &[&mirrors])
+        .unwrap();
+    assert!(walked(&vanishing) && !a.exists());
+
+    let again = FakeRunner::acl(None, None);
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(again.clone(), None);
+    prep.grant_lane_code_access(user, &[&mirrors]).unwrap();
+    assert!(walked(&again));
+    again.calls.lock().unwrap().clear();
+    prep.grant_lane_code_access(user, &[&mirrors]).unwrap();
+    assert!(!walked(&again));
+}
+
+fn dirs_below(top: &Path) -> Vec<PathBuf> {
+    let mut out = vec![top.to_path_buf()];
+    let mut i = 0;
+    while i < out.len() {
+        for e in fs::read_dir(&out[i]).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                out.push(e.path());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn lane_code_grant_reaches_directories_created_or_renamed_during_the_walk() {
+    let user = "foreman-lane";
+    let all_dir_granted = |r: &FakeRunner, top: &Path| {
+        let grants = r.grants();
+        dirs_below(top)
+            .into_iter()
+            .all(|d| grants.contains(&(d, DIR_GRANT.to_owned())))
+    };
+
+    let dir = TempDir::new().unwrap();
+    let mirrors = dir.path().canonicalize().unwrap().join("git/mirrors");
+    let acme = mirrors.join("acme");
+    fs::create_dir_all(&acme).unwrap();
+    let created = acme.join("new.git/objects/ab");
+    let mkdir: Hook = (
+        acme.clone(),
+        Box::new(move || fs::create_dir_all(created).unwrap()),
+    );
+    let r = FakeRunner::acl(None, Some(mkdir));
+    OsWorkspaceAccessPreparer::with_runner_for_tests(r.clone(), None)
+        .grant_lane_code_access(user, &[&mirrors])
+        .unwrap();
+    assert!(all_dir_granted(&r, &mirrors), "{:?}", r.grants());
+
+    let bases = dir.path().canonicalize().unwrap().join("git/bases");
+    let staging = bases.join("acme/app/.staging-x");
+    fs::create_dir_all(staging.join("src")).unwrap();
+    let (from, to) = (staging.clone(), bases.join("acme/app/abc"));
+    let rename: Hook = (staging, Box::new(move || fs::rename(from, to).unwrap()));
+    let first = FakeRunner::acl(None, Some(rename));
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(first.clone(), None);
+    prep.grant_lane_code_access(user, &[&bases]).unwrap();
+    first.calls.lock().unwrap().clear();
+    prep.grant_lane_code_access(user, &[&bases]).unwrap();
+    assert!(all_dir_granted(&first, &bases), "{:?}", first.grants());
+    first.calls.lock().unwrap().clear();
+    prep.grant_lane_code_access(user, &[&bases]).unwrap();
+    assert!(first.grants().is_empty());
+
+    let imported = dir.path().join("import");
+    fs::create_dir(&imported).unwrap();
+    fs::write(imported.join("new"), b"data").unwrap();
+    let published = bases.join("acme/app/def");
+    fs::rename(imported, &published).unwrap();
+    prep.grant_lane_code_access(user, &[&bases]).unwrap();
+    let grants = first.grants();
+    assert!(grants.contains(&(published.join("new"), FILE_GRANT.to_owned())));
+    assert!(grants.iter().all(|(p, _)| p.starts_with(&published)));
+}
+
+#[test]
+fn restricted_deleter_handles_readonly_subdirs_and_never_masks_sudo_failure() {
+    let dir = TempDir::new().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let (trash, outside) = (root.join("trash"), root.join("outside"));
+    let (valid, sym) = (trash.join("e1"), trash.join("sym"));
+    let ro_sub = valid.join("ro");
+    for d in [&outside, &ro_sub] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(ro_sub.join("locked.txt"), "secret").unwrap();
+    fs::set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
+    symlink(&outside, &sym).unwrap();
+    let r = FakeRunner::recording();
+    let del = OsRestrictedWorkspaceDeleter::with_runner(r.clone() as Arc<dyn CommandRunner>);
+    for bad in ["root", "ROOT", "", "-u", "a..b", "bad user"] {
+        assert!(matches!(
+            del.delete_trash_entry(bad, &trash, &valid),
+            Err(ForemandError::LaneIdentity { .. })
+        ));
+    }
+    for bad in [&outside, &ro_sub, &sym] {
+        assert!(matches!(
+            del.delete_trash_entry("foreman-lane", &trash, bad),
+            Err(ForemandError::WorkspaceProvision { .. })
+        ));
+    }
+    assert!(r.calls.lock().unwrap().is_empty());
+    let shell = FakeRunner::lane();
+    let del = OsRestrictedWorkspaceDeleter::with_runner(shell.clone());
+    del.delete_trash_entry("foreman-lane", &trash, &valid)
+        .unwrap();
+    assert!(!valid.exists());
+    assert_eq!(
+        shell.calls()[0].args[..5],
+        ["-n", "-u", "foreman-lane", "--", ENV_BIN_PATH]
+    );
+    let empty = trash.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let broken_sudo = OsRestrictedWorkspaceDeleter::with_runner(FakeRunner::new(|_| {
+        Ok(command_output(false, ""))
+    }));
+    assert!(
+        broken_sudo
+            .delete_trash_entry("foreman-lane", &trash, &empty)
+            .is_err()
+    );
+    assert!(empty.exists());
+}
+
+#[test]
+fn lane_exec_uses_standard_umask_with_private_caches() {
+    let root = TempDir::new().unwrap();
+    let cache_dir = root.path().canonicalize().unwrap().join("cache");
+    fs::create_dir(&cache_dir).unwrap();
+    fs::set_permissions(&cache_dir, Permissions::from_mode(0o711)).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"));
+    cmd.args(["lane-exec", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--", "/bin/sh", "-c", "umask"]);
+    // SAFETY: umask(2) is async-signal-safe and the hook allocates nothing and takes no locks.
+    unsafe {
+        cmd.pre_exec(|| {
+            umask(Mode::S_IRWXG | Mode::S_IRWXO);
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mask = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(u32::from_str_radix(mask.trim(), 8), Ok(0o022));
+    for (name, _) in LANE_TOOLCHAIN_CACHES {
+        let dir = cache_dir.join(name);
+        let metadata = fs::metadata(&dir).unwrap();
+        assert!(metadata.is_dir(), "{}", dir.display());
+        assert_eq!(metadata.mode() & 0o7777, 0o700, "{}", dir.display());
+    }
+}
+
+#[test]
+fn chown_tree_pinned_enforces_0700_rejects_hardlinks_and_preserves_symlink_targets() {
+    let dir = TempDir::new().unwrap();
+    let ws_root = dir.path().join("workspaces");
+    let ws = ws_root.join("primary/acme/app/issue-1");
+    let (outside, sub) = (dir.path().join("outside.txt"), ws.join("sub"));
+    fs::write(&outside, "secret").unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o400)).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    fs::set_permissions(&ws, Permissions::from_mode(0o755)).unwrap();
+    let reg = sub.join("f.txt");
+    fs::write(&reg, "hi").unwrap();
+    fs::set_permissions(&reg, Permissions::from_mode(0o444)).unwrap();
+    symlink(&outside, sub.join("escape")).unwrap();
+    let (uid, gid) = (unistd::geteuid().as_raw(), unistd::getegid().as_raw());
+    let prep = OsWorkspaceAccessPreparer::default();
+    let drop_ids = PrivilegeStrategy::DropUidGid {
+        uid,
+        gid,
+        supplementary_gids: vec![],
+    };
+    prep.prepare_workspace_access(&ws, &ws_root, &drop_ids)
+        .unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        (mode(&ws), mode(&reg), mode(&outside)),
+        (0o700, 0o644, 0o400)
+    );
+
+    fs::hard_link(&outside, sub.join("hardlink.txt")).unwrap();
+    assert!(matches!(
+        prep.prepare_workspace_access(&ws, &ws_root, &drop_ids),
+        Err(ForemandError::WorkspaceProvision { .. })
+    ));
+    assert!(matches!(
+        prep.prepare_workspace_access(dir.path(), &ws_root, &drop_ids),
+        Err(ForemandError::WorkspaceProvision { .. })
+    ));
+}
+
+#[tokio::test]
+async fn restricted_reclaim_moves_entries_aside_as_the_lane_user_within_its_account_root() {
+    let dir = TempDir::new().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let ws_root = base.join("workspaces");
+    let trash_root = base.join("trash");
+    let account_root = ws_root.join("primary");
+    let stage = account_root.join(STAGE_DIR_NAME);
+    let repo = account_root.join("acme/app");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&trash_root).unwrap();
+    fs::set_permissions(&trash_root, Permissions::from_mode(0o755)).unwrap();
+    let read_only_tree = |root: &Path| {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), b"lane").unwrap();
+        fs::set_permissions(root.join("sub"), Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(root, Permissions::from_mode(0o500)).unwrap();
+    };
+    read_only_tree(&stage.join("crashed"));
+    let ws = repo.join("issue-1-a");
+    read_only_tree(&ws);
+    let sibling = repo.join("issue-2-b");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("keep"), b"sibling").unwrap();
+    let swapped = repo.join("issue-3-c");
+    symlink(&sibling, &swapped).unwrap();
+    read_only_tree(&repo.join(".tmp-a-orphan"));
+    fs::create_dir(repo.join(".tmp-a-live")).unwrap();
+    symlink(&sibling, repo.join(".tmp-a-link")).unwrap();
+    fs::create_dir(repo.join(".tmp-b-other")).unwrap();
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let routed_ws = ws_root.join("routed/acme/app/issue-5-e");
+    fs::create_dir_all(&routed_ws).unwrap();
+    symlink(&outside, ws_root.join("routed").join(STAGE_DIR_NAME)).unwrap();
+
+    let shell = FakeRunner::lane();
+    let deleter = Arc::new(OsRestrictedWorkspaceDeleter::with_runner(
+        Arc::clone(&shell) as Arc<dyn CommandRunner>,
+    ));
+    let mgr = WorkspaceReclaimManager::start(
+        &ws_root,
+        &trash_root,
+        &restricted_policy(),
+        deleter.clone(),
+    )
+    .unwrap();
+    mgr.drain().await.unwrap();
+    assert!(fs::symlink_metadata(stage.join("crashed")).is_err());
+    fs::remove_dir(&stage).unwrap();
+
+    for (refused, account) in [
+        (
+            ws_root.join("routed/acme/app/issue-1-a"),
+            LaneAccount::Primary,
+        ),
+        (repo.join("issue-1-a"), LaneAccount::Routed),
+        (account_root.clone(), LaneAccount::Primary),
+        (account_root.join("acme"), LaneAccount::Primary),
+        (account_root.join(".123abc420"), LaneAccount::Primary),
+        (account_root.join(".123abc4F"), LaneAccount::Primary),
+        (account_root.join(".123abc42"), LaneAccount::Routed),
+        (repo.clone(), LaneAccount::Primary),
+        (ws.join("sub"), LaneAccount::Primary),
+        (stage.join("acme/crashed"), LaneAccount::Primary),
+    ] {
+        let before = shell.calls().len();
+        assert!(
+            mgr.reclaim(&refused, account).await.is_err(),
+            "{} as {account:?}",
+            refused.display()
+        );
+        assert_eq!(shell.calls().len(), before, "{}", refused.display());
+    }
+    assert!(mgr.reclaim(&routed_ws, LaneAccount::Routed).await.is_err());
+    assert!(routed_ws.is_dir());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+    assert!(mgr.reclaim(&ws, LaneAccount::Primary).await.unwrap());
+    assert_eq!(
+        fs::metadata(&stage).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(mgr.reclaim(&swapped, LaneAccount::Primary).await.is_err());
+    assert!(swapped.is_symlink());
+    assert!(
+        mgr.reclaim_restricted_siblings(
+            &ws,
+            LaneAccount::Primary,
+            ".tmp-a-",
+            vec![".tmp-a-live".into()]
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    assert!(repo.join(".tmp-a-link").is_symlink());
+    fs::remove_file(repo.join(".tmp-a-link")).unwrap();
+    assert!(repo.join(".tmp-a-orphan").exists());
+    assert!(
+        !mgr.reclaim(&repo.join("issue-4-missing"), LaneAccount::Primary)
+            .await
+            .unwrap()
+    );
+    for expected in [true, false] {
+        let keep = vec![".tmp-a-live".to_owned()];
+        let res = mgr
+            .reclaim_restricted_siblings(&ws, LaneAccount::Primary, ".tmp-a-", keep)
+            .await;
+        assert_eq!(res.map(Result::unwrap), Some(expected));
+    }
+    mgr.drain().await.unwrap();
+
+    for gone in [&ws, &repo.join(".tmp-a-orphan")] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{}", gone.display());
+    }
+    assert!(repo.join(".tmp-a-live").is_dir());
+    assert!(repo.join(".tmp-b-other").is_dir());
+    let single = account_root.join(".123abc42");
+    private_dir(&single);
+    fs::write(single.join("result.json"), b"lane result").unwrap();
+    assert_eq!(
+        mgr.reclaim_and_read_file(&single, LaneAccount::Primary, "result.json")
+            .await
+            .unwrap(),
+        LaneResultFile::Present("lane result".into())
+    );
+    assert!(!single.exists());
+    private_dir(&single);
+    assert!(mgr.reclaim(&single, LaneAccount::Primary).await.unwrap());
+    assert!(!single.exists());
+
+    let sweep_target = stage.join("short-tmp-sweep");
+    let orphan = account_root.join(".123abc01");
+    private_dir(&orphan);
+    let kept = [
+        ".123abc02",
+        ".123abcxyz",
+        ".123abc003",
+        ".123abd01",
+        "123abc03",
+    ];
+    for name in kept {
+        private_dir(&account_root.join(name));
+    }
+    for prefix in ["", ".123ab", ".123abc0"] {
+        assert!(
+            deleter
+                .stage_matching(
+                    "foreman-lane-a",
+                    &stage,
+                    &sweep_target,
+                    (&account_root, prefix, &[]),
+                )
+                .is_err()
+        );
+        assert!(orphan.is_dir());
+    }
+    assert!(
+        deleter
+            .stage_matching(
+                "foreman-lane-a",
+                &stage,
+                &sweep_target,
+                (&account_root, ".123abc", &[".123abc02"]),
+            )
+            .unwrap()
+    );
+    assert!(!orphan.exists());
+    assert!(sweep_target.join(".123abc01").is_dir());
+    for name in kept {
+        assert!(account_root.join(name).is_dir());
+    }
+    deleter
+        .delete_staged("foreman-lane-a", &[&sweep_target])
+        .unwrap();
+    mgr.drain().await.unwrap();
+    assert_eq!(fs::read(sibling.join("keep")).unwrap(), b"sibling");
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&trash_root).unwrap().count(), 0);
+    for call in shell.calls() {
+        let args = &call.args;
+        let user = if args.iter().any(|a| a.contains("/routed/")) {
+            "foreman-lane-b"
+        } else {
+            "foreman-lane-a"
+        };
+        let lane_prefix = ["-n", "-u", user, "--", ENV_BIN_PATH];
+        assert_eq!(&args[..lane_prefix.len()], lane_prefix, "{args:?}");
+    }
+    mgr.shutdown().await.unwrap();
+}
+
+#[test]
+fn restricted_trash_deleter_unlinks_regular_files_and_rejects_special_files() {
+    let dir = TempDir::new().unwrap();
+    let trash_root = dir.path().join("trash");
+    fs::create_dir_all(&trash_root).unwrap();
+    fs::set_permissions(&trash_root, Permissions::from_mode(0o755)).unwrap();
+    let runner = FakeRunner::recording();
+    let deleter =
+        OsRestrictedWorkspaceDeleter::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+
+    let trash_reg = trash_root.join("orphan-reg");
+    fs::write(&trash_reg, b"orphan").unwrap();
+    deleter
+        .delete_trash_entry("foreman-lane-a", &trash_root, &trash_reg)
+        .unwrap();
+    assert!(!trash_reg.exists());
+
+    let trash_fifo = trash_root.join("orphan-fifo");
+    unistd::mkfifo(&trash_fifo, Mode::from_bits_truncate(0o600)).unwrap();
+    assert!(matches!(
+        deleter.delete_trash_entry("foreman-lane-a", &trash_root, &trash_fifo),
+        Err(ForemandError::WorkspaceProvision { .. })
+    ));
+    assert!(fs::symlink_metadata(&trash_fifo).is_ok());
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn write_lane_private_file_enforces_0600_confinement_and_stdin_sudo() {
+    let dir = TempDir::new().unwrap();
+    let ws_root = dir.path().join("workspaces");
+    let lane_tmp = ws_root.join("primary/acme/app/.tmp-1");
+    fs::create_dir_all(&lane_tmp).unwrap();
+    let payload = br#"{"config":{"auto_merge":"squash"},"implementer":{"model":"gemini-4-neon"}}"#;
+
+    let prep = OsWorkspaceAccessPreparer::new(None);
+    let written = prep
+        .write_lane_private_file(
+            (&lane_tmp, "pair-launcher.json", payload),
+            &ws_root,
+            &PrivilegeStrategy::CurrentUser,
+        )
+        .unwrap();
+    assert_eq!(written, lane_tmp.join("pair-launcher.json"));
+    let meta = fs::symlink_metadata(&written).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&written).unwrap(), payload);
+
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    assert!(
+        prep.write_lane_private_file(
+            (&outside, "pair-launcher.json", payload),
+            &ws_root,
+            &PrivilegeStrategy::CurrentUser,
+        )
+        .is_err()
+    );
+    for bad_name in ["", ".", "..", "../evil", "a/b", "-flag", "bad space"] {
+        assert!(
+            prep.write_lane_private_file(
+                (&lane_tmp, bad_name, payload),
+                &ws_root,
+                &PrivilegeStrategy::CurrentUser,
+            )
+            .is_err(),
+            "expected bad filename {bad_name:?} to be rejected"
+        );
+    }
+    let symlink_dir = ws_root.join("primary/acme/app/.tmp-sym");
+    std::os::unix::fs::symlink(&outside, &symlink_dir).unwrap();
+    assert!(
+        prep.write_lane_private_file(
+            (&symlink_dir, "pair-launcher.json", payload),
+            &ws_root,
+            &PrivilegeStrategy::CurrentUser,
+        )
+        .is_err()
+    );
+    let outside_sub = outside.join("sub");
+    fs::create_dir_all(&outside_sub).unwrap();
+    let inter_sym = ws_root.join("primary/acme/inter-sym");
+    std::os::unix::fs::symlink(&outside, &inter_sym).unwrap();
+    assert!(
+        prep.write_lane_private_file(
+            (&inter_sym.join("sub"), "pair-launcher.json", payload),
+            &ws_root,
+            &PrivilegeStrategy::CurrentUser,
+        )
+        .is_err()
+    );
+
+    let rec = FakeRunner::recording();
+    let sudo_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(
+        Arc::clone(&rec) as Arc<dyn CommandRunner>,
+        None,
+    );
+    let strat = PrivilegeStrategy::SudoOnce {
+        target_user: "foreman-lane".into(),
+        wrapper_path: None,
+        signal_authority: SudoSignalAuthority::default(),
+    };
+    let sudo_out = sudo_prep
+        .write_lane_private_file((&lane_tmp, "pair-launcher.json", payload), &ws_root, &strat)
+        .unwrap();
+    assert_eq!(sudo_out, lane_tmp.join("pair-launcher.json"));
+    let calls = rec.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].program, SUDO_BIN_PATH);
+    assert_eq!(
+        &calls[0].args[..5],
+        ["-n", "-u", "foreman-lane", "--", ENV_BIN_PATH]
+    );
+    assert!(
+        !calls[0].args.iter().any(|a| a.contains("gemini-4-neon")),
+        "launcher JSON contents must never appear in argv"
+    );
+    assert_eq!(calls[0].stdin.as_deref(), Some(payload.as_slice()));
+
+    let shell_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(
+        FakeRunner::lane() as Arc<dyn CommandRunner>,
+        None,
+    );
+    assert!(
+        shell_prep
+            .write_lane_private_file(
+                (&inter_sym.join("sub"), "pair-launcher.json", payload),
+                &ws_root,
+                &strat
+            )
+            .is_err()
+    );
+    symlink(&written, lane_tmp.join("trap")).unwrap();
+    assert!(
+        shell_prep
+            .write_lane_private_file((&lane_tmp, "trap", payload), &ws_root, &strat)
+            .is_err()
+    );
+    let shell_out = shell_prep
+        .write_lane_private_file(
+            (&lane_tmp, "pair-launcher-2.json", payload),
+            &ws_root,
+            &strat,
+        )
+        .unwrap();
+    let meta = fs::symlink_metadata(&shell_out).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&shell_out).unwrap(), payload);
+}
+
+#[test]
+fn code_grants_validate_all_roots_before_exposing_any_code() {
+    for (mirrors_root, bases_root, allowed) in [
+        ("git", "git", true),
+        ("a/git", "b/git", true),
+        ("git/bases", "git", false),
+        ("git", "git/mirrors/owner", false),
+        ("git", "git/.auth", false),
+        ("alias/bases", "git", false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("git")).unwrap();
+        symlink(root.join("git"), root.join("alias")).unwrap();
+        let mirror = root.join(mirrors_root);
+        let bases = root.join(bases_root).join("bases");
+        let auth = mirror.join(".auth");
+        fs::create_dir_all(&auth).unwrap();
+        fs::write(auth.join("synthetic"), b"fixture").unwrap();
+        fs::create_dir_all(&bases).unwrap();
+        let runner = FakeRunner::acl(None, None);
+        let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
+        let result =
+            prep.grant_lane_code_access("foreman-lane", &[&mirror.join("mirrors"), &bases]);
+        let grants = runner.grants();
+        assert_eq!(result.is_ok(), allowed, "{mirrors_root} and {bases_root}");
+        assert_eq!(grants.is_empty(), !allowed);
+        assert!(grants.iter().all(|(p, _)| !p.starts_with(&auth)));
+    }
+}
+
+#[test]
+fn code_grants_reject_identity_aliases_before_running_commands() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mirrors = base.join("store/parent/mirrors");
+    let auth = base.join("store/parent/.auth");
+    let bases = base.join("data/bases");
+    for path in [&mirrors, &auth, &bases] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(auth.join("private"), b"fixture").unwrap();
+
+    for (alias, original) in [
+        (base.join("store/parent"), bases.clone()),
+        (base.join("store"), bases.clone()),
+        (mirrors.clone(), bases.clone()),
+        (bases.clone(), auth.clone()),
+        (base.join("data"), auth.clone()),
+    ] {
+        let runner = FakeRunner::acl(None, None);
+        let location = alias.clone();
+        let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None)
+            .with_code_directory_identity_for_tests(move |path| {
+                let meta = fs::metadata(if path == location { &original } else { path })?;
+                Ok((meta.dev(), meta.ino()))
+            });
+        assert!(
+            prep.grant_lane_code_access("foreman-lane", &[&mirrors, &bases])
+                .is_err(),
+            "{}",
+            alias.display()
+        );
+        assert!(runner.calls().is_empty(), "{}", alias.display());
+    }
+}
+
+#[test]
+fn checkout_repair_never_changes_a_hard_link_or_symlink_target() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let ws = root.join("owner/repo/ws");
+    let external = root.join("external");
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::write(&external, b"keep").unwrap();
+    fs::set_permissions(&external, Permissions::from_mode(0o400)).unwrap();
+    symlink(&external, ws.join("symlink")).unwrap();
+    let file = ws.join("sub/file");
+    fs::write(&file, b"local").unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o444)).unwrap();
+    let repair = || {
+        run_workspace_op(
+            &[
+                "writable".into(),
+                root.display().to_string(),
+                ws.display().to_string(),
+            ],
+            io::empty(),
+        )
+    };
+    repair().unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
+    assert_eq!(fs::metadata(&external).unwrap().mode() & 0o777, 0o400);
+    fs::hard_link(&external, ws.join("sub/hard-link")).unwrap();
+    let refused = repair().is_err();
+    assert_eq!(fs::metadata(&external).unwrap().mode() & 0o777, 0o400);
+    assert!(refused);
+}
+
+#[test]
+fn grant_coalesces_concurrent_walks_and_detects_imported_repositories() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let code = root.join("mirrors");
+    let alias = root.join("alias");
+    symlink(&root, &alias).unwrap();
+    let file = code.join("acme/one.git/HEAD");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"ref").unwrap();
+    let runner = FakeRunner::acl(None, None);
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
+    let gate = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for path in [code.clone(), alias.join("mirrors")]
+            .into_iter()
+            .cycle()
+            .take(4)
+        {
+            let (gate, prep) = (&gate, prep.clone());
+            scope.spawn(move || {
+                gate.wait();
+                prep.grant_lane_code_access("foreman-lane", &[&path])
+                    .unwrap();
+            });
+        }
+    });
+    let calls = runner.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.args.iter().any(|v| v.ends_with("/one.git/HEAD")))
+            .count(),
+        1
+    );
+    prep.grant_lane_code_access("foreman-lane", &[&code])
+        .unwrap();
+    assert_eq!(runner.calls().len(), calls.len());
+    runner.take_calls();
+    for path in ["acme/two.git", "new/three.git", "acme/one.git"] {
+        let dest = code.join(path);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        if dest.exists() {
+            fs::rename(&dest, root.join("old")).unwrap();
+        }
+        let import = root.join("import");
+        fs::create_dir(&import).unwrap();
+        fs::write(import.join("HEAD"), b"import").unwrap();
+        fs::rename(import, &dest).unwrap();
+        prep.grant_lane_code_access("foreman-lane", &[&code])
+            .unwrap();
+        assert!(
+            runner
+                .grants()
+                .contains(&(dest.join("HEAD"), FILE_GRANT.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn restricted_reclaim_rejects_linked_components() {
+    let del = OsRestrictedWorkspaceDeleter::with_runner(FakeRunner::lane());
+    let user = "foreman-lane";
+    for link in [
+        "primary/owner",
+        "primary/owner/repo",
+        "primary/owner/repo/ws",
+        "primary",
+        "primary/.trash",
+        "primary/.trash/entry",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ws = root.join("primary/owner/repo/ws");
+        let stage = root.join("primary/.trash");
+        let entry = stage.join("entry");
+        let outside = root.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(ws.join("keep"), b"safe").unwrap();
+        fs::write(entry.join("keep"), b"safe").unwrap();
+        let path = root.join(link);
+        fs::rename(&path, &outside).unwrap();
+        symlink(&outside, &path).unwrap();
+        fs::set_permissions(&outside, Permissions::from_mode(0o750)).unwrap();
+        let independent = stage.join("unrelated");
+        if path == entry {
+            fs::create_dir(&independent).unwrap();
+        }
+        let refused = if link.contains(".trash") {
+            del.delete_staged(user, &[&entry]).is_err() && del.sweep_stage(user, &stage).is_err()
+        } else {
+            del.stage_workspace(user, &stage, &ws, &stage.join("fresh"))
+                .is_err()
+                && del
+                    .stage_matching(
+                        user,
+                        &stage,
+                        &stage.join("other"),
+                        (ws.parent().unwrap(), "ws", &[]),
+                    )
+                    .is_err()
+        };
+        let mode = fs::metadata(&outside).unwrap().mode() & 0o777;
+        fs::set_permissions(&outside, Permissions::from_mode(0o700)).unwrap();
+        assert!(refused, "{link}");
+        if path == entry {
+            assert!(
+                !independent.exists(),
+                "sweep must continue after a refused entry"
+            );
+        }
+        assert_eq!(mode, 0o750);
+        assert!(fs::symlink_metadata(path).unwrap().is_symlink());
+        assert!(ws.join("keep").exists() && entry.join("keep").exists());
+    }
+}
+
+#[test]
+fn restricted_reclaim_repairs_locked_stage_and_nested_directories() {
+    let del = OsRestrictedWorkspaceDeleter::with_runner(FakeRunner::lane());
+    let user = "foreman-lane";
+    for mode in [0o000, 0o500] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("primary");
+        let ws = root.join("owner/repo/ws");
+        let stage = root.join(".trash");
+        let entry = stage.join("entry");
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(ws.join("sub/deep")).unwrap();
+        fs::write(ws.join("sub/deep/file"), b"locked").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        symlink(&outside, ws.join("escape")).unwrap();
+        for dir in [
+            ws.join("sub/deep"),
+            ws.join("sub"),
+            ws.clone(),
+            stage.clone(),
+        ] {
+            fs::set_permissions(dir, Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(fs::metadata(&ws).unwrap().mode() & 0o777, mode);
+        assert!(del.stage_workspace(user, &stage, &ws, &entry).unwrap());
+        assert_eq!(fs::metadata(&stage).unwrap().mode() & 0o777, 0o700);
+        fs::set_permissions(&stage, Permissions::from_mode(mode)).unwrap();
+        del.delete_staged(user, &[&entry]).unwrap();
+        assert_eq!(fs::metadata(&stage).unwrap().mode() & 0o777, 0o700);
+        assert!(!entry.exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        fs::remove_dir(&stage).unwrap();
+    }
+}
+
+#[test]
+fn sudo_launcher_write_passes_only_the_home_keys_and_launcher_input() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let workspaces = root.join("workspaces");
+    let lane_tmp = workspaces.join("primary/acme/.tmp-1");
+    let credentials = home.join(".config/foreman-lanes/model-env.json");
+    fs::create_dir_all(&lane_tmp).unwrap();
+    fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+    let key = "CLAUDE_CODE_OAUTH_TOKEN";
+    let token = "synthetic-token-8b5d";
+    fs::write(&credentials, format!(r#"{{"{key}":"{token}"}}"#)).unwrap();
+    fs::set_permissions(&credentials, Permissions::from_mode(0o600)).unwrap();
+    let runner = FakeRunner::lane();
+    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None)
+        .with_lane_home_for_tests(home.clone());
+
+    let contents = b"{}";
+    let (launcher, selected_home) = prep
+        .write_launcher_file(
+            (&lane_tmp, "launcher.json", contents),
+            &workspaces,
+            &sudo_lane(),
+            &[key],
+        )
+        .unwrap();
+    assert_eq!(selected_home, Some(home.clone()));
+    assert_eq!(fs::read(launcher).unwrap(), contents);
+    let calls = runner.calls();
+    let [call] = calls.as_slice() else {
+        panic!("expected one lane command");
+    };
+    assert_eq!(
+        call.lane_args(),
+        [
+            "private",
+            workspaces.join("primary").to_str().unwrap(),
+            lane_tmp.to_str().unwrap(),
+            "launcher.json",
+            "2",
+            home.to_str().unwrap(),
+            key,
+        ]
+    );
+    assert_eq!(call.stdin.as_deref(), Some(contents.as_slice()));
+    assert!(call.args.iter().all(|arg| !arg.contains(token)));
+}
+
+#[test]
+fn launcher_write_checks_the_lane_credentials_and_refuses_unsafe_files() {
+    const CLAUDE: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN"];
+    const ROUTED: &[&str] = &["OPENROUTER_API_KEY"];
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let account = home.join("workspaces/primary");
+    let ws = account.join("acme/app");
+    fs::create_dir_all(&ws).unwrap();
+    let path = home.join(".config/foreman-lanes/model-env.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let launch = |keys: &[&str]| {
+        let mut args = vec![
+            "private",
+            account.to_str().unwrap(),
+            ws.to_str().unwrap(),
+            "launcher.json",
+            "2",
+            home.to_str().unwrap(),
+        ];
+        args.extend_from_slice(keys);
+        run_op(&args, b"{}")
+    };
+    launch(CLAUDE).unwrap();
+    assert_eq!(fs::read(ws.join("launcher.json")).unwrap(), b"{}");
+
+    let write = |text: &str, mode: u32| {
+        let _ = fs::remove_file(&path);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+    };
+    let mixed = r#"{"CLAUDE_CODE_OAUTH_TOKEN":"tok-5f1c","OPENROUTER_API_KEY":"or-5f1c"}"#;
+    let routed = r#"{"OPENROUTER_API_KEY":"or-5f1c"}"#;
+    for (text, mode, keys, ok) in [
+        (mixed, 0o600, CLAUDE, true),
+        (routed, 0o600, ROUTED, true),
+        (mixed, 0o640, CLAUDE, false),
+        (mixed, 0o600, ROUTED, false),
+        (
+            r#"{"CLAUDE_CODE_OAUTH_TOKEN":"tok-5f1c"}"#,
+            0o600,
+            ROUTED,
+            false,
+        ),
+        (r#""tok-5f1c""#, 0o600, CLAUDE, false),
+        (
+            r#"{"CLAUDE_CODE_OAUTH_TOKEN":["tok-5f1c"]}"#,
+            0o600,
+            CLAUDE,
+            false,
+        ),
+        (r#"{"CLAUDE_CODE_OAUTH_TOKEN":" "}"#, 0o600, CLAUDE, false),
+    ] {
+        write(text, mode);
+        let result = launch(keys);
+        assert_eq!(result.is_ok(), ok);
+        if let Err(err) = result {
+            assert!(!err.to_string().contains("5f1c"));
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(launch(ROUTED).is_err());
+    let target = home.join("elsewhere");
+    write(mixed, 0o600);
+    fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(launch(CLAUDE).is_err());
+}
+
+#[test]
+fn workspace_op_resume_distinguishes_missing_existing_and_creating() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let account = root.join("primary");
+    private_dir(&account);
+    let runner = FakeRunner::new(|call| {
+        let mut out = run_lane(call)?;
+        if !out.success && out.stdout == "missing\n" {
+            out.stdout = "sudo banner\n  missing  \n  \n".into();
+        }
+        Ok(out)
+    });
+    let access = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
+    let ws = account.join("owner/repo/ws");
+    let resume = |mode: WorkspaceProvisioningMode| {
+        access.prepare_restricted_resume(&ws, &root, (LaneAccount::Primary, "foreman-lane"), mode)
+    };
+
+    let run = |account: &Path, mode: &str, ws: &Path| {
+        run_op(
+            &[
+                "resume",
+                account.to_str().unwrap(),
+                mode,
+                ws.to_str().unwrap(),
+            ],
+            b"",
+        )
+    };
+    assert_eq!(
+        run(&account, "existing", &ws).unwrap(),
+        (WorkspaceOpStatus::Missing, String::new())
+    );
+    let missing = resume(WorkspaceProvisioningMode::GitCow).unwrap_err();
+    assert!(
+        matches!(missing, ForemandError::WorkspaceProvision { reason } if reason.ends_with("no longer exists"))
+    );
+    assert!(!account.join("owner").exists());
+    resume(WorkspaceProvisioningMode::EmptyDirForTests).unwrap();
+    for dir in [
+        account.join("owner"),
+        account.join("owner/repo"),
+        ws.clone(),
+    ] {
+        assert_eq!(mode(&dir), 0o700);
+    }
+    let git = ws.join(".git");
+    private_dir(&git);
+    resume(WorkspaceProvisioningMode::GitCow).unwrap();
+    assert_eq!(runner.calls().len(), 3);
+    if !unistd::geteuid().is_root() {
+        for locked in [&ws, &git] {
+            fs::set_permissions(locked, Permissions::from_mode(0o500)).unwrap();
+            let denied = run(&account, "existing", &ws).is_err();
+            fs::set_permissions(locked, Permissions::from_mode(0o700)).unwrap();
+            assert!(denied, "{}", locked.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let alias = root.join("alias");
+        symlink(&root, &alias).unwrap();
+        private_dir(&root.join("workspaces"));
+        let account = alias.join("workspaces/primary");
+        private_dir(&account);
+        let ws = account.join("owner/repo/ws");
+        assert_eq!(
+            account.canonicalize().unwrap(),
+            root.join("workspaces/primary")
+        );
+        assert_eq!(
+            run(&account, "create", &ws).unwrap().0,
+            WorkspaceOpStatus::Done
+        );
+        assert_eq!(
+            run(&account, "existing", &ws).unwrap().0,
+            WorkspaceOpStatus::Done
+        );
+    }
+}
+
+#[test]
+fn restricted_resume_refuses_symlinks_and_other_partitions_before_creating_directories() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let access = OsWorkspaceAccessPreparer::with_runner_for_tests(FakeRunner::lane(), None);
+    for account in ["primary", "routed"] {
+        private_dir(&root.join(account));
+    }
+    let outside = root.join("routed");
+    symlink(&outside, root.join("primary/linked")).unwrap();
+    let repo = root.join("primary/acme/app");
+    fs::create_dir_all(&repo).unwrap();
+    symlink(&outside, repo.join("leaf")).unwrap();
+    fs::create_dir(repo.join("git-link")).unwrap();
+    symlink(outside.join("missing"), repo.join("git-link/.git")).unwrap();
+    fs::create_dir(repo.join("git-file")).unwrap();
+    fs::write(repo.join("git-file/.git"), b"worktree pointer").unwrap();
+    for rel in [
+        "primary/linked/app/ws",
+        "primary/acme/app/leaf",
+        "primary/acme/app/git-link",
+        "primary/acme/app/git-file",
+        "routed/acme/app/ws",
+        "primary/../routed/app/ws",
+        "primary/.trash/app/ws",
+        "primary/.TRASH/app/ws",
+    ] {
+        for mode in [
+            WorkspaceProvisioningMode::EmptyDirForTests,
+            WorkspaceProvisioningMode::GitCow,
+        ] {
+            assert!(
+                access
+                    .prepare_restricted_resume(
+                        &root.join(rel),
+                        &root,
+                        (LaneAccount::Primary, "foreman-lane"),
+                        mode
+                    )
+                    .is_err(),
+                "{rel}",
+            );
+        }
+    }
+    assert!(fs::read_dir(outside).unwrap().next().is_none());
+}
+
+#[test]
+fn workspace_op_exists_includes_dangling_symlinks_and_rejects_missing_paths() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("file name ending in carriage return\r");
+    let directory = root.join("dir");
+    let missing = root.join("missing");
+    let link = root.join("link");
+    let dangling = root.join("dangling");
+    fs::write(&file, b"fixture").unwrap();
+    fs::create_dir(&directory).unwrap();
+    symlink(&file, &link).unwrap();
+    symlink(&missing, &dangling).unwrap();
+    let present = [&file, &directory, &link, &dangling];
+    let input = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        file.display(),
+        directory.display(),
+        link.display(),
+        missing.display(),
+        dangling.display()
+    );
+    let (status, found) = run_op(&["exists"], input.as_bytes()).unwrap();
+    assert_eq!(status, WorkspaceOpStatus::Done);
+    assert_eq!(
+        found
+            .split_terminator('\n')
+            .map(Path::new)
+            .collect::<Vec<_>>(),
+        present
+    );
+
+    let runner = FakeRunner::lane();
+    let deleter = OsRestrictedWorkspaceDeleter::with_runner(runner.clone());
+    let asked = [&file, &directory, &link, &missing, &dangling].map(PathBuf::as_path);
+    let returned: HashSet<_> = deleter
+        .existing_paths("foreman-lane", &asked)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(returned, present.into_iter().cloned().collect());
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].lane_args(), ["exists"]);
+}
+
+#[test]
+fn existence_queries_bound_echoed_bytes_and_collect_every_batch() {
+    let echo = FakeRunner::new(|call| {
+        assert_eq!(call.lane_args(), ["exists"]);
+        let input = call.stdin.as_ref().unwrap();
+        assert!(input.len() < MAX_COMMAND_STDOUT_BYTES);
+        Ok(command_output(
+            true,
+            String::from_utf8(input.clone()).unwrap(),
+        ))
+    });
+    let del = OsRestrictedWorkspaceDeleter::with_runner(echo.clone());
+    let files: Vec<_> = (0..4096)
+        .map(|i| PathBuf::from(format!("/primary/org/repo/{i:04}-{}", "é".repeat(117))))
+        .collect();
+    let refs: Vec<_> = files.iter().map(PathBuf::as_path).collect();
+    for set in [&refs[..2], &refs[..]] {
+        let found = del.existing_paths("foreman-lane", set).unwrap();
+        assert_eq!(found.len(), set.len());
+        let found: HashSet<_> = found.iter().map(PathBuf::as_path).collect();
+        assert!(set.iter().all(|p| found.contains(p)));
+        assert_eq!(echo.take_calls().len() == 1, set.len() == 2);
+    }
+}
+
+#[test]
+fn command_rejects_oversized_stdout_and_stderr() {
+    let runner = OsCommandRunner::default();
+    let oversized = |limit: usize| paths(&["-c", &(limit + 1).to_string(), "/dev/zero"]);
+    assert!(
+        runner
+            .run("/usr/bin/head", &oversized(MAX_COMMAND_STDOUT_BYTES))
+            .is_err()
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let program = tmp.path().join("write-stderr");
+    fs::write(&program, "#!/bin/sh\nexec /usr/bin/head \"$@\" >&2\n").unwrap();
+    fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
+    let stderr = runner.run(
+        program.to_str().unwrap(),
+        &oversized(MAX_COMMAND_STDERR_BYTES),
+    );
+    assert!(matches!(stderr, Err(ForemandError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+}
+
+fn restricted_policy() -> LaneIdentityPolicy {
+    LaneIdentityPolicy::RestrictedUsers {
+        primary_user: "foreman-lane-a".to_owned(),
+        routed_user: "foreman-lane-b".to_owned(),
+        wrapper_path: None,
+        signal_authority: SudoSignalAuthority::default(),
+    }
+}
+
+struct LookupDeleter {
+    primary: Result<Option<u32>, ()>,
+    routed: Result<Option<u32>, ()>,
+    inner: OsRestrictedWorkspaceDeleter,
+}
+
+impl RestrictedWorkspaceDeleter for LookupDeleter {
+    fn resolve_user_uid(&self, user: &str) -> Result<Option<u32>, foreman_ipc::IpcError> {
+        match user {
+            "foreman-lane-a" => self.primary,
+            "foreman-lane-b" => self.routed,
+            _ => panic!("unexpected user {user}"),
+        }
+        .map_err(|()| foreman_ipc::IpcError::Io(io::Error::other("lookup failed")))
+    }
+
+    fn delete_trash_entry(&self, user: &str, root: &Path, entry: &Path) -> ForemandResult<()> {
+        self.inner.delete_trash_entry(user, root, entry)
+    }
+
+    fn stage_workspace(
+        &self,
+        user: &str,
+        stage: &Path,
+        ws: &Path,
+        dest: &Path,
+    ) -> ForemandResult<bool> {
+        self.inner.stage_workspace(user, stage, ws, dest)
+    }
+
+    fn stage_matching(
+        &self,
+        user: &str,
+        stage: &Path,
+        dest: &Path,
+        entries: (&Path, &str, &[&str]),
+    ) -> ForemandResult<bool> {
+        self.inner.stage_matching(user, stage, dest, entries)
+    }
+
+    fn delete_staged(&self, user: &str, entries: &[&Path]) -> ForemandResult<()> {
+        self.inner.delete_staged(user, entries)
+    }
+
+    fn sweep_stage(&self, user: &str, stage: &Path) -> ForemandResult<()> {
+        self.inner.sweep_stage(user, stage)
+    }
+
+    fn sweep_stage_excluding(&self, user: &str, stage: &Path, prefix: &str) -> ForemandResult<()> {
+        self.inner.sweep_stage_excluding(user, stage, prefix)
+    }
+
+    fn existing_paths(&self, user: &str, paths: &[&Path]) -> ForemandResult<Vec<PathBuf>> {
+        self.inner.existing_paths(user, paths)
+    }
+}
+
+#[tokio::test]
+async fn restricted_reclaimer_requires_only_primary_and_rejects_untrusted_accounts() {
+    let founder = unistd::geteuid().as_raw();
+    let valid = Ok(Some(if founder == 1 { 2 } else { 1 }));
+    for (case, primary, routed, allowed) in [
+        ("primary only", valid, Ok(None), true),
+        ("primary missing", Ok(None), valid, false),
+        ("primary lookup error", Err(()), valid, false),
+        ("primary root", Ok(Some(0)), valid, false),
+        ("routed lookup error", valid, Err(()), false),
+        ("routed root", valid, Ok(Some(0)), false),
+        ("routed founder", valid, Ok(Some(founder)), false),
+        ("both present", valid, valid, true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("workspaces");
+        let primary_ws = root.join("primary/acme/app/ws");
+        let routed_ws = root.join("routed/acme/app/ws");
+        let staged = root.join("routed").join(STAGE_DIR_NAME).join("leftover");
+        for path in [&primary_ws, &routed_ws, &staged] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let shell = FakeRunner::lane();
+        let result = WorkspaceReclaimManager::start(
+            &root,
+            &base.join("trash"),
+            &restricted_policy(),
+            Arc::new(LookupDeleter {
+                primary,
+                routed,
+                inner: OsRestrictedWorkspaceDeleter::with_runner(shell.clone()),
+            }),
+        );
+        if !allowed {
+            assert!(
+                matches!(result, Err(ForemandError::LaneIdentity { .. })),
+                "{case}"
+            );
+            continue;
+        }
+        let manager = result.unwrap_or_else(|err| panic!("{case}: {err}"));
+        manager.drain().await.unwrap();
+        let found = manager
+            .existing_workspaces(&[
+                (primary_ws.clone(), LaneAccount::Primary),
+                (routed_ws.clone(), LaneAccount::Routed),
+            ])
+            .await;
+        assert!(found.contains(&primary_ws));
+        let has_routed = routed == valid;
+        assert_eq!(found.contains(&routed_ws), has_routed);
+        assert_eq!(staged.exists(), !has_routed);
+        let reclaim = manager.reclaim(&routed_ws, LaneAccount::Routed).await;
+        if has_routed {
+            assert!(reclaim.unwrap());
+        } else {
+            assert!(matches!(reclaim, Err(ForemandError::LaneIdentity { .. })));
+            assert!(matches!(
+                manager
+                    .reclaim_restricted_siblings(&routed_ws, LaneAccount::Routed, ".tmp-", vec![])
+                    .await,
+                Some(Err(ForemandError::LaneIdentity { .. }))
+            ));
+            assert!(
+                shell
+                    .calls()
+                    .iter()
+                    .all(|call| !call.args.iter().any(|a| a == "foreman-lane-b"))
+            );
+        }
+        manager.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn restricted_stage_reads_only_bounded_regular_lane_results() {
+    use LaneResultFile::{Absent, Invalid, Present};
+    use LaneResultFileError::{InvalidKind, InvalidUtf8, Oversize};
+
+    let filename = "foreman-result.json";
+    let text = format!("\nstaged\n{}", "x".repeat(65_536 - "\nstaged\n".len()));
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let stage = root.join(".trash");
+    let runner = FakeRunner::lane();
+    let deleter = OsRestrictedWorkspaceDeleter::with_runner(runner.clone());
+    let outside = root.join("outside");
+    fs::write(&outside, "outside").unwrap();
+    for (name, expected) in [
+        ("present", Present(text.clone())),
+        ("absent", Absent),
+        ("symlink", Invalid(InvalidKind)),
+        ("fifo", Invalid(InvalidKind)),
+        ("directory", Invalid(InvalidKind)),
+        ("oversize", Invalid(Oversize)),
+        ("invalid-utf8", Invalid(InvalidUtf8)),
+    ] {
+        let ws = root.join("owner/repo").join(name);
+        fs::create_dir_all(&ws).unwrap();
+        let file = ws.join(filename);
+        match name {
+            "present" => fs::write(&file, &text).unwrap(),
+            "symlink" => symlink(&outside, &file).unwrap(),
+            "fifo" => create_fifo(&file).unwrap(),
+            "directory" => fs::create_dir(&file).unwrap(),
+            "oversize" => fs::write(&file, format!("{text}x")).unwrap(),
+            "invalid-utf8" => fs::write(&file, [0xff]).unwrap(),
+            _ => {}
+        }
+        let dest = stage.join(name);
+        let result = deleter
+            .stage_workspace_and_read_file("foreman-lane", &stage, &dest, (&ws, filename))
+            .unwrap();
+        assert_eq!(result, Some(expected), "{name}");
+        assert!(!ws.exists() && dest.is_dir());
+        let calls = runner.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].lane_args()[0], "stage-read");
+    }
+    assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+}
+
+#[tokio::test]
+async fn blocked_stage_allows_shutdown_to_take_the_backend() {
+    let tmp = TempDir::new().unwrap();
+    let (entered, wait) = oneshot::channel();
+    let entered = Mutex::new(Some(entered));
+    let release = Arc::new(Barrier::new(2));
+    let gate = release.clone();
+    let runner = FakeRunner::new(move |call| {
+        if call.lane_args()[0] == "stage" {
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            gate.wait();
+        }
+        run_lane(call)
+    });
+    let root = tmp.path().join("ws");
+    let mgr = Arc::new(
+        WorkspaceReclaimManager::start(
+            &root,
+            &tmp.path().join("trash"),
+            &restricted_policy(),
+            Arc::new(OsRestrictedWorkspaceDeleter::with_runner(runner)),
+        )
+        .unwrap(),
+    );
+    mgr.drain().await.unwrap();
+    let ws = root.join("primary/owner/repo/ws");
+    fs::create_dir_all(&ws).unwrap();
+    let handle = mgr.clone();
+    let stage_ws = ws.clone();
+    let stage = tokio::spawn(async move { handle.reclaim(&stage_ws, LaneAccount::Primary).await });
+    wait.await.unwrap();
+    let shutdown = mgr.shutdown();
+    tokio::pin!(shutdown);
+    let pending = tokio::select! {
+        biased;
+        _ = &mut shutdown => false,
+        _ = std::future::ready(()) => true,
+    };
+    let released_backend = tokio::select! {
+        biased;
+        result = mgr.reclaim(&ws, LaneAccount::Primary) => matches!(result, Ok(false)),
+        _ = std::future::ready(()) => false,
+    };
+    release.wait();
+    assert!(pending && released_backend);
+    assert!(stage.await.unwrap().unwrap());
+    shutdown.await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_sweep_precedes_staging() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let ws = root.join("primary/owner/repo/ws");
+    let sibling = ws.with_file_name(".tmp-old");
+    fs::create_dir_all(&sibling).unwrap();
+    let (entered, wait) = oneshot::channel();
+    let entered = Mutex::new(Some(entered));
+    let release = Arc::new(Barrier::new(2));
+    let gate = release.clone();
+    let runner = FakeRunner::new(move |call| {
+        if call.lane_args()[0] == "sweep" {
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            gate.wait();
+        }
+        run_lane(call)
+    });
+    let mgr = WorkspaceReclaimManager::start(
+        &root,
+        &tmp.path().join("trash"),
+        &restricted_policy(),
+        Arc::new(OsRestrictedWorkspaceDeleter::with_runner(runner.clone())),
+    )
+    .unwrap();
+    wait.await.unwrap();
+    let stage = mgr.reclaim_restricted_siblings(&ws, LaneAccount::Primary, ".tmp-", vec![]);
+    tokio::pin!(stage);
+    let pending = tokio::select! {
+        biased;
+        _ = &mut stage => false,
+        _ = std::future::ready(()) => true,
+    };
+    let still_exists = sibling.exists();
+    let shutdown = mgr.shutdown();
+    tokio::pin!(shutdown);
+    let shutdown_pending = tokio::select! {
+        biased;
+        _ = &mut shutdown => false,
+        _ = std::future::ready(()) => true,
+    };
+    let released_backend = tokio::select! {
+        biased;
+        result = mgr.reclaim(&ws, LaneAccount::Primary) => matches!(result, Ok(false)),
+        _ = std::future::ready(()) => false,
+    };
+    release.wait();
+    assert!(pending && still_exists && shutdown_pending);
+    assert!(
+        released_backend,
+        "staging held the backend while waiting for the sweep"
+    );
+    assert!(stage.await.unwrap().unwrap());
+    shutdown.await.unwrap();
+    assert!(!sibling.exists());
+    let ops: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .map(|call| call.lane_args()[0].clone())
+        .collect();
+    assert_eq!(ops, ["sweep", "stage", "delete"]);
+}
+
+#[tokio::test]
+async fn startup_sweep_reaps_abandoned_provisions_and_preserves_a_live_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspaces");
+    let stage = root.join("primary/.trash");
+    let abandoned = stage.join(format!("provision-{}", uuid::Uuid::new_v4().simple()));
+    let live = stage.join(format!("provision-{}", uuid::Uuid::new_v4().simple()));
+    for path in [&abandoned, &live] {
+        fs::create_dir_all(path.join("checkout/.git")).unwrap();
+        fs::write(path.join("checkout/.git/HEAD"), b"fixture").unwrap();
+    }
+    let lock = Flock::lock(fs::File::open(&live).unwrap(), FlockArg::LockExclusive).unwrap();
+    let start = || {
+        WorkspaceReclaimManager::start(
+            &root,
+            &tmp.path().join("trash"),
+            &restricted_policy(),
+            Arc::new(OsRestrictedWorkspaceDeleter::with_runner(FakeRunner::lane())),
+        )
+        .unwrap()
+    };
+    let manager = start();
+    manager.drain().await.unwrap();
+    assert!(!abandoned.exists());
+    assert!(live.join("checkout/.git/HEAD").exists());
+    manager.shutdown().await.unwrap();
+
+    drop(lock);
+    let restarted = start();
+    restarted.drain().await.unwrap();
+    assert!(!live.exists());
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detached_helpers_cannot_reap_live_staging_containers() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let trash = tmp.path().join("trash");
+    let ws = root.join("primary/owner/repo/ws");
+    let old = root.join("primary/.trash/legacy");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(ws.with_file_name(".tmp-old")).unwrap();
+    let (sweep_tx, sweep_rx) = oneshot::channel();
+    let (stage_tx, stage_rx) = oneshot::channel();
+    let (sweep_tx, stage_tx) = (Mutex::new(Some(sweep_tx)), Mutex::new(Some(stage_tx)));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let tally = deletes.clone();
+    let delayed = FakeRunner::new(move |call| {
+        let op = call.lane_args();
+        match op[0].as_str() {
+            "sweep" => sweep_tx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(op.to_vec())
+                .unwrap(),
+            "stage" if op.len() == 4 => {
+                run_workspace_op(op, io::empty())?;
+                return Ok(command_output(false, ""));
+            }
+            "stage" => {
+                run_workspace_op(op, io::empty())?;
+                stage_tx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(Path::new(&op[1]).join(&op[2]))
+                    .unwrap();
+            }
+            "delete" => {
+                tally.fetch_add(1, Ordering::Relaxed);
+                return run_lane(call);
+            }
+            _ => unreachable!(),
+        }
+        Err(io::Error::from(io::ErrorKind::TimedOut).into())
+    });
+    let start = |runner: Arc<dyn CommandRunner>| {
+        WorkspaceReclaimManager::start(
+            &root,
+            &trash,
+            &restricted_policy(),
+            Arc::new(OsRestrictedWorkspaceDeleter::with_runner(runner)),
+        )
+        .unwrap()
+    };
+    let manager = start(delayed);
+    let (resume_sweep, wait_sweep) = oneshot::channel();
+    let sweep = tokio::spawn(async move {
+        let args = sweep_rx.await.unwrap();
+        wait_sweep.await.unwrap();
+        run_workspace_op(&args, io::empty()).unwrap();
+    });
+    let (resume_stage, wait_stage) = oneshot::channel();
+    let stage = tokio::spawn(async move {
+        let dest = stage_rx.await.unwrap();
+        wait_stage.await.unwrap();
+        fs::write(dest.join("last"), b"finished").map(|_| dest)
+    });
+    assert!(
+        manager
+            .reclaim_restricted_siblings(&ws, LaneAccount::Primary, ".tmp-", vec![])
+            .await
+            .unwrap()
+            .is_err()
+    );
+    manager.drain().await.unwrap();
+    resume_sweep.send(()).unwrap();
+    sweep.await.unwrap();
+    resume_stage.send(()).unwrap();
+    let dest = stage.await.unwrap().unwrap();
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert!(!old.exists());
+    fs::create_dir(&ws).unwrap();
+    assert!(manager.reclaim(&ws, LaneAccount::Primary).await.is_err());
+    manager.drain().await.unwrap();
+    assert_eq!(deletes.load(Ordering::Relaxed), 1);
+    assert!(dest.join("last").exists());
+    manager.shutdown().await.unwrap();
+    start(FakeRunner::lane()).shutdown().await.unwrap();
+    assert!(!dest.exists());
+}

@@ -1,0 +1,60 @@
+{
+  "app": "notes",
+  "recipe_name": "verify-notes",
+  "recipe_description": "Launch an isolated notes service and prove note creation through its HTTP API.",
+  "run_location": "the repository's ignored `tmp/verification-runs/<unique-id>`",
+  "scratch_location": "`$VERIFY_RUN_DIR/scratch/data/`",
+  "launch_command": "./helpers/launch.mjs",
+  "doctor_command": "./helpers/doctor.mjs",
+  "drive_command": "./helpers/drive-create-note.mjs",
+  "cleanup_command": "./helpers/cleanup.mjs",
+  "readiness_signal": "Wait for `state/port` and an answering `GET /health` with version `1.0.0`.",
+  "launch_timeout": 10,
+  "doctor_assertions": "Confirm the recorded process is live, it owns the port, and `/health` reports version `1.0.0`.",
+  "authentication_statement": "This local service requires no authentication.",
+  "user_surface": "The service's HTTP routes are its user interface.",
+  "stable_handles": "Use `POST /notes` and `GET /notes` from the run-owned port.",
+  "evidence_description": "Create-note captures `evidence/create-note/request.json`, `response.json`, `read-back.json`, and `stored-note.json`.",
+  "check_entries": "- `skills/verify-notes#create-note`: run launch, doctor, drive, and cleanup as shown above.",
+  "launch_argv": ["./helpers/launch.mjs"],
+  "doctor_argv": ["./helpers/doctor.mjs"],
+  "cleanup_argv": ["./helpers/cleanup.mjs"],
+  "checks_json": [
+    {
+      "id": "create-note",
+      "feature": "create-note.md",
+      "credentials": [],
+      "drive": { "argv": ["./helpers/drive-create-note.mjs"] },
+      "evidence": [
+        "create-note/request.json",
+        "create-note/response.json",
+        "create-note/read-back.json",
+        "create-note/stored-note.json"
+      ]
+    }
+  ],
+  "baseline_preconditions": "Launch an isolated local service with an empty `scratch/data/` directory. Doctor must confirm its version and owned port.",
+  "driving_conventions": "Use the documented HTTP routes as the user surface. Start each feature from an empty run or declare its required notes. Keep the run's evidence after cleanup.",
+  "proof_rules": "Capture the request and response, then read the note through `GET /notes` and inspect its stored file. A proof of one entry point does not cover another listed entry point.",
+  "feature_index": "- [Create a note](create-note.md)\n- [List notes](list-notes.md)",
+  "features": [
+    {
+      "file": "create-note.md",
+      "title": "Create a note",
+      "id": "create-note",
+      "summary": "Create and persist a titled note.",
+      "entry": "POST /notes with a JSON title and body.",
+      "drive": "Send POST /notes, then GET /notes to confirm persistence.",
+      "harness": "HTTP client"
+    },
+    {
+      "file": "list-notes.md",
+      "title": "List notes",
+      "id": "list-notes",
+      "summary": "Read the notes visible to an API user.",
+      "entry": "GET /notes.",
+      "drive": "Send GET /notes and inspect the returned collection.",
+      "harness": "HTTP client"
+    }
+  ]
+}

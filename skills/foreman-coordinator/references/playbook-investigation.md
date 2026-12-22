@@ -1,0 +1,3 @@
+### Investigation
+
+**Investigation.** Before classifying a technical how/why or critical-risk question as a founder call, load `foreman-investigate` with `--repo <repo> --checkout <checkout> --issue <issue> --question Q<n> --commit <sha>`, using refine's main or the incident commit as the pinned SHA. Open the installed `foreman-investigate/SKILL.md` path for the active host. A missing skill is an unavailable capability; the [shared grant policy](grant-policy.md#shared-grant-policy-interactive-and-afk) applies. Return its classified facts, hypotheses, product choices, and unavailable capabilities through [Durable writes](durable-writes-decide.md#decide-and-preview).

@@ -1,0 +1,94 @@
+{
+  "version": 2,
+  "repository": "synthetic-example/pocket-log",
+  "foreman_contract": 2,
+  "batch": {
+    "key": "pocket-log-r1",
+    "title": "Pocket Log first release"
+  },
+  "source": {
+    "specification": "mobile/specification.md",
+    "revision": "sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa"
+  },
+  "milestones": [
+    {
+      "title": "M1 Personal logging",
+      "description": "First offline release"
+    }
+  ],
+  "open_questions": [
+    {
+      "id": "Q-001",
+      "summary": "Choose purchase offer and price after storefront research",
+      "requirements": ["REQ-002"],
+      "owner": "founder"
+    }
+  ],
+  "delegations": [],
+  "items": [
+    {
+      "key": "release",
+      "title": "Pocket Log release 1",
+      "type": "Epic",
+      "labels": ["area: app"],
+      "body": "## Goal\nDeliver private offline logging and an optional purchase, then submit the reviewed build.\n\n## Requirements\n- None; see enabling rationale. Source: mobile/specification.md @ sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa",
+      "requirements": [],
+      "enabling": "Groups the release outcomes."
+    },
+    {
+      "key": "local-storage",
+      "title": "Establish durable local entry storage",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "spec: draft"],
+      "milestone": "M1 Personal logging",
+      "parent": "release",
+      "body": "## Goal\nProvide durable on-device entry persistence.\n\n## Done when\n- [ ] A storage round trip survives app restart in airplane mode.\n- [ ] A failed write leaves the draft available for retry.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- None; see enabling rationale. Source: mobile/specification.md @ sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa",
+      "requirements": [],
+      "enabling": "A separately verifiable storage foundation blocks offline entry."
+    },
+    {
+      "key": "offline-log",
+      "title": "Record and review offline entries",
+      "type": "Task",
+      "labels": ["area: app", "priority: p1", "spec: draft"],
+      "milestone": "M1 Personal logging",
+      "parent": "release",
+      "blocked_by": [
+        {
+          "key": "local-storage"
+        }
+      ],
+      "body": "## Goal\nRecord private observations without connectivity.\n\n## Done when\n- [ ] In airplane mode, saving Trailhead and restarting shows the entry.\n- [ ] A failed save reports an error and keeps the draft visible.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- REQ-001: mobile/specification.md @ sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa",
+      "requirements": ["REQ-001"]
+    },
+    {
+      "key": "purchase",
+      "title": "Offer and restore optional purchase",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "spec: draft", "needs: decision"],
+      "milestone": "M1 Personal logging",
+      "parent": "release",
+      "questions": ["Q-001"],
+      "body": "## Goal\nOffer an optional purchase once its terms are decided.\n\n## Done when\n- [ ] Declining the purchase leaves logging usable.\n- [ ] A completed purchase restores entitlement after reinstall; a store error can be retried.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- REQ-002: mobile/specification.md @ sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa\n\n## Decision needed, 2026-09-29 (Q1; founder; source: mobile/specification.md#Q-001)\nWhich offer wording and price should the product use after storefront research? Options: a one-time supporter purchase or a recurring plan; the product owner decides.",
+      "requirements": ["REQ-002"]
+    },
+    {
+      "key": "store-submission",
+      "title": "Submit reviewed mobile build",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "needs: human"],
+      "milestone": "M1 Personal logging",
+      "parent": "release",
+      "blocked_by": [
+        {
+          "key": "purchase"
+        },
+        {
+          "key": "offline-log"
+        }
+      ],
+      "body": "## Goal\nSubmit the reviewed build to a store.\n\n## Done when\n- [ ] A person submits the build and records the store review result or rejection.\n\n## Requirements\n- REQ-003: mobile/specification.md @ sha256:c60e61d315228285ab04279153d0317a39e47592a243da923984e0235bcf09aa",
+      "requirements": ["REQ-003"]
+    }
+  ]
+}

@@ -1,0 +1,193 @@
+use foreman_protocol::{LaneAccount, LaneState, PressureLevel, RouteExhaustionReportParams};
+use foreman_runtime::{HostPressureSnapshot, StaticPressureProbe};
+use foreman_store::Store;
+use foreman_test_support::clocks::{AtomicClock, FixedClock};
+use std::sync::Arc;
+use tempfile::tempdir;
+
+use super::{ResolvedRoute, ResourceGovernor};
+use crate::config::{DaemonConfig, GovernorConfig};
+use crate::core::{CoreServices, DaemonCore};
+use crate::error::ForemandError;
+use crate::{InMemoryBrokerClient, SidecarEndpoints};
+
+#[tokio::test]
+async fn resume_admission_honors_memory_pressure() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+    let config = GovernorConfig::default();
+    let now = 1_755_000_000;
+    let cases = [
+        (PressureLevel::Normal, LaneState::Exited, true),
+        (PressureLevel::Normal, LaneState::ParkedArmed, true),
+        (PressureLevel::Warn, LaneState::Exited, false),
+        (PressureLevel::Warn, LaneState::ParkedArmed, true),
+        (PressureLevel::Critical, LaneState::Exited, false),
+        (PressureLevel::Critical, LaneState::ParkedArmed, false),
+    ];
+    for (pressure, state, admit) in cases {
+        let governor = ResourceGovernor::new(
+            config.clone(),
+            store.clone(),
+            FixedClock::arc(now),
+            Arc::new(StaticPressureProbe::with_level(pressure)),
+        );
+        let decision = governor
+            .check_resume_admission("acme/app", "attempt", state)
+            .await;
+        if admit {
+            assert!(decision.is_ok(), "{pressure:?} {state:?}: {decision:?}");
+        } else {
+            assert!(
+                matches!(decision, Err(ForemandError::ConcurrencyLimit { retry_at: Some(ts), .. })
+                    if ts == now + config.pressure_poll_interval_secs as i64),
+                "{pressure:?} {state:?}: {decision:?}"
+            );
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn launch_admission_uses_the_worse_of_cpu_and_memory_pressure() {
+    use PressureLevel::{Critical, Normal, Warn};
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+    let config = DaemonConfig::in_dir(dir.path());
+    let clock = AtomicClock::arc(1_755_000_000);
+    let twelve_cores = (Some(12), Some(12));
+    let cases = [
+        (Normal, Some(12.0), twelve_cores, Normal),
+        (Normal, Some(18.0), twelve_cores, Normal),
+        (Normal, Some(30.0), twelve_cores, Warn),
+        (Normal, Some(35.0), twelve_cores, Warn),
+        (Normal, Some(42.0), twelve_cores, Critical),
+        (Warn, Some(42.0), twelve_cores, Critical),
+        (Critical, Some(3.0), twelve_cores, Critical),
+        (Warn, None, twelve_cores, Warn),
+        (Normal, Some(42.0), (None, None), Normal),
+        (Normal, Some(42.0), (Some(0), None), Normal),
+    ];
+    for (memory, cpu_load_1m, (cpu_cores, reported_cores), expected) in cases {
+        let core = DaemonCore::with_services(
+            config.clone(),
+            store.clone(),
+            CoreServices {
+                broker: Arc::new(InMemoryBrokerClient::new()),
+                clock: clock.clone(),
+                sidecar_endpoints: SidecarEndpoints::default(),
+                pressure_probe: Arc::new(StaticPressureProbe::new(HostPressureSnapshot {
+                    cpu_load_1m,
+                    cpu_cores,
+                    ..HostPressureSnapshot::synthetic(memory)
+                })),
+            },
+        )
+        .unwrap();
+        let governor = &core.governor;
+        assert_eq!(governor.pressure_level(), memory);
+        for _ in 1..config.governor.cpu_load_confirm_polls {
+            clock.advance(5);
+            governor.poll_pressure(&core).await.unwrap();
+        }
+        let pressure = governor.status_view().await.unwrap().pressure;
+        assert_eq!(pressure.level, expected, "{cpu_load_1m:?}/{cpu_cores:?}");
+        assert_eq!(
+            (pressure.cpu_load_1m, pressure.cpu_cores),
+            (cpu_load_1m, reported_cores)
+        );
+        assert_eq!(
+            governor.should_suppress_background_sync(),
+            expected != Normal
+        );
+        let decision = governor.check_launch_admission("acme/app", 1).await;
+        if expected == Normal {
+            assert!(decision.is_ok(), "{decision:?}");
+        } else {
+            assert!(matches!(
+                decision,
+                Err(ForemandError::ConcurrencyLimit { .. })
+            ));
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn route_failover_respects_workspace_account_and_reset_times() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+    let now = 1_755_000_000;
+    let governor = ResourceGovernor::new(
+        GovernorConfig::default(),
+        store.clone(),
+        FixedClock::arc(now),
+        Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal)),
+    );
+    for (route, retry_after_secs) in [("Claude", 40), ("agy", 10)] {
+        governor
+            .report_route_exhaustion(RouteExhaustionReportParams {
+                route: route.to_owned(),
+                reason: "capacity".to_owned(),
+                retry_after_secs,
+            })
+            .await
+            .unwrap();
+    }
+
+    use LaneAccount::{Primary, Routed};
+    let cases = [
+        (" CODEX ", Primary, None, "CODEX", Primary, false),
+        ("default", Primary, None, "codex", Primary, true),
+        ("claude", Primary, Some(Primary), "codex", Primary, true),
+        ("default", Routed, None, "openrouter", Routed, false),
+        ("claude", Routed, None, "openrouter", Routed, true),
+        ("claude", Primary, Some(Routed), "openrouter", Routed, true),
+    ];
+    for (requested, account, required, route, selected_account, failed_over) in cases {
+        let selected = governor
+            .resolve_route(requested, account, required)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected,
+            ResolvedRoute {
+                route: route.to_owned(),
+                account: selected_account,
+                failed_over,
+            },
+            "{requested:?} {account:?} {required:?}"
+        );
+    }
+
+    governor
+        .report_route_exhaustion(RouteExhaustionReportParams {
+            route: "codex".to_owned(),
+            reason: "capacity".to_owned(),
+            retry_after_secs: 20,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        governor
+            .resolve_route("claude", Primary, None)
+            .await
+            .unwrap(),
+        ResolvedRoute {
+            route: "openrouter".to_owned(),
+            account: Routed,
+            failed_over: true,
+        }
+    );
+
+    let held = governor
+        .resolve_route("claude", Primary, Some(Primary))
+        .await;
+    assert!(
+        matches!(held, Err(ForemandError::ConcurrencyLimit { retry_at: Some(ts), .. })
+            if ts == now + 10),
+        "{held:?}"
+    );
+    store.shutdown().await.unwrap();
+}

@@ -1,0 +1,40 @@
+[package]
+name = "foreman-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "foreman-e2e-foreman"
+path = "src/bin/foreman-e2e-foreman.rs"
+
+[[bin]]
+name = "foreman-e2e-pair"
+path = "src/bin/foreman-e2e-pair.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-cli = { path = "../foreman-cli", features = ["test-support"] }
+pair-cli = { path = "../pair-cli" }
+
+[dev-dependencies]
+foreman-contract.workspace = true
+foreman-ipc.workspace = true
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-test-support.workspace = true
+foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
+foreman-relayd = { path = "../foreman-relayd" }
+foreman-reviewerd = { path = "../foreman-reviewerd" }
+foreman-qad = { path = "../foreman-qad" }
+foreman-qa = { workspace = true, features = ["test-support"] }
+foremand = { path = "../foremand", features = ["test-support"] }
+base64.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync"] }
+uuid.workspace = true
+wiremock.workspace = true

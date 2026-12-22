@@ -1,0 +1,395 @@
+mod draft;
+
+use std::collections::HashSet;
+
+use foreman_contract::vocab::vocabulary;
+use foreman_protocol::{
+    HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps, HoldSummary,
+    IncidentBinding, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult,
+    TrackerKind,
+};
+use foreman_store::IssueRecord;
+
+use crate::core::DaemonCore;
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{GitHubGateway, NewIssue};
+use crate::tracker_body::{is_incident_repair, parse_incident_markers, plan_hold_body};
+
+use super::{
+    foreman_block_json_for, handle_hold, is_closed, is_open, new_iw_result, parse_repo_cfg,
+    record_relation, today_utc, validate_blocker,
+};
+use draft::IssueDraft;
+
+pub(super) async fn handle_issue_create(
+    core: &DaemonCore,
+    repo: &str,
+    dry_run: bool,
+    op: IssueWriteOp,
+) -> ForemandResult<IssueWriteResult> {
+    let mut res = new_iw_result(repo, dry_run, None);
+    let unmanaged = matches!(op, IssueWriteOp::CreateUnmanaged { .. });
+    res.tracker = Some(if unmanaged {
+        TrackerKind::Unmanaged
+    } else {
+        TrackerKind::Managed
+    });
+    let repo_rec = core.store.get_repo(repo).await?;
+    let cfg = repo_rec.as_ref().map(parse_repo_cfg).transpose()?.flatten();
+    if unmanaged && cfg.is_some() {
+        res.reasons.push("repository is managed".to_owned());
+        return Ok(res);
+    }
+    if !unmanaged && cfg.is_none() {
+        return Err(ForemandError::InvalidConfig {
+            reason: "repository has no .github/foreman.yml; use --unmanaged for an ordinary issue"
+                .to_owned(),
+        });
+    }
+
+    let vocab = vocabulary(cfg.as_ref().map_or(&[], |c| c.areas.as_slice()))
+        .into_iter()
+        .collect();
+    let draft = IssueDraft::from_op(op, &vocab, &mut res.reasons)?;
+    let blocked_by = draft
+        .blocker
+        .as_ref()
+        .map(|b| validate_blocker(b, repo))
+        .transpose()?;
+    if !res.reasons.is_empty() {
+        return Ok(res);
+    }
+    if repo_rec.is_some() && reconcile_existing(core, &draft, &mut res).await? {
+        return Ok(res);
+    }
+    if let Some((issue, reason)) = &draft.prerequisite {
+        let refusal = prerequisite_refusal(core, repo, *issue, reason).await?;
+        if let Some(refusal) = refusal {
+            res.reasons.push(refusal);
+            return Ok(res);
+        }
+    }
+
+    preview_creation(&draft, blocked_by.as_ref(), &mut res);
+    if dry_run {
+        res.action = IssueWriteAction::Created;
+        if draft.prerequisite.is_some() {
+            res.hold = Some(HoldSummary {
+                status: HoldStatus::Held,
+                decision: None,
+                steps: HoldSteps {
+                    link: HoldLinkStep::Added,
+                    body: HoldBodyStep::Written,
+                },
+            });
+        }
+    } else {
+        write_issue(core, draft, blocked_by, repo_rec.is_some(), &mut res).await?;
+    }
+    Ok(res)
+}
+
+async fn reconcile_existing(
+    core: &DaemonCore,
+    draft: &IssueDraft,
+    res: &mut IssueWriteResult,
+) -> ForemandResult<bool> {
+    let existing = core.store.list_issues(&res.repo, None).await?;
+    if let Some(inc) = &draft.incident
+        && reuse_incident(&existing, inc, res)
+    {
+        return Ok(true);
+    }
+    let normalized_body = |s: &str| s.replace("\r\n", "\n").trim_end().to_owned();
+    let Some(duplicate) = existing.iter().find(|i| {
+        (draft.incident.is_none() || is_incident_repair(i.issue_type.as_deref(), &i.labels))
+            && i.title.trim() == draft.title.trim()
+            && normalized_body(&i.body) == normalized_body(&draft.body)
+    }) else {
+        return Ok(false);
+    };
+    res.issue = Some(duplicate.number);
+    res.url = Some(format!(
+        "https://github.com/{}/issues/{}",
+        res.repo, duplicate.number
+    ));
+    if let Some((issue, reason)) = &draft.prerequisite
+        && can_resume_prerequisite(core, draft, duplicate).await?
+    {
+        let held = handle_hold(
+            core,
+            HoldParams {
+                repo: res.repo.clone(),
+                issue: *issue,
+                until: duplicate.number,
+                reason: reason.clone(),
+                dry_run: res.dry_run,
+            },
+        )
+        .await?;
+        record_hold(res, held, IssueWriteAction::Refused);
+    } else {
+        res.reasons.push(format!(
+            "matching issue already exists: #{}",
+            duplicate.number
+        ));
+    }
+    Ok(true)
+}
+
+fn reuse_incident(
+    existing: &[IssueRecord],
+    binding: &IncidentBinding,
+    res: &mut IssueWriteResult,
+) -> bool {
+    let mut marked: Vec<_> = existing
+        .iter()
+        .filter(|i| is_incident_repair(i.issue_type.as_deref(), &i.labels))
+        .map(|i| (i, parse_incident_markers(&i.body)))
+        .collect();
+    marked.sort_by_key(|(i, _)| i.number);
+    if let Some((closed, _)) = marked.iter().find(|(i, markers)| {
+        is_closed(&i.state) && markers.iter().any(|m| m.fingerprint == binding.fingerprint)
+    }) {
+        res.issue = Some(closed.number);
+        res.reasons.push(format!(
+            "incident issue #{} is closed while the incident is open",
+            closed.number
+        ));
+        return true;
+    }
+    let open = |by_fingerprint| {
+        marked.iter().find(|(i, markers)| {
+            is_open(&i.state)
+                && markers.iter().any(|m| {
+                    if by_fingerprint {
+                        m.fingerprint == binding.fingerprint
+                    } else {
+                        m.key == binding.key
+                    }
+                })
+        })
+    };
+    if let Some((found, _)) = open(true).or_else(|| open(false)) {
+        res.action = IssueWriteAction::AlreadyFiled;
+        res.issue = Some(found.number);
+        res.url = Some(format!(
+            "https://github.com/{}/issues/{}",
+            res.repo, found.number
+        ));
+        return true;
+    }
+    false
+}
+
+async fn can_resume_prerequisite(
+    core: &DaemonCore,
+    draft: &IssueDraft,
+    existing: &IssueRecord,
+) -> ForemandResult<bool> {
+    let labels = |labels: &[String]| {
+        labels
+            .iter()
+            .map(|l| l.to_ascii_lowercase())
+            .collect::<HashSet<_>>()
+    };
+    if !is_open(&existing.state)
+        || existing.issue_type != draft.issue_type
+        || existing.milestone != draft.milestone
+        || labels(&existing.labels) != labels(&draft.labels)
+    {
+        return Ok(false);
+    }
+    let parent = core
+        .store
+        .list_issue_relations(&existing.repo, Some(IssueRelationKind::SubIssue))
+        .await?
+        .into_iter()
+        .find(|rel| rel.child_or_blocker == existing.number)
+        .map(|rel| rel.parent_or_blocked);
+    let already_blocked = core
+        .store
+        .list_issue_relations(&existing.repo, Some(IssueRelationKind::BlockedBy))
+        .await?
+        .iter()
+        .any(|rel| rel.parent_or_blocked == existing.number);
+    Ok(parent == draft.parent && !already_blocked)
+}
+
+async fn prerequisite_refusal(
+    core: &DaemonCore,
+    repo: &str,
+    target: u64,
+    reason: &str,
+) -> ForemandResult<Option<String>> {
+    Ok(match core.store.get_issue(repo, target).await? {
+        None => Some("prerequisite target issue is not found".to_owned()),
+        Some(issue) if !is_open(&issue.state) => {
+            Some("prerequisite target issue is closed".to_owned())
+        }
+        Some(issue) => plan_hold_body(&issue.body, u64::MAX, reason, &today_utc(core)).err(),
+    })
+}
+
+fn preview_creation(
+    draft: &IssueDraft,
+    blocker: Option<&(String, u64)>,
+    res: &mut IssueWriteResult,
+) {
+    let repo = &res.repo;
+    res.planned_ops
+        .push(format!("POST /repos/{repo}/issues title={:?}", draft.title));
+    if let Some((name, issue)) = blocker {
+        res.planned_ops.push(format!(
+            "GRAPHQL addBlockedBy {repo}#<created> <- {name}#{issue}"
+        ));
+    }
+    if let Some(parent) = draft.parent {
+        res.planned_ops
+            .push(format!("GRAPHQL addSubIssue {repo}#{parent} -> <created>"));
+    }
+    if let Some((issue, _)) = &draft.prerequisite {
+        res.planned_ops
+            .push(format!("HOLD {repo}#{issue} until #<created>"));
+    }
+}
+
+async fn write_issue(
+    core: &DaemonCore,
+    draft: IssueDraft,
+    blocker: Option<(String, u64)>,
+    registered: bool,
+    res: &mut IssueWriteResult,
+) -> ForemandResult<()> {
+    let repo = res.repo.clone();
+    let github = GitHubGateway::for_repo(core, &repo)?;
+    let milestone = if let Some(title) = &draft.milestone {
+        let Some(number) = github.milestone_number(title).await? else {
+            res.reasons
+                .push(format!("milestone is not an open milestone: {title}"));
+            return Ok(());
+        };
+        Some(number)
+    } else {
+        None
+    };
+    let (number, url) = github
+        .create_issue(NewIssue {
+            title: &draft.title,
+            body: &draft.body,
+            labels: &draft.labels,
+            issue_type: draft.issue_type.as_deref(),
+            milestone,
+        })
+        .await?;
+    res.issue = Some(number);
+    res.url = Some(url);
+    if registered {
+        core.store
+            .upsert_issue(IssueRecord {
+                repo: repo.clone(),
+                number,
+                state: "open".to_owned(),
+                title: draft.title,
+                foreman_block_json: foreman_block_json_for(&draft.body),
+                body: draft.body,
+                labels: draft.labels,
+                milestone: draft.milestone,
+                issue_type: draft.issue_type,
+                updated_at: core.clock.now_unix(),
+            })
+            .await?;
+    }
+
+    let links = CreatedIssueLinks {
+        number,
+        registered,
+        blocker,
+        parent: draft.parent,
+    };
+    if let Err(reason) = links.apply(core, &github, &repo).await? {
+        res.action = IssueWriteAction::Failed;
+        res.reasons.push(reason);
+        return Ok(());
+    }
+    res.action = IssueWriteAction::Created;
+    if let Some((issue, reason)) = draft.prerequisite {
+        let held = handle_hold(
+            core,
+            HoldParams {
+                repo,
+                issue,
+                until: number,
+                reason,
+                dry_run: false,
+            },
+        )
+        .await?;
+        record_hold(res, held, IssueWriteAction::Failed);
+    }
+    Ok(())
+}
+
+struct CreatedIssueLinks {
+    number: u64,
+    registered: bool,
+    blocker: Option<(String, u64)>,
+    parent: Option<u64>,
+}
+
+impl CreatedIssueLinks {
+    async fn apply(
+        &self,
+        core: &DaemonCore,
+        github: &GitHubGateway<'_>,
+        repo: &str,
+    ) -> ForemandResult<Result<(), String>> {
+        if let Some((name, issue)) = &self.blocker {
+            if let Err(err) = github.blocked_by(self.number, name, *issue, false).await {
+                return Ok(Err(format!(
+                    "blocked-by link failed after issue creation: {err}"
+                )));
+            }
+            if self.registered && name == repo {
+                record_relation(
+                    core,
+                    repo,
+                    self.number,
+                    *issue,
+                    IssueRelationKind::BlockedBy,
+                )
+                .await?;
+            }
+        }
+        if let Some(parent) = self.parent {
+            if let Err(err) = github.add_sub_issue(parent, self.number).await {
+                return Ok(Err(format!(
+                    "sub-issue link failed after issue creation: {err}"
+                )));
+            }
+            if self.registered {
+                record_relation(core, repo, parent, self.number, IssueRelationKind::SubIssue)
+                    .await?;
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+fn record_hold(res: &mut IssueWriteResult, held: HoldResult, on_refusal: IssueWriteAction) {
+    res.action = match held.status {
+        HoldStatus::Refused => on_refusal,
+        HoldStatus::Failed | HoldStatus::Partial => IssueWriteAction::Failed,
+        _ => IssueWriteAction::Created,
+    };
+    res.hold = Some(HoldSummary {
+        status: if held.status == HoldStatus::Refused {
+            HoldStatus::Failed
+        } else {
+            held.status
+        },
+        decision: held.decision,
+        steps: held.steps,
+    });
+    res.reasons.extend(held.reasons);
+}

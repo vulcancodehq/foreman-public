@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pair launcher file",
+  "description": "PAIR_LAUNCHER_FILE input. The config layer overrides the repository and global files. The implementer facts are kept separate from config.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "config": {
+      "$ref": "config.schema.json"
+    },
+    "implementer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model"],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effort": {
+          "type": ["string", "null"],
+          "enum": ["low", "medium", "high", "xhigh", "max", "ultra", null]
+        },
+        "resolved_model": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

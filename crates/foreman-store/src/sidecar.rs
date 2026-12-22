@@ -1,0 +1,597 @@
+//! Atomic SQLite WAL CRUD for `foremand`'s daemon sidecar state (`0005_daemon_sidecar_state.sql`):
+//! `pr_files`, `pr_attention_timestamps`, `main_health_commits`, `pending_revocations`,
+//! and `revoked_capabilities`.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{StoreResult, u64_to_sql};
+use crate::sql::{RowExt as _, query_vec};
+use crate::store::Store;
+use crate::tracker::PullRecord;
+
+pub const MAX_MAIN_HEALTH_COMMITS: usize = 5;
+pub const MAX_CHECKS_PER_COMMIT: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPrFiles {
+    pub head_sha: String,
+    pub files: Vec<String>,
+}
+
+pub struct PrFilesUpdate<'a> {
+    pub repo: &'a str,
+    pub pr_number: u64,
+    pub head_sha: &'a str,
+    pub files: Vec<String>,
+    pub updated_at: i64,
+}
+
+/// Stable per-PR observation timestamps preventing `pulls.updated_at` bumps from resetting disarmed age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrAttentionTimestamp {
+    pub first_seen_at: i64,
+    pub last_auto_merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCommitCheck {
+    pub name: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMainHealthCommit {
+    pub oid: String,
+    pub checks: Vec<StoredCommitCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRevocationRecord {
+    pub cap_id: String,
+    pub exp_unix: i64,
+}
+
+fn canonical_repo(repo: &str) -> String {
+    repo.trim().to_ascii_lowercase()
+}
+
+/// Normalizes a GitHub check status or conclusion string into `foreman-contract` uppercase vocabulary.
+pub fn normalize_check_state(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "failure" | "failed" => "FAILURE".to_owned(),
+        "timed_out" => "TIMED_OUT".to_owned(),
+        "action_required" => "ACTION_REQUIRED".to_owned(),
+        "cancelled" | "canceled" => "CANCELLED".to_owned(),
+        "startup_failure" => "STARTUP_FAILURE".to_owned(),
+        "error" => "ERROR".to_owned(),
+        "success" | "passed" => "SUCCESS".to_owned(),
+        "neutral" => "NEUTRAL".to_owned(),
+        "skipped" => "SKIPPED".to_owned(),
+        "queued" | "in_progress" | "pending" | "waiting" | "requested" => "PENDING".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+pub(crate) fn read_attention_timestamps_tx(
+    conn: &rusqlite::Connection,
+    repo: &str,
+) -> StoreResult<HashMap<u64, PrAttentionTimestamp>> {
+    let rows = query_vec(
+        conn,
+        "SELECT pr_number, first_seen_at, last_auto_merge, disabled_at
+         FROM pr_attention_timestamps WHERE repo = ?1",
+        [canonical_repo(repo)],
+        |row| {
+            Ok((
+                row.get_u64(0, "pr_number")?,
+                PrAttentionTimestamp {
+                    first_seen_at: row.get(1)?,
+                    last_auto_merge: row.get_bool(2, "last_auto_merge")?,
+                    disabled_at: row.get(3)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
+fn read_main_health_tx(
+    conn: &rusqlite::Connection,
+    repo: &str,
+) -> StoreResult<Vec<StoredMainHealthCommit>> {
+    query_vec(
+        conn,
+        "SELECT oid, checks_json FROM main_health_commits WHERE repo = ?1 ORDER BY position ASC",
+        [repo],
+        |row| {
+            Ok(StoredMainHealthCommit {
+                oid: row.get(0)?,
+                checks: row.get_json(1)?,
+            })
+        },
+    )
+}
+
+fn write_main_health_tx(
+    tx: &Transaction<'_>,
+    repo: &str,
+    commits: &[StoredMainHealthCommit],
+) -> StoreResult<()> {
+    tx.execute("DELETE FROM main_health_commits WHERE repo = ?1", [repo])?;
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO main_health_commits (repo, position, oid, checks_json)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (pos, commit) in commits.iter().take(MAX_MAIN_HEALTH_COMMITS).enumerate() {
+        let checks_json = serde_json::to_string(&commit.checks)?;
+        stmt.execute(params![repo, pos as i64, &commit.oid, &checks_json])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub async fn set_pr_files(&self, update: PrFilesUpdate<'_>) -> StoreResult<()> {
+        let PrFilesUpdate {
+            repo,
+            pr_number,
+            head_sha,
+            files,
+            updated_at,
+        } = update;
+        let repo = canonical_repo(repo);
+        let pr_sql = u64_to_sql(pr_number, "pr_number")?;
+        let head_sha = head_sha.to_owned();
+        let files_json = serde_json::to_string(&files)?;
+        self.write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO pr_files (repo, pr_number, head_sha, files_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(repo, pr_number) DO UPDATE SET
+                     head_sha = excluded.head_sha,
+                     files_json = excluded.files_json,
+                     updated_at = excluded.updated_at",
+                params![&repo, pr_sql, &head_sha, &files_json, updated_at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_pr_files_for_repo(
+        &self,
+        repo: &str,
+    ) -> StoreResult<HashMap<u64, StoredPrFiles>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Self::list_pr_files_for_repo_on(conn, &repo))
+            .await
+    }
+
+    pub(crate) fn list_pr_files_for_repo_on(
+        conn: &Connection,
+        repo: &str,
+    ) -> StoreResult<HashMap<u64, StoredPrFiles>> {
+        let rows = query_vec(
+            conn,
+            "SELECT pr_number, head_sha, files_json FROM pr_files WHERE repo = ?1",
+            [canonical_repo(repo)],
+            |row| {
+                Ok((
+                    row.get_u64(0, "pr_number")?,
+                    StoredPrFiles {
+                        head_sha: row.get(1)?,
+                        files: row.get_json(2)?,
+                    },
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Removes cached files and attention timestamp for a single closed/merged PR atomically.
+    pub async fn delete_pr_files(&self, repo: &str, pr_number: u64) -> StoreResult<bool> {
+        let repo = canonical_repo(repo);
+        let pr_sql = u64_to_sql(pr_number, "pr_number")?;
+        self.write_tx(move |tx| {
+            let f = tx.execute(
+                "DELETE FROM pr_files WHERE repo = ?1 AND pr_number = ?2",
+                params![&repo, pr_sql],
+            )?;
+            let t = tx.execute(
+                "DELETE FROM pr_attention_timestamps WHERE repo = ?1 AND pr_number = ?2",
+                params![&repo, pr_sql],
+            )?;
+            Ok(f > 0 || t > 0)
+        })
+        .await
+    }
+
+    /// Deletes cached changed files for `(repo, pr_number)` if its stored `head_sha` differs.
+    pub async fn invalidate_pr_files_if_head_differs(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        new_head_sha: &str,
+    ) -> StoreResult<bool> {
+        let repo = canonical_repo(repo);
+        let pr_sql = u64_to_sql(pr_number, "pr_number")?;
+        let new_head = new_head_sha.to_owned();
+        self.write_tx(move |tx| {
+            let n = tx.execute(
+                "DELETE FROM pr_files
+                 WHERE repo = ?1 AND pr_number = ?2 AND LOWER(head_sha) != LOWER(?3)",
+                params![&repo, pr_sql, &new_head],
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// Prunes `pr_files` and `pr_attention_timestamps` entries for `repo` not in `keep_pr_numbers`.
+    pub async fn prune_pr_files(
+        &self,
+        repo: &str,
+        keep_pr_numbers: HashSet<u64>,
+    ) -> StoreResult<usize> {
+        let repo = canonical_repo(repo);
+        let keep: Vec<i64> = keep_pr_numbers
+            .into_iter()
+            .filter_map(|number| i64::try_from(number).ok())
+            .collect();
+        let keep = serde_json::to_string(&keep)?;
+        self.write_tx(move |tx| {
+            let prune = |table| -> StoreResult<usize> {
+                let mut stmt = tx.prepare_cached(&format!(
+                    "DELETE FROM {table} WHERE repo = ?1
+                     AND pr_number NOT IN (SELECT value FROM json_each(?2))
+                     RETURNING pr_number"
+                ))?;
+                let mut rows = stmt.query(params![repo, keep])?;
+                let mut count = 0;
+                while let Some(row) = rows.next()? {
+                    row.get_u64(0, "pr_number")?;
+                    count += 1;
+                }
+                Ok(count)
+            };
+            let dropped = prune("pr_files")?;
+            prune("pr_attention_timestamps")?;
+            Ok(dropped)
+        })
+        .await
+    }
+
+    /// Atomically observes open PRs for `repo`, preserving immutable `first_seen_at`, recording
+    /// `disabled_at` on `auto_merge: true -> false`, clearing it on `false -> true`, and pruning
+    /// closed PR timestamps.
+    pub async fn observe_open_pulls(
+        &self,
+        repo: &str,
+        pulls: Vec<PullRecord>,
+        now_unix: i64,
+    ) -> StoreResult<HashMap<u64, PrAttentionTimestamp>> {
+        let repo_read = repo.to_owned();
+        let existing = self
+            .read(move |conn| read_attention_timestamps_tx(conn, &repo_read))
+            .await?;
+        self.observe_open_pulls_from_snapshot(repo, &pulls, existing, now_unix)
+            .await
+    }
+
+    /// Reuses timestamps from a read snapshot on the warm path.
+    pub async fn observe_open_pulls_from_snapshot(
+        &self,
+        repo: &str,
+        pulls: &[PullRecord],
+        existing: HashMap<u64, PrAttentionTimestamp>,
+        now_unix: i64,
+    ) -> StoreResult<HashMap<u64, PrAttentionTimestamp>> {
+        let mut open_seen: HashSet<u64> = HashSet::new();
+        let mut needs_write = false;
+        for pr in pulls
+            .iter()
+            .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+        {
+            open_seen.insert(pr.number);
+            match existing.get(&pr.number) {
+                Some(entry)
+                    if entry.last_auto_merge == pr.auto_merge
+                        && (!pr.auto_merge || entry.disabled_at.is_none()) => {}
+                _ => {
+                    needs_write = true;
+                    break;
+                }
+            }
+        }
+        if !needs_write && existing.len() == open_seen.len() {
+            return Ok(existing);
+        }
+
+        let repo = canonical_repo(repo);
+        let pulls = pulls.to_vec();
+        self.write_tx(move |tx| {
+            let mut map = read_attention_timestamps_tx(tx, &repo)?;
+            let open_prs: Vec<&PullRecord> = pulls
+                .iter()
+                .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+                .collect();
+            let open_nums: HashSet<u64> = open_prs.iter().map(|pr| pr.number).collect();
+
+            let stale_nums: Vec<u64> = map
+                .keys()
+                .copied()
+                .filter(|n| !open_nums.contains(n))
+                .collect();
+            for n in stale_nums {
+                map.remove(&n);
+                let n_sql = u64_to_sql(n, "pr_number")?;
+                tx.execute(
+                    "DELETE FROM pr_attention_timestamps WHERE repo = ?1 AND pr_number = ?2",
+                    params![&repo, n_sql],
+                )?;
+            }
+
+            for pr in open_prs {
+                let previous = map.get(&pr.number);
+                let entry = PrAttentionTimestamp {
+                    first_seen_at: previous
+                        .map_or(pr.updated_at.min(now_unix), |ts| ts.first_seen_at),
+                    last_auto_merge: pr.auto_merge,
+                    disabled_at: previous.filter(|_| !pr.auto_merge).and_then(|ts| {
+                        if ts.last_auto_merge {
+                            Some(now_unix)
+                        } else {
+                            ts.disabled_at
+                        }
+                    }),
+                };
+                if map.insert(pr.number, entry) != Some(entry) {
+                    let pr_sql = u64_to_sql(pr.number, "pr_number")?;
+                    tx.execute(
+                        "INSERT INTO pr_attention_timestamps
+                            (repo, pr_number, first_seen_at, last_auto_merge, disabled_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(repo, pr_number) DO UPDATE SET
+                             last_auto_merge = excluded.last_auto_merge,
+                             disabled_at = excluded.disabled_at",
+                        params![
+                            &repo,
+                            pr_sql,
+                            entry.first_seen_at,
+                            entry.last_auto_merge,
+                            entry.disabled_at
+                        ],
+                    )?;
+                }
+            }
+            Ok(map)
+        })
+        .await
+    }
+
+    pub async fn replace_main_health_commits(
+        &self,
+        repo: &str,
+        commits: Vec<StoredMainHealthCommit>,
+    ) -> StoreResult<()> {
+        let repo = canonical_repo(repo);
+        let mut deduped = Vec::with_capacity(commits.len().min(MAX_MAIN_HEALTH_COMMITS));
+        let mut seen = HashSet::new();
+        for mut c in commits {
+            if deduped.len() >= MAX_MAIN_HEALTH_COMMITS {
+                break;
+            }
+            if !seen.insert(c.oid.to_ascii_lowercase()) {
+                continue;
+            }
+            c.checks.truncate(MAX_CHECKS_PER_COMMIT);
+            for chk in &mut c.checks {
+                chk.state = normalize_check_state(&chk.state);
+            }
+            deduped.push(c);
+        }
+        self.write_tx(move |tx| write_main_health_tx(tx, &repo, &deduped))
+            .await
+    }
+
+    pub async fn record_main_health_head_commit(&self, repo: &str, oid: &str) -> StoreResult<()> {
+        let repo = canonical_repo(repo);
+        let oid = oid.to_owned();
+        self.write_tx(move |tx| {
+            let mut list = read_main_health_tx(tx, &repo)?;
+            if list
+                .first()
+                .is_some_and(|c| c.oid.eq_ignore_ascii_case(&oid))
+            {
+                return Ok(());
+            }
+            if let Some(pos) = list.iter().position(|c| c.oid.eq_ignore_ascii_case(&oid)) {
+                let existing = list.remove(pos);
+                list.insert(0, existing);
+            } else {
+                list.insert(
+                    0,
+                    StoredMainHealthCommit {
+                        oid,
+                        checks: Vec::new(),
+                    },
+                );
+                list.truncate(MAX_MAIN_HEALTH_COMMITS);
+            }
+            write_main_health_tx(tx, &repo, &list)
+        })
+        .await
+    }
+
+    pub async fn upsert_main_health_commit_check(
+        &self,
+        repo: &str,
+        oid: &str,
+        mut check: StoredCommitCheck,
+        insert_if_head: bool,
+    ) -> StoreResult<bool> {
+        let repo = canonical_repo(repo);
+        let oid = oid.to_owned();
+        check.state = normalize_check_state(&check.state);
+        self.write_tx(move |tx| {
+            let mut list = read_main_health_tx(tx, &repo)?;
+            let found_idx = list.iter().position(|c| c.oid.eq_ignore_ascii_case(&oid));
+            let target = if let Some(idx) = found_idx {
+                &mut list[idx]
+            } else if insert_if_head {
+                list.insert(
+                    0,
+                    StoredMainHealthCommit {
+                        oid,
+                        checks: Vec::new(),
+                    },
+                );
+                list.truncate(MAX_MAIN_HEALTH_COMMITS);
+                &mut list[0]
+            } else {
+                return Ok(false);
+            };
+            if let Some(existing) = target
+                .checks
+                .iter_mut()
+                .find(|c| c.name == check.name && c.issuer == check.issuer)
+            {
+                *existing = check;
+            } else if target.checks.len() < MAX_CHECKS_PER_COMMIT {
+                target.checks.push(check);
+            } else {
+                target.checks.remove(0);
+                target.checks.push(check);
+            }
+            write_main_health_tx(tx, &repo, &list)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn list_main_health_commits(
+        &self,
+        repo: &str,
+    ) -> StoreResult<Option<Vec<StoredMainHealthCommit>>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Self::list_main_health_commits_on(conn, &repo))
+            .await
+    }
+
+    pub(crate) fn list_main_health_commits_on(
+        conn: &Connection,
+        repo: &str,
+    ) -> StoreResult<Option<Vec<StoredMainHealthCommit>>> {
+        let list = read_main_health_tx(conn, &canonical_repo(repo))?;
+        Ok((!list.is_empty()).then_some(list))
+    }
+
+    pub async fn record_capability_revocation(
+        &self,
+        cap_id: &str,
+        exp_unix: i64,
+    ) -> StoreResult<()> {
+        let cap_id = cap_id.to_owned();
+        self.write_tx(move |tx| Self::record_capability_revocation_on(tx, &cap_id, exp_unix))
+            .await
+    }
+
+    pub(crate) fn record_capability_revocation_on(
+        tx: &Transaction<'_>,
+        cap_id: &str,
+        exp_unix: i64,
+    ) -> StoreResult<()> {
+        tx.execute(
+            "INSERT INTO revoked_capabilities (cap_id, exp_unix) VALUES (?1, ?2)
+             ON CONFLICT(cap_id) DO UPDATE SET exp_unix = MAX(exp_unix, excluded.exp_unix)",
+            params![cap_id, exp_unix],
+        )?;
+        Ok(())
+    }
+
+    pub async fn is_capability_revoked(&self, cap_id: &str, now_unix: i64) -> StoreResult<bool> {
+        let cap_id = cap_id.to_owned();
+        self.read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_capabilities WHERE cap_id = ?1 AND exp_unix > ?2)
+                     OR EXISTS(SELECT 1 FROM pending_revocations WHERE cap_id = ?1 AND exp_unix > ?2)",
+                params![cap_id, now_unix],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    pub async fn prune_expired_capability_revocations(&self, now_unix: i64) -> StoreResult<usize> {
+        self.write_tx(move |tx| {
+            Ok(tx.execute(
+                "DELETE FROM revoked_capabilities WHERE exp_unix <= ?1",
+                [now_unix],
+            )?)
+        })
+        .await
+    }
+
+    pub async fn enqueue_pending_revocation(&self, cap_id: &str, exp_unix: i64) -> StoreResult<()> {
+        let cap_id = cap_id.to_owned();
+        self.write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO pending_revocations (cap_id, exp_unix) VALUES (?1, ?2)
+                 ON CONFLICT(cap_id) DO UPDATE SET exp_unix = MAX(exp_unix, excluded.exp_unix)",
+                params![&cap_id, exp_unix],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_unexpired_pending_revocations(
+        &self,
+        now_unix: i64,
+    ) -> StoreResult<Vec<PendingRevocationRecord>> {
+        self.read(move |conn| {
+            query_vec(
+                conn,
+                "SELECT cap_id, exp_unix FROM pending_revocations
+                 WHERE exp_unix > ?1 ORDER BY cap_id ASC",
+                [now_unix],
+                |row| {
+                    Ok(PendingRevocationRecord {
+                        cap_id: row.get(0)?,
+                        exp_unix: row.get(1)?,
+                    })
+                },
+            )
+        })
+        .await
+    }
+
+    pub async fn remove_pending_revocation(&self, cap_id: &str) -> StoreResult<bool> {
+        let cap_id = cap_id.to_owned();
+        self.write_tx(move |tx| {
+            let n = tx.execute(
+                "DELETE FROM pending_revocations WHERE cap_id = ?1",
+                [&cap_id],
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn prune_expired_pending_revocations(&self, now_unix: i64) -> StoreResult<usize> {
+        self.write_tx(move |tx| {
+            let n = tx.execute(
+                "DELETE FROM pending_revocations WHERE exp_unix <= ?1",
+                [now_unix],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["resolutions"],
+  "properties": {
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding", "decision", "reply"],
+        "properties": {
+          "finding": { "type": "string" },
+          "decision": {
+            "type": "string",
+            "enum": ["accepted", "maintained", "withdrawn"]
+          },
+          "reply": { "type": "string" }
+        }
+      }
+    }
+  }
+}

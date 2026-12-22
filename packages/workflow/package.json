@@ -1,0 +1,62 @@
+{
+  "name": "@vulcancodehq/workflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node scripts/check-skills.mjs --skip-skill develop-product && node ../../scripts/test-runner.ts --import ./tests/hermetic.mjs \"tests/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "yaml": "2.9.1",
+    "@vulcancodehq/foreman-contract": "workspace:*"
+  },
+  "interfaces": {
+    "provides": [],
+    "requires": [
+      {
+        "id": "foreman-cli",
+        "kind": "cli",
+        "versions": {
+          "contract": [
+            2
+          ],
+          "snapshotFormats": [
+            1
+          ]
+        },
+        "optional": true,
+        "for": [
+          "publish-backlog",
+          "develop-product"
+        ]
+      },
+      {
+        "id": "gh",
+        "kind": "tool",
+        "for": [
+          "publish-backlog",
+          "develop-product"
+        ]
+      },
+      {
+        "id": "foreman-snapshot",
+        "kind": "workspace",
+        "for": [
+          "tests"
+        ]
+      },
+      {
+        "id": "git",
+        "kind": "tool",
+        "for": [
+          "audit-comments"
+        ]
+      }
+    ]
+  }
+}

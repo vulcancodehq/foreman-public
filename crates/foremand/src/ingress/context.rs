@@ -1,0 +1,417 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use foreman_git::{ConflictCandidate, ConflictCheck, ConflictOracle, RepoSlug};
+use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
+use foreman_protocol::LaneResumeReason;
+use foreman_runtime::BoxFuture;
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
+use tracing::{debug, warn};
+
+use crate::core::wakes::{WakeKey, WakeRun};
+use crate::core::{DaemonCore, WeakLockMap};
+use crate::error::{ForemandError, ForemandResult};
+use crate::lifecycle::LaneLifecycle;
+use crate::sidecar::SidecarEndpoints;
+
+use super::engine::{ConflictOutcome, TrackerStateEngine};
+use super::merge_plan::{MergePlanEvaluator, UnixSidecarMergePlanner};
+use super::pr_check::PrCheckJobs;
+use super::visual_qa::{AssessmentJobs, VisualQaTrigger, wake_pull_visual_qa};
+use super::watch::{MergeCommits, WatchSource};
+use super::{DeltaSyncer, is_zero_sha, sync_sha, valid_candidate};
+
+/// Timeout for best-effort conflict cancellation RPCs to sidecars (`reviewerd`, `qad`, `diagd`).
+pub const CONFLICT_CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Best-effort sidecar cancellation hook invoked when `ConflictOracle` marks an open PR conflicting.
+pub trait ConflictCanceller: Send + Sync {
+    fn cancel_by_pr<'a>(&'a self, repo: &'a str, pr_number: u64) -> BoxFuture<'a, ()>;
+}
+
+/// Default sidecar canceller dispatching bounded-timeout (`5s`) `reviewer.cancel`, `qa.cancel`,
+/// and `diag.cancel` RPCs over `foreman_ipc::UnixRpcPool`.
+pub struct UnixSidecarConflictCanceller {
+    reviewer: UnixRpcPool,
+    qa_founder: UnixRpcPool,
+    diag: UnixRpcPool,
+}
+
+impl UnixSidecarConflictCanceller {
+    pub fn new(endpoints: &SidecarEndpoints) -> Self {
+        let cfg = UnixRpcPoolConfig {
+            max_idle: 2,
+            timeout: CONFLICT_CANCEL_RPC_TIMEOUT,
+            ..UnixRpcPoolConfig::default()
+        };
+        Self {
+            reviewer: UnixRpcPool::new(endpoints.reviewer.clone(), cfg),
+            qa_founder: UnixRpcPool::new(endpoints.qa_founder.clone(), cfg),
+            diag: UnixRpcPool::new(endpoints.diag.clone(), cfg),
+        }
+    }
+}
+
+async fn cancel_sidecar_pr(
+    pool: &UnixRpcPool,
+    sidecar: (&'static str, &'static str),
+    repo: &str,
+    pr_number: u64,
+    params: Value,
+) {
+    let (name, op) = sidecar;
+    if let Err(err) = pool
+        .call_with_timeout(op, params, CONFLICT_CANCEL_RPC_TIMEOUT)
+        .await
+    {
+        warn!(
+            sidecar = name,
+            op,
+            repo,
+            pr = pr_number,
+            error = %err,
+            "best-effort merge_conflict cancel RPC failed"
+        );
+    }
+}
+
+impl ConflictCanceller for UnixSidecarConflictCanceller {
+    fn cancel_by_pr<'a>(&'a self, repo: &'a str, pr_number: u64) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let params = json!({
+                "repo": repo,
+                "pr": pr_number,
+                "reason": "merge_conflict",
+            });
+            tokio::join!(
+                cancel_sidecar_pr(
+                    &self.reviewer,
+                    ("reviewerd", "reviewer.cancel"),
+                    repo,
+                    pr_number,
+                    params.clone(),
+                ),
+                cancel_sidecar_pr(
+                    &self.qa_founder,
+                    ("qad", "qa.cancel"),
+                    repo,
+                    pr_number,
+                    params.clone(),
+                ),
+                cancel_sidecar_pr(
+                    &self.diag,
+                    ("diagd", "diag.cancel"),
+                    repo,
+                    pr_number,
+                    params
+                ),
+            );
+        })
+    }
+}
+
+/// Shared execution context for `DeltaSyncer`, `ConflictOracle`, and `WebhookServer`.
+pub struct SyncContext {
+    pub core: Arc<DaemonCore>,
+    pub lifecycle: Arc<LaneLifecycle>,
+    pub oracle: Arc<ConflictOracle>,
+    pub delta_syncer: Option<Arc<DeltaSyncer>>,
+    pub conflict_canceller: Arc<dyn ConflictCanceller>,
+    pub(super) merge_planner: Arc<dyn MergePlanEvaluator>,
+    pub(super) base_refs: Arc<PullBaseRefs>,
+    pub(super) pending_merges: Mutex<HashMap<String, MergeCommits>>,
+    pub(super) visual_qa_locks: WeakLockMap<(String, u64)>,
+    pub(super) qa_gate_pool: OnceCell<UnixRpcPool>,
+    pub(super) diagnostic: Arc<super::diagnostic::DiagnosticSidecar>,
+    pub(super) visual_qa_jobs: Arc<AssessmentJobs>,
+    pub(super) pr_check_jobs: Arc<PrCheckJobs>,
+}
+
+pub(super) type PullBaseRefs = Mutex<HashMap<String, HashMap<u64, String>>>;
+
+impl SyncContext {
+    pub fn new(
+        core: Arc<DaemonCore>,
+        lifecycle: Arc<LaneLifecycle>,
+        delta_syncer: Option<Arc<DeltaSyncer>>,
+    ) -> Self {
+        Self::with_oracle(
+            core,
+            lifecycle,
+            Arc::new(ConflictOracle::new()),
+            delta_syncer,
+        )
+    }
+
+    pub fn with_oracle(
+        core: Arc<DaemonCore>,
+        lifecycle: Arc<LaneLifecycle>,
+        oracle: Arc<ConflictOracle>,
+        delta_syncer: Option<Arc<DeltaSyncer>>,
+    ) -> Self {
+        let conflict_canceller: Arc<dyn ConflictCanceller> =
+            Arc::new(UnixSidecarConflictCanceller::new(core.sidecar_endpoints()));
+        let merge_planner = Arc::new(UnixSidecarMergePlanner::new(
+            core.sidecar_endpoints().reviewer.clone(),
+        ));
+        let visual_qa_jobs = Arc::new(AssessmentJobs::new(core.clock.clone(), core.wakes.clone()));
+        let diagnostic = Arc::new(super::diagnostic::DiagnosticSidecar::new(
+            core.sidecar_endpoints().diag.clone(),
+        ));
+        let base_refs = Arc::new(PullBaseRefs::default());
+        let pr_check_jobs = Arc::new(PrCheckJobs::new(
+            core.clone(),
+            lifecycle.clone(),
+            base_refs.clone(),
+            diagnostic.clone(),
+        ));
+        Self {
+            core,
+            lifecycle,
+            oracle,
+            delta_syncer,
+            conflict_canceller,
+            merge_planner,
+            base_refs,
+            pending_merges: Mutex::default(),
+            visual_qa_locks: WeakLockMap::new(256),
+            qa_gate_pool: OnceCell::new(),
+            diagnostic,
+            visual_qa_jobs,
+            pr_check_jobs,
+        }
+    }
+
+    pub(super) fn tracker(&self) -> TrackerStateEngine<'_> {
+        TrackerStateEngine::new(self)
+    }
+
+    pub(crate) fn launched_visual_qa(&self, id: &str) -> bool {
+        self.visual_qa_jobs.launched(id)
+    }
+
+    pub(crate) async fn run_wake(self: Arc<Self>, key: WakeKey) -> ForemandResult<WakeRun> {
+        match key {
+            WakeKey::VisualQaPass { repo, pr } => {
+                wake_pull_visual_qa(self, repo, pr, VisualQaTrigger::Backfill).await
+            }
+            WakeKey::VisualQaAttempt { repo, pr } => {
+                wake_pull_visual_qa(self, repo, pr, VisualQaTrigger::RetryAttempt).await
+            }
+            WakeKey::Watch { repo } => {
+                Box::pin(self.reconcile_repo_transitions(&repo, Vec::new(), WatchSource::Wake))
+                    .await?;
+                Ok(WakeRun::default())
+            }
+        }
+    }
+
+    pub(crate) fn stop_visual_qa(&self) {
+        self.visual_qa_jobs.stop();
+    }
+
+    pub(crate) fn launched_pr_check(&self, id: &str) -> bool {
+        self.pr_check_jobs.launched(id)
+    }
+
+    pub(crate) fn bind_pr_check_shutdown(&self, stop: tokio::sync::watch::Receiver<bool>) {
+        self.pr_check_jobs.bind_shutdown(stop);
+    }
+
+    pub(crate) fn retry_pr_checks(&self) {
+        for key in self.pr_check_jobs.due(self.core.clock.now_unix()) {
+            self.pr_check_jobs.schedule(key);
+        }
+    }
+
+    pub(crate) async fn shutdown_pr_checks(&self) {
+        self.pr_check_jobs.shutdown().await;
+    }
+
+    pub(crate) fn abort_pr_checks(&self) {
+        self.pr_check_jobs.abort_all();
+    }
+
+    pub fn with_conflict_canceller(mut self, canceller: Arc<dyn ConflictCanceller>) -> Self {
+        self.conflict_canceller = canceller;
+        self
+    }
+
+    pub fn with_merge_planner(mut self, planner: Arc<dyn MergePlanEvaluator>) -> Self {
+        self.merge_planner = planner;
+        self
+    }
+
+    /// Fetches the authenticated bare mirror and runs parallel `git merge-tree --write-tree`
+    /// conflict checks for open PRs targeting the default branch.
+    pub async fn run_conflict_check_for_repo(
+        &self,
+        repo: &str,
+        base_sha: &str,
+    ) -> ForemandResult<Vec<ConflictCheck>> {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        let Some(repo_rec) = self.core.store.get_repo(slug.as_str()).await? else {
+            return Ok(Vec::new());
+        };
+        let open_pulls = self
+            .core
+            .store
+            .list_pulls(slug.as_str(), Some("open"))
+            .await?;
+        let candidates = open_pulls
+            .into_iter()
+            .filter(|pr| self.tracker().targets_default_branch(&repo_rec, pr.number))
+            .filter_map(|pr| valid_candidate(pr.number, &pr.head_sha))
+            .collect();
+        self.run_conflict_check_for_candidates(slug.as_str(), base_sha, candidates)
+            .await
+    }
+
+    /// Fetches the authenticated bare mirror via [`LaneLifecycle::ensure_and_fetch_mirror`]
+    /// and evaluates `candidates` in parallel, persisting verified results and returning ONLY
+    /// those [`ConflictCheck`] entries that were actually applied (filtering stale results).
+    pub async fn run_conflict_check_for_candidates(
+        &self,
+        repo: &str,
+        base_sha: &str,
+        candidates: Vec<ConflictCandidate>,
+    ) -> ForemandResult<Vec<ConflictCheck>> {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        let validated_base = sync_sha(base_sha, "conflict base")?;
+        if is_zero_sha(&validated_base) {
+            return Ok(Vec::new());
+        }
+        let valid: Vec<ConflictCandidate> = candidates
+            .into_iter()
+            .filter_map(|c| valid_candidate(c.pr_number, &c.head_sha))
+            .collect();
+        if valid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(repo_rec) = self.core.store.get_repo(slug.as_str()).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(mirror_path) = self
+            .lifecycle
+            .ensure_and_fetch_mirror(&slug, repo_rec.checkout_path.as_deref())
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        if !self
+            .lifecycle
+            .has_mirror_commit(&slug, &validated_base)
+            .await
+            .unwrap_or(false)
+        {
+            debug!(repo = %slug.as_str(), base_sha = %validated_base, "base commit absent in mirror");
+            return Ok(Vec::new());
+        }
+
+        let present = self.present_candidates(&slug, valid).await;
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let oracle = Arc::clone(&self.oracle);
+        let base_for_task = validated_base.clone();
+        let checks = tokio::task::spawn_blocking(move || {
+            oracle.check_batch(&mirror_path, &base_for_task, &present)
+        })
+        .await
+        .map_err(|e| ForemandError::TaskJoin(e.to_string()))??;
+
+        let applied: HashSet<u64> = self
+            .apply_conflict_checks(slug.as_str(), &validated_base, &checks)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(checks
+            .into_iter()
+            .filter(|c| applied.contains(&c.pr_number))
+            .collect())
+    }
+
+    async fn present_candidates(
+        &self,
+        slug: &RepoSlug,
+        candidates: Vec<ConflictCandidate>,
+    ) -> Vec<ConflictCandidate> {
+        let mut present = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if self
+                .lifecycle
+                .has_mirror_commit(slug, &candidate.head_sha)
+                .await
+                .unwrap_or(false)
+            {
+                present.push(candidate);
+            } else {
+                debug!(
+                    repo = slug.as_str(),
+                    pr = candidate.pr_number,
+                    "PR head absent in mirror"
+                );
+            }
+        }
+        present
+    }
+
+    /// Publishes `ConflictCheck` results only when BOTH `repos.default_sha == base_sha` and
+    /// `pulls.head_sha == check.head_sha` (and PR is still open), persisting `merge_base_sha`.
+    pub async fn apply_conflict_checks(
+        &self,
+        repo: &str,
+        base_sha: &str,
+        checks: &[ConflictCheck],
+    ) -> ForemandResult<Vec<u64>> {
+        let slug = RepoSlug::parse(repo)?.canonical();
+        let name = slug.as_str();
+        let validated_base = sync_sha(base_sha, "conflict base")?;
+        let now = self.core.clock.now_unix();
+        let tracker = self.tracker();
+        let mut applied = Vec::new();
+        let mut conflicting = Vec::new();
+        for check in checks {
+            match tracker
+                .apply_conflict_check(name, &validated_base, check, now)
+                .await?
+            {
+                ConflictOutcome::Stale => continue,
+                ConflictOutcome::Applied => {}
+                ConflictOutcome::BecameConflicting(closing) => {
+                    self.lifecycle
+                        .wake_parked_lanes_for_pr(
+                            name,
+                            check.pr_number,
+                            &closing,
+                            LaneResumeReason::Conflict,
+                        )
+                        .await?;
+                    conflicting.push(check.pr_number);
+                }
+            }
+            applied.push(check.pr_number);
+        }
+        self.cancel_conflicting(name, conflicting).await;
+        Ok(applied)
+    }
+
+    async fn cancel_conflicting(&self, repo: &str, prs: Vec<u64>) {
+        const MAX_CONCURRENT_CANCELS: usize = 8;
+        let mut join_set = tokio::task::JoinSet::new();
+        for pr_number in prs {
+            while join_set.len() >= MAX_CONCURRENT_CANCELS {
+                let _ = join_set.join_next().await;
+            }
+            let canceller = Arc::clone(&self.conflict_canceller);
+            let name = repo.to_owned();
+            join_set.spawn(async move {
+                canceller.cancel_by_pr(&name, pr_number).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "foreman-roles-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+foreman-host-config.workspace = true
+foreman-ipc = { workspace = true, default-features = false }
+foreman-protocol.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nix.workspace = true
+tempfile.workspace = true

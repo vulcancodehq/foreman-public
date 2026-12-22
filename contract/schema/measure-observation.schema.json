@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:observation:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "public", "private"],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "public": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ticket",
+        "claim",
+        "workload",
+        "input_class",
+        "parameter_set",
+        "unit",
+        "run_conditions",
+        "attempts"
+      ],
+      "properties": {
+        "ticket": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 200
+        },
+        "claim": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 200
+        },
+        "workload": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 200
+        },
+        "input_class": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 200
+        },
+        "parameter_set": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+              "maxLength": 200
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_./%*-]*$",
+          "maxLength": 64
+        },
+        "run_conditions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["load", "environment"],
+          "properties": {
+            "load": {
+              "enum": ["quiet", "normal", "unknown"]
+            },
+            "environment": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+              "maxLength": 200
+            }
+          }
+        },
+        "attempts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["n", "warmup", "outcome"],
+            "properties": {
+              "n": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "warmup": {
+                "type": "boolean"
+              },
+              "outcome": {
+                "enum": ["ok", "timeout", "error", "skipped"]
+              },
+              "elapsed_ms": {
+                "type": "number",
+                "minimum": 0
+              },
+              "lower_bound_ms": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "outcome": {
+                      "const": "ok"
+                    }
+                  }
+                },
+                "then": {
+                  "required": ["elapsed_ms"],
+                  "not": {
+                    "required": ["lower_bound_ms"]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "outcome": {
+                      "const": "timeout"
+                    }
+                  }
+                },
+                "then": {
+                  "required": ["lower_bound_ms"],
+                  "not": {
+                    "required": ["elapsed_ms"]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "outcome": {
+                      "enum": ["error", "skipped"]
+                    }
+                  }
+                },
+                "then": {
+                  "not": {
+                    "anyOf": [
+                      {
+                        "required": ["elapsed_ms"]
+                      },
+                      {
+                        "required": ["lower_bound_ms"]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "window": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from", "to"],
+          "properties": {
+            "from": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "to": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      }
+    },
+    "private": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "capture_output": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "statement": {
+          "type": "object"
+        },
+        "results": {
+          "type": "object"
+        },
+        "errors": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

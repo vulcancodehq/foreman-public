@@ -1,0 +1,607 @@
+//! Issues, native issue relations (including recursive `--under <epic>` traversal),
+//! and pull requests persistence.
+
+use foreman_protocol::{IssueRelationKind, MergeableLocal};
+use rusqlite::{Connection, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
+use crate::sql::{RowExt as _, query_opt, query_vec};
+use crate::store::Store;
+
+const ISSUE_SELECT: &str = "\
+SELECT repo, number, state, title, body, labels_json,
+       milestone, issue_type, foreman_block_json, updated_at
+FROM issues";
+
+const PULL_SELECT: &str = "\
+SELECT repo, number, head_sha, base_sha, merge_base_sha, branch, state,
+       draft, auto_merge, mergeable_local, conflicting_files_json,
+       checks_json, reviews_json, closing_issues_json, updated_at
+FROM pulls";
+
+const RELATION_SELECT: &str =
+    "SELECT parent_or_blocked, child_or_blocker, kind FROM issue_relations";
+
+/// Persisted GitHub issue snapshot row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRecord {
+    pub repo: String,
+    pub number: u64,
+    pub state: String,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub milestone: Option<String>,
+    pub issue_type: Option<String>,
+    pub foreman_block_json: Option<String>,
+    pub updated_at: i64,
+}
+
+impl IssueRecord {
+    fn from_row(row: &Row<'_>) -> StoreResult<Self> {
+        Ok(Self {
+            repo: row.get(0)?,
+            number: row.get_u64(1, "issues.number")?,
+            state: row.get(2)?,
+            title: row.get(3)?,
+            body: row.get(4)?,
+            labels: row.get_json(5)?,
+            milestone: row.get(6)?,
+            issue_type: row.get(7)?,
+            foreman_block_json: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
+}
+
+/// Directed native GitHub relationship between two issues in a repository.
+///
+/// - For [`IssueRelationKind::SubIssue`]: `parent_or_blocked` is the parent epic/issue and
+///   `child_or_blocker` is the sub-issue.
+/// - For [`IssueRelationKind::BlockedBy`]: `parent_or_blocked` is the blocked issue and
+///   `child_or_blocker` is the blocking issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IssueRelation {
+    pub parent_or_blocked: u64,
+    pub child_or_blocker: u64,
+    pub kind: IssueRelationKind,
+}
+
+impl IssueRelation {
+    fn from_row(row: &Row<'_>) -> StoreResult<Self> {
+        Ok(Self {
+            parent_or_blocked: row.get_u64(0, "issue_relations.parent_or_blocked")?,
+            child_or_blocker: row.get_u64(1, "issue_relations.child_or_blocker")?,
+            kind: row.get_enum(2)?,
+        })
+    }
+}
+
+/// Persisted pull request row with locally computed mergeability verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRecord {
+    pub repo: String,
+    pub number: u64,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub merge_base_sha: Option<String>,
+    pub branch: String,
+    pub state: String,
+    pub draft: bool,
+    pub auto_merge: bool,
+    pub mergeable_local: MergeableLocal,
+    pub conflicting_files: Option<Vec<String>>,
+    pub checks_json: String,
+    pub reviews_json: String,
+    pub closing_issues: Vec<u64>,
+    pub updated_at: i64,
+}
+
+impl PullRecord {
+    fn from_row(row: &Row<'_>) -> StoreResult<Self> {
+        Ok(Self {
+            repo: row.get(0)?,
+            number: row.get_u64(1, "pulls.number")?,
+            head_sha: row.get(2)?,
+            base_sha: row.get(3)?,
+            merge_base_sha: row.get(4)?,
+            branch: row.get(5)?,
+            state: row.get(6)?,
+            draft: row.get_bool(7, "pulls.draft")?,
+            auto_merge: row.get_bool(8, "pulls.auto_merge")?,
+            mergeable_local: row.get_enum(9)?,
+            conflicting_files: row.get_opt_json(10)?,
+            checks_json: row.get(11)?,
+            reviews_json: row.get(12)?,
+            closing_issues: row.get_json(13)?,
+            updated_at: row.get(14)?,
+        })
+    }
+}
+
+pub struct PullMergeStatusUpdate<'a> {
+    pub repo: &'a str,
+    pub pr: u64,
+    pub mergeable: MergeableLocal,
+    pub conflicting_files: Option<Vec<String>>,
+    pub merge_base_sha: Option<String>,
+    pub updated_at: i64,
+}
+
+impl Store {
+    /// Inserts or updates a single issue row.
+    pub async fn upsert_issue(&self, issue: IssueRecord) -> StoreResult<()> {
+        self.upsert_issues(vec![issue]).await
+    }
+
+    /// Atomically inserts or updates a batch of issue rows inside one transaction.
+    pub async fn upsert_issues(&self, issues: Vec<IssueRecord>) -> StoreResult<()> {
+        self.write_tx(move |tx| {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO issues (
+                     repo, number, state, title, body, labels_json,
+                     milestone, issue_type, foreman_block_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(repo, number) DO UPDATE SET
+                     state = excluded.state,
+                     title = excluded.title,
+                     body = excluded.body,
+                     labels_json = excluded.labels_json,
+                     milestone = excluded.milestone,
+                     issue_type = excluded.issue_type,
+                     foreman_block_json = excluded.foreman_block_json,
+                     updated_at = excluded.updated_at",
+            )?;
+            for issue in issues {
+                let number = u64_to_sql(issue.number, "issues.number")?;
+                let labels_json = serde_json::to_string(&issue.labels)?;
+                if issue.state.eq_ignore_ascii_case("closed") {
+                    Self::acknowledge_notices_for_issue_on(
+                        tx,
+                        &issue.repo,
+                        issue.number,
+                        issue.updated_at,
+                    )?;
+                }
+                stmt.execute(params![
+                    issue.repo,
+                    number,
+                    issue.state,
+                    issue.title,
+                    issue.body,
+                    labels_json,
+                    issue.milestone,
+                    issue.issue_type,
+                    issue.foreman_block_json,
+                    issue.updated_at,
+                ])?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Fetches a single issue by `(repo, number)`.
+    pub async fn get_issue(&self, repo: &str, number: u64) -> StoreResult<Option<IssueRecord>> {
+        let repo = repo.to_owned();
+        let number = u64_to_sql(number, "issues.number")?;
+        self.read(move |conn| {
+            query_opt(
+                conn,
+                &format!("{ISSUE_SELECT} WHERE repo = ?1 AND number = ?2"),
+                params![repo, number],
+                IssueRecord::from_row,
+            )
+        })
+        .await
+    }
+
+    /// Lists issues for `repo`, optionally filtered by `state`, ordered by issue number ascending.
+    pub async fn list_issues(
+        &self,
+        repo: &str,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<IssueRecord>> {
+        let repo = repo.to_owned();
+        let state = state.map(ToOwned::to_owned);
+        self.read(move |conn| Self::list_issues_on(conn, &repo, state.as_deref()))
+            .await
+    }
+
+    pub(crate) fn list_issues_on(
+        conn: &Connection,
+        repo: &str,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<IssueRecord>> {
+        match state {
+            Some(state_filter) => query_vec(
+                conn,
+                &format!("{ISSUE_SELECT} WHERE repo = ?1 AND state = ?2 ORDER BY number ASC"),
+                params![repo, state_filter],
+                IssueRecord::from_row,
+            ),
+            None => query_vec(
+                conn,
+                &format!("{ISSUE_SELECT} WHERE repo = ?1 ORDER BY number ASC"),
+                params![repo],
+                IssueRecord::from_row,
+            ),
+        }
+    }
+
+    /// Replaces all `issue_relations` rows for `repo` atomically.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn replace_issue_relations(
+        &self,
+        repo: &str,
+        relations: Vec<IssueRelation>,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        self.write_tx(move |tx| {
+            tx.execute(
+                "DELETE FROM issue_relations WHERE repo = ?1",
+                params![&repo],
+            )?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO issue_relations (
+                     repo, parent_or_blocked, child_or_blocker, kind
+                 ) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for rel in relations {
+                let parent =
+                    u64_to_sql(rel.parent_or_blocked, "issue_relations.parent_or_blocked")?;
+                let child = u64_to_sql(rel.child_or_blocker, "issue_relations.child_or_blocker")?;
+                stmt.execute(params![&repo, parent, child, rel.kind.as_str()])?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically replaces all `issue_relations` rows of a single `kind` for `repo`, leaving
+    /// other relation kinds untouched when hydration is only partially complete.
+    ///
+    /// Entries whose `kind` differs from `kind`, or whose issue numbers are non-positive or
+    /// outside signed 64-bit SQLite range, are skipped.
+    pub async fn replace_issue_relations_for_kind(
+        &self,
+        repo: &str,
+        kind: IssueRelationKind,
+        relations: Vec<IssueRelation>,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        self.write_tx(move |tx| {
+            tx.execute(
+                "DELETE FROM issue_relations WHERE repo = ?1 AND kind = ?2",
+                params![&repo, kind.as_str()],
+            )?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO issue_relations (
+                     repo, parent_or_blocked, child_or_blocker, kind
+                 ) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for rel in relations {
+                if rel.kind != kind {
+                    continue;
+                }
+                let p = i64::try_from(rel.parent_or_blocked).unwrap_or(0);
+                let c = i64::try_from(rel.child_or_blocker).unwrap_or(0);
+                if p > 0 && c > 0 {
+                    stmt.execute(params![&repo, p, c, kind.as_str()])?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Inserts a single issue relation edge if it does not already exist.
+    pub async fn upsert_issue_relation(
+        &self,
+        repo: &str,
+        relation: IssueRelation,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        let parent = u64_to_sql(
+            relation.parent_or_blocked,
+            "issue_relations.parent_or_blocked",
+        )?;
+        let child = u64_to_sql(
+            relation.child_or_blocker,
+            "issue_relations.child_or_blocker",
+        )?;
+        let kind = relation.kind;
+        self.write_tx(move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO issue_relations (
+                     repo, parent_or_blocked, child_or_blocker, kind
+                 ) VALUES (?1, ?2, ?3, ?4)",
+                params![repo, parent, child, kind.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Atomically deletes a single issue relation edge. Returns `true` if a row was removed.
+    pub async fn delete_issue_relation(
+        &self,
+        repo: &str,
+        parent_or_blocked: u64,
+        child_or_blocker: u64,
+        kind: IssueRelationKind,
+    ) -> StoreResult<bool> {
+        let repo = repo.to_owned();
+        let parent = u64_to_sql(parent_or_blocked, "issue_relations.parent_or_blocked")?;
+        let child = u64_to_sql(child_or_blocker, "issue_relations.child_or_blocker")?;
+        self.write_tx(move |tx| {
+            let deleted = tx.execute(
+                "DELETE FROM issue_relations
+                 WHERE repo = ?1 AND parent_or_blocked = ?2 AND child_or_blocker = ?3 AND kind = ?4",
+                params![repo, parent, child, kind.as_str()],
+            )?;
+            Ok(deleted > 0)
+        })
+        .await
+    }
+
+    /// Lists issue relations for `repo`, optionally filtered by `kind`.
+    pub async fn list_issue_relations(
+        &self,
+        repo: &str,
+        kind: Option<IssueRelationKind>,
+    ) -> StoreResult<Vec<IssueRelation>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Self::list_issue_relations_on(conn, &repo, kind))
+            .await
+    }
+
+    pub(crate) fn list_issue_relations_on(
+        conn: &Connection,
+        repo: &str,
+        kind: Option<IssueRelationKind>,
+    ) -> StoreResult<Vec<IssueRelation>> {
+        match kind {
+            Some(kind_filter) => query_vec(
+                conn,
+                &format!(
+                    "{RELATION_SELECT} WHERE repo = ?1 AND kind = ?2 \
+                             ORDER BY parent_or_blocked ASC, child_or_blocker ASC"
+                ),
+                params![repo, kind_filter.as_str()],
+                IssueRelation::from_row,
+            ),
+            None => query_vec(
+                conn,
+                &format!(
+                    "{RELATION_SELECT} WHERE repo = ?1 \
+                             ORDER BY kind ASC, parent_or_blocked ASC, child_or_blocker ASC"
+                ),
+                params![repo],
+                IssueRelation::from_row,
+            ),
+        }
+    }
+
+    /// Computes all transitive `sub_issue` descendants under `epic_issue` using a
+    /// cycle-safe recursive CTE (`UNION` deduplication on a covering index).
+    ///
+    /// Returns strictly distinct issue numbers ordered ascending, excluding `epic_issue`
+    /// itself even if a cycle points back to the root.
+    pub async fn descendants_under(&self, repo: &str, epic_issue: u64) -> StoreResult<Vec<u64>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Self::descendants_under_on(conn, &repo, epic_issue))
+            .await
+    }
+
+    pub(crate) fn descendants_under_on(
+        conn: &Connection,
+        repo: &str,
+        epic_issue: u64,
+    ) -> StoreResult<Vec<u64>> {
+        let epic_sql = u64_to_sql(epic_issue, "issue_relations.parent_or_blocked")?;
+        query_vec(
+            conn,
+            "WITH RECURSIVE subtree(issue_num) AS (
+                 SELECT child_or_blocker
+                 FROM issue_relations
+                 WHERE repo = ?1
+                   AND kind = ?2
+                   AND parent_or_blocked = ?3
+                 UNION
+                 SELECT r.child_or_blocker
+                 FROM subtree s
+                 CROSS JOIN issue_relations r
+                   ON r.repo = ?1
+                  AND r.kind = ?2
+                  AND r.parent_or_blocked = s.issue_num
+             )
+             SELECT issue_num
+             FROM subtree
+             WHERE issue_num != ?3
+             ORDER BY issue_num ASC",
+            params![repo, IssueRelationKind::SubIssue.as_str(), epic_sql],
+            |row| row.get_u64(0, "issue_relations.child_or_blocker"),
+        )
+    }
+
+    /// Inserts or updates a pull request row.
+    pub async fn upsert_pull(&self, pull: PullRecord) -> StoreResult<()> {
+        self.write_tx(move |tx| {
+            let number = u64_to_sql(pull.number, "pulls.number")?;
+            let conflicting_files_json = pull
+                .conflicting_files
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let closing_issues_json = serde_json::to_string(&pull.closing_issues)?;
+            let merged = pull.state.eq_ignore_ascii_case("merged");
+            let terminal_changed = (!merged || !pull.closing_issues.is_empty())
+                && terminal_pull_changed(tx, &pull, number, &closing_issues_json)?;
+            if merged || terminal_changed {
+                Self::acknowledge_notices_for_pull_on(tx, &pull.repo, number, pull.updated_at)?;
+            }
+            if terminal_changed {
+                for &issue in &pull.closing_issues {
+                    Self::acknowledge_issue_notices_on(
+                        tx,
+                        &pull.repo,
+                        issue,
+                        pull.updated_at,
+                        merged,
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO pulls (
+                     repo, number, head_sha, base_sha, merge_base_sha, branch, state,
+                     draft, auto_merge, mergeable_local, conflicting_files_json,
+                     checks_json, reviews_json, closing_issues_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(repo, number) DO UPDATE SET
+                     head_sha = excluded.head_sha,
+                     base_sha = excluded.base_sha,
+                     merge_base_sha = excluded.merge_base_sha,
+                     branch = excluded.branch,
+                     state = excluded.state,
+                     draft = excluded.draft,
+                     auto_merge = excluded.auto_merge,
+                     mergeable_local = excluded.mergeable_local,
+                     conflicting_files_json = excluded.conflicting_files_json,
+                     checks_json = excluded.checks_json,
+                     reviews_json = excluded.reviews_json,
+                     closing_issues_json = excluded.closing_issues_json,
+                     updated_at = excluded.updated_at",
+                params![
+                    pull.repo,
+                    number,
+                    pull.head_sha,
+                    pull.base_sha,
+                    pull.merge_base_sha,
+                    pull.branch,
+                    pull.state,
+                    bool_to_sql(pull.draft),
+                    bool_to_sql(pull.auto_merge),
+                    pull.mergeable_local.as_str(),
+                    conflicting_files_json,
+                    pull.checks_json,
+                    pull.reviews_json,
+                    closing_issues_json,
+                    pull.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Fetches a pull request row by `(repo, number)`.
+    pub async fn get_pull(&self, repo: &str, number: u64) -> StoreResult<Option<PullRecord>> {
+        let repo = repo.to_owned();
+        let number = u64_to_sql(number, "pulls.number")?;
+        self.read(move |conn| {
+            query_opt(
+                conn,
+                &format!("{PULL_SELECT} WHERE repo = ?1 AND number = ?2"),
+                params![repo, number],
+                PullRecord::from_row,
+            )
+        })
+        .await
+    }
+
+    /// Lists pull requests for `repo`, optionally filtered by `state`, ordered by PR number ascending.
+    pub async fn list_pulls(
+        &self,
+        repo: &str,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<PullRecord>> {
+        let repo = repo.to_owned();
+        let state = state.map(ToOwned::to_owned);
+        self.read(move |conn| Self::list_pulls_on(conn, &repo, state.as_deref()))
+            .await
+    }
+
+    pub(crate) fn list_pulls_on(
+        conn: &Connection,
+        repo: &str,
+        state: Option<&str>,
+    ) -> StoreResult<Vec<PullRecord>> {
+        match state {
+            Some(state_filter) => query_vec(
+                conn,
+                &format!("{PULL_SELECT} WHERE repo = ?1 AND state = ?2 ORDER BY number ASC"),
+                params![repo, state_filter],
+                PullRecord::from_row,
+            ),
+            None => query_vec(
+                conn,
+                &format!("{PULL_SELECT} WHERE repo = ?1 ORDER BY number ASC"),
+                params![repo],
+                PullRecord::from_row,
+            ),
+        }
+    }
+
+    /// Atomically updates `pulls.mergeable_local`, `conflicting_files_json`, and (when `Some`)
+    /// `merge_base_sha`. Returns `true` if the PR row existed and was updated.
+    pub async fn update_pull_merge_status(
+        &self,
+        update: PullMergeStatusUpdate<'_>,
+    ) -> StoreResult<bool> {
+        let PullMergeStatusUpdate {
+            repo,
+            pr,
+            mergeable,
+            conflicting_files,
+            merge_base_sha,
+            updated_at,
+        } = update;
+        let repo = repo.to_owned();
+        let pr_sql = u64_to_sql(pr, "pulls.number")?;
+        self.write_tx(move |tx| {
+            let conflicting_files_json = conflicting_files
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let changed = tx.execute(
+                "UPDATE pulls
+                 SET mergeable_local = ?3,
+                     conflicting_files_json = ?4,
+                     merge_base_sha = COALESCE(?5, merge_base_sha),
+                     updated_at = ?6
+                 WHERE repo = ?1 AND number = ?2",
+                params![
+                    repo,
+                    pr_sql,
+                    mergeable.as_str(),
+                    conflicting_files_json,
+                    merge_base_sha,
+                    updated_at,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+}
+
+fn terminal_pull_changed(
+    conn: &Connection,
+    pull: &PullRecord,
+    number: i64,
+    closing_issues_json: &str,
+) -> StoreResult<bool> {
+    if !(pull.state.eq_ignore_ascii_case("closed") || pull.state.eq_ignore_ascii_case("merged")) {
+        return Ok(false);
+    }
+    let unchanged = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pulls
+         WHERE repo = ?1 AND number = ?2 AND state = ?3 COLLATE NOCASE
+           AND closing_issues_json = ?4)",
+        params![pull.repo, number, pull.state, closing_issues_json],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(!unchanged)
+}

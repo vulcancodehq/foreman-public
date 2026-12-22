@@ -1,0 +1,83 @@
+{
+  "name": "@vulcancodehq/foreman",
+  "version": "0.317.2",
+  "private": true,
+  "description": "Issue-driven orchestrator for autonomous implementer lanes",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vulcancodehq/foreman.git"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "release:preview": "node scripts/release.ts --preview",
+    "measure:coordinator": "node scripts/measure-coordinator.ts",
+    "lint:code": "node scripts/lint-budget.ts",
+    "lint:budget": "node scripts/lint-budget.ts --update",
+    "check:rust-invariants": "node scripts/check-rust-invariants.ts",
+    "lint:rust-budget": "node scripts/check-rust-invariants.ts --update-budget",
+    "format": "oxlint --allow all --deny @stylistic/padding-line-between-statements --fix test scripts contract packages && prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc",
+    "test:repo": "node scripts/test-runner.ts --group=shared --import ./test/support/hermetic.ts && node scripts/test-runner.ts --group=serial --import ./test/support/hermetic.ts",
+    "test:workflow": "pnpm --filter @vulcancodehq/workflow test",
+    "test": "pnpm test:repo && pnpm test:workflow",
+    "check": "pnpm format:check && pnpm lint:code && pnpm typecheck && pnpm test",
+    "distribute": "node scripts/distribution/generate.ts",
+    "test:changed": "node scripts/test-changed.ts",
+    "verify:formal": "node scripts/verify-formal.ts",
+    "verify:formal:drift": "node scripts/verify-formal.ts --check-drift",
+    "test:hosts": "node --test --test-concurrency=1 test/hosts/*.test.ts"
+  },
+  "devDependencies": {
+    "@stylistic/eslint-plugin": "^5.10.0",
+    "@types/node": "^26.6.3",
+    "oxlint": "^1.86.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "prettier": "^3.9.9",
+    "typescript": "^7.0.2",
+    "yaml": "^2.9.1"
+  },
+  "interfaces": {
+    "provides": [
+      {
+        "id": "foreman-cli",
+        "probe": [
+          "foreman",
+          "--version",
+          "--json"
+        ]
+      }
+    ],
+    "requires": [
+      {
+        "id": "foreman-contract",
+        "kind": "workspace"
+      },
+      {
+        "id": "pair",
+        "kind": "plugin",
+        "minimum": "0.29.0"
+      },
+      {
+        "id": "gh",
+        "kind": "tool"
+      },
+      {
+        "id": "git",
+        "kind": "tool"
+      },
+      {
+        "kind": "tool",
+        "one_of": [
+          "claude",
+          "codex",
+          "agy"
+        ]
+      }
+    ]
+  }
+}

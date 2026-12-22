@@ -1,0 +1,320 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      local_fallback:
+        description: Run validation and native builds in the private repository
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+# Shared runners must not start another run's files during the serial group.
+concurrency:
+  group: foreman-ci-tests
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  mirror-ci:
+    if: ${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - run: node scripts/mirror-ci.ts sync-ci
+        env:
+          MIRROR_PUSH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+
+  changes:
+    if: ${{ github.repository == 'vulcancodehq/foreman-public' || (github.repository == 'vulcancodehq/foreman' && (vars.MIRROR_CI_ENABLED == 'false' || inputs.local_fallback == true)) }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      workflow: ${{ steps.paths.outputs.workflow }}
+      rust: ${{ steps.paths.outputs.rust }}
+      formal: ${{ steps.paths.outputs.formal }}
+    steps:
+      # Keeps the read-only token so the private base commit can be fetched.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shared='^(scripts/test-runner\.ts|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.node-version|\.github/workflows/ci\.yml)$'
+          workflow=true
+          rust=true
+          formal=true
+          if [ "$EVENT" != push ]; then
+            echo "Manual run; running every suite."
+          elif base=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --status success --limit 1 --json headSha --jq '.[0].headSha // ""') &&
+            [ -n "$base" ] &&
+            git fetch --no-tags --depth=1 origin "$base" &&
+            files=$(git diff --name-only --no-renames "$base" HEAD); then
+            echo "Changed since $base:"
+            printf '%s\n' "$files"
+            match() { grep -qE "$1|$shared" <<<"$files" && echo true || echo false; }
+            workflow=$(match '^(packages/workflow|contract)/')
+            rust=$(grep -qE '^(Cargo\.toml|Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.node-version|\.github/workflows/ci\.yml|verification/impact-map\.yaml|scripts/(check-rust-invariants|rust-source-ratchets|triage-impact|impact-map)\.ts|scripts/rust-lint-budget\.json)$|^(crates|contract|scripts/qa|scripts/launchd|test/fixtures/state)/' <<<"$files" && echo true || echo false)
+            formal=$(match '^(verification/|\.agents/skills/verify-|scripts/verify-formal\.ts$)')
+          else
+            echo "No reachable passing base; running every suite."
+          fi
+          echo "Selected: workflow=$workflow rust=$rust formal=$formal"
+          printf 'workflow=%s\nrust=%s\nformal=%s\n' "$workflow" "$rust" "$formal" >> "$GITHUB_OUTPUT"
+
+  repo-checks:
+    needs: changes
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint:code
+      - run: pnpm typecheck
+      - run: pnpm test:repo
+
+  workflow:
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.workflow == 'true' }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:workflow
+
+  rust:
+    needs: [changes, repo-checks]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'macos-15' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo metadata --locked --format-version=1 >/dev/null
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: node scripts/check-rust-invariants.ts
+      - run: node scripts/triage-impact.ts --validate
+      - run: cargo test --locked --workspace
+      - name: Run live macOS Seatbelt tests
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --locked -p foreman-runtime -- --ignored
+          cargo test --locked -p foremand -- --ignored
+
+  # Linux Rust coverage bypasses CI_MACOS_RUNS_ON, runs after repo-checks
+  # when Rust paths changed, and gates main health through `check`.
+  rust-linux:
+    needs: [changes, repo-checks]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo metadata --locked --format-version=1 >/dev/null
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: node scripts/check-rust-invariants.ts
+      - run: node scripts/triage-impact.ts --validate
+      - run: cargo test --locked --workspace
+
+  formal:
+    needs: [changes, repo-checks]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.formal == 'true' }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/foreman-cache/foreman-formal
+          key: foreman-formal-tla2tools-v1.7.4-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/verify-formal.ts --check-drift
+      - run: node scripts/verify-formal.ts
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/foreman-cache
+          FOREMAN_TLA_TOOLS_JAR: ""
+
+  # Main health (.github/foreman.yml) and release read this single context.
+  check:
+    needs: [mirror-ci, changes, repo-checks, workflow, rust, rust-linux, formal]
+    if: ${{ always() }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 2
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'all(.[]; .result == "success" or .result == "skipped") and
+            (.["mirror-ci"].result == "success" or .["repo-checks"].result == "success")' <<<"$NEEDS"
+
+  release:
+    needs: check
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    # Explicit: a skipped suite upstream of check would otherwise skip release.
+    if: ${{ !cancelled() && needs.check.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: foreman-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Configure release signing
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_2026_09 }}
+        run: |
+          set -eu
+          test -n "$RELEASE_SIGNING_KEY"
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/foreman-release-key"
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/foreman-release-key" > "$RUNNER_TEMP/foreman-release.pub"
+          cmp "$RUNNER_TEMP/foreman-release.pub" .github/release-signing.pub
+          printf '%s %s\n' '4982414+rgommezz@users.noreply.github.com' "$(cat .github/release-signing.pub)" > "$RUNNER_TEMP/foreman-allowed-signers"
+          git config --local user.name rgommezz
+          git config --local user.email 4982414+rgommezz@users.noreply.github.com
+          git config --local gpg.format ssh
+          git config --local user.signingkey "$RUNNER_TEMP/foreman-release-key"
+          git config --local gpg.ssh.allowedSignersFile "$RUNNER_TEMP/foreman-allowed-signers"
+      - id: release
+        run: node scripts/release.ts
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+  release-binaries:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' }}
+    uses: ./.github/workflows/release-binaries.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      local_fallback: ${{ inputs.local_fallback == true }}
+    secrets:
+      MIRROR_PUSH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
+
+  dispatch-verification:
+    needs: [release, release-binaries]
+    if: ${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: sandbox-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman-sandbox
+          permission-contents: write
+      - name: Dispatch candidate verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          gh api repos/vulcancodehq/foreman-sandbox/dispatches \
+            -f event_type=verify-candidate \
+            -f "client_payload[candidate_release]=$TAG" \
+            -F "client_payload[promote]=true"

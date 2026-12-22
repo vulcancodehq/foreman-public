@@ -1,0 +1,17 @@
+description: Implementer fallback route declarations
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  implementer:
+    fallbacks:
+      - {"name": "deepseek-flash", "provider": "openrouter", "harness": "claude", "model": "deepseek/deepseek-v4.1-flash-1017"}
+      - {"name": "codex-route", "provider": "openrouter", "harness": "codex", "model": "provider/model", "effort": "ultra", "min_credits_usd": 0}
+      - {"name": "agy-route", "provider": "openrouter", "harness": "agy", "model": "provider/model", "effort": "xhigh", "min_credits_usd": 0}
+      - {"name": "large-context", "provider": "openrouter", "harness": "claude", "model": "provider/model", "context_window_tokens": 1000000, "auto_compact_window_tokens": 800000, "max_output_tokens": 64000}
+snapshot:
+  issues:
+    - number: 1
+expect: []

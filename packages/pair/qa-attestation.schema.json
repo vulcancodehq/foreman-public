@@ -1,0 +1,303 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pair:qa-attestation:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "classification",
+    "reason",
+    "head_sha",
+    "base_sha",
+    "policy_digest",
+    "obligations",
+    "reasons"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "classification": {
+      "enum": ["non-ui", "ui", "unknown"]
+    },
+    "reason": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "policy_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recipe", "scenario", "review_id"],
+        "properties": {
+          "recipe": {
+            "type": "string",
+            "minLength": 1
+          },
+          "scenario": {
+            "type": "string",
+            "minLength": 1
+          },
+          "review_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      }
+    },
+    "reasons": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "delegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["grant", "revision", "decision_id"],
+      "properties": {
+        "grant": {
+          "type": "string",
+          "pattern": "^([a-z0-9]+(?:-[a-z0-9]+)*|role:[a-z0-9-]+(?:/[a-z0-9._-]+)?)$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decision_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "uncertified_states": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "state", "reference", "reason"],
+        "properties": {
+          "issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "state": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "reference": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      }
+    },
+    "uncertified_omitted": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "unchecked_changes": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "scenario", "screen"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "scenario": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "screen": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      }
+    },
+    "unchecked_changes_omitted": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "override": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "condition",
+        "bug",
+        "grant",
+        "revision",
+        "decision_id",
+        "policy_digest"
+      ],
+      "properties": {
+        "condition": {
+          "enum": ["tool-failure", "cleanup-failure", "pre-existing"]
+        },
+        "bug": {
+          "type": "string",
+          "pattern": "^[a-z0-9_.-]+/[a-z0-9_.-]+#[1-9]\\d*$"
+        },
+        "grant": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decision_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "policy_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "decision_selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applied", "omitted", "bytes", "entries"],
+      "properties": {
+        "applied": {
+          "$ref": "#/$defs/decision_ids"
+        },
+        "omitted": {
+          "$ref": "#/$defs/decision_ids"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "entries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        },
+        "unavailable": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "applied_omitted": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "omitted_omitted": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "non-ui"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "obligations": {
+            "maxItems": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reason": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "ui"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "obligations": {
+            "minItems": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "obligations": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["override"]
+      },
+      "then": {
+        "properties": {
+          "classification": {
+            "const": "ui"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "decision_ids": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "pattern": "^decision:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#[1-9]\\d*:[DC][1-9]\\d*$"
+      }
+    }
+  }
+}

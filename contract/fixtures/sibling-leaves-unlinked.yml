@@ -1,0 +1,699 @@
+description: Synthetic interacting sibling specs need an issue reference or native ordering; read-only and disjoint symbols do not interact.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+snapshot:
+  issues:
+    - number: 1
+      title: control
+    - number: 2
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 3
+        - 4
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 3
+      labels: &a1
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 4
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 10
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 11
+        - 12
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 11
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 12
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts` alongside #11.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 20
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 21
+        - 22
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 21
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 22
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+      blockedBy:
+        - 21
+    - number: 30
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 31
+        - 32
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 31
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 32
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: []
+          reads: ["src/scheduler.ts#tick"]
+          run_surface: none
+        ```
+    - number: 40
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 41
+        - 42
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 41
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: []
+          reads: ["src/scheduler.ts"]
+          run_surface: none
+        ```
+    - number: 42
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: []
+          reads: ["src/scheduler.ts"]
+          run_surface: none
+        ```
+    - number: 50
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 51
+        - 52
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 51
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 52
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#stop"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 60
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 61
+        - 62
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 61
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 62
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 70
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 71
+        - 72
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 71
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts` beside other/repo#72 and #720.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 72
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 80
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 81
+        - 82
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 81
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: []
+          reads: ["src/scheduler.ts"]
+          run_surface: none
+        ```
+    - number: 82
+      labels: *a1
+      body: |
+        ## Goal
+        Improve synthetic scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 90
+      type: Epic
+      labels:
+        - "area: app"
+      subIssues:
+        - 91
+        - 92
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 91
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Improve scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Keep the scheduling interface.
+
+        ### Decision, 2026-09-27 (founder): implementation target
+        Use `src/scheduler.ts` as the implementation target.
+    - number: 92
+      labels:
+        - "area: app"
+        - "priority: p2"
+        - "spec: draft"
+      body: |
+        ## Goal
+        Improve scheduling.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Keep the scheduling interface.
+
+        ### Decision, 2026-09-27 (founder): implementation target
+        Use `src/scheduler.ts` as the implementation target.
+    - number: 100
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [101, 102]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 101
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 102
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 110
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [111, 112]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 111
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts#tick`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 112
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 120
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [121, 122]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 121
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts"]
+          reads: ["src/clock.ts"]
+          run_surface: none
+        ```
+    - number: 122
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 130
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [131, 132]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 131
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 132
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts`. Coordinate with #131.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 140
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [141, 142]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 141
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts#tick"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 142
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/scheduler.ts#stop`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+    - number: 150
+      type: Epic
+      labels: ["area: app"]
+      subIssues: [151, 152]
+      body: |
+        ## Goal
+        Deliver the synthetic scheduling change.
+    - number: 151
+      labels: *a1
+      body: |
+        ## Goal
+        Improve scheduling through `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+
+        ## Foreman
+        ```yaml
+        lane:
+          base: abc1234
+          refreshed_at: 2026-09-27T00:00:00Z
+          touches: ["src/scheduler.ts"]
+          reads: []
+          run_surface: none
+        ```
+    - number: 152
+      labels: *a1
+      body: |
+        ## Goal
+        Update `src/clock.ts`.
+        ## Done when
+        - [ ] The isolated scenario passes.
+        ## Out of scope
+        Unrelated behaviour.
+        ## Choices made
+        - Use synthetic inputs.
+expect:
+  - rule: sibling-leaves-unlinked
+    subject: "#4"
+  - rule: sibling-leaves-unlinked
+    subject: "#32"
+  - rule: sibling-leaves-unlinked
+    subject: "#62"
+  - rule: sibling-leaves-unlinked
+    subject: "#72"
+  - rule: sibling-leaves-unlinked
+    subject: "#82"
+  - rule: sibling-leaves-unlinked
+    subject: "#92"
+  - rule: sibling-leaves-unlinked
+    subject: "#102"
+  - rule: sibling-leaves-unlinked
+    subject: "#112"

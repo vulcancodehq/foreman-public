@@ -1,0 +1,45 @@
+description: A conforming tracker with a custom GitHub budget threshold.
+config: |
+  contract: 2
+  areas: [api]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  budget: {github_defer_percent: 10}
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+      body: "Add `foreman: paused` to pause new lanes."
+    - number: 3
+      type: Feature
+      title: Email sign-in API
+      labels:
+        - area: api
+        - priority: p1
+        - spec: ready
+      body: |
+        ## Goal
+        The API issues a session for a valid email code.
+
+        ## Done when
+        - [ ] `pnpm test api/session` covers a valid and an expired code.
+
+        ## Out of scope
+        - Social sign-in.
+
+        ## Choices made
+        - Codes expire after 10 minutes.
+
+        ## Foreman
+        ```yaml
+        deadline: 2026-10-10
+        lane:
+          base: ac39c32
+          refreshed_at: 2026-09-27T10:12:00Z
+          touches: [api/session.ts, "api/auth.ts#issueSession"]
+          reads: [db/schema.ts]
+          resources: []
+          run_surface: none
+        ```
+expect: []

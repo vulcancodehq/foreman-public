@@ -1,0 +1,147 @@
+version: 1
+suites:
+  - upgrade-doctor
+  - negative-security-isolation
+  - launch-stop-reclaim
+  - lifecycle-clean-and-arm
+  - webhook-races-and-conflicts
+  - visual-qa-and-pr-check
+  - restart-and-catchup
+default_unmapped_suites: all
+docs_only:
+  exact:
+    - README.md
+    - SECURITY.md
+    - AGENTS.md
+    - CHANGELOG.md
+    - .gitignore
+    - .prettierignore
+    - oxlint.config.ts
+    - clippy.toml
+    - scripts/lint-budget.json
+    - scripts/rust-lint-budget.json
+    - contract/CONTRACT.md
+  prefixes:
+    - docs/
+    - changes/
+    - test/
+    - verification/tla/
+    - .agents/
+    - pilot/
+    - packages/workflow/tests/
+    - contract/examples/
+    - contract/fixtures/
+    - .github/ISSUE_TEMPLATE/
+crates:
+  foreman-protocol: []
+  foreman-host-config: []
+  foreman-harness: []
+  foreman-ipc: []
+  foreman-contract: []
+  foreman-store: []
+  foreman-github: []
+  foreman-git: []
+  foreman-runtime: []
+  foreman-qa: []
+  foreman-qad:
+    - upgrade-doctor
+    - negative-security-isolation
+    - visual-qa-and-pr-check
+  foreman-diagd:
+    - upgrade-doctor
+    - negative-security-isolation
+    - visual-qa-and-pr-check
+  foreman-roles-helper: [upgrade-doctor, negative-security-isolation]
+  foreman-reviewerd:
+    - upgrade-doctor
+    - negative-security-isolation
+    - lifecycle-clean-and-arm
+    - webhook-races-and-conflicts
+  foreman-relayd:
+    - upgrade-doctor
+    - negative-security-isolation
+    - launch-stop-reclaim
+    - lifecycle-clean-and-arm
+    - webhook-races-and-conflicts
+  foreman-brokerd:
+    - upgrade-doctor
+    - negative-security-isolation
+    - lifecycle-clean-and-arm
+    - webhook-races-and-conflicts
+    - visual-qa-and-pr-check
+    - restart-and-catchup
+  pair-cli:
+    - upgrade-doctor
+    - negative-security-isolation
+    - lifecycle-clean-and-arm
+    - webhook-races-and-conflicts
+  foreman-cli:
+    - upgrade-doctor
+    - launch-stop-reclaim
+    - lifecycle-clean-and-arm
+    - visual-qa-and-pr-check
+    - restart-and-catchup
+  foremand:
+    - upgrade-doctor
+    - negative-security-isolation
+    - launch-stop-reclaim
+    - lifecycle-clean-and-arm
+    - webhook-races-and-conflicts
+    - visual-qa-and-pr-check
+    - restart-and-catchup
+  foreman-e2e: []
+  foreman-bench: []
+  foreman-test-support: []
+paths:
+  - prefix: scripts/launchd/
+    suites:
+      - upgrade-doctor
+      - negative-security-isolation
+      - visual-qa-and-pr-check
+      - restart-and-catchup
+  - prefix: scripts/qa/
+    suites: [upgrade-doctor, visual-qa-and-pr-check]
+  - prefix: scripts/packaging/
+    suites: [upgrade-doctor]
+  - prefix: packaging/homebrew/
+    suites: [upgrade-doctor]
+  - prefix: scripts/distribution/
+    suites: [upgrade-doctor, lifecycle-clean-and-arm]
+  - exact: scripts/release.ts
+    suites: [upgrade-doctor]
+  - exact: scripts/mirror-ci.ts
+    suites: [upgrade-doctor]
+  - exact: scripts/mirror-ci-lib.ts
+    suites: [upgrade-doctor]
+  - exact: scripts/mirror-ci-poll.ts
+    suites: [upgrade-doctor]
+  - exact: .github/workflows/build-binaries.yml
+    suites: [upgrade-doctor]
+  - exact: .github/workflows/release-binaries.yml
+    suites: [upgrade-doctor]
+  - exact: rust-toolchain.toml
+    suites: [upgrade-doctor]
+  - prefix: packages/pair/
+    suites:
+      - upgrade-doctor
+      - lifecycle-clean-and-arm
+      - webhook-races-and-conflicts
+  - exact: packages/pair/skills/review-rubric.md
+    suites:
+      - upgrade-doctor
+      - negative-security-isolation
+      - lifecycle-clean-and-arm
+      - webhook-races-and-conflicts
+  - prefix: packages/workflow/skills/
+    suites: [upgrade-doctor]
+  - prefix: skills/
+    suites: [upgrade-doctor]
+  - prefix: contract/schema/
+    suites:
+      - upgrade-doctor
+      - negative-security-isolation
+      - launch-stop-reclaim
+      - lifecycle-clean-and-arm
+      - webhook-races-and-conflicts
+      - visual-qa-and-pr-check
+      - restart-and-catchup

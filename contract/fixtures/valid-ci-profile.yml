@@ -1,0 +1,17 @@
+description: valid-ci-profile.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [Pair review, Conventional PR title]
+  health:
+    required_checks: [check]
+  ci:
+    profile: main-gated
+  control_issue: 1
+snapshot:
+  requiredChecks: [Pair review, Conventional PR title]
+  issues:
+    - number: 1
+      title: Control
+expect: []

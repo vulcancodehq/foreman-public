@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:foreman:contract:2:foreman-block",
+  "title": "Issue foreman block (the YAML fence under `## Foreman`)",
+  "type": "object",
+  "$defs": {
+    "check_reference": {
+      "description": "Named check in a reviewed repository recipe directory: <recipe-dir>#<check-id>.",
+      "type": "string",
+      "pattern": "^(?:(?!\\.{1,2}/)[^\\s/#\\\\]+/)*(?!\\.{1,2}#)[^\\s/#\\\\]+#[a-z0-9]+(?:-[a-z0-9]+)*$"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "not_before": {
+      "description": "Declared date gate: foreman does not launch before this date.",
+      "type": "string",
+      "format": "date"
+    },
+    "deadline": {
+      "description": "Declared deadline: raises the item in ordering.",
+      "type": "string",
+      "format": "date"
+    },
+    "lane": {
+      "description": "Lane spec, written by foreman's just-in-time refinement against current main.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "refreshed_at", "touches"],
+      "properties": {
+        "base": {
+          "description": "Default-branch commit the spec was computed against.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "refreshed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "spec_hash": {
+          "description": "SHA-256 of the canonical issue specification written by refine --apply.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "touches": {
+          "description": "Files edited, and `path#symbol` for exported symbols whose signature or behaviour changes. Empty when the lane edits no file.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "reads": {
+          "description": "Files and `path#symbol` the change depends on but does not edit.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "resources": {
+          "description": "Names of serial_resources from .github/foreman.yml this change holds.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "run_surface": {
+          "description": "`none` or a named recipe check; legacy free text is deprecated and lint warns.",
+          "anyOf": [
+            {
+              "const": "none"
+            },
+            {
+              "$ref": "#/$defs/check_reference"
+            },
+            {
+              "description": "Deprecated legacy free text; accepted under contract 2.",
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        },
+        "performance": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "workload",
+              "input_class",
+              "purpose",
+              "baseline",
+              "environment",
+              "pre_arm"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "workload": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "input_class": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "purpose": {
+                "enum": ["regression", "guard"]
+              },
+              "supports": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "baseline": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["value", "bound", "environment", "at", "source"],
+                "properties": {
+                  "value": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "bound": {
+                    "enum": ["exact", "at-least"]
+                  },
+                  "environment": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "source": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "budget": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "improvement": {
+                "type": "number",
+                "exclusiveMinimum": 1
+              },
+              "environment": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pre_arm": {
+                "enum": ["measured", "staged"]
+              },
+              "staged": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "grant": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "confirm": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [],
+                "properties": {
+                  "activation": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "source": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "window_days": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "owner": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "on_fail": {
+                    "enum": ["fix-forward", "revert"]
+                  },
+                  "gates": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "design": {
+      "description": "Design issue for a product issue. Optional in contract version 2.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["for"],
+      "properties": {
+        "for": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

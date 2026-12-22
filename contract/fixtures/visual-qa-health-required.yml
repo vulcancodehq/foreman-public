@@ -1,0 +1,22 @@
+description: Visual QA contexts are PR-only for enrolled repositories.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  health:
+    required_checks: [Visual QA, Visual QA classification]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa
+    ui_paths: []
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios: []
+    recipes: {}
+expect:
+  - rule: health-check-pr-only
+    subject: repo

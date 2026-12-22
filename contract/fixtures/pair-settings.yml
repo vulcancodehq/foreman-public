@@ -1,0 +1,24 @@
+description: Pair merge conflicts are errors and retired role keys are warnings
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    method: squash
+    auto: true
+    required_checks: [check, Pair review]
+  pair:
+    auto_merge: off
+    post_as: self
+    implementer_effort: medium
+    reviewer_model: sonnet
+    evidence_repeat: once-per-pr
+  control_issue: 1
+snapshot:
+  requiredChecks: [check, Pair review]
+  issues:
+    - number: 1
+expect:
+  - { rule: pair-setting-conflict, subject: repo }
+  - { rule: pair-setting-conflict, subject: repo }
+  - { rule: pair-role-key-ignored, subject: repo }
+  - { rule: pair-role-key-ignored, subject: repo }

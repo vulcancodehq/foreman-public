@@ -1,0 +1,17 @@
+{
+  "name": "pair",
+  "description": "Issue implementation and independent PR review workflows for Codex.",
+  "author": {
+    "name": "Vulcancode"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Pair",
+    "shortDescription": "Implement issues and request separate PR reviews.",
+    "longDescription": "Local reviewer configuration and isolated PR reviews. Issue implementation and GitHub posting arrive in later issues.",
+    "developerName": "Vulcancode",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": ["Show pair status."]
+  }
+}

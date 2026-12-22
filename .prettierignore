@@ -1,0 +1,6 @@
+CHANGELOG.md
+pnpm-lock.yaml
+packages/workflow/skills/develop-product/stages/
+packages/workflow/docs/contracts/examples/*/specification.md
+
+.ci/package-lock.json

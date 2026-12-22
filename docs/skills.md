@@ -1,0 +1,81 @@
+# Skills and coordinator sessions
+
+Start an interactive session from the target checkout and invoke the skill:
+
+```text
+/foreman-coordinator   # Claude Code or Antigravity
+$foreman-coordinator   # Codex
+/foreman-coordinator --afk   # explicitly require routine readiness
+/foreman-coordinator --interactive   # ask about uncovered calls
+/foreman-coordinator --under 17   # one epic
+/foreman-coordinator --checkout /path/to/target   # explicit checkout
+```
+
+The session infers the repository from the checkout's GitHub origin and uses the main worktree when started inside a linked worktree. Use `--repo owner/repo` or `--checkout /path/to/target` to override either value. The legacy `owner/repo /path/to/target` form still works. The session reads its startup digest via `foreman bootstrap <repo> --startup --json`, subscribes to `foreman events`, and supervises lanes until you end it. Goal selectors (`--type`, `--priority`, `--label`, `--milestone`, `--issue`, `--under`, or `--goal`; see [Goal selectors](commands.md#goal-selectors)) narrow bootstrap, plan, refine, reconcile, handover, launch, and resume; watch events, status alerts, approval disarms, main CI failures, verification, rearming, and rulings remain repository-wide. Give rulings in the session; the coordinator records them in the relevant issue. Install workflow skills via `node <release>/install.mjs link-skills` and run `foreman skills install` for host-specific Foreman skills. Antigravity reads `~/.gemini/config/skills/`, Codex reads `~/.agents/skills/`, and Claude Code reads `~/.claude/skills/`; see [setup step 3](setup.md#3-link-the-coordinator-skill). All Foreman skills require deliberate invocation by name or entry handoff: Claude frontmatter disables model invocation, and Codex metadata disables implicit invocation.
+
+The coordinator loads a short core at startup and reads the named event and playbook references on demand from its installed skill directory.
+
+Availability defaults to AFK. Explicit `--interactive` or `--afk` wins over the optional `availability` key (`afk` or `interactive`) in founder-local `coordinator.json`, which wins over the default. Context reports the mode and its source. Compaction recovery reloads availability from context; set `"availability": "interactive"` to persist interactive mode across compaction.
+
+In an attached Antigravity session, invoke `/foreman` directly. Both interactive and AFK supervision use [events --wait-batch](commands.md#foreman-events). The turn ends with a single background reader pending. A burst or a 30-minute idle heartbeat wakes the session. An immediate replay is handled in the same turn. The coordinator advances the cursor only for processed events, reconciles, follows the wake playbooks and re-arms while the goal remains active.
+
+On a supported Codex host, AFK however selected keeps the coordinator's turn active until its scoped goal completes, you stop it, or it reports a real blocker. It reads the startup digest, streams live push events via `foreman events`, and reconciles fresh state on event batches and reconnects. A Codex host that cannot keep this loop active refuses unattended AFK supervision before authority readiness, event streaming, launch or launch-capable recovery.
+
+Delegation uses the same founder-issued [authority grants](commands.md#foreman-authority) in interactive and AFK sessions. A covered call proceeds without asking; `--afk` sets availability only and never turns silence into authorization. During an active session, uncovered calls ask interactively or are parked with `needs: decision` under AFK.
+
+Initial AFK startup checks routine readiness in `foreman bootstrap <repo> --startup --json` with the intended goal selectors. When AFK comes from the default, a readiness gap is reported once in the start summary and supervision continues, parking uncovered calls. Explicit `--afk` or configured `afk` ends startup at a readiness gap before watch, launch or launch-capable recovery. The profile contains `implementation-choice`, `scope-amendment` and `recovery-followup`. Existing covering grants need no new approval. Missing or unusable coverage includes specific setup guidance. A foreground conversation can resume after the founder reviews and confirms setup in their terminal, while an explicitly AFK headless invocation presents the same commands and ends. The coordinator never issues grants or confirms them on the founder's behalf. See [initial AFK setup](setup.md#13-delegated-authority).
+
+`status` and `handover` show the founder queues: decision questions include their owner and missing evidence or authority; answer in session or use `decide --founder`, while coordinator/investigation questions can use a covering grant. Human actions list unchecked Done-when items; do the work and close the issue, or reclassify executable repository work through a session ruling or an `issue-reclassification` grant. Approvals remain founder-only.
+
+For migration from AFK-only policy, see [delegated authority](setup.md#13-delegated-authority).
+
+To file an Epic with leaves from work already groomed in the session, invoke:
+
+```text
+/foreman-file   # Claude Code or Antigravity
+$foreman-file   # Codex
+/foreman file the epic
+$foreman file the issues
+```
+
+The `file` route requires a matching checkout and valid managed Foreman config. It previews one Epic and at least two native sub-issues, uses `issue-write` dry runs before every App write, creates leaves in dependency order and adds named blocked-by relations. Agent leaves state production-cost bounds and declared gates, failure and unknown-state semantics, and combined behaviour with interacting siblings; untriggered categories are explained in Choices made. Production measurements and post-deploy checks go to one `needs: human` verification leaf after checking their premises against current code, docs and tracker evidence.
+
+When new UI states need synthetic data from new schema or endpoints, a separate seed leaf follows the backend or schema leaves and natively blocks the UI implementation leaves. Any post-UI Visual QA scenario certification stays in its own leaf. Backticked repository paths on UI drafts let lint match the declared Visual QA policy.
+
+The workflow lints the batch. It reports completion after repairing each `lane-production-step`, `epic-verification-missing`, `sibling-leaves-unlinked` or `synthetic-seed-unordered` warning that names the new Epic or its leaves, or obtaining the founder's explicit acceptance of each remaining finding in the session. Accepted findings are listed separately from remaining ones; stopping with open findings leaves the batch unfinished. A partial failure stops with created and remaining items. The same authority and confirmation rules as single-issue filing apply. A single resulting issue selects `issue`, including “file an issue about X”; explicit `/foreman-issue` and `$foreman-issue` always keep the single-issue path. Product shaping stays with `product` and `publish`.
+
+To file a single issue from the conversation, invoke:
+
+```text
+/foreman-issue   # Claude Code or Antigravity
+$foreman-issue   # Codex
+```
+
+The issue skill drafts from the conversation, checks for duplicates, shows the complete issue and dry-runs `issue-write --create`. A direct filing request or valid scoped `issue-intake` grant authorizes that payload without redundant confirmation; unresolved choices and likely duplicates still ask. Managed issues are linted. An accessible repository without Foreman config receives an ordinary unmanaged issue using only existing fields, with no setup side effects. It accepts `--repo` and `--checkout` overrides; a named `--repo` can be used without a local checkout. An explicit checkout mismatch stops. The skill never refines or launches.
+
+For a technical how/why, behaviour or critical-risk question, invoke `/foreman-investigate` (Claude Code or Antigravity) or `$foreman-investigate` (Codex), with optional `--repo`, `--checkout`, `--issue`, `--question` and `--commit`. It grounds answers in pinned source and history, tests at most two critical assumptions through bounded diagnostics or cites existing verification evidence, and separates facts from product choices and unavailable capabilities. It returns evidence without GitHub writes or file edits; new findings go through existing issue intake. Diagnostics never count as post-merge acceptance.
+
+Use the unified entry for a request in any host:
+
+```text
+/foreman coordinate --issue 345
+/foreman show current status
+/foreman file an issue for this defect
+$foreman plan a product release
+$foreman review PR 123
+/foreman audit comments in src at HEAD
+$foreman why does watch re-arm without --fresh?
+/foreman check the verify-notes recipe for drift
+$foreman review this finished pilot for lessons
+/foreman redesign the interface for issue #345
+```
+
+The entry resolves context and confirms a leading explicit route ID such as `coordinate` with `foreman routes --host <host> --route <id> --json`. Requests without an explicit route ID list routes with `foreman routes --host <host> --json` before selecting and confirming one. The entry reads the guidance that applies to the selected outcome and loads one workflow.
+
+Issue filing can hand off a founder-named repository without a checkout using `/foreman --repo owner/repo file an issue for this defect`. Unmanaged intake needs `/foreman-setup` and normal contract checks before Foreman can plan or launch it. An empty `/foreman` or `$foreman` asks for an outcome. Direct specialist commands remain available. Ambiguous requests ask before routing. Unavailable workflows report their installation fix. Publication requires an explicit request and its workflow's separate authorization.
+
+For coordinate, a plain language request whose scope and availability translate completely into flags hands off directly without a founder question, and the entry reports the exact forwarded arguments. Several named issues become one `--issue N` each. Unconsumed text after translation, or explicit selectors with remaining text, requires one confirmation showing the exact arguments and stating that the text will not be forwarded. A request with no recognisable scope asks for scope before any handoff and invents no selector. AFK remains availability only.
+
+Quality routing progressively loads [entry guidance](../skills/foreman/references/quality-routes.md). Audit and investigation return read-only plans or evidence; verification audits can run isolated local apps and keep evidence outside the checkout. Lessons returns a tested improvement report and files only when your own request asks to file and its filing gates pass. The entry never adds repository filing authority to lessons. Creating or repairing a recipe needs an authorizing issue and the normal coordinator path, including explicit `create-verification-recipe` spellings. The entry checks that outcome before confirmation: verify uses only existing-recipe audit/report steps and returns proposed repairs without tracked edits.
+
+“Audit comments and fix them” first returns an audit plan. In a later message, select the atomic items to file, for example `/foreman file item 2 from that plan, preserving my goal --under 5`. The entry hands one selected item at a time to issue intake with the pinned SHA, caller goal and every retained or uncertain comment's `Retain: path:line text`. Name an existing issue to use `coordinate --issue N` instead. Implementation follows refinement, an isolated lane and Pair review.

@@ -1,0 +1,11 @@
+description: >
+  Version 1 rejects with the migration guidance even when its old implementer shape is valid.
+config: |
+  contract: 1
+  areas: [app]
+  implementer: { harness: codex, skill: pair:implement }
+  merge:
+    required_checks: [check]
+  control_issue: 1
+expect:
+  - { rule: config-invalid, subject: repo }

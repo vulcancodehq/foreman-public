@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pair:qa-status:1",
+  "title": "Pinned Pair code and QA status version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "repo",
+    "pr",
+    "head_sha",
+    "decided",
+    "roles",
+    "outstanding"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "decided": {
+      "type": "boolean"
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "qa"],
+      "properties": {
+        "code": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "required",
+            "state",
+            "verdict",
+            "round",
+            "head_sha",
+            "findings",
+            "lacks",
+            "next"
+          ],
+          "properties": {
+            "required": {
+              "type": "boolean"
+            },
+            "state": {
+              "$ref": "#/$defs/role_state"
+            },
+            "verdict": {
+              "type": ["string", "null"]
+            },
+            "round": {
+              "type": ["integer", "null"],
+              "minimum": 1
+            },
+            "head_sha": {
+              "type": ["string", "null"],
+              "pattern": "^[a-f0-9]{40}$"
+            },
+            "findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "severity", "body"],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "severity": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "lacks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/lack"
+              }
+            },
+            "next": {
+              "enum": [
+                null,
+                "stop",
+                "re_review",
+                "respond",
+                "hand_back",
+                "ask_user"
+              ]
+            }
+          }
+        },
+        "qa": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "required",
+            "state",
+            "verdict",
+            "round",
+            "head_sha",
+            "findings",
+            "lacks",
+            "gate",
+            "acceptance_only"
+          ],
+          "properties": {
+            "required": {
+              "type": "boolean"
+            },
+            "state": {
+              "$ref": "#/$defs/role_state"
+            },
+            "verdict": {
+              "type": ["string", "null"]
+            },
+            "round": {
+              "type": ["integer", "null"],
+              "minimum": 1
+            },
+            "head_sha": {
+              "type": ["string", "null"],
+              "pattern": "^[a-f0-9]{40}$"
+            },
+            "findings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "severity", "body"],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "severity": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "regions": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["reference", "actual"],
+                    "properties": {
+                      "reference": {
+                        "$ref": "#/$defs/region"
+                      },
+                      "actual": {
+                        "$ref": "#/$defs/region"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "lacks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/lack"
+              }
+            },
+            "acceptance_only": {
+              "type": "boolean"
+            },
+            "gate": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["conclusion", "reasons", "head_sha"],
+              "properties": {
+                "conclusion": {
+                  "enum": [
+                    "success",
+                    "failure",
+                    "in_progress",
+                    "action_required"
+                  ]
+                },
+                "reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "head_sha": {
+                  "type": ["string", "null"],
+                  "pattern": "^[a-f0-9]{40}$"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "outstanding": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "lacks"],
+        "properties": {
+          "role": {
+            "enum": ["code", "qa"]
+          },
+          "lacks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/lack"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "lack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "head_sha"],
+      "properties": {
+        "reason": {
+          "enum": [
+            "code_review",
+            "reviewer_approval",
+            "qa_review",
+            "qa_receipt",
+            "visual_classification",
+            "qa_delegation",
+            "qa_ping",
+            "check_runs_unreadable"
+          ]
+        },
+        "head_sha": {
+          "type": ["string", "null"],
+          "pattern": "^[a-f0-9]{40}$"
+        }
+      }
+    },
+    "region": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "role_state": {
+      "enum": [
+        "approved",
+        "changes_requested",
+        "pending",
+        "stale",
+        "missing",
+        "not_required"
+      ]
+    }
+  }
+}

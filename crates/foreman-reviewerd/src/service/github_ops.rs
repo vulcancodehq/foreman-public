@@ -1,0 +1,616 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use foreman_git::RepoSlug;
+use foreman_github::{GitHubError, PaginatedGetRequest, RequestOptions};
+use foreman_protocol::RpcError;
+use secrecy::SecretString;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{JobFailure, ReviewerService};
+use crate::comparison::{
+    ComparisonOutcome, JobComparisonAnchor, PerformanceCheckRun, PrComparisonSnapshot, StaleReason,
+    confirm_comparison,
+};
+use crate::rpc::{
+    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_SCOPE_MISMATCH,
+    ERR_TIMEOUT, ERR_WORKSPACE_ERROR,
+};
+use crate::store::{
+    DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, FindingCategory, JobState, ReviewFinding,
+    ReviewVerdict,
+};
+
+const PAIR_REVIEW_CHECK: &str = "Pair review";
+const CHECK_FINALIZE_WAIT: Duration = Duration::from_secs(2);
+const MAX_CHECK_RUN_PAGES: usize = 5;
+const MAX_FINAL_PR_READS: usize = 4;
+pub(crate) const MAX_GITHUB_TEXT_BYTES: usize = 65_000;
+pub(crate) const MAX_TITLE_BYTES: usize = 300;
+
+impl ReviewerService {
+    pub(super) async fn confirm_current_comparison(
+        &self,
+        token: &SecretString,
+        (slug, pr): (&RepoSlug, u64),
+        (mirror_path, anchor): (&Path, &JobComparisonAnchor),
+    ) -> Result<PrComparisonSnapshot, JobFailure> {
+        let current = self.fetch_final_pr(token, slug, pr, anchor).await?;
+        let compared = self
+            .compare_commits(mirror_path.to_owned(), anchor.clone(), current.clone())
+            .await?;
+        match compared {
+            ComparisonOutcome::Stale(reason) => {
+                Err(JobFailure::stale(format_stale_reason(pr, &reason)))
+            }
+            ComparisonOutcome::Valid { .. } => Ok(current),
+        }
+    }
+
+    pub(super) async fn compare_commits(
+        &self,
+        mirror_path: PathBuf,
+        anchor: JobComparisonAnchor,
+        current: PrComparisonSnapshot,
+    ) -> Result<ComparisonOutcome, JobFailure> {
+        let oracle = self.oracle.clone();
+        tokio::task::spawn_blocking(move || {
+            confirm_comparison(&oracle, &mirror_path, &anchor, &current)
+        })
+        .await
+        .map_err(|e| JobFailure::failed(ERR_INTERNAL, e.to_string()))?
+        .map_err(|e| JobFailure::failed(ERR_WORKSPACE_ERROR, e.to_string()))
+    }
+
+    async fn fetch_final_pr(
+        &self,
+        token: &SecretString,
+        slug: &RepoSlug,
+        pr: u64,
+        anchor: &JobComparisonAnchor,
+    ) -> Result<PrComparisonSnapshot, JobFailure> {
+        let repo = slug.canonical();
+        let mut available = anchor.base_sha.clone();
+        for _ in 0..MAX_FINAL_PR_READS {
+            let current = self.fetch_pr_comparison(token, repo.as_str(), pr).await?;
+            ensure_pr_matches(&current, &anchor.head_sha, &anchor.base_ref_name)?;
+            if current.base_sha.eq_ignore_ascii_case(&available) {
+                return Ok(current);
+            }
+            self.workspaces
+                .ensure_commit_in_mirror(slug, pr, &current.base_sha, Some(token))
+                .await
+                .map_err(|e| JobFailure::failed(ERR_WORKSPACE_ERROR, e.to_string()))?;
+            available = current.base_sha;
+        }
+        Err(JobFailure::stale(format!("PR #{pr} base keeps moving")))
+    }
+
+    pub(super) async fn fetch_pr_comparison(
+        &self,
+        token: &SecretString,
+        repo: &str,
+        pr: u64,
+    ) -> Result<PrComparisonSnapshot, JobFailure> {
+        Ok(self.fetch_pull(token, repo, pr).await?.0)
+    }
+
+    pub(super) async fn fetch_pull(
+        &self,
+        token: &SecretString,
+        repo: &str,
+        pr: u64,
+    ) -> Result<(PrComparisonSnapshot, Vec<String>), JobFailure> {
+        #[derive(Deserialize)]
+        struct RefObj {
+            sha: String,
+            #[serde(rename = "ref")]
+            ref_name: String,
+        }
+        #[derive(Deserialize)]
+        struct Label {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct PullObj {
+            head: RefObj,
+            base: RefObj,
+            #[serde(default)]
+            labels: Vec<Label>,
+        }
+        let pull: PullObj = self
+            .github
+            .get(
+                token,
+                &format!("/repos/{repo}/pulls/{pr}"),
+                RequestOptions::default(),
+            )
+            .await
+            .map_err(|e| JobFailure::failed(ERR_GITHUB_ERROR, e.to_string()))?;
+        let snapshot = PrComparisonSnapshot {
+            repo: repo.to_owned(),
+            pr_number: pr,
+            head_sha: pull.head.sha.to_ascii_lowercase(),
+            base_sha: pull.base.sha.to_ascii_lowercase(),
+            base_ref_name: pull.base.ref_name,
+        };
+        Ok((snapshot, pull.labels.into_iter().map(|l| l.name).collect()))
+    }
+
+    pub(super) async fn fetch_head_performance_check_runs(
+        &self,
+        repo: &str,
+        head_sha: &str,
+    ) -> Result<Vec<PerformanceCheckRun>, RpcError> {
+        #[derive(Deserialize)]
+        struct GhApp {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct GhOut {
+            summary: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GhRun {
+            id: u64,
+            name: String,
+            head_sha: String,
+            status: String,
+            conclusion: Option<String>,
+            app: Option<GhApp>,
+            output: Option<GhOut>,
+        }
+        #[derive(Deserialize)]
+        struct GhRuns {
+            check_runs: Vec<GhRun>,
+        }
+        let tok = self
+            .broker
+            .reviewer_token(repo)
+            .await
+            .map_err(|e| RpcError::new(ERR_BROKER_ERROR, e.to_string()))?;
+
+        let path = format!(
+            "/repos/{repo}/commits/{head_sha}/check-runs?check_name=Performance%20evidence&filter=latest"
+        );
+        let (runs, truncated) = self
+            .github
+            .get_paginated_envelope::<GhRuns, GhRun, _>(
+                &tok.token,
+                PaginatedGetRequest {
+                    base_path: &path,
+                    per_page: 100,
+                    max_pages: MAX_CHECK_RUN_PAGES,
+                    options: RequestOptions::default(),
+                },
+                |resp| resp.check_runs,
+            )
+            .await
+            .map_err(|e| RpcError::new(ERR_GITHUB_ERROR, e.to_string()))?;
+        if truncated {
+            return Err(RpcError::new(
+                ERR_GITHUB_ERROR,
+                format!("performance check-runs pagination exceeded {MAX_CHECK_RUN_PAGES} pages"),
+            ));
+        }
+        Ok(runs
+            .into_iter()
+            .map(|r| PerformanceCheckRun {
+                id: r.id,
+                name: r.name,
+                head_sha: r.head_sha,
+                status: r.status,
+                conclusion: r.conclusion,
+                app_id: r.app.map(|a| a.id),
+                summary: r.output.and_then(|o| o.summary),
+            })
+            .collect())
+    }
+
+    pub(super) async fn fetch_commentable_lines(
+        &self,
+        token: &SecretString,
+        repo: &str,
+        anchor: &JobComparisonAnchor,
+    ) -> HashMap<String, HashSet<u32>> {
+        #[derive(Deserialize)]
+        struct ChangedFile {
+            filename: String,
+            patch: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Comparison {
+            files: Vec<ChangedFile>,
+        }
+        let compared = self
+            .github
+            .get::<Comparison>(
+                token,
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    anchor.merge_base_sha, anchor.head_sha
+                ),
+                RequestOptions::default(),
+            )
+            .await;
+        let files = match compared {
+            Ok(comparison) => comparison.files,
+            Err(error) => {
+                tracing::warn!(%repo, %error, "no diff lines for inline comments");
+                return HashMap::new();
+            }
+        };
+        files
+            .into_iter()
+            .map(|f| {
+                (
+                    f.filename,
+                    patch_new_lines(f.patch.as_deref().unwrap_or("")),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) async fn post_review(
+        &self,
+        token: &SecretString,
+        (repo, pr): (&str, u64),
+        head_sha: &str,
+        (verdict, body, comments): (ReviewVerdict, &str, &[Value]),
+    ) -> Result<Option<String>, GitHubError> {
+        let rev: Value = self
+            .github
+            .post(
+                token,
+                &format!("/repos/{repo}/pulls/{pr}/reviews"),
+                &json!({ "commit_id": head_sha, "body": body, "event": verdict.github_review_event(), "comments": comments }),
+                RequestOptions::default(),
+            )
+            .await?;
+        Ok(rev
+            .get("html_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned))
+    }
+
+    pub(super) async fn start_check(
+        &self,
+        token: &SecretString,
+        (repo, head_sha): (&str, &str),
+        job_id: &str,
+        output: (&str, &str),
+    ) -> Result<u64, GitHubError> {
+        #[derive(Deserialize)]
+        struct CheckRun {
+            id: u64,
+        }
+        let check: CheckRun = self
+            .github
+            .post(
+                token,
+                &format!("/repos/{repo}/check-runs"),
+                &json!({
+                    "name": PAIR_REVIEW_CHECK,
+                    "head_sha": head_sha,
+                    "external_id": job_id,
+                    "status": "in_progress",
+                    "output": check_output(output),
+                }),
+                RequestOptions::default(),
+            )
+            .await?;
+        Ok(check.id)
+    }
+
+    pub(super) async fn update_check(
+        &self,
+        token: &SecretString,
+        (repo, check_run_id): (&str, u64),
+        output: (&str, &str),
+        conclusion: &str,
+    ) -> Result<(), GitHubError> {
+        self.github
+            .patch(
+                token,
+                &format!("/repos/{repo}/check-runs/{check_run_id}"),
+                &json!({
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "output": check_output(output),
+                }),
+                RequestOptions::default(),
+            )
+            .await
+            .map(|_: Value| ())
+    }
+
+    pub(super) async fn finalize_incomplete_check(
+        &self,
+        (repo, check_run_id): (&str, u64),
+        (job_id, round): (&str, u32),
+        state: JobState,
+        (code, message): (&'static str, &str),
+    ) {
+        let (conclusion, details) = match state {
+            JobState::Failed => ("failure", failed_check_details(code)),
+            JobState::Stale | JobState::Cancelled => ("cancelled", message),
+            _ => return,
+        };
+        let title = format!("{PAIR_REVIEW_CHECK} round {round}: {}", state.as_str());
+        let summary = format!("{code}: {details}");
+        let result = tokio::time::timeout(CHECK_FINALIZE_WAIT, async {
+            let token = self
+                .broker
+                .reviewer_token(repo)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.update_check(
+                &token.token,
+                (repo, check_run_id),
+                (&title, &summary),
+                conclusion,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(error) = result {
+            tracing::warn!(%repo, %job_id, check_run_id, %error, "could not finalize the Pair review check");
+        }
+    }
+
+    pub(super) async fn post_check(
+        &self,
+        token: &SecretString,
+        (repo, head_sha): (&str, &str),
+        output: (&str, &str),
+        verdict: ReviewVerdict,
+    ) -> Result<Option<u64>, GitHubError> {
+        let check: Value = self
+            .github
+            .post(
+                token,
+                &format!("/repos/{repo}/check-runs"),
+                &json!({
+                    "name": PAIR_REVIEW_CHECK,
+                    "head_sha": head_sha,
+                    "status": "completed",
+                    "conclusion": verdict.github_check_conclusion(),
+                    "output": check_output(output),
+                }),
+                RequestOptions::default(),
+            )
+            .await?;
+        Ok(check.get("id").and_then(Value::as_u64))
+    }
+}
+
+fn failed_check_details(code: &str) -> &'static str {
+    match code {
+        DAEMON_RESTARTED => DAEMON_RESTARTED_MESSAGE,
+        ERR_BACKEND_ERROR => "The review backend failed.",
+        ERR_BROKER_ERROR => "The reviewer could not retrieve a required token or credential.",
+        ERR_GITHUB_ERROR => "A GitHub request failed during the review.",
+        ERR_SCOPE_MISMATCH => "The selected review scope no longer applies.",
+        ERR_TIMEOUT => "The review backend timed out.",
+        ERR_WORKSPACE_ERROR => "A review workspace operation failed.",
+        _ => "The reviewer could not finish the job.",
+    }
+}
+
+fn check_output((title, summary): (&str, &str)) -> Value {
+    json!({
+        "title": clip(title, MAX_TITLE_BYTES),
+        "summary": clip(summary, MAX_GITHUB_TEXT_BYTES),
+    })
+}
+
+pub(crate) fn was_refused(error: &GitHubError) -> bool {
+    match error.root_cause() {
+        GitHubError::Api { status, .. } => {
+            (400..500).contains(status) && !matches!(status, 408 | 499)
+        }
+        GitHubError::Unauthorized { .. }
+        | GitHubError::NotFound { .. }
+        | GitHubError::InvalidConfig(_)
+        | GitHubError::InvalidUrl(_)
+        | GitHubError::RateLimited { .. }
+        | GitHubError::SecondaryRateLimited { .. }
+        | GitHubError::HeadOidMismatch { .. }
+        | GitHubError::Jwt(_) => true,
+        GitHubError::Transport(_)
+        | GitHubError::Json(_)
+        | GitHubError::GraphQl { .. }
+        | GitHubError::GraphQlEmptyData
+        | GitHubError::InvalidTokenResponse(_)
+        | GitHubError::InvalidAppResponse(_)
+        | GitHubError::Shared(_) => false,
+    }
+}
+
+pub(crate) fn clip(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+fn patch_new_lines(patch: &str) -> HashSet<u32> {
+    let mut lines = HashSet::new();
+    let mut next = None;
+    for row in patch.lines() {
+        if let Some(header) = row.strip_prefix("@@ ") {
+            next = header
+                .split_once('+')
+                .and_then(|(_, new)| new.split([',', ' ']).next())
+                .and_then(|start| start.parse::<u32>().ok());
+        } else if let Some(line) = next.as_mut()
+            && row.starts_with(['+', ' '])
+        {
+            lines.insert(*line);
+            *line += 1;
+        }
+    }
+    lines
+}
+
+/// A finding listed in the review body: one line that is never cut, and its text.
+pub(super) struct BodyEntry {
+    head: String,
+    detail: String,
+}
+
+impl BodyEntry {
+    fn new(head: String, detail: &str) -> Self {
+        Self {
+            head,
+            detail: detail.replace('\n', "\n  "),
+        }
+    }
+}
+
+pub(super) fn review_body(
+    heading: &str,
+    summary: &str,
+    entries: &[BodyEntry],
+    footer: &str,
+) -> String {
+    let render = |summary_max: usize, detail_max: usize, shown: usize| {
+        let mut body = format!("{heading}\n\n{}", clip(summary, summary_max));
+        if shown > 0 {
+            body.push_str("\n\n### Findings without an inline diff location");
+        }
+        for entry in &entries[..shown] {
+            body.push_str("\n\n");
+            body.push_str(&entry.head);
+            if detail_max > 0 {
+                body.push_str("\n\n  ");
+                body.push_str(clip(&entry.detail, detail_max));
+            }
+        }
+        if shown < entries.len() {
+            let dropped = entries.len() - shown;
+            body.push_str(&format!("\n\n{dropped} more findings did not fit."));
+        }
+        body + "\n\n" + footer
+    };
+    for (summary_max, detail_max) in [(usize::MAX, usize::MAX), (30_000, 4_000), (30_000, 400)] {
+        let body = render(summary_max, detail_max, entries.len());
+        if body.len() <= MAX_GITHUB_TEXT_BYTES {
+            return body;
+        }
+    }
+    let mut used = 0;
+    let shown = entries
+        .iter()
+        .take_while(|entry| {
+            used += entry.head.len() + 2;
+            used <= 45_000
+        })
+        .count();
+    render(10_000, 0, shown)
+}
+
+/// Splits findings into inline review comments and body entries. GitHub rejects the whole review
+/// when one comment is outside the diff, so anything not known to be commentable goes in the body.
+pub(super) fn place_findings(
+    findings: &[ReviewFinding],
+    commentable: &HashMap<String, HashSet<u32>>,
+) -> (Vec<Value>, Vec<BodyEntry>) {
+    let (mut comments, mut unplaced) = (Vec::new(), Vec::new());
+    for f in findings {
+        let kind = match f.category {
+            FindingCategory::Defect => "",
+            FindingCategory::Divergence => "Divergence from filed intent: ",
+        };
+        let title = format!("{kind}{}", clip(&f.title, MAX_TITLE_BYTES));
+        let again = if f.previous.is_some() {
+            ", raised again"
+        } else {
+            ""
+        };
+        let label = format!("{}{again}", f.severity.as_str());
+        match (f.path.as_deref(), f.line) {
+            (Some(path), Some(line))
+                if commentable.get(path).is_some_and(|l| l.contains(&line)) =>
+            {
+                let body = format!(
+                    "{}\n**{label}: {title}**\n\n{}",
+                    finding_marker(&f.id),
+                    f.body
+                );
+                comments.push(json!({
+                    "path": path,
+                    "line": line,
+                    "side": "RIGHT",
+                    "body": clip(&body, MAX_GITHUB_TEXT_BYTES),
+                }));
+            }
+            (path, line) => {
+                // The location precedes the title, whose own backticks could otherwise pair with it.
+                // A backtick or newline in a contributor's file name would end the code span.
+                let path = path.map(|p| clip(p, 1_000).replace(['`', '\n', '\r'], "?"));
+                let place = match (path, line) {
+                    (Some(path), Some(line)) => format!(" (`{path}:{line}`)"),
+                    (Some(path), None) => format!(" (`{path}`)"),
+                    (None, _) => String::new(),
+                };
+                unplaced.push(BodyEntry::new(
+                    format!("- **{label}**{place}: {title}"),
+                    &f.body,
+                ));
+            }
+        }
+    }
+    (comments, unplaced)
+}
+
+/// Opens a finding's inline comment, where the PR does not show it and no clipping can reach it, so
+/// that its thread can be found without a visible ID.
+pub(crate) fn finding_marker(id: &str) -> String {
+    format!("<!-- pair-finding:{id} -->")
+}
+
+pub(super) fn ensure_pr_matches(
+    pr: &PrComparisonSnapshot,
+    expected_head: &str,
+    expected_base_ref: &str,
+) -> Result<(), JobFailure> {
+    if !pr.head_sha.eq_ignore_ascii_case(expected_head) {
+        return Err(JobFailure::stale(format!(
+            "PR #{} head moved from {expected_head} to {}",
+            pr.pr_number, pr.head_sha
+        )));
+    }
+    if pr.base_ref_name != expected_base_ref {
+        return Err(JobFailure::stale(format!(
+            "PR #{} base ref changed from {expected_base_ref} to {}",
+            pr.pr_number, pr.base_ref_name
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn format_stale_reason(pr: u64, reason: &StaleReason) -> String {
+    match reason {
+        StaleReason::HeadMoved { expected, actual } => {
+            format!("PR #{pr} head moved from {expected} to {actual}")
+        }
+        StaleReason::BaseRefChanged { expected, actual } => {
+            format!("PR #{pr} base ref changed from {expected} to {actual}")
+        }
+        StaleReason::MergeBaseChanged { expected, actual } => {
+            format!("PR #{pr} merge-base changed from {expected} to {actual:?}")
+        }
+        StaleReason::ConflictingMerge { conflicting_files } => {
+            format!(
+                "PR #{pr} conflicts with base: {}",
+                conflicting_files.join(", ")
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "github_ops_tests.rs"]
+mod tests;

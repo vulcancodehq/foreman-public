@@ -1,0 +1,753 @@
+//! Pure conversion from SQLite WAL records into `foreman-contract` [`Snapshot`],
+//! deterministic [`Plan`], and [`PrAttention`] evaluations.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use foreman_contract::config::{ForemanConfig, MergeMethod, parse_config};
+pub use foreman_contract::extract_closing_issues;
+use foreman_contract::goal::{GoalInput, resolve_goal_with_config, validate_goal};
+use foreman_contract::health::WatchCheck;
+use foreman_contract::planner::state::{DerivedState, lane_spec, next_date_gate};
+use foreman_contract::planner::{AttemptBudget, Plan, PlanInputs, PlanLoad, plan_with_config};
+use foreman_contract::pr_attention::{
+    AttentionInput, LaneView, PrAttention, WatchPull, evaluate_pr_attention, next_attention_change,
+};
+use foreman_contract::schema::is_valid_calendar_date;
+use foreman_contract::snapshot::{
+    BaseComparison, BlockerRef, ComparisonStatus, GoalIssue, Issue, IssueMilestone, IssueRef,
+    IssueState, MainCommit, Milestone, PullRequest, RepoSettings, Snapshot, SnapshotCheck,
+};
+use foreman_contract::vocab::{ISSUE_TYPES, SNAPSHOT_FORMAT_VERSION, vocabulary};
+use foreman_protocol::{IssueRelationKind, LaneState, MergeableLocal};
+pub use foreman_store::normalize_check_state;
+use foreman_store::{IssueRecord, IssueRelation, LaneRecord, PullRecord, RepoRecord};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::error::{ForemandError, ForemandResult};
+use crate::harness::had_no_login;
+use crate::scheduler::is_coding_lane_state;
+use crate::sidecar::PrAttentionTimestamp;
+
+/// Per-repository native GitHub issue relation hydration completeness (defaults to `false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RelationCompleteness {
+    pub sub_issues_complete: bool,
+    pub blocked_by_complete: bool,
+}
+
+impl RelationCompleteness {
+    pub const fn complete() -> Self {
+        Self {
+            sub_issues_complete: true,
+            blocked_by_complete: true,
+        }
+    }
+
+    pub const fn is_fully_complete(self) -> bool {
+        self.sub_issues_complete && self.blocked_by_complete
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReviewDispositionSummary {
+    pub has_active_changes_requested: bool,
+    pub latest_changes_requested_at: Option<i64>,
+    pub changes_requested_rounds: u64,
+}
+
+struct ReviewDisposition {
+    changes_requested: bool,
+    submitted_at: Option<i64>,
+    order: usize,
+}
+
+/// Evaluates active review disposition per reviewer from `pulls.reviews_json`, ignoring
+/// `"commented"` and `"pending"` entries and respecting `submitted_at` ordering.
+pub fn summarize_reviews(reviews_json: &str) -> ReviewDispositionSummary {
+    let entries: Vec<StoredReview> = if reviews_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str(reviews_json) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(error = %err, "failed to deserialize pulls.reviews_json");
+                Vec::new()
+            }
+        }
+    };
+    let mut rounds = 0u64;
+    let mut latest: HashMap<String, ReviewDisposition> = HashMap::new();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let state = entry.state.trim().to_ascii_lowercase();
+        let changes_requested = state == "changes_requested";
+        rounds = rounds.saturating_add(u64::from(changes_requested));
+        if matches!(state.as_str(), "commented" | "pending") {
+            continue;
+        }
+        let key = match (
+            entry
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            entry.id,
+        ) {
+            (Some(a), _) => format!("author:{}", a.to_ascii_lowercase()),
+            (None, Some(id)) => format!("id:{id}"),
+            (None, None) => format!("anon:{idx}"),
+        };
+        if latest.get(&key).is_none_or(|previous| {
+            (entry.submitted_at, idx) >= (previous.submitted_at, previous.order)
+        }) {
+            latest.insert(
+                key,
+                ReviewDisposition {
+                    changes_requested,
+                    submitted_at: entry.submitted_at,
+                    order: idx,
+                },
+            );
+        }
+    }
+
+    let active = latest
+        .values()
+        .filter(|review| review.changes_requested)
+        .max_by_key(|review| review.submitted_at);
+    ReviewDispositionSummary {
+        has_active_changes_requested: active.is_some(),
+        latest_changes_requested_at: active.and_then(|review| review.submitted_at),
+        changes_requested_rounds: rounds,
+    }
+}
+
+/// Returns deduplicated check names in `checks_json` whose normalized state indicates failure.
+pub fn extract_failed_check_names(checks_json: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for c in parse_snapshot_checks(checks_json) {
+        let failed = matches!(
+            c.state.as_str(),
+            "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "ERROR" | "CANCELLED"
+        );
+        if failed && seen.insert(c.name.clone()) {
+            out.push(c.name);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct ComputedRepoPlan {
+    pub plan: Plan,
+    pub has_invalid: bool,
+    pub pr_attention: Vec<PrAttention>,
+    /// When the plan or an alert next changes with no new data.
+    pub next_timed_change: Option<DateTime<Utc>>,
+    /// An issue's lane base has no comparison, so a stale issue may count as ready.
+    pub freshness_unavailable: bool,
+    pub relation_completeness: RelationCompleteness,
+}
+
+/// Converts persisted SQLite records into a contract-conformant [`Snapshot`].
+pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
+    let config = input
+        .repo
+        .config_yaml
+        .as_deref()
+        .and_then(|yaml| parse_config(yaml).ok());
+    build_snapshot_with_config(input, config.as_ref())
+}
+
+pub struct SnapshotInput<'a> {
+    pub repo: &'a RepoRecord,
+    pub issues: &'a [IssueRecord],
+    pub relations: &'a [IssueRelation],
+    pub pulls: &'a [PullRecord],
+    pub pr_files: &'a HashMap<u64, Vec<String>>,
+    pub base_comparisons: Option<&'a HashMap<String, BaseComparison>>,
+    pub main_commits: Option<&'a [MainCommit]>,
+    pub relation_completeness: RelationCompleteness,
+    pub now_utc: DateTime<Utc>,
+}
+
+pub(crate) fn build_snapshot_with_config(
+    input: SnapshotInput<'_>,
+    parsed_cfg: Option<&ForemanConfig>,
+) -> Snapshot {
+    let SnapshotInput {
+        repo,
+        issues,
+        relations,
+        pulls,
+        pr_files,
+        base_comparisons,
+        main_commits,
+        relation_completeness,
+        now_utc,
+    } = input;
+    let issues = build_snapshot_issues(issues, relations, relation_completeness, parsed_cfg);
+    let base_comparisons =
+        complete_base_comparisons(base_comparisons, repo.default_sha.as_deref(), &issues.open);
+
+    Snapshot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        repo: repo.repo.clone(),
+        fetched_at: now_utc.to_rfc3339(),
+        default_branch: repo.default_branch.clone(),
+        default_branch_sha: repo.default_sha.clone(),
+        main_commits: main_commits.map(ToOwned::to_owned),
+        base_comparisons,
+        visual_evidence: None,
+        settings: RepoSettings {
+            auto_merge_allowed: true,
+            merge_methods_allowed: parsed_cfg
+                .map_or_else(|| vec![MergeMethod::Squash], |c| vec![c.merge.method]),
+        },
+        required_checks: parsed_cfg
+            .map(|c| c.merge.required_checks.clone())
+            .unwrap_or_default(),
+        issue_types: ISSUE_TYPES.iter().map(|s| (*s).to_owned()).collect(),
+        labels: issues.labels,
+        milestones: issues.milestones,
+        pinned_issues: parsed_cfg
+            .and_then(|c| c.control_issue)
+            .into_iter()
+            .collect(),
+        config: repo.config_yaml.clone(),
+        issues: issues.open,
+        goal_issues: Some(issues.goal),
+        pull_requests: build_open_pull_requests(pulls, pr_files),
+    }
+}
+
+#[derive(Default)]
+struct IssueEdges {
+    parent_by_child: HashMap<u64, u64>,
+    subs_by_parent: HashMap<u64, Vec<IssueRef>>,
+    blockers_by_issue: HashMap<u64, Vec<BlockerRef>>,
+}
+
+fn collect_issue_edges(issues: &[IssueRecord], relations: &[IssueRelation]) -> IssueEdges {
+    let state_by_num: HashMap<u64, IssueState> = issues
+        .iter()
+        .map(|i| (i.number, parse_issue_state(&i.state)))
+        .collect();
+
+    let mut edges = IssueEdges::default();
+    for rel in relations {
+        let child_state = state_by_num
+            .get(&rel.child_or_blocker)
+            .copied()
+            .unwrap_or(IssueState::Open);
+        match rel.kind {
+            IssueRelationKind::SubIssue => {
+                edges
+                    .parent_by_child
+                    .entry(rel.child_or_blocker)
+                    .or_insert(rel.parent_or_blocked);
+                edges
+                    .subs_by_parent
+                    .entry(rel.parent_or_blocked)
+                    .or_default()
+                    .push(IssueRef {
+                        number: rel.child_or_blocker,
+                        state: child_state,
+                    });
+            }
+            IssueRelationKind::BlockedBy => {
+                edges
+                    .blockers_by_issue
+                    .entry(rel.parent_or_blocked)
+                    .or_default()
+                    .push(BlockerRef {
+                        number: rel.child_or_blocker,
+                        state: child_state,
+                        repo: None,
+                    });
+            }
+        }
+    }
+    edges
+}
+
+struct SnapshotIssues {
+    open: Vec<Issue>,
+    goal: Vec<GoalIssue>,
+    labels: Vec<String>,
+    milestones: Vec<Milestone>,
+}
+
+fn build_snapshot_issues(
+    issues: &[IssueRecord],
+    relations: &[IssueRelation],
+    relation_completeness: RelationCompleteness,
+    parsed_cfg: Option<&ForemanConfig>,
+) -> SnapshotIssues {
+    let mut edges = collect_issue_edges(issues, relations);
+    let mut labels: BTreeSet<String> = parsed_cfg
+        .map(|c| vocabulary(&c.areas).into_iter().collect())
+        .unwrap_or_default();
+    let mut milestone_names: BTreeSet<String> = BTreeSet::new();
+    let mut open_issues = Vec::new();
+    let mut goal_issues = Vec::new();
+
+    for rec in issues {
+        let state = parse_issue_state(&rec.state);
+        if state == IssueState::Open {
+            labels.extend(rec.labels.iter().cloned());
+            if let Some(ref ms) = rec.milestone {
+                milestone_names.insert(ms.clone());
+            }
+        }
+        let mut sub_issues = edges.subs_by_parent.remove(&rec.number).unwrap_or_default();
+        sub_issues.sort_by_key(|r| r.number);
+        let mut blocked_by = edges
+            .blockers_by_issue
+            .remove(&rec.number)
+            .unwrap_or_default();
+        blocked_by.sort_by_key(|r| r.number);
+
+        let issue = Issue {
+            number: rec.number,
+            title: rec.title.clone(),
+            body: rec.body.clone(),
+            issue_type: rec.issue_type.clone(),
+            labels: rec.labels.clone(),
+            milestone: rec.milestone.as_ref().map(|t| IssueMilestone {
+                title: t.clone(),
+                state: IssueState::Open,
+            }),
+            parent: edges.parent_by_child.get(&rec.number).copied(),
+            sub_issues,
+            blocked_by,
+            hierarchy_complete: Some(relation_completeness.sub_issues_complete),
+            blockers_complete: Some(relation_completeness.blocked_by_complete),
+            selection_complete: Some(relation_completeness.is_fully_complete()),
+        };
+        if state == IssueState::Open {
+            open_issues.push(issue.clone());
+        }
+        goal_issues.push(GoalIssue {
+            issue,
+            state,
+            closing_pulls: None,
+        });
+    }
+
+    let milestones = milestone_names
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| Milestone {
+            number: i as u64 + 1,
+            title,
+            state: IssueState::Open,
+        })
+        .collect();
+    SnapshotIssues {
+        open: open_issues,
+        goal: goal_issues,
+        labels: labels.into_iter().collect(),
+        milestones,
+    }
+}
+
+fn build_open_pull_requests(
+    pulls: &[PullRecord],
+    pr_files: &HashMap<u64, Vec<String>>,
+) -> Vec<PullRequest> {
+    pulls
+        .iter()
+        .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+        .map(|pr| PullRequest {
+            number: pr.number,
+            title: format!("PR #{}", pr.number),
+            head_ref_name: pr.branch.clone(),
+            head_sha: Some(pr.head_sha.clone()),
+            is_cross_repository: Some(false),
+            closing_issues: pr.closing_issues.clone(),
+            files: pr_files.get(&pr.number).cloned().unwrap_or_default(),
+            auto_merge: pr.auto_merge,
+            checks: Some(parse_snapshot_checks(&pr.checks_json)),
+            checks_complete: Some(true),
+            merge_state_status: merge_state_status_from_local(pr.mergeable_local),
+        })
+        .collect()
+}
+
+fn complete_base_comparisons(
+    base_comparisons: Option<&HashMap<String, BaseComparison>>,
+    default_sha: Option<&str>,
+    issues: &[Issue],
+) -> Option<BTreeMap<String, BaseComparison>> {
+    let mut effective_comparisons: BTreeMap<String, BaseComparison> = base_comparisons
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    if let Some(default_sha) = default_sha {
+        for issue in issues {
+            if let Some(lane) = lane_spec(issue)
+                && base_names_commit(&lane.base, default_sha)
+            {
+                effective_comparisons
+                    .entry(lane.base)
+                    .or_insert_with(|| BaseComparison {
+                        status: ComparisonStatus::Identical,
+                        files: Vec::new(),
+                        truncated: false,
+                        texts: None,
+                    });
+            }
+        }
+    }
+    (!effective_comparisons.is_empty()).then_some(effective_comparisons)
+}
+
+/// True when `base` is an abbreviated (at least seven hex characters) or full form of `commit`.
+pub(crate) fn base_names_commit(base: &str, commit: &str) -> bool {
+    base.len() >= 7
+        && base.bytes().all(|b| b.is_ascii_hexdigit())
+        && commit
+            .as_bytes()
+            .get(..base.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(base.as_bytes()))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RepoPlanInput<'a> {
+    pub repo: &'a RepoRecord,
+    pub issues: &'a [IssueRecord],
+    pub relations: &'a [IssueRelation],
+    pub pulls: &'a [PullRecord],
+    pub pr_files: &'a HashMap<u64, Vec<String>>,
+    pub pr_timestamps: &'a HashMap<u64, PrAttentionTimestamp>,
+    pub base_comparisons: Option<&'a HashMap<String, BaseComparison>>,
+    pub main_commits: Option<&'a [MainCommit]>,
+    pub lanes: &'a [LaneRecord],
+    pub goal: Option<&'a GoalInput>,
+    pub today_override: Option<&'a str>,
+    pub relation_completeness: RelationCompleteness,
+    pub now_utc: DateTime<Utc>,
+}
+
+pub fn parse_goal_param(goal: Option<&serde_json::Value>) -> ForemandResult<Option<GoalInput>> {
+    goal.map(|value| {
+        validate_goal(value)
+            .map(|goal| GoalInput { goal })
+            .map_err(|e| ForemandError::InvalidParams(e.to_string()))
+    })
+    .transpose()
+}
+
+/// Only exited lanes spend an automatic attempt. A pre-spawn failure is retired, and a lane
+/// whose model had no login never started the issue's work.
+pub(crate) fn build_attempt_budgets(lanes: &[LaneRecord]) -> HashMap<u64, AttemptBudget> {
+    const AUTOMATIC_ATTEMPTS: u64 = 3;
+    let mut exited_counts = HashMap::new();
+    for lane in lanes {
+        if lane.state == LaneState::Exited && !had_no_login(lane.exit_cause.as_deref()) {
+            *exited_counts.entry(lane.issue).or_insert(0_u64) += 1;
+        }
+    }
+    exited_counts
+        .into_iter()
+        .filter(|&(_, attempts)| attempts >= AUTOMATIC_ATTEMPTS)
+        .map(|(issue, attempts)| {
+            let budget = AttemptBudget {
+                attempts,
+                limit: AUTOMATIC_ATTEMPTS,
+            };
+            (issue, budget)
+        })
+        .collect()
+}
+
+/// Computes deterministic [`Plan`] and [`PrAttention`] over persisted SQLite state.
+pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRepoPlan> {
+    let today = planning_date(input.today_override, input.now_utc)?;
+
+    let config = parse_config(input.repo.config_yaml.as_deref().unwrap_or(""));
+    let snapshot = build_snapshot_with_config(
+        SnapshotInput {
+            repo: input.repo,
+            issues: input.issues,
+            relations: input.relations,
+            pulls: input.pulls,
+            pr_files: input.pr_files,
+            base_comparisons: input.base_comparisons,
+            main_commits: input.main_commits,
+            relation_completeness: input.relation_completeness,
+            now_utc: input.now_utc,
+        },
+        config.as_ref().ok(),
+    );
+    let running = coding_issues(input.lanes);
+
+    let scope = input
+        .goal
+        .map(|goal| {
+            resolve_goal_with_config(&snapshot, goal, config.as_ref().ok())
+                .map_err(|e| ForemandError::Plan(e.to_string()))
+        })
+        .transpose()?;
+
+    let held_for_freshness = snapshot
+        .issues
+        .iter()
+        .filter(|issue| {
+            lane_spec(issue).is_some_and(|lane| {
+                snapshot
+                    .base_comparisons
+                    .as_ref()
+                    .and_then(|m| m.get(&lane.base))
+                    .is_none()
+            })
+        })
+        .map(|issue| issue.number)
+        .collect();
+
+    let mut inputs = PlanInputs::new(today);
+    inputs.running = running.clone();
+    inputs.budgets = build_attempt_budgets(input.lanes);
+    inputs.freshness_unavailable = held_for_freshness;
+    inputs.load = Some(PlanLoad {
+        capacity: None,
+        designer_capacity: None,
+        running,
+        diagnostics: Vec::new(),
+    });
+    inputs.scope = scope;
+
+    let settings = config.map_err(|e| {
+        ForemandError::Plan(format!("invalid foreman config: {e}; run foreman lint"))
+    })?;
+    let (mut plan, states) = plan_with_config(&snapshot, &inputs, &settings);
+    hold_unhydrated_pulls(&mut plan, input.pulls, input.pr_files);
+    let has_invalid = states.iter().any(|s| s.state == DerivedState::Invalid);
+    let now = input.now_utc;
+    let attention = attention_input(PrAttentionRows {
+        issues: input.issues,
+        pulls: input.pulls,
+        lanes: input.lanes,
+        timestamps: input.pr_timestamps,
+    });
+    let next_timed_change = next_attention_change(&attention, &settings, now)
+        .into_iter()
+        .chain(next_date_gate(&snapshot, &states, now))
+        .min();
+
+    Ok(ComputedRepoPlan {
+        plan,
+        has_invalid,
+        pr_attention: evaluate_pr_attention(&attention, &settings, now),
+        next_timed_change,
+        freshness_unavailable: !inputs.freshness_unavailable.is_empty(),
+        relation_completeness: input.relation_completeness,
+    })
+}
+
+fn planning_date(today: Option<&str>, now: DateTime<Utc>) -> ForemandResult<String> {
+    match today {
+        Some(raw) if is_valid_calendar_date(raw) => Ok(raw.to_owned()),
+        Some(raw) => Err(ForemandError::InvalidParams(format!(
+            "today expects a valid YYYY-MM-DD calendar date, got {raw:?}"
+        ))),
+        None => Ok(now.format("%Y-%m-%d").to_string()),
+    }
+}
+
+fn coding_issues<'a>(lanes: impl IntoIterator<Item = &'a LaneRecord>) -> HashSet<u64> {
+    lanes
+        .into_iter()
+        .filter(|lane| is_coding_lane_state(lane.state))
+        .map(|lane| lane.issue)
+        .collect()
+}
+
+fn hold_unhydrated_pulls(
+    plan: &mut Plan,
+    pulls: &[PullRecord],
+    pr_files: &HashMap<u64, Vec<String>>,
+) {
+    let mut unhydrated_open_prs: Vec<u64> = pulls
+        .iter()
+        .filter(|pr| pr.state.eq_ignore_ascii_case("open") && !pr_files.contains_key(&pr.number))
+        .map(|pr| pr.number)
+        .collect();
+    unhydrated_open_prs.sort_unstable();
+    unhydrated_open_prs.dedup();
+    if !unhydrated_open_prs.is_empty() {
+        let hold_reasons: Vec<String> = unhydrated_open_prs
+            .iter()
+            .map(|pr| format!("PR #{pr} files not hydrated for current head"))
+            .collect();
+        for item in &mut plan.ready {
+            item.admitted = false;
+            for reason in &hold_reasons {
+                if !item.reasons.contains(reason) {
+                    item.reasons.push(reason.clone());
+                }
+            }
+        }
+        plan.batch.clear();
+    }
+}
+
+pub struct PrAttentionRows<'a> {
+    pub issues: &'a [IssueRecord],
+    pub pulls: &'a [PullRecord],
+    pub lanes: &'a [LaneRecord],
+    pub timestamps: &'a HashMap<u64, PrAttentionTimestamp>,
+}
+
+/// Evaluates [`PrAttention`] over persisted SQLite state using stable observed timestamps
+/// so subsequent `pulls.updated_at` bumps never reset disarmed PR age.
+pub fn compute_pr_attention(
+    config: &ForemanConfig,
+    rows: PrAttentionRows<'_>,
+    now_utc: DateTime<Utc>,
+) -> Vec<PrAttention> {
+    evaluate_pr_attention(&attention_input(rows), config, now_utc)
+}
+
+fn attention_input(rows: PrAttentionRows<'_>) -> AttentionInput {
+    let latest_lane = latest_started_lanes(rows.lanes);
+    let lane_views: Vec<LaneView> = latest_lane
+        .values()
+        .map(|l| {
+            LaneView::from_protocol_state(
+                l.issue,
+                l.state,
+                l.ended_at.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+                Some(u64::from(l.attempt_num)),
+            )
+        })
+        .collect();
+    let running = coding_issues(latest_lane.values().copied());
+    let gates: HashMap<u64, Vec<String>> = rows
+        .issues
+        .iter()
+        .map(|i| (i.number, i.labels.clone()))
+        .collect();
+    let open_pulls: Vec<WatchPull> = rows
+        .pulls
+        .iter()
+        .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
+        .map(|pr| watch_pull(pr, rows.timestamps.get(&pr.number)))
+        .collect();
+
+    AttentionInput {
+        open_pulls,
+        lanes: lane_views,
+        running,
+        gates,
+        late_conflict_disarms: Vec::new(),
+    }
+}
+
+fn latest_started_lanes(lanes: &[LaneRecord]) -> BTreeMap<u64, &LaneRecord> {
+    let mut latest_lane: BTreeMap<u64, &LaneRecord> = BTreeMap::new();
+    for lane in lanes {
+        if lane.retired_without_process() {
+            continue;
+        }
+        let replace = latest_lane.get(&lane.issue).is_none_or(|p| {
+            lane.attempt_num > p.attempt_num
+                || (lane.attempt_num == p.attempt_num && lane.started_at >= p.started_at)
+        });
+        if replace {
+            latest_lane.insert(lane.issue, lane);
+        }
+    }
+    latest_lane
+}
+
+fn watch_pull(pr: &PullRecord, ts: Option<&PrAttentionTimestamp>) -> WatchPull {
+    let created_at = DateTime::from_timestamp(ts.map_or(pr.updated_at, |t| t.first_seen_at), 0)
+        .unwrap_or(DateTime::UNIX_EPOCH);
+    let disabled_at = ts
+        .and_then(|t| t.disabled_at)
+        .and_then(|secs| DateTime::from_timestamp(secs, 0));
+    let rev = summarize_reviews(&pr.reviews_json);
+    WatchPull {
+        number: pr.number,
+        head_ref_name: pr.branch.clone(),
+        head_oid: pr.head_sha.clone(),
+        created_at,
+        merged_at: None,
+        closing_issues: pr.closing_issues.clone(),
+        auto_merge: pr.auto_merge,
+        disabled_at,
+        review_rounds: rev.changes_requested_rounds,
+        head_checks: parse_watch_checks(&pr.checks_json),
+        changes_requested: rev.has_active_changes_requested,
+        changes_requested_at: rev
+            .latest_changes_requested_at
+            .and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        merge_state_status: merge_state_status_from_local(pr.mergeable_local),
+        mergeable_local: pr.mergeable_local,
+    }
+}
+
+fn parse_issue_state(raw: &str) -> IssueState {
+    if raw.eq_ignore_ascii_case("closed") {
+        IssueState::Closed
+    } else {
+        IssueState::Open
+    }
+}
+
+fn merge_state_status_from_local(local: MergeableLocal) -> Option<String> {
+    match local {
+        MergeableLocal::Conflicting => Some("DIRTY".to_owned()),
+        MergeableLocal::Clean => Some("CLEAN".to_owned()),
+        MergeableLocal::Unknown => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReview {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub author: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub submitted_at: Option<i64>,
+}
+
+pub(crate) fn parse_snapshot_checks(raw: &str) -> Vec<SnapshotCheck> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<SnapshotCheck>>(raw) {
+        Ok(list) => list
+            .into_iter()
+            .map(|mut c| {
+                c.state = normalize_check_state(&c.state);
+                c
+            })
+            .collect(),
+        Err(err) => {
+            warn!(error = %err, "failed to deserialize pulls.checks_json");
+            Vec::new()
+        }
+    }
+}
+
+fn parse_watch_checks(raw: &str) -> Vec<WatchCheck> {
+    parse_snapshot_checks(raw)
+        .into_iter()
+        .map(|c| WatchCheck {
+            app_id: None,
+            name: c.name,
+            state: c.state,
+            issuer: c.issuer,
+            run: None,
+            job: None,
+            url: None,
+        })
+        .collect()
+}

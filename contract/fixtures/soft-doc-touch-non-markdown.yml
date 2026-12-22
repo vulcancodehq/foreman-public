@@ -1,0 +1,11 @@
+description: A soft doc glob that could match non-Markdown files makes configuration invalid.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  lanes:
+    soft_doc_touches: ['docs/**']
+snapshot: {}
+expect:
+  - { rule: config-invalid, subject: repo }

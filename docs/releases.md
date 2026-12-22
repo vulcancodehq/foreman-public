@@ -1,0 +1,80 @@
+# Releases
+
+A successful `main` CI run launches the `release` job after `check`. It runs only in `vulcancodehq/foreman` on `main`, for a push or a manually dispatched workflow. Release automation publishes a signed tag and stages a portable distribution on a draft GitHub Release. Publication finishes in [the native binary release workflow](../.github/workflows/release-binaries.yml).
+
+## What changes a version
+
+The release script compares the last `vX.Y.Z` tag with the checked source commit, or the empty tree for the first release. It counts:
+
+- Rust workspace sources and toolchain pins: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `crates/` (excluding `crates/foreman-bench/`, `crates/foreman-e2e/`, and `crates/foreman-test-support/`).
+- Native runtime and packaging inputs: `scripts/qa/`, `scripts/launchd/`, `packaging/homebrew/`, `scripts/packaging/`, and `scripts/distribution/`.
+- Contract, skills, and distribution assets: `contract/CONTRACT.md`, `contract/schema/`, `contract/examples/`, `skills/`, `packages/pair/{skills,hosts/claude,hosts/codex,hosts/agy}/`, Pair's JSON schemas (`config.schema.json`, `launcher.schema.json`, `qa-*.schema.json`) and `LICENSE`, and `packages/workflow/skills/`.
+- Runtime `package.json` fields (ignoring `version`, `devDependencies`, `packageManager`, and scripts other than `preinstall`, `install`, and `postinstall`), plus changes to `version`, `engines`, or `interfaces` in `contract/package.json`, `packages/pair/package.json`, and `packages/workflow/package.json`.
+
+Pair and workflow component versions retain their source-provenance meaning; automation manages only the Foreman version across `package.json`, `Cargo.toml` (`[workspace.package].version`), and workspace member entries in `Cargo.lock`. Lockfile-only Node changes (`pnpm-lock.yaml`), tests (including host tests), workflow development scripts, docs, CI workflows, other release tooling, and change fragments do not independently trigger a release. A fully reverted source change releases nothing. Preview committed changes with `pnpm release:preview`.
+
+The first release uses `0.1.0` as-is. Later releases use the strongest non-merge commit signal touching counted paths: `type!:` or a `BREAKING CHANGE:` footer gives a major bump, `feat:` gives a minor bump, and anything else gives a patch. Before 1.0, breaking changes bump the minor version. GitHub's `squash_merge_commit_title=PR_TITLE` setting makes the Conventional PR title the squash subject, even for a one-commit PR. A `feat` only in the squash body does not change the bump.
+
+Change fragments added since the last tag are sorted by issue number and placed under a new `CHANGELOG.md` section, with headings demoted. If none were added, escaped commit subjects with short-SHA links form the section. That section is also the GitHub release notes.
+
+## Signing and publication
+
+The `vulcan-release` App supplies a short-lived token with contents write access. The `release` environment allows only `main` and holds the App key, client ID, and release signing key. The release job checks the secret SSH key against [the pinned public key](../.github/release-signing.pub), bumps `package.json`, syncs `[workspace.package].version` in `Cargo.toml` and workspace entries in `Cargo.lock`, updates `CHANGELOG.md`, signs and verifies the `chore(release)` commit and annotated tag, and atomically pushes both refs. The generated commit has `[skip ci]`. A competing push rejects both refs; the script never rebases untested source.
+
+Before creating a tag or pushing release refs, a full distribution preflight checks the local release commit—including the new `CHANGELOG.md` copied into the distribution—with the same generator and content policy. On refusal, it restores only its local metadata changes while the candidate is still clean; no tag, pushed release commit, or GitHub release assets are created. Correct the fragment in a later source commit and let checked-main automation try again.
+
+During publication from the signed tag, the job verifies the tag and release diff (only `package.json`, `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock` may differ from the checked parent), creates a draft GitHub Release, generates the format-2 native distribution (`components.foreman.distribution: "native"`), packs it into `foreman-distribution-X.Y.Z.tar.gz`, computes its SHA-256 checksum, and uploads the exact 3-asset set:
+
+- `foreman-distribution-X.Y.Z.tar.gz` and `foreman-distribution-X.Y.Z.tar.gz.sha256`.
+- `release.json`, byte-identical to the compatibility receipt inside the archive.
+
+Each checksum contains `<sha256>  <asset-name>`. The archive has one top-level `foreman-distribution-X.Y.Z/` directory. All assets are uploaded with `--clobber` while the release is a draft; a refreshed release lookup must show exactly those three names before finalization. Both the initial lookup and refreshed reconciliation start at page 1 of the REST releases listing using the release App credentials, so interrupted drafts remain visible. Each subprocess requests one page of 100 releases and projects only the unfiltered page count and matching releases' tag, draft state, and complete asset names before returning output. Lookup continues through pages without a match and past the first match until a short page (including an empty page after a full final page), refusing duplicate tags on any page. Historical release notes never enter the captured output. Missing or stray assets stop finalization. A retry completes the same tag without version drift or duplicate names; archive bytes may differ on retry, and the archive and checksum are replaced together. The release script skips published releases and older tags.
+
+`ci.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles and retains the three target artifacts for one day.
+
+The private `publish` job verifies the public tag, workflow, commit, event, and run result before downloading artifacts. To build in the private repository, set `MIRROR_CI_ENABLED=false` or dispatch `release-binaries.yml` with `local_fallback=true`. Use the fallback for repairs of tags cut before the public build workflow was added. The private matrix retains `CI_MACOS_RUNS_ON`, `CI_RUNS_ON`, and `CI_LINUX_ARM_RUNS_ON` routing for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` respectively.
+
+With either build path, `publish` verifies the native checksums, renders `SHA256SUMS` and `foreman.rb` from `packaging/homebrew/foreman.rb.tmpl`, uploads the native assets, and checks the combined inventory and distribution checksum. By default, it publishes the draft using `--draft=false --prerelease --latest=false`.
+
+With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds in main CI. The dispatch includes the candidate tag and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites and promotes the candidate to `latest` on success. A failed verification leaves the candidate as a prerelease.
+
+To rotate the key, create a new date-suffixed `RELEASE_SIGNING_KEY_YYYY_MM` environment secret and a PR replacing the pinned `.github/release-signing.pub` value and workflow reference. Register the public key as an SSH signing key on the founder's account. Do not move tags or edit package versions by hand.
+
+If the `release` job fails, re-run that job or run `gh workflow run ci.yml --ref main`. The script fetches tags, finishes pending publication before planning a new version, and skips stale source commits. It can recover a tag already pushed by the same checked source commit. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
+
+After a manual `release-binaries.yml` repair or once the CI re-run window expires, run the sandbox workflow for the candidate tag.
+
+```sh
+gh workflow run verify-candidate.yml -R vulcancodehq/foreman-sandbox -f candidate_release=vX.Y.Z -f promote=true
+```
+
+## Release promotion gate
+
+Set the `RELEASE_PROMOTION_GATE` repository variable to the exact lowercase value `false` to publish new drafts directly as `latest` and skip `dispatch-verification`.
+
+```sh
+gh variable set RELEASE_PROMOTION_GATE --body false --repo vulcancodehq/foreman
+```
+
+The gate is enabled for every other value, including an empty or unset variable. Delete the variable or set it to `true` to re-enable sandbox verification.
+
+```sh
+gh variable delete RELEASE_PROMOTION_GATE --repo vulcancodehq/foreman
+gh variable set RELEASE_PROMOTION_GATE --body true --repo vulcancodehq/foreman
+```
+
+To promote an existing candidate manually, edit the release for its tag.
+
+```sh
+gh release edit vX.Y.Z --repo vulcancodehq/foreman --prerelease=false --latest
+```
+
+## Versions and compatibility
+
+Foreman releases coordinate the native Rust binaries (`foreman`, `pair`, and the control-plane/sidecar daemons), Pair plugin assets, and workflow skills under one signed tag and compatibility receipt. Foreman uses SemVer. `package.json` and `Cargo.toml` share the managed Foreman version; only release automation bumps them. Preview the committed branch with `pnpm release:preview`.
+
+`foreman --version` lists the CLI, supported contract version, and snapshot format versions it reads. Snapshot writers should check `snapshotFormats` from `foreman --version --json` before calling `lint --snapshot`, instead of relying on a minimum release or lint's stderr. Each release supports the contract versions it lists. A repository on a newer contract needs a newer foreman. Adding support for a new contract version takes at least a minor release; a change that makes a conforming repository fail lint needs a new contract version under [contract §10](../contract/CONTRACT.md#10-versioning).
+
+The versioned interfaces have separate owners: tracker contract and snapshot format schemas live in `contract/` (enforced by `crates/foreman-contract`); Pair config, launcher, and QA schemas live in `packages/pair/` (enforced by `crates/pair-cli` and `crates/foreman-qa`); verification recipes use `checks.json` version 1, validated by `crates/foreman-diagd`. Use `foreman --version --json` for contract and snapshot support, `claude plugin list --json` or `agy plugin list --json` for the installed Pair version, and `pair config show --json` with `PAIR_LAUNCHER_FILE` to validate a launcher. Unsupported versions or shapes are refused rather than coerced.
+
+Each workspace package's `interfaces` metadata declares its providers, executable probes, and requirements; it never replaces runtime capability checks. A copied publisher skill can still use `--foreman <bin>`, and Foreman lanes use the installed Pair plugin and native `pair` binary through `PAIR_LAUNCHER_FILE`. A tracker change updates `CONTRACT.md`, its schema, `crates/foreman-contract/src/lint/mod.rs`, and a fixture together under contract §10. The private `@vulcancodehq/foreman-contract` package exports documents and schemas for workspace consumers without changing the published Foreman surface.

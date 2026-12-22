@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "recipe": "verify-hosts",
+  "environment": "isolated",
+  "launch": {
+    "argv": ["python3", "-B", "helpers/launch.py"],
+    "timeoutSeconds": 300
+  },
+  "doctor": {
+    "argv": ["python3", "-B", "helpers/doctor.py"]
+  },
+  "cleanup": {
+    "argv": ["python3", "-B", "helpers/cleanup.py"]
+  },
+  "checks": [
+    {
+      "id": "install",
+      "feature": "install.md",
+      "credentials": [],
+      "drive": {
+        "argv": ["python3", "-B", "helpers/drive.py", "install"]
+      },
+      "evidence": ["install.json"]
+    },
+    {
+      "id": "enable",
+      "feature": "enable.md",
+      "credentials": [],
+      "drive": {
+        "argv": ["python3", "-B", "helpers/drive.py", "enable"]
+      },
+      "evidence": [
+        "install.json",
+        "codex-session.txt",
+        "claude-session.txt",
+        "requests.jsonl"
+      ]
+    },
+    {
+      "id": "pair-command",
+      "feature": "pair-command.md",
+      "credentials": [],
+      "drive": {
+        "argv": ["python3", "-B", "helpers/drive.py", "pair-command"]
+      },
+      "evidence": [
+        "install.json",
+        "codex-session.txt",
+        "claude-session.txt",
+        "requests.jsonl",
+        "pair-command.json"
+      ]
+    }
+  ]
+}

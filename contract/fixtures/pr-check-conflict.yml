@@ -1,0 +1,18 @@
+description: pr-check-conflict.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  pr_check:
+    name: Pair review
+    commands: [[pnpm, check]]
+  control_issue: 1
+snapshot:
+  requiredChecks: [check]
+  issues:
+    - number: 1
+      title: Control
+expect:
+  - rule: pr-check-conflict
+    subject: repo

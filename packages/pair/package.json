@@ -1,0 +1,68 @@
+{
+  "name": "@vulcancodehq/pair",
+  "version": "0.29.2",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "interfaces": {
+    "provides": [
+      {
+        "id": "qa-attestation",
+        "schema": "qa-attestation.schema.json"
+      },
+      {
+        "id": "pair-config",
+        "schema": "config.schema.json"
+      },
+      {
+        "id": "pair-launcher",
+        "schema": "launcher.schema.json"
+      },
+      {
+        "id": "qa-scenario",
+        "schema": "qa-scenario.schema.json"
+      },
+      {
+        "id": "qa-replay",
+        "schema": "qa-replay-manifest.schema.json"
+      },
+      {
+        "id": "qa-assessment",
+        "schema": "qa-assessment.schema.json"
+      },
+      {
+        "id": "qa-publication",
+        "schema": "qa-publication.schema.json"
+      },
+      {
+        "id": "qa-status",
+        "schema": "qa-status.schema.json"
+      },
+      {
+        "id": "qa-gate",
+        "schema": "qa-gate.schema.json"
+      }
+    ],
+    "requires": [
+      {
+        "id": "gh",
+        "kind": "tool"
+      },
+      {
+        "id": "git",
+        "kind": "tool"
+      },
+      {
+        "kind": "tool",
+        "one_of": [
+          "claude",
+          "codex",
+          "agy"
+        ]
+      }
+    ]
+  }
+}

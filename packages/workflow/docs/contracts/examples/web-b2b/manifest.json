@@ -1,0 +1,93 @@
+{
+  "version": 2,
+  "repository": "synthetic-example/team-schedule",
+  "foreman_contract": 2,
+  "batch": {
+    "key": "team-schedule-r1",
+    "title": "Team Schedule first release"
+  },
+  "source": {
+    "specification": "web-b2b/specification.md",
+    "revision": "sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30"
+  },
+  "milestones": [
+    {
+      "title": "M1 Shared scheduling"
+    }
+  ],
+  "open_questions": [],
+  "delegations": [],
+  "items": [
+    {
+      "key": "release",
+      "title": "Shared scheduling release 1",
+      "type": "Epic",
+      "labels": ["area: app"],
+      "body": "## Goal\nEnable a tenant team to schedule and control membership.\n\n## Requirements\n- None; see enabling rationale. Source: web-b2b/specification.md @ sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30",
+      "requirements": [],
+      "enabling": "Groups first-release outcomes."
+    },
+    {
+      "key": "tenant-model",
+      "title": "Establish tenant-scoped data model",
+      "type": "Task",
+      "labels": ["area: app", "priority: p1", "spec: draft"],
+      "milestone": "M1 Shared scheduling",
+      "parent": "release",
+      "body": "## Goal\nProvide a tenant key for appointments and memberships.\n\n## Done when\n- [ ] Stored appointments and memberships have a tenant key.\n- [ ] Queries with a different tenant key return no rows.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- None; see enabling rationale. Source: web-b2b/specification.md @ sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30",
+      "requirements": [],
+      "enabling": "A separately verifiable isolation foundation for scheduling and access control."
+    },
+    {
+      "key": "appointments",
+      "title": "Create tenant appointments",
+      "type": "Task",
+      "labels": ["area: app", "priority: p1", "spec: draft"],
+      "milestone": "M1 Shared scheduling",
+      "parent": "release",
+      "blocked_by": [
+        {
+          "key": "tenant-model"
+        }
+      ],
+      "body": "## Goal\nMembers coordinate appointments inside a tenant.\n\n## Done when\n- [ ] A member creates a slot visible to another member of the same tenant.\n- [ ] Another tenant cannot retrieve that slot; duplicate slots show a conflict.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- REQ-001: web-b2b/specification.md @ sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30",
+      "requirements": ["REQ-001"]
+    },
+    {
+      "key": "membership",
+      "title": "Administer team access",
+      "type": "Task",
+      "labels": ["area: app", "priority: p1", "spec: draft"],
+      "milestone": "M1 Shared scheduling",
+      "parent": "release",
+      "blocked_by": [
+        {
+          "key": "tenant-model"
+        }
+      ],
+      "body": "## Goal\nAdministrators manage membership.\n\n## Done when\n- [ ] An administrator can grant and remove member access.\n- [ ] A non-admin cannot change roles; a removed member cannot read appointments.\n\n## Out of scope\nOther release features and live deployment.\n\n## Choices made\nUse the product specification boundaries.\n\n## Requirements\n- REQ-002: web-b2b/specification.md @ sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30",
+      "requirements": ["REQ-002"]
+    },
+    {
+      "key": "live-check",
+      "title": "Verify a live tenant",
+      "type": "Task",
+      "labels": ["area: app", "priority: p2", "needs: human"],
+      "milestone": "M1 Shared scheduling",
+      "parent": "release",
+      "blocked_by": [
+        {
+          "key": "appointments"
+        },
+        {
+          "key": "membership"
+        },
+        {
+          "issue": 42
+        }
+      ],
+      "body": "## Goal\nVerify the live tenant with separate test accounts.\n\n## Done when\n- [ ] A person records live isolation and access-change results, including failures.\n\n## Requirements\n- REQ-003: web-b2b/specification.md @ sha256:dde379d915d0f6ddef88ce2bf54a74d886008cf532575004b44b8d380ce00f30\n\n## Foreman\n```yaml\nnot_before: 2026-10-03\n```",
+      "requirements": ["REQ-003"]
+    }
+  ]
+}

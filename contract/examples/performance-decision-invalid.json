@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "repo": "synthetic/measure",
+  "pr": 57,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "decided_at": "2026-12-03T12:00:00Z",
+  "declaration_identity": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "verdict": "passed",
+  "issues": [
+    {
+      "number": 42,
+      "block_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "obligations": [
+        {
+          "id": "search-time",
+          "workload": "search",
+          "input_class": "broad",
+          "verdict": "passed",
+          "reasons": [],
+          "ticket": "ticket",
+          "workload_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "budget": {
+            "statistic": "max",
+            "ceiling": 500,
+            "unit": "ms",
+            "samples": 3,
+            "warmup": 1,
+            "load": "normal"
+          },
+          "parameter_set": {
+            "id": "parameters",
+            "version": 1
+          },
+          "staging_grant": null,
+          "observed": {
+            "low": 300,
+            "high": 300,
+            "ok": 3,
+            "censored": 0,
+            "invalid": 0
+          },
+          "capture_output": "private-sentinel"
+        }
+      ]
+    }
+  ]
+}

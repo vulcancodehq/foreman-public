@@ -1,0 +1,10 @@
+{
+  "name": "@vulcancodehq/pair-claude",
+  "private": true,
+  "license": "MIT",
+  "description": "Standalone Claude Code package for pair.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  }
+}

@@ -1,0 +1,27 @@
+description: Repository-level misconfiguration.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check, Pair review]
+  control_issue: 9
+snapshot:
+  settings: { autoMergeAllowed: false, mergeMethodsAllowed: [merge] }
+  requiredChecks: [check]
+  issueTypes: [Task, Bug, Feature]
+  labels_missing: [foreman: paused]
+  labels_extra: [priority: urgent, area: legacy, bug]
+  milestones:
+    - { number: 1, title: M1 Skeleton, state: OPEN }
+    - { number: 2, title: Backlog, state: OPEN }
+    - { number: 3, title: Someday, state: CLOSED }
+expect:
+  - { rule: auto-merge-not-allowed, subject: repo }
+  - { rule: auto-merge-not-allowed, subject: repo }
+  - { rule: merge-check-not-required, subject: repo }
+  - { rule: control-issue-missing, subject: repo }
+  - { rule: issue-types-missing, subject: repo }
+  - { rule: milestone-unordered, subject: repo }
+  - { rule: label-undefined, subject: repo }
+  - { rule: label-unknown, subject: repo }
+  - { rule: label-unknown, subject: repo }

@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { inventoryTestsForPaths } from "../scripts/test-selection.ts";
+
+const formalVerificationTest = "test/formal-verification.test.ts";
+const impactMapTest = "test/impact-map.test.ts";
+const rustInventory = [formalVerificationTest, impactMapTest];
+
+const skillTests = [
+  "test/coordinator-enforcers.test.ts",
+  "test/skill.test.ts",
+  "test/skill-prose.test.ts",
+  "test/prose-consistency.test.ts",
+  "test/entry-skill.test.ts",
+  "test/issue-skill.test.ts",
+  "test/setup-skill.test.ts",
+  "test/skills.test.ts",
+];
+
+const pairTests = [
+  "test/workspace.test.ts",
+  "test/pair-skills.test.ts",
+  "test/distribution.test.ts",
+  "test/release.test.ts",
+];
+
+const contractTests = [
+  "test/config-reference.test.ts",
+  "test/package-contract.test.ts",
+  "test/interfaces.test.ts",
+  "test/workspace.test.ts",
+];
+
+const distributionTests = [
+  "test/distribution.test.ts",
+  "test/distribution-host-readme.test.ts",
+  "test/release-distribution.test.ts",
+];
+
+const cases: {
+  name: string;
+  paths: string[];
+  sources?: { path: string; text: string }[];
+  expected: string[];
+}[] = [
+  { name: "no changes", paths: [], expected: [] },
+  {
+    name: "unrelated changes and similar prefixes",
+    paths: [
+      "skills-other/SKILL.md",
+      "packages/pairing/package.json",
+      "packages/workflows/package.json",
+      "contracts/schema.json",
+      "verification-notes/README.md",
+      "Cargo.toml.example",
+      "scripts/triage-impact.ts.example",
+      ".agents/skills-archive/verify-store-shutdown/SKILL.md",
+    ],
+    expected: [],
+  },
+  {
+    name: "skill edit",
+    paths: ["skills/foreman-coordinator/SKILL.md"],
+    expected: skillTests,
+  },
+  {
+    name: "deleted skill reference",
+    paths: ["skills/foreman-coordinator/references/removed.md"],
+    expected: skillTests,
+  },
+  {
+    name: "Rust CLI edit",
+    paths: ["crates/foreman-cli/src/main.rs"],
+    expected: [
+      "test/coordinator-enforcers.test.ts",
+      "test/skill.test.ts",
+      "test/entry-skill.test.ts",
+      "test/issue-skill.test.ts",
+      "test/setup-skill.test.ts",
+      "test/skills.test.ts",
+      "test/pair-skills.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "Rust Pair CLI edit",
+    paths: ["crates/pair-cli/src/main.rs"],
+    expected: [
+      "test/pair-skills.test.ts",
+      "test/docs.test.ts",
+      "test/coordinator-enforcers.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "Rust watch events edit",
+    paths: ["crates/foreman-protocol/src/events.rs"],
+    expected: [
+      "test/skill.test.ts",
+      "test/coordinator-enforcers.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "Rust admin protocol edit",
+    paths: ["crates/foreman-protocol/src/admin.rs"],
+    expected: [
+      "test/skill.test.ts",
+      "test/coordinator-enforcers.test.ts",
+      "test/interfaces.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "Rust lint rule table edit",
+    paths: ["crates/foreman-contract/src/lint/mod.rs"],
+    expected: ["test/coordinator-enforcers.test.ts", ...rustInventory],
+  },
+  {
+    name: "Rust refine parser edit",
+    paths: ["crates/foremand/src/refine/draft.rs"],
+    expected: [
+      "test/prose-consistency.test.ts",
+      "test/coordinator-enforcers.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "Rust refine prompt edit",
+    paths: ["crates/foremand/src/refine_prompt.md"],
+    expected: [
+      "test/skill.test.ts",
+      "test/entry-skill.test.ts",
+      "test/prose-consistency.test.ts",
+      "test/coordinator-enforcers.test.ts",
+      ...rustInventory,
+    ],
+  },
+  {
+    name: "general Rust crate edit",
+    paths: ["crates/foremand/Cargo.toml"],
+    expected: ["test/coordinator-enforcers.test.ts", ...rustInventory],
+  },
+  {
+    name: "test file edit",
+    paths: ["test/docs.test.ts"],
+    expected: ["test/coordinator-enforcers.test.ts"],
+  },
+  {
+    name: "pair asset change",
+    paths: ["packages/pair/skills/implement/SKILL.md"],
+    expected: pairTests,
+  },
+  {
+    name: "contract change",
+    paths: ["contract/schema/foreman-config.schema.json"],
+    expected: contractTests,
+  },
+  {
+    name: "distribution script change",
+    paths: ["scripts/distribution/generate.ts"],
+    expected: distributionTests,
+  },
+  {
+    name: "release script change",
+    paths: ["scripts/release.ts"],
+    expected: ["test/release.test.ts", "test/release-distribution.test.ts"],
+  },
+  {
+    name: "Rust invariant script edit",
+    paths: ["scripts/check-rust-invariants.ts"],
+    expected: ["test/rust-source-ratchets.test.ts"],
+  },
+  {
+    name: "Rust source scanner edit",
+    paths: ["scripts/rust-source-ratchets.ts"],
+    expected: ["test/rust-source-ratchets.test.ts"],
+  },
+  {
+    name: "docs and top-level markdown edits",
+    paths: ["docs/testing.md", "README.md", "AGENTS.md"],
+    expected: ["test/docs.test.ts"],
+  },
+  {
+    name: "test support selects multiline imports and reexports",
+    paths: ["test/support/rust-inventory.ts"],
+    sources: [
+      {
+        path: "test/skill.test.ts",
+        text: `import {
+  rustCliCommands,
+} from './support/rust-inventory.ts';`,
+      },
+      {
+        path: "test/other.test.ts",
+        text: 'export { rustCliCommands } from "./support/rust-inventory.ts";',
+      },
+      {
+        path: "test/star.test.ts",
+        text: "export * from './support/rust-inventory.ts';",
+      },
+    ],
+    expected: [
+      "test/coordinator-enforcers.test.ts",
+      "test/skill.test.ts",
+      "test/other.test.ts",
+      "test/star.test.ts",
+    ],
+  },
+  {
+    name: "deleted support paths still select normalized bare imports",
+    paths: ["test/support/removed.ts"],
+    sources: [
+      {
+        path: "test/removed.test.ts",
+        text: 'import "../test/support/../support/removed.ts";',
+      },
+    ],
+    expected: ["test/coordinator-enforcers.test.ts", "test/removed.test.ts"],
+  },
+  {
+    name: "only literal relative imports count",
+    paths: ["test/support/skill-text.ts"],
+    sources: [
+      {
+        path: "test/indirect.test.ts",
+        text: `import { readSkill } from "./support/forwarder.ts";
+import "test/support/skill-text.ts";
+import "node:fs";
+import(\`./support/skill-text.ts\`);
+import("./support/" + "skill-text.ts");
+import("./support/skill-text.ts" + suffix);
+import(specifier);
+readFileSync("./support/skill-text.ts");
+new URL("./support/skill-text.ts", import.meta.url);
+// import "./support/skill-text.ts";
+/* export * from "./support/skill-text.ts"; */
+const example = 'import "./support/skill-text.ts";';`,
+      },
+    ],
+    expected: ["test/coordinator-enforcers.test.ts"],
+  },
+  {
+    name: "other paths do not select support importers",
+    paths: ["test/supporting/help.ts"],
+    sources: [
+      {
+        path: "test/other.test.ts",
+        text: 'import "./supporting/help.ts";',
+      },
+    ],
+    expected: ["test/coordinator-enforcers.test.ts"],
+  },
+  {
+    name: "workflow asset addition",
+    paths: ["packages/workflow/skills/example/SKILL.md"],
+    expected: ["test/workspace.test.ts"],
+  },
+  {
+    name: "deleted workflow asset",
+    paths: ["packages/workflow/skills/example/removed.md"],
+    expected: ["test/workspace.test.ts"],
+  },
+  {
+    name: "multiple changes in one tree",
+    paths: [
+      "skills/foreman-coordinator/SKILL.md",
+      "skills/foreman-coordinator/references/playbooks.md",
+    ],
+    expected: skillTests,
+  },
+  {
+    name: "skill, package, and doc changes",
+    paths: [
+      "skills/foreman-coordinator/SKILL.md",
+      "packages/pair/README.md",
+      "test/docs.test.ts",
+      "docs/testing.md",
+    ],
+    expected: [...skillTests, ...pairTests, "test/docs.test.ts"],
+  },
+  {
+    name: "native packaging script edit",
+    paths: ["scripts/packaging/native-release.ts"],
+    expected: ["test/native-packaging.test.ts"],
+  },
+  {
+    name: "homebrew template edit",
+    paths: ["packaging/homebrew/foreman.rb.tmpl"],
+    expected: ["test/native-packaging.test.ts"],
+  },
+  {
+    name: "native release workflow edit",
+    paths: [".github/workflows/release-binaries.yml"],
+    expected: [
+      "test/native-packaging.test.ts",
+      "test/release.test.ts",
+      "test/mirror-ci.test.ts",
+    ],
+  },
+  {
+    name: "main CI workflow edit",
+    paths: [".github/workflows/ci.yml"],
+    expected: [
+      "test/native-packaging.test.ts",
+      "test/release.test.ts",
+      formalVerificationTest,
+      "test/mirror-ci.test.ts",
+    ],
+  },
+  {
+    name: "public build workflow edit",
+    paths: [".github/workflows/build-binaries.yml"],
+    expected: ["test/native-packaging.test.ts"],
+  },
+  ...[
+    "scripts/mirror-ci.ts",
+    "scripts/mirror-ci-lib.ts",
+    "scripts/mirror-ci-poll.ts",
+  ].map((path) => ({
+    name: path,
+    paths: [path],
+    expected: ["test/mirror-ci.test.ts"],
+  })),
+  {
+    name: "formal verification model edit",
+    paths: ["verification/tla/LaneLifecycle.tla"],
+    expected: [formalVerificationTest, impactMapTest],
+  },
+  ...["scripts/impact-map.ts", "scripts/triage-impact.ts", "Cargo.toml"].map(
+    (path) => ({
+      name: path,
+      paths: [path],
+      expected: [impactMapTest],
+    }),
+  ),
+  {
+    name: "impact map JSON reader edit",
+    paths: ["scripts/distribution/json.ts"],
+    expected: [...distributionTests, impactMapTest],
+  },
+  {
+    name: "impact map Cargo release helper edit",
+    paths: ["scripts/packaging/cargo-version.ts"],
+    expected: [
+      "test/native-packaging.test.ts",
+      impactMapTest,
+      "test/release.test.ts",
+    ],
+  },
+  {
+    name: "formal verification manifest edit",
+    paths: [".agents/skills/verify-store-shutdown/SKILL.md"],
+    expected: [formalVerificationTest],
+  },
+  {
+    name: "formal verification runner edit",
+    paths: ["scripts/verify-formal.ts"],
+    expected: [formalVerificationTest],
+  },
+];
+
+test("changed asset paths select their inventory checks", () => {
+  assert.deepEqual(
+    cases.map(({ name, paths, sources }) => ({
+      name,
+      tests: inventoryTestsForPaths(paths, sources),
+    })),
+    cases.map(({ name, expected }) => ({ name, tests: expected })),
+  );
+});

@@ -1,0 +1,61 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerPingStatus<G = Uuid, R = String> {
+    pub status: String,
+    pub generation: G,
+    pub role: R,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BrokerPingGeneration {
+    Identifier(String),
+    Number(Number),
+}
+
+/// Broker status with the role-specific telemetry forwarded by `bootstrap`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerPingResult {
+    #[serde(flatten)]
+    pub ping: BrokerPingStatus<BrokerPingGeneration>,
+    #[serde(flatten)]
+    pub telemetry: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::IgnoredAny;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn broker_ping_preserves_generation_and_telemetry() {
+        let id = Uuid::from_u128(42);
+        for generation in [json!(1), json!(id)] {
+            let wire = json!({
+                "status": "ok",
+                "generation": generation,
+                "role": "founder",
+                "control_plane_app_configured": false,
+                "secrets_loaded": {"capability_secret_mlocked": true},
+            });
+            let result: BrokerPingResult = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(result).unwrap(), wire);
+            let sidecar = serde_json::from_value::<BrokerPingStatus>(wire);
+            if generation.is_string() {
+                assert_eq!(sidecar.unwrap().generation, id);
+            } else {
+                assert!(sidecar.is_err());
+            }
+        }
+
+        let relay: BrokerPingStatus<Uuid, Option<IgnoredAny>> =
+            serde_json::from_value(json!({"status": "ok", "generation": id})).unwrap();
+        assert_eq!(relay.generation, id);
+        assert!(relay.role.is_none());
+    }
+}

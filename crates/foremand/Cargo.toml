@@ -1,0 +1,57 @@
+[package]
+name = "foremand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = ["dep:tempfile", "foreman-store/test-support"]
+
+[dependencies]
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-contract.workspace = true
+foreman-host-config.workspace = true
+foreman-store.workspace = true
+foreman-github.workspace = true
+foreman-git.workspace = true
+foreman-harness.workspace = true
+foreman-runtime.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+axum.workspace = true
+url.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+secrecy.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["time"] }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+foremand = { path = ".", features = ["test-support"] }
+foreman-store = { path = "../foreman-store", features = ["test-support"] }
+foreman-protocol = { workspace = true, features = ["test-support"] }
+foreman-test-support.workspace = true
+foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
+foreman-relayd = { path = "../foreman-relayd" }
+tempfile.workspace = true
+wiremock.workspace = true

@@ -1,0 +1,24 @@
+description: visual-area-uncovered.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  visual_qa:
+    scenario_dir: qa/scenarios
+    ui_paths:
+      - paths: [app/**]
+        recipes: [qa/browser#home]
+snapshot:
+  issues:
+    - number: 1
+      title: Control
+  visualEvidence:
+    scenarios: []
+    recipes:
+      qa/browser:
+        - home
+expect:
+  - rule: visual-area-uncovered
+    subject: repo

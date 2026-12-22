@@ -1,0 +1,4414 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
+use foreman_contract::schema::validate_command_result;
+use foreman_contract::sha256::sha256_hex;
+use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
+use foreman_protocol::{
+    AuthorityAction, AuthorityBasis, AuthorityGrantParams, AuthorityRevokeParams, DesignMode,
+    DesignParams, ERR_FORBIDDEN, IssueRelationKind, LaneState, MAX_CONTROL_FRAME_BYTES,
+    MeasureAction, MeasureClaimParams, MeasureConfirmationNext, MeasureImportParams,
+    MeasureOpenVerificationAction, MeasureOpenVerificationParams, MeasureRefreshAction,
+    MeasureRefreshParams, MeasureStage, MeasureTicketParams, MeasureVerdictKind, MergeableLocal,
+    RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefParams, RefineDecisionCounts,
+    RefineDisposition, RefineGapSection, RefineNextParams, RefineRefreshParams, StagingReason,
+    TrackerIssueState,
+};
+use foreman_store::test_support::{make_pull, starting_lane};
+use foreman_store::{
+    IssueRecord, IssueRelation, MeasureTicketStatus, PullRecord, RepoRecord, SchemaProfile, Store,
+    StoreConfig, format_rfc3339_utc, parse_rfc3339_to_unix,
+};
+use foreman_test_support::AtomicClock as TestClock;
+use foremand::admin::{handle_authority_check, handle_authority_grant, handle_authority_revoke};
+use foremand::measure::{
+    handle_measure_claim, handle_measure_import, handle_measure_open_verification,
+    handle_measure_refresh, handle_measure_ticket,
+};
+use foremand::refine::{
+    handle_refine_apply, handle_refine_brief, handle_refine_next, handle_refine_refresh,
+};
+use foremand::test_support::{
+    MockIssue, MockPull, MockTrackerClient, RecordedCall, test_daemon_config,
+};
+use foremand::tracker_ops::handle_design;
+use foremand::{
+    Clock, DaemonCore, ForemandBuilder, InMemoryBrokerClient, RelationCompleteness,
+    SidecarEndpoints, WriteMethod,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const TEST_CONFIG_YAML: &str = "\
+contract: 2
+control_issue: 99
+merge:
+  method: squash
+  required_checks:
+    - check
+areas:
+  - core
+  - ui
+visual_qa:
+  scenario_dir: docs/scenarios
+  ui_paths:
+    - paths:
+        - 'src/ui/**'
+      recipes:
+        - 'recipes/ui#main'
+design:
+  skill: visual-design
+  sources:
+    - docs/design.md
+verification:
+  production_environments:
+    - prod
+performance:
+  workloads:
+    - id: hot-query
+      boundary: statement
+      measure:
+        - ./bench.sh
+      input_classes:
+        - medium
+      budgets:
+        medium:
+          metric: latency
+          unit: ms
+          statistic: p95
+          ceiling: 200
+          samples: 2
+          warmup: 1
+          load: quiet
+";
+
+async fn build_core_and_repo(
+    now_unix: i64,
+    main_sha: &str,
+) -> (
+    TempDir,
+    Arc<DaemonCore>,
+    Arc<TestClock>,
+    Arc<MockTrackerClient>,
+) {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_daemon_config(dir.path(), None);
+    let store = Store::open_with_config(
+        &cfg.db_path,
+        StoreConfig::default().with_schema_profile(SchemaProfile::Foremand),
+    )
+    .unwrap();
+    let clock = Arc::new(TestClock::new(now_unix));
+    let writer = Arc::new(MockTrackerClient::new(500));
+    writer.state().config_yaml = Some(TEST_CONFIG_YAML.into());
+    let core = DaemonCore::new(
+        cfg,
+        store,
+        Arc::new(InMemoryBrokerClient::new()),
+        clock.clone(),
+        SidecarEndpoints::default(),
+    )
+    .unwrap()
+    .with_tracker_write(writer.clone());
+    let core = Arc::new(core);
+
+    core.store
+        .upsert_repo(RepoRecord {
+            repo: "acme/app".to_owned(),
+            checkout_path: Some("/tmp/acme-app".to_owned()),
+            default_branch: "main".to_owned(),
+            default_sha: Some(main_sha.to_owned()),
+            config_yaml: Some(TEST_CONFIG_YAML.to_owned()),
+            config_sha: Some(sha256_hex(TEST_CONFIG_YAML.as_bytes())),
+            release_source_json: None,
+            etag_issues: None,
+            etag_pulls: None,
+            last_sync_at: Some(now_unix),
+        })
+        .await
+        .unwrap();
+
+    core.set_relation_completeness("acme/app", RelationCompleteness::complete());
+    seed_issue_both(
+        &core,
+        &writer,
+        (99, "Control Issue"),
+        "## Goal\nControl.\n",
+        (Some("Task"), &[]),
+    )
+    .await;
+
+    (dir, core, clock, writer)
+}
+
+async fn seed_issue_both(
+    core: &DaemonCore,
+    writer: &MockTrackerClient,
+    (num, title): (u64, &str),
+    body: &str,
+    (issue_type, labels): (Option<&str>, &[&str]),
+) {
+    let lbls: Vec<String> = labels.iter().map(|s| (*s).to_owned()).collect();
+    core.store
+        .upsert_issue(IssueRecord {
+            repo: "acme/app".to_owned(),
+            number: num,
+            state: "open".to_owned(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            labels: lbls.clone(),
+            milestone: Some("v1".to_owned()),
+            issue_type: issue_type.map(ToOwned::to_owned),
+            foreman_block_json: None,
+            updated_at: core.clock.now_unix(),
+        })
+        .await
+        .unwrap();
+    let issue = MockIssue::new(title, body, issue_type, Some("v1"), lbls);
+    writer.seed_issue("acme/app", num, issue);
+}
+
+const VISUAL_BASE: &str = "abcdef1234567890abcdef1234567890abcdef12";
+const VISUAL_SCENARIO_PATH: &str = "docs/scenarios/home.json";
+const DESIGN_DIRECTORY: &str = "docs/scenarios/designs/60-small-change/";
+const DESIGN_SCENARIO_PATH: &str = "docs/scenarios/designs/60-small-change/screen.json";
+const FOREIGN_DESIGN_PATH: &str = "docs/scenarios/designs/60-small-change/later.json";
+const VISUAL_CHECKS_JSON: &[u8] = br#"{"checks":[{"id":"main"}]}"#;
+const VISUAL_SCENARIO_JSON: &[u8] = br#"{
+    "recipe": { "reference": "recipes/ui#main" },
+    "reference": { "path": "home.png" },
+    "viewport": { "width": 720, "height": 720, "scale": 1 }
+}"#;
+const VISUAL_ISSUE_BODY: &str = "## Goal
+Deliver a small change.
+
+## Done when
+- [ ] The feature works.
+
+## Out of scope
+None.
+
+## Choices made
+- Existing note.
+Source: synthetic tracker #42
+Filed on 2026-01-02 at the founder's request
+";
+
+fn visual_apply_request(dry_run: bool, touch: &str, declared: &[&str]) -> RefineApplyParams {
+    let scenarios: String = declared
+        .iter()
+        .map(|path| format!("- Visual scenario: {path}\n  Rendered element: home header\n"))
+        .collect();
+    visual_apply_request_with_choices(dry_run, touch, &scenarios)
+}
+
+fn visual_apply_request_with_choices(
+    dry_run: bool,
+    touch: &str,
+    choices: &str,
+) -> RefineApplyParams {
+    RefineApplyParams {
+        repo: "acme/app".into(),
+        issue: 60,
+        draft_body: format!(
+            "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+{choices}- Done-when coverage:
+  - Item 1: implements the feature
+
+## Foreman
+```yaml
+lane:
+  base: \"{VISUAL_BASE}\"
+  touches: [{touch}]
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+        ),
+        validate_visual: true,
+        expect_revision: None,
+        dry_run,
+        basis: None,
+        goal: None,
+        today: None,
+    }
+}
+
+async fn seed_visual_apply_issue(core: &DaemonCore, writer: &MockTrackerClient) {
+    seed_issue_both(
+        core,
+        writer,
+        (60, "Small change"),
+        VISUAL_ISSUE_BODY,
+        (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refine_visual_validation_accepts_non_ui_drafts_and_preserves_provenance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    for dry_run in [true, false] {
+        let result = handle_refine_apply(
+            &core,
+            visual_apply_request(dry_run, "src/core/engine.rs", &[]),
+        )
+        .await?;
+        assert_eq!(result.action, RefineAction::Applied, "{result:?}");
+        let choices = result
+            .changes
+            .iter()
+            .find(|change| change.section == "Choices made")
+            .ok_or("missing Choices made change")?;
+        assert!(choices.after.contains("Source: synthetic tracker #42"));
+        assert!(
+            choices
+                .after
+                .contains("Filed on 2026-01-02 at the founder's request")
+        );
+        if !dry_run {
+            let stored = core
+                .store
+                .get_issue("acme/app", 60)
+                .await?
+                .ok_or("missing issue")?;
+            assert!(stored.body.contains(&choices.after));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refine_apply_preserves_carried_decisions() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let decisions = "\
+### Decision needed, 2025-10-10 (Q1; founder)
+
+Which delivery mode should we use?
+
+### Decision needed, 2025-10-10 (Q2; founder)
+
+Who should receive the report?
+
+### Decision, 2025-10-11 (founder; D1; answers Q1, Q2)
+
+Send the report to the operator at the end of each run.
+
+### Resolved by #42
+
+The operator can already receive reports.
+";
+    let original = format!("{VISUAL_ISSUE_BODY}\n{decisions}");
+    let new_decision = "### Decision, 2025-10-12 (founder; D2)\n\nRetain reports for one week.\n";
+    let new_question = "Decision needed, 2025-10-10 (Q3; founder)";
+    let new_resolution = "Resolved by #43";
+    for (name, footer, expected) in [
+        ("carried", format!("\n## Decisions\n\n{decisions}"), Ok(0)),
+        ("omitted", String::new(), Ok(0)),
+        (
+            "new dated decision",
+            format!("\n## Decisions\n\n{decisions}\n{new_decision}"),
+            Ok(1),
+        ),
+        (
+            "unrecorded question on the same date, resolved in the draft",
+            format!(
+                "\n## Decisions\n\n{decisions}\n### {new_question}\n\nWhere should we store reports?\n\n### Decision, 2025-10-12 (founder; D2; answers Q3)\n\nStore reports locally.\n"
+            ),
+            Err(new_question),
+        ),
+        (
+            "unrecorded resolution marker",
+            format!("\n## Decisions\n\n{decisions}\n### {new_resolution}\n"),
+            Err(new_resolution),
+        ),
+    ] {
+        seed_issue_both(
+            &core,
+            &writer,
+            (60, "Small change"),
+            &original,
+            (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+        )
+        .await;
+
+        let writes_before = writer.write_count();
+        let mut request = visual_apply_request(true, "src/core/engine.rs", &[]);
+        request.draft_body.push_str(&footer);
+        let preview = handle_refine_apply(&core, request.clone()).await?;
+        assert_eq!(writer.write_count(), writes_before, "{name}");
+
+        request.dry_run = false;
+        let applied = handle_refine_apply(&core, request).await?;
+        let stored = core
+            .store
+            .get_issue("acme/app", 60)
+            .await?
+            .ok_or("missing issue")?;
+        match expected {
+            Ok(added) => {
+                let expected_counts = RefineDecisionCounts { kept: 4, added };
+                for result in [&preview, &applied] {
+                    assert_eq!(result.action, RefineAction::Applied, "{name}: {result:?}");
+                    assert_eq!(result.decisions.as_ref(), Some(&expected_counts), "{name}");
+                }
+                assert_eq!(preview.revision_after, applied.revision_after, "{name}");
+                assert!(stored.body.contains(decisions), "{name}: {}", stored.body);
+                assert_eq!(stored.body.matches(new_decision).count(), added, "{name}");
+                for heading in decisions.lines().filter(|line| line.starts_with("### ")) {
+                    assert_eq!(stored.body.matches(heading).count(), 1, "{name}: {heading}");
+                }
+            }
+            Err(heading) => {
+                for result in [&preview, &applied] {
+                    assert_eq!(result.action, RefineAction::Refused, "{name}: {result:?}");
+                    assert!(
+                        result
+                            .findings
+                            .iter()
+                            .any(|finding| finding.contains(heading)),
+                        "{name}: {result:?}"
+                    );
+                }
+                assert_eq!(writer.write_count(), writes_before, "{name}");
+                assert_eq!(stored.body, original, "{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refine_apply_requires_a_dated_decision_to_change_done_when()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let resolution = "### Resolved by #42\n\nThe operator can already receive reports.\n";
+    let original = format!("{VISUAL_ISSUE_BODY}\n{resolution}");
+    seed_issue_both(
+        &core,
+        &writer,
+        (60, "Small change"),
+        &original,
+        (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    let addition = "- [ ] The operator receives a report.";
+    for (decision, expected) in [
+        ("", RefineAction::Refused),
+        (
+            "### Decision, 2025-10-12 (founder) ###\n\nRequire sending the report.\n",
+            RefineAction::Applied,
+        ),
+    ] {
+        let writes_before = writer.write_count();
+        let mut request = visual_apply_request(false, "src/core/engine.rs", &[]);
+        request.draft_body = request.draft_body.replace(
+            "  - Item 1: implements the feature\n",
+            "  - Item 1: implements the feature\n  - Item 2: sends the report\n",
+        );
+        request.draft_body.push_str(&format!(
+            "\n## Done when\n\n- [ ] The feature works.\n{addition}\n\n## Decisions\n\n{resolution}\n{decision}"
+        ));
+        let result = handle_refine_apply(&core, request).await?;
+        assert_eq!(result.action, expected, "{result:?}");
+        if expected == RefineAction::Refused {
+            assert!(
+                result
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.rule == "done-when-decision")
+            );
+            assert_eq!(writer.write_count(), writes_before);
+        } else {
+            let stored = core
+                .store
+                .get_issue("acme/app", 60)
+                .await?
+                .ok_or("missing issue")?;
+            assert!(stored.body.contains(addition), "{}", stored.body);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spec_hash_marks_a_widened_ready_issue_refinable() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let marker = format!("<!-- foreman-intake: {} -->", "a".repeat(64));
+    let body = VISUAL_ISSUE_BODY.replace(
+        "## Done when",
+        &format!("~~~text\n{marker}\n~~~\n\n## Done when"),
+    );
+    seed_issue_both(
+        &core,
+        &writer,
+        (60, "Small change"),
+        &format!("{marker}\n\n{body}"),
+        (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    let applied = handle_refine_apply(
+        &core,
+        visual_apply_request(false, "src/core/engine.rs", &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.action, RefineAction::Applied, "{applied:?}");
+    let stored = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
+    let hash = compute_spec_hash(&stored.body);
+    let lane = valid_foreman_block(&stored.body).unwrap().lane.unwrap();
+    assert_eq!(lane.spec_hash.as_deref(), Some(hash.as_str()));
+    let plan = core.plan_repo("acme/app", None, None).await.unwrap().plan;
+    assert!(plan.ready.iter().any(|issue| issue.number == 60));
+
+    seed_issue_both(
+        &core,
+        &writer,
+        (60, "Small change"),
+        &stored.body.replace(
+            "Deliver a small change.",
+            "Deliver a small change and support batch operation.",
+        ),
+        (Some("Task"), &["area: ui", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    let plan = core.plan_repo("acme/app", None, None).await.unwrap().plan;
+    assert!(plan.refinable.iter().any(|issue| issue.number == 60));
+    assert!(!plan.ready.iter().any(|issue| issue.number == 60));
+
+    let next = handle_refine_next(
+        &core,
+        serde_json::from_value(json!({ "repo": "acme/app", "count": 1 })).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        next.next
+            .iter()
+            .any(|entry| entry.issue == 60 && entry.disposition == RefineDisposition::Redraft)
+    );
+
+    let head = "b".repeat(40);
+    let repo = RepoRecord {
+        default_sha: Some(head.clone()),
+        ..core.store.get_repo("acme/app").await.unwrap().unwrap()
+    };
+    core.store.upsert_repo(repo).await.unwrap();
+    writer.state().compare_responses.insert(
+        format!("{}...{head}", lane.base),
+        json!({
+            "status": "ahead",
+            "files": [{ "filename": "src/core/engine.rs" }],
+            "total_commits": 1
+        }),
+    );
+    let refreshed = handle_refine_refresh(
+        &core,
+        serde_json::from_value(json!({ "repo": "acme/app", "issue": 60 })).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed.action, RefineAction::Refreshed, "{refreshed:?}");
+    assert_eq!(refreshed.cleared.len(), 1);
+    let stored = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
+    let lane = valid_foreman_block(&stored.body).unwrap().lane.unwrap();
+    assert_eq!(lane.base, &head[..7]);
+    assert_eq!(lane.spec_hash.as_deref(), Some(hash.as_str()));
+    assert_ne!(hash, compute_spec_hash(&stored.body));
+    let plan = core.plan_repo("acme/app", None, None).await.unwrap().plan;
+    assert!(plan.refinable.iter().any(|issue| issue.number == 60));
+}
+
+#[tokio::test]
+async fn refine_visual_validation_accepts_acceptance_inputs_under_ui_globs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let mut repo = core
+        .store
+        .get_repo("acme/app")
+        .await?
+        .ok_or("missing repo")?;
+    let config = TEST_CONFIG_YAML
+        .replace("docs/scenarios", "web/scenarios")
+        .replace("src/ui/**", "web/**");
+    repo.config_sha = Some(sha256_hex(config.as_bytes()));
+    repo.config_yaml = Some(config.clone());
+    core.store.upsert_repo(repo).await?;
+    writer.state().config_yaml = Some(config);
+    seed_visual_apply_issue(&core, &writer).await;
+    for dry_run in [true, false] {
+        let request = visual_apply_request(dry_run, "web/scenarios/new-screen.json#state", &[]);
+        let result = handle_refine_apply(&core, request).await?;
+        assert_eq!(result.action, RefineAction::Applied, "{result:?}");
+        if dry_run {
+            assert_eq!(writer.write_count(), 0);
+        }
+    }
+    Ok(())
+}
+
+fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
+    let mut trees = BTreeMap::<String, BTreeMap<String, Value>>::new();
+    let mut blobs = BTreeMap::new();
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        let oid = format!("{:040x}", index + 1);
+        let (mut directory, name) = path.rsplit_once('/').unwrap();
+        trees.entry(directory.into()).or_default().insert(
+            name.into(),
+            json!({
+                "name": name, "mode": 0o100644, "oid": oid, "size": bytes.len()
+            }),
+        );
+        blobs.insert(oid.clone(), json!({
+            "encoding": "base64", "sha": oid, "size": bytes.len(), "content": STANDARD.encode(bytes)
+        }));
+        while let Some((parent, name)) = directory.rsplit_once('/') {
+            trees.entry(parent.into()).or_default().insert(
+                name.into(),
+                json!({
+                    "name": name, "mode": 0o040000, "oid": VISUAL_BASE, "size": 0
+                }),
+            );
+            directory = parent;
+        }
+    }
+    writer.override_response(Arc::new(move |_, _, call| match call {
+        RecordedCall::GraphqlQuery(query, variables)
+            if query.starts_with("query RefineVisualTree") =>
+        {
+            let expr = variables["expr"].as_str().unwrap();
+            let (sha, path) = expr.split_once(':').unwrap();
+            assert_eq!(sha, VISUAL_BASE);
+            let object = trees
+                .get(path)
+                .map(|tree| json!({ "entries": tree.values().rev().collect::<Vec<_>>() }));
+            Some(Ok(json!({ "repository": { "object": object } })))
+        }
+        RecordedCall::RestGet(path) => {
+            let oid = path.strip_prefix("/repos/acme/app/git/blobs/")?;
+            blobs.get(oid).cloned().map(Ok)
+        }
+        _ => None,
+    }));
+}
+
+#[tokio::test]
+async fn refine_refresh_declares_missing_design_scenarios_on_in_flight_products() {
+    let (_dir, core, clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let root = "docs/scenarios/designs";
+    let owned = "a".repeat(40);
+    let foreign = "b".repeat(40);
+    writer.override_response(Arc::new(move |state, _, call| {
+        let files = [("screen.json", &owned, "{}"), ("later.json", &foreign, r#"{"issue":999}"#)];
+        match call {
+            RecordedCall::GraphqlQuery(query, variables) if query.starts_with("query RefineVisualTree") => {
+                let path = variables["expr"].as_str()?.strip_prefix(&format!("{VISUAL_BASE}:"))?;
+                let entries: Vec<_> = if path == root {
+                    [60, 61, 62, 63].map(|issue| json!({
+                        "name": format!("{issue}-screen"), "mode": 0o040000, "oid": owned, "size": 0
+                    })).into()
+                } else {
+                    if path == format!("{root}/63-screen") {
+                        let node = &mut state.issues.get_mut("I_acme/app#63").unwrap().node;
+                        node["body"] = json!(format!("{}\nConcurrent edit\n", node["body"].as_str().unwrap()));
+                    }
+                    files.iter().map(|(name, oid, content)| json!({
+                        "name": name, "mode": 0o100644, "oid": oid, "size": content.len()
+                    })).collect()
+                };
+                Some(Ok(json!({"repository": {"object": {"entries": entries}}})))
+            }
+            RecordedCall::RestGet(path) => {
+                let id = path.strip_prefix("/repos/acme/app/git/blobs/")?;
+                let (_, oid, content) = files.iter().find(|(_, oid, _)| oid.as_str() == id)?;
+                Some(Ok(json!({
+                    "encoding": "base64", "sha": oid, "size": content.len(), "content": STANDARD.encode(content)
+                })))
+            }
+            _ => None,
+        }
+    }));
+
+    let decision = "### Decision, 2025-01-01 (founder): keep keyboard navigation";
+    for (issue, running, gate) in [
+        (60, true, None),
+        (61, false, None),
+        (62, true, Some("needs: human")),
+        (63, true, None),
+    ] {
+        let spec = format!("{VISUAL_ISSUE_BODY}\n{decision}\n\nKeep existing shortcuts.\n");
+        let hash = if issue == 61 {
+            "c".repeat(64)
+        } else {
+            compute_spec_hash(&spec)
+        };
+        let body = format!(
+            "{spec}\n## Foreman\n~~~yaml\nlane: {{base: \"{VISUAL_BASE}\", refreshed_at: \"2025-10-01T00:00:00Z\", touches: [src/ui/home.tsx], spec_hash: {hash}}}\n~~~\n"
+        );
+        let labels = ["area: ui", "priority: p1", "spec: ready"]
+            .into_iter()
+            .chain(gate)
+            .collect::<Vec<_>>();
+        seed_issue_both(
+            &core,
+            &writer,
+            (issue, "Product issue"),
+            &body,
+            (Some("Task"), &labels),
+        )
+        .await;
+        if running {
+            let mut lane = starting_lane(&format!("attempt-{issue}"), "acme/app", issue, 1);
+            lane.state = LaneState::Running;
+            core.store.insert_lane(lane).await.unwrap();
+        } else {
+            let mut pull = make_pull("acme/app", 70, VISUAL_BASE, VISUAL_BASE);
+            pull.closing_issues = vec![issue];
+            core.store.upsert_pull(pull).await.unwrap();
+        }
+        let params = RefineRefreshParams {
+            repo: "acme/app".into(),
+            issue,
+            expect_revision: Some(sha256_hex(body.as_bytes())),
+            dry_run: true,
+            goal: None,
+            today: None,
+        };
+        let writes = writer.write_count();
+        if issue == 63 {
+            let result = handle_refine_refresh(
+                &core,
+                RefineRefreshParams {
+                    dry_run: false,
+                    ..params
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.action, RefineAction::Refused);
+            assert_eq!(writer.write_count(), writes);
+            continue;
+        }
+        let preview = handle_refine_refresh(&core, params.clone()).await.unwrap();
+        assert_eq!(writer.write_count(), writes);
+        if gate.is_some() {
+            assert_eq!(preview.action, RefineAction::Refused);
+            assert!(preview.changes.is_empty());
+            continue;
+        }
+
+        let path = format!("{root}/{issue}-screen/screen.json");
+        assert_eq!(preview.action, RefineAction::DesignDeclared);
+        assert_eq!(preview.refreshed_at, Some(format_rfc3339_utc(clock.get())));
+        assert_eq!(preview.warnings.len(), 1);
+        assert!(preview.warnings[0].contains(&path));
+        assert!(matches!(preview.changes.as_slice(), [change] if change.section == "Choices made"));
+        let declared = &preview.changes[0].after;
+        assert!(
+            declared
+                .find(&format!("- Visual scenario: {path}"))
+                .unwrap()
+                < declared.find(decision).unwrap()
+        );
+        assert!(!declared.contains("later.json"));
+        let published = handle_refine_refresh(
+            &core,
+            RefineRefreshParams {
+                dry_run: false,
+                ..params.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.action, RefineAction::DesignDeclared);
+        assert_eq!(published.changes, preview.changes);
+        assert_eq!(writer.write_count(), writes + 1);
+        let stored = core
+            .store
+            .get_issue("acme/app", issue)
+            .await
+            .unwrap()
+            .unwrap();
+        let lane = valid_foreman_block(&stored.body).unwrap().lane.unwrap();
+        let expected = if issue == 61 {
+            hash
+        } else {
+            compute_spec_hash(&stored.body)
+        };
+        assert_eq!(lane.spec_hash, Some(expected));
+        assert_eq!(lane.base, VISUAL_BASE);
+
+        let no_missing = handle_refine_refresh(
+            &core,
+            RefineRefreshParams {
+                expect_revision: None,
+                ..params
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_missing.action, RefineAction::Refused);
+        assert!(no_missing.changes.is_empty());
+    }
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refine_visual_validation_checks_pinned_ui_evidence_on_preview_and_apply()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let png = foreman_test_support::make_seeded_png(1, 1, 42);
+    let large_png = foreman_test_support::make_seeded_png(720, 720, 42);
+    assert!(large_png.len() > 1024 * 1024);
+    for (scenario, image, declare, expected) in [
+        (
+            Some(VISUAL_SCENARIO_JSON),
+            Some(large_png.as_slice()),
+            true,
+            RefineAction::Applied,
+        ),
+        (None, Some(png.as_slice()), true, RefineAction::Refused),
+        (
+            Some(VISUAL_SCENARIO_JSON),
+            None,
+            true,
+            RefineAction::Refused,
+        ),
+        (
+            Some(b"{".as_slice()),
+            Some(png.as_slice()),
+            true,
+            RefineAction::Refused,
+        ),
+        (
+            Some(VISUAL_SCENARIO_JSON),
+            Some(b"not a PNG".as_slice()),
+            true,
+            RefineAction::Refused,
+        ),
+        (
+            Some(VISUAL_SCENARIO_JSON),
+            Some(png.as_slice()),
+            false,
+            RefineAction::Refused,
+        ),
+    ] {
+        let files = [
+            (VISUAL_SCENARIO_PATH, scenario),
+            ("docs/scenarios/home.png", image),
+            ("docs/scenarios/unrelated.json", Some(b"{".as_slice())),
+            ("recipes/ui/checks.json", Some(VISUAL_CHECKS_JSON)),
+        ];
+        let files: Vec<_> = files
+            .into_iter()
+            .filter_map(|(path, bytes)| bytes.map(|b| (path, b)))
+            .collect();
+        mock_visual_evidence(&writer, &files);
+        seed_visual_apply_issue(&core, &writer).await;
+        writer.clear();
+        let declared = [VISUAL_SCENARIO_PATH];
+        for dry_run in [true, false] {
+            let result = handle_refine_apply(
+                &core,
+                visual_apply_request(
+                    dry_run,
+                    "src/ui/home.tsx",
+                    if declare { &declared } else { &[] },
+                ),
+            )
+            .await?;
+            assert_eq!(result.action, expected, "{result:?}");
+            assert_eq!(
+                result
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.rule == "visual-scenario-unvalidated"),
+                expected == RefineAction::Refused,
+                "{result:?}"
+            );
+            let missing = result
+                .gaps
+                .iter()
+                .filter(|gap| gap.rule == "visual-scenario-missing")
+                .count();
+            assert!(declare || missing == 1, "{result:?}");
+            if dry_run || expected == RefineAction::Refused {
+                assert_eq!(writer.write_count(), 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refine_brief_lists_pinned_visual_scenarios_and_designs() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let alternate = "docs/scenarios/designs/60-z-previous/missing-note.json";
+    let design_scenario: &[u8] = br#"{
+            "issue": null,
+            "recipe": { "reference": "recipes/ui#main" },
+            "reference": { "kind": "approved_design" },
+            "acceptance": { "details": ["Keep the heading visible", "Name the link"] }
+        }"#;
+    mock_visual_evidence(
+        &writer,
+        &[
+            (VISUAL_SCENARIO_PATH, VISUAL_SCENARIO_JSON),
+            (DESIGN_SCENARIO_PATH, design_scenario),
+            (FOREIGN_DESIGN_PATH, br#"{"issue": 61}"#),
+            (alternate, br#"{"issue": 60}"#),
+            (
+                "docs/scenarios/designs/60-small-change/NOTE.md",
+                b"Design note",
+            ),
+        ],
+    );
+    let params = RefineBriefParams {
+        repo: "acme/app".into(),
+        issue: 60,
+        goal: None,
+        force: false,
+        today: None,
+    };
+    let result = handle_refine_brief(&core, params.clone()).await.unwrap();
+    assert_eq!(result.action, RefineBriefAction::Brief);
+    let brief = result.brief.unwrap();
+    validate_command_result("refine-brief-payload", &json!(&brief)).unwrap();
+    let visual = brief.visual_qa.unwrap();
+    assert_eq!(
+        visual["scenarios"],
+        json!([
+            { "path": FOREIGN_DESIGN_PATH, "recipe": null, "reference_kind": null, "issue": 61, "acceptance_details": [] },
+            { "path": DESIGN_SCENARIO_PATH, "recipe": "recipes/ui#main", "reference_kind": "approved_design", "issue": null,
+              "acceptance_details": ["Keep the heading visible", "Name the link"] },
+            { "path": alternate, "recipe": null, "reference_kind": null, "issue": 60, "acceptance_details": [] },
+            { "path": VISUAL_SCENARIO_PATH, "recipe": "recipes/ui#main", "reference_kind": null, "issue": null, "acceptance_details": [] },
+        ])
+    );
+    assert_eq!(
+        visual["design"],
+        json!({
+            "directory": DESIGN_DIRECTORY,
+            "note": "docs/scenarios/designs/60-small-change/NOTE.md",
+            "directories": [
+                { "directory": DESIGN_DIRECTORY, "note": "docs/scenarios/designs/60-small-change/NOTE.md" },
+                { "directory": "docs/scenarios/designs/60-z-previous/", "note": null },
+            ],
+            "scenarios": [
+                { "path": DESIGN_SCENARIO_PATH, "recipe": "recipes/ui#main" },
+                { "path": alternate, "recipe": null },
+            ],
+        })
+    );
+
+    writer.fail_when(|call| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.starts_with("query RefineVisualTree")));
+    let result = handle_refine_brief(&core, params.clone()).await.unwrap();
+    assert_eq!(result.action, RefineBriefAction::Brief);
+    let brief = result.brief.unwrap();
+    validate_command_result("refine-brief-payload", &json!(&brief)).unwrap();
+    let visual = brief.visual_qa.unwrap();
+    assert_eq!(visual["scenario_dir"], "docs/scenarios");
+    assert!(visual.get("scenarios").is_none());
+    assert!(visual.get("design").is_none());
+
+    let repo_slug = foreman_git::RepoSlug::parse("acme/app").unwrap();
+    let local_base = foreman_git::BaseTreeManager::new(&core.config.bases_root)
+        .base_tree_path(&repo_slug, VISUAL_BASE)
+        .unwrap();
+    for (rel, content) in [
+        (VISUAL_SCENARIO_PATH, VISUAL_SCENARIO_JSON),
+        (DESIGN_SCENARIO_PATH, design_scenario),
+        (
+            "docs/scenarios/designs/60-small-change/NOTE.md",
+            b"# Design\n".as_slice(),
+        ),
+    ] {
+        let target = local_base.join(rel);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, content).unwrap();
+    }
+    let result = handle_refine_brief(&core, params.clone()).await.unwrap();
+    let brief = result.brief.unwrap();
+    let visual = brief.visual_qa.unwrap();
+    assert_eq!(
+        visual["scenarios"],
+        json!([
+            { "path": DESIGN_SCENARIO_PATH, "recipe": "recipes/ui#main", "reference_kind": "approved_design", "issue": null,
+              "acceptance_details": ["Keep the heading visible", "Name the link"] },
+            { "path": VISUAL_SCENARIO_PATH, "recipe": "recipes/ui#main", "reference_kind": null, "issue": null, "acceptance_details": [] },
+        ])
+    );
+    assert_eq!(
+        visual["design"],
+        json!({
+            "directory": DESIGN_DIRECTORY,
+            "note": "docs/scenarios/designs/60-small-change/NOTE.md",
+            "directories": [
+                { "directory": DESIGN_DIRECTORY, "note": "docs/scenarios/designs/60-small-change/NOTE.md" },
+            ],
+            "scenarios": [
+                { "path": DESIGN_SCENARIO_PATH, "recipe": "recipes/ui#main" },
+            ],
+        })
+    );
+
+    let other_sha = "f".repeat(40);
+    let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+    repo.default_sha = Some(other_sha);
+    core.store.upsert_repo(repo).await.unwrap();
+    let result = handle_refine_brief(&core, params).await.unwrap();
+    let visual = result.brief.unwrap().visual_qa.unwrap();
+    assert!(visual.get("scenarios").is_none());
+    assert!(visual.get("design").is_none());
+}
+
+#[tokio::test]
+async fn design_reports_only_product_owned_scenarios_in_path_order() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let first = "docs/scenarios/designs/60-small-change/first.json";
+    let params = DesignParams {
+        repo: "acme/app".into(),
+        product: 60,
+        mode: DesignMode::Report,
+        dry_run: false,
+    };
+    for (files, expected) in [
+        (&[][..], &[][..]),
+        (
+            &[
+                (DESIGN_SCENARIO_PATH, VISUAL_SCENARIO_JSON),
+                (first, br#"{"issue": null}"#.as_slice()),
+                (FOREIGN_DESIGN_PATH, br#"{"issue": 61}"#.as_slice()),
+                (
+                    "docs/scenarios/designs/600-other/screen.json",
+                    b"{}".as_slice(),
+                ),
+            ][..],
+            &[first, DESIGN_SCENARIO_PATH][..],
+        ),
+    ] {
+        mock_visual_evidence(&writer, files);
+        let result = handle_design(&core, params.clone()).await.unwrap();
+        assert_eq!(result.design_directory.as_deref(), Some(DESIGN_DIRECTORY));
+        assert_eq!(result.scenarios, expected);
+    }
+    assert_eq!(writer.write_count(), 0);
+}
+
+#[tokio::test]
+async fn refine_visual_validation_checks_design_ownership_and_each_required_recipe() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let config = TEST_CONFIG_YAML.replace(
+        "design:\n",
+        "    - paths: ['src/detail/**']\n      recipes: ['recipes/detail#detail']\ndesign:\n",
+    );
+    let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+    repo.config_sha = Some(sha256_hex(config.as_bytes()));
+    repo.config_yaml = Some(config.clone());
+    core.store.upsert_repo(repo).await.unwrap();
+    writer.state().config_yaml = Some(config);
+    seed_visual_apply_issue(&core, &writer).await;
+    let png = foreman_test_support::make_seeded_png(1, 1, 42);
+    let undeclared = format!("visual-design-undeclared: {DESIGN_SCENARIO_PATH}");
+    let owner = format!("visual-scenario-invalid: {VISUAL_SCENARIO_PATH}: names_other_issue");
+    let recipe_gap =
+        format!("visual-recipe-unresolved: {VISUAL_SCENARIO_PATH}: recipes/ui#unknown");
+    let missing_main = "visual-scenario-missing: recipes/ui#main";
+    let wrong_owner = [owner.as_str(), missing_main];
+    let unresolved = [recipe_gap.as_str(), missing_main];
+    let missing_detail = ["visual-scenario-missing: recipes/detail#detail"];
+    let core_touch = "src/core/engine.rs";
+    let ui_touch = "src/ui/home.tsx";
+    let both_areas = "src/ui/home.tsx, src/detail/page.tsx";
+    let home = Some(VISUAL_SCENARIO_PATH);
+    let design = Some(DESIGN_SCENARIO_PATH);
+    for (declared, issue, check, touches, expected) in [
+        (None, None, "main", core_touch, &[undeclared.as_str()][..]),
+        (design, Some(json!(60)), "main", core_touch, &[]),
+        (design, Some(Value::Null), "main", core_touch, &[]),
+        (home, Some(json!(0)), "main", ui_touch, &[]),
+        (home, Some(json!(61)), "main", ui_touch, &wrong_owner),
+        (home, None, "unknown", ui_touch, &unresolved),
+        (home, None, "main", both_areas, &missing_detail),
+    ] {
+        let path = declared.unwrap_or(DESIGN_SCENARIO_PATH);
+        let recipe = format!("recipes/ui#{check}");
+        let mut scenario =
+            json!({ "recipe": { "reference": recipe }, "reference": { "path": "home.png" } });
+        if let Some(issue) = issue {
+            scenario["issue"] = issue;
+        }
+        let bytes = serde_json::to_vec(&scenario).unwrap();
+        let image = format!("{}/home.png", path.rsplit_once('/').unwrap().0);
+        mock_visual_evidence(
+            &writer,
+            &[
+                (path, &bytes),
+                (&image, &png),
+                ("recipes/ui/checks.json", VISUAL_CHECKS_JSON),
+                (
+                    "recipes/detail/checks.json",
+                    br#"{"checks":[{"id":"detail"}]}"#,
+                ),
+            ],
+        );
+        let result = handle_refine_apply(
+            &core,
+            visual_apply_request(true, touches, declared.as_slice()),
+        )
+        .await
+        .unwrap();
+        let gaps: Vec<_> = result.gaps.iter().map(|gap| gap.message.as_str()).collect();
+        assert_eq!(gaps, expected, "{path}: {recipe}");
+        assert_eq!(
+            result.action,
+            if expected.is_empty() {
+                RefineAction::Applied
+            } else {
+                RefineAction::Refused
+            },
+            "{result:?}"
+        );
+    }
+    assert_eq!(writer.write_count(), 0);
+}
+
+#[tokio::test]
+async fn refine_visual_validation_gates_extending_foreign_approved_design() {
+    const ISSUE: u64 = 3422;
+    const EXPLORE: &str = "docs/scenarios/explore-populated.json";
+    const SOURCE_HEALTH: &str = "docs/scenarios/designs/system-observability/source-health.json";
+    const EARLIER_DESIGN: &str = "docs/scenarios/designs/3396-other/source-health.json";
+    const SIMILAR_ISSUE: &str = "docs/scenarios/designs/34220-other/source-health.json";
+    const NESTED_DESIGN: &str = "docs/scenarios/designs/3422-current/sub/screen.json";
+    const REGRESSION: &str = "  Rendered element: none (regression check)\n";
+    const CAPACITY: &str =
+        "  Rendered element: Continuous connector Source health cards capacity block\n";
+    const BASELINE: &str = "accepted_regression_baseline";
+
+    #[derive(Clone, Copy)]
+    enum DesignGate {
+        Enabled,
+        ExistingDesign,
+        NoDesignPolicy,
+        NoVisualValidation,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Case<'a> {
+        path: &'a str,
+        reference_kind: &'a str,
+        owner: Option<&'a Value>,
+        issue_type: &'a str,
+        elements: &'a str,
+        live_decision: &'a str,
+        draft_footer: &'a str,
+        gate: DesignGate,
+        refusal_detail: Option<&'a str>,
+    }
+
+    let extension = Case {
+        path: SOURCE_HEALTH,
+        reference_kind: "approved_design",
+        owner: None,
+        issue_type: "Feature",
+        elements: CAPACITY,
+        live_decision: "",
+        draft_footer: "",
+        gate: DesignGate::Enabled,
+        refusal_detail: Some(SOURCE_HEALTH),
+    };
+    let applied = Case {
+        refusal_detail: None,
+        ..extension
+    };
+    let coordinator_decision =
+        "### Decision, 2026-12-21 (coordinator; D1): keep source-health layout";
+    let waiver = format!("For `{SOURCE_HEALTH}`, the existing design holds.");
+    let decisions = [
+        (
+            "live coordinator decision",
+            format!("{coordinator_decision}\n\n{waiver}"),
+            applied,
+        ),
+        (
+            "superseded decision",
+            format!(
+                "{coordinator_decision}\n\n{waiver}\n\n### Decision, 2026-12-22 (founder; D2; supersedes D1): require a design"
+            ),
+            extension,
+        ),
+        (
+            "duplicate decision identity",
+            format!(
+                "{coordinator_decision}\n\n{waiver}\n\n### Decision, 2026-12-22 (founder; D1): require a design"
+            ),
+            extension,
+        ),
+        (
+            "supersession cycle",
+            format!(
+                "### Decision, 2026-12-21 (coordinator; D1; supersedes D2)\n\n{waiver}\n\n### Decision, 2026-12-22 (founder; D2; supersedes D1)"
+            ),
+            extension,
+        ),
+        (
+            "missing superseded decision",
+            format!("### Decision, 2026-12-21 (coordinator; D1; supersedes D2)\n\n{waiver}"),
+            extension,
+        ),
+        (
+            "malformed decision identity",
+            format!("### Decision, 2026-12-21 (coordinator; D0): keep layout\n\n{waiver}"),
+            extension,
+        ),
+        (
+            "line-wrapped waiver",
+            format!(
+                "{coordinator_decision}\n\nFor `{SOURCE_HEALTH}`, the existing\n  design   holds."
+            ),
+            applied,
+        ),
+        (
+            "case-insensitive founder decision",
+            format!(
+                "### dEcIsIoN, 2024-02-29 (FoUnDeR): `{SOURCE_HEALTH}`\n\nExisting DESIGN holds."
+            ),
+            applied,
+        ),
+        (
+            "case-mismatched path",
+            format!(
+                "{coordinator_decision}\n\n{}",
+                waiver.replace("source-health.json", "Source-Health.json")
+            ),
+            extension,
+        ),
+        (
+            "deeper decision heading",
+            format!("#{coordinator_decision}\n\n{waiver}"),
+            extension,
+        ),
+        (
+            "different scenario",
+            format!("{coordinator_decision}\n\nExisting design holds for `{EXPLORE}`."),
+            extension,
+        ),
+        (
+            "path embedded in another path",
+            format!(
+                "{coordinator_decision}\n\nExisting design holds for `{SOURCE_HEALTH}.backup`."
+            ),
+            extension,
+        ),
+        (
+            "fenced decision",
+            format!("~~~markdown\n{coordinator_decision}\n\n{waiver}\n~~~"),
+            extension,
+        ),
+        (
+            "fenced waiver text",
+            format!("{coordinator_decision}\n\n```text\n{waiver}\n```"),
+            extension,
+        ),
+        (
+            "waiver outside decision subsection",
+            format!("{coordinator_decision}\n\n### Notes\n\n{waiver}"),
+            extension,
+        ),
+        (
+            "unauthorized role",
+            format!("### Decision, 2026-12-21 (implementer): keep layout\n\n{waiver}"),
+            extension,
+        ),
+        (
+            "invalid calendar date",
+            format!("### Decision, 2026-02-29 (coordinator): keep layout\n\n{waiver}"),
+            extension,
+        ),
+    ];
+    let png = foreman_test_support::make_seeded_png(1, 1, 42);
+    let baseline = serde_json::to_vec(&json!({
+        "recipe": { "reference": "recipes/ui#main" },
+        "reference": { "kind": BASELINE, "path": "home.png" }
+    }))
+    .unwrap();
+    let cases = [
+        ("feature extends source health", extension),
+        (
+            "regression baseline with changed element",
+            Case {
+                reference_kind: BASELINE,
+                ..applied
+            },
+        ),
+        (
+            "bug",
+            Case {
+                issue_type: "Bug",
+                ..applied
+            },
+        ),
+        (
+            "regression only",
+            Case {
+                elements: REGRESSION,
+                ..applied
+            },
+        ),
+        (
+            "missing rendered element",
+            Case {
+                elements: "",
+                ..extension
+            },
+        ),
+        (
+            "owned directory",
+            Case {
+                path: "docs/scenarios/designs/3422-current/screen.json",
+                ..applied
+            },
+        ),
+        (
+            "nested under an owned directory",
+            Case {
+                path: NESTED_DESIGN,
+                refusal_detail: Some(NESTED_DESIGN),
+                ..extension
+            },
+        ),
+        (
+            "explicit owner",
+            Case {
+                owner: Some(&json!(ISSUE)),
+                ..applied
+            },
+        ),
+        (
+            "null owner under earlier design",
+            Case {
+                path: EARLIER_DESIGN,
+                owner: Some(&Value::Null),
+                refusal_detail: Some(EARLIER_DESIGN),
+                ..extension
+            },
+        ),
+        (
+            "directory with a similar issue number",
+            Case {
+                path: SIMILAR_ISSUE,
+                refusal_detail: Some(SIMILAR_ISSUE),
+                ..extension
+            },
+        ),
+        (
+            "existing design issue",
+            Case {
+                gate: DesignGate::ExistingDesign,
+                ..applied
+            },
+        ),
+        (
+            "draft decision only",
+            Case {
+                draft_footer: &format!(
+                    "## Decisions\n\n### Decision, 2026-12-21 (coordinator): existing design holds for `{SOURCE_HEALTH}`"
+                ),
+                ..extension
+            },
+        ),
+        (
+            "duplicate declarations with a changed element",
+            Case {
+                elements: &format!(
+                    "{REGRESSION}- Visual scenario: {SOURCE_HEALTH}\n{CAPACITY}- Visual scenario: {SOURCE_HEALTH}\n{CAPACITY}"
+                ),
+                ..extension
+            },
+        ),
+        (
+            "explicit design need emits one refusal",
+            Case {
+                draft_footer: "## Open questions\n\n- Design needed: Source health capacity block",
+                refusal_detail: Some("Source health capacity block"),
+                ..extension
+            },
+        ),
+        (
+            "no design policy",
+            Case {
+                gate: DesignGate::NoDesignPolicy,
+                ..applied
+            },
+        ),
+        (
+            "visual validation omitted",
+            Case {
+                gate: DesignGate::NoVisualValidation,
+                ..applied
+            },
+        ),
+    ];
+    let decision_cases = decisions.iter().map(|(name, decision, case)| {
+        (
+            *name,
+            Case {
+                live_decision: decision,
+                ..*case
+            },
+        )
+    });
+    for (name, case) in decision_cases.chain(cases) {
+        let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+        let path = case.path;
+        match case.gate {
+            DesignGate::ExistingDesign => {
+                seed_issue_both(
+                    &core,
+                    &writer,
+                    (3423, "Design the capacity block"),
+                    "## Foreman\n```yaml\ndesign: { for: 3422 }\n```\n",
+                    (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+                )
+                .await;
+            }
+            DesignGate::NoDesignPolicy => {
+                let config = TEST_CONFIG_YAML.replace(
+                    "design:\n  skill: visual-design\n  sources:\n    - docs/design.md\n",
+                    "",
+                );
+                let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+                repo.config_sha = Some(sha256_hex(config.as_bytes()));
+                repo.config_yaml = Some(config.clone());
+                core.store.upsert_repo(repo).await.unwrap();
+                writer.state().config_yaml = Some(config);
+            }
+            DesignGate::Enabled | DesignGate::NoVisualValidation => {}
+        }
+        seed_issue_both(
+            &core,
+            &writer,
+            (ISSUE, "Show connector capacity"),
+            &format!("{VISUAL_ISSUE_BODY}\n{}\n", case.live_decision),
+            (
+                Some(case.issue_type),
+                &["area: ui", "priority: p1", "spec: draft"],
+            ),
+        )
+        .await;
+        let mut scenario = json!({
+            "recipe": { "reference": "recipes/ui#main" },
+            "reference": { "kind": case.reference_kind, "path": "home.png" },
+            "acceptance": { "details": ["Keep the heading visible"] }
+        });
+        if let Some(owner) = case.owner {
+            scenario["issue"] = owner.clone();
+        }
+        let bytes = serde_json::to_vec(&scenario).unwrap();
+        let image = format!("{}/home.png", path.rsplit_once('/').unwrap().0);
+        mock_visual_evidence(
+            &writer,
+            &[
+                (EXPLORE, &baseline),
+                ("docs/scenarios/home.png", &png),
+                (path, &bytes),
+                (&image, &png),
+                ("recipes/ui/checks.json", VISUAL_CHECKS_JSON),
+            ],
+        );
+        let mut choices = format!(
+            "- Visual scenario: {EXPLORE}\n{REGRESSION}- Visual scenario: {path}\n{}",
+            case.elements
+        );
+        if case.issue_type == "Bug" {
+            choices.insert_str(
+                0,
+                &format!(
+                    "- Evidence plan (bug): Visual QA reproduction {path} shows stale capacity.\n"
+                ),
+            );
+        }
+        for dry_run in [true, false] {
+            if !dry_run && !case.live_decision.is_empty() {
+                let mut stored = core
+                    .store
+                    .get_issue("acme/app", ISSUE)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                stored.body = VISUAL_ISSUE_BODY.to_owned();
+                core.store.upsert_issue(stored).await.unwrap();
+            }
+            let mut request =
+                visual_apply_request_with_choices(dry_run, "src/ui/home.tsx", &choices);
+            request.issue = ISSUE;
+            request.validate_visual = !matches!(case.gate, DesignGate::NoVisualValidation);
+            request.draft_body.push('\n');
+            request.draft_body.push_str(case.draft_footer);
+            let result = handle_refine_apply(&core, request).await.unwrap();
+            if let Some(detail) = case.refusal_detail {
+                assert_eq!(result.action, RefineAction::Refused, "{name}: {result:?}");
+                let [gap] = result.gaps.as_slice() else {
+                    panic!("{name}: {result:?}");
+                };
+                assert_eq!(gap.section, RefineGapSection::ChoicesMade, "{name}");
+                assert_eq!(gap.rule, "design-needed", "{name}");
+                assert!(gap.message.contains(detail), "{name}: {gap:?}");
+                assert!(
+                    gap.message.contains("foreman design acme/app 3422 --file"),
+                    "{name}: {gap:?}"
+                );
+            } else {
+                assert_eq!(result.action, RefineAction::Applied, "{name}: {result:?}");
+            }
+            if dry_run || case.refusal_detail.is_some() {
+                assert_eq!(writer.write_count(), 0, "{name}");
+            } else {
+                assert!(writer.write_count() > 0, "{name}");
+            }
+        }
+        core.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lane_socket_hard_refuses_all_nine_refine_and_measure_ops() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_daemon_config(dir.path(), None);
+    cfg.lane_socket_path = Some(dir.path().join("run/foremand-lane.sock"));
+    let lane_sock = cfg.lane_socket_path.clone().unwrap();
+    let daemon = ForemandBuilder::new(cfg)
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_webhook_enabled(false)
+        .start()
+        .await
+        .unwrap();
+
+    let ops = [
+        "refine.next",
+        "refine.brief",
+        "refine.apply",
+        "refine.refresh",
+        "measure.ticket",
+        "measure.claim",
+        "measure.import",
+        "measure.open_verification",
+        "measure.refresh",
+    ];
+    let handle = tokio::task::spawn_blocking(move || {
+        for op in ops {
+            let mut client = SyncUnixRpcClient::connect(
+                &lane_sock,
+                SyncRpcConfig {
+                    max_frame_bytes: MAX_CONTROL_FRAME_BYTES,
+                    ..SyncRpcConfig::default()
+                },
+            )
+            .unwrap();
+            let err = client.call(op, json!({})).unwrap_err();
+            match err {
+                foreman_ipc::IpcError::Remote { code, .. } => {
+                    assert_eq!(
+                        code, ERR_FORBIDDEN,
+                        "op {op} must be ERR_FORBIDDEN on lane socket"
+                    );
+                }
+                other => panic!("expected Remote ERR_FORBIDDEN for {op}, got {other:?}"),
+            }
+        }
+    });
+    handle.await.unwrap();
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refine_next_brief_apply_and_refresh_end_to_end() {
+    let now = 1_760_000_000i64;
+    let main_sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let main_short = "abcdef1";
+    let old_short = "1111111";
+    let (_dir, core, _clock, writer) = build_core_and_repo(now, main_sha).await;
+
+    seed_issue_both(
+        &core,
+        &writer,
+        (1, "Core Epic"),
+        "## Goal\nDeliver core.\n\n## Done when\n- [ ] Leaves merged.\n\n## Out of scope\nNone.\n\n## Choices made\nDirect.\n",
+        (Some("Epic"), &["area: core", "priority: p1"]),
+    )
+    .await;
+
+    let issue2_body = "\
+## Goal
+Add widget support.
+
+## Done when
+- [ ] Widget renders cleanly with bounded output
+
+## Out of scope
+None.
+
+## Choices made
+- Existing choice stays intact.
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (2, "Add widget"),
+        issue2_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+
+    let old_yaml = format!(
+        "\
+not_before: \"2025-01-01\"
+lane:
+  base: \"{old_short}\"
+  refreshed_at: 2025-09-01T00:00:00Z
+  touches:
+    - src/mod.rs
+  reads: []
+  resources: []
+  run_surface: none
+"
+    );
+    let issue3_body = format!(
+        "\
+## Goal
+Refresh target.
+
+## Done when
+- [ ] Passes checks.
+
+## Out of scope
+None.
+
+## Choices made
+- Refinement path: routine
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: direct implementation
+
+## Foreman
+```text
+{old_yaml}```
+
+~~~yaml
+{old_yaml}~~~
+"
+    );
+    seed_issue_both(
+        &core,
+        &writer,
+        (3, "Ready stale base"),
+        &issue3_body,
+        (Some("Task"), &["area: core", "priority: p2", "spec: ready"]),
+    )
+    .await;
+
+    let issue4_body = "\
+## Goal
+Design widget.
+
+## Done when
+- [ ] Design scenarios recorded.
+
+## Out of scope
+None.
+
+## Choices made
+- Design sketch.
+
+## Foreman
+```yaml
+design:
+  for: 2
+```
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (4, "Design for #2"),
+        issue4_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+
+    for child in [2u64, 3, 4] {
+        core.store
+            .upsert_issue_relation(
+                "acme/app",
+                IssueRelation {
+                    parent_or_blocked: 1,
+                    child_or_blocker: child,
+                    kind: IssueRelationKind::SubIssue,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let next = handle_refine_next(
+        &core,
+        RefineNextParams {
+            repo: "acme/app".into(),
+            tried: vec![],
+            written: vec![],
+            in_progress: vec![],
+            count: Some(3),
+            goal: Some(json!({ "version": 1, "select": { "under": 1 } })),
+            limit: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!next.complete, "unexpected complete next: {next:?}");
+    assert!(
+        next.next.iter().any(|e| e.issue == 4
+            && e.disposition == RefineDisposition::Adopt
+            && e.command.is_some()),
+        "expected #4 Adopt in {next:?}"
+    );
+    assert!(next.next.iter().any(|e| e.issue == 2
+        && e.disposition == RefineDisposition::Redraft
+        && e.draft_path.is_some()));
+
+    let next_done = handle_refine_next(
+        &core,
+        RefineNextParams {
+            repo: "acme/app".into(),
+            tried: vec![2],
+            written: vec![2],
+            in_progress: vec![],
+            count: Some(2),
+            goal: Some(json!({ "version": 1, "select": { "under": 1 } })),
+            limit: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(next_done.complete);
+    assert_eq!(
+        next_done.reason.as_deref(),
+        Some("a tracker write ended the wake")
+    );
+
+    for (path, text) in [
+        ("lane-note", "Prefer the existing widget harness.\n"),
+        (
+            "production-gates",
+            "Check the widget rollout after merge.\n",
+        ),
+    ] {
+        writer.state().file_at_ref.insert(
+            format!("{main_sha}:.github/foreman/{path}.md"),
+            Some(text.to_owned()),
+        );
+    }
+    let brief_res = handle_refine_brief(
+        &core,
+        RefineBriefParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            goal: Some(json!({ "version": 1, "select": { "under": 1 } })),
+            force: false,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(brief_res.action, RefineBriefAction::Brief);
+    let rendered = brief_res.rendered.unwrap();
+    let brief = brief_res.brief.unwrap();
+    for (guidance, expected) in [
+        (
+            brief.lane_note.as_deref(),
+            "Prefer the existing widget harness.\n",
+        ),
+        (
+            brief.production_gates.as_deref(),
+            "Check the widget rollout after merge.\n",
+        ),
+    ] {
+        assert_eq!(guidance, Some(expected));
+        assert!(rendered.contains(expected));
+    }
+    assert_eq!(brief.main, main_short);
+    assert_eq!(brief.epic.as_ref().map(|e| e.number), Some(1));
+    assert!(
+        brief
+            .instructions
+            .contains("gh issue view 2 --repo acme/app")
+    );
+
+    let design_brief = handle_refine_brief(
+        &core,
+        RefineBriefParams {
+            repo: "acme/app".into(),
+            issue: 4,
+            goal: None,
+            force: false,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(design_brief.action, RefineBriefAction::Refused);
+
+    let bad_draft_missing_choice = format!(
+        "\
+## Choices made
+- Refinement path: routine — small widget
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders widget
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/widget.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let res_missing = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            draft_body: bad_draft_missing_choice,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_missing.action, RefineAction::Refused);
+    assert!(!res_missing.findings.is_empty());
+    assert_eq!(writer.write_count(), 0);
+
+    let spoofed_amendment_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine — small widget
+- Existing choice stays intact.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: narrowed: \"Widget renders cleanly with bounded\" deferred follow-up
+  Authority: founder in session
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/widget.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let res_spoof = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            draft_body: spoofed_amendment_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_spoof.action, RefineAction::Refused);
+    assert!(
+        res_spoof
+            .gaps
+            .iter()
+            .any(|g| g.rule == "scope-amendment-unauthorized")
+    );
+    assert_eq!(writer.write_count(), 0);
+
+    let valid_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine — small widget
+- Existing choice stays intact.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders widget in src/widget.rs
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/widget.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+
+## Open questions
+None.
+"
+    );
+    let rev_mismatch = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            draft_body: valid_draft.clone(),
+            validate_visual: false,
+            expect_revision: Some("0".repeat(64)),
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev_mismatch.action, RefineAction::Refused);
+    assert_eq!(writer.write_count(), 0);
+
+    for (draft_base, fence, action) in [
+        (main_short, "```", RefineAction::Applied),
+        (main_sha, "~~~", RefineAction::Applied),
+        (
+            "0000000000000000000000000000000000000000",
+            "```",
+            RefineAction::Refused,
+        ),
+    ] {
+        let dry_ok = handle_refine_apply(
+            &core,
+            RefineApplyParams {
+                repo: "acme/app".into(),
+                issue: 2,
+                draft_body: valid_draft
+                    .replace(main_short, draft_base)
+                    .replace("```", fence),
+                validate_visual: false,
+                expect_revision: Some(sha256_hex(issue2_body.as_bytes())),
+                dry_run: true,
+                basis: None,
+                goal: None,
+                today: Some("2025-10-10".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry_ok.action, action, "{draft_base}, {fence}: {dry_ok:?}");
+        assert!(dry_ok.dry_run);
+        if action == RefineAction::Applied {
+            assert_eq!(dry_ok.labels.add, vec!["spec: ready"]);
+            assert_eq!(dry_ok.labels.remove, vec!["spec: draft"]);
+        } else {
+            assert_eq!(dry_ok.findings, ["draft lane needs a quoted base SHA"]);
+        }
+    }
+    assert_eq!(writer.write_count(), 0);
+
+    seed_issue_both(
+        &core,
+        &writer,
+        (6, "Widget variant"),
+        issue2_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    for (issue, suffix, rule) in [
+        (2, "", "design-needed-existing"),
+        (2, "\n## Unknown section\n", "design-needed-existing"),
+        (6, "", "design-needed"),
+    ] {
+        let reply = handle_refine_apply(
+            &core,
+            RefineApplyParams {
+                repo: "acme/app".into(),
+                issue,
+                draft_body: valid_draft.replace("None.", "Design needed: widget panel") + suffix,
+                validate_visual: false,
+                expect_revision: None,
+                dry_run: true,
+                basis: None,
+                goal: None,
+                today: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.action, RefineAction::Refused);
+        assert!(reply.gaps.iter().any(|gap| gap.rule == rule), "{reply:?}");
+    }
+
+    let live_ok = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 2,
+            draft_body: valid_draft,
+            validate_visual: false,
+            expect_revision: Some(sha256_hex(issue2_body.as_bytes())),
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_ok.action, RefineAction::Applied);
+    assert!(!live_ok.dry_run);
+    let stored2 = core.store.get_issue("acme/app", 2).await.unwrap().unwrap();
+    assert!(stored2.labels.iter().any(|l| l == "spec: ready"));
+    assert!(!stored2.labels.iter().any(|l| l == "spec: draft"));
+    assert!(stored2.body.contains("src/widget.rs"));
+
+    let refresh_ok = handle_refine_refresh(
+        &core,
+        RefineRefreshParams {
+            repo: "acme/app".into(),
+            issue: 3,
+            expect_revision: None,
+            dry_run: false,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh_ok.action, RefineAction::Refreshed);
+    let stored3 = core.store.get_issue("acme/app", 3).await.unwrap().unwrap();
+    assert!(stored3.body.contains(&format!("base: \"{main_short}\"")));
+    assert!(stored3.body.contains("not_before: \"2025-01-01\""));
+
+    assert!(stored3.body.contains(&format!("```text\n{old_yaml}```")));
+    let refreshed = foreman_contract::body::valid_foreman_block(&stored3.body).unwrap();
+    assert_eq!(refreshed.lane.unwrap().base, main_short);
+    assert!(stored3.body.contains("~~~yaml\n"));
+
+    let refresh_cur = handle_refine_refresh(
+        &core,
+        RefineRefreshParams {
+            repo: "acme/app".into(),
+            issue: 3,
+            expect_revision: None,
+            dry_run: false,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh_cur.action, RefineAction::Current);
+
+    for (base, expected) in [
+        (main_sha, RefineAction::Current),
+        (&main_sha[..12], RefineAction::Current),
+        ("abcdef19", RefineAction::Refreshed),
+    ] {
+        let mut issue = stored3.clone();
+        issue.body = issue3_body.replace(old_short, base);
+        core.store.upsert_issue(issue).await.unwrap();
+        let preview = handle_refine_refresh(
+            &core,
+            RefineRefreshParams {
+                repo: "acme/app".into(),
+                issue: 3,
+                expect_revision: None,
+                dry_run: true,
+                goal: None,
+                today: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.action, expected, "base {base}");
+    }
+
+    seed_issue_both(
+        &core,
+        &writer,
+        (5, "Partial label test"),
+        issue2_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    writer.fail_rest(WriteMethod::Post, "/issues/5/labels");
+    let partial_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine — partial check
+- Existing choice stays intact.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders widget
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/p5.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let partial_res = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 5,
+            draft_body: partial_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial_res.action, RefineAction::Partial);
+    assert!(
+        partial_res
+            .reasons
+            .iter()
+            .any(|r| r.contains("spec-label-write-failed"))
+    );
+}
+
+#[tokio::test]
+async fn measure_lifecycle_authority_atomic_claim_publish_and_open_verification() {
+    let now = 1_760_000_000i64;
+    let main_sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+    let pr_head = "9999888877776666555544443333222211110000";
+    let (_dir, core, clock, writer) = build_core_and_repo(now, main_sha).await;
+
+    let issue10_body = "\
+## Goal
+Speed up hot query.
+
+## Done when
+- [ ] Hot query stays under 200ms p95.
+
+## Out of scope
+None.
+
+## Choices made
+- Direct optimization.
+
+## Foreman
+```yaml
+lane:
+  base: \"aaaa111\"
+  refreshed_at: 2025-10-01T00:00:00Z
+  touches:
+    - src/query.rs
+  reads: []
+  resources: []
+  run_surface: none
+  performance:
+    - id: hot-query-p95
+      workload: hot-query
+      input_class: medium
+      purpose: regression
+      baseline:
+        value: 350
+        bound: exact
+        environment: prod
+        at: \"2025-09-20\"
+        source: bench
+      environment: prod
+      pre_arm: measured
+      confirm:
+        activation: rollout-flag
+        source: prod-metrics
+        window_days: 2
+        owner: ops
+        on_fail: fix-forward
+        gates:
+          - 11
+```
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Optimize hot query"),
+        issue10_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (11, "Downstream gated issue"),
+        "## Goal\nFollow-up.\n\n## Done when\n- [ ] Done.\n\n## Out of scope\nNone.\n\n## Choices made\nWait.\n",
+        (Some("Task"), &["area: core", "priority: p2", "spec: draft"]),
+    )
+    .await;
+
+    core.store
+        .upsert_pull(PullRecord {
+            repo: "acme/app".into(),
+            number: 20,
+            head_sha: pr_head.into(),
+            base_sha: main_sha.into(),
+            merge_base_sha: None,
+            branch: "feat/10-query".into(),
+            state: "open".into(),
+            draft: false,
+            auto_merge: false,
+            mergeable_local: MergeableLocal::Clean,
+            conflicting_files: None,
+            checks_json: "[]".into(),
+            reviews_json: "[]".into(),
+            closing_issues: vec![10],
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::open("feat/10-query", pr_head, vec![10]),
+    );
+    writer.seed_pair_review(pr_head, "success", "Approved.");
+
+    let refused_no_grant = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            obligation: "hot-query-p95".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(20),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"tenant":"t1"}"#.into()),
+            capture_output: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused_no_grant.action, MeasureAction::Refused);
+    assert!(
+        core.store
+            .list_measure_tickets("acme/app", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let grant = handle_authority_grant(
+        &core,
+        AuthorityGrantParams {
+            repo: "acme/app".into(),
+            id: "prod-meas-10".into(),
+            allow: vec![AuthorityAction::ProductionMeasurement],
+            expires: format_rfc3339_utc(now + 7200),
+            actor: Some("founder".into()),
+            subjects: vec![10],
+            retry_allowance: None,
+            intake_org: None,
+            environment: Some("prod".into()),
+            workload: Some("hot-query".into()),
+            staging_reasons: vec![],
+            expect_revision: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(grant.grant.is_some());
+
+    let dry_ticket = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            obligation: "hot-query-p95".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(20),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"tenant":"t1"}"#.into()),
+            capture_output: None,
+            dry_run: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry_ticket.action, MeasureAction::Issued);
+    assert!(dry_ticket.dry_run);
+    assert!(
+        core.store
+            .list_measure_tickets("acme/app", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let issued = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            obligation: "hot-query-p95".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(20),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"tenant":"t1"}"#.into()),
+            capture_output: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued.action, MeasureAction::Issued);
+    let ticket_val = issued.ticket.unwrap();
+    let ticket_id = ticket_val["id"].as_str().unwrap().to_owned();
+    let param_id = ticket_val["parameter_set"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let param_ver = ticket_val["parameter_set"]["version"].as_u64().unwrap();
+
+    let mut futs = Vec::new();
+    for idx in 0..6usize {
+        let c = Arc::clone(&core);
+        let tid = ticket_id.clone();
+        futs.push(tokio::spawn(async move {
+            handle_measure_claim(
+                &c,
+                MeasureClaimParams {
+                    repo: "acme/app".into(),
+                    ticket_id: tid,
+                    claimer: Some(format!("runner-{idx}")),
+                    ttl_secs: Some(600),
+                    dry_run: false,
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut claim_nonce = None;
+    let mut refused_claims = 0usize;
+    for h in futs {
+        let res = h.await.unwrap();
+        match res.action {
+            MeasureAction::Claimed => {
+                assert!(claim_nonce.is_none());
+                claim_nonce = res
+                    .environment
+                    .as_ref()
+                    .and_then(|e| e.get("FOREMAN_MEASURE_CLAIM"))
+                    .cloned();
+            }
+            MeasureAction::Refused => {
+                assert!(res.reasons.iter().any(|r| r == "budget-spent"));
+                refused_claims += 1;
+            }
+            other => panic!("unexpected claim action: {other:?}"),
+        }
+    }
+    let claim_nonce = claim_nonce.expect("exactly one claim succeeded");
+    assert_eq!(refused_claims, 5);
+
+    let observation = json!({
+        "version": 1,
+        "public": {
+            "ticket": ticket_id,
+            "claim": claim_nonce,
+            "workload": "hot-query",
+            "input_class": "medium",
+            "parameter_set": { "id": param_id, "version": param_ver },
+            "unit": "ms",
+            "run_conditions": { "load": "quiet", "environment": "prod" },
+            "attempts": [
+                { "n": 1, "warmup": true, "outcome": "ok", "elapsed_ms": 210.0 },
+                { "n": 2, "warmup": false, "outcome": "ok", "elapsed_ms": 120.0 },
+                { "n": 3, "warmup": false, "outcome": "ok", "elapsed_ms": 140.0 }
+            ]
+        },
+        "private": {}
+    });
+
+    let mut invalid_observations: Vec<_> = [
+        (r#"{"version":2,"public":{},"private":{}}"#, None),
+        (
+            r#"{"version":1,"public":{"attempts":[{"elapsed_ms":1e309}]},"private":{}}"#,
+            Some("/"),
+        ),
+        (
+            r#"{"version":1,"public":{"attempts":[{"elapsed_ms":NaN}]},"private":{}}"#,
+            Some("/"),
+        ),
+        ("null", Some("/")),
+        ("[]", Some("/")),
+        ("123", Some("/")),
+    ]
+    .into_iter()
+    .map(|(raw, path)| (raw.to_owned(), path))
+    .collect();
+    let invalid_integers = ["1.0", "1.5", "18446744073709551616"];
+    for (path, numbers) in [
+        ("/version", &invalid_integers[..1]),
+        ("/public/parameter_set/version", &invalid_integers[..]),
+        ("/public/attempts/1/n", &invalid_integers[..]),
+    ] {
+        for number in numbers {
+            let mut invalid_observation = observation.clone();
+            *invalid_observation.pointer_mut(path).unwrap() =
+                serde_json::from_str::<Value>(number).unwrap();
+            invalid_observations.push((invalid_observation.to_string(), Some(path)));
+        }
+    }
+    for (observation_json, path) in invalid_observations {
+        let bad_obs = handle_measure_import(
+            &core,
+            MeasureImportParams {
+                repo: "acme/app".into(),
+                ticket_id: ticket_id.clone(),
+                observation_json,
+                publish: false,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_obs.action, MeasureAction::Refused, "{path:?}");
+        assert_eq!(bad_obs.reasons, ["schema-invalid"]);
+        if let Some(path) = path {
+            assert_eq!(bad_obs.fields, [path]);
+        } else {
+            assert!(bad_obs.fields.iter().any(|field| field == "/version"));
+        }
+    }
+    assert_eq!(
+        core.store
+            .get_measure_ticket(&ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MeasureTicketStatus::Claimed,
+    );
+    let obs_json = observation.to_string();
+
+    let imported = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: ticket_id.clone(),
+            observation_json: obs_json.clone(),
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported.action, MeasureAction::Imported);
+    assert_eq!(
+        imported.decision.as_ref().map(|d| d.verdict),
+        Some(MeasureVerdictKind::Passed)
+    );
+    assert!(imported.publication.is_some());
+    assert_eq!(writer.state().check_runs.len(), 1);
+
+    clock.advance(3600);
+    let decl_id = sha256_hex(TEST_CONFIG_YAML.replace("\r\n", "\n").as_bytes());
+    let stored_dec = core
+        .store
+        .get_measure_decision("acme/app", 20, pr_head, &decl_id)
+        .await
+        .unwrap()
+        .expect("SHA-anchored measure_decision persisted");
+    assert_eq!(stored_dec.head_sha, pr_head);
+
+    let reimport = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: ticket_id.clone(),
+            observation_json: obs_json,
+            publish: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reimport.action, MeasureAction::Unchanged);
+    assert_eq!(
+        core.store
+            .get_measure_ticket(&ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MeasureTicketStatus::Imported
+    );
+
+    let writes_before = writer.write_count();
+    let preview = handle_measure_refresh(
+        &core,
+        MeasureRefreshParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            publish: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.action, MeasureRefreshAction::Previewed);
+    assert!(preview.dry_run);
+    assert_eq!(writer.write_count(), writes_before);
+
+    core.store
+        .upsert_pull(PullRecord {
+            repo: "acme/app".into(),
+            number: 20,
+            head_sha: pr_head.into(),
+            base_sha: main_sha.into(),
+            merge_base_sha: None,
+            branch: "feat/10-query".into(),
+            state: "merged".into(),
+            draft: false,
+            auto_merge: false,
+            mergeable_local: MergeableLocal::Clean,
+            conflicting_files: None,
+            checks_json: "[]".into(),
+            reviews_json: "[]".into(),
+            closing_issues: vec![10],
+            updated_at: core.clock.now_unix(),
+        })
+        .await
+        .unwrap();
+    let merge_sha = "7777666655554444333322221111000099998888";
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::merged(
+            "feat/10-query",
+            pr_head,
+            merge_sha,
+            &format_rfc3339_utc(core.clock.now_unix()),
+            vec![10],
+        ),
+    );
+
+    let denied_ov = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            publish: true,
+            dry_run: false,
+            basis: Some(AuthorityBasis::Action {
+                action: AuthorityAction::IssueIntake,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied_ov.action, MeasureOpenVerificationAction::Refused);
+
+    let filed_ov = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            publish: true,
+            dry_run: false,
+            basis: Some(AuthorityBasis::Founder),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filed_ov.action, MeasureOpenVerificationAction::Filed);
+    assert_eq!(filed_ov.issues.len(), 1);
+    let ver_issue_num = filed_ov.issues[0].verification_issue.unwrap();
+    assert_eq!(filed_ov.issues[0].gates, vec![11]);
+
+    let rerun_ov = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 20,
+            publish: true,
+            dry_run: false,
+            basis: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rerun_ov.action, MeasureOpenVerificationAction::AlreadyFiled);
+
+    let conf_ticket = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: ver_issue_num,
+            obligation: "hot-query-p95".into(),
+            stage: MeasureStage::Confirm,
+            pr: Some(20),
+            root_issue: Some(10),
+            deployed: Some(pr_head.into()),
+            parameters_json: None,
+            capture_output: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(conf_ticket.action, MeasureAction::Issued);
+    let conf_tid = conf_ticket.ticket.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let conf_claim = handle_measure_claim(
+        &core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: conf_tid.clone(),
+            claimer: Some("ops".into()),
+            ttl_secs: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(conf_claim.action, MeasureAction::Claimed);
+    let conf_nonce = conf_claim.environment.unwrap()["FOREMAN_MEASURE_CLAIM"].clone();
+
+    let conf_obs = json!({
+        "version": 1,
+        "public": {
+            "ticket": conf_tid,
+            "claim": conf_nonce,
+            "workload": "hot-query",
+            "input_class": "medium",
+            "parameter_set": { "id": param_id, "version": param_ver },
+            "unit": "ms",
+            "run_conditions": { "load": "quiet", "environment": "prod" },
+            "window": {
+                "from": format_rfc3339_utc(now),
+                "to": format_rfc3339_utc(now + 3 * 86_400)
+            },
+            "attempts": [
+                { "n": 1, "warmup": true, "outcome": "ok", "elapsed_ms": 180.0 },
+                { "n": 2, "warmup": false, "outcome": "ok", "elapsed_ms": 110.0 },
+                { "n": 3, "warmup": false, "outcome": "ok", "elapsed_ms": 130.0 }
+            ]
+        },
+        "private": {}
+    })
+    .to_string();
+
+    let conf_pub = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: conf_tid,
+            observation_json: conf_obs,
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(conf_pub.action, MeasureAction::Imported);
+    let confirmation = conf_pub.confirmation.expect("confirmation view returned");
+    assert_eq!(confirmation.verdict, MeasureVerdictKind::Passed);
+    assert!(confirmation.closed);
+    assert_eq!(writer.state().comments.len(), 1);
+    assert!(
+        writer.state().comments[0]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Confirmation result: ")
+    );
+    assert_eq!(
+        core.store
+            .get_issue("acme/app", ver_issue_num)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "closed"
+    );
+
+    let staged_body = "\
+## Goal
+Staged query check.
+
+## Done when
+- [ ] Staged obligation tracked.
+
+## Out of scope
+None.
+
+## Choices made
+- Staged.
+
+## Foreman
+```yaml
+lane:
+  base: \"aaaa111\"
+  refreshed_at: 2025-10-01T00:00:00Z
+  touches:
+    - src/staged.rs
+  reads: []
+  resources: []
+  run_surface: none
+  performance:
+    - id: staged-q
+      workload: hot-query
+      input_class: medium
+      purpose: regression
+      baseline:
+        value: 300
+        bound: exact
+        environment: prod
+        at: \"2025-09-20\"
+        source: bench
+      environment: prod
+      pre_arm: staged
+      staged:
+        reason: production-only-boundary
+        grant: stage-grant-30
+```
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (30, "Staged perf"),
+        staged_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    core.store
+        .upsert_pull(PullRecord {
+            repo: "acme/app".into(),
+            number: 31,
+            head_sha: pr_head.into(),
+            base_sha: main_sha.into(),
+            merge_base_sha: None,
+            branch: "feat/30-staged".into(),
+            state: "open".into(),
+            draft: false,
+            auto_merge: false,
+            mergeable_local: MergeableLocal::Clean,
+            conflicting_files: None,
+            checks_json: "[]".into(),
+            reviews_json: "[]".into(),
+            closing_issues: vec![30],
+            updated_at: core.clock.now_unix(),
+        })
+        .await
+        .unwrap();
+
+    handle_authority_grant(
+        &core,
+        AuthorityGrantParams {
+            repo: "acme/app".into(),
+            id: "stage-grant-30".into(),
+            allow: vec![AuthorityAction::StagedVerification],
+            expires: format_rfc3339_utc(core.clock.now_unix() + 7200),
+            actor: Some("founder".into()),
+            subjects: vec![30],
+            retry_allowance: None,
+            intake_org: None,
+            environment: None,
+            workload: None,
+            staging_reasons: vec![StagingReason::ProductionOnlyBoundary],
+            expect_revision: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let staged_active = handle_measure_refresh(
+        &core,
+        MeasureRefreshParams {
+            repo: "acme/app".into(),
+            pr: 31,
+            publish: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        staged_active.decision.as_ref().map(|d| d.verdict),
+        Some(MeasureVerdictKind::Staged)
+    );
+
+    handle_authority_revoke(
+        &core,
+        AuthorityRevokeParams {
+            repo: "acme/app".into(),
+            id: "stage-grant-30".into(),
+            expect_revision: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = handle_authority_check(
+        &core,
+        foreman_protocol::AuthorityCheckParams {
+            repo: "acme/app".into(),
+            action: AuthorityAction::StagedVerification,
+            subject: Some(30),
+            destination: None,
+            environment: None,
+            workload: None,
+            staging_reason: Some(StagingReason::ProductionOnlyBoundary),
+        },
+    )
+    .await
+    .unwrap();
+    let staged_revoked = handle_measure_refresh(
+        &core,
+        MeasureRefreshParams {
+            repo: "acme/app".into(),
+            pr: 31,
+            publish: false,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        staged_revoked.decision.as_ref().map(|d| d.verdict),
+        Some(MeasureVerdictKind::Blocked)
+    );
+    assert_eq!(
+        staged_revoked.decision.unwrap().issues[0].obligations[0].reasons,
+        vec!["grant-revoked"]
+    );
+}
+
+#[tokio::test]
+async fn measure_security_gates_ancestry_idempotency_and_multi_root_confirm_regressions() {
+    let now = 1_760_000_000i64;
+    let main_sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+    let pr_head = "1111222233334444555566667777888899990000";
+    let merge_sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let deployed_sha = "fedcba9876543210fedcba9876543210fedcba98";
+    let (_dir, core, clock, writer) = build_core_and_repo(now, main_sha).await;
+
+    let capture_cfg = "\
+contract: 2
+control_issue: 99
+merge:
+  method: squash
+  required_checks:
+    - check
+areas:
+  - core
+verification:
+  production_environments: []
+performance:
+  workloads:
+    - id: cap-bench
+      boundary: statement
+      capture:
+        - ./capture.sh
+      measure:
+        - ./bench.sh
+      input_classes:
+        - small
+      budgets:
+        small:
+          metric: latency
+          unit: ms
+          statistic: p95
+          ceiling: 150
+          samples: 2
+          warmup: 0
+          load: quiet
+";
+    core.store
+        .upsert_repo(RepoRecord {
+            repo: "acme/app".to_owned(),
+            checkout_path: Some("/tmp/acme-app".to_owned()),
+            default_branch: "main".to_owned(),
+            default_sha: Some(main_sha.to_owned()),
+            config_yaml: Some(capture_cfg.to_owned()),
+            config_sha: Some(sha256_hex(capture_cfg.as_bytes())),
+            release_source_json: None,
+            etag_issues: None,
+            etag_pulls: None,
+            last_sync_at: Some(now),
+        })
+        .await
+        .unwrap();
+    writer.state().config_yaml = Some(capture_cfg.to_owned());
+
+    let multi_root_body = "\
+## Goal
+Optimize two capture workloads.
+
+## Done when
+- [ ] Both obligations stay under 150ms.
+
+## Out of scope
+None.
+
+## Choices made
+- Direct.
+
+## Foreman
+```yaml
+lane:
+  base: \"aaaa111\"
+  refreshed_at: 2025-10-01T00:00:00Z
+  touches:
+    - src/cap.rs
+  reads: []
+  resources: []
+  run_surface: none
+  performance:
+    - id: cap-a
+      workload: cap-bench
+      input_class: small
+      purpose: regression
+      baseline:
+        value: 200
+        bound: exact
+        environment: isolated
+        at: \"2025-09-20\"
+        source: bench
+      environment: isolated
+      pre_arm: measured
+      confirm:
+        activation: rollout-a
+        source: metrics-a
+        window_days: 1
+        owner: ops
+        on_fail: fix-forward
+    - id: cap-b
+      workload: cap-bench
+      input_class: small
+      purpose: regression
+      baseline:
+        value: 200
+        bound: exact
+        environment: isolated
+        at: \"2025-09-20\"
+        source: bench
+      environment: isolated
+      pre_arm: measured
+      confirm:
+        activation: rollout-b
+        source: metrics-b
+        window_days: 1
+        owner: ops
+        on_fail: fix-forward
+```
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (40, "Multi-root perf"),
+        multi_root_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+
+    let mut wrong_base = MockPull::open("feat/40", pr_head, vec![40]);
+    wrong_base.node["baseRefName"] = json!("release");
+    let zero_head = "0000000000000000000000000000000000000000";
+    for (pull, review, reason) in [
+        (wrong_base, None, "pr-target-mismatch"),
+        (
+            MockPull::open("feat/40", zero_head, vec![40]),
+            None,
+            "head-unavailable",
+        ),
+        (
+            MockPull::open("feat/40", pr_head, vec![40]),
+            None,
+            "head-not-approved",
+        ),
+        (
+            MockPull::open("feat/40", pr_head, vec![40]),
+            Some("Approved without digest marker."),
+            "reviewer-digest-unavailable",
+        ),
+    ] {
+        writer.seed_pull("acme/app", 41, pull);
+        if let Some(summary) = review {
+            writer.seed_pair_review(pr_head, "success", summary);
+        }
+        let result = handle_measure_ticket(
+            &core,
+            MeasureTicketParams {
+                repo: "acme/app".into(),
+                issue: 40,
+                obligation: "cap-a".into(),
+                stage: MeasureStage::Candidate,
+                pr: Some(41),
+                root_issue: None,
+                deployed: None,
+                parameters_json: Some(r#"{"k":1}"#.into()),
+                capture_output: Some("cap-out".into()),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.action, MeasureAction::Refused);
+        assert_eq!(result.reasons, [reason]);
+    }
+
+    let decl_id = sha256_hex(capture_cfg.replace("\r\n", "\n").as_bytes());
+    let expected_cap_digest =
+        sha256_hex(format!("foreman-workload-v1\ncap-bench\nsmall\n{decl_id}\ncap-out").as_bytes());
+    writer.seed_pair_review(
+        pr_head,
+        "success",
+        &format!(
+            "Approved.\nPerformance workload digest: #40 cap-a {expected_cap_digest}\nPerformance workload digest: #40 cap-b {expected_cap_digest}"
+        ),
+    );
+    writer.state().file_at_ref.insert(
+        format!("{pr_head}:.github/foreman.yml"),
+        Some(capture_cfg.replace("ceiling: 150", "ceiling: 999")),
+    );
+    let r_budget = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 40,
+            obligation: "cap-a".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(41),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"k":1}"#.into()),
+            capture_output: Some("cap-out".into()),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_budget.action, MeasureAction::Refused);
+    assert_eq!(r_budget.reasons, vec!["budget-mismatch"]);
+
+    writer.state().file_at_ref.clear();
+    let r_wd_mismatch = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 40,
+            obligation: "cap-a".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(41),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"k":1}"#.into()),
+            capture_output: Some("tampered-output".into()),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_wd_mismatch.action, MeasureAction::Refused);
+    assert_eq!(r_wd_mismatch.reasons, vec!["workload-digest-mismatch"]);
+
+    let issued = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: 40,
+            obligation: "cap-a".into(),
+            stage: MeasureStage::Candidate,
+            pr: Some(41),
+            root_issue: None,
+            deployed: None,
+            parameters_json: Some(r#"{"k":1}"#.into()),
+            capture_output: Some("cap-out".into()),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued.action, MeasureAction::Issued);
+    let tid = issued.ticket.as_ref().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ps_id = issued.ticket.as_ref().unwrap()["parameter_set"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ps_ver = issued.ticket.as_ref().unwrap()["parameter_set"]["version"]
+        .as_u64()
+        .unwrap();
+
+    let claimed = handle_measure_claim(
+        &core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: tid.clone(),
+            claimer: Some("runner".into()),
+            ttl_secs: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.action, MeasureAction::Claimed);
+    let nonce = claimed.environment.unwrap()["FOREMAN_MEASURE_CLAIM"].clone();
+
+    let obs = json!({
+        "version": 1,
+        "public": {
+            "ticket": tid,
+            "claim": nonce,
+            "workload": "cap-bench",
+            "input_class": "small",
+            "parameter_set": { "id": ps_id, "version": ps_ver },
+            "unit": "ms",
+            "run_conditions": { "load": "quiet", "environment": "isolated" },
+            "attempts": [
+                { "n": 1, "warmup": false, "outcome": "ok", "elapsed_ms": 90.0 },
+                { "n": 2, "warmup": false, "outcome": "ok", "elapsed_ms": 100.0 }
+            ]
+        },
+        "private": { "capture_output": "cap-out" }
+    })
+    .to_string();
+
+    let pub1 = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: tid.clone(),
+            observation_json: obs.clone(),
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub1.action, MeasureAction::Imported);
+    assert_eq!(writer.state().check_runs.len(), 1);
+    let first_cr_id = pub1.publication.as_ref().unwrap().check_run_id;
+
+    let pub2 = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: tid.clone(),
+            observation_json: obs,
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pub2.action, MeasureAction::Unchanged);
+    assert_eq!(writer.state().check_runs.len(), 1);
+    assert_eq!(pub2.publication.as_ref().unwrap().check_run_id, first_cr_id);
+
+    writer.seed_pair_review(pr_head, "success", "Re-approved without digest marker.");
+    let refreshed_no_digest = handle_measure_refresh(
+        &core,
+        MeasureRefreshParams {
+            repo: "acme/app".into(),
+            pr: 41,
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed_no_digest.action, MeasureRefreshAction::Published);
+    let ob_a = &refreshed_no_digest.decision.unwrap().issues[0].obligations[0];
+    assert_eq!(ob_a.verdict, MeasureVerdictKind::Inconclusive);
+    assert!(
+        ob_a.reasons
+            .iter()
+            .any(|r| r == "reviewer-digest-unavailable")
+    );
+
+    let mut trunc_pull = MockPull::open("feat/40", pr_head, vec![40]);
+    trunc_pull.node["closingIssuesReferences"]["pageInfo"]["hasNextPage"] = json!(true);
+    writer.seed_pull("acme/app", 41, trunc_pull);
+    let r_trunc = handle_measure_refresh(
+        &core,
+        MeasureRefreshParams {
+            repo: "acme/app".into(),
+            pr: 41,
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_trunc.action, MeasureRefreshAction::Refused);
+    assert_eq!(r_trunc.reasons, vec!["closing-issues-truncated"]);
+
+    let r_bad_action = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 41,
+            publish: true,
+            dry_run: false,
+            basis: Some(AuthorityBasis::Action {
+                action: AuthorityAction::ScopeAmendment,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_bad_action.action, MeasureOpenVerificationAction::Refused);
+    assert_eq!(r_bad_action.reasons, vec!["action-not-permitted"]);
+
+    let mut merged_no_mc = MockPull::open("feat/40", pr_head, vec![40]);
+    merged_no_mc.node["state"] = json!("MERGED");
+    writer.seed_pull("acme/app", 41, merged_no_mc);
+    let r_no_mc = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 41,
+            publish: true,
+            dry_run: false,
+            basis: Some(AuthorityBasis::Founder),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_no_mc.action, MeasureOpenVerificationAction::Refused);
+    assert_eq!(r_no_mc.reasons, vec!["pr-not-merged"]);
+
+    writer.seed_pull(
+        "acme/app",
+        41,
+        MockPull::merged(
+            "feat/40",
+            pr_head,
+            merge_sha,
+            &format_rfc3339_utc(clock.now_unix()),
+            vec![40],
+        ),
+    );
+    let filed = handle_measure_open_verification(
+        &core,
+        MeasureOpenVerificationParams {
+            repo: "acme/app".into(),
+            pr: 41,
+            publish: true,
+            dry_run: false,
+            basis: Some(AuthorityBasis::Founder),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filed.action, MeasureOpenVerificationAction::Filed);
+    let ver_num = filed.issues[0].verification_issue.unwrap();
+
+    writer.state().compare_responses.insert(
+        format!("{merge_sha}...{deployed_sha}"),
+        json!({ "status": "diverged", "files": [] }),
+    );
+    let r_ancestry = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            repo: "acme/app".into(),
+            issue: ver_num,
+            obligation: "cap-a".into(),
+            stage: MeasureStage::Confirm,
+            pr: Some(41),
+            root_issue: Some(40),
+            deployed: Some(deployed_sha.into()),
+            parameters_json: None,
+            capture_output: Some("cap-out".into()),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_ancestry.action, MeasureAction::Refused);
+    assert_eq!(r_ancestry.reasons, vec!["deployed-missing-merge"]);
+
+    writer.state().compare_responses.clear();
+    let mut confirm_tickets = Vec::new();
+    for ob_name in ["cap-a", "cap-b"] {
+        let ct = handle_measure_ticket(
+            &core,
+            MeasureTicketParams {
+                repo: "acme/app".into(),
+                issue: ver_num,
+                obligation: ob_name.into(),
+                stage: MeasureStage::Confirm,
+                pr: Some(41),
+                root_issue: Some(40),
+                deployed: Some(deployed_sha.into()),
+                parameters_json: None,
+                capture_output: Some("cap-out".into()),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ct.action, MeasureAction::Issued);
+        let ctid = ct.ticket.unwrap()["id"].as_str().unwrap().to_owned();
+        let cc = handle_measure_claim(
+            &core,
+            MeasureClaimParams {
+                repo: "acme/app".into(),
+                ticket_id: ctid.clone(),
+                claimer: Some("ops".into()),
+                ttl_secs: None,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        let cnonce = cc.environment.unwrap()["FOREMAN_MEASURE_CLAIM"].clone();
+        let cobs = json!({
+            "version": 1,
+            "public": {
+                "ticket": ctid,
+                "claim": cnonce,
+                "workload": "cap-bench",
+                "input_class": "small",
+                "parameter_set": { "id": ps_id, "version": ps_ver },
+                "unit": "ms",
+                "run_conditions": { "load": "quiet", "environment": "isolated" },
+                "window": {
+                    "from": format_rfc3339_utc(now),
+                    "to": format_rfc3339_utc(now + 2 * 86_400)
+                },
+                "attempts": [
+                    { "n": 1, "warmup": false, "outcome": "ok", "elapsed_ms": 80.0 },
+                    { "n": 2, "warmup": false, "outcome": "ok", "elapsed_ms": 85.0 }
+                ]
+            },
+            "private": { "capture_output": "cap-out" }
+        })
+        .to_string();
+        confirm_tickets.push((ctid, cobs));
+    }
+
+    let first_conf = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: confirm_tickets[0].0.clone(),
+            observation_json: confirm_tickets[0].1.clone(),
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    let conf1 = first_conf.confirmation.unwrap();
+    assert!(!conf1.closed);
+    assert_eq!(conf1.next, MeasureConfirmationNext::Wait);
+    assert_eq!(writer.state().comments.len(), 1);
+
+    let first_conf_retry = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: confirm_tickets[0].0.clone(),
+            observation_json: confirm_tickets[0].1.clone(),
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_conf_retry.action, MeasureAction::Unchanged);
+    assert_eq!(
+        first_conf_retry.confirmation.unwrap().receipt,
+        conf1.receipt
+    );
+    assert_eq!(writer.state().comments.len(), 1);
+
+    let second_conf = handle_measure_import(
+        &core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: confirm_tickets[1].0.clone(),
+            observation_json: confirm_tickets[1].1.clone(),
+            publish: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    let conf2 = second_conf.confirmation.unwrap();
+    assert!(conf2.closed);
+    assert_eq!(conf2.next, MeasureConfirmationNext::Done);
+    assert_eq!(writer.state().comments.len(), 2);
+}
+
+#[tokio::test]
+async fn refine_visual_base_compare_live_type_label_persistence_and_brief_regressions() {
+    let now = 1_760_000_000i64;
+    let main_sha = "abcdef1234567890abcdef1234567890abcdef12";
+    let main_short = "abcdef1";
+    let old_short = "2222222";
+    let (_dir, core, _clock, writer) = build_core_and_repo(now, main_sha).await;
+
+    let base_issue_body = "\
+## Goal
+Refine visual and structural edge cases.
+
+## Done when
+- [ ] First deliverable renders cleanly with bounded output
+
+## Out of scope
+None.
+
+## Choices made
+- Existing note.
+";
+    seed_issue_both(
+        &core,
+        &writer,
+        (60, "Visual check target"),
+        base_issue_body,
+        (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
+    )
+    .await;
+
+    let no_ui_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Visual scenario: `docs/scenarios/home.json`
+  Rendered element: home header
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/core/engine.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_no_ui = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: no_ui_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_no_ui.action, RefineAction::Refused);
+    assert!(
+        r_no_ui
+            .gaps
+            .iter()
+            .any(|g| g.rule == "visual-scenario-no-ui")
+    );
+
+    let mixed_acc_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Visual scenario: `docs/scenarios/home.json`
+  Rendered element: home header
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/ui/page.tsx
+    - docs/scenarios/home.json
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_mixed = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: mixed_acc_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_mixed.action, RefineAction::Refused);
+    assert!(
+        r_mixed
+            .gaps
+            .iter()
+            .any(|g| g.rule == "visual-acceptance-mixed")
+    );
+
+    let ui_missing_sc_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/ui/page.tsx
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_missing_sc = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: ui_missing_sc_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_missing_sc.action, RefineAction::Refused);
+    assert!(
+        r_missing_sc
+            .gaps
+            .iter()
+            .any(|g| g.rule == "visual-scenario-missing")
+    );
+
+    let ui_with_sc_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Visual scenario: `docs/scenarios/home.json`
+  Rendered element: home header
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/ui/page.tsx
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_val_vis = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: ui_with_sc_draft,
+            validate_visual: true,
+            expect_revision: None,
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_val_vis.action, RefineAction::Refused);
+    assert!(
+        r_val_vis
+            .gaps
+            .iter()
+            .any(|g| g.rule == "visual-scenario-unvalidated")
+    );
+
+    let older_base_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{old_short}\"
+  touches:
+    - src/core/engine.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let release_base = "3333333";
+    let apply = RefineApplyParams {
+        repo: "acme/app".into(),
+        issue: 60,
+        draft_body: older_base_draft.replace(old_short, release_base),
+        validate_visual: false,
+        expect_revision: None,
+        dry_run: true,
+        basis: None,
+        goal: None,
+        today: Some("2025-10-10".into()),
+    };
+    writer.state().compare_responses.insert(
+        format!("{release_base}...{main_sha}"),
+        json!({
+            "status": "ahead",
+            "files": [
+                { "filename": "CHANGELOG.md" },
+                { "filename": "Cargo.lock" },
+                { "filename": "Cargo.toml" },
+                { "filename": "package.json" }
+            ],
+            "total_commits": 1
+        }),
+    );
+    let is_comparison_read = |call: &RecordedCall| matches!(call, RecordedCall::RestGet(path) if path.contains("/compare/"));
+    let comparison_reads = |writer: &MockTrackerClient| {
+        writer
+            .calls()
+            .iter()
+            .filter(|call| is_comparison_read(call))
+            .count()
+    };
+    let sqlite_changes = async |core: &DaemonCore| {
+        core.store
+            .write_conn(|conn| Ok(conn.total_changes()))
+            .await
+            .unwrap()
+    };
+    writer.clear();
+    let changes_before = sqlite_changes(&core).await;
+    let release_preview = handle_refine_apply(&core, apply.clone()).await.unwrap();
+    assert_eq!(
+        release_preview.action,
+        RefineAction::Applied,
+        "{:?}",
+        release_preview.gaps
+    );
+    assert_eq!(comparison_reads(&writer), 1);
+    assert_eq!(writer.write_count(), 0);
+    assert_eq!(sqlite_changes(&core).await, changes_before);
+
+    let watched_comparison = json!({
+        "status": "ahead",
+        "files": [{ "filename": "src/core/engine.rs" }],
+        "total_commits": 2
+    });
+    writer.state().compare_responses.insert(
+        format!("{old_short}...{main_sha}"),
+        watched_comparison.clone(),
+    );
+    for (unavailable, reads) in [(true, 2), (false, 1)] {
+        writer.clear();
+        if unavailable {
+            writer.fail_when(is_comparison_read);
+        }
+        for dry_run in [true, false] {
+            let result = handle_refine_apply(
+                &core,
+                RefineApplyParams {
+                    draft_body: older_base_draft.clone(),
+                    dry_run,
+                    ..apply.clone()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.action, RefineAction::Refused);
+            let gap = result
+                .gaps
+                .iter()
+                .find(|gap| gap.rule == "draft-stale")
+                .unwrap();
+            assert_eq!(
+                gap.message
+                    .contains("lane base freshness comparison unavailable"),
+                unavailable,
+                "{gap:?}"
+            );
+        }
+        writer.clear_faults();
+        assert_eq!(comparison_reads(&writer), reads);
+        assert_eq!(writer.write_count(), 0);
+        assert_eq!(sqlite_changes(&core).await, changes_before);
+    }
+
+    writer.state().issues.get_mut("I_acme/app#60").unwrap().node["issueType"] =
+        json!({ "name": "Bug" });
+    let routine_non_bug_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: renders cleanly
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/core/engine.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_live_bug = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: routine_non_bug_draft.clone(),
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_live_bug.action, RefineAction::Refused);
+    assert!(
+        r_live_bug
+            .gaps
+            .iter()
+            .any(|g| g.rule == "bug-evidence-plan")
+    );
+
+    writer.state().issues.get_mut("I_acme/app#60").unwrap().node["issueType"] =
+        json!({ "name": "Task" });
+
+    let bad_narrow_draft = format!(
+        "\
+## Choices made
+- Refinement path: routine
+- Existing note.
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: narrowed: \"First deliverable renders cleanly\"no-space-reason
+
+## Foreman
+```yaml
+lane:
+  base: \"{main_short}\"
+  touches:
+    - src/core/engine.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let r_bad_narrow = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 60,
+            draft_body: bad_narrow_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_bad_narrow.action, RefineAction::Refused);
+    assert!(
+        r_bad_narrow
+            .gaps
+            .iter()
+            .any(|g| g.rule == "done-when-coverage-invalid")
+    );
+
+    let broken_yaml_body = format!(
+        "{base_issue_body}\n## Foreman\n```yaml\nnot_before: \"2025-05-01\"\nlane: [unclosed\n```\n"
+    );
+    seed_issue_both(
+        &core,
+        &writer,
+        (61, "Salvage and step labels"),
+        &broken_yaml_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    writer.fail_rest(WriteMethod::Delete, "/issues/61/labels/");
+    let r_step = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 61,
+            draft_body: routine_non_bug_draft,
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: false,
+            basis: None,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_step.action, RefineAction::Partial);
+    let stored61 = core.store.get_issue("acme/app", 61).await.unwrap().unwrap();
+    assert!(stored61.body.contains("not_before:"));
+    assert!(stored61.body.contains("2025-05-01"));
+    assert!(stored61.labels.iter().any(|l| l == "spec: ready"));
+    assert!(stored61.labels.iter().any(|l| l == "spec: draft"));
+    writer.clear_faults();
+
+    let r_nf = handle_refine_refresh(
+        &core,
+        RefineRefreshParams {
+            repo: "acme/app".into(),
+            issue: 9999,
+            expect_revision: None,
+            dry_run: false,
+            goal: None,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_nf.action, RefineAction::Refused);
+    assert_eq!(r_nf.reasons, vec!["issue is not open"]);
+
+    let commented_lane_body = format!(
+        "\
+## Goal
+Commented fence refresh.
+
+## Done when
+- [ ] Refreshed cleanly.
+
+## Out of scope
+None.
+
+## Choices made
+- Refinement path: routine
+- Evidence plan (other): Done-when checks verify.
+- Done-when coverage:
+  - Item 1: direct
+
+## Foreman
+```yaml
+lane:
+# a comment at column 0 inside lane must not terminate lane parsing
+  base: \"{old_short}\"
+  refreshed_at: 2025-09-01T00:00:00Z
+  touches:
+    - src/core/engine.rs
+  reads: []
+  resources: []
+  run_surface: none
+```
+"
+    );
+    let mut preview_cleared = Vec::new();
+    for dry_run in [true, false] {
+        let (_dir, refresh_core, _, refresh_writer) = build_core_and_repo(now, main_sha).await;
+        seed_issue_both(
+            &refresh_core,
+            &refresh_writer,
+            (62, "Commented lane"),
+            &commented_lane_body,
+            (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+        )
+        .await;
+        refresh_writer.state().compare_responses.insert(
+            format!("{old_short}...{main_sha}"),
+            watched_comparison.clone(),
+        );
+        let first_compare = AtomicBool::new(true);
+        refresh_writer.fail_when(move |call| {
+            is_comparison_read(call) && first_compare.swap(false, Ordering::Relaxed)
+        });
+        let changes_before = sqlite_changes(&refresh_core).await;
+        let result = handle_refine_refresh(
+            &refresh_core,
+            RefineRefreshParams {
+                repo: "acme/app".into(),
+                issue: 62,
+                expect_revision: None,
+                dry_run,
+                goal: None,
+                today: Some("2025-10-10".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.action, RefineAction::Refreshed);
+        assert!(!result.cleared.is_empty());
+        assert_eq!(comparison_reads(&refresh_writer), 2);
+        if dry_run {
+            assert_eq!(refresh_writer.write_count(), 0);
+            assert_eq!(sqlite_changes(&refresh_core).await, changes_before);
+            preview_cleared = result.cleared;
+        } else {
+            assert_eq!(result.cleared, preview_cleared);
+        }
+    }
+
+    core.store
+        .upsert_issue(IssueRecord {
+            repo: "acme/app".into(),
+            number: 70,
+            state: "closed".into(),
+            title: "Closed Epic".into(),
+            body: "## Goal\nClosed parent.\n".into(),
+            labels: vec!["area: core".into()],
+            milestone: Some("v1".into()),
+            issue_type: Some("Epic".into()),
+            foreman_block_json: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    seed_issue_both(
+        &core,
+        &writer,
+        (71, "Open child A"),
+        base_issue_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (72, "Open child B"),
+        base_issue_body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+    for child in [71u64, 72] {
+        core.store
+            .upsert_issue_relation(
+                "acme/app",
+                IssueRelation {
+                    parent_or_blocked: 70,
+                    child_or_blocker: child,
+                    kind: IssueRelationKind::SubIssue,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let closed_parent_brief = handle_refine_brief(
+        &core,
+        RefineBriefParams {
+            repo: "acme/app".into(),
+            issue: 71,
+            goal: None,
+            force: false,
+            today: Some("2025-10-10".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed_parent_brief.action, RefineBriefAction::Brief);
+    let b = closed_parent_brief.brief.unwrap();
+    let epic = b.epic.expect("closed epic populated");
+    assert_eq!(epic.number, 70);
+    assert_eq!(epic.state, TrackerIssueState::Closed);
+    assert_eq!(b.siblings.len(), 1);
+    assert_eq!(b.siblings[0].number, 72);
+    assert_eq!(b.siblings[0].state, TrackerIssueState::Open);
+}
+
+const CLAIM_TEST_SHA: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+const CLAIM_TEST_HEAD: &str = "bbbb1111bbbb2222cccc3333dddd4444eeee5555";
+const CLAIM_TEST_SPEC: &str = r#"
+## Goal
+Measure the query.
+
+## Done when
+- [ ] The query meets its accepted budget.
+
+## Out of scope
+None.
+
+## Choices made
+- Keep the existing workload.
+
+## Foreman
+~~~yaml
+lane:
+  base: aaaa111
+  refreshed_at: 2025-10-01T00:00:00Z
+  touches: [src/query.rs]
+  performance:
+    - id: query
+      workload: hot-query
+      input_class: medium
+      purpose: regression
+      baseline: {value: 300, bound: exact, environment: isolated, at: "2025-10-01", source: baseline}
+      environment: isolated
+      pre_arm: measured
+      confirm:
+        activation: after deploy
+        source: metrics
+        window_days: 1
+        owner: ops
+        on_fail: fix-forward
+~~~
+"#;
+
+fn candidate_request() -> MeasureTicketParams {
+    MeasureTicketParams {
+        repo: "acme/app".into(),
+        issue: 10,
+        obligation: "query".into(),
+        stage: MeasureStage::Candidate,
+        pr: Some(20),
+        root_issue: None,
+        deployed: None,
+        parameters_json: Some(r#"{"tenant":"t1"}"#.into()),
+        capture_output: None,
+        dry_run: false,
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_without_a_default_sha_returns_no_draft_gaps() {
+    let (_dir, core, _, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
+    let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+    repo.default_sha = None;
+    core.store.upsert_repo(repo).await.unwrap();
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        CLAIM_TEST_SPEC,
+        (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+    )
+    .await;
+
+    let draft = "\
+## Choices made
+- Keep the existing workload.
+
+## Foreman
+~~~yaml
+lane:
+  base: aaaa111
+  touches: [src/query.rs]
+~~~
+
+## Open questions
+Design needed: query panel
+";
+    let result = handle_refine_apply(
+        &core,
+        RefineApplyParams {
+            repo: "acme/app".into(),
+            issue: 10,
+            draft_body: draft.into(),
+            validate_visual: false,
+            expect_revision: None,
+            dry_run: true,
+            basis: None,
+            goal: None,
+            today: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.action, RefineAction::Refused);
+    assert!(!result.reasons.is_empty());
+    assert!(result.base.is_empty());
+    assert!(result.gaps.is_empty());
+    assert!(result.findings.is_empty());
+    assert_eq!(writer.write_count(), 0);
+}
+
+#[tokio::test]
+async fn candidate_head_must_commit_the_ceiling_declared_by_the_obligation() {
+    let (_dir, core, _, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
+    let body = CLAIM_TEST_SPEC.replace(
+        "      purpose: regression\n",
+        "      purpose: regression\n      budget: 150\n",
+    );
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        &body,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::open("feat/10", CLAIM_TEST_HEAD, vec![10]),
+    );
+    writer.seed_pair_review(CLAIM_TEST_HEAD, "success", "Approved.");
+
+    for (head_ceiling, action) in [
+        (200, MeasureAction::Refused),
+        (175, MeasureAction::Refused),
+        (150, MeasureAction::Issued),
+    ] {
+        writer.state().file_at_ref.insert(
+            format!("{CLAIM_TEST_HEAD}:.github/foreman.yml"),
+            Some(TEST_CONFIG_YAML.replace("ceiling: 200", &format!("ceiling: {head_ceiling}"))),
+        );
+        let result = handle_measure_ticket(&core, candidate_request())
+            .await
+            .unwrap();
+        assert_eq!(result.action, action, "ceiling {head_ceiling}");
+        if action == MeasureAction::Issued {
+            assert_eq!(
+                result.ticket.unwrap()["budget"]["ceiling"].as_f64(),
+                Some(150.0)
+            );
+        } else {
+            assert_eq!(result.reasons, ["budget-mismatch"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_claim_refuses_expiry_during_live_pull_read() {
+    let (_dir, core, clock, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        CLAIM_TEST_SPEC,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::open("feat/10", CLAIM_TEST_HEAD, vec![10]),
+    );
+    writer.seed_pair_review(CLAIM_TEST_HEAD, "success", "Approved.");
+
+    let issued = handle_measure_ticket(&core, candidate_request())
+        .await
+        .unwrap();
+    assert_eq!(issued.action, MeasureAction::Issued);
+    let issued = issued.ticket.unwrap();
+    let id = issued["id"].as_str().unwrap();
+    let expires = parse_rfc3339_to_unix(issued["expires_at"].as_str().unwrap()).unwrap();
+    assert!(clock.now_unix() < expires);
+    let during_read = clock.clone();
+    writer.override_response(Arc::new(move |_, _, call| {
+        if matches!(call, RecordedCall::GraphqlQuery(query, vars) if query.contains("pullRequest(number:") && vars["number"] == 20) {
+            during_read.set(expires + 1);
+        }
+        None
+    }));
+    let result = handle_measure_claim(
+        &core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: id.into(),
+            claimer: None,
+            ttl_secs: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(clock.now_unix() > expires);
+    assert_eq!(result.action, MeasureAction::Refused);
+    assert_eq!(result.reasons, ["expired"]);
+    let durable = core.store.get_measure_ticket(id).await.unwrap().unwrap();
+    assert_eq!(durable.status, MeasureTicketStatus::Issued);
+    assert_eq!(result.ticket.unwrap()["claims_spent"], 0);
+}
+
+#[tokio::test]
+async fn baseline_ticket_refuses_an_all_zero_source_revision() {
+    let zero = "0".repeat(40);
+    let (_dir, core, _, writer) = build_core_and_repo(1_760_000_000, &zero).await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        CLAIM_TEST_SPEC,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    let result = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            stage: MeasureStage::Baseline,
+            pr: None,
+            ..candidate_request()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.action, MeasureAction::Refused);
+    assert!(result.ticket.is_none());
+    assert!(
+        core.store
+            .list_measure_tickets("acme/app", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn confirmation_applies_declared_policy_after_distinct_failures() {
+    for (policy, expected) in [
+        ("fix-forward", "Fix performance shortfall"),
+        ("revert", "Revert PR #20"),
+    ] {
+        let (_dir, core, clock, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
+        let spec = CLAIM_TEST_SPEC.replace("on_fail: fix-forward", &format!("on_fail: {policy}"));
+        seed_issue_both(
+            &core,
+            &writer,
+            (10, "Query"),
+            &spec,
+            (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+        )
+        .await;
+        writer.seed_pull(
+            "acme/app",
+            20,
+            MockPull::merged(
+                "feat/10",
+                CLAIM_TEST_HEAD,
+                CLAIM_TEST_SHA,
+                &format_rfc3339_utc(clock.now_unix()),
+                vec![10],
+            ),
+        );
+        writer.state().milestones.push((1, "v1".to_owned()));
+
+        let filed = handle_measure_open_verification(
+            &core,
+            MeasureOpenVerificationParams {
+                repo: "acme/app".into(),
+                pr: 20,
+                publish: true,
+                dry_run: false,
+                basis: Some(AuthorityBasis::Founder),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(filed.action, MeasureOpenVerificationAction::Filed);
+        let verification = filed.issues[0].verification_issue.unwrap();
+        let request = MeasureTicketParams {
+            stage: MeasureStage::Confirm,
+            issue: verification,
+            root_issue: Some(10),
+            deployed: Some(CLAIM_TEST_SHA.into()),
+            ..candidate_request()
+        };
+
+        let first = failed_confirmation(&core, request.clone()).await;
+        let first_result = handle_measure_import(&core, first.clone())
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap();
+        assert_eq!(first_result.verdict, MeasureVerdictKind::Failed);
+        assert_eq!(first_result.next, MeasureConfirmationNext::Rerun);
+        assert!(first_result.bug.is_none());
+        let retry = handle_measure_import(&core, first)
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap();
+        assert_eq!(retry.receipt, first_result.receipt);
+        assert!(retry.bug.is_none());
+
+        clock.advance(1);
+        let second = failed_confirmation(&core, request).await;
+        let result = handle_measure_import(&core, second.clone())
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap();
+        assert_eq!(result.verdict, MeasureVerdictKind::Failed);
+        assert!(!result.closed);
+        assert_eq!(result.next, MeasureConfirmationNext::Wait);
+        let bug = result.bug.unwrap();
+        let issue = core
+            .store
+            .get_issue("acme/app", bug)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(issue.issue_type.as_deref(), Some("Bug"));
+        assert_eq!(issue.milestone.as_deref(), Some("v1"));
+        assert!(issue.title.starts_with(expected));
+        if policy == "revert" {
+            assert!(issue.body.contains(CLAIM_TEST_SHA));
+        }
+        let relations = core
+            .store
+            .list_issue_relations("acme/app", Some(IssueRelationKind::BlockedBy))
+            .await
+            .unwrap();
+        assert!(
+            relations
+                .iter()
+                .any(|r| r.parent_or_blocked == verification && r.child_or_blocker == bug)
+        );
+        let retry = handle_measure_import(&core, second)
+            .await
+            .unwrap()
+            .confirmation
+            .unwrap();
+        assert_eq!(retry.bug, Some(bug));
+        assert_eq!(retry.receipt, result.receipt);
+        assert_eq!(writer.state().comments.len(), 2);
+    }
+}
+
+async fn failed_confirmation(
+    core: &Arc<DaemonCore>,
+    request: MeasureTicketParams,
+) -> MeasureImportParams {
+    let issued = handle_measure_ticket(core, request).await.unwrap();
+    assert_eq!(issued.action, MeasureAction::Issued, "{issued:?}");
+    let ticket = issued.ticket.unwrap();
+    let id = ticket["id"].as_str().unwrap().to_owned();
+    let claimed = handle_measure_claim(
+        core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: id.clone(),
+            claimer: None,
+            ttl_secs: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.action, MeasureAction::Claimed);
+    let nonce = &claimed.environment.as_ref().unwrap()["FOREMAN_MEASURE_CLAIM"];
+    let mut parameter_set = ticket["parameter_set"].clone();
+    parameter_set.as_object_mut().unwrap().remove("digest");
+    let now = core.clock.now_unix();
+    let observation = json!({
+        "version": 1,
+        "public": {
+            "ticket": id, "claim": nonce, "workload": "hot-query", "input_class": "medium",
+            "parameter_set": parameter_set, "unit": "ms",
+            "run_conditions": { "load": "quiet", "environment": "isolated" },
+            "window": { "from": format_rfc3339_utc(now - 86_400), "to": format_rfc3339_utc(now) },
+            "attempts": [
+                { "n": 1, "warmup": true, "outcome": "ok", "elapsed_ms": 100.0 },
+                { "n": 2, "warmup": false, "outcome": "ok", "elapsed_ms": 300.0 },
+                { "n": 3, "warmup": false, "outcome": "ok", "elapsed_ms": 310.0 }
+            ],
+        },
+        "private": {},
+    });
+    MeasureImportParams {
+        repo: "acme/app".into(),
+        ticket_id: id,
+        observation_json: observation.to_string(),
+        publish: true,
+        dry_run: false,
+    }
+}

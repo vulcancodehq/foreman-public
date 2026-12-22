@@ -1,0 +1,438 @@
+mod merge_state;
+mod pagination;
+mod relations;
+mod wire;
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use chrono::DateTime;
+use foreman_contract::snapshot::MainCommit;
+use foreman_git::RepoSlug;
+use foreman_github::{GitHubClient, GitHubError, RateLimitGovernor, RequestOptions};
+use foreman_runtime::BoxFuture;
+use secrecy::SecretString;
+use serde::de::DeserializeOwned;
+use tracing::debug;
+use url::form_urlencoded;
+
+use crate::ControlPlaneTokenProvider;
+use crate::error::{ForemandError, ForemandResult};
+use crate::sidecar::MAX_MAIN_HEALTH_COMMITS;
+use crate::snapshot_builder::normalize_check_state;
+
+use self::pagination::DeltaPages;
+use self::wire::*;
+use super::delta::{
+    DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull, DeltaPullMergeState, DeltaReview,
+    HydratedRelations, TrackerDeltaClient,
+};
+use super::{sync_sha, validate_sync_ref};
+
+pub const DEFAULT_SYNC_PAGE_SIZE: usize = 100;
+const MAX_SYNC_PAGES: usize = 200;
+const MAX_REPO_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_PR_FILES: usize = 3_000;
+
+/// Percent-encodes each `/`-separated ref segment while rejecting `.` and `..` segments.
+fn encode_ref_segments(git_ref: &str) -> ForemandResult<String> {
+    validate_sync_ref(git_ref)?;
+    let mut encoded = Vec::new();
+    for seg in git_ref.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ForemandError::InvalidParams(
+                "invalid default branch ref segment".into(),
+            ));
+        }
+        encoded.push(foreman_protocol::percent_encode_rfc3986(seg));
+    }
+    Ok(encoded.join("/"))
+}
+
+fn build_query_path(base: &str, pairs: &[(&str, &str)]) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for &(k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    format!("{base}?{}", ser.finish())
+}
+
+/// Production [`TrackerDeltaClient`] backed by [`foreman_github::GitHubClient`].
+#[derive(Clone)]
+pub struct GitHubDeltaClient {
+    client: Arc<GitHubClient>,
+    tokens: Arc<ControlPlaneTokenProvider>,
+    page_size: usize,
+}
+
+impl GitHubDeltaClient {
+    pub fn new(client: Arc<GitHubClient>, token: SecretString) -> Self {
+        Self::with_token_provider(
+            client,
+            Arc::new(ControlPlaneTokenProvider::static_token(token)),
+        )
+    }
+
+    pub fn with_token_provider(
+        client: Arc<GitHubClient>,
+        tokens: Arc<ControlPlaneTokenProvider>,
+    ) -> Self {
+        Self {
+            client,
+            tokens,
+            page_size: DEFAULT_SYNC_PAGE_SIZE,
+        }
+    }
+
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size.clamp(1, DEFAULT_SYNC_PAGE_SIZE);
+        self
+    }
+
+    async fn get<W: DeserializeOwned>(&self, slug: &RepoSlug, path: &str) -> ForemandResult<W> {
+        self.tokens
+            .request(slug, &self.client, |token| async move {
+                self.client
+                    .get(&token, path, RequestOptions::default())
+                    .await
+            })
+            .await
+    }
+}
+
+impl TrackerDeltaClient for GitHubDeltaClient {
+    fn rate_limit_governor(&self) -> Option<&RateLimitGovernor> {
+        Some(self.client.governor())
+    }
+
+    fn fetch_issues_delta<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        watermark_unix: Option<i64>,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaIssue>>>> {
+        Box::pin(async move {
+            let base = format!("/repos/{}/{}/issues", slug.owner(), slug.name());
+            let ps = self.page_size.to_string();
+            self.fetch_etag_paginated(
+                slug,
+                etag,
+                watermark_unix,
+                DeltaPages {
+                    path: |page: usize| {
+                        let p = page.to_string();
+                        build_query_path(
+                            &base,
+                            &[
+                                ("state", "all"),
+                                ("sort", "updated"),
+                                ("direction", "desc"),
+                                ("per_page", &ps),
+                                ("page", &p),
+                            ],
+                        )
+                    },
+                    convert: convert_wire_issues,
+                    updated_at: |i| i.updated_at,
+                },
+            )
+            .await
+        })
+    }
+
+    fn fetch_pulls_delta<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        state: &'a str,
+        watermark_unix: Option<i64>,
+        etag: Option<&'a str>,
+    ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
+        Box::pin(async move {
+            let base = format!("/repos/{}/{}/pulls", slug.owner(), slug.name());
+            let ps = self.page_size.to_string();
+            let eff_state = if state.eq_ignore_ascii_case("open") {
+                "open"
+            } else {
+                "all"
+            };
+            self.fetch_etag_paginated(
+                slug,
+                etag,
+                watermark_unix,
+                DeltaPages {
+                    path: |page: usize| {
+                        let p = page.to_string();
+                        build_query_path(
+                            &base,
+                            &[
+                                ("state", eff_state),
+                                ("sort", "updated"),
+                                ("direction", "desc"),
+                                ("per_page", &ps),
+                                ("page", &p),
+                            ],
+                        )
+                    },
+                    convert: convert_wire_pulls,
+                    updated_at: |pr| pr.updated_at,
+                },
+            )
+            .await
+        })
+    }
+
+    fn fetch_default_branch_sha<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        default_branch: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
+        Box::pin(async move {
+            let encoded_branch = encode_ref_segments(default_branch)?;
+            let path = format!(
+                "/repos/{}/{}/git/ref/heads/{encoded_branch}",
+                slug.owner(),
+                slug.name()
+            );
+            let r: WireGitRef = self.get(slug, &path).await?;
+            Ok(Some(sync_sha(&r.object.sha, "default branch ref")?))
+        })
+    }
+
+    fn fetch_pull_merge_states<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+    ) -> BoxFuture<'a, ForemandResult<Vec<DeltaPullMergeState>>> {
+        Box::pin(self.read_pull_merge_states(slug))
+    }
+
+    fn fetch_issue_relations<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        open_issues: &'a [u64],
+    ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
+        Box::pin(self.hydrate_relations(slug, open_issues))
+    }
+
+    fn fetch_pull_files<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        pr_number: u64,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<String>>>> {
+        Box::pin(async move {
+            let base = format!(
+                "/repos/{}/{}/pulls/{pr_number}/files",
+                slug.owner(),
+                slug.name()
+            );
+            let ps = self.page_size.to_string();
+            let (items, truncated) = self
+                .fetch_paginated::<WireFilename>(slug, |page| {
+                    let p = page.to_string();
+                    build_query_path(&base, &[("per_page", &ps), ("page", &p)])
+                })
+                .await?;
+            if truncated
+                || items.len() >= MAX_PR_FILES
+                || items.iter().any(WireFilename::incomplete)
+            {
+                return Ok(None);
+            }
+            let mut files: Vec<String> = items
+                .into_iter()
+                .flat_map(|file| std::iter::once(file.filename).chain(file.previous_filename))
+                .collect();
+            files.sort();
+            files.dedup();
+            Ok(Some(files))
+        })
+    }
+
+    fn fetch_default_branch_commits<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        default_branch: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<MainCommit>>>> {
+        Box::pin(async move {
+            validate_sync_ref(default_branch)?;
+            let capped = limit.clamp(1, MAX_MAIN_HEALTH_COMMITS).to_string();
+            let base = format!("/repos/{}/{}/commits", slug.owner(), slug.name());
+            let path = build_query_path(&base, &[("sha", default_branch), ("per_page", &capped)]);
+            let raw: Vec<WireSha> = self.get(slug, &path).await?;
+            let mut out = Vec::with_capacity(raw.len());
+            for item in raw {
+                let sha = sync_sha(&item.sha, "default branch commit")?;
+                let checks = self
+                    .fetch_pull_checks(slug, &sha)
+                    .await?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                out.push(MainCommit { oid: sha, checks });
+            }
+            Ok(Some(out))
+        })
+    }
+
+    fn fetch_pull_checks<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaCheckRun>>>> {
+        Box::pin(async move {
+            let sha = sync_sha(head_sha, "check target")?;
+            let (o, n, ps_str) = (slug.owner(), slug.name(), self.page_size.to_string());
+            let base = format!("/repos/{o}/{n}/commits/{sha}/check-runs");
+            let mut checks = Vec::new();
+            let mut page = 1usize;
+            while page <= MAX_SYNC_PAGES {
+                let p = page.to_string();
+                let path = build_query_path(&base, &[("per_page", &ps_str), ("page", &p)]);
+                let env: WireCheckRuns = self.get(slug, &path).await?;
+                let count = env.check_runs.len();
+                checks.extend(env.check_runs.into_iter().map(wire_check_to_delta));
+                if count < self.page_size {
+                    break;
+                }
+                page += 1;
+            }
+
+            let status_path = format!("/repos/{o}/{n}/commits/{sha}/status");
+            match self.get::<WireCombinedStatus>(slug, &status_path).await {
+                Ok(combined) => {
+                    for s in combined.statuses {
+                        let issuer = match s.creator {
+                            Some(c) if !c.login.trim().is_empty() => {
+                                Some(format!("status:{}", c.login))
+                            }
+                            _ => Some("status:github".to_owned()),
+                        };
+                        checks.push(DeltaCheckRun {
+                            name: s.context,
+                            state: normalize_check_state(&s.state),
+                            issuer,
+                            id: None,
+                        });
+                    }
+                }
+                Err(ForemandError::GitHub(
+                    GitHubError::NotFound { .. } | GitHubError::Api { status: 404, .. },
+                )) => {}
+                Err(
+                    err @ (ForemandError::Broker(_)
+                    | ForemandError::BrokerUnavailable(_)
+                    | ForemandError::GitHub(GitHubError::Unauthorized { .. })),
+                ) => return Err(err),
+                Err(err) => {
+                    debug!(repo = %slug.as_str(), sha = %sha, error = %err, "commit status fetch skipped");
+                }
+            }
+
+            Ok(Some(checks))
+        })
+    }
+
+    fn fetch_pull_reviews<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        pr_number: u64,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaReview>>>> {
+        Box::pin(async move {
+            let base = format!(
+                "/repos/{}/{}/pulls/{pr_number}/reviews",
+                slug.owner(),
+                slug.name()
+            );
+            let ps = self.page_size.to_string();
+            let (batch, _truncated) = self
+                .fetch_paginated::<WireReview>(slug, |page| {
+                    let p = page.to_string();
+                    build_query_path(&base, &[("per_page", &ps), ("page", &p)])
+                })
+                .await?;
+            Ok(Some(
+                batch
+                    .into_iter()
+                    .map(|r| DeltaReview {
+                        id: r.id,
+                        author: r.user.map(|u| u.login),
+                        state: r.state.to_ascii_lowercase(),
+                        submitted_at: r
+                            .submitted_at
+                            .as_deref()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp()),
+                    })
+                    .collect(),
+            ))
+        })
+    }
+
+    fn fetch_repo_config<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        default_branch: &'a str,
+        current_config_sha: Option<&'a str>,
+    ) -> BoxFuture<'a, ForemandResult<Option<(String, String)>>> {
+        Box::pin(async move {
+            validate_sync_ref(default_branch)?;
+            let base = format!(
+                "/repos/{}/{}/contents/.github/foreman.yml",
+                slug.owner(),
+                slug.name()
+            );
+            let path = build_query_path(&base, &[("ref", default_branch)]);
+            let file: WireFileContent = match self.get(slug, &path).await {
+                Ok(v) => v,
+                Err(ForemandError::GitHub(
+                    GitHubError::NotFound { .. } | GitHubError::Api { status: 404, .. },
+                )) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let sha = sync_sha(&file.sha, "repository config")?;
+            if current_config_sha.is_some_and(|cur| cur.eq_ignore_ascii_case(&sha)) {
+                return Ok(None);
+            }
+            if file
+                .size
+                .is_some_and(|sz| sz as usize > MAX_REPO_CONFIG_BYTES)
+            {
+                return Err(ForemandError::InvalidParams(format!(
+                    ".github/foreman.yml exceeds {} byte cap",
+                    MAX_REPO_CONFIG_BYTES
+                )));
+            }
+            match file.encoding.as_deref() {
+                None | Some("base64") | Some("BASE64") => {}
+                Some(_) => {
+                    return Err(ForemandError::InvalidParams(
+                        "unsupported .github/foreman.yml encoding".into(),
+                    ));
+                }
+            }
+            let Some(raw) = file.content else {
+                return Ok(None);
+            };
+            let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.len() > MAX_REPO_CONFIG_BYTES * 2 {
+                return Err(ForemandError::InvalidParams(
+                    ".github/foreman.yml payload exceeds size cap".to_owned(),
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(compact)
+                .map_err(|_| ForemandError::InvalidParams("bad config base64".into()))?;
+            if bytes.len() > MAX_REPO_CONFIG_BYTES {
+                return Err(ForemandError::InvalidParams(
+                    ".github/foreman.yml decoded size exceeds cap".to_owned(),
+                ));
+            }
+            let decoded = String::from_utf8(bytes)
+                .map_err(|_| ForemandError::InvalidParams("non-UTF-8 config".into()))?;
+            Ok(Some((decoded, sha)))
+        })
+    }
+}

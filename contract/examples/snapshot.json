@@ -1,0 +1,178 @@
+{
+  "formatVersion": 1,
+  "repo": "example/tracker",
+  "fetchedAt": "2026-09-29T00:00:00Z",
+  "defaultBranch": "main",
+  "settings": {
+    "autoMergeAllowed": true,
+    "mergeMethodsAllowed": ["squash"]
+  },
+  "requiredChecks": ["check"],
+  "issueTypes": ["Task", "Bug", "Feature", "Epic"],
+  "labels": [
+    "area: app",
+    "area: api",
+    "priority: p0",
+    "priority: p1",
+    "priority: p2",
+    "priority: p3",
+    "needs: decision",
+    "needs: human",
+    "needs: approval",
+    "spec: draft",
+    "spec: ready",
+    "foreman: hold",
+    "foreman: paused"
+  ],
+  "milestones": [
+    {
+      "number": 1,
+      "title": "M1",
+      "state": "OPEN"
+    }
+  ],
+  "pinnedIssues": [1],
+  "config": "contract: 2\nareas: [app, api]\nmerge:\n  required_checks: [check]\nserial_resources:\n  - { name: migrations, paths: [\"migrations/*.sql\"], allocate: sequential }\ncontrol_issue: 1\n",
+  "issues": [
+    {
+      "number": 1,
+      "title": "Foreman control",
+      "body": "Add `foreman: paused` to pause new lanes.",
+      "type": "Task",
+      "labels": [],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": null,
+      "subIssues": [],
+      "blockedBy": []
+    },
+    {
+      "number": 2,
+      "title": "Sign-in",
+      "body": "## Goal\nPeople can sign in with email.\n",
+      "type": "Epic",
+      "labels": ["area: app"],
+      "milestone": null,
+      "parent": null,
+      "subIssues": [
+        {
+          "number": 3,
+          "state": "OPEN"
+        },
+        {
+          "number": 4,
+          "state": "OPEN"
+        }
+      ],
+      "blockedBy": []
+    },
+    {
+      "number": 3,
+      "title": "Email sign-in API",
+      "body": "## Goal\nThe API issues a session for a valid email code.\n\n## Done when\n- [ ] `pnpm test api/session` covers a valid and an expired code.\n\n## Out of scope\n- Social sign-in.\n\n## Choices made\n- Codes expire after 10 minutes.\n\n## Foreman\n```yaml\ndeadline: 2026-10-10\nlane:\n  base: ac39c32\n  refreshed_at: 2026-09-27T10:12:00Z\n  touches: [api/session.ts, \"api/auth.ts#issueSession\"]\n  reads: [db/schema.ts]\n  resources: [migrations]\n  run_surface: none\n```\n",
+      "type": "Feature",
+      "labels": ["area: api", "priority: p1", "spec: ready"],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": 2,
+      "subIssues": [],
+      "blockedBy": []
+    },
+    {
+      "number": 4,
+      "title": "Email sign-in screen",
+      "body": "## Goal\nA sign-in screen that requests and accepts a code.\n\n## Done when\n- [ ] A component test enters a code and lands on Home.\n\n## Out of scope\n- Password reset.\n\n## Choices made\nNone.\n",
+      "type": "Feature",
+      "labels": ["area: app", "priority: p2", "spec: draft"],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": 2,
+      "subIssues": [],
+      "blockedBy": [
+        {
+          "number": 3,
+          "state": "OPEN"
+        }
+      ]
+    },
+    {
+      "number": 5,
+      "title": "Create the Apple developer account",
+      "body": "## Goal\nThe team can sign builds.\n\n## Done when\n- [ ] The account is active and the team id is in the repository secrets.\n",
+      "type": "Task",
+      "labels": ["area: app", "priority: p0", "needs: human"],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": null,
+      "subIssues": [],
+      "blockedBy": []
+    },
+    {
+      "number": 6,
+      "title": "Pick the analytics provider",
+      "body": "## Goal\nEvents reach one analytics provider.\n\n## Done when\n- [ ] The first screen view event is visible in the provider.\n\n## Out of scope\n- Dashboards.\n\n## Choices made\nPending the decision below.\n\n### Decision needed, 2026-09-27\nProvider A (free tier) or provider B (EU hosting)?\n",
+      "type": "Task",
+      "labels": ["area: app", "priority: p3", "needs: decision", "spec: draft"],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": null,
+      "subIssues": [],
+      "blockedBy": []
+    },
+    {
+      "number": 7,
+      "title": "Crash on empty code",
+      "body": "## Goal\nSubmitting an empty code shows a validation message.\n\n## Done when\n- [ ] A test submitting \"\" expects the message and no crash.\n\n## Out of scope\n- Rate limiting.\n\n## Choices made\nNone.\n\n### Decision needed, 2026-09-20 (Q1; founder)\nInline message or toast?\n\n### Decision, 2026-09-21 (founder; D1; answers Q1)\nInline message.\n",
+      "type": "Bug",
+      "labels": ["area: app", "priority: p1", "spec: draft"],
+      "milestone": {
+        "title": "M1",
+        "state": "OPEN"
+      },
+      "parent": null,
+      "subIssues": [],
+      "blockedBy": []
+    }
+  ],
+  "pullRequests": [
+    {
+      "number": 20,
+      "title": "",
+      "headRefName": "feat/3-email-sign-in-api",
+      "isCrossRepository": false,
+      "closingIssues": [3],
+      "files": ["api/session.ts", "changes/3-email-sign-in-api.md"],
+      "autoMerge": true
+    }
+  ],
+  "defaultBranchSha": "0123456789abcdef0123456789abcdef01234567",
+  "baseComparisons": {
+    "ac39c32": {
+      "status": "identical",
+      "files": [],
+      "truncated": false
+    }
+  },
+  "mainCommits": [
+    {
+      "oid": "abc1234",
+      "checks": [
+        {
+          "name": "check",
+          "state": "SUCCESS",
+          "issuer": "github-actions"
+        }
+      ]
+    }
+  ]
+}

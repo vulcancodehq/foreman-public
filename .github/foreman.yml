@@ -1,0 +1,42 @@
+# Foreman's own tracker follows the foreman contract (contract/CONTRACT.md).
+contract: 2
+areas:
+  [contract, lint, planner, lanes, supervision, coordinator, ci, pilot, docs]
+milestones:
+  pattern: "^M\\d+"
+implementer:
+  skill: pair:implement
+  fallbacks:
+    - name: deepseek-flash
+      provider: openrouter
+      harness: claude
+      model: "@preset/deepseek-only"
+      effort: medium
+      min_credits_usd: 2
+      context_window_tokens: 1000000
+      auto_compact_window_tokens: 400000
+      max_output_tokens: 64000
+lanes:
+  max_parallel: 3
+  commit_statuses: true
+  review_round_alert: 5
+  disarmed_alert_minutes: 30
+merge:
+  method: squash
+  auto: true
+  required_checks: [Pair review, Conventional PR title]
+# Repeat refactor and risky-change evidence once per PR, not on every head (Pair 0.261+).
+pair: { evidence_repeat: once-per-pr }
+# Default-branch health is separate from PR gates (contract §2).
+health:
+  required_checks: [check]
+# Hosted main validation profile (contract §2).
+ci: { profile: main-gated, body_check: true }
+serial_resources:
+  - { name: lockfile, paths: ["pnpm-lock.yaml"] }
+hotspots:
+  # Lanes touching the same hotspot run serially; reads use path and symbol overlap.
+  - contract/CONTRACT.md
+  - crates/foreman-contract/src/lint/mod.rs
+  - crates/foreman-contract/src/snapshot.rs
+control_issue: 1

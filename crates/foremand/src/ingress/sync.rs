@@ -23,6 +23,7 @@ use super::{
 use self::pulls::SyncPullsOutcome;
 
 const RELATION_REFRESH_INTERVAL_SECS: i64 = 300;
+const MAX_MAIN_HEALTH_READS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeltaSyncReport {
@@ -52,6 +53,7 @@ pub struct SyncSweepReport {
 pub struct DeltaSyncer {
     client: Arc<dyn TrackerDeltaClient>,
     last_relation_refresh: Mutex<HashMap<String, i64>>,
+    completed_health: Mutex<HashSet<String>>,
 }
 
 pub(super) struct RefreshedPullFiles {
@@ -64,6 +66,7 @@ impl DeltaSyncer {
         Self {
             client,
             last_relation_refresh: Mutex::default(),
+            completed_health: Mutex::default(),
         }
     }
 
@@ -100,13 +103,7 @@ impl DeltaSyncer {
         let lock = core.repo_sync_lock(name);
         let _guard = lock.lock().await;
 
-        let mut record = store
-            .get_repo(name)
-            .await?
-            .ok_or_else(|| ForemandError::NotFound {
-                entity: "repo",
-                key: name.to_owned(),
-            })?;
+        let mut record = self.load_repo(ctx, name).await?;
         let sync_watermark = core.clock.now_unix().saturating_sub(1);
         let issues = self.sync_issues(core, slug, &record).await?;
         self.refresh_config(core, slug, &mut record).await?;
@@ -144,6 +141,25 @@ impl DeltaSyncer {
             conflict_checked_prs: checked,
         };
         Ok((report, open))
+    }
+
+    /// Also completes the repository's saved health, once, while the commits stored with it exist.
+    async fn load_repo(&self, ctx: &SyncContext, name: &str) -> ForemandResult<RepoRecord> {
+        let record = ctx.core.store.get_repo(name).await?;
+        let record = record.ok_or_else(|| ForemandError::NotFound {
+            entity: "repo",
+            key: name.to_owned(),
+        })?;
+        let completed = || {
+            self.completed_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        if !completed().contains(name) {
+            ctx.complete_saved_health(&record).await?;
+            completed().insert(name.to_owned());
+        }
+        Ok(record)
     }
 
     async fn reconcile_default_branch(
@@ -192,15 +208,8 @@ impl DeltaSyncer {
             .client
             .fetch_default_branch_sha(slug, &record.default_branch)
             .await?;
-        if let Some(commits) = self
-            .client
-            .fetch_default_branch_commits(slug, &record.default_branch, MAX_MAIN_HEALTH_COMMITS)
-            .await?
-        {
-            core.store
-                .replace_main_health_commits(slug.as_str(), main_commits_to_stored(commits))
-                .await?;
-        }
+        self.refresh_main_health(core, slug, &record.default_branch)
+            .await?;
         let Some(raw) = auth_default_sha else {
             return Ok((record.default_sha.clone(), false));
         };
@@ -218,6 +227,29 @@ impl DeltaSyncer {
             core.store.get_repo(repo).await?.and_then(|r| r.default_sha)
         };
         Ok((current, true))
+    }
+
+    async fn refresh_main_health(
+        &self,
+        core: &DaemonCore,
+        slug: &RepoSlug,
+        default_branch: &str,
+    ) -> ForemandResult<()> {
+        for _ in 0..MAX_MAIN_HEALTH_READS {
+            let read = core.store.begin_main_health_read(slug.as_str());
+            let Some(commits) = self
+                .client
+                .fetch_default_branch_commits(slug, default_branch, MAX_MAIN_HEALTH_COMMITS)
+                .await?
+            else {
+                break;
+            };
+            let fetched = main_commits_to_stored(commits);
+            if core.store.merge_main_health_read(read, fetched).await? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn sync_issues(

@@ -3,6 +3,7 @@ mod broker_app_tokens;
 mod broker_relay_e2e;
 mod core_rpc;
 mod harness;
+mod health_announcements;
 mod lane_lifecycle;
 mod parity;
 mod refine_measure;

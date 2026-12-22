@@ -269,9 +269,25 @@ fn check_matches(check: &WatchCheck, entry: &CheckEntry) -> bool {
         }
 }
 
-/// Classifies a single commit against a [`CheckPolicy`].
-pub fn classify_commit(commit: &WatchCommit, policy: &CheckPolicy) -> Classification {
-    let checks: Vec<&WatchCheck> = commit
+/// Name and issuer that identify a check across commits and reruns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckIdentity {
+    pub name: String,
+    pub issuer: String,
+}
+
+impl From<&WatchCheck> for CheckIdentity {
+    fn from(check: &WatchCheck) -> Self {
+        Self {
+            name: check.name.clone(),
+            issuer: check_issuer(check).to_owned(),
+        }
+    }
+}
+
+/// Returns the checks on `commit` that `policy` names.
+pub fn reported_checks<'a>(commit: &'a WatchCommit, policy: &CheckPolicy) -> Vec<&'a WatchCheck> {
+    commit
         .checks
         .iter()
         .filter(|check| {
@@ -280,7 +296,26 @@ pub fn classify_commit(commit: &WatchCommit, policy: &CheckPolicy) -> Classifica
                 .iter()
                 .any(|entry| check_matches(check, entry))
         })
-        .collect();
+        .collect()
+}
+
+/// Returns whether `commit` has `SUCCESS` from the same issuer for every failing check. An empty
+/// list proves nothing.
+pub fn proves_recovery(commit: &WatchCommit, failing: &[CheckIdentity]) -> bool {
+    !failing.is_empty()
+        && failing.iter().all(|red| {
+            commit.checks.iter().any(|green| {
+                green.name != "Pair review"
+                    && green.name == red.name
+                    && check_issuer(green) == red.issuer
+                    && green.state == "SUCCESS"
+            })
+        })
+}
+
+/// Classifies a single commit against a [`CheckPolicy`].
+pub fn classify_commit(commit: &WatchCommit, policy: &CheckPolicy) -> Classification {
+    let checks = reported_checks(commit, policy);
     let failing: Vec<WatchCheck> = checks
         .iter()
         .copied()
@@ -351,18 +386,8 @@ pub fn classify_release(commit: &WatchCommit, policy: &HealthPolicy) -> Classifi
         }
     }
 
-    let reported: Vec<&WatchCheck> = commit
-        .checks
-        .iter()
-        .filter(|check| {
-            rel.checks
-                .checks
-                .iter()
-                .any(|entry| check_matches(check, entry))
-        })
-        .collect();
     if publication.status == CommitHealthStatus::Passed
-        && reported
+        && reported_checks(commit, &rel.checks)
             .iter()
             .all(|check| check.state == "SKIPPED" || check.state == "NEUTRAL")
     {
@@ -408,6 +433,16 @@ fn release_registration(commit: &WatchCommit, policy: &HealthPolicy) -> Registra
         return Registration::Awaiting;
     }
     Registration::Never
+}
+
+/// Returns the newest commit that has, or still awaits, a release result. Only this commit can end
+/// a release failure.
+pub fn deciding_release<'a>(
+    main: &'a [WatchCommit],
+    policy: &HealthPolicy,
+) -> Option<&'a WatchCommit> {
+    main.iter()
+        .find(|commit| release_registration(commit, policy) != Registration::Never)
 }
 
 fn safe_url(value: Option<&str>, repo: &str) -> Option<String> {
@@ -465,25 +500,26 @@ fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// Returns the `sha256:` fingerprint of a failure of exactly these checks on `commit`.
+pub fn incident_fingerprint(repo: &str, commit: &str, failing: &[CheckIdentity]) -> String {
+    let mut identity_lines: Vec<String> = failing
+        .iter()
+        .map(|c| format!("{}\t{}", c.name, c.issuer))
+        .collect();
+    identity_lines.sort();
+    let identity = identity_lines.join("\n");
+    let preimage = format!("{}\n{commit}\n{identity}", repo.to_ascii_lowercase());
+    format!("sha256:{}", sha256_hex(preimage.as_bytes()))
+}
+
 /// Builds a deterministic [`Incident`] with a `sha256:` fingerprint from a failed commit classification.
 pub fn build_incident(repo: &str, commit: &WatchCommit, result: &Classification) -> Incident {
     let mut checks = result.failing.clone();
     checks.sort_by(|a, b| {
         locale_cmp(&a.name, &b.name).then_with(|| locale_cmp(check_issuer(a), check_issuer(b)))
     });
-    let mut identity_lines: Vec<String> = checks
-        .iter()
-        .map(|c| format!("{}\t{}", c.name, check_issuer(c)))
-        .collect();
-    identity_lines.sort();
-    let identity = identity_lines.join("\n");
-    let preimage = format!(
-        "{}\n{}\n{}",
-        repo.to_ascii_lowercase(),
-        commit.oid,
-        identity
-    );
-    let fingerprint = format!("sha256:{}", sha256_hex(preimage.as_bytes()));
+    let identities: Vec<CheckIdentity> = checks.iter().map(Into::into).collect();
+    let fingerprint = incident_fingerprint(repo, &commit.oid, &identities);
     let truncated = checks.len() > 10;
     let bounded = checks
         .into_iter()
@@ -594,6 +630,7 @@ where
     R: Fn(&WatchCommit) -> Registration,
 {
     let (_, failed_result) = &results[fi];
+    let failing: Vec<CheckIdentity> = failed_result.failing.iter().map(Into::into).collect();
     let head = match registration {
         Some(reg_fn) => results
             .iter()
@@ -615,14 +652,7 @@ where
             .rev()
             .find(|(_, (row_commit, row_result))| {
                 row_result.status == CommitHealthStatus::Passed
-                    && failed_result.failing.iter().all(|red| {
-                        row_commit.checks.iter().any(|green| {
-                            green.name != "Pair review"
-                                && green.name == red.name
-                                && check_issuer(green) == check_issuer(red)
-                                && green.state == "SUCCESS"
-                        })
-                    })
+                    && proves_recovery(row_commit, &failing)
             })
             .map(|(offset, _)| h + offset)
     })

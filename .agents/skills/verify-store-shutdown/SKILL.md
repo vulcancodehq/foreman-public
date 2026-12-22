@@ -1,7 +1,7 @@
 ---
 name: verify-store-shutdown
 description: Check and update Foreman's TLA+ model of SQLite writer admission, shutdown cancellation, and panic unwinding when the covered Rust code changes.
-sync_commit: f1c39af3b9cb363d0762e4eb7ca565728e777d90
+sync_commit: 6efe1a3eb7b145a44c072a1202088220d7e80b99
 model: verification/tla/StoreShutdown.tla
 config: verification/tla/StoreShutdown.cfg
 statechart: verification/tla/StoreShutdown.statechart.md
@@ -19,7 +19,7 @@ mutations:
     config: verification/tla/StoreShutdownMutPanicStrand.cfg
     expected_violation: NoCommandStrandedAtWriterExit
 covered_files:
-  crates/foreman-store/src/store.rs: "9070b15cc0bdae8de4519608efd965e6c82add94"
+  crates/foreman-store/src/store.rs: "f2c3350d4ad92457be8ba2cdd2669a9f547d5098"
 ---
 
 Run `pnpm verify:formal --model verify-store-shutdown --no-download` with Java and the cached TLC v1.7.4 JAR. The baseline must pass. Each mutation must fail on its named check. Keep `ShutdownCompletesWithoutDeadlock` as the sole property in the `reserve_many` mutation config so TLC 2.19's temporal error identifies that check.

@@ -21,6 +21,7 @@ use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::daemon::sidecar_events::SidecarObservations;
 use crate::error::{ForemandError, ForemandResult};
 use crate::scheduler::is_coding_lane_state;
+use crate::sidecar::main_commits_from_stored;
 
 use self::attention::AttentionState;
 use self::health::{HealthObservation, HealthState};
@@ -104,6 +105,36 @@ impl SyncContext {
             .await?;
         }
         Ok(())
+    }
+
+    /// Completes the health failures that an older release saved, from the commits stored with
+    /// them. Call before the first sync replaces those commits.
+    pub(super) async fn complete_saved_health(&self, record: &RepoRecord) -> ForemandResult<()> {
+        let repo = record.repo.as_str();
+        let store = &self.core.store;
+        let lock = self.core.watch_reconcile_lock(repo);
+        let _guard = lock.lock().await;
+        let config = record.config_yaml.as_deref();
+        let Some(config) = config.and_then(|yaml| parse_config(yaml).ok()) else {
+            return Ok(());
+        };
+        let Some(commits) = store.list_main_health_commits(repo).await? else {
+            return Ok(());
+        };
+        if !store.has_repo_watch_state(repo).await? {
+            return Ok(());
+        }
+        let observed = HealthObservation::new(main_commits_from_stored(commits), &config);
+        let now = self.core.clock.now_unix();
+        let name = repo.to_owned();
+        let complete = move |saved: Option<Option<RepoWatchState>>| {
+            let mut state = saved.flatten();
+            if let Some(health) = state.as_mut().and_then(|state| state.health.as_mut()) {
+                observed.complete_saved_failures(&name, health);
+            }
+            (state, Vec::new())
+        };
+        self.core.commit_watch_state(repo, now, complete).await
     }
 
     pub(super) async fn reconcile_repo_transitions(

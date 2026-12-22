@@ -14,6 +14,7 @@ use crate::events::UnsettledDeliveries;
 #[cfg(any(test, feature = "test-support"))]
 use crate::migrations::{AppliedMigration, list_applied_migrations};
 use crate::migrations::{BUILTIN_MIGRATIONS, Migration, SchemaProfile, run_migrations_with_legacy};
+use crate::sidecar::MainHealthReads;
 use crate::tracker::IssueChanges;
 
 /// Default event ring-buffer age retention (7 days in seconds).
@@ -342,6 +343,7 @@ struct StoreInner {
     shutdown_state: tokio::sync::Mutex<ShutdownProgress>,
     unsettled_deliveries: Arc<UnsettledDeliveries>,
     issue_changes: Arc<IssueChanges>,
+    main_health_reads: Arc<MainHealthReads>,
 }
 
 /// Async handle to Foreman's SQLite WAL store.
@@ -445,6 +447,7 @@ impl Store {
                 shutdown_state: tokio::sync::Mutex::new(ShutdownProgress::Open),
                 unsettled_deliveries,
                 issue_changes: Arc::default(),
+                main_health_reads: Arc::default(),
             }),
         })
     }
@@ -465,6 +468,10 @@ impl Store {
 
     pub(crate) fn issue_changes(&self) -> &Arc<IssueChanges> {
         &self.inner.issue_changes
+    }
+
+    pub(crate) fn main_health_reads(&self) -> &Arc<MainHealthReads> {
+        &self.inner.main_health_reads
     }
 
     /// Executes an atomic `BEGIN IMMEDIATE` write transaction on the dedicated writer thread.

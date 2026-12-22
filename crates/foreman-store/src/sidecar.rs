@@ -3,6 +3,7 @@
 //! and `revoked_capabilities`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,135 @@ fn write_main_health_tx(
         stmt.execute(params![repo, pos as i64, &commit.oid, &checks_json])?;
     }
     Ok(())
+}
+
+fn normalize_main_health(commits: Vec<StoredMainHealthCommit>) -> Vec<StoredMainHealthCommit> {
+    let mut deduped = Vec::with_capacity(commits.len().min(MAX_MAIN_HEALTH_COMMITS));
+    let mut seen = HashSet::new();
+    for mut c in commits {
+        if deduped.len() >= MAX_MAIN_HEALTH_COMMITS {
+            break;
+        }
+        if !seen.insert(c.oid.to_ascii_lowercase()) {
+            continue;
+        }
+        c.checks.truncate(MAX_CHECKS_PER_COMMIT);
+        for chk in &mut c.checks {
+            chk.state = normalize_check_state(&chk.state);
+        }
+        deduped.push(c);
+    }
+    deduped
+}
+
+fn find_commit<'a>(
+    commits: &'a [StoredMainHealthCommit],
+    oid: &str,
+) -> Option<&'a StoredMainHealthCommit> {
+    commits.iter().find(|c| c.oid.eq_ignore_ascii_case(oid))
+}
+
+fn record_check(checks: &mut Vec<StoredCommitCheck>, check: StoredCommitCheck) {
+    if let Some(existing) = checks
+        .iter_mut()
+        .find(|c| c.name == check.name && c.issuer == check.issuer)
+    {
+        *existing = check;
+    } else {
+        push_check(checks, check);
+    }
+}
+
+fn push_check(checks: &mut Vec<StoredCommitCheck>, check: StoredCommitCheck) {
+    if checks.len() >= MAX_CHECKS_PER_COMMIT {
+        checks.remove(0);
+    }
+    checks.push(check);
+}
+
+type CheckKey = (String, String, Option<String>);
+
+fn check_key(oid: &str, check: &StoredCommitCheck) -> CheckKey {
+    let oid = oid.to_ascii_lowercase();
+    (oid, check.name.clone(), check.issuer.clone())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Default)]
+struct WritesDuringRead {
+    pushed: bool,
+    checks: HashSet<CheckKey>,
+}
+
+/// One read of a repository's default-branch commits from GitHub. The store tracks what webhooks
+/// write to those commits until this is merged or dropped.
+#[derive(Debug)]
+pub struct MainHealthRead {
+    repo: String,
+    writes: Arc<Mutex<WritesDuringRead>>,
+}
+
+/// The reads in progress. Only the writer notes writes, so a merge sees every write before it.
+#[derive(Debug, Default)]
+pub(crate) struct MainHealthReads(Mutex<Vec<(String, Weak<Mutex<WritesDuringRead>>)>>);
+
+impl MainHealthReads {
+    fn begin(&self, repo: String) -> MainHealthRead {
+        let writes = Arc::default();
+        let mut reads = lock(&self.0);
+        reads.retain(|(_, read)| read.strong_count() > 0);
+        reads.push((repo.clone(), Arc::downgrade(&writes)));
+        MainHealthRead { repo, writes }
+    }
+
+    fn note(&self, repo: &str, write: impl Fn(&mut WritesDuringRead)) {
+        for (_, read) in lock(&self.0).iter().filter(|(name, _)| name == repo) {
+            if let Some(writes) = read.upgrade() {
+                write(&mut lock(&writes));
+            }
+        }
+    }
+}
+
+/// Returns the merged commits, and whether GitHub confirms their head.
+fn merge_main_health(
+    stored: Vec<StoredMainHealthCommit>,
+    mut fetched: Vec<StoredMainHealthCommit>,
+    during: &WritesDuringRead,
+) -> (Vec<StoredMainHealthCommit>, bool) {
+    for StoredMainHealthCommit { oid, checks } in &mut fetched {
+        let Some(current) = find_commit(&stored, oid) else {
+            continue;
+        };
+        let written = |check: &StoredCommitCheck| during.checks.contains(&check_key(oid, check));
+        checks.retain(|check| !written(check));
+        for check in current.checks.iter().filter(|check| written(check)) {
+            push_check(checks, check.clone());
+        }
+    }
+    let Some(pushed) = stored.first().filter(|_| during.pushed) else {
+        return (fetched, true);
+    };
+    let position = fetched
+        .iter()
+        .position(|c| c.oid.eq_ignore_ascii_case(&pushed.oid));
+    if position == Some(0) {
+        return (fetched, true);
+    }
+    let below_pushed = position.map_or(0, |position| position + 1);
+    let mut merged: Vec<_> = stored
+        .into_iter()
+        .map(|c| find_commit(&fetched, &c.oid).cloned().unwrap_or(c))
+        .collect();
+    for commit in fetched.into_iter().skip(below_pushed) {
+        if find_commit(&merged, &commit.oid).is_none() {
+            merged.push(commit);
+        }
+    }
+    (merged, false)
 }
 
 impl Store {
@@ -381,29 +511,43 @@ impl Store {
         commits: Vec<StoredMainHealthCommit>,
     ) -> StoreResult<()> {
         let repo = canonical_repo(repo);
-        let mut deduped = Vec::with_capacity(commits.len().min(MAX_MAIN_HEALTH_COMMITS));
-        let mut seen = HashSet::new();
-        for mut c in commits {
-            if deduped.len() >= MAX_MAIN_HEALTH_COMMITS {
-                break;
-            }
-            if !seen.insert(c.oid.to_ascii_lowercase()) {
-                continue;
-            }
-            c.checks.truncate(MAX_CHECKS_PER_COMMIT);
-            for chk in &mut c.checks {
-                chk.state = normalize_check_state(&chk.state);
-            }
-            deduped.push(c);
-        }
-        self.write_tx(move |tx| write_main_health_tx(tx, &repo, &deduped))
+        let commits = normalize_main_health(commits);
+        self.write_tx(move |tx| write_main_health_tx(tx, &repo, &commits))
             .await
+    }
+
+    /// Call before reading the commits from GitHub, then pass the result to
+    /// [`Store::merge_main_health_read`].
+    #[must_use]
+    pub fn begin_main_health_read(&self, repo: &str) -> MainHealthRead {
+        self.main_health_reads().begin(canonical_repo(repo))
+    }
+
+    /// Stores the commits that `read` fetched, but keeps every check written since it began.
+    ///
+    /// Returns `false` if a push arrived since then and GitHub's list has a different head. The
+    /// lists cannot show which head is newer, so the pushed order stays until another read.
+    pub async fn merge_main_health_read(
+        &self,
+        read: MainHealthRead,
+        fetched: Vec<StoredMainHealthCommit>,
+    ) -> StoreResult<bool> {
+        let fetched = normalize_main_health(fetched);
+        self.write_tx(move |tx| {
+            let stored = read_main_health_tx(tx, &read.repo)?;
+            let (merged, confirmed) = merge_main_health(stored, fetched, &lock(&read.writes));
+            write_main_health_tx(tx, &read.repo, &merged)?;
+            Ok(confirmed)
+        })
+        .await
     }
 
     pub async fn record_main_health_head_commit(&self, repo: &str, oid: &str) -> StoreResult<()> {
         let repo = canonical_repo(repo);
         let oid = oid.to_owned();
+        let reads = Arc::clone(self.main_health_reads());
         self.write_tx(move |tx| {
+            reads.note(&repo, |during| during.pushed = true);
             let mut list = read_main_health_tx(tx, &repo)?;
             if list
                 .first()
@@ -439,12 +583,14 @@ impl Store {
         let repo = canonical_repo(repo);
         let oid = oid.to_owned();
         check.state = normalize_check_state(&check.state);
+        let reads = Arc::clone(self.main_health_reads());
         self.write_tx(move |tx| {
             let mut list = read_main_health_tx(tx, &repo)?;
             let found_idx = list.iter().position(|c| c.oid.eq_ignore_ascii_case(&oid));
             let target = if let Some(idx) = found_idx {
                 &mut list[idx]
             } else if insert_if_head {
+                reads.note(&repo, |during| during.pushed = true);
                 list.insert(
                     0,
                     StoredMainHealthCommit {
@@ -457,18 +603,11 @@ impl Store {
             } else {
                 return Ok(false);
             };
-            if let Some(existing) = target
-                .checks
-                .iter_mut()
-                .find(|c| c.name == check.name && c.issuer == check.issuer)
-            {
-                *existing = check;
-            } else if target.checks.len() < MAX_CHECKS_PER_COMMIT {
-                target.checks.push(check);
-            } else {
-                target.checks.remove(0);
-                target.checks.push(check);
-            }
+            let key = check_key(&target.oid, &check);
+            reads.note(&repo, |during| {
+                during.checks.insert(key.clone());
+            });
+            record_check(&mut target.checks, check);
             write_main_health_tx(tx, &repo, &list)?;
             Ok(true)
         })
@@ -593,5 +732,174 @@ impl Store {
             Ok(n)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TempStore, make_repo};
+
+    type Rows = &'static [(&'static str, &'static str)];
+
+    enum Webhook {
+        Push(&'static str),
+        Check(&'static str, &'static str),
+    }
+    use Webhook::{Check, Push};
+
+    /// Name, commits before the read, webhooks during it, fetched commits, merged commits, and
+    /// whether the head is confirmed.
+    type Case = (&'static str, Rows, &'static [Webhook], Rows, Rows, bool);
+
+    fn check(check: &str) -> StoredCommitCheck {
+        let (name, state) = check.split_once(':').unwrap();
+        StoredCommitCheck {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            issuer: None,
+        }
+    }
+
+    fn commits(rows: Rows) -> Vec<StoredMainHealthCommit> {
+        rows.iter()
+            .map(|&(oid, checks)| StoredMainHealthCommit {
+                oid: oid.to_owned(),
+                checks: checks.split_whitespace().map(check).collect(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_never_replaces_what_webhooks_wrote_while_it_ran() {
+        let cases: &[Case] = &[
+            (
+                "no webhook",
+                &[("b", "CI:PENDING"), ("a", "")],
+                &[],
+                &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
+                &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
+                true,
+            ),
+            (
+                "the branch was reset without a webhook",
+                &[("c", ""), ("b", ""), ("a", "")],
+                &[],
+                &[("b", ""), ("a", "")],
+                &[("b", ""), ("a", "")],
+                true,
+            ),
+            (
+                "only the written check wins",
+                &[("b", "CI:FAILURE lint:PENDING")],
+                &[Check("b", "CI:SUCCESS")],
+                &[("b", "CI:FAILURE lint:SUCCESS")],
+                &[("b", "lint:SUCCESS CI:SUCCESS")],
+                true,
+            ),
+            (
+                "the read lists the written check twice",
+                &[("b", "CI:FAILURE")],
+                &[Check("b", "CI:SUCCESS")],
+                &[("b", "CI:FAILURE CI:FAILURE")],
+                &[("b", "CI:SUCCESS")],
+                true,
+            ),
+            (
+                "a check goes back to its value before the read",
+                &[("b", "CI:FAILURE")],
+                &[Check("b", "CI:SUCCESS"), Check("b", "CI:FAILURE")],
+                &[("b", "CI:SUCCESS")],
+                &[("b", "CI:FAILURE")],
+                true,
+            ),
+            (
+                "the read saw the push",
+                &[("a", "")],
+                &[Push("b"), Check("b", "CI:SUCCESS")],
+                &[("b", "CI:PENDING lint:SUCCESS"), ("a", "")],
+                &[("b", "lint:SUCCESS CI:SUCCESS"), ("a", "")],
+                true,
+            ),
+            (
+                "the read saw only the first of two pushes",
+                &[("a", "")],
+                &[Push("b"), Push("c")],
+                &[("b", "CI:FAILURE"), ("a", "CI:SUCCESS")],
+                &[("c", ""), ("b", "CI:FAILURE"), ("a", "CI:SUCCESS")],
+                false,
+            ),
+            (
+                "a push arrives during the first read",
+                &[],
+                &[Push("c")],
+                &[("b", ""), ("a", "")],
+                &[("c", ""), ("b", ""), ("a", "")],
+                false,
+            ),
+            (
+                "a forced push drops a commit that only the read saw",
+                &[("a", "")],
+                &[Push("b")],
+                &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
+                &[("b", "CI:SUCCESS"), ("a", "")],
+                false,
+            ),
+            (
+                "a forced push goes back to a stored commit",
+                &[("c", ""), ("b", "CI:PENDING"), ("a", "")],
+                &[Push("b")],
+                &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
+                &[("b", "CI:SUCCESS"), ("c", ""), ("a", "")],
+                false,
+            ),
+            (
+                "the branch moves away and back",
+                &[("b", ""), ("a", "")],
+                &[Push("c"), Push("b")],
+                &[("c", ""), ("b", ""), ("a", "")],
+                &[("b", ""), ("c", ""), ("a", "")],
+                false,
+            ),
+            (
+                "five pushes, and the read saw a sixth",
+                &[("a", "")],
+                &[Push("b"), Push("c"), Push("d"), Push("e"), Push("f")],
+                &[("g", ""), ("f", ""), ("e", ""), ("d", ""), ("c", "")],
+                &[("f", ""), ("e", ""), ("d", ""), ("c", ""), ("b", "")],
+                false,
+            ),
+        ];
+        let store = TempStore::open().unwrap();
+        for (case, before, webhooks, fetched, after, confirmed) in cases {
+            let repo = format!("org/{}", case.replace([' ', ','], "-"));
+            store.upsert_repo(make_repo(&repo)).await.unwrap();
+            let before = store.replace_main_health_commits(&repo, commits(before));
+            before.await.unwrap();
+            let read = store.begin_main_health_read(&repo);
+            for webhook in *webhooks {
+                match webhook {
+                    Push(oid) => store
+                        .record_main_health_head_commit(&repo, oid)
+                        .await
+                        .unwrap(),
+                    Check(oid, state) => {
+                        let write =
+                            store.upsert_main_health_commit_check(&repo, oid, check(state), false);
+                        assert!(write.await.unwrap(), "{case}");
+                    }
+                }
+            }
+            let merge = store.merge_main_health_read(read, commits(fetched));
+            assert_eq!(merge.await.unwrap(), *confirmed, "{case}");
+            let stored = store.list_main_health_commits(&repo).await.unwrap();
+            assert_eq!(stored, Some(commits(after)), "{case}");
+
+            let read = store.begin_main_health_read(&repo);
+            let merge = store.merge_main_health_read(read, commits(fetched));
+            assert!(merge.await.unwrap(), "{case}: the next read is undisturbed");
+            let stored = store.list_main_health_commits(&repo).await.unwrap();
+            assert_eq!(stored, Some(commits(fetched)), "{case}");
+        }
     }
 }

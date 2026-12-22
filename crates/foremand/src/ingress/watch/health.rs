@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{iter, mem};
 
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::health::{
-    CheckPolicy, CommitHealthStatus, CompletedHealthStatus, HealthPolicy, Incident,
-    LastCompletedHealth, WatchCheck, WatchCommit, classify_commit, classify_release, health_policy,
-    main_health,
+    CheckIdentity, CheckPolicy, Classification, CommitHealthStatus, CompletedHealthStatus,
+    HealthPolicy, Incident, LastCompletedHealth, WatchCheck, WatchCommit, classify_commit,
+    classify_release, deciding_release, health_policy, incident_fingerprint, main_health,
+    proves_recovery, reported_checks,
 };
 use foreman_contract::snapshot::MainCommit;
 use foreman_protocol::events::{HealthIncidentCheck, HealthIncidentSummary};
@@ -14,11 +16,17 @@ use serde::{Deserialize, Serialize};
 use super::Signals;
 use super::pulls::PullState;
 
+pub(super) const REMEMBERED_COMMITS: usize = 100;
+/// Bounds one search for a set of failed checks. It covers every set of up to 13 checks.
+const MAX_CHECKS_COMPARED: usize = 4096 * 13;
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct HealthState {
     source: HealthHistory,
     release: HealthHistory,
+    /// Newest first.
+    commits: Vec<String>,
 }
 
 type HealthHistory = BTreeMap<String, TerminalHealth>;
@@ -26,19 +34,73 @@ type HealthHistory = BTreeMap<String, TerminalHealth>;
 #[derive(Deserialize, Serialize)]
 struct TerminalHealth {
     status: CompletedHealthStatus,
+    /// Identifies the commit's failure until its recovery is announced.
     #[serde(default)]
     fingerprint: Option<String>,
+    /// Every check seen failing while the failure is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failing: Vec<CheckIdentity>,
+    #[serde(default)]
+    evidence: Evidence,
+}
+
+/// Where a result comes from, and whether `failing` includes the checks behind its fingerprint.
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Evidence {
+    Recorded,
+    /// Saved by an older release, with its failed checks found since. Holds the passes saved with
+    /// it that may have ended it, until each one shows a result.
+    Found {
+        unjudged: Vec<String>,
+    },
+    /// Saved by an older release without its failed checks. Holds the checks already searched.
+    Missing(Vec<CheckIdentity>),
+}
+
+impl Default for Evidence {
+    fn default() -> Self {
+        Self::Missing(Vec::new())
+    }
+}
+
+impl TerminalHealth {
+    fn is_recovered_by(&self, pass: &WatchCommit) -> bool {
+        !matches!(self.evidence, Evidence::Missing(_)) && proves_recovery(pass, &self.failing)
+    }
+
+    fn end_failure(&mut self) -> Option<String> {
+        self.failing.clear();
+        self.fingerprint.take()
+    }
+}
+
+/// Adds the checks that `known` lacks, and returns whether there were any.
+fn add_checks(known: &mut Vec<CheckIdentity>, checks: Vec<CheckIdentity>) -> bool {
+    let before = known.len();
+    for check in checks {
+        if !known.contains(&check) {
+            known.push(check);
+        }
+    }
+    known.len() > before
 }
 
 pub(super) struct HealthObservation {
     commits: Vec<WatchCommit>,
     policy: HealthPolicy,
+    source_policy: CheckPolicy,
 }
 
 impl HealthObservation {
     pub(super) fn new(commits: Vec<MainCommit>, config: &ForemanConfig) -> Self {
+        let policy = health_policy(config, None);
         Self {
-            policy: health_policy(config, None),
+            source_policy: CheckPolicy {
+                checks: policy.checks.clone(),
+                strict: policy.strict,
+            },
+            policy,
             commits: commits
                 .into_iter()
                 .map(|c| WatchCommit {
@@ -70,79 +132,291 @@ impl HealthObservation {
     ) -> HealthState {
         let seeded = previous.is_some();
         let mut state = previous.unwrap_or_default();
-        let source_policy = CheckPolicy {
-            checks: self.policy.checks.clone(),
-            strict: self.policy.strict,
-        };
+        self.complete_saved_failures(signal.repo, &mut state);
+        let (mut source, mut release) = self.series(&mut state);
         let associations = pulls.merge_lookup();
         for (index, commit) in self.commits.iter().enumerate().rev() {
-            let source = changed(
-                &state.source,
-                commit,
-                classify_commit(commit, &source_policy).status,
-            );
-            let release = changed(
-                &state.release,
-                commit,
-                classify_release(commit, &self.policy).status,
-            );
-            if !source && !release {
-                continue;
-            }
-
-            let health = main_health(signal.repo, &self.commits[index..], &self.policy);
+            let window = &self.commits[index..];
+            let health = main_health(signal.repo, window, &self.policy);
             let pr = associations.get(commit.oid.as_str()).copied();
-            if let Some(mut completed) = health.last_completed.filter(|_| source) {
-                remember_health(&mut state.source, &mut completed);
-                if seeded {
-                    signal.events.push(source_event(signal, completed, pr));
-                }
+            let decided = |completed: &LastCompletedHealth| completed.commit == commit.oid;
+            if let Some(mut completed) = health.last_completed.filter(decided)
+                && source.settle(window, &mut completed)
+                && seeded
+            {
+                signal.events.push(source_event(signal, completed, pr));
             }
             if let Some(mut completed) = health
                 .release
                 .and_then(|r| r.last_completed)
-                .filter(|_| release)
+                .filter(decided)
+                && let Some(release) = &mut release
+                && release.settle(window, &mut completed)
+                && seeded
             {
-                remember_health(&mut state.release, &mut completed);
-                if seeded {
-                    signal.events.push(release_event(signal, completed, pr));
-                }
+                signal.events.push(release_event(signal, completed, pr));
             }
         }
-        let window: BTreeSet<_> = self
-            .commits
-            .iter()
-            .map(|commit| commit.oid.as_str())
-            .collect();
-        state.source.retain(|oid, _| window.contains(oid.as_str()));
-        state.release.retain(|oid, _| window.contains(oid.as_str()));
+        state.remember(self.commits.into_iter().map(|commit| commit.oid));
         state
     }
-}
 
-fn changed(history: &HealthHistory, commit: &WatchCommit, status: CommitHealthStatus) -> bool {
-    let terminal = match status {
-        CommitHealthStatus::Passed => CompletedHealthStatus::Passed,
-        CommitHealthStatus::Failed => CompletedHealthStatus::Failed,
-        _ => return false,
-    };
-    history
-        .get(&commit.oid)
-        .is_none_or(|old| old.status != terminal)
-}
-
-fn remember_health(history: &mut HealthHistory, completed: &mut LastCompletedHealth) {
-    let fingerprint = completed.incident.as_ref().map(|i| i.fingerprint.clone());
-    let old = history.insert(
-        completed.commit.clone(),
-        TerminalHealth {
-            status: completed.status,
-            fingerprint,
-        },
-    );
-    if completed.status == CompletedHealthStatus::Passed && completed.recovered.is_none() {
-        completed.recovered = old.and_then(|before| before.fingerprint);
+    /// Finds the failed checks of failures that an older release saved without them, and ends those
+    /// whose recovery it had announced.
+    pub(super) fn complete_saved_failures(&self, repo: &str, state: &mut HealthState) {
+        let (source, release) = self.series(state);
+        for mut series in iter::once(source).chain(release) {
+            series.find_failed_checks(repo, &self.commits);
+            series.end_failures_announced_as_recovered(&self.commits);
+        }
     }
+
+    fn series<'a>(&'a self, state: &'a mut HealthState) -> (Series<'a>, Option<Series<'a>>) {
+        let source = Series {
+            history: &mut state.source,
+            policy: &self.source_policy,
+            lifecycle: Lifecycle::Source,
+        };
+        let release = self.policy.release.as_ref().map(|release| Series {
+            history: &mut state.release,
+            policy: &release.checks,
+            lifecycle: Lifecycle::Release {
+                policy: &self.policy,
+                deciding: deciding_release(&self.commits, &self.policy).map(|c| c.oid.as_str()),
+            },
+        });
+        (source, release)
+    }
+}
+
+impl HealthState {
+    fn remember(&mut self, window: impl Iterator<Item = String>) {
+        let known = mem::take(&mut self.commits);
+        let unlisted = self.source.keys().chain(self.release.keys()).cloned();
+        let mut seen = BTreeSet::new();
+        self.commits = window
+            .chain(known)
+            .chain(unlisted)
+            .filter(|oid| seen.insert(oid.clone()))
+            .take(REMEMBERED_COMMITS)
+            .collect();
+        let kept: BTreeSet<_> = self.commits.iter().collect();
+        self.source.retain(|oid, _| kept.contains(oid));
+        self.release.retain(|oid, _| kept.contains(oid));
+    }
+}
+
+enum Lifecycle<'a> {
+    Source,
+    Release {
+        policy: &'a HealthPolicy,
+        deciding: Option<&'a str>,
+    },
+}
+
+struct Series<'a> {
+    history: &'a mut HealthHistory,
+    policy: &'a CheckPolicy,
+    lifecycle: Lifecycle<'a>,
+}
+
+impl Series<'_> {
+    /// Records the result of the newest commit in `window`, and returns whether to announce it.
+    /// Commits must be settled oldest first.
+    fn settle(&mut self, window: &[WatchCommit], completed: &mut LastCompletedHealth) -> bool {
+        let commit = &window[0];
+        let known = self.history.get(&commit.oid).map(|old| old.status);
+        let repeated = known == Some(completed.status);
+        if completed.status == CompletedHealthStatus::Failed {
+            let failing = self.failing_checks(commit);
+            if !repeated {
+                let incident = completed.incident.as_ref();
+                let fingerprint = incident.map(|i| i.fingerprint.clone());
+                self.record(commit, completed.status, fingerprint, failing);
+            } else if let Some(open) = self.open_failure(&commit.oid) {
+                add_checks(&mut open.failing, failing);
+            }
+            return !repeated;
+        }
+        let own = self.open_failure(&commit.oid);
+        if own.is_some_and(|open| !open.is_recovered_by(commit)) {
+            return false;
+        }
+        let reach = match self.lifecycle {
+            Lifecycle::Source if repeated => &window[..1],
+            Lifecycle::Release { deciding, .. } if deciding != Some(&commit.oid) => &[],
+            _ => window,
+        };
+        completed.recovered = self.end_failures(commit, reach);
+        if !repeated && self.open_failure(&commit.oid).is_none() {
+            self.record(commit, completed.status, None, Vec::new());
+        }
+        completed.recovered.is_some()
+            || (known.is_none() && matches!(self.lifecycle, Lifecycle::Source))
+    }
+
+    fn record(
+        &mut self,
+        commit: &WatchCommit,
+        status: CompletedHealthStatus,
+        fingerprint: Option<String>,
+        failing: Vec<CheckIdentity>,
+    ) {
+        let result = TerminalHealth {
+            status,
+            fingerprint,
+            failing,
+            evidence: Evidence::Recorded,
+        };
+        self.history.insert(commit.oid.clone(), result);
+    }
+
+    /// Only a set of reported checks that reproduces the saved fingerprint counts. Without one, the
+    /// failure stays open, and is searched again once a poll reports a new check.
+    fn find_failed_checks(&mut self, repo: &str, commits: &[WatchCommit]) {
+        let reported = reported_identities(commits, self.policy);
+        let saved_passes = self.saved_passes();
+        for commit in commits {
+            let failing = self.failing_checks(commit);
+            let Some(open) = self.open_failure(&commit.oid) else {
+                continue;
+            };
+            let Evidence::Missing(searched) = &mut open.evidence else {
+                continue;
+            };
+            let matches = |checks: &[CheckIdentity]| {
+                let fingerprint = incident_fingerprint(repo, &commit.oid, checks);
+                open.fingerprint.as_ref() == Some(&fingerprint)
+            };
+            let has_new_checks = add_checks(searched, reported.clone());
+            let found = if matches(&failing) {
+                Some(failing.clone())
+            } else if has_new_checks {
+                find_check_set(searched, matches)
+            } else {
+                None
+            };
+            add_checks(&mut open.failing, failing);
+            if let Some(checks) = found {
+                add_checks(&mut open.failing, checks);
+                open.evidence = Evidence::Found {
+                    unjudged: saved_passes.clone(),
+                };
+            }
+        }
+    }
+
+    fn saved_passes(&self) -> Vec<String> {
+        let is_saved_pass = |known: &TerminalHealth| {
+            known.status == CompletedHealthStatus::Passed && known.evidence != Evidence::Recorded
+        };
+        let saved = self
+            .history
+            .iter()
+            .filter(|(_, known)| is_saved_pass(known));
+        saved.map(|(oid, _)| oid.clone()).collect()
+    }
+
+    /// An older release announced a recovery whenever one of its passes proved it. A pass that is
+    /// being rerun, or is not in the window, shows what it had proved only once it passes again.
+    fn end_failures_announced_as_recovered(&mut self, commits: &[WatchCommit]) {
+        let saved_passes = self.saved_passes();
+        for (index, commit) in commits.iter().enumerate() {
+            let newer = commits[..index].iter();
+            let passes: Vec<_> = newer
+                .filter(|pass| self.classify(pass).status == CommitHealthStatus::Passed)
+                .collect();
+            let Some(open) = self.open_failure(&commit.oid) else {
+                continue;
+            };
+            let Evidence::Found { unjudged } = &mut open.evidence else {
+                continue;
+            };
+            unjudged.retain(|oid| saved_passes.contains(oid));
+            let mut judged = passes.iter().filter(|pass| unjudged.contains(&pass.oid));
+            if judged.any(|pass| proves_recovery(pass, &open.failing)) {
+                open.end_failure();
+            } else {
+                unjudged.retain(|oid| passes.iter().all(|pass| &pass.oid != oid));
+            }
+        }
+    }
+
+    fn classify(&self, commit: &WatchCommit) -> Classification {
+        match self.lifecycle {
+            Lifecycle::Source => classify_commit(commit, self.policy),
+            Lifecycle::Release { policy, .. } => classify_release(commit, policy),
+        }
+    }
+
+    fn failing_checks(&self, commit: &WatchCommit) -> Vec<CheckIdentity> {
+        let result = self.classify(commit);
+        if result.status != CommitHealthStatus::Failed {
+            return Vec::new();
+        }
+        result.failing.iter().map(Into::into).collect()
+    }
+
+    fn open_failure(&mut self, oid: &str) -> Option<&mut TerminalHealth> {
+        self.history.get_mut(oid).filter(|known| {
+            known.status == CompletedHealthStatus::Failed && known.fingerprint.is_some()
+        })
+    }
+
+    /// Ends the failures in `reach` that `pass` proves recovered, and returns the newest.
+    fn end_failures(&mut self, pass: &WatchCommit, reach: &[WatchCommit]) -> Option<String> {
+        reach
+            .iter()
+            .filter_map(|commit| {
+                let open = self.open_failure(&commit.oid)?;
+                open.is_recovered_by(pass).then(|| open.end_failure())?
+            })
+            .reduce(|newest, _| newest)
+    }
+}
+
+fn reported_identities(commits: &[WatchCommit], policy: &CheckPolicy) -> Vec<CheckIdentity> {
+    let mut identities = Vec::new();
+    for check in commits.iter().flat_map(|c| reported_checks(c, policy)) {
+        let identity = check.into();
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    identities
+}
+
+/// Tries sets of `checks` and their complements, so it finds the smallest and largest sets first.
+fn find_check_set(
+    checks: &[CheckIdentity],
+    matches: impl Fn(&[CheckIdentity]) -> bool,
+) -> Option<Vec<CheckIdentity>> {
+    let limit = MAX_CHECKS_COMPARED / checks.len().max(1);
+    let mut candidates = VecDeque::from([Vec::new()]);
+    for _ in 0..limit {
+        let candidate = candidates
+            .pop_front()
+            .filter(|candidate| candidate.len() <= checks.len() / 2)?;
+        let mut set = Vec::new();
+        let mut complement = Vec::new();
+        for (index, check) in checks.iter().enumerate() {
+            let side = if candidate.contains(&index) {
+                &mut set
+            } else {
+                &mut complement
+            };
+            side.push(check.clone());
+        }
+        if let Some(found) = [set, complement].into_iter().find(|set| matches(set)) {
+            return Some(found);
+        }
+        let after_last = candidate.last().map_or(0, |last| last + 1);
+        let larger =
+            (after_last..checks.len()).map(|next| [candidate.as_slice(), &[next]].concat());
+        let room = limit.saturating_sub(candidates.len());
+        candidates.extend(larger.take(room));
+    }
+    None
 }
 
 fn source_event(

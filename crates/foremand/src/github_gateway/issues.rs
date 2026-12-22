@@ -4,26 +4,31 @@ use foreman_contract::goal::Expression;
 use foreman_contract::snapshot::{Issue, IssueMilestone, IssueState};
 use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureIssue};
 use foreman_protocol::percent_encode_rfc3986;
-use serde::{Deserialize, Serialize};
+use foreman_store::tracker::{IssueSnapshot, IssueVersionWrite};
+use foreman_store::{IssueRecord, parse_rfc3339_to_unix};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
+use crate::tracker_body::body_revision;
+use crate::tracker_ops::foreman_block_json_for;
 
 use super::{
-    Connection, GitHubGateway, IssueReference, NumberedItem, WriteMethod, decode_items,
-    default_if_invalid, response_at,
+    Connection, GitHubGateway, IssueReference, NumberedItem, RepositoryName, WriteMethod,
+    decode_items, default_if_invalid, response_at,
 };
 
 const ISSUE_ID_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id } } }";
 const OPEN_MILESTONES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { milestones(states: [OPEN], first: 100) { nodes { number title } } } }";
-const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id state stateReason title body issueType { name } milestone { title } labels(first: 100) { nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason body labels(first: 100) { nodes { name } } } } } } }";
+const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason body labels(first: 100) { nodes { name } } } } } } }";
 const RECENT_ISSUES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { issues(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number state body } } } }";
 const CLOSURE_FIELDS: &str = "number state stateReason title body issueType { name } milestone { title state } parent { number repository { nameWithOwner } } labels(first: 100) { totalCount nodes { name } pageInfo { hasNextPage } }";
 const CLOSURE_MILESTONE_QUERY: &str = "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN, CLOSED], first: 100) { nodes { number title } } } }";
 const ADD_BLOCKED_BY: &str = "mutation($issueId: ID!, $blockingIssueId: ID!) { addBlockedBy(input: { issueId: $issueId, blockingIssueId: $blockingIssueId }) { issue { id } } }";
 const REMOVE_BLOCKED_BY: &str = "mutation($issueId: ID!, $blockingIssueId: ID!) { removeBlockedBy(input: { issueId: $issueId, blockingIssueId: $blockingIssueId }) { issue { id } } }";
 const ADD_SUB_ISSUE: &str = "mutation($issueId: ID!, $subIssueId: ID!) { addSubIssue(input: { issueId: $issueId, subIssueId: $subIssueId }) { issue { id } } }";
-const CLOSE_ISSUE_DUPLICATE: &str = "mutation($issueId: ID!, $duplicateIssueId: ID!) { closeIssue(input: { issueId: $issueId, stateReason: DUPLICATE, duplicateIssueId: $duplicateIssueId }) { issue { id } } }";
+const CLOSE_ISSUE_DUPLICATE: &str = "mutation($issueId: ID!, $duplicateIssueId: ID!) { closeIssue(input: { issueId: $issueId, stateReason: DUPLICATE, duplicateIssueId: $duplicateIssueId }) { issue { id state updatedAt title body issueType { name } milestone { title } labels(first: 100) { nodes { name } } } } }";
 
 #[cfg(test)]
 #[test]
@@ -62,6 +67,25 @@ pub(crate) struct LiveIssue {
     pub labels: Vec<String>,
     pub blocked_by: Vec<(String, u64)>,
     pub sub_issues: Vec<LiveSubIssue>,
+    /// GitHub's time for the last update, or 0 when it sent none.
+    pub updated_at: i64,
+}
+
+impl LiveIssue {
+    pub(crate) fn into_record(self, repo: &str, number: u64) -> IssueRecord {
+        IssueRecord {
+            repo: repo.to_owned(),
+            number,
+            state: self.state,
+            title: self.title,
+            foreman_block_json: foreman_block_json_for(&self.body),
+            body: self.body,
+            labels: self.labels,
+            milestone: self.milestone,
+            issue_type: self.issue_type,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,21 +182,45 @@ struct IssueNode {
     #[serde(deserialize_with = "default_if_invalid")]
     state_reason: Option<String>,
     #[serde(deserialize_with = "default_if_invalid")]
-    title: String,
-    #[serde(deserialize_with = "default_if_invalid")]
     body: String,
     #[serde(deserialize_with = "default_if_invalid")]
-    issue_type: Option<Name>,
-    #[serde(deserialize_with = "default_if_invalid")]
-    milestone: Option<MilestoneTitle>,
-    #[serde(deserialize_with = "default_if_invalid")]
-    duplicate_of: Option<IssueReference>,
-    #[serde(deserialize_with = "default_if_invalid")]
     labels: Connection,
-    #[serde(deserialize_with = "default_if_invalid")]
+}
+
+#[derive(Deserialize)]
+struct IssueIdentity {
+    number: u64,
+    repository: RepositoryName,
+}
+
+/// An issue foremand may store. Every stored field must be present, so that an incomplete reply
+/// cannot blank a stored issue.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveIssueNode {
+    state: IssueState,
+    title: String,
+    body: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    issue_type: Option<Name>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    milestone: Option<MilestoneTitle>,
+    labels: LabelNodes,
+    #[serde(default, deserialize_with = "default_if_invalid")]
+    updated_at: Option<String>,
+    #[serde(default, deserialize_with = "default_if_invalid")]
+    state_reason: Option<String>,
+    #[serde(default, deserialize_with = "default_if_invalid")]
+    duplicate_of: Option<IssueReference>,
+    #[serde(default, deserialize_with = "default_if_invalid")]
     blocked_by: Connection,
-    #[serde(deserialize_with = "default_if_invalid")]
+    #[serde(default, deserialize_with = "default_if_invalid")]
     sub_issues: Connection,
+}
+
+#[derive(Deserialize)]
+struct LabelNodes {
+    nodes: Vec<Option<Name>>,
 }
 
 #[derive(Deserialize)]
@@ -204,11 +252,46 @@ pub(crate) struct NewIssue<'a> {
 }
 
 #[derive(Default, Deserialize)]
-struct CreatedIssue {
+struct CreatedIssueReply {
     #[serde(default, deserialize_with = "default_if_invalid")]
     number: Option<u64>,
     #[serde(default, deserialize_with = "default_if_invalid")]
     html_url: Option<String>,
+    #[serde(default, deserialize_with = "default_if_invalid")]
+    updated_at: Option<String>,
+}
+
+pub(crate) struct CreatedIssue {
+    pub number: u64,
+    pub url: String,
+    /// GitHub's time for the new issue, or 0 when it sent none.
+    pub updated_at: i64,
+}
+
+/// GitHub's REST API may omit the outer `Option` fields. The inner ones may be `null`.
+#[derive(Deserialize)]
+struct PatchedIssue {
+    state: String,
+    title: String,
+    #[serde(default, deserialize_with = "present")]
+    body: Option<Option<String>>,
+    #[serde(default, rename = "type", deserialize_with = "present")]
+    issue_type: Option<Option<Name>>,
+    #[serde(default, deserialize_with = "present")]
+    milestone: Option<Option<MilestoneTitle>>,
+    labels: Vec<Name>,
+    updated_at: Option<String>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
+}
+
+/// GitHub's update time, or 0 when it is missing or invalid.
+fn update_time(raw: Option<&str>) -> i64 {
+    raw.and_then(parse_rfc3339_to_unix).unwrap_or_default()
 }
 
 #[derive(Default, Deserialize)]
@@ -233,10 +316,15 @@ impl IssueNode {
             body: self.body,
         })
     }
+}
 
+impl LiveIssueNode {
     fn into_issue(self, repo: &str) -> LiveIssue {
         LiveIssue {
-            state: self.state(),
+            state: match self.state {
+                IssueState::Open => "open".to_owned(),
+                IssueState::Closed => "closed".to_owned(),
+            },
             state_reason: self.state_reason.map(|s| s.to_ascii_uppercase()),
             duplicate_of: self
                 .duplicate_of
@@ -246,7 +334,13 @@ impl IssueNode {
             body: self.body,
             issue_type: self.issue_type.map(|t| t.name),
             milestone: self.milestone.map(|m| m.title),
-            labels: label_names(&self.labels),
+            labels: self
+                .labels
+                .nodes
+                .into_iter()
+                .flatten()
+                .map(|label| label.name)
+                .collect(),
             blocked_by: decode_items::<IssueReference>(&self.blocked_by.nodes)
                 .map(|issue| {
                     let repo = issue.repository.map_or_else(
@@ -256,9 +350,10 @@ impl IssueNode {
                     (repo, issue.number)
                 })
                 .collect(),
-            sub_issues: decode_items::<Self>(&self.sub_issues.nodes)
-                .filter_map(Self::into_sub_issue)
+            sub_issues: decode_items::<IssueNode>(&self.sub_issues.nodes)
+                .filter_map(IssueNode::into_sub_issue)
                 .collect(),
+            updated_at: update_time(self.updated_at.as_deref()),
         }
     }
 }
@@ -292,6 +387,132 @@ pub(crate) fn plan_remove_label_op(repo: &str, issue: u64, label: &str) -> Forem
             "DELETE /repos/{repo}/issues/{issue}/labels/{}",
             encode_label_segment(label)?
         ))
+    }
+}
+
+const NO_UPDATE_TIME: &str = "no valid update time";
+
+fn incomplete_reply(op: &str, detail: impl std::fmt::Display) -> ForemandError {
+    ForemandError::Plan(format!("GitHub {op} reply is incomplete: {detail}"))
+}
+
+fn dated(op: &str, issue: IssueRecord) -> ForemandResult<IssueRecord> {
+    if issue.updated_at > 0 {
+        Ok(issue)
+    } else {
+        Err(incomplete_reply(op, NO_UPDATE_TIME))
+    }
+}
+
+/// How often one version of an issue is compared, if foremand's copy keeps changing during the
+/// GitHub read.
+const MAX_ISSUE_COMPARISONS: usize = 3;
+
+/// The issue foremand holds after storing one of GitHub's versions of it.
+pub(crate) enum StoredIssue {
+    Current(IssueRecord),
+    /// The given version was out of date, and this newer copy was kept.
+    Outdated(IssueRecord),
+}
+
+impl StoredIssue {
+    pub(crate) fn into_record(self) -> IssueRecord {
+        match self {
+            Self::Current(issue) | Self::Outdated(issue) => issue,
+        }
+    }
+}
+
+/// Stores one of GitHub's versions of an issue and returns the copy foremand then holds.
+pub(crate) async fn store_issue(
+    core: &DaemonCore,
+    issue: IssueRecord,
+) -> ForemandResult<IssueRecord> {
+    let (repo, number) = (issue.repo.clone(), issue.number);
+    store_issue_version(core, &repo, number, move |_| issue)
+        .await
+        .map(StoredIssue::into_record)
+}
+
+/// Stores the version of an issue that `version` builds on top of foremand's copy, unless that
+/// copy is newer.
+///
+/// GitHub's times have one-second resolution. If the two versions differ but share a time, this
+/// reads the issue from GitHub instead, and compares again if foremand's copy changed meanwhile.
+pub(crate) async fn store_issue_version(
+    core: &DaemonCore,
+    repo: &str,
+    number: u64,
+    version: impl FnOnce(Option<&IssueRecord>) -> IssueRecord + Clone + Send + 'static,
+) -> ForemandResult<StoredIssue> {
+    for _ in 0..MAX_ISSUE_COMPARISONS {
+        let write = core
+            .store
+            .store_issue_version(repo, number, version.clone())
+            .await?;
+        let snapshot = match write {
+            IssueVersionWrite::Stored(issue) => return Ok(StoredIssue::Current(issue)),
+            IssueVersionWrite::Outdated(newer) => return Ok(StoredIssue::Outdated(newer)),
+            IssueVersionWrite::Undecided(snapshot) => snapshot,
+        };
+        let github = GitHubGateway::for_repo(core, repo)?;
+        let answer = match (github.current_issue(number).await, &snapshot.issue) {
+            (Err(ForemandError::NotFound { .. }), Some(removed))
+                if removed.state.eq_ignore_ascii_case("closed") =>
+            {
+                return Ok(StoredIssue::Outdated(removed.clone()));
+            }
+            (answer, _) => answer?,
+        };
+        if is_older(&answer, &snapshot) {
+            return Err(ForemandError::Plan(format!(
+                "GitHub returned an out-of-date copy of {repo}#{number}"
+            )));
+        }
+        if core.store.replace_issue(snapshot, answer.clone()).await? {
+            return Ok(StoredIssue::Current(answer));
+        }
+    }
+    Err(ForemandError::Conflict(format!(
+        "{repo}#{number} kept changing while it was read from GitHub; try again"
+    )))
+}
+
+fn is_older(answer: &IssueRecord, snapshot: &IssueSnapshot) -> bool {
+    snapshot
+        .issue
+        .as_ref()
+        .is_some_and(|stored| answer.updated_at < stored.updated_at)
+}
+
+/// Stores an issue foremand just created. If a webhook already brought GitHub's own version of it,
+/// that one is kept.
+pub(crate) async fn store_created_issue(
+    core: &DaemonCore,
+    issue: IssueRecord,
+) -> ForemandResult<()> {
+    core.store.store_issue_versions(vec![issue]).await?;
+    Ok(())
+}
+
+/// Why `issue` no longer has the body a command relies on, or `None` if it still has it.
+pub(crate) fn body_conflict(issue: &IssueRecord, expected_body: &str) -> Option<String> {
+    (issue.body != expected_body).then(|| {
+        format!(
+            "concurrent-edit: live body revision {} differs from expected revision {}",
+            body_revision(&issue.body),
+            body_revision(expected_body)
+        )
+    })
+}
+
+/// Splits a failed GitHub step, which a command reports in its result, from a failed store.
+pub(crate) fn github_step<T>(
+    result: ForemandResult<T>,
+) -> ForemandResult<Result<T, ForemandError>> {
+    match result {
+        Err(err @ ForemandError::Store(_)) => Err(err),
+        result => Ok(result),
     }
 }
 
@@ -414,16 +635,56 @@ impl GitHubGateway<'_> {
     }
 
     pub(crate) async fn live_issue(&self, number: u64) -> ForemandResult<LiveIssue> {
-        let data = self
+        let op = "issue read";
+        let mut data = self
             .repo_number_query(LIVE_ISSUE_QUERY, number, NumberedItem::Issue)
             .await?;
         let node = data
-            .pointer("/repository/issue")
+            .get_mut("repository")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| incomplete_reply(op, "no repository"))?
+            .remove("issue")
             .filter(|node| !node.is_null())
             .ok_or_else(|| self.not_found("issue", number))?;
-        Ok(IssueNode::deserialize(node)
-            .unwrap_or_default()
-            .into_issue(self.repo))
+        let IssueIdentity {
+            number: found,
+            repository,
+        } = Deserialize::deserialize(&node).map_err(|err| incomplete_reply(op, err))?;
+        if found != number || !repository.name_with_owner.eq_ignore_ascii_case(self.repo) {
+            return Err(self.not_found("issue", number));
+        }
+        LiveIssueNode::deserialize(node)
+            .map(|node| node.into_issue(self.repo))
+            .map_err(|err| incomplete_reply(op, err))
+    }
+
+    /// Reads the issue as foremand stores it.
+    pub(crate) async fn current_issue(&self, number: u64) -> ForemandResult<IssueRecord> {
+        let live = self.live_issue(number).await?;
+        dated(
+            "issue read",
+            live.into_record(self.slug()?.as_str(), number),
+        )
+    }
+
+    /// Reads the issue and stores it, for changes whose reply carries no time. Returns the copy
+    /// foremand then holds.
+    pub(crate) async fn refresh_issue(
+        &self,
+        core: &DaemonCore,
+        number: u64,
+    ) -> ForemandResult<IssueRecord> {
+        let snapshot = core
+            .store
+            .issue_snapshot(self.slug()?.as_str(), number)
+            .await?;
+        let current = self.current_issue(number).await?;
+        if !is_older(&current, &snapshot)
+            && core.store.replace_issue(snapshot, current.clone()).await?
+        {
+            return Ok(current);
+        }
+        store_issue(core, current).await
     }
 
     pub(crate) async fn recent_issues(&self) -> ForemandResult<Vec<(u64, String, String)>> {
@@ -443,7 +704,7 @@ impl GitHubGateway<'_> {
             .find_map(|m| (m.title == title && m.number > 0).then_some(m.number)))
     }
 
-    pub(crate) async fn create_issue(&self, issue: NewIssue<'_>) -> ForemandResult<(u64, String)> {
+    pub(crate) async fn create_issue(&self, issue: NewIssue<'_>) -> ForemandResult<CreatedIssue> {
         let data = self
             .write(
                 WriteMethod::Post,
@@ -451,24 +712,66 @@ impl GitHubGateway<'_> {
                 Some(serde_json::to_value(issue)?),
             )
             .await?;
-        let created = CreatedIssue::deserialize(data).unwrap_or_default();
+        let created = CreatedIssueReply::deserialize(data).unwrap_or_default();
         let number = created.number.filter(|&n| n > 0).ok_or_else(|| {
             ForemandError::Plan("GitHub create issue response missing number".into())
         })?;
         let url = created
             .html_url
             .unwrap_or_else(|| format!("https://github.com/{}/issues/{number}", self.repo));
-        Ok((number, url))
+        Ok(CreatedIssue {
+            number,
+            url,
+            updated_at: update_time(created.updated_at.as_deref()),
+        })
     }
 
-    pub(crate) async fn patch_issue(&self, issue: u64, payload: Value) -> ForemandResult<()> {
-        self.write(
-            WriteMethod::Patch,
-            &format!("issues/{issue}"),
-            Some(payload),
-        )
-        .await?;
-        Ok(())
+    /// Changes an issue and returns the whole issue from GitHub's reply, or from a read that
+    /// confirms it if the reply omits a field.
+    pub(crate) async fn patch_issue(
+        &self,
+        number: u64,
+        payload: Value,
+    ) -> ForemandResult<IssueRecord> {
+        let reply = self
+            .write(
+                WriteMethod::Patch,
+                &format!("issues/{number}"),
+                Some(payload),
+            )
+            .await?;
+        let op = "issue edit";
+        let issue = PatchedIssue::deserialize(reply).map_err(|err| incomplete_reply(op, err))?;
+        if !matches!(issue.state.as_str(), "open" | "closed") {
+            return Err(incomplete_reply(op, "unknown state"));
+        }
+        let updated_at = update_time(issue.updated_at.as_deref());
+        if updated_at <= 0 {
+            return Err(incomplete_reply(op, NO_UPDATE_TIME));
+        }
+        let (Some(body), Some(issue_type), Some(milestone)) =
+            (issue.body, issue.issue_type, issue.milestone)
+        else {
+            let current = self.current_issue(number).await?;
+            return if current.updated_at < updated_at {
+                Err(incomplete_reply(op, "the issue read after it is older"))
+            } else {
+                Ok(current)
+            };
+        };
+        let body = body.unwrap_or_default();
+        Ok(IssueRecord {
+            repo: self.slug()?.as_str().to_owned(),
+            number,
+            state: issue.state,
+            title: issue.title,
+            foreman_block_json: foreman_block_json_for(&body),
+            body,
+            labels: issue.labels.into_iter().map(|label| label.name).collect(),
+            milestone: milestone.map(|milestone| milestone.title),
+            issue_type: issue_type.map(|kind| kind.name),
+            updated_at,
+        })
     }
 
     pub(crate) async fn add_labels(&self, issue: u64, labels: &[String]) -> ForemandResult<()> {
@@ -559,16 +862,28 @@ impl GitHubGateway<'_> {
         .await
     }
 
-    pub(crate) async fn close_duplicate(&self, issue: u64, duplicate: u64) -> ForemandResult<()> {
+    /// Closes an issue and returns the whole issue as GitHub's reply shows it.
+    pub(crate) async fn close_duplicate(
+        &self,
+        issue: u64,
+        duplicate: u64,
+    ) -> ForemandResult<IssueRecord> {
         let issue_id = self.issue_id(issue).await?;
         let duplicate_id = self.issue_id(duplicate).await?;
-        self.confirm_mutation(
-            CLOSE_ISSUE_DUPLICATE,
-            json!({ "issueId": issue_id, "duplicateIssueId": duplicate_id }),
-            "closeIssue",
-            "issue",
-        )
-        .await
+        let op = "closeIssue";
+        let node = self
+            .mutate_node(
+                CLOSE_ISSUE_DUPLICATE,
+                json!({ "issueId": issue_id, "duplicateIssueId": duplicate_id }),
+                op,
+                "issue",
+            )
+            .await?;
+        let repo = self.slug()?;
+        let closed = LiveIssueNode::deserialize(node)
+            .map_err(|err| incomplete_reply(op, err))?
+            .into_issue(repo.as_str());
+        dated(op, closed.into_record(repo.as_str(), issue))
     }
 
     pub(crate) async fn issue_comments(&self, issue: u64) -> ForemandResult<Vec<(u64, String)>> {

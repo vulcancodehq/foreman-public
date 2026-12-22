@@ -1,8 +1,12 @@
 //! Issues, native issue relations (including recursive `--under <epic>` traversal),
 //! and pull requests persistence.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
@@ -53,6 +57,59 @@ impl IssueRecord {
             updated_at: row.get(9)?,
         })
     }
+
+    /// Whether both are the same GitHub version. Ignores label order.
+    fn same_version(&self, other: &Self) -> bool {
+        self.updated_at == other.updated_at
+            && self.state == other.state
+            && self.title == other.title
+            && self.body == other.body
+            && self.milestone == other.milestone
+            && self.issue_type == other.issue_type
+            && self.sorted_labels() == other.sorted_labels()
+    }
+
+    fn sorted_labels(&self) -> Vec<&str> {
+        let mut labels: Vec<_> = self.labels.iter().map(String::as_str).collect();
+        labels.sort_unstable();
+        labels
+    }
+}
+
+/// How often each issue was written since the store opened. Only the writer changes or reads it, so
+/// a count and a row read together always match.
+#[derive(Debug, Default)]
+pub(crate) struct IssueChanges(Mutex<HashMap<(String, u64), u64>>);
+
+impl IssueChanges {
+    fn count(&self, repo: &str, number: u64) -> u64 {
+        let counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        counts.get(&(repo.to_owned(), number)).copied().unwrap_or(0)
+    }
+
+    fn record(&self, repo: &str, number: u64) {
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *counts.entry((repo.to_owned(), number)).or_default() += 1;
+    }
+}
+
+/// An issue row, or its absence, that can later be replaced only if nothing wrote it meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueSnapshot {
+    pub issue: Option<IssueRecord>,
+    change: u64,
+}
+
+/// What became of one of GitHub's versions of an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueVersionWrite {
+    /// The row now holds this version.
+    Stored(IssueRecord),
+    /// This newer row was kept.
+    Outdated(IssueRecord),
+    /// The row has the same `updated_at` but other content, and was kept. GitHub's one-second
+    /// times cannot tell which version is newer.
+    Undecided(IssueSnapshot),
 }
 
 /// Directed native GitHub relationship between two issues in a repository.
@@ -130,54 +187,126 @@ pub struct PullMergeStatusUpdate<'a> {
 }
 
 impl Store {
-    /// Inserts or updates a single issue row.
+    /// Inserts or updates a single issue row, whatever its time.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn upsert_issue(&self, issue: IssueRecord) -> StoreResult<()> {
         self.upsert_issues(vec![issue]).await
     }
 
-    /// Atomically inserts or updates a batch of issue rows inside one transaction.
+    /// Atomically inserts or updates a batch of issue rows, whatever their times.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn upsert_issues(&self, issues: Vec<IssueRecord>) -> StoreResult<()> {
+        let changes = Arc::clone(self.issue_changes());
         self.write_tx(move |tx| {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO issues (
-                     repo, number, state, title, body, labels_json,
-                     milestone, issue_type, foreman_block_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(repo, number) DO UPDATE SET
-                     state = excluded.state,
-                     title = excluded.title,
-                     body = excluded.body,
-                     labels_json = excluded.labels_json,
-                     milestone = excluded.milestone,
-                     issue_type = excluded.issue_type,
-                     foreman_block_json = excluded.foreman_block_json,
-                     updated_at = excluded.updated_at",
-            )?;
+            issues
+                .iter()
+                .try_for_each(|issue| write_issue(tx, &changes, issue))
+        })
+        .await
+    }
+
+    /// Stores the version of an issue that `version` builds from the current row, unless that row
+    /// is newer or [undecided](IssueVersionWrite::Undecided).
+    pub async fn store_issue_version(
+        &self,
+        repo: &str,
+        number: u64,
+        version: impl FnOnce(Option<&IssueRecord>) -> IssueRecord + Send + 'static,
+    ) -> StoreResult<IssueVersionWrite> {
+        let repo = repo.to_owned();
+        let changes = Arc::clone(self.issue_changes());
+        self.write_tx(move |tx| {
+            let snapshot = Self::issue_snapshot_on(tx, &changes, &repo, number)?;
+            let issue = version(snapshot.issue.as_ref());
+            settle_issue(tx, &changes, snapshot, issue)
+        })
+        .await
+    }
+
+    /// Stores GitHub's versions of issues in one transaction, and returns the
+    /// [undecided](IssueVersionWrite::Undecided) ones.
+    pub async fn store_issue_versions(
+        &self,
+        issues: Vec<IssueRecord>,
+    ) -> StoreResult<Vec<IssueRecord>> {
+        if issues.is_empty() {
+            return Ok(issues);
+        }
+        let changes = Arc::clone(self.issue_changes());
+        self.write_tx(move |tx| {
+            let mut undecided = Vec::new();
             for issue in issues {
-                let number = u64_to_sql(issue.number, "issues.number")?;
-                let labels_json = serde_json::to_string(&issue.labels)?;
-                if issue.state.eq_ignore_ascii_case("closed") {
-                    Self::acknowledge_notices_for_issue_on(
-                        tx,
-                        &issue.repo,
-                        issue.number,
-                        issue.updated_at,
-                    )?;
+                let snapshot = Self::issue_snapshot_on(tx, &changes, &issue.repo, issue.number)?;
+                let write = settle_issue(tx, &changes, snapshot, issue.clone())?;
+                if matches!(write, IssueVersionWrite::Undecided(_)) {
+                    undecided.push(issue);
                 }
-                stmt.execute(params![
-                    issue.repo,
-                    number,
-                    issue.state,
-                    issue.title,
-                    issue.body,
-                    labels_json,
-                    issue.milestone,
-                    issue.issue_type,
-                    issue.foreman_block_json,
-                    issue.updated_at,
-                ])?;
             }
-            Ok(())
+            Ok(undecided)
+        })
+        .await
+    }
+
+    /// Stores what `version` builds from the current row, whatever the times, and returns it.
+    pub async fn overwrite_issue(
+        &self,
+        repo: &str,
+        number: u64,
+        version: impl FnOnce(Option<IssueRecord>) -> IssueRecord + Send + 'static,
+    ) -> StoreResult<IssueRecord> {
+        let repo = repo.to_owned();
+        let changes = Arc::clone(self.issue_changes());
+        self.write_tx(move |tx| {
+            let issue = version(Self::get_issue_on(tx, &repo, number)?);
+            write_issue(tx, &changes, &issue)?;
+            Ok(issue)
+        })
+        .await
+    }
+
+    /// Takes a snapshot for [`Self::replace_issue`]. Take it before reading GitHub.
+    pub async fn issue_snapshot(&self, repo: &str, number: u64) -> StoreResult<IssueSnapshot> {
+        let repo = repo.to_owned();
+        let changes = Arc::clone(self.issue_changes());
+        self.write_conn(move |conn| Self::issue_snapshot_on(conn, &changes, &repo, number))
+            .await
+    }
+
+    fn issue_snapshot_on(
+        conn: &Connection,
+        changes: &IssueChanges,
+        repo: &str,
+        number: u64,
+    ) -> StoreResult<IssueSnapshot> {
+        Ok(IssueSnapshot {
+            issue: Self::get_issue_on(conn, repo, number)?,
+            change: changes.count(repo, number),
+        })
+    }
+
+    /// Stores GitHub's answer to a read made after `expected` was taken. Returns `false` if the row
+    /// was written meanwhile, even with the same content, unless it already holds the answer.
+    pub async fn replace_issue(
+        &self,
+        expected: IssueSnapshot,
+        issue: IssueRecord,
+    ) -> StoreResult<bool> {
+        let changes = Arc::clone(self.issue_changes());
+        self.write_tx(move |tx| {
+            let current = Self::issue_snapshot_on(tx, &changes, &issue.repo, issue.number)?;
+            if let Some(stored) = current
+                .issue
+                .as_ref()
+                .filter(|row| row.same_version(&issue))
+            {
+                confirm_issue(tx, &changes, stored)?;
+                return Ok(true);
+            }
+            let unchanged = current == expected;
+            if unchanged {
+                write_issue(tx, &changes, &issue)?;
+            }
+            Ok(unchanged)
         })
         .await
     }
@@ -185,16 +314,21 @@ impl Store {
     /// Fetches a single issue by `(repo, number)`.
     pub async fn get_issue(&self, repo: &str, number: u64) -> StoreResult<Option<IssueRecord>> {
         let repo = repo.to_owned();
-        let number = u64_to_sql(number, "issues.number")?;
-        self.read(move |conn| {
-            query_opt(
-                conn,
-                &format!("{ISSUE_SELECT} WHERE repo = ?1 AND number = ?2"),
-                params![repo, number],
-                IssueRecord::from_row,
-            )
-        })
-        .await
+        self.read(move |conn| Self::get_issue_on(conn, &repo, number))
+            .await
+    }
+
+    fn get_issue_on(
+        conn: &Connection,
+        repo: &str,
+        number: u64,
+    ) -> StoreResult<Option<IssueRecord>> {
+        query_opt(
+            conn,
+            &format!("{ISSUE_SELECT} WHERE repo = ?1 AND number = ?2"),
+            params![repo, u64_to_sql(number, "issues.number")?],
+            IssueRecord::from_row,
+        )
     }
 
     /// Lists issues for `repo`, optionally filtered by `state`, ordered by issue number ascending.
@@ -585,6 +719,81 @@ impl Store {
         })
         .await
     }
+}
+
+fn settle_issue(
+    tx: &Transaction<'_>,
+    changes: &IssueChanges,
+    snapshot: IssueSnapshot,
+    issue: IssueRecord,
+) -> StoreResult<IssueVersionWrite> {
+    if let Some(stored) = &snapshot.issue {
+        match issue.updated_at.cmp(&stored.updated_at) {
+            Ordering::Less => return Ok(IssueVersionWrite::Outdated(stored.clone())),
+            Ordering::Equal if issue.same_version(stored) => {
+                confirm_issue(tx, changes, stored)?;
+                return Ok(IssueVersionWrite::Stored(stored.clone()));
+            }
+            Ordering::Equal => return Ok(IssueVersionWrite::Undecided(snapshot)),
+            Ordering::Greater => {}
+        }
+    }
+    write_issue(tx, changes, &issue)?;
+    Ok(IssueVersionWrite::Stored(issue))
+}
+
+/// Counts a write that repeats the row, because a GitHub answer still in flight may be older.
+fn confirm_issue(
+    tx: &Transaction<'_>,
+    changes: &IssueChanges,
+    stored: &IssueRecord,
+) -> StoreResult<()> {
+    changes.record(&stored.repo, stored.number);
+    if stored.state.eq_ignore_ascii_case("closed") {
+        Store::acknowledge_notices_for_issue_on(
+            tx,
+            &stored.repo,
+            stored.number,
+            stored.updated_at,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_issue(
+    tx: &Transaction<'_>,
+    changes: &IssueChanges,
+    issue: &IssueRecord,
+) -> StoreResult<()> {
+    confirm_issue(tx, changes, issue)?;
+    tx.prepare_cached(
+        "INSERT INTO issues (
+             repo, number, state, title, body, labels_json,
+             milestone, issue_type, foreman_block_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(repo, number) DO UPDATE SET
+             state = excluded.state,
+             title = excluded.title,
+             body = excluded.body,
+             labels_json = excluded.labels_json,
+             milestone = excluded.milestone,
+             issue_type = excluded.issue_type,
+             foreman_block_json = excluded.foreman_block_json,
+             updated_at = excluded.updated_at",
+    )?
+    .execute(params![
+        issue.repo,
+        u64_to_sql(issue.number, "issues.number")?,
+        issue.state,
+        issue.title,
+        issue.body,
+        serde_json::to_string(&issue.labels)?,
+        issue.milestone,
+        issue.issue_type,
+        issue.foreman_block_json,
+        issue.updated_at,
+    ])?;
+    Ok(())
 }
 
 fn terminal_pull_changed(

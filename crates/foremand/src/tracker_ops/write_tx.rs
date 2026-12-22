@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use foreman_contract::body::{ForemanBlockRead, read_foreman_block};
 use foreman_protocol::MergeableLocal;
 use foreman_store::{IssueRecord, PullRecord};
@@ -6,8 +8,9 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, LiveIssue, LivePull, PullWrite};
-use crate::tracker_body::body_revision;
+use crate::github_gateway::{
+    GitHubGateway, LiveIssue, LivePull, PullWrite, body_conflict, github_step, store_issue,
+};
 
 use super::{has_label, load_repo};
 
@@ -20,16 +23,6 @@ async fn load_issue(core: &DaemonCore, repo: &str, num: u64) -> ForemandResult<I
             entity: "issue",
             key: format!("{repo}#{num}"),
         })
-}
-
-fn apply_live_issue(rec: &mut IssueRecord, live: &LiveIssue) {
-    rec.state = live.state.clone();
-    rec.title = live.title.clone();
-    rec.foreman_block_json = foreman_block_json_for(&live.body);
-    rec.body = live.body.clone();
-    rec.labels = live.labels.clone();
-    rec.issue_type = live.issue_type.clone();
-    rec.milestone = live.milestone.clone();
 }
 
 pub(crate) fn apply_live_pull(pull: &mut PullRecord, live: &LivePull) {
@@ -70,24 +63,7 @@ pub(crate) async fn load_issue_for_write(
     }
     let github = GitHubGateway::for_repo(core, repo)?;
     let live = github.live_issue(num).await?;
-    let mut rec = core
-        .store
-        .get_issue(repo, num)
-        .await?
-        .unwrap_or_else(|| IssueRecord {
-            repo: repo.to_owned(),
-            number: num,
-            state: live.state.clone(),
-            title: live.title.clone(),
-            body: live.body.clone(),
-            labels: live.labels.clone(),
-            milestone: live.milestone.clone(),
-            issue_type: live.issue_type.clone(),
-            foreman_block_json: foreman_block_json_for(&live.body),
-            updated_at: core.clock.now_unix(),
-        });
-    apply_live_issue(&mut rec, &live);
-    Ok((rec, Some(live)))
+    Ok((live.clone().into_record(repo, num), Some(live)))
 }
 
 pub(crate) async fn load_pull_for_write_detailed(
@@ -173,31 +149,28 @@ pub(crate) async fn load_pull_for_write(
         .map(|(pull, _)| pull))
 }
 
+/// Stores a body change GitHub confirmed in `written`, and returns the issue foremand then holds.
+/// Refuses if either GitHub's current issue or the stored one has another body.
 pub(crate) async fn verify_live_body(
+    core: &DaemonCore,
     github: &GitHubGateway<'_>,
-    issue: u64,
+    written: IssueRecord,
     expected_body: &str,
-) -> ForemandResult<Result<(), String>> {
-    Ok(read_verified_issue(github, issue, expected_body)
-        .await?
-        .map(|_| ()))
-}
-
-async fn read_verified_issue(
-    github: &GitHubGateway<'_>,
-    issue: u64,
-    expected_body: &str,
-) -> ForemandResult<Result<LiveIssue, String>> {
-    let live = github.live_issue(issue).await?;
-    if live.body == expected_body {
-        Ok(Ok(live))
-    } else {
-        Ok(Err(format!(
-            "concurrent-edit: live body revision {} differs from written revision {}",
-            body_revision(&live.body),
-            body_revision(expected_body)
-        )))
+) -> ForemandResult<Result<IssueRecord, String>> {
+    let live = github.current_issue(written.number).await?;
+    if let Some(conflict) = body_conflict(&live, expected_body) {
+        return Ok(Err(conflict));
     }
+    let newest = if live.updated_at < written.updated_at {
+        written
+    } else {
+        live
+    };
+    let stored = store_issue(core, newest).await?;
+    Ok(match body_conflict(&stored, expected_body) {
+        Some(conflict) => Err(conflict),
+        None => Ok(stored),
+    })
 }
 
 pub(crate) fn foreman_block_json_for(body: &str) -> Option<String> {
@@ -222,6 +195,25 @@ impl<'a> IssuePatch<'a> {
         }
     }
 
+    fn unmet_by(&self, issue: &IssueRecord) -> Option<String> {
+        [
+            ("type", self.issue_type, &issue.issue_type),
+            (
+                "milestone",
+                self.milestone.map(|(title, _)| title),
+                &issue.milestone,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(field, wanted, actual)| {
+            let wanted = wanted?;
+            let set = actual
+                .as_ref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted));
+            (!set).then(|| format!("{field} {wanted:?} is missing after it was set"))
+        })
+    }
+
     fn payload(&self) -> Value {
         let mut patch = Map::new();
         if let Some(body) = self.body {
@@ -241,13 +233,16 @@ impl<'a> IssuePatch<'a> {
 pub(super) enum LabelWrite<'a> {
     Add(&'a [String]),
     Remove(&'a str),
+    /// Refused once the issue's body differs from the one that showed the gate can go.
     RemoveGate(&'a str),
 }
 
-/// Persists each confirmed tracker write before starting the next one.
+/// Persists each confirmed write to one issue before starting the next one.
 pub(super) struct IssueWriteTx<'a> {
     core: &'a DaemonCore,
     pub github: GitHubGateway<'a>,
+    /// The body the command's checks passed on: the one it writes, or else the one it read.
+    judged_body: OnceLock<String>,
 }
 
 impl<'a> IssueWriteTx<'a> {
@@ -255,6 +250,7 @@ impl<'a> IssueWriteTx<'a> {
         Ok(Self {
             core,
             github: GitHubGateway::for_repo(core, repo)?,
+            judged_body: OnceLock::new(),
         })
     }
 
@@ -263,24 +259,22 @@ impl<'a> IssueWriteTx<'a> {
         issue: &mut IssueRecord,
         patch: IssuePatch<'_>,
     ) -> ForemandResult<Result<(), String>> {
-        if let Err(err) = self.github.patch_issue(issue.number, patch.payload()).await {
-            return Ok(Err(err.to_string()));
-        }
-        if let Some(body) = patch.body {
-            match read_verified_issue(&self.github, issue.number, body).await {
-                Ok(Ok(live)) => apply_live_issue(issue, &live),
-                Ok(Err(reason)) => return Ok(Err(reason)),
-                Err(err) => return Ok(Err(err.to_string())),
-            }
-        }
-        if let Some(issue_type) = patch.issue_type {
-            issue.issue_type = Some(issue_type.to_owned());
-        }
-        if let Some((title, _)) = patch.milestone {
-            issue.milestone = Some(title.to_owned());
-        }
-        self.persist(issue).await?;
-        Ok(Ok(()))
+        self.judged_body
+            .get_or_init(|| patch.body.unwrap_or(&issue.body).to_owned());
+        let written = match self.github.patch_issue(issue.number, patch.payload()).await {
+            Ok(written) => written,
+            Err(err) => return Ok(Err(err.to_string())),
+        };
+        let stored = match patch.body {
+            Some(body) => verify_live_body(self.core, &self.github, written, body).await,
+            None => store_issue(self.core, written).await.map(Ok),
+        };
+        *issue = match github_step(stored)? {
+            Ok(Ok(current)) => current,
+            Ok(Err(conflict)) => return Ok(Err(conflict)),
+            Err(err) => return Ok(Err(err.to_string())),
+        };
+        Ok(patch.unmet_by(issue).map_or(Ok(()), Err))
     }
 
     pub(super) async fn sync_labels(
@@ -301,48 +295,40 @@ impl<'a> IssueWriteTx<'a> {
         issue: &mut IssueRecord,
         write: LabelWrite<'_>,
     ) -> ForemandResult<Result<(), String>> {
-        match write {
-            LabelWrite::Add(labels) => {
-                if let Err(err) = self.github.add_labels(issue.number, labels).await {
-                    return Ok(Err(err.to_string()));
-                }
-                for label in labels {
-                    if !has_label(&issue.labels, label) {
-                        issue.labels.push(label.clone());
-                    }
-                }
-            }
+        let judged_body = self.judged_body.get_or_init(|| issue.body.clone());
+        if matches!(write, LabelWrite::RemoveGate(_))
+            && let Some(conflict) = body_conflict(issue, judged_body)
+        {
+            return Ok(Err(conflict));
+        }
+        let written = match write {
+            LabelWrite::Add(labels) => self.github.add_labels(issue.number, labels).await,
             LabelWrite::Remove(label) | LabelWrite::RemoveGate(label) => {
-                if let Err(err) = self
-                    .github
+                self.github
                     .remove_label(issue.number, label, &issue.labels)
                     .await
-                {
-                    return Ok(Err(err.to_string()));
-                }
-                if matches!(write, LabelWrite::RemoveGate(_)) {
-                    match self.github.live_issue(issue.number).await {
-                        Ok(live) if has_label(&live.labels, label) => {
-                            return Ok(Err(format!(
-                                "gate label {label:?} remained present after removal"
-                            )));
-                        }
-                        Ok(live) => issue.labels = live.labels,
-                        Err(err) => return Ok(Err(err.to_string())),
-                    }
-                } else {
-                    issue.labels.retain(|l| !l.eq_ignore_ascii_case(label));
-                }
             }
-        }
-        self.persist(issue).await?;
-        Ok(Ok(()))
-    }
-
-    async fn persist(&self, issue: &mut IssueRecord) -> ForemandResult<()> {
-        issue.updated_at = self.core.clock.now_unix();
-        self.core.store.upsert_issue(issue.clone()).await?;
-        Ok(())
+        };
+        let refreshed = match written {
+            Ok(()) => self.github.refresh_issue(self.core, issue.number).await,
+            Err(err) => Err(err),
+        };
+        *issue = match github_step(refreshed)? {
+            Ok(current) => current,
+            Err(err) => return Ok(Err(err.to_string())),
+        };
+        let unmet = match write {
+            LabelWrite::Add(labels) => labels
+                .iter()
+                .find(|label| !has_label(&issue.labels, label))
+                .map(|label| format!("label {label:?} is missing after it was added")),
+            LabelWrite::Remove(label) => has_label(&issue.labels, label)
+                .then(|| format!("label {label:?} remained present after removal")),
+            LabelWrite::RemoveGate(label) => has_label(&issue.labels, label)
+                .then(|| format!("gate label {label:?} remained present after removal"))
+                .or_else(|| body_conflict(issue, judged_body)),
+        };
+        Ok(unmet.map_or(Ok(()), Err))
     }
 }
 

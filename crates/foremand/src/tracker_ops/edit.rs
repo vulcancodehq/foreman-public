@@ -202,7 +202,13 @@ impl LabelPlan {
         (!self.add.is_empty())
             .then_some(LabelWrite::Add(&self.add))
             .into_iter()
-            .chain(self.remove.iter().map(|label| LabelWrite::Remove(label)))
+            .chain(self.remove.iter().map(|label| {
+                if EDIT_GATES.contains(&label.as_str()) {
+                    LabelWrite::RemoveGate(label)
+                } else {
+                    LabelWrite::Remove(label)
+                }
+            }))
             .collect()
     }
 

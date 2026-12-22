@@ -6,9 +6,11 @@ use foreman_store::IssueRecord;
 use serde_json::json;
 
 use crate::core::DaemonCore;
-use crate::error::ForemandResult;
-use crate::github_gateway::{GitHubGateway, NewIssue};
-use crate::tracker_ops::{foreman_block_json_for, has_label, record_relation};
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{CreatedIssue, GitHubGateway, NewIssue, store_created_issue};
+use crate::tracker_ops::{foreman_block_json_for, record_relation};
+
+use super::is_trusted_design;
 
 pub(super) enum DesignWrite {
     Link(u64),
@@ -134,29 +136,32 @@ async fn adopt(
     github
         .patch_issue(number, json!({ "body": body, "type": "Task" }))
         .await?;
-    let old_specs: Vec<_> = issue
-        .labels
+    for label in displaced_specs(&issue.labels) {
+        github.remove_label(number, &label, &issue.labels).await?;
+        issue.labels.retain(|l| l != &label);
+    }
+    github.add_labels(number, &["spec: ready".into()]).await?;
+    let adopted = github.refresh_issue(core, number).await?;
+    if adopted.body != body
+        || !is_trusted_design(adopted.issue_type.as_deref(), &adopted.labels)
+        || !displaced_specs(&adopted.labels).is_empty()
+    {
+        return Err(ForemandError::Conflict(format!(
+            "design issue #{number} does not show its adoption on GitHub; run the command again"
+        )));
+    }
+    Ok(())
+}
+
+fn displaced_specs(labels: &[String]) -> Vec<String> {
+    labels
         .iter()
         .filter(|label| {
             label.to_ascii_lowercase().starts_with("spec:")
                 && !label.eq_ignore_ascii_case("spec: ready")
         })
         .cloned()
-        .collect();
-    for label in old_specs {
-        github.remove_label(number, &label, &issue.labels).await?;
-        issue.labels.retain(|l| l != &label);
-    }
-    github.add_labels(number, &["spec: ready".into()]).await?;
-    if !has_label(&issue.labels, "spec: ready") {
-        issue.labels.push("spec: ready".into());
-    }
-    issue.issue_type = Some("Task".into());
-    issue.foreman_block_json = foreman_block_json_for(&body);
-    issue.body = body;
-    issue.updated_at = core.clock.now_unix();
-    core.store.upsert_issue(issue).await?;
-    Ok(())
+        .collect()
 }
 
 async fn file(
@@ -177,7 +182,9 @@ async fn file(
     } else {
         None
     };
-    let (number, _) = github
+    let CreatedIssue {
+        number, updated_at, ..
+    } = github
         .create_issue(NewIssue {
             title: &issue.title,
             body: &body,
@@ -186,8 +193,9 @@ async fn file(
             milestone,
         })
         .await?;
-    core.store
-        .upsert_issue(IssueRecord {
+    store_created_issue(
+        core,
+        IssueRecord {
             repo: res.repo.clone(),
             number,
             state: "open".into(),
@@ -197,9 +205,10 @@ async fn file(
             labels: issue.labels,
             milestone: issue.milestone,
             issue_type: Some(issue.issue_type),
-            updated_at: core.clock.now_unix(),
-        })
-        .await?;
+            updated_at,
+        },
+    )
+    .await?;
     if let Some(parent) = issue.parent {
         github.add_sub_issue(parent, number).await?;
         record_relation(core, &res.repo, parent, number, IssueRelationKind::SubIssue).await?;

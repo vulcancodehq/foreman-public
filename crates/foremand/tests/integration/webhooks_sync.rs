@@ -15,11 +15,12 @@ use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::gates::{GateState, GateStatus, VerificationGate};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, AuthorityGrantParams, AuthorityRole, AuthorityRoleSetParams,
-    DisarmAction, DisarmParams, ERR_CONCURRENCY_LIMIT, FrameReader, IssueRelationKind, LaneAccount,
-    LaneExitOutcome, LaneResumeReason, LaneState, MAX_CONTROL_FRAME_BYTES, MergeableLocal,
-    NoticeKind, PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams,
-    PressureLevel, RearmAction, RearmEntry, RearmParams, RpcError, RpcRequest, RpcResponse,
-    WatchEvent, write_json_frame,
+    DisarmAction, DisarmParams, ERR_CONCURRENCY_LIMIT, FrameReader, IssueRelationKind,
+    IssueWriteAction, IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome,
+    LaneResumeReason, LaneState, MAX_CONTROL_FRAME_BYTES, MergeableLocal, NoticeKind,
+    PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams, PressureLevel,
+    RearmAction, RearmEntry, RearmParams, RpcError, RpcRequest, RpcResponse, WatchEvent,
+    write_json_frame,
 };
 use foreman_runtime::{
     BoxFuture, LaneRuntime, LocalPosixRuntime, PortAllocator, PortPoolConfig, ProcessIdentity,
@@ -27,8 +28,8 @@ use foreman_runtime::{
 };
 use foreman_store::test_support::{make_issue, make_pull, make_relation, make_repo, starting_lane};
 use foreman_store::{
-    LaneRecord, LaneRetirement, LaneTransition, PrFilesUpdate, PullRecord, SchemaProfile, Store,
-    StoreConfig,
+    IssueRecord, LaneRecord, LaneRetirement, LaneTransition, PrFilesUpdate, PullRecord,
+    SchemaProfile, Store, StoreConfig,
 };
 use foreman_test_support::{AtomicClock, MockUnixRpcServer, TestGitRepo, rpc_err, rpc_ok};
 use foremand::admin::{handle_authority_grant, handle_authority_role_set};
@@ -36,7 +37,9 @@ use foremand::test_support::{
     MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
     test_daemon_config as test_config,
 };
-use foremand::tracker_ops::{handle_disarm, handle_pr_close, handle_pr_ready, handle_rearm};
+use foremand::tracker_ops::{
+    handle_disarm, handle_issue_write, handle_pr_close, handle_pr_ready, handle_rearm,
+};
 use foremand::{
     CatchupReason, Clock, DaemonCore, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull,
     DeltaPullMergeState, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
@@ -1329,12 +1332,12 @@ async fn webhook_events_conflict_oracle_wake_merge_verify_and_per_pr_locking() {
         (
             "issues",
             "i1",
-            json!({ "action": "opened", "repository": { "full_name": "acme/app" }, "issue": { "number": 50, "state": "open", "title": "Epic", "body": "d", "labels": [{"name": "area:core"}] } }),
+            json!({ "action": "opened", "repository": { "full_name": "acme/app" }, "issue": { "number": 50, "state": "open", "title": "Epic", "body": "d", "labels": [{"name": "area:core"}], "updated_at": "2026-02-01T00:00:00Z" } }),
         ),
         (
             "issue_comment",
             "ic1",
-            json!({ "action": "created", "repository": { "full_name": "acme/app" }, "issue": { "number": 50, "state": "open", "title": "Epic updated", "body": null, "labels": [{"name": "area:core"}, null, 123, {"name": "priority:p1"}] } }),
+            json!({ "action": "created", "repository": { "full_name": "acme/app" }, "issue": { "number": 50, "state": "open", "title": "Epic updated", "body": null, "labels": [{"name": "area:core"}, null, 123, {"name": "priority:p1"}], "updated_at": "2026-02-01T00:00:01Z" } }),
         ),
         (
             "sub_issues",
@@ -1513,8 +1516,15 @@ async fn delta_sync_catches_up_past_newer_webhook_rows() {
         let mut record = make_repo(repo);
         record.last_sync_at = last_sync_at;
         store.upsert_repo(record).await.unwrap();
-        let mut issue = make_issue(repo, 1, "closed");
-        issue.updated_at = t2;
+        let issue = IssueRecord {
+            title: "Issue".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            milestone: None,
+            issue_type: None,
+            updated_at: t2,
+            ..make_issue(repo, 1, "closed")
+        };
         store.upsert_issue(issue).await.unwrap();
         let mut pull = make_pull(repo, 11, &head, &base);
         pull.updated_at = t2;
@@ -4299,6 +4309,549 @@ async fn pull_request_events_log_their_arrival_final_outcome_and_times() {
     rig.daemon.shutdown().await.unwrap();
 }
 
+fn issue_event(action: &str, issue: &IssueRecord) -> Value {
+    let named = |name: &String| json!({ "name": name });
+    json!({
+        "action": action, "repository": { "full_name": issue.repo },
+        "issue": {
+            "number": issue.number, "state": issue.state, "title": issue.title, "body": issue.body,
+            "labels": issue.labels.iter().map(named).collect::<Vec<_>>(),
+            "milestone": issue.milestone.as_ref().map(|title| json!({ "title": title })),
+            "type": issue.issue_type.as_ref().map(named),
+            "updated_at": foreman_store::format_rfc3339_utc(issue.updated_at)
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IssueSource {
+    Issues,
+    Comment,
+    Sync,
+}
+
+impl IssueSource {
+    const ALL: [Self; 3] = [Self::Issues, Self::Comment, Self::Sync];
+}
+
+const CLOCK_AHEAD_OF_GITHUB: i64 = 3_600;
+
+struct IssueOrderingRig {
+    daemon: ForemandDaemon,
+    github: Arc<MockTrackerClient>,
+    delta: Arc<MockDeltaClient>,
+    wh: WhClient,
+    _tmp: TempDir,
+}
+
+impl IssueOrderingRig {
+    async fn start() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let github = Arc::new(MockTrackerClient::new(100));
+        let delta = Arc::new(MockDeltaClient::new());
+        let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_clock(AtomicClock::arc(BOOT_NOW + CLOCK_AHEAD_OF_GITHUB))
+            .with_tracker_write(github.clone())
+            .with_delta_client(delta.clone())
+            .start()
+            .await
+            .unwrap();
+        let mut repo = make_repo("acme/app");
+        repo.config_yaml = Some(TEST_CFG_YAML.to_owned());
+        daemon.core().store.upsert_repo(repo).await.unwrap();
+        let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+        Self {
+            daemon,
+            github,
+            delta,
+            wh,
+            _tmp: tmp,
+        }
+    }
+
+    fn issue(number: u64, state: &str, updated_at: i64) -> IssueRecord {
+        IssueRecord {
+            foreman_block_json: None,
+            updated_at,
+            ..make_issue("acme/app", number, state)
+        }
+    }
+
+    async fn stored(&self, number: u64) -> IssueRecord {
+        let store = &self.daemon.core().store;
+        let issue = store.get_issue("acme/app", number).await.unwrap();
+        IssueRecord {
+            foreman_block_json: None,
+            ..issue.unwrap()
+        }
+    }
+
+    fn seed_github(&self, issue: &IssueRecord) {
+        let mut live = MockIssue::new(
+            &issue.title,
+            &issue.body,
+            issue.issue_type.as_deref(),
+            issue.milestone.as_deref(),
+            issue.labels.clone(),
+        );
+        live.node["state"] = json!(issue.state.to_ascii_uppercase());
+        live.node["updatedAt"] = json!(foreman_store::format_rfc3339_utc(issue.updated_at));
+        self.github.seed_issue("acme/app", issue.number, live);
+    }
+
+    fn remove_from_github(&self, number: u64) {
+        let id = format!("I_acme/app#{number}");
+        self.github.state().issues.remove(&id).unwrap();
+    }
+
+    fn edit(issue: u64, issue_type: Option<&str>, set_labels: Vec<String>) -> IssueWriteParams {
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue,
+                body: None,
+                expect_revision: None,
+                incident: None,
+                add_label: None,
+                remove_label: None,
+                set_labels,
+                issue_type: issue_type.map(Into::into),
+                milestone: None,
+                add_blocked_by: None,
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
+            },
+        }
+    }
+
+    fn github_reads(&self) -> usize {
+        self.github
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, RecordedCall::GraphqlQuery(..)))
+            .count()
+    }
+
+    fn hold_next_issue_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (answered, was_answered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let hold = Mutex::new(Some((answered, released)));
+        self.github.delay_answers(move |call| {
+            let (answered, released) = hold.lock().unwrap().take_if(|_| call.reads_issue())?;
+            Some(Box::pin(async move {
+                answered.send(()).unwrap();
+                released.await.unwrap();
+            }))
+        });
+        (was_answered, release)
+    }
+
+    /// Sends `event`, and runs `meanwhile` after GitHub answered foremand's read for it but before
+    /// foremand gets that answer.
+    async fn send_with(
+        &self,
+        source: IssueSource,
+        event: &IssueRecord,
+        meanwhile: impl Future<Output = ()>,
+    ) -> bool {
+        let (answered, release) = self.hold_next_issue_read();
+        let mut settling = std::pin::pin!(self.send(source, event));
+        tokio::select! {
+            _ = &mut settling => panic!("{source:?}: settled without reading GitHub"),
+            read = answered => read.unwrap(),
+        }
+        meanwhile.await;
+        release.send(()).unwrap();
+        settling.await
+    }
+
+    async fn event(&self, event: &str, body: Value) -> (u16, Value) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let delivery = Uuid::new_v4().to_string();
+        self.wh
+            .raw(Some(event), Some(&delivery), None, &bytes)
+            .await
+    }
+
+    async fn send(&self, source: IssueSource, issue: &IssueRecord) -> bool {
+        match source {
+            IssueSource::Issues => {
+                self.event("issues", issue_event("edited", issue)).await.0 == 200
+            }
+            IssueSource::Comment => {
+                let event = issue_event("created", issue);
+                self.event("issue_comment", event).await.0 == 200
+            }
+            IssueSource::Sync => {
+                let (_started, answer) = self.delta.gate("acme/app");
+                let issue = issue.clone();
+                answer
+                    .send(Ok(vec![DeltaIssue {
+                        number: issue.number,
+                        state: issue.state,
+                        title: issue.title,
+                        body: issue.body,
+                        labels: issue.labels,
+                        milestone: issue.milestone,
+                        issue_type: issue.issue_type,
+                        updated_at: issue.updated_at,
+                    }]))
+                    .ok()
+                    .unwrap();
+                let context = self.daemon.sync_context().unwrap();
+                let syncer = self.daemon.delta_syncer().unwrap();
+                syncer.sync_repo(context, "acme/app").await.is_ok()
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_issue_version_never_replaces_a_newer_one() {
+    let rig = IssueOrderingRig::start().await;
+    for (number, source) in (1..).zip(IssueSource::ALL) {
+        let closed = IssueOrderingRig::issue(number, "closed", BOOT_NOW + 1);
+        let reopened = IssueOrderingRig::issue(number, "open", BOOT_NOW + 2);
+        assert!(rig.send(source, &reopened).await, "{source:?}");
+        assert_eq!(rig.stored(number).await, reopened, "{source:?}");
+
+        assert!(rig.send(source, &closed).await, "{source:?}");
+        assert_eq!(rig.stored(number).await, reopened, "{source:?}");
+
+        let mut undated = issue_event("closed", &closed);
+        undated["issue"]["updated_at"] = Value::Null;
+        assert_eq!(rig.event("issues", undated).await.0, 200);
+        assert_eq!(rig.stored(number).await, reopened, "{source:?} undated");
+
+        let closed_again = IssueOrderingRig::issue(number, "closed", BOOT_NOW + 3);
+        assert!(rig.send(source, &closed_again).await, "{source:?}");
+        assert_eq!(rig.stored(number).await, closed_again, "{source:?}");
+    }
+    assert_eq!(rig.github_reads(), 0);
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn issue_versions_from_the_same_second_are_settled_by_reading_github() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    let mut number = 0;
+    for source in IssueSource::ALL {
+        for (case, answer, expected) in [
+            ("stored is current", Some(("open", at)), Some("open")),
+            ("event is current", Some(("closed", at)), Some("closed")),
+            ("GitHub moved on", Some(("closed", at + 5)), Some("closed")),
+            ("GitHub lags behind", Some(("closed", at - 1)), None),
+            ("the read fails", None, None),
+        ] {
+            number += 1;
+            let stored = IssueOrderingRig::issue(number, "open", at);
+            assert!(rig.send(source, &stored).await);
+            assert_eq!(rig.github_reads(), 0, "{source:?}: {case}");
+            match answer {
+                Some((state, updated_at)) => {
+                    rig.seed_github(&IssueOrderingRig::issue(number, state, updated_at));
+                }
+                None => rig
+                    .github
+                    .fail_when(|call| matches!(call, RecordedCall::GraphqlQuery(..))),
+            }
+            let event = IssueOrderingRig::issue(number, "closed", at);
+            let accepted = rig.send(source, &event).await;
+            assert_eq!(accepted, expected.is_some(), "{source:?}: {case}");
+            assert_eq!(rig.github_reads(), 1, "{source:?}: {case}");
+            let mut want = stored;
+            if let Some((state, (_, updated_at))) = expected.zip(answer) {
+                want = IssueOrderingRig::issue(number, state, updated_at);
+            }
+            assert_eq!(rig.stored(number).await, want, "{source:?}: {case}");
+            rig.github.clear_faults();
+            rig.github.clear();
+        }
+
+        let mut same = rig.stored(number).await;
+        same.labels.reverse();
+        assert!(rig.send(source, &same).await, "{source:?}");
+        assert_eq!(rig.github_reads(), 0, "{source:?}: only the label order");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_incomplete_github_answer_fails_without_touching_the_stored_issue() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    let required = [
+        "number",
+        "repository",
+        "state",
+        "title",
+        "body",
+        "labels",
+        "issueType",
+        "milestone",
+        "updatedAt",
+    ];
+    let cases = IssueSource::ALL
+        .into_iter()
+        .flat_map(|source| required.map(|field| (source, field)));
+    for (number, (source, field)) in (1..).zip(cases) {
+        let closed = IssueOrderingRig::issue(number, "closed", at);
+        let open = IssueOrderingRig::issue(number, "open", at);
+        assert!(rig.send(IssueSource::Issues, &closed).await);
+        rig.seed_github(&open);
+        for broken in [None, Some(json!(7.5))] {
+            rig.github
+                .override_response(Arc::new(move |state, _, call| {
+                    if !call.reads_issue() {
+                        return None;
+                    }
+                    let mut node = state.issues[&format!("I_acme/app#{number}")].node.clone();
+                    match &broken {
+                        Some(value) => node[field] = value.clone(),
+                        None => drop(node.as_object_mut().unwrap().remove(field)),
+                    }
+                    Some(Ok(json!({ "repository": { "issue": node } })))
+                }));
+            assert!(!rig.send(source, &open).await, "{source:?}: {field}");
+            assert_eq!(rig.stored(number).await, closed, "{source:?}: {field}");
+        }
+        rig.github.clear_faults();
+        assert!(rig.send(source, &open).await, "{source:?}: {field}");
+        assert_eq!(rig.stored(number).await, open, "{source:?}: {field}");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_github_answer_is_dropped_when_the_issue_changed_during_the_read() {
+    let rig = IssueOrderingRig::start().await;
+    for (number, source) in (1..).zip(IssueSource::ALL) {
+        let at = BOOT_NOW + 10;
+        let stored = IssueOrderingRig::issue(number, "open", at);
+        assert!(rig.send(IssueSource::Issues, &stored).await);
+        let closed = IssueOrderingRig::issue(number, "closed", at);
+        rig.seed_github(&closed);
+        let newer = IssueOrderingRig::issue(number, "open", at + 1);
+        let accepted = rig
+            .send_with(source, &closed, async {
+                assert!(rig.send(IssueSource::Issues, &newer).await);
+            })
+            .await;
+        assert!(accepted, "{source:?}");
+        assert_eq!(rig.stored(number).await, newer, "{source:?}");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delayed_github_answer_never_undoes_a_change_back_within_the_same_second() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    rig.github.state().issue_write_time = Some(foreman_store::format_rfc3339_utc(at));
+    for (number, source) in (1..).zip(IssueSource::ALL) {
+        let feature = IssueOrderingRig::issue(number, "open", at);
+        let bug = IssueRecord {
+            issue_type: Some("Bug".into()),
+            ..feature.clone()
+        };
+        assert!(rig.send(IssueSource::Issues, &feature).await);
+        rig.seed_github(&bug);
+        let accepted = rig
+            .send_with(source, &bug, async {
+                assert!(rig.send(IssueSource::Comment, &bug).await);
+                assert_eq!(rig.stored(number).await, bug, "{source:?}");
+                let edit = IssueOrderingRig::edit(number, Some("Feature"), Vec::new());
+                let edited = handle_issue_write(rig.daemon.core(), edit).await.unwrap();
+                assert_eq!(edited.action, IssueWriteAction::Edited, "{edited:?}");
+            })
+            .await;
+        assert!(accepted, "{source:?}");
+        assert_eq!(
+            rig.stored(number).await,
+            feature,
+            "{source:?}: founder edit"
+        );
+
+        rig.seed_github(&bug);
+        let accepted = rig
+            .send_with(source, &bug, async {
+                rig.seed_github(&feature);
+                assert!(rig.send(IssueSource::Comment, &feature).await);
+            })
+            .await;
+        assert!(accepted, "{source:?}");
+        assert_eq!(
+            rig.stored(number).await,
+            feature,
+            "{source:?}: same webhook"
+        );
+    }
+
+    for (number, action) in [(11, "deleted"), (12, "transferred")] {
+        let closed = IssueOrderingRig::issue(number, "closed", at);
+        let open = IssueOrderingRig::issue(number, "open", at);
+        assert!(rig.send(IssueSource::Issues, &closed).await);
+        rig.seed_github(&open);
+        let accepted = rig
+            .send_with(IssueSource::Issues, &open, async {
+                rig.remove_from_github(number);
+                let removed = rig.event("issues", issue_event(action, &closed)).await;
+                assert_eq!(removed.0, 200, "{action}: {removed:?}");
+            })
+            .await;
+        assert!(accepted, "{action}");
+        assert_eq!(rig.stored(number).await, closed, "{action}");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_versions_during_a_github_read_cost_a_bounded_number_of_reads() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    for (number, source) in (1..).zip(IssueSource::ALL) {
+        rig.github.clear();
+        let stored = IssueOrderingRig::issue(number, "open", at);
+        let closed = IssueOrderingRig::issue(number, "closed", at);
+        let mut repeated = stored.clone();
+        repeated.labels.reverse();
+        assert!(rig.send(IssueSource::Issues, &stored).await);
+
+        rig.seed_github(&stored);
+        let accepted = rig
+            .send_with(source, &closed, async {
+                assert!(rig.send(IssueSource::Issues, &repeated).await);
+            })
+            .await;
+        assert!(accepted, "{source:?}");
+        assert_eq!(
+            rig.stored(number).await,
+            stored,
+            "{source:?}: not rewritten"
+        );
+        assert_eq!(rig.github_reads(), 1, "{source:?}");
+
+        rig.seed_github(&closed);
+        rig.github.clear();
+        let store = rig.daemon.core().store.clone();
+        rig.github.delay_answers(move |call| {
+            let (store, repeated) = (store.clone(), repeated.clone());
+            call.reads_issue().then(|| -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    store.store_issue_versions(vec![repeated]).await.unwrap();
+                })
+            })
+        });
+        assert!(!rig.send(source, &closed).await, "{source:?}: contended");
+        assert_eq!(rig.stored(number).await, stored, "{source:?}: contended");
+        assert_eq!(rig.github_reads(), 3, "{source:?}: contended");
+
+        rig.github.clear_faults();
+        assert!(rig.send(source, &closed).await, "{source:?}: retried");
+        assert_eq!(rig.stored(number).await, closed, "{source:?}: retried");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_issue_that_left_the_repository_is_closed_whatever_its_event_time() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    let mut number = 0;
+    for action in ["deleted", "transferred"] {
+        for event_at in [at - 1, at, at + 1] {
+            number += 1;
+            let mut stored = IssueOrderingRig::issue(number, "open", at);
+            stored.title = "Stored title".into();
+            assert!(rig.send(IssueSource::Issues, &stored).await);
+            let last = IssueOrderingRig::issue(number, "open", event_at);
+            let removed = rig.event("issues", issue_event(action, &last)).await;
+            assert_eq!(removed.0, 200, "{action} {event_at}: {removed:?}");
+            let newest = if event_at < at { stored } else { last };
+            let closed = IssueRecord {
+                state: "closed".into(),
+                ..newest
+            };
+            assert_eq!(rig.stored(number).await, closed, "{action} {event_at}");
+            assert_eq!(rig.github_reads(), 0, "{action} {event_at}");
+
+            for source in IssueSource::ALL {
+                let late = IssueOrderingRig::issue(number, "open", closed.updated_at);
+                assert!(rig.send(source, &late).await, "{action}: late {source:?}");
+                assert_eq!(rig.stored(number).await, closed, "{action}: {source:?}");
+            }
+            rig.github.clear();
+        }
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn events_for_a_founder_command_never_undo_it() {
+    let rig = IssueOrderingRig::start().await;
+    for (number, same_second) in [(1, false), (2, true)] {
+        let mut before = IssueOrderingRig::issue(number, "open", BOOT_NOW);
+        before.labels = vec!["area: core".into(), "priority: p1".into()];
+        rig.daemon
+            .core()
+            .store
+            .upsert_issue(before.clone())
+            .await
+            .unwrap();
+        rig.seed_github(&before);
+
+        let writes = Arc::new(AtomicI64::new(0));
+        let counter = writes.clone();
+        rig.github
+            .override_response(Arc::new(move |state, _, call| {
+                if matches!(call, RecordedCall::Rest { .. }) {
+                    let earlier = counter.fetch_add(1, Ordering::AcqRel);
+                    let at = BOOT_NOW + 10 + if same_second { 0 } else { earlier };
+                    state.issue_write_time = Some(foreman_store::format_rfc3339_utc(at));
+                }
+                None
+            }));
+        let edit = IssueOrderingRig::edit(number, Some("Bug"), vec!["priority: p0".into()]);
+        let edited = handle_issue_write(rig.daemon.core(), edit).await.unwrap();
+        assert_eq!(edited.action, IssueWriteAction::Edited, "{edited:?}");
+        rig.github.clear_faults();
+        assert_eq!(writes.load(Ordering::Acquire), 3);
+
+        let step = i64::from(!same_second);
+        let patched = IssueRecord {
+            issue_type: Some("Bug".into()),
+            updated_at: BOOT_NOW + 10,
+            ..before
+        };
+        let mut labelled = patched.clone();
+        labelled.labels.push("priority: p0".into());
+        labelled.updated_at += step;
+        let mut done = labelled.clone();
+        done.labels.retain(|label| label != "priority: p1");
+        done.updated_at += step;
+        assert_eq!(rig.stored(number).await, done, "same second: {same_second}");
+
+        for version in [&patched, &labelled, &done, &patched] {
+            assert!(rig.send(IssueSource::Issues, version).await);
+            assert_eq!(rig.stored(number).await, done, "same second: {same_second}");
+        }
+        let mut later = done;
+        later.labels.push("needs: decision".into());
+        later.updated_at += 1;
+        assert!(rig.send(IssueSource::Issues, &later).await);
+        assert_eq!(
+            rig.stored(number).await,
+            later,
+            "same second: {same_second}"
+        );
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
 async fn seed_approval_pr(
     core: &DaemonCore,
     github: &MockTrackerClient,
@@ -6082,14 +6635,14 @@ async fn issue_webhooks_publish_gates_readiness_refinability_and_pause_transitio
     sync_watch_repo(&daemon).await;
     assert!(ingress_events(&daemon).await.is_empty());
     let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
-    for (delivery, number, names) in [
+    for (updated_at, (delivery, number, names)) in (BOOT_NOW + 100..).zip([
         ("decision", 7, labels.as_slice()),
         ("pause", 99, ["foreman: paused"].as_slice()),
         ("resume", 99, [].as_slice()),
-    ] {
+    ]) {
         wh.ok("issues", delivery, json!({
             "repository": { "full_name": repo },
-            "issue": { "number": number, "state": "open", "labels": names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>() },
+            "issue": { "number": number, "state": "open", "updated_at": foreman_store::format_rfc3339_utc(updated_at), "labels": names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>() },
         })).await;
     }
     wh.ok("issue_comment", "draft", json!({

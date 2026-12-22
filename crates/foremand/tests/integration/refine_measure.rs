@@ -1990,6 +1990,7 @@ None.
     .unwrap();
     assert_eq!(live_ok.action, RefineAction::Applied);
     assert!(!live_ok.dry_run);
+    writer.assert_stored(&core.store, "acme/app", 2).await;
     let stored2 = core.store.get_issue("acme/app", 2).await.unwrap().unwrap();
     assert!(stored2.labels.iter().any(|l| l == "spec: ready"));
     assert!(!stored2.labels.iter().any(|l| l == "spec: draft"));
@@ -2009,6 +2010,7 @@ None.
     .await
     .unwrap();
     assert_eq!(refresh_ok.action, RefineAction::Refreshed);
+    writer.assert_stored(&core.store, "acme/app", 3).await;
     let stored3 = core.store.get_issue("acme/app", 3).await.unwrap().unwrap();
     assert!(stored3.body.contains(&format!("base: \"{main_short}\"")));
     assert!(stored3.body.contains("not_before: \"2025-01-01\""));
@@ -2065,7 +2067,6 @@ None.
         (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
     )
     .await;
-    writer.fail_rest(WriteMethod::Post, "/issues/5/labels");
     let partial_draft = format!(
         "\
 ## Choices made
@@ -2087,29 +2088,107 @@ lane:
 ```
 "
     );
-    let partial_res = handle_refine_apply(
-        &core,
-        RefineApplyParams {
-            repo: "acme/app".into(),
-            issue: 5,
-            draft_body: partial_draft,
-            validate_visual: false,
-            expect_revision: None,
-            dry_run: false,
-            basis: None,
-            goal: None,
-            today: Some("2025-10-10".into()),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(partial_res.action, RefineAction::Partial);
-    assert!(
-        partial_res
-            .reasons
-            .iter()
-            .any(|r| r.contains("spec-label-write-failed"))
-    );
+    let label_added = |call: &RecordedCall| {
+        matches!(call, RecordedCall::Rest { method: WriteMethod::Post, path, .. }
+            if path.ends_with("/issues/5/labels"))
+    };
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Interruption {
+        LabelWriteFails,
+        ComparisonFails,
+        BodyOverwritten,
+    }
+    for interruption in [
+        Interruption::LabelWriteFails,
+        Interruption::ComparisonFails,
+        Interruption::BodyOverwritten,
+    ] {
+        writer.clear_faults();
+        writer.clear();
+        seed_issue_both(
+            &core,
+            &writer,
+            (5, "Partial label test"),
+            issue2_body,
+            (Some("Task"), &["area: core", "priority: p1", "spec: draft"]),
+        )
+        .await;
+        match interruption {
+            Interruption::LabelWriteFails => {
+                writer.fail_rest(WriteMethod::Post, "/issues/5/labels");
+            }
+            Interruption::ComparisonFails => {
+                writer.state().issue_write_time = Some(format_rfc3339_utc(4_100_000_000));
+                let (github, store) = (Arc::downgrade(&writer), core.store.clone());
+                writer.delay_answers(move |call| {
+                    let github = github.upgrade().unwrap();
+                    if !call.reads_issue() || !github.calls().iter().any(label_added) {
+                        return None;
+                    }
+                    github.fail_when(RecordedCall::reads_issue);
+                    let store = store.clone();
+                    Some(Box::pin(async move {
+                        let repeated = store.get_issue("acme/app", 5).await.unwrap().unwrap();
+                        assert_eq!(repeated.updated_at, 4_100_000_000);
+                        store.store_issue_versions(vec![repeated]).await.unwrap();
+                    }))
+                });
+            }
+            Interruption::BodyOverwritten => {
+                writer.override_response(Arc::new(move |state, _, call| {
+                    if label_added(call) {
+                        let issue = state.issues.get_mut("I_acme/app#5").unwrap();
+                        issue.node["body"] = json!("Overwritten");
+                    }
+                    None
+                }));
+            }
+        }
+        let partial_res = handle_refine_apply(
+            &core,
+            RefineApplyParams {
+                repo: "acme/app".into(),
+                issue: 5,
+                draft_body: partial_draft.clone(),
+                validate_visual: false,
+                expect_revision: None,
+                dry_run: false,
+                basis: None,
+                goal: None,
+                today: Some("2025-10-10".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            partial_res.action,
+            RefineAction::Partial,
+            "{interruption:?}: {partial_res:?}"
+        );
+        assert!(
+            partial_res
+                .reasons
+                .iter()
+                .any(|r| r.contains("spec-label-write-failed")),
+            "{interruption:?}"
+        );
+        assert!(
+            !writer.calls().iter().any(|call| matches!(
+                call,
+                RecordedCall::Rest {
+                    method: WriteMethod::Delete,
+                    ..
+                }
+            )),
+            "{interruption:?}"
+        );
+        let stored = core.store.get_issue("acme/app", 5).await.unwrap().unwrap();
+        assert_eq!(
+            stored.body == "Overwritten",
+            interruption == Interruption::BodyOverwritten,
+            "{interruption:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2566,6 +2645,9 @@ lane:
     assert_eq!(filed_ov.action, MeasureOpenVerificationAction::Filed);
     assert_eq!(filed_ov.issues.len(), 1);
     let ver_issue_num = filed_ov.issues[0].verification_issue.unwrap();
+    writer
+        .assert_stored(&core.store, "acme/app", ver_issue_num)
+        .await;
     assert_eq!(filed_ov.issues[0].gates, vec![11]);
 
     let rerun_ov = handle_measure_open_verification(
@@ -2643,6 +2725,10 @@ lane:
     })
     .to_string();
 
+    writer.change_issue_after_patch("acme/app", ver_issue_num, |node| {
+        node["title"] = json!("Renamed meanwhile");
+        node["updatedAt"] = json!(format_rfc3339_utc(4_100_000_000));
+    });
     let conf_pub = handle_measure_import(
         &core,
         MeasureImportParams {
@@ -2666,6 +2752,9 @@ lane:
             .unwrap()
             .starts_with("Confirmation result: ")
     );
+    writer
+        .assert_stored(&core.store, "acme/app", ver_issue_num)
+        .await;
     assert_eq!(
         core.store
             .get_issue("acme/app", ver_issue_num)

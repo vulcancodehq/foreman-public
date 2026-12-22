@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use foreman_runtime::BoxFuture;
+use foreman_store::{Store, format_rfc3339_utc};
 use serde_json::{Value, json};
 
 use crate::{ForemandError, ForemandResult, TrackerWriteClient, WriteMethod};
@@ -9,8 +10,10 @@ use crate::{ForemandError, ForemandResult, TrackerWriteClient, WriteMethod};
 type Reply = ForemandResult<Value>;
 type PendingReply<'a> = BoxFuture<'a, Reply>;
 type Override = dyn Fn(&mut MockTrackerState, &str, &RecordedCall) -> Option<Reply> + Send + Sync;
+type Delay = dyn Fn(&RecordedCall) -> Option<BoxFuture<'static, ()>> + Send + Sync;
 
 const FOREMAN_APP_ID: u64 = 1234;
+const LATER_THAN_SEEDED_ROWS: i64 = 4_000_000_000;
 
 #[derive(Debug, Clone)]
 pub enum RecordedCall {
@@ -25,6 +28,12 @@ pub enum RecordedCall {
         query: String,
         variables: Value,
     },
+}
+
+impl RecordedCall {
+    pub fn reads_issue(&self) -> bool {
+        matches!(self, Self::GraphqlQuery(query, _) if query.contains("issue(number:"))
+    }
 }
 
 pub struct MockIssue {
@@ -44,7 +53,8 @@ impl MockIssue {
             "state": "OPEN", "title": title, "body": body,
             "issueType": kind.map(|name| json!({ "name": name })),
             "milestone": milestone.map(|title| json!({ "title": title })),
-            "labels": { "nodes": label_nodes(&labels) }, "blockedBy": { "nodes": [] }
+            "labels": { "nodes": label_nodes(&labels) }, "blockedBy": { "nodes": [] },
+            "updatedAt": "1970-01-01T00:00:00Z"
         });
         Self {
             node,
@@ -58,8 +68,10 @@ impl MockIssue {
         Self::new(&title, body, Some("Task"), None, labels)
     }
 
-    fn patch(&mut self, body: &Value) {
+    fn patch(&mut self, body: &Value, milestones: &[(u64, String)]) {
+        let milestone = milestone_title(milestones, &body["milestone"]);
         let updates = json!({
+            "milestone": milestone.map(|title| json!({ "title": title })),
             "body": body["body"], "state": body["state"].as_str().map(str::to_ascii_uppercase),
             "stateReason": body["state_reason"].as_str().map(str::to_ascii_uppercase),
             "issueType": body["type"].as_str().map(|name| json!({ "name": name }))
@@ -69,6 +81,17 @@ impl MockIssue {
                 self.node[field] = value.clone();
             }
         }
+    }
+
+    /// The issue as GitHub's REST API shows it.
+    pub fn rest(&self) -> Value {
+        let node = &self.node;
+        json!({
+            "number": node["number"], "state": text(&node["state"]).to_ascii_lowercase(),
+            "title": node["title"], "body": node["body"], "type": node["issueType"],
+            "milestone": node["milestone"], "labels": node["labels"]["nodes"],
+            "updated_at": node["updatedAt"]
+        })
     }
 }
 
@@ -137,6 +160,10 @@ pub struct MockTrackerState {
     pulls: HashMap<String, Value>,
     /// GitHub's `updatedAt` for every later pull request write.
     pub pull_write_time: Option<String>,
+    /// GitHub's `updatedAt` for every later issue write. Without it, each write gets a later time
+    /// than the one before, and than any seeded row.
+    pub issue_write_time: Option<String>,
+    issue_writes: i64,
     pub labels: Vec<String>,
     pub label_page_size: Option<usize>,
     pub milestones: Vec<(u64, String)>,
@@ -152,6 +179,7 @@ pub struct MockTrackerState {
     next_id: u64,
     calls: Vec<RecordedCall>,
     reply_override: Option<Arc<Override>>,
+    delay: Option<Arc<Delay>>,
 }
 
 impl MockTrackerState {
@@ -181,10 +209,15 @@ impl MockTrackerState {
     fn write_issue(&mut self, id: &str, method: WriteMethod, path: &[&str], body: &Value) -> Reply {
         use WriteMethod::{Delete, Patch, Post, Put};
 
+        let at = self.next_issue_write_time();
         let issue = self.issues.get_mut(id).expect("missing mock issue");
+        issue.node["updatedAt"] = json!(at);
         let labels = &mut issue.node["labels"]["nodes"];
         match (method, path) {
-            (Patch, []) => issue.patch(body),
+            (Patch, []) => {
+                issue.patch(body, &self.milestones);
+                return Ok(issue.rest());
+            }
             (Put, ["labels"]) => *labels = json!(label_nodes(&strings(body))),
             (Post, ["labels"]) => {
                 let labels = labels.as_array_mut().unwrap();
@@ -208,6 +241,14 @@ impl MockTrackerState {
             _ => return Err(unexpected(format!("{method:?} {id}/{path:?}"))),
         }
         Ok(Value::Null)
+    }
+
+    fn next_issue_write_time(&mut self) -> String {
+        self.issue_writes += 1;
+        let later = LATER_THAN_SEEDED_ROWS + self.issue_writes;
+        self.issue_write_time
+            .clone()
+            .unwrap_or_else(|| format_rfc3339_utc(later))
     }
 
     fn issue_node(&self, id: &str) -> Option<Value> {
@@ -237,17 +278,16 @@ impl MockTrackerState {
         let response = match (method, resource(path).as_slice()) {
             (Post, ["issues"]) => {
                 let n = take_id(&mut self.next_id);
-                let milestone = self
-                    .milestones
-                    .iter()
-                    .find(|(id, _)| Some(*id) == body["milestone"].as_u64());
-                let milestone = milestone.map(|(_, title)| title.as_str());
+                let at = self.next_issue_write_time();
+                let milestone = milestone_title(&self.milestones, &body["milestone"]);
                 let title = text(&body["title"]);
                 let narrative = text(&body["body"]);
                 let kind = body["type"].as_str();
-                let issue = MockIssue::new(title, narrative, kind, milestone, strings(body));
+                let mut issue = MockIssue::new(title, narrative, kind, milestone, strings(body));
+                issue.node["updatedAt"] = json!(at);
                 self.insert_issue(&slug, n, issue);
-                json!({ "number": n, "html_url": format!("https://github.com/{slug}/issues/{n}") })
+                let url = format!("https://github.com/{slug}/issues/{n}");
+                json!({ "number": n, "html_url": url, "updated_at": at })
             }
             (Post, ["labels"]) => {
                 let name = text(&body["name"]);
@@ -350,7 +390,7 @@ impl MockTrackerState {
         let op = selection.split('(').next().unwrap().trim();
         if let Some(id) = vars["issueId"].as_str() {
             self.mutate_issue(op, id, vars)?;
-            return Ok(json!({ (op): { "issue": { "id": id } } }));
+            return Ok(json!({ (op): { "issue": self.issues[id].node } }));
         }
         if let Some(id) = vars["pullRequestId"].as_str() {
             let pull = self.pulls.get_mut(id).expect("missing mock pull");
@@ -393,6 +433,7 @@ impl MockTrackerState {
         };
         let node = &self.issues[related].node;
         let related_issue = json!({ "number": node["number"], "repository": node["repository"] });
+        let at = self.next_issue_write_time();
         let issue = self.issues.get_mut(id).expect("missing mock issue");
         match op {
             "addBlockedBy" | "removeBlockedBy" => {
@@ -412,6 +453,7 @@ impl MockTrackerState {
                 issue.node["state"] = json!("CLOSED");
                 issue.node["stateReason"] = json!("DUPLICATE");
                 issue.node["duplicateOf"] = related_issue;
+                issue.node["updatedAt"] = json!(at);
             }
             _ => return Err(unexpected(op)),
         }
@@ -477,6 +519,21 @@ impl MockTrackerClient {
         self.state().pulls.insert(id, pull.node);
     }
 
+    /// Panics unless `store` holds the issue as GitHub has it, with GitHub's time.
+    pub async fn assert_stored(&self, store: &Store, repo: &str, n: u64) {
+        let expected = self.state().issues[&format!("I_{repo}#{n}")].rest();
+        let issue = store.get_issue(repo, n).await.unwrap().unwrap();
+        let name = |name: &String| json!({ "name": name });
+        let stored = json!({
+            "number": issue.number, "state": issue.state, "title": issue.title,
+            "body": issue.body, "type": issue.issue_type.as_ref().map(name),
+            "milestone": issue.milestone.map(|title| json!({ "title": title })),
+            "labels": issue.labels.iter().map(name).collect::<Vec<_>>(),
+            "updated_at": format_rfc3339_utc(issue.updated_at)
+        });
+        assert_eq!(stored, expected, "{repo}#{n}");
+    }
+
     /// Changes a pull request on GitHub without telling foremand.
     pub fn update_pull(&self, repo: &str, n: u64, change: impl FnOnce(&mut Value)) {
         let id = format!("PR_{}#{n}", repo.to_ascii_lowercase());
@@ -516,7 +573,41 @@ impl MockTrackerClient {
     }
 
     pub fn clear_faults(&self) {
-        self.state().reply_override = None;
+        let mut state = self.state();
+        state.reply_override = None;
+        state.delay = None;
+    }
+
+    /// Once GitHub has answered a call, awaits the future `delay` returns for it before foremand
+    /// gets the answer.
+    pub fn delay_answers(
+        &self,
+        delay: impl Fn(&RecordedCall) -> Option<BoxFuture<'static, ()>> + Send + Sync + 'static,
+    ) {
+        self.state().delay = Some(Arc::new(delay));
+    }
+
+    /// Changes an issue on GitHub, without telling foremand, right before the first read that
+    /// follows the next patch of it.
+    pub fn change_issue_after_patch(
+        &self,
+        repo: &str,
+        n: u64,
+        change: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) {
+        let id = format!("I_{repo}#{n}");
+        let path = format!("/repos/{repo}/issues/{n}");
+        let patched = Mutex::new(false);
+        self.override_response(Arc::new(move |state, _, call| {
+            let mut patched = patched.lock().unwrap();
+            if matches!(call, RecordedCall::Rest { path: p, .. } if *p == path) {
+                *patched = true;
+            } else if *patched && call.reads_issue() {
+                *patched = false;
+                change(&mut state.issues.get_mut(&id).expect("missing mock issue").node);
+            }
+            None
+        }));
     }
 
     pub fn fail_when(&self, matches: impl Fn(&RecordedCall) -> bool + Send + Sync + 'static) {
@@ -534,18 +625,24 @@ impl MockTrackerClient {
         Box::pin(async move {
             use RecordedCall::*;
 
-            let mut state = self.state();
-            let callback = state.reply_override.clone();
-            let reply = callback.and_then(|f| f(&mut state, repo, &call));
-            let reply = reply.unwrap_or_else(|| match &call {
-                RestGet(path) => state.read(&resource(path)),
-                Rest { method, path, body } => {
-                    state.write(repo, *method, path, body.as_ref().unwrap_or(&Value::Null))
-                }
-                GraphqlQuery(query, vars) => state.query(repo, query, vars),
-                GraphqlMutation { query, variables } => state.mutate(query, variables),
-            });
-            state.calls.push(call);
+            let (reply, delay) = {
+                let mut state = self.state();
+                let callback = state.reply_override.clone();
+                let reply = callback.and_then(|f| f(&mut state, repo, &call));
+                let reply = reply.unwrap_or_else(|| match &call {
+                    RestGet(path) => state.read(&resource(path)),
+                    Rest { method, path, body } => {
+                        state.write(repo, *method, path, body.as_ref().unwrap_or(&Value::Null))
+                    }
+                    GraphqlQuery(query, vars) => state.query(repo, query, vars),
+                    GraphqlMutation { query, variables } => state.mutate(query, variables),
+                });
+                state.calls.push(call.clone());
+                (reply, state.delay.clone())
+            };
+            if let Some(waiting) = delay.and_then(|delay| delay(&call)) {
+                waiting.await;
+            }
             reply
         })
     }
@@ -592,6 +689,12 @@ fn text(value: &Value) -> &str {
 
 fn resource(path: &str) -> Vec<&str> {
     path.split('/').skip(4).collect()
+}
+
+fn milestone_title<'a>(milestones: &'a [(u64, String)], number: &Value) -> Option<&'a str> {
+    let number = number.as_u64()?;
+    let (_, title) = milestones.iter().find(|(id, _)| *id == number)?;
+    Some(title)
 }
 
 fn touch_pull(pull: &mut Value, at: Option<&str>) {

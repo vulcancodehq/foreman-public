@@ -8,7 +8,7 @@ use super::ticket_state::StoredTicketPayload;
 use super::verification_body::{ConfirmationPolicy, VerificationRoot, parse_verification_roots};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
+use crate::github_gateway::{GitHubGateway, github_step};
 use crate::tracker_ops::{load_issue_for_write, load_repo, parse_repo_cfg, verify_live_body};
 use foreman_contract::body::{
     ForemanBlockRead, PerformanceObligation, read_foreman_block, verification_marker,
@@ -373,7 +373,7 @@ fn same_receipt(left: &str, right: &str) -> bool {
 async fn close_verification(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
-    mut issue: IssueRecord,
+    issue: IssueRecord,
 ) -> ForemandResult<Result<bool, String>> {
     let Some(span) = section_bytes(&issue.body, "Done when") else {
         return Ok(Ok(false));
@@ -381,7 +381,7 @@ async fn close_verification(
     let raw = &issue.body[span.clone()];
     let checked = checked_tasks(raw);
     let next = splice(&issue.body, span.start, span.end, &checked);
-    if let Err(err) = github
+    let closed = match github
         .patch_issue(
             issue.number,
             json!({
@@ -390,18 +390,14 @@ async fn close_verification(
         )
         .await
     {
-        return Ok(Err(format!("verification-close-failed: {err}")));
-    }
-    match verify_live_body(github, issue.number, &next).await {
-        Ok(Ok(())) => {}
-        Ok(Err(mismatch)) => return Ok(Err(mismatch)),
-        Err(err) => return Ok(Err(format!("verification-readback-failed: {err}"))),
-    }
-    issue.body = next;
-    issue.state = "closed".to_owned();
-    issue.updated_at = core.clock.now_unix();
-    core.store.upsert_issue(issue).await?;
-    Ok(Ok(true))
+        Ok(closed) => closed,
+        Err(err) => return Ok(Err(format!("verification-close-failed: {err}"))),
+    };
+    let stored = verify_live_body(core, github, closed, &next).await;
+    Ok(match github_step(stored)? {
+        Ok(stored) => stored.map(|issue| issue.state.eq_ignore_ascii_case("closed")),
+        Err(err) => Err(format!("verification-readback-failed: {err}")),
+    })
 }
 
 fn checked_tasks(body: &str) -> String {

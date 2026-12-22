@@ -1,8 +1,8 @@
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
+use crate::github_gateway::{GitHubGateway, body_conflict, github_step};
 use crate::tracker_body::body_revision;
-use crate::tracker_ops::{foreman_block_json_for, verify_live_body};
+use crate::tracker_ops::verify_live_body;
 use foreman_protocol::{RefineAction, RefineChoiceChanges, RefineLabelChanges, RefineResult};
 use foreman_store::IssueRecord;
 use serde_json::json;
@@ -68,63 +68,56 @@ pub(super) async fn publish_body(
     body: String,
     result: &mut RefineResult,
 ) -> ForemandResult<bool> {
-    github
+    let written = github
         .patch_issue(issue.number, json!({ "body": body }))
         .await?;
-    if let Err(mismatch) = verify_live_body(github, issue.number, &body).await? {
-        result.action = RefineAction::Failed;
-        result.reasons.push(mismatch);
-        return Ok(false);
+    match verify_live_body(core, github, written, &body).await? {
+        Ok(stored) => {
+            *issue = stored;
+            Ok(true)
+        }
+        Err(mismatch) => {
+            result.action = RefineAction::Failed;
+            result.reasons.push(mismatch);
+            Ok(false)
+        }
     }
-    issue.foreman_block_json = foreman_block_json_for(&body);
-    issue.body = body;
-    issue.updated_at = core.clock.now_unix();
-    core.store.upsert_issue(issue.clone()).await?;
-    Ok(true)
 }
 
 pub(super) async fn promote_labels(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
-    mut live_rec: IssueRecord,
+    mut issue: IssueRecord,
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
-    match github
-        .add_labels(live_rec.number, &["spec: ready".to_owned()])
-        .await
-    {
-        Ok(()) => {
-            if !has_spec_label(&live_rec.labels, "spec: ready") {
-                live_rec.labels.push("spec: ready".to_owned());
+    let number = issue.number;
+    let judged_body = issue.body.clone();
+    for (label, wanted) in [("spec: ready", true), ("spec: draft", false)] {
+        let written = if wanted {
+            github.add_labels(number, &[label.to_owned()]).await
+        } else {
+            github.remove_label(number, label, &issue.labels).await
+        };
+        let refreshed = match written {
+            Ok(()) => github.refresh_issue(core, number).await,
+            Err(err) => Err(err),
+        };
+        let failure = match github_step(refreshed)? {
+            Ok(current) => {
+                issue = current;
+                body_conflict(&issue, &judged_body).or_else(|| {
+                    (has_spec_label(&issue.labels, label) != wanted)
+                        .then(|| format!("GitHub does not show the change to {label:?}"))
+                })
             }
-            live_rec.updated_at = core.clock.now_unix();
-            core.store.upsert_issue(live_rec.clone()).await?;
-        }
-        Err(err) => {
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(failure) = failure {
             result.action = RefineAction::Partial;
             result
                 .reasons
-                .push(format!("spec-label-write-failed: {err}"));
-            return Ok(());
-        }
-    }
-    match github
-        .remove_label(live_rec.number, "spec: draft", &live_rec.labels)
-        .await
-    {
-        Ok(()) => {
-            live_rec
-                .labels
-                .retain(|l| !l.eq_ignore_ascii_case("spec: draft"));
-            live_rec.updated_at = core.clock.now_unix();
-            core.store.upsert_issue(live_rec).await?;
-        }
-        Err(err) => {
-            result.action = RefineAction::Partial;
-            result
-                .reasons
-                .push(format!("spec-label-write-failed: {err}"));
-            return Ok(());
+                .push(format!("spec-label-write-failed: {failure}"));
+            break;
         }
     }
     Ok(())

@@ -1,80 +1,97 @@
+use std::sync::Arc;
+
 use foreman_git::RepoSlug;
 use foreman_protocol::IssueRelationKind;
 use foreman_store::{IssueRecord, IssueRelation};
 use serde_json::{Value, json};
 
 use crate::error::ForemandResult;
+use crate::github_gateway::{StoredIssue, store_issue_version};
 
-use super::wire::{FieldPatch, WhIssue, WhPayload, WhSubIssueRef, parse_rfc3339_opt};
+use super::wire::{
+    FieldPatch, Lenient, WhIssue, WhName, WhPayload, WhSubIssueRef, parse_rfc3339_opt,
+};
 use super::{SyncContext, skip};
 
-async fn upsert_issue_from_payload(
-    ctx: &SyncContext,
+fn merge_payload(
     repo: &str,
-    obj: WhIssue,
-    force_closed: bool,
-) -> ForemandResult<Option<(u64, String)>> {
-    let Some(number) = obj.number.0.filter(|&n| n > 0) else {
-        return Ok(None);
+    number: u64,
+    payload: &WhIssue,
+    stored: Option<&IssueRecord>,
+) -> IssueRecord {
+    let names = |labels: &[Lenient<WhName>]| {
+        labels
+            .iter()
+            .filter_map(|label| label.0.as_ref()?.name.0.clone())
+            .collect()
     };
-    let existing = ctx.core.store.get_issue(repo, number).await?;
-    let state = if force_closed {
-        "closed".to_owned()
-    } else {
-        obj.state
-            .0
-            .map(|s| s.to_ascii_lowercase())
-            .or_else(|| existing.as_ref().map(|e| e.state.clone()))
-            .unwrap_or_else(|| "open".to_owned())
-    };
-    let title = obj
-        .title
-        .0
-        .or_else(|| existing.as_ref().map(|e| e.title.clone()))
-        .unwrap_or_default();
-    let body = match obj.body {
-        FieldPatch::Present(s) => s,
-        FieldPatch::Null => String::new(),
-        FieldPatch::Absent => existing
-            .as_ref()
-            .map(|e| e.body.clone())
-            .unwrap_or_default(),
-    };
-    let labels = obj
-        .labels
-        .0
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|l| l.0.and_then(|x| x.name.0))
-                .collect()
-        })
-        .or_else(|| existing.as_ref().map(|e| e.labels.clone()))
-        .unwrap_or_default();
-    let milestone = match obj.milestone {
-        FieldPatch::Null => None,
-        FieldPatch::Present(ms) => ms.title.0,
-        FieldPatch::Absent => existing.as_ref().and_then(|e| e.milestone.clone()),
-    };
-    let issue_type = match obj.issue_type {
-        FieldPatch::Null => None,
-        FieldPatch::Present(t) => t.name.0,
-        FieldPatch::Absent => existing.as_ref().and_then(|e| e.issue_type.clone()),
-    };
-    let rec = IssueRecord {
+    IssueRecord {
         repo: repo.to_owned(),
         number,
-        state: state.clone(),
-        title,
-        body,
-        labels,
-        milestone,
-        issue_type,
+        state: match &payload.state.0 {
+            Some(state) => state.to_ascii_lowercase(),
+            None => stored.map_or_else(|| "open".to_owned(), |issue| issue.state.clone()),
+        },
+        title: match &payload.title.0 {
+            Some(title) => title.clone(),
+            None => stored.map(|issue| issue.title.clone()).unwrap_or_default(),
+        },
+        body: match &payload.body {
+            FieldPatch::Present(body) => body.clone(),
+            FieldPatch::Null => String::new(),
+            FieldPatch::Absent => stored.map(|issue| issue.body.clone()).unwrap_or_default(),
+        },
+        labels: match &payload.labels.0 {
+            Some(labels) => names(labels),
+            None => stored.map(|issue| issue.labels.clone()).unwrap_or_default(),
+        },
+        milestone: match &payload.milestone {
+            FieldPatch::Present(milestone) => milestone.title.0.clone(),
+            FieldPatch::Null => None,
+            FieldPatch::Absent => stored.and_then(|issue| issue.milestone.clone()),
+        },
+        issue_type: match &payload.issue_type {
+            FieldPatch::Present(issue_type) => issue_type.name.0.clone(),
+            FieldPatch::Null => None,
+            FieldPatch::Absent => stored.and_then(|issue| issue.issue_type.clone()),
+        },
         foreman_block_json: None,
-        updated_at: parse_rfc3339_opt(obj.updated_at.0.as_deref())
-            .unwrap_or_else(|| ctx.core.clock.now_unix()),
+        updated_at: parse_rfc3339_opt(payload.updated_at.0.as_deref()).unwrap_or_default(),
+    }
+}
+
+async fn store_payload(
+    ctx: &SyncContext,
+    repo: &str,
+    payload: WhIssue,
+    removed: bool,
+) -> ForemandResult<Result<IssueRecord, &'static str>> {
+    let Some(number) = payload.number.0.filter(|&n| n > 0) else {
+        return Ok(Err("invalid_issue_number"));
     };
-    ctx.core.store.upsert_issue(rec).await?;
-    Ok(Some((number, state)))
+    let (repo_name, payload) = (repo.to_owned(), Arc::new(payload));
+    let merge =
+        move |stored: Option<&IssueRecord>| merge_payload(&repo_name, number, &payload, stored);
+    if removed {
+        let store = &ctx.core.store;
+        let closed = store
+            .overwrite_issue(repo, number, move |stored| {
+                let last = merge(stored.as_ref());
+                let newest = stored.filter(|stored| stored.updated_at > last.updated_at);
+                IssueRecord {
+                    state: "closed".to_owned(),
+                    ..newest.unwrap_or(last)
+                }
+            })
+            .await?;
+        return Ok(Ok(closed));
+    }
+    Ok(
+        match store_issue_version(&ctx.core, repo, number, merge).await? {
+            StoredIssue::Current(issue) => Ok(issue),
+            StoredIssue::Outdated(_) => Err("stale_out_of_order_issue_event"),
+        },
+    )
 }
 
 pub(super) async fn handle_issues(
@@ -82,15 +99,14 @@ pub(super) async fn handle_issues(
     repo: &str,
     ev: WhPayload,
 ) -> ForemandResult<Value> {
-    let force_closed = matches!(ev.action.0.as_deref(), Some("deleted" | "transferred"));
-    let Some(obj) = ev.issue.0 else {
+    let removed = matches!(ev.action.0.as_deref(), Some("deleted" | "transferred"));
+    let Some(payload) = ev.issue.0 else {
         return skip("missing_issue");
     };
-    let Some((number, state)) = upsert_issue_from_payload(ctx, repo, obj, force_closed).await?
-    else {
-        return skip("invalid_issue_number");
-    };
-    Ok(json!({ "issue": number, "state": state }))
+    match store_payload(ctx, repo, payload, removed).await? {
+        Ok(issue) => Ok(json!({ "issue": issue.number, "state": issue.state })),
+        Err(reason) => skip(reason),
+    }
 }
 
 pub(super) async fn handle_issue_comment(
@@ -98,16 +114,18 @@ pub(super) async fn handle_issue_comment(
     repo: &str,
     ev: WhPayload,
 ) -> ForemandResult<Value> {
-    let Some(obj) = ev.issue.0 else {
+    let Some(payload) = ev.issue.0 else {
         return skip("missing_issue");
     };
-    if obj.pull_request.as_ref().is_some_and(|v| !v.is_null()) {
+    if payload.pull_request.as_ref().is_some_and(|v| !v.is_null()) {
         return skip("pull_request_comment");
     }
-    let Some((number, state)) = upsert_issue_from_payload(ctx, repo, obj, false).await? else {
-        return skip("invalid_issue_number");
-    };
-    Ok(json!({ "issue": number, "state": state, "source": "issue_comment" }))
+    match store_payload(ctx, repo, payload, false).await? {
+        Ok(issue) => {
+            Ok(json!({ "issue": issue.number, "state": issue.state, "source": "issue_comment" }))
+        }
+        Err(reason) => skip(reason),
+    }
 }
 
 fn sub_issue_repo_matches(obj: &WhSubIssueRef, expected_repo: &str) -> bool {

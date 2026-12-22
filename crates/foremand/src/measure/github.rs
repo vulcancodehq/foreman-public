@@ -1,6 +1,6 @@
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, LivePull, NewIssue};
+use crate::github_gateway::{CreatedIssue, GitHubGateway, LivePull, NewIssue, store_created_issue};
 use crate::tracker_ops::foreman_block_json_for;
 use foreman_contract::body::normalize_lines;
 use foreman_contract::config::{ForemanConfig, parse_config};
@@ -135,7 +135,9 @@ pub(super) async fn file_draft_issue(
         Some(title) => github.milestone_number(title).await?,
         None => None,
     };
-    let (number, _) = github
+    let CreatedIssue {
+        number, updated_at, ..
+    } = github
         .create_issue(NewIssue {
             title: draft.title,
             body: draft.body,
@@ -144,8 +146,9 @@ pub(super) async fn file_draft_issue(
             milestone,
         })
         .await?;
-    core.store
-        .upsert_issue(IssueRecord {
+    store_created_issue(
+        core,
+        IssueRecord {
             repo: source.repo.clone(),
             number,
             state: "open".to_owned(),
@@ -155,8 +158,9 @@ pub(super) async fn file_draft_issue(
             milestone: source.milestone.clone().filter(|_| milestone.is_some()),
             issue_type: Some(draft.kind.to_owned()),
             foreman_block_json: foreman_block_json_for(draft.body),
-            updated_at: core.clock.now_unix(),
-        })
-        .await?;
+            updated_at,
+        },
+    )
+    .await?;
     Ok(number)
 }

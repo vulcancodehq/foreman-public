@@ -22,7 +22,7 @@ use foreman_runtime::{
 };
 use foreman_store::{
     IssueRecord, IssueRelation, LaneRecord, PortLeaseRecord, PullRecord, RepoRecord, SchemaProfile,
-    Store, StoreConfig, format_rfc3339_utc,
+    Store, StoreConfig, format_rfc3339_utc, parse_rfc3339_to_unix,
 };
 use foreman_test_support::AtomicClock as TestClock;
 use foremand::admin::handle_authority_grant;
@@ -731,6 +731,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
         .unwrap();
     assert_eq!(created.action, IssueWriteAction::Created);
     assert_eq!(created.issue, Some(50));
+    writer.assert_stored(&core.store, "acme/app", 50).await;
     assert!(writer.calls().iter().any(|c| matches!(
         c,
         RecordedCall::Rest {
@@ -842,6 +843,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
     .await
     .unwrap();
     assert_eq!(edit_res.action, IssueWriteAction::Edited);
+    writer.assert_stored(&core.store, "acme/app", 1).await;
     assert!(writer.calls().iter().any(|c| matches!(
         c,
         RecordedCall::Rest { method: WriteMethod::Delete, path, .. }
@@ -873,6 +875,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
     .await
     .unwrap();
     assert_eq!(q_res.action, IssueWriteAction::Appended);
+    writer.assert_stored(&core.store, "acme/app", 1).await;
     assert_eq!(q_res.remaining, vec!["Q1".to_owned()]);
     let steps = q_res.steps.unwrap();
     assert_eq!(steps.body, IssueWriteBodyStep::Written);
@@ -909,6 +912,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
     .await
     .unwrap();
     assert_eq!(mig.action, IssueWriteAction::Appended);
+    writer.assert_stored(&core.store, "acme/app", 3).await;
     assert_eq!(
         mig.heading.as_deref(),
         Some("### Decision needed, 2026-12-01 (Q1; coordinator)")
@@ -940,6 +944,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
     .await
     .unwrap();
     assert_eq!(closed.action, IssueWriteAction::Closed);
+    writer.assert_stored(&core.store, "acme/app", 2).await;
 
     let already_mismatch = handle_issue_write(
         &core,
@@ -1002,6 +1007,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
             assert_eq!(writer.write_count(), 0);
         }
         if expected == IssueWriteAction::Closed {
+            writer.assert_stored(&core.store, "acme/app", 5).await;
             assert!(writer.calls().iter().any(|c| matches!(
                 c,
                 RecordedCall::GraphqlMutation { query, variables }
@@ -1057,6 +1063,7 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
     .await
     .unwrap();
     assert_eq!(reclass_ok.action, IssueWriteAction::Reclassified);
+    writer.assert_stored(&core.store, "acme/app", 4).await;
 
     let dir2 = TempDir::new().unwrap();
     let core_no_writer = make_core(&dir2, Arc::clone(&clock), None);
@@ -1096,6 +1103,567 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
         no_writer_err,
         Err(ForemandError::InvalidConfig { .. })
     ));
+}
+
+#[tokio::test]
+async fn issue_writes_keep_what_changed_on_github_during_the_command() {
+    let dir = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(50));
+    let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(&core, Some(&writer), (repo, 9), ("Task", &[]), "Original").await;
+    let body = format!(
+        "{}\n### Decision, 2026-12-12 (founder; D1): Close it\nApproved.\n",
+        sample_body()
+    );
+    let edit = |issue, issue_type: Option<&str>, set_labels| IssueWriteOp::Edit {
+        issue,
+        body: None,
+        expect_revision: None,
+        incident: None,
+        add_label: None,
+        remove_label: None,
+        set_labels,
+        issue_type: issue_type.map(Into::into),
+        milestone: None,
+        add_blocked_by: None,
+        remove_blocked_by: None,
+        add_sub_issue: None,
+        parent: None,
+    };
+    let close = |issue, close_mode| IssueWriteOp::Close { issue, close_mode };
+    let decision = || "2026-12-12".to_owned();
+    let basis = AuthorityBasis::Founder;
+    for (number, op, action) in [
+        (1, edit(1, Some("Bug"), vec![]), IssueWriteAction::Edited),
+        (
+            2,
+            edit(2, None, vec!["priority: p0".into()]),
+            IssueWriteAction::Edited,
+        ),
+        (
+            3,
+            close(
+                3,
+                IssueCloseMode::NotPlanned {
+                    decision: decision(),
+                    basis,
+                },
+            ),
+            IssueWriteAction::Closed,
+        ),
+        (
+            4,
+            close(
+                4,
+                IssueCloseMode::Duplicate {
+                    duplicate_of: 9,
+                    decision: decision(),
+                    basis,
+                },
+            ),
+            IssueWriteAction::Closed,
+        ),
+    ] {
+        let labels = vec!["area: core".into(), "priority: p1".into()];
+        let unknown_to_foremand = MockIssue::new("Before", &body, Some("Task"), Some("v1"), labels);
+        writer.seed_issue(repo, number, unknown_to_foremand);
+        writer.override_response(Arc::new(move |state, _, call| {
+            use RecordedCall::{GraphqlMutation, Rest};
+            if matches!(call, Rest { .. } | GraphqlMutation { .. }) {
+                let issue = state.issues.get_mut(&format!("I_acme/app#{number}"));
+                issue.unwrap().node["title"] = json!("Renamed meanwhile");
+            }
+            None
+        }));
+        let written = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: repo.into(),
+                dry_run: false,
+                op,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.action, action, "{written:?}");
+        let stored = core.store.get_issue(repo, number).await.unwrap().unwrap();
+        assert_eq!(stored.title, "Renamed meanwhile", "#{number}");
+        writer.assert_stored(&core.store, repo, number).await;
+    }
+}
+
+const DECIDED_AT: i64 = 1_800_000_010;
+
+fn unanswered_body() -> String {
+    format!(
+        "{}\n### Decision needed, 2026-12-12 (Q1; coordinator)\nPick X or Y?\n",
+        sample_body()
+    )
+}
+
+async fn answer_question(
+    core: &DaemonCore,
+    writer: &MockTrackerClient,
+    issue: u64,
+    labels: &[&str],
+) -> DecideStep {
+    let body = unanswered_body();
+    seed_issue(
+        core,
+        Some(writer),
+        ("acme/app", issue),
+        ("Task", labels),
+        &body,
+    )
+    .await;
+    let decided = handle_decide(
+        core,
+        DecideParams {
+            repo: "acme/app".into(),
+            issue,
+            question: "Q1".into(),
+            summary: "Pick X".into(),
+            body: "X is safer.".into(),
+            basis: AuthorityBasis::Founder,
+            reland: None,
+            expect_revision: Some(sha256_hex(body.as_bytes())),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    (decided.status, decided.steps.body, decided.steps.gate)
+}
+
+type DecideStep = (DecideStatus, DecideBodyStep, DecideGateStep);
+
+#[tokio::test]
+async fn a_gate_added_while_the_decision_is_written_is_still_removed() {
+    let dir = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(50));
+    let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    writer.change_issue_after_patch("acme/app", 1, |node| {
+        node["title"] = json!("Renamed meanwhile");
+        let labels = node["labels"]["nodes"].as_array_mut().unwrap();
+        labels.push(json!({ "name": "needs: decision" }));
+        let patched_at = parse_rfc3339_to_unix(node["updatedAt"].as_str().unwrap()).unwrap();
+        node["updatedAt"] = json!(format_rfc3339_utc(patched_at + 1));
+    });
+    let steps = answer_question(&core, &writer, 1, &["area: core", "priority: p1"]).await;
+    assert_eq!(
+        steps,
+        (
+            DecideStatus::Answered,
+            DecideBodyStep::Written,
+            DecideGateStep::Removed
+        )
+    );
+    let stored = core.store.get_issue("acme/app", 1).await.unwrap().unwrap();
+    assert_eq!(stored.title, "Renamed meanwhile");
+    assert_eq!(stored.labels, ["area: core", "priority: p1"]);
+}
+
+#[tokio::test]
+async fn a_gate_step_succeeds_only_if_the_stored_issue_shows_it() {
+    let labels = ["area: core", "priority: p1", "needs: decision"];
+    let repo = "acme/app";
+    for (case, comparison_fails) in [("gate is back", false), ("comparison fails", true)] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(50));
+        let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+        seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+
+        writer.state().issue_write_time = Some(format_rfc3339_utc(DECIDED_AT));
+        let (github, store) = (Arc::downgrade(&writer), core.store.clone());
+        let interrupted = Mutex::new(false);
+        writer.delay_answers(move |call| {
+            let github = github.upgrade().unwrap();
+            let removed = |call: &RecordedCall| {
+                matches!(
+                    call,
+                    RecordedCall::Rest {
+                        method: WriteMethod::Delete,
+                        ..
+                    }
+                )
+            };
+            if !call.reads_issue() || !github.calls().iter().any(removed) {
+                return None;
+            }
+            if std::mem::replace(&mut *interrupted.lock().unwrap(), true) {
+                return None;
+            }
+            if comparison_fails {
+                github.fail_when(RecordedCall::reads_issue);
+            }
+            let mut state = github.state();
+            let node = &mut state.issues.get_mut("I_acme/app#1").unwrap().node;
+            let gates = node["labels"]["nodes"].as_array_mut().unwrap();
+            gates.push(json!({ "name": "needs: decision" }));
+            let store = store.clone();
+            Some(Box::pin(async move {
+                let repeated = store.get_issue(repo, 1).await.unwrap().unwrap();
+                assert_eq!(repeated.updated_at, DECIDED_AT);
+                store.store_issue_versions(vec![repeated]).await.unwrap();
+            }))
+        });
+        let steps = answer_question(&core, &writer, 1, &labels).await;
+        let partial = (
+            DecideStatus::Partial,
+            DecideBodyStep::Written,
+            DecideGateStep::Failed,
+        );
+        assert_eq!(steps, partial, "{case}");
+        let stored = core.store.get_issue(repo, 1).await.unwrap().unwrap();
+        assert_eq!(stored.labels, labels, "{case}");
+    }
+}
+
+fn is_write(call: &RecordedCall, wanted: WriteMethod, suffix: &str) -> bool {
+    matches!(call, RecordedCall::Rest { method, path, .. }
+        if *method == wanted && path.ends_with(suffix))
+}
+
+#[tokio::test]
+async fn an_answer_overwritten_on_github_never_counts_as_a_cleared_gate() {
+    let labels = ["area: core", "priority: p1", "needs: decision"];
+    let repo = "acme/app";
+    for (case, overwritten_after, expected) in [
+        (
+            "before the versions are compared",
+            WriteMethod::Patch,
+            (
+                DecideStatus::Failed,
+                DecideBodyStep::Failed,
+                DecideGateStep::Kept,
+            ),
+        ),
+        (
+            "while the gate is removed",
+            WriteMethod::Delete,
+            (
+                DecideStatus::Partial,
+                DecideBodyStep::Written,
+                DecideGateStep::Failed,
+            ),
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(50));
+        let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+        seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+        writer.state().issue_write_time = Some(format_rfc3339_utc(DECIDED_AT));
+
+        let (github, store) = (Arc::downgrade(&writer), core.store.clone());
+        writer.delay_answers(move |call| {
+            let github = github.upgrade().unwrap();
+            let done = |method| {
+                let calls = github.calls();
+                calls.iter().any(|call| {
+                    matches!(call, RecordedCall::Rest { method: done, .. } if *done == method)
+                })
+            };
+            let before_comparison = overwritten_after == WriteMethod::Patch;
+            if !done(overwritten_after) || (before_comparison && !call.reads_issue()) {
+                return None;
+            }
+            let mut state = github.state();
+            let node = &mut state.issues.get_mut("I_acme/app#1").unwrap().node;
+            node["body"] = json!(unanswered_body());
+            let store = store.clone();
+            before_comparison.then(|| -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    let mut from_webhook = store.get_issue(repo, 1).await.unwrap().unwrap();
+                    from_webhook.updated_at = DECIDED_AT;
+                    from_webhook.body = unanswered_body();
+                    store
+                        .store_issue_versions(vec![from_webhook])
+                        .await
+                        .unwrap();
+                })
+            })
+        });
+        let steps = answer_question(&core, &writer, 1, &labels).await;
+        assert_eq!(steps, expected, "{case}");
+        let stored = core.store.get_issue(repo, 1).await.unwrap().unwrap();
+        assert_eq!(stored.body, unanswered_body(), "{case}");
+        writer.assert_stored(&core.store, repo, 1).await;
+        if overwritten_after == WriteMethod::Patch {
+            let calls = writer.calls();
+            let removals = calls
+                .iter()
+                .filter(|call| is_write(call, WriteMethod::Delete, ""));
+            assert_eq!(removals.count(), 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gate_stays_once_the_body_that_cleared_it_was_overwritten() {
+    let repo = "acme/app";
+    let edit = |issue_type: Option<&str>, set_labels| IssueWriteOp::Edit {
+        issue: 1,
+        body: None,
+        expect_revision: None,
+        incident: None,
+        add_label: None,
+        remove_label: Some("needs: decision".into()),
+        set_labels,
+        issue_type: issue_type.map(Into::into),
+        milestone: None,
+        add_blocked_by: None,
+        remove_blocked_by: None,
+        add_sub_issue: None,
+        parent: None,
+    };
+    let reclassify = IssueWriteOp::ReclassifyAgent {
+        issue: 1,
+        decision: "2026-12-12".into(),
+        basis: AuthorityBasis::Founder,
+    };
+    for (case, op, gate, overwritten_after, removals) in [
+        (
+            "after adding a label",
+            edit(None, vec!["priority: p0".into()]),
+            "needs: decision",
+            WriteMethod::Post,
+            0,
+        ),
+        (
+            "after setting the type",
+            edit(Some("Bug"), vec![]),
+            "needs: decision",
+            WriteMethod::Patch,
+            0,
+        ),
+        (
+            "while the human gate is removed",
+            reclassify,
+            "needs: human",
+            WriteMethod::Delete,
+            1,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(50));
+        let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+        seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+        let body = format!(
+            "{}\n### Decision, 2026-12-12 (founder; D1): Agent work\nApproved.\n",
+            sample_body()
+        );
+        let labels = ["area: core", "priority: p1", gate];
+        seed_issue(&core, Some(&writer), (repo, 1), ("Task", &labels), &body).await;
+        writer.override_response(Arc::new(move |state, _, call| {
+            let overwrites = state.issues["I_acme/app#1"].node["body"] != json!(unanswered_body());
+            let (RecordedCall::Rest { method, .. }, true) = (call, overwrites) else {
+                return None;
+            };
+            if *method == overwritten_after {
+                let issue = state.issues.get_mut("I_acme/app#1").unwrap();
+                issue.node["body"] = json!(unanswered_body());
+            }
+            None
+        }));
+        let written = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: repo.into(),
+                dry_run: false,
+                op,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            written.action,
+            IssueWriteAction::Failed,
+            "{case}: {written:?}"
+        );
+        assert!(
+            written.reasons[0].starts_with("concurrent-edit"),
+            "{case}: {written:?}"
+        );
+        let calls = writer.calls();
+        let sent = calls
+            .iter()
+            .filter(|call| is_write(call, WriteMethod::Delete, ""));
+        assert_eq!(sent.count(), removals, "{case}");
+        let stored = core.store.get_issue(repo, 1).await.unwrap().unwrap();
+        assert_eq!(stored.body, unanswered_body(), "{case}");
+        writer.assert_stored(&core.store, repo, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn issue_writes_undone_on_github_are_not_reported_as_done() {
+    let dir = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(50));
+    writer.state().milestones = vec![(7, "v1".into()), (8, "v2".into())];
+    let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    let repo = "acme/app";
+    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    seed_issue(&core, Some(&writer), (repo, 9), ("Task", &[]), "Original").await;
+    seed_pull(
+        &core,
+        Some(&writer),
+        repo,
+        PullSeed {
+            number: 10,
+            issue: 1,
+            state: "merged",
+            ..PullSeed::default()
+        },
+    )
+    .await;
+    let body = format!(
+        "{}\n### Decision, 2026-12-12 (founder; D1): Close it\nApproved.\n",
+        sample_body()
+    );
+    let edit = |issue, issue_type: Option<&str>, milestone: Option<&str>| IssueWriteOp::Edit {
+        issue,
+        body: None,
+        expect_revision: None,
+        incident: None,
+        add_label: None,
+        remove_label: None,
+        set_labels: vec![],
+        issue_type: issue_type.map(Into::into),
+        milestone: milestone.map(Into::into),
+        add_blocked_by: None,
+        remove_blocked_by: None,
+        add_sub_issue: None,
+        parent: None,
+    };
+    let merged = IssueCloseMode::MergedPr { merged_pr: 10 };
+    let duplicate = IssueCloseMode::Duplicate {
+        duplicate_of: 9,
+        decision: "2026-12-12".into(),
+        basis: AuthorityBasis::Founder,
+    };
+    for (number, op) in [
+        (
+            1,
+            IssueWriteOp::Close {
+                issue: 1,
+                close_mode: merged,
+            },
+        ),
+        (
+            2,
+            IssueWriteOp::Close {
+                issue: 2,
+                close_mode: duplicate,
+            },
+        ),
+        (3, edit(3, Some("Bug"), None)),
+        (4, edit(4, None, Some("v2"))),
+    ] {
+        let labels: &[&str] = &["area: core", "priority: p1"];
+        seed_issue(
+            &core,
+            Some(&writer),
+            (repo, number),
+            ("Task", labels),
+            &body,
+        )
+        .await;
+        writer.state().issue_write_time = Some(format_rfc3339_utc(DECIDED_AT));
+        let (github, store) = (Arc::downgrade(&writer), core.store.clone());
+        writer.delay_answers(move |call| {
+            use RecordedCall::{GraphqlMutation, Rest};
+            if !matches!(call, Rest { .. } | GraphqlMutation { .. }) {
+                return None;
+            }
+            let github = github.upgrade().unwrap();
+            let mut state = github.state();
+            let issue = state.issues.get_mut(&format!("I_acme/app#{number}"));
+            let node = &mut issue.unwrap().node;
+            node["state"] = json!("OPEN");
+            node["issueType"] = json!({ "name": "Task" });
+            node["milestone"] = json!({ "title": "v1" });
+            let store = store.clone();
+            Some(Box::pin(async move {
+                let mut from_webhook = store.get_issue(repo, number).await.unwrap().unwrap();
+                from_webhook.updated_at = DECIDED_AT;
+                store
+                    .store_issue_versions(vec![from_webhook])
+                    .await
+                    .unwrap();
+            }))
+        });
+        let written = handle_issue_write(
+            &core,
+            IssueWriteParams {
+                repo: repo.into(),
+                dry_run: false,
+                op,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.action, IssueWriteAction::Failed, "{written:?}");
+        assert_eq!(written.reasons.len(), 1, "{written:?}");
+        writer.assert_stored(&core.store, repo, number).await;
+        writer.clear_faults();
+    }
+}
+
+#[tokio::test]
+async fn a_new_issue_keeps_the_version_a_webhook_brought_first() {
+    let dir = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(50));
+    let core = make_core(&dir, TestClock::arc(1_800_000_000), Some(writer.clone()));
+    seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+    writer.state().issue_write_time = Some(format_rfc3339_utc(DECIDED_AT));
+    let from_webhook = IssueRecord {
+        repo: "acme/app".into(),
+        number: 50,
+        state: "open".into(),
+        title: "New Task".into(),
+        body: sample_body(),
+        labels: vec!["area: core".into()],
+        milestone: Some("v1".into()),
+        issue_type: Some("Task".into()),
+        foreman_block_json: None,
+        updated_at: DECIDED_AT,
+    };
+    let (store, webhook) = (core.store.clone(), from_webhook.clone());
+    writer.delay_answers(move |call| {
+        let (store, webhook) = (store.clone(), webhook.clone());
+        matches!(call, RecordedCall::Rest { .. }).then(|| -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                store.store_issue_versions(vec![webhook]).await.unwrap();
+            })
+        })
+    });
+    let created = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Create {
+                basis: FilingBasis::Blocking,
+                title: "New Task".into(),
+                issue_type: "Task".into(),
+                labels: vec!["area: core".into(), "priority: p1".into()],
+                milestone: Some("v1".into()),
+                linkage: IssueLinkage::None,
+                parent: None,
+                body: sample_body(),
+                incident: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.issue, Some(50), "{created:?}");
+    assert_eq!(created.action, IssueWriteAction::Created);
+    let stored = core.store.get_issue("acme/app", 50).await.unwrap();
+    assert_eq!(stored, Some(from_webhook));
 }
 
 #[tokio::test]
@@ -1752,6 +2320,60 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             .iter()
             .any(|d| d.blocks_product && d.trusted)
     );
+    let design = d_file.design_issues[0].number;
+    writer.assert_stored(&core.store, "acme/app", design).await;
+
+    let filed = core.store.get_issue("acme/app", design).await.unwrap();
+    let body = filed.unwrap().body;
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", design),
+        ("Feature", &["area: ui", "spec: draft"]),
+        &body,
+    )
+    .await;
+    let adopt = || DesignParams {
+        repo: "acme/app".into(),
+        product: 14,
+        mode: DesignMode::Adopt {
+            adopt_issue: design,
+            basis: AuthorityBasis::Founder,
+        },
+        dry_run: false,
+    };
+    core.store
+        .delete_issue_relation("acme/app", 14, design, IssueRelationKind::BlockedBy)
+        .await
+        .unwrap();
+    for (method, suffix) in [
+        (WriteMethod::Post, "/labels"),
+        (WriteMethod::Delete, "/labels/spec%3A%20draft"),
+    ] {
+        writer.clear();
+        writer.override_response(Arc::new(move |_, _, call| {
+            is_write(call, method, suffix).then(|| Ok(json!([])))
+        }));
+        let refused = handle_design(&core, adopt()).await;
+        assert!(refused.is_err(), "{suffix}: {refused:?}");
+        let linked = writer.calls().iter().any(|call| {
+            matches!(call, RecordedCall::GraphqlMutation { query, .. }
+                if query.contains("addBlockedBy"))
+        });
+        assert!(!linked, "{suffix}");
+        writer.clear_faults();
+        seed_issue(
+            &core,
+            Some(&writer),
+            ("acme/app", design),
+            ("Feature", &["area: ui", "spec: draft"]),
+            &body,
+        )
+        .await;
+    }
+    let adopted = handle_design(&core, adopt()).await.unwrap();
+    assert_eq!(adopted.action, DesignAction::Adopted, "{adopted:?}");
+    writer.assert_stored(&core.store, "acme/app", design).await;
 
     let intake_denied = handle_issue_intake(
         &core,
@@ -1881,14 +2503,21 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
 
     let live_rev = sha256_hex(newer_body.as_bytes());
     writer.override_response(Arc::new(|state, _, call| {
-        if matches!(call, RecordedCall::Rest { method: WriteMethod::Patch, path, body: Some(body) }
-            if path == "/repos/acme/app/issues/1" && body["body"].is_string())
-        {
-            state.issues.get_mut("I_acme/app#1").unwrap().node["body"] =
-                json!("overwritten externally");
-            return Some(Ok(json!({ "number": 1 })));
-        }
-        None
+        let RecordedCall::Rest {
+            method: WriteMethod::Patch,
+            path,
+            body: Some(body),
+        } = call
+        else {
+            return None;
+        };
+        assert_eq!(path, "/repos/acme/app/issues/1");
+        let issue = state.issues.get_mut("I_acme/app#1").unwrap();
+        issue.node["updatedAt"] = json!(format_rfc3339_utc(1_800_000_010));
+        issue.node["body"] = body["body"].clone();
+        let reply = issue.rest();
+        issue.node["body"] = json!("overwritten externally");
+        Some(Ok(reply))
     }));
     let concurrent = handle_decide(
         &core,
@@ -1907,6 +2536,10 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
     .await
     .unwrap();
     assert_eq!(concurrent.status, DecideStatus::Failed);
+    assert!(
+        concurrent.reasons[0].starts_with("concurrent-edit"),
+        "{concurrent:?}"
+    );
     assert_eq!(concurrent.steps.body, DecideBodyStep::Failed);
     assert!(!writer.calls().iter().any(|c| matches!(
         c,

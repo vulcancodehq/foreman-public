@@ -12,7 +12,7 @@ use foreman_store::IssueRecord;
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, NewIssue};
+use crate::github_gateway::{CreatedIssue, GitHubGateway, NewIssue, store_created_issue};
 use crate::tracker_body::{is_incident_repair, parse_incident_markers, plan_hold_body};
 
 use super::{
@@ -273,7 +273,11 @@ async fn write_issue(
     } else {
         None
     };
-    let (number, url) = github
+    let CreatedIssue {
+        number,
+        url,
+        updated_at,
+    } = github
         .create_issue(NewIssue {
             title: &draft.title,
             body: &draft.body,
@@ -285,8 +289,9 @@ async fn write_issue(
     res.issue = Some(number);
     res.url = Some(url);
     if registered {
-        core.store
-            .upsert_issue(IssueRecord {
+        store_created_issue(
+            core,
+            IssueRecord {
                 repo: repo.clone(),
                 number,
                 state: "open".to_owned(),
@@ -296,9 +301,10 @@ async fn write_issue(
                 labels: draft.labels,
                 milestone: draft.milestone,
                 issue_type: draft.issue_type,
-                updated_at: core.clock.now_unix(),
-            })
-            .await?;
+                updated_at,
+            },
+        )
+        .await?;
     }
 
     let links = CreatedIssueLinks {

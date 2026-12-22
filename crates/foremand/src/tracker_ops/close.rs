@@ -14,7 +14,9 @@ use super::{
 };
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, LiveIssue, LiveSubIssue, plan_remove_label_op};
+use crate::github_gateway::{
+    GitHubGateway, LiveIssue, LiveSubIssue, github_step, plan_remove_label_op, store_issue,
+};
 use crate::tracker_body::{branch_issue, recorded_decision_for_date, remaining_questions};
 
 const DELEGATED_CLOSE_GATES: [&str; 4] = [
@@ -32,7 +34,7 @@ pub(super) async fn handle_issue_close(
     mode: IssueCloseMode,
 ) -> ForemandResult<IssueWriteResult> {
     require_pos(issue, "issue number")?;
-    let (mut rec, live) = load_issue_for_write(core, repo, issue, dry_run).await?;
+    let (rec, live) = load_issue_for_write(core, repo, issue, dry_run).await?;
     let mut res = new_iw_result(repo, dry_run, Some(issue));
     if let Some((basis, action)) = close_authority(&mode)? {
         match authorize_basis(core, repo, basis, Some(action), Some(issue)).await? {
@@ -76,14 +78,20 @@ pub(super) async fn handle_issue_close(
                 )
                 .await
         };
-        if let Err(err) = result {
+        let stored = match result {
+            Ok(closed) => store_issue(core, closed).await,
+            Err(err) => Err(err),
+        };
+        let failure = match github_step(stored)? {
+            Ok(current) if is_closed(&current.state) => None,
+            Ok(_) => Some(format!("issue #{issue} was reopened while it was closed")),
+            Err(err) => Some(err.to_string()),
+        };
+        if let Some(failure) = failure {
             res.action = IssueWriteAction::Failed;
-            res.reasons.push(err.to_string());
+            res.reasons.push(failure);
             return Ok(res);
         }
-        rec.state = "closed".to_owned();
-        rec.updated_at = core.clock.now_unix();
-        core.store.upsert_issue(rec).await?;
     }
     res.action = IssueWriteAction::Closed;
     Ok(res)
@@ -429,7 +437,13 @@ pub(super) async fn handle_issue_reclassify(
         let add = ["spec: draft".to_owned()];
         let writes: Vec<_> = remove
             .iter()
-            .map(|l| LabelWrite::Remove(l))
+            .map(|label| {
+                if label.eq_ignore_ascii_case("needs: human") {
+                    LabelWrite::RemoveGate(label)
+                } else {
+                    LabelWrite::Remove(label)
+                }
+            })
             .chain([LabelWrite::Add(&add)])
             .collect();
         if let Err(reason) = tx.sync_labels(&mut rec, &writes).await? {

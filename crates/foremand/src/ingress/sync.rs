@@ -10,6 +10,7 @@ use tracing::warn;
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::store_issue;
 use crate::sidecar::{MAX_MAIN_HEALTH_COMMITS, main_commits_to_stored};
 use crate::snapshot_builder::RelationCompleteness;
 
@@ -236,7 +237,6 @@ impl DeltaSyncer {
                 etag: repo.etag_issues.clone(),
             });
         };
-        let now = core.clock.now_unix();
         let records: Vec<_> = items
             .into_iter()
             .map(|issue| IssueRecord {
@@ -249,16 +249,12 @@ impl DeltaSyncer {
                 milestone: issue.milestone,
                 issue_type: issue.issue_type,
                 foreman_block_json: None,
-                updated_at: if issue.updated_at > 0 {
-                    issue.updated_at
-                } else {
-                    now
-                },
+                updated_at: issue.updated_at,
             })
             .collect();
         let upserted = records.len();
-        if !records.is_empty() {
-            core.store.upsert_issues(records).await?;
+        for undecided in core.store.store_issue_versions(records).await? {
+            store_issue(core, undecided).await?;
         }
         Ok(SyncIssuesOutcome {
             not_modified: false,

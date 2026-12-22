@@ -12,7 +12,10 @@ use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 
 pub use client::{GitHubTrackerWriteClient, TrackerWriteClient, WriteMethod};
-pub(crate) use issues::{LiveIssue, LiveSubIssue, NewIssue, plan_remove_label_op};
+pub(crate) use issues::{
+    CreatedIssue, LiveIssue, LiveSubIssue, NewIssue, StoredIssue, body_conflict, github_step,
+    plan_remove_label_op, store_created_issue, store_issue, store_issue_version,
+};
 pub(crate) use projects::{ProjectItem, is_label_already_exists};
 pub(crate) use pulls::{ChangedFile, CheckRun, Disarm, DisarmState, LivePull, PullWrite};
 
@@ -257,6 +260,7 @@ mod tests {
 
     use foreman_contract::config::MergeMethod;
     use foreman_github::{GitHubClient, GitHubError, GovernorConfig};
+    use foreman_store::IssueRecord;
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -439,6 +443,199 @@ mod tests {
                 });
                 assert_eq!(result.ok(), expected, "{change} {updated_at:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_changes_need_a_valid_update_time_to_count_as_confirmed() {
+        let server = MockServer::start().await;
+        let writer = tracker(&server);
+        let gateway = GitHubGateway::new(&writer, "Acme/App");
+        for (updated_at, expected) in [
+            (json!("2026-12-22T10:00:00Z"), Some(1_797_933_600)),
+            (json!("1970-01-01T00:00:00Z"), None),
+            (Value::Null, None),
+            (json!("just now"), None),
+        ] {
+            let reply = json!({
+                "number": 7, "state": "closed", "title": "Title", "body": null,
+                "labels": [{ "name": "area: core" }], "milestone": { "title": "v1" },
+                "type": { "name": "Task" }, "updated_at": updated_at
+            });
+            let node = json!({
+                "id": "I_7", "number": 7, "repository": { "nameWithOwner": REPO },
+                "state": "CLOSED", "title": "Title", "body": "",
+                "labels": { "nodes": [{ "name": "area: core" }] }, "milestone": { "title": "v1" },
+                "issueType": { "name": "Task" }, "updatedAt": updated_at
+            });
+            let _mutation = Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                    "repository": { "issue": node }, "closeIssue": { "issue": node }
+                } })))
+                .mount_as_scoped(&server)
+                .await;
+            let _rest = Mock::given(method("PATCH"))
+                .and(path("/repos/acme/app/issues/7"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+                .mount_as_scoped(&server)
+                .await;
+            let _create = Mock::given(method("POST"))
+                .and(path("/repos/acme/app/issues"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(&reply))
+                .mount_as_scoped(&server)
+                .await;
+            let expected_issue = expected.map(|updated_at| IssueRecord {
+                repo: REPO.into(),
+                number: 7,
+                state: "closed".into(),
+                title: "Title".into(),
+                body: String::new(),
+                labels: vec!["area: core".into()],
+                milestone: Some("v1".into()),
+                issue_type: Some("Task".into()),
+                foreman_block_json: None,
+                updated_at,
+            });
+            for (change, result) in [
+                (
+                    "edit",
+                    gateway.patch_issue(7, json!({ "type": "Task" })).await,
+                ),
+                ("close", gateway.close_duplicate(7, 8).await),
+                ("read", gateway.current_issue(7).await),
+            ] {
+                assert_eq!(result.ok(), expected_issue, "{change} {updated_at}");
+            }
+            let created = gateway
+                .create_issue(NewIssue {
+                    title: "Title",
+                    body: "",
+                    labels: &[],
+                    issue_type: None,
+                    milestone: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                (created.number, created.updated_at),
+                (7, expected.unwrap_or_default()),
+                "create {updated_at}"
+            );
+        }
+    }
+
+    fn issue_node(updated_at: &str) -> Value {
+        json!({
+            "id": "I_7", "number": 7, "repository": { "nameWithOwner": REPO }, "state": "CLOSED",
+            "title": "Live title", "body": "Live body", "labels": { "nodes": [] },
+            "milestone": null, "issueType": null, "updatedAt": updated_at
+        })
+    }
+
+    fn without(object: &Value, field: &str) -> Value {
+        let mut object = object.clone();
+        assert!(object.as_object_mut().unwrap().remove(field).is_some());
+        object
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_duplicate_close_reply_is_unconfirmed() {
+        let server = MockServer::start().await;
+        let writer = tracker(&server);
+        let gateway = GitHubGateway::new(&writer, REPO);
+        let node = issue_node("2026-12-22T10:00:00Z");
+        for field in ["state", "title", "body", "labels", "milestone", "issueType"] {
+            let _mutation = Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                    "repository": { "issue": { "id": "I_7" } },
+                    "closeIssue": { "issue": without(&node, field) }
+                } })))
+                .mount_as_scoped(&server)
+                .await;
+            assert!(gateway.close_duplicate(7, 8).await.is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_reply_without_an_optional_field_needs_a_read_that_confirms_it() {
+        let server = MockServer::start().await;
+        let writer = tracker(&server);
+        let gateway = GitHubGateway::new(&writer, REPO);
+        let reply = json!({
+            "state": "closed", "title": "Title", "body": null, "labels": [], "milestone": null,
+            "type": null, "updated_at": "2026-12-22T10:00:00Z"
+        });
+        let same_time = issue_node("2026-12-22T10:00:00Z");
+        let newer = issue_node("2026-12-22T10:00:01Z");
+        let older = issue_node("2026-12-22T09:59:59Z");
+        let mut elsewhere = newer.clone();
+        elsewhere["repository"]["nameWithOwner"] = json!("acme/other");
+        let mut cases = vec![(reply.clone(), Value::Null, Some("Title"))];
+        for field in ["type", "body", "milestone"] {
+            let partial = without(&reply, field);
+            cases.extend([
+                (partial.clone(), same_time.clone(), Some("Live title")),
+                (partial.clone(), newer.clone(), Some("Live title")),
+                (partial.clone(), older.clone(), None),
+                (partial.clone(), without(&newer, "body"), None),
+                (partial.clone(), elsewhere.clone(), None),
+                (partial.clone(), Value::Null, None),
+                (without(&partial, "updated_at"), newer.clone(), None),
+            ]);
+        }
+        for field in ["state", "title", "labels"] {
+            cases.push((without(&reply, field), newer.clone(), None));
+        }
+        for (reply, live, title) in cases {
+            let case = format!("reply {reply}, live {live}");
+            let _live = Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": { "repository": { "issue": live } }
+                })))
+                .mount_as_scoped(&server)
+                .await;
+            let _patch = Mock::given(method("PATCH"))
+                .and(path("/repos/acme/app/issues/7"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+                .mount_as_scoped(&server)
+                .await;
+            let edited = gateway.patch_issue(7, json!({ "type": "Task" })).await;
+            let edited = edited.ok().map(|issue| issue.title);
+            assert_eq!(edited.as_deref(), title, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_another_issue_counts_as_missing() {
+        let server = MockServer::start().await;
+        let writer = tracker(&server);
+        let gateway = GitHubGateway::new(&writer, REPO);
+        for (number, repo, found) in [
+            (7, "Acme/App", true),
+            (7, "acme/other", false),
+            (99, REPO, false),
+        ] {
+            let issue = json!({
+                "number": number, "repository": { "nameWithOwner": repo }, "state": "OPEN",
+                "title": "Title", "body": "", "labels": { "nodes": [null] },
+                "issueType": null, "milestone": null
+            });
+            let _answer = Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": { "repository": { "issue": issue } }
+                })))
+                .mount_as_scoped(&server)
+                .await;
+            let live = gateway.live_issue(7).await;
+            assert_eq!(live.is_ok(), found, "{repo}#{number}");
+            assert!(
+                found || matches!(live, Err(ForemandError::NotFound { .. })),
+                "{repo}#{number}"
+            );
         }
     }
 

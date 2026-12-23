@@ -1020,15 +1020,13 @@ mod tests {
             let actual = fs::metadata(&mode_file).unwrap().mode() & 0o7777;
             #[cfg(target_os = "macos")]
             if (mode & 0o6000) != 0 && actual == (mode & !0o6000) {
-                let probe = Command::new("/usr/bin/sandbox-exec")
-                    .env_clear()
-                    .args([
-                        "-p",
-                        "(version 1)(allow default)(deny file-write* (literal \"/\"))",
-                        "/usr/bin/true",
-                    ])
-                    .output()
-                    .unwrap();
+                let mut cmd = Command::new("/usr/bin/sandbox-exec");
+                cmd.env_clear().args([
+                    "-p",
+                    "(version 1)(allow default)(deny file-write* (literal \"/\"))",
+                    "/usr/bin/true",
+                ]);
+                let probe = crate::test_spawn_guard::command_output(&mut cmd).unwrap();
                 if !probe.status.success()
                     && probe.stderr == b"sandbox-exec: sandbox_apply: Operation not permitted\n"
                 {

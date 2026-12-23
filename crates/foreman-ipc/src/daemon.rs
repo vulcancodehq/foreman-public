@@ -469,10 +469,10 @@ mod tests {
         refused(base.join("alias/qa-lane.sock"));
         #[cfg(target_os = "macos")]
         {
-            let status = std::process::Command::new("/bin/chmod")
-                .args(["+a", "everyone allow add_file,delete_child"])
-                .arg(&dir)
-                .status();
+            let mut cmd = std::process::Command::new("/bin/chmod");
+            cmd.args(["+a", "everyone allow add_file,delete_child"])
+                .arg(&dir);
+            let status = crate::test_spawn_guard::command_status(&mut cmd);
             assert!(status.unwrap().success());
             refused(sockets[0].clone());
         }

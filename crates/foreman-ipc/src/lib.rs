@@ -72,3 +72,42 @@ pub use sync_client::{
     SyncRpcConfig, SyncUnixRpcClient, read_frame_sync, read_json_frame_sync, write_frame_sync,
     write_json_frame_sync,
 };
+
+#[cfg(test)]
+pub(crate) mod test_spawn_guard {
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+
+    // macOS lacks SOCK_CLOEXEC, so socket creation and FD_CLOEXEC are two syscalls.
+    // Serialize test socket creation against child process spawns so no child inherits
+    // a listening Unix socket FD across drop().
+    static LOCK: RwLock<()> = RwLock::new(());
+
+    pub(crate) fn socket_bind() -> RwLockReadGuard<'static, ()> {
+        LOCK.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn command_status(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = {
+            let _guard = LOCK.write().unwrap_or_else(PoisonError::into_inner);
+            command.spawn()?
+        };
+        child.wait()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn command_output(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Output> {
+        let child = {
+            let _guard = LOCK.write().unwrap_or_else(PoisonError::into_inner);
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?
+        };
+        child.wait_with_output()
+    }
+}

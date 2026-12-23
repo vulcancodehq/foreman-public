@@ -15,7 +15,9 @@ fn trusted_directory_chains_refuse_acls_that_let_others_write() {
     let parent = tmp.path().canonicalize().unwrap().join("parent");
     let child = parent.join("child");
     let chmod = |args: &[&str]| {
-        let status = Command::new("/bin/chmod").args(args).arg(&parent).status();
+        let mut cmd = Command::new("/bin/chmod");
+        cmd.args(args).arg(&parent);
+        let status = crate::test_spawn_guard::command_status(&mut cmd);
         assert!(status.unwrap().success(), "{args:?}");
     };
     let owner = User::from_uid(geteuid()).unwrap().unwrap().name;

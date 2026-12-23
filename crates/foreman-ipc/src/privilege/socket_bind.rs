@@ -284,6 +284,8 @@ pub(crate) fn unix_stream_socket(nonblocking: bool) -> nix::Result<OwnedFd> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(test)]
+        let _spawn_guard = crate::test_spawn_guard::socket_bind();
         let fd = socket(
             AddressFamily::Unix,
             SockType::Stream,

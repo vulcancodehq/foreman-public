@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.320.0 — 2026-12-23
+
+### fix(sync): bound catch-up staleness and recover unfinished work
+
+#### What changed
+
+- A repository gets a full catch-up sync at least every 10 minutes, however many webhooks arrive. Syncs now run at `warn` host pressure and pause only at `critical`.
+- A webhook delivery or sync that fails, is interrupted, or cannot read a PR's files or checks makes `foremand` sync the repository again after 15 seconds, then on a backoff of up to 5 minutes.
+- That recovery, and the first sync after a restart, also settle the lanes of merged PRs and recheck open PRs for conflicts, even when GitHub reports no change.
+- A push to the default branch applies a changed `.github/foreman.yml` at once. If the file was deleted, the old configuration stops applying.
+- Up to four repositories sync at once, and a slow one no longer holds up the others, including at startup.
+- Each sync logs what it found that no webhook had reported, by kind.
+
+#### Why
+
+Any webhook postponed the sweep, so a busy repository could go without a full sync indefinitely. Any elevated host pressure stopped sweeps completely. A delivery that failed after storing its row was never finished, because later syncs saw no change.
+
+#### Decisions
+
+- The 10-minute limit takes effect at 585 seconds, because waiting for one more 15-second tick could pass it.
+- A failure that arrives during a sync is not settled by that sync.
+- A `404` for `.github/foreman.yml` removes only a configuration that was read from GitHub, and only once the default branch is known to exist. Any other failed read keeps it.
+- If the default branch moves while conflict checks run, their results are dropped and the repository owes a recovery.
+- A repository without a mirror owes no recovery for the conflict checks it cannot run. A commit missing from an existing mirror does.
+- Conflict checks use the stored base branch of a PR that the daemon has not seen since it started, so a restart does not check a PR for another branch against the default branch.
+- A PR file list with an incomplete entry, and a commit-status read that GitHub denies, count as failed reads. A denied status read used to be skipped, so a sync now fails until the App has the `statuses` read permission that `docs/setup.md` asks for. A file list that reaches GitHub's 3,000-file limit is not a failure, because reading it again cannot complete it.
+
+### feat(supervision): update repository state at once after lane and founder changes
+
+#### What changed
+
+foremand now works out what is ready, what can be refined and which PRs need attention again as soon as one of these happens:
+
+- a lane starts, parks, resumes or exits
+- a launch or a resume fails and is rolled back
+- `verify`, or a `tracker.*`, `refine.*` or `measure.*` command that writes, ends, even if it failed part-way
+
+A dry run or a read-only command does not trigger this. The webhooks GitHub sends for the same changes add no second event.
+
+After `authority grant`, `update`, `revoke`, `role set` or `role clear`, foremand runs Visual QA again for every open PR the grant or role covers. For an organization role, that is every registered repository of the organization.
+
+foremand also checks authority again right before each step that relies on it: writing a delegated Visual QA classification, asking for the check that passes on it, switching auto-merge on, and merging a PR that is already clean. A grant that was revoked or has expired in the meantime does none of these. If it ends after the classification was written, foremand withdraws the classification first, so that it does not stand even if Visual QA cannot be reached, and the check does not pass.
+
+#### Why
+
+When a lane exited, nothing worked out what had become ready, so that waited for the next webhook or the catch-up sync. Founder commands waited in the same way when GitHub's webhook was lost. A PR could also be armed on a revoked grant until Visual QA next looked at it.
+
+#### Decisions
+
+- The wake is raised where a lane event is stored, not from the event broadcast. The broadcast drops messages when a receiver falls behind, and it also carries the events this work produces.
+- A rolled-back resume stores no event, so it raises its own wake.
+- A grant or role cannot move to another repository or organization, so its scope after a change also covers what it covered before.
+- Before arming, foremand asks whether some grant or role covers the PR now, not whether it is the one named in the published check. Otherwise any unrelated authority change would block PRs covered by a role.
+- If GitHub's file comparison cannot be read before arming, the PR is not armed. Before, that failed read skipped the acceptance check.
+- A command that will change an issue now first stores the version it reads from GitHub, in one step with the blockers and sub-issues that came with it. Otherwise an issue that got `needs: human` or a blocker on GitHub could be announced as ready because of an older or missing stored copy. A version that is not stored leaves none of its blockers or sub-issues behind.
+- If foremand's copy is newer, or differs with the same time, the command reads GitHub again, up to three reads in all. If GitHub still returns an older version, the command ends with `conflict` and changes nothing on GitHub for that issue. Otherwise it could be checked against an old body and overwrite a newer one.
+- A body, type or label change that GitHub confirmed is now stored even if the command then fails, for example because the issue could not be read back. This covers `tracker.*` and `refine.apply`. A label change is only added to the copy foremand held before it, and never over a newer one.
+- A PR that loses its authority while it is being armed is not retried. A new grant runs Visual QA again, and that can arm it.
+- When `rearm` merges a PR that is already clean, `pr_merged` still comes with the merge webhook, which carries the merge commit. Check runs published by `measure` commands also still arrive by webhook.
+
+### feat(upgrade): restart non-root sidecars over IPC and skip unchanged root helpers
+
+#### What changed
+
+- Each sidecar accepts a founder-only restart operation (`broker.restart`, `relay.restart`, `reviewer.restart`, `qa.restart` on `qa-founder.sock`, `diag.restart`). It acknowledges the request, drains and exits so that `launchd` starts the new binary.
+- On macOS, `foreman upgrade` restarts sidecars with unchanged plists over their sockets. It waits for a new process each time, and for a new broker `generation` before it replaces another sidecar's plist or restarts anything else. It uses `sudo launchctl` only for a sidecar that cannot restart itself.
+- `roles-helper` and `rundir-helper` print a digest of their covered sources for `--source-digest`. The upgrade replaces a helper only when that digest differs or the installed file fails a trust check. `scripts/check-rust-invariants.ts` fails when a digest is stale or a new helper source is untracked.
+- `foreman upgrade --dry-run` lists the steps that need `sudo` and why, in `sudo_prompts` with `--json`. `target_assets_inspected` is `false` when the target release's templates and helpers are only checked after download.
+
+#### Why
+
+Every release asked for several `sudo` passwords even when nothing privileged had changed. A prompt now means that a plist, a root helper or a protected directory really needs root.
+
+#### Decisions
+
+- The upgrade reads `restart_supported` from a ping before it asks for a restart. `foreman-relayd` up to 0.319.0 answers an unknown founder operation with `forbidden`, which must otherwise fail the upgrade.
+- If the broker is not ready or does not come back, the other sidecars keep their plists, and they and `foremand` keep running as they are.
+- A sidecar that `launchd` reloads must answer on its default socket before its step succeeds, also with a locally edited plist, unless that plist names another socket.
+- A plist kept because of a broker failure is not remembered. If its template changed in that release, the next run prints the commands that update it.
+- A release helper without a digest is compared byte for byte, so rolling back to 0.319.0 or earlier still works.
+- Sidecars get 75 seconds to come back, longer than the 55-second drain limit of `foreman-diagd`.
+
 ## 0.319.0 — 2026-12-23
 
 ### fix(visual-qa): retry external read failures and bound default-branch lookup

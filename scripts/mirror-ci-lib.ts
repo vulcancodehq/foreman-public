@@ -1,4 +1,7 @@
-import { spawnSync } from "node:child_process";
+import {
+  spawnSync,
+  type SpawnSyncOptionsWithStringEncoding,
+} from "node:child_process";
 import {
   closeSync,
   mkdtempSync,
@@ -21,6 +24,7 @@ type Command = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   stdoutFile?: string;
+  timeoutMs?: number | undefined;
 };
 
 type CommandResult = {
@@ -37,20 +41,31 @@ export interface MirrorRuntime {
   warn: (line: string) => void;
 }
 
-export const systemRuntime: MirrorRuntime = {
-  run: ({ file, args, cwd, env, stdoutFile }) => {
+type Spawn = (
+  file: string,
+  args: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+) => CommandResult;
+
+export const commandRunner =
+  (spawn: Spawn): MirrorRuntime["run"] =>
+  ({ file, args, cwd, env, stdoutFile, timeoutMs }) => {
     const output = stdoutFile ? openSync(stdoutFile, "wx", 0o600) : null;
     try {
-      return spawnSync(file, args, {
+      return spawn(file, args, {
         cwd,
         env,
+        timeout: timeoutMs,
         encoding: "utf8",
         stdio: ["ignore", output ?? "pipe", "pipe"],
       });
     } finally {
       if (output !== null) closeSync(output);
     }
-  },
+  };
+
+export const systemRuntime: MirrorRuntime = {
+  run: commandRunner(spawnSync),
   now: () => performance.now(),
   sleep,
   log: console.log,
@@ -256,12 +271,15 @@ export function pushTag(checkout: MirrorCheckout, tag: string): void {
   ]);
 }
 
-export function api(mirror: Mirror, path: string): Record<string, unknown> {
-  const json: unknown = JSON.parse(
-    gh(mirror, "api", `repos/${mirror.repo}/${path}`),
-  );
+export function api(
+  mirror: Mirror,
+  path: string,
+  timeoutMs?: number,
+): Record<string, unknown> {
+  const args = ["api", `repos/${mirror.repo}/${path}`];
+  const command = { ...ghCommand(mirror, args), timeoutMs };
 
-  return jsonRecord(json);
+  return jsonRecord(JSON.parse(execute(mirror, command).stdout));
 }
 
 export function downloadApi(

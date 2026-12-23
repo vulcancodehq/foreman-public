@@ -9,7 +9,11 @@ import {
   readGitHubIfPresent,
   writeGitHub,
 } from "./github-api.ts";
-import { matching, rows, type Fields } from "./json-fields.ts";
+import { expectFields, matching, rows, type Fields } from "./json-fields.ts";
+import {
+  parsePromotionRecord,
+  type PromotionRecord,
+} from "./promotion-record.ts";
 import {
   parseCandidatePublication,
   parseDraftIntent,
@@ -29,13 +33,33 @@ export interface TagState {
   candidate: CandidatePublicationRecord | null;
 }
 
+export interface RequestState {
+  candidate: CandidatePublicationRecord | null;
+  promotion: PromotionRecord | null;
+}
+
+type StateRecords = TagState & RequestState;
+
+interface StateKey {
+  tag: string;
+  requestId?: string;
+}
+
 export interface ReleaseStateStore {
   read: (tag: string) => TagState;
+  /** Reads a candidate with the receipt that already consumed `requestId`, if any. */
+  readRequest: (tag: string, requestId: string) => RequestState;
   /**
    * Commits both records for a tag at once. `next` runs again on the new head
    * after a concurrent update; returning the current state writes nothing.
    */
   update: (tag: string, next: (current: TagState) => TagState) => TagState;
+  /** Consumes `requestId` once, committing its receipt with the promoted candidate. */
+  recordPromotion: (
+    tag: string,
+    requestId: string,
+    receipt: (candidate: CandidatePublicationRecord) => PromotionRecord,
+  ) => void;
 }
 
 interface Head {
@@ -45,9 +69,10 @@ interface Head {
 
 const sha = (fields: Fields) => matching(fields, "sha", GIT_SHA_RE);
 
-const statePaths = (tag: string) => ({
+const statePaths = ({ tag, requestId }: StateKey) => ({
   draft: `drafts/${tag}.json`,
   candidate: `candidates/${tag}.json`,
+  ...(requestId ? { promotion: `promotions/${requestId}.json` } : {}),
 });
 
 function readHeadCommit(cmd: Command): string | null {
@@ -66,19 +91,24 @@ function readHead(cmd: Command): Head | null {
   };
 }
 
-function readState(cmd: Command, tag: string, head: Head | null): TagState {
-  if (!head) return { draft: null, candidate: null };
-  const paths = statePaths(tag);
+function readState(
+  cmd: Command,
+  key: StateKey,
+  head: Head | null,
+): StateRecords {
+  if (!head) return { draft: null, candidate: null, promotion: null };
+  const paths = statePaths(key);
+  const wanted = Object.values(paths).map((path) => JSON.stringify(path));
   const listing = readGitHub(
     cmd,
     `git/trees/${head.tree}?recursive=1`,
-    `{truncated, files: [.tree[] | select(.type == "blob" and (.path == ${JSON.stringify(paths.draft)} or .path == ${JSON.stringify(paths.candidate)})) | {path, sha}]}`,
+    `{truncated, files: [.tree[] | select(.type == "blob" and (.path | IN(${wanted.join(", ")}))) | {path, sha}]}`,
   );
   assert.equal(listing.truncated, false, "Release state listing is truncated");
   const files = rows(listing, "files");
 
   const read = <T extends { tag: string }>(
-    path: string,
+    path: string | undefined,
     parse: (value: unknown) => T,
   ): T | null => {
     const file = files.find((entry) => entry.path === path);
@@ -88,7 +118,7 @@ function readState(cmd: Command, tag: string, head: Head | null): TagState {
     const record = parse(
       JSON.parse(Buffer.from(blob.content, "base64").toString("utf8")),
     );
-    assert.equal(record.tag, tag, `${path} records another tag`);
+    assert.equal(record.tag, key.tag, `${path} records another tag`);
 
     return record;
   };
@@ -96,23 +126,24 @@ function readState(cmd: Command, tag: string, head: Head | null): TagState {
   return {
     draft: read(paths.draft, parseDraftIntent),
     candidate: read(paths.candidate, parseCandidatePublication),
+    promotion: read(paths.promotion, parsePromotionRecord),
   };
 }
 
 function changedEntries(
   cmd: Command,
-  tag: string,
-  [current, desired]: readonly [TagState, TagState],
+  key: StateKey,
+  [current, desired]: readonly [StateRecords, StateRecords],
 ): Fields[] {
-  const paths = statePaths(tag);
+  const paths = statePaths(key);
 
-  return (["draft", "candidate"] as const)
+  return (["draft", "candidate", "promotion"] as const)
     .filter((kind) => !isDeepStrictEqual(current[kind], desired[kind]))
     .map((kind) => {
       const record = desired[kind];
       const entry = { path: paths[kind], mode: "100644", type: "blob" };
       if (!record) return { ...entry, sha: null };
-      assert.equal(record.tag, tag, `${paths[kind]} records another tag`);
+      assert.equal(record.tag, key.tag, `${paths[kind]} records another tag`);
       const blob = writeGitHub(cmd, ["POST", "git/blobs"], {
         content: `${JSON.stringify(record, null, 2)}\n`,
         encoding: "utf-8",
@@ -169,38 +200,87 @@ function advanceRef(
   }
 }
 
+type NextState = (current: StateRecords) => StateRecords;
+
 function updateOnce(
   cmd: Command,
-  tag: string,
-  next: (current: TagState) => TagState,
-): TagState | null {
+  key: StateKey,
+  next: NextState,
+): StateRecords | null {
   const head = readHead(cmd);
-  const current = readState(cmd, tag, head);
-  const { draft, candidate } = next(current);
+  const current = readState(cmd, key, head);
+  const { draft, candidate, promotion } = next(current);
   const desired = {
     draft: draft && parseDraftIntent(draft),
     candidate: candidate && parseCandidatePublication(candidate),
+    promotion: promotion && parsePromotionRecord(promotion),
   };
-  const entries = changedEntries(cmd, tag, [current, desired]);
+  const entries = changedEntries(cmd, key, [current, desired]);
   const status = (draft ?? candidate)?.status ?? "cleared";
-  const moved =
-    !entries.length || commitEntries(cmd, head, [`${tag}: ${status}`, entries]);
+  const message = `${key.tag}: ${status}`;
+  const moved = !entries.length || commitEntries(cmd, head, [message, entries]);
 
   return moved ? desired : null;
 }
 
+function commitState(
+  cmd: Command,
+  key: StateKey,
+  next: NextState,
+): StateRecords {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const state = updateOnce(cmd, key, next);
+    if (state) return state;
+  }
+  throw new Error(
+    `Release state for ${key.tag} kept moving after ${MAX_ATTEMPTS} attempts`,
+  );
+}
+
+const tagState = ({ draft, candidate }: TagState): TagState => ({
+  draft,
+  candidate,
+});
+
 /** Private release records under a ref outside branches and tags. */
 export function releaseStateStore(cmd: Command): ReleaseStateStore {
   return {
-    read: (tag) => readState(cmd, tag, readHead(cmd)),
-    update: (tag, next) => {
-      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const state = updateOnce(cmd, tag, next);
-        if (state) return state;
-      }
-      throw new Error(
-        `Release state for ${tag} kept moving after ${MAX_ATTEMPTS} attempts`,
-      );
+    read: (tag) => tagState(readState(cmd, { tag }, readHead(cmd))),
+    readRequest(tag, requestId) {
+      const key = { tag, requestId };
+      const { candidate, promotion } = readState(cmd, key, readHead(cmd));
+
+      return { candidate, promotion };
+    },
+    update: (tag, next) =>
+      tagState(
+        commitState(cmd, { tag }, (current) => ({
+          ...next(tagState(current)),
+          promotion: null,
+        })),
+      ),
+    recordPromotion(tag, requestId, receipt) {
+      const key = { tag, requestId };
+      commitState(cmd, key, ({ draft, candidate, promotion: used }) => {
+        assert.equal(used, null, `Request ${requestId} was already used`);
+        assert.ok(candidate, `${tag} has no candidate record`);
+        expectFields(`The candidate record of ${tag}`, candidate, {
+          status: "held_prerelease",
+          request_id: requestId,
+        });
+        const promotion = receipt(candidate);
+        assert.equal(
+          promotion.request_id,
+          requestId,
+          `The receipt of ${requestId} records another request`,
+        );
+
+        return {
+          draft,
+          candidate: { ...candidate, status: "promoted" },
+          promotion,
+        };
+      });
     },
   };
 }

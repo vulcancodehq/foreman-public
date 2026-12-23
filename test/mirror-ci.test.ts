@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { systemRuntime } from "../scripts/mirror-ci-lib.ts";
+import { api, commandRunner, systemRuntime } from "../scripts/mirror-ci-lib.ts";
 import { runMirrorCi } from "../scripts/mirror-ci.ts";
 import { verifyLocalMirror } from "./support/mirror-ci-git.ts";
 import {
@@ -369,6 +369,29 @@ test("the system runtime saves binary output unchanged", (t) => {
   });
   assert.equal(status, 0);
   assert.ok(readFileSync(stdoutFile).includes(bytes));
+});
+
+test("a command forwards its time limit and fails when it expires", () => {
+  const limits: unknown[] = [];
+  const expired = {
+    status: null,
+    signal: "SIGTERM",
+    stdout: "",
+    stderr: "",
+    error: new Error("spawnSync gh ETIMEDOUT"),
+  };
+
+  const run = commandRunner((_file, _args, { timeout }) => {
+    limits.push(timeout);
+
+    return expired;
+  });
+
+  const runtime = { ...systemRuntime, run };
+  const mirror = { repo, token, secrets: [token], env: {}, runtime };
+  for (const limit of [1234, undefined])
+    assert.throws(() => api(mirror, "actions/runs/1", limit), /unavailable/);
+  assert.deepEqual(limits, [1234, undefined]);
 });
 
 test("download-release refuses unexpected tag, run and artifact metadata before downloading", async (t) => {

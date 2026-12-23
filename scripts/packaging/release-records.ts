@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { isDeepStrictEqual } from "node:util";
 import { jsonRecord } from "../distribution/json.ts";
 import { GIT_SHA_RE } from "./github-api.ts";
 import {
@@ -13,15 +12,16 @@ import {
   oneOf,
   positiveInteger,
   rows,
+  strict,
   type Fields,
 } from "./json-fields.ts";
 
 const REPO_RE = /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/;
-const TAG_RE = /^v\d+\.\d+\.\d+$/;
+export const TAG_RE = /^v\d+\.\d+\.\d+$/;
 const WORKFLOW_RE = /^\.github\/workflows\/(?:ci|release-binaries)\.yml$/;
-const UUID_V4_RE =
+export const UUID_V4_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const ARTIFACT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+export const ARTIFACT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const MAIN_REF = "refs/heads/main";
 const RELEASE_EVENTS = ["push", "workflow_dispatch"] as const;
@@ -142,7 +142,7 @@ export interface CandidatePublicationRecord extends RecordHeader {
   request_id: string;
   published_at: string;
   expires_at: string;
-  status: "held_prerelease" | "bypassed_latest";
+  status: "held_prerelease" | "bypassed_latest" | "promoted";
   release_id: number;
   immutable: boolean;
   publisher: CandidatePublisher;
@@ -182,9 +182,10 @@ export function recordHeader(
   };
 }
 
-const sha = (fields: Fields, key: string) => matching(fields, key, GIT_SHA_RE);
+export const sha = (fields: Fields, key: string) =>
+  matching(fields, key, GIT_SHA_RE);
 
-function timestamp(fields: Fields, key: string): string {
+export function timestamp(fields: Fields, key: string): string {
   const value = matching(fields, key, ISO_TIME_RE);
   assert.equal(
     new Date(Date.parse(value) || 0).toISOString(),
@@ -210,17 +211,23 @@ function parseHeader(fields: Fields): RecordHeader {
   };
 }
 
-function parseAssets(
+export const parseAssetRows = (
   fields: Fields,
   key: string,
-  expected: readonly string[],
-): ReleaseAssetRecord[] {
-  const assets = rows(fields, key).map((asset) => ({
+): ReleaseAssetRecord[] =>
+  rows(fields, key).map((asset) => ({
     name: matching(asset, "name", /^[\w.-]+$/),
     id: positiveInteger(asset, "id"),
     size: positiveInteger(asset, "size"),
     sha256: matching(asset, "sha256", SHA256_RE),
   }));
+
+function parseAssets(
+  fields: Fields,
+  key: string,
+  expected: readonly string[],
+): ReleaseAssetRecord[] {
+  const assets = parseAssetRows(fields, key);
   assert.deepEqual(
     assets.map(({ name }) => name),
     [...expected].sort(),
@@ -230,15 +237,21 @@ function parseAssets(
   return assets;
 }
 
-function parsePublisher(fields: Fields): PublisherRun {
+export function parseWorkflowRun(
+  fields: Fields,
+  workflow: RegExp,
+): PublisherRun {
   return {
-    workflow: matching(fields, "workflow", WORKFLOW_RE),
+    workflow: matching(fields, "workflow", workflow),
     run_id: positiveInteger(fields, "run_id"),
     run_attempt: positiveInteger(fields, "run_attempt"),
     ref: oneOf(fields, "ref", [MAIN_REF]),
     sha: sha(fields, "sha"),
   };
 }
+
+const parsePublisher = (fields: Fields) =>
+  parseWorkflowRun(fields, WORKFLOW_RE);
 
 function parseCandidatePublisher(fields: Fields): CandidatePublisher {
   return {
@@ -247,25 +260,28 @@ function parseCandidatePublisher(fields: Fields): CandidatePublisher {
   };
 }
 
-/** Identifies a release workflow run on main by workflow path, not display name. */
-export function publisherFromEnv(env: NodeJS.ProcessEnv): CandidatePublisher {
+/** Identifies a workflow run on main by workflow path, not display name. */
+export function workflowRunFields(env: NodeJS.ProcessEnv): Fields {
   const { GITHUB_WORKFLOW_REF: workflowRef = "" } = env;
   const prefix = `${DEFAULT_REPO}/`;
   const suffix = `@${MAIN_REF}`;
   assert.ok(
     workflowRef.startsWith(prefix) && workflowRef.endsWith(suffix),
-    `Publication requires a ${DEFAULT_REPO} workflow on ${MAIN_REF}`,
+    `Expected a ${DEFAULT_REPO} workflow on ${MAIN_REF}`,
   );
 
-  return parseCandidatePublisher({
+  return {
     workflow: workflowRef.slice(prefix.length, -suffix.length),
     run_id: Number(env.GITHUB_RUN_ID),
     run_attempt: Number(env.GITHUB_RUN_ATTEMPT),
     ref: env.GITHUB_REF,
     sha: env.GITHUB_SHA,
     event: env.GITHUB_EVENT_NAME,
-  });
+  };
 }
+
+export const publisherFromEnv = (env: NodeJS.ProcessEnv): CandidatePublisher =>
+  parseCandidatePublisher(workflowRunFields(env));
 
 function parseDraftProgress(fields: Fields, version: string): DraftProgress {
   const status = oneOf(fields, "status", [
@@ -367,18 +383,6 @@ function parseBaseline(fields: Fields): BaselineTransition {
     : { mode, immutable: false, ...release };
 }
 
-function strict<T>(parse: (fields: Fields) => T): (value: unknown) => T {
-  return (value) => {
-    const record = parse(jsonRecord(value));
-    assert.ok(
-      isDeepStrictEqual(value, record),
-      "Release record has unexpected fields or values",
-    );
-
-    return record;
-  };
-}
-
 export const parseBuildProvenance = strict(parseProvenanceFields);
 
 export const parseDraftIntent = strict<DraftIntentRecord>((fields) => {
@@ -404,7 +408,11 @@ export const parseCandidatePublication = strict<CandidatePublicationRecord>(
       request_id: matching(fields, "request_id", UUID_V4_RE),
       published_at: timestamp(fields, "published_at"),
       expires_at: timestamp(fields, "expires_at"),
-      status: oneOf(fields, "status", ["held_prerelease", "bypassed_latest"]),
+      status: oneOf(fields, "status", [
+        "held_prerelease",
+        "bypassed_latest",
+        "promoted",
+      ]),
       release_id: positiveInteger(fields, "release_id"),
       immutable: oneOf(fields, "immutable", [true, false]),
       publisher: parseCandidatePublisher(jsonRecord(fields.publisher)),

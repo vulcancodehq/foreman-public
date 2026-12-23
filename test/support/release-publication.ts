@@ -139,6 +139,7 @@ function stageDraft(
 function cachedGit(host: Host, outputs: Map<string, string>): Command {
   return (file, args, cwd) => {
     if (file !== "git") return host.command(file, args, cwd);
+    if (args.includes("HEAD")) return run(file, args, cwd);
     const call = args.slice(args[0] === "-c" ? 2 : 0).join(" ");
     const output = outputs.get(call) ?? run(file, args, cwd);
     outputs.set(call, output);
@@ -196,6 +197,7 @@ export async function publicationLab() {
     const dir = mkdtempSync(join(f.directory, "native-"));
     const draft = stageDraft(host, dir, identity);
     const clock = { hour: 10 };
+    const cmd = cachedGit(host, gitOutputs);
     let requests = 0;
 
     const publish = (overrides: Partial<PublicationOptions> = {}) => {
@@ -207,7 +209,7 @@ export async function publicationLab() {
         publisher: candidatePublisher,
         promotionGate: undefined,
         cwd: f.source,
-        cmd: cachedGit(host, gitOutputs),
+        cmd,
         store: releaseStateStore(host.command),
         now: () => at(clock.hour),
         uuid: () => requestIds[requests++] ?? "",
@@ -217,6 +219,7 @@ export async function publicationLab() {
 
     return {
       host,
+      cmd,
       dir,
       draft,
       clock,

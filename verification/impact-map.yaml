@@ -124,6 +124,8 @@ paths:
     suites: [upgrade-doctor]
   - exact: .github/workflows/release-binaries.yml
     suites: [upgrade-doctor]
+  - exact: .github/workflows/promote-release.yml
+    suites: [upgrade-doctor]
   - exact: rust-toolchain.toml
     suites: [upgrade-doctor]
   - prefix: packages/pair/

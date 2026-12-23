@@ -3,6 +3,11 @@ import { posix } from "node:path";
 const formalVerificationTest = "test/formal-verification.test.ts";
 const impactMapTest = "test/impact-map.test.ts";
 const mirrorCiTest = "test/mirror-ci.test.ts";
+const promotionTests = [
+  "test/promote-release.test.ts",
+  "test/promotion-workflow.test.ts",
+  "test/release.test.ts",
+];
 const noticesTests = [
   "test/third-party-notices.test.ts",
   "test/notices-inventory.test.ts",
@@ -74,7 +79,10 @@ const inventoryTests = [
   { prefix: "README.md", tests: ["test/docs.test.ts"] },
   { prefix: "AGENTS.md", tests: ["test/docs.test.ts"] },
   { prefix: "verification/", tests: [formalVerificationTest, impactMapTest] },
-  { exact: "scripts/triage-impact.ts", tests: [impactMapTest] },
+  {
+    exact: "scripts/triage-impact.ts",
+    tests: [impactMapTest, "test/promote-release.test.ts"],
+  },
   { exact: "scripts/impact-map.ts", tests: [impactMapTest] },
   { exact: "Cargo.toml", tests: [impactMapTest] },
   { exact: "Cargo.lock", tests: noticesTests },
@@ -147,9 +155,17 @@ const inventoryTests = [
   ...["release-", "publish-release.ts", "github-", "artifact-zip.ts"].map(
     (name) => ({
       prefix: `scripts/packaging/${name}`,
-      tests: ["test/release.test.ts", mirrorCiTest],
+      tests: [...promotionTests, mirrorCiTest],
     }),
   ),
+  ...["promot", "sandbox-evidence.ts"].map((name) => ({
+    prefix: `scripts/packaging/${name}`,
+    tests: promotionTests,
+  })),
+  {
+    exact: ".github/workflows/promote-release.yml",
+    tests: promotionTests,
+  },
   {
     prefix: "packaging/",
     tests: ["test/native-packaging.test.ts", ...noticesTests],

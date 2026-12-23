@@ -77,6 +77,7 @@ export interface HostFaults {
   downloaded?: (directory: string) => void;
   editing?: () => void;
   edited?: (release: HostRelease) => void;
+  patched?: (release: HostRelease) => void;
   beforeWrite?: (endpoint: string) => void;
 }
 
@@ -178,6 +179,20 @@ function project(json: string, filter: string): string {
   }
 }
 
+const releasePatcher =
+  (catalog: Catalog, faults: HostFaults, log: string[]) =>
+  (id: number, body: Record<string, unknown>) => {
+    log.push(`PATCH releases/${id} ${JSON.stringify(body)}`);
+    const release = catalog.releases.find((entry) => entry.id === id);
+    if (!release) throw httpError("Not Found", 404);
+    assert.equal(body.prerelease, false);
+    release.prerelease = false;
+    if (body.make_latest === "true") catalog.latest = release;
+    faults.patched?.(release);
+
+    return release;
+  };
+
 /** GitHub releases and release state for one repository, driven through `gh` arguments. */
 export function releaseHost(faults: HostFaults = {}) {
   const log: string[] = [];
@@ -185,6 +200,7 @@ export function releaseHost(faults: HostFaults = {}) {
   const tags = new Map<string, HostTag>();
   const catalog = releaseCatalog();
   const verbs = releaseVerbs(catalog, faults);
+  const patchRelease = releasePatcher(catalog, faults, log);
 
   const read = (path: string): unknown => {
     const page = /^releases\?per_page=100&page=(\d+)$/.exec(path)?.[1];
@@ -206,8 +222,11 @@ export function releaseHost(faults: HostFaults = {}) {
     const endpoint = `${method} ${path.slice(REPO.length)}`;
     faults.beforeWrite?.(endpoint);
     const body = jsonRecord(JSON.parse(readFileSync(input, "utf8")));
+    const id = /^PATCH releases\/(\d+)$/.exec(endpoint)?.[1];
 
-    return JSON.stringify(state.write(endpoint, body));
+    return JSON.stringify(
+      id ? patchRelease(Number(id), body) : state.write(endpoint, body),
+    );
   };
 
   const api = (args: string[]) => {

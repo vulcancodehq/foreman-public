@@ -1,0 +1,79 @@
+name: Promote Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_release:
+        description: "Held release tag to promote (e.g. v0.266.5)"
+        required: true
+        type: string
+      request_id:
+        description: Request ID in the candidate publication record
+        required: true
+        type: string
+      sandbox_run_id:
+        description: The foreman-sandbox run that verified this request
+        required: true
+        type: string
+      sandbox_run_attempt:
+        description: Attempt of that run (only the first is accepted)
+        required: false
+        type: string
+        default: "1"
+      dry_run:
+        description: Verify everything and print the plan without writing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    if: ${{ github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' }}
+    environment: promote
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: foreman-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+      - name: Fetch release tags as Git data
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+            fetch --no-tags origin 'refs/tags/v*:refs/tags/v*'
+      - name: Verify sandbox evidence and promote the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SANDBOX_EVIDENCE_READ_TOKEN: ${{ secrets.SANDBOX_EVIDENCE_READ_TOKEN }}
+          TAG: ${{ inputs.candidate_release }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          SANDBOX_RUN_ID: ${{ inputs.sandbox_run_id }}
+          SANDBOX_RUN_ATTEMPT: ${{ inputs.sandbox_run_attempt }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$TAG" --request-id "$REQUEST_ID"
+            --sandbox-run-id "$SANDBOX_RUN_ID" --sandbox-run-attempt "$SANDBOX_RUN_ATTEMPT")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          fi
+          node scripts/packaging/promote-release.ts "${args[@]}"

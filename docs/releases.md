@@ -53,7 +53,7 @@ Repair assets only on a confirmed draft, and always dispatch `release-binaries.y
 
 Releases published before the release state records existed have no records under `refs/foreman/release-state`. `publish-release.ts` does not support them: a retry and `reauthorize_only` both refuse them without changing anything. Verify such a release independently, using its signed tag, its `.sha256` files and the asset digests that GitHub reports.
 
-With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds. `ci.yml` sends it for its own releases, and `release-binaries.yml` sends it when you dispatch that workflow directly. The dispatch includes the candidate tag and request ID, and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites and promotes the candidate to `latest` on success. A failed verification leaves the candidate as a prerelease.
+With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds. `ci.yml` sends it for its own releases, and `release-binaries.yml` sends it when you dispatch that workflow directly. The dispatch includes the candidate tag and request ID, and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites, then uploads its evidence. It cannot change a release: [a separate workflow in this repository](#promotion-to-latest) checks the evidence and promotes the candidate. A failed verification leaves the candidate as a prerelease.
 
 To rotate the key, create a new date-suffixed `RELEASE_SIGNING_KEY_YYYY_MM` environment secret and a PR replacing the pinned `.github/release-signing.pub` value and workflow reference. Register the public key as an SSH signing key on the founder's account. Before you merge that PR, finish pending publications and promote or abandon held prereleases: `publish` accepts only tags signed with the key pinned on `main`. Do not move tags or edit package versions by hand.
 
@@ -67,15 +67,61 @@ gh workflow run release-binaries.yml -R vulcancodehq/foreman --ref main -f tag=v
 
 The renewal needs no build and no build artifacts. It compares the signed tag, the release, all 11 assets and the baseline with the candidate record. Then it issues a new request ID and sends `verify-candidate` with that ID. Use it also when the CI re-run window has expired. It changes and sends nothing if the release is already promoted or the promotion gate is off.
 
+## Promotion to latest
+
+[`promote-release.yml`](../.github/workflows/promote-release.yml) is the only workflow that turns a held prerelease into `latest`. It runs only from `main`, and shares the `foreman-release-main` concurrency group with `release` and `publish`. After a successful run, the sandbox either dispatches it or prints the command:
+
+```sh
+gh workflow run promote-release.yml -R vulcancodehq/foreman --ref main \
+  -f candidate_release=vX.Y.Z -f request_id=<uuid> -f sandbox_run_id=<id>
+```
+
+Add `-f dry_run=true` to run every check and print the plan without writing anything.
+
+The job uses the `promote` environment. Restrict that environment to the `main` branch, and store only `SANDBOX_EVIDENCE_READ_TOKEN` in it: a token with read access to Actions in `vulcancodehq/foreman-sandbox` and to nothing else. The environment holds no signing key and no Release App key. The job sends the sandbox token only to the sandbox repository. It writes to this repository with its own `GITHUB_TOKEN`. It fetches release tags as Git data, and never checks out or runs candidate code.
+
+### Checks before either route
+
+Every promotion passes the same checks first:
+
+- The tag is signed by the key pinned on `main`, and GitHub still serves that tag object.
+- The candidate record is `held_prerelease`, records an immutable release, and matches the signed tag. Its request ID is the requested one, has not expired, and has no promotion record.
+- The candidate record has a baseline. A first release has no earlier version to upgrade from, so [promote it by hand](#release-promotion-gate).
+- The sandbox run is the first attempt of `verify-candidate.yml` on `main`, dispatched and triggered by `vulcan-release[bot]`, and it succeeded. No job was cancelled, and `triage` and `evidence` succeeded. The job waits up to 60 seconds in total for the run to finish. It reads the run again after it downloads the evidence, and stops if the run was started again.
+- The run has exactly one unexpired `verification-evidence` artifact. Its ZIP matches the digest that GitHub reports, and contains only `evidence.json`.
+- The evidence agrees with what GitHub reports about the run. It asks for promotion, simulates no failure, and names the same release, baseline, request ID and manifest digest. The manifest digest covers the signed commit, the tag, all 11 assets and the baseline.
+- The sandbox selected its suites automatically and did not skip the upgrade. Its declared Playwright setup flag matches whether it selected `visual-qa-and-pr-check`.
+- The sandbox used an impact evaluator from the first-parent history of `main`, and neither the evaluator nor the impact map has changed on `main` since then. If one has changed, [renew the request](#signing-and-publication) to verify the release again.
+
+The job also evaluates `verification/impact-map.yaml` itself, with the map and crates on `main`, over the changes from the baseline to the signed release commit. A candidate therefore cannot exempt itself.
+
+### Routes
+
+The evidence must then prove exactly one route:
+
+- **`exemption`**: `tier-3` was skipped, and there is no execution or cleanup receipt. Both evaluations require no suites and have no unmapped files.
+- **`live_run`**: `tier-3` succeeded. The selected suites include every suite that either evaluation requires. All of them ran in order and passed, with at least one assertion each and no failures. Delegated acceptance passed if `visual-qa-and-pr-check` ran. The sandbox tested the recorded archives, observed the expected versions, and cleaned up. If either evaluation has an unmapped file, the run must include every suite in the impact map.
+
+Anything else leaves the release held.
+
+### Final check and update
+
+Immediately before the update, the job reads the baseline, the release, its 11 assets, the tag and the candidate record again. The release must still be an immutable prerelease. The job then clears the prerelease flag and sets `latest` in one request, confirms that GitHub reports this release as `latest`, and records the promotion.
+
+If the job stops between the update and the record, it fails and says that the release may already be `latest`. The candidate record stays `held_prerelease`, and a retry refuses to continue because the release is no longer a prerelease. Compare the release with its candidate record by hand.
+
+In `vulcancodehq/foreman-sandbox`, `reconcile-holds.yml` reads the release state records on a schedule. It reports overdue drafts, releases that stay held, and a `latest` release whose record is still `held_prerelease`.
+
 ## Release state records
 
-Publication keeps private JSON records under the Git ref `refs/foreman/release-state` in `vulcancodehq/foreman`. The ref is outside branches and tags, so an update starts no workflow and never reaches the public mirror. Any caller with `contents: read` can read it. Only the publishing jobs write it. Each update is one commit on top of the previous one, and a writer that loses a race reads the new state and tries again.
+Publication keeps private JSON records under the Git ref `refs/foreman/release-state` in `vulcancodehq/foreman`. The ref is outside branches and tags, so an update starts no workflow and never reaches the public mirror. Any caller with `contents: read` can read it. Only the publishing and promotion jobs write it. Each update is one commit on top of the previous one, and a writer that loses a race reads the new state and tries again.
 
 - `drafts/<tag>.json` is the draft intent. GitHub shows drafts only to callers with push access, so this record lets a read-only job find an overdue draft. A retry keeps `created_at`. Its status changes in this order:
   - `draft_pending`: the `release` job writes it before it creates the draft.
   - `draft_ready`: the `release` job verified the three distribution assets. `publish` refuses a draft that never reached this status; re-run the `release` job.
   - `publish_pending`: `publish` verified the draft and is about to publish it. The record adds all 11 assets, the baseline, the build provenance and whether the promotion gate was off.
-- `candidates/<tag>.json` is the candidate publication record. The commit that adds it also deletes the draft intent. It holds the signed commit, tag and tree, the release ID, the ID, size and SHA-256 of all 11 assets, the build provenance, the publishing run, and a request ID that expires after 48 hours. Its status is `held_prerelease`, or `bypassed_latest` when the promotion gate is off.
+- `candidates/<tag>.json` is the candidate publication record. The commit that adds it also deletes the draft intent. It holds the signed commit, tag and tree, the release ID, the ID, size and SHA-256 of all 11 assets, the build provenance, the publishing run, and a request ID that expires after 48 hours. Its status is `held_prerelease`, or `bypassed_latest` when the promotion gate is off. Promotion changes `held_prerelease` to `promoted`.
+- `promotions/<request_id>.json` is the promotion record. The commit that adds it also marks the candidate `promoted`. It holds the release ID, the manifest digest, the route, the sandbox run, the evidence artifact ID and digest, and the promoting run. A request ID that has this record cannot be used again.
 
 A retry or renewal of a held prerelease checks the record against the release, then changes only the request ID and its expiry. The record stays unchanged if the release is already promoted or the promotion gate is off.
 
@@ -118,7 +164,9 @@ gh variable delete RELEASE_PROMOTION_GATE --repo vulcancodehq/foreman
 gh variable set RELEASE_PROMOTION_GATE --body true --repo vulcancodehq/foreman
 ```
 
-The gate applies only when a draft is published. Turning it off does not promote a prerelease that is already held, and a retry of that release skips `dispatch-verification`. To promote an existing candidate manually, edit the release for its tag.
+The gate applies only when a draft is published. Turning it off does not promote a prerelease that is already held, and a retry of that release skips `dispatch-verification`. To promote it, run [`promote-release.yml`](#promotion-to-latest).
+
+Editing the release by hand skips every check and leaves the candidate record `held_prerelease`, which the sandbox reports as an incident. Do it only for a first release, or when the workflow cannot promote a release that you verified yourself.
 
 ```sh
 gh release edit vX.Y.Z --repo vulcancodehq/foreman --prerelease=false --latest

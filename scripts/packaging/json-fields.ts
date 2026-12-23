@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { jsonRecord } from "../distribution/json.ts";
 
 export type Fields = Record<string, unknown>;
@@ -46,6 +47,10 @@ export function positiveInteger(record: Fields, key: string): number {
   return value;
 }
 
+export function nonNegativeInteger(record: Fields, key: string): number {
+  return record[key] === 0 ? 0 : positiveInteger(record, key);
+}
+
 export function list(record: Fields, key: string): unknown[] {
   const value = record[key];
   assert.ok(Array.isArray(value), `Missing ${key}`);
@@ -55,4 +60,31 @@ export function list(record: Fields, key: string): unknown[] {
 
 export function rows(record: Fields, key: string): Fields[] {
   return list(record, key).map(jsonRecord);
+}
+
+/** Wraps a parser so that it also refuses every field it does not read. */
+export function strict<T>(parse: (fields: Fields) => T): (value: unknown) => T {
+  return (value) => {
+    const record = parse(jsonRecord(value));
+    assert.ok(
+      isDeepStrictEqual(value, record),
+      "Record has unexpected fields or values",
+    );
+
+    return record;
+  };
+}
+
+/** Compares only the named fields and reports the first one that differs. */
+export function expectFields<T extends object>(
+  subject: string,
+  actual: T,
+  expected: { [K in keyof T]?: T[K] },
+): void {
+  for (const key in expected)
+    assert.deepEqual(
+      actual[key],
+      expected[key],
+      `${subject} has ${key} ${JSON.stringify(actual[key])}, expected ${JSON.stringify(expected[key])}`,
+    );
 }

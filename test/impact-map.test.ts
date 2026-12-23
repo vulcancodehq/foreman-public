@@ -13,6 +13,7 @@ import {
 import {
   buildReverseDeps,
   evaluateImpact,
+  evaluateTrustedRange,
   gitRange,
   loadImpactMap,
   validateImpactMap,
@@ -161,6 +162,7 @@ test("the floor classifies local and workspace paths", () => {
     "scripts/mirror-ci-lib.ts": [upgrade],
     "scripts/mirror-ci-poll.ts": [upgrade],
     ".github/workflows/build-binaries.yml": [upgrade],
+    ".github/workflows/promote-release.yml": [upgrade],
     "contract/schema/foreman-config.schema.json": suites,
     "crates/foreman-e2e/tests/foo.rs": [],
     "crates/foreman-bench/src/soak.rs": [],
@@ -357,6 +359,40 @@ test("Git ranges exclude only proven release version changes from the floor", ()
   const live = cli(repo, ...args);
   assert.equal(live.status, 2);
   assert.match(live.stderr, /--head to match HEAD/);
+});
+
+test("a trusted map replaces the one in the evaluated commit", () => {
+  using dir = fs.mkdtempDisposableSync(join(tmpdir(), "foreman-impact-map-"));
+  const repo = fs.realpathSync(dir.path);
+  const { release: base, put, commit, metadataPath } = releaseFixture(repo);
+  put("platform/service.ts", "export {};\n");
+  const head = commit();
+  const metadata = join(repo, metadataPath);
+  const range = ["--repo", repo, "--base", base, "--head", head];
+
+  const expectFloor = (floor_suites: readonly string[], ...args: string[]) => {
+    const result = cli(repo, ...range, "--metadata", metadata, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.partialDeepStrictEqual(JSON.parse(result.stdout) as unknown, {
+      floor_suites,
+    });
+  };
+
+  expectFloor(suites);
+  put(
+    "verification/impact-map.yaml",
+    stringify({
+      ...map,
+      crates: { "foreman-qad": suites },
+      paths: [{ prefix: "platform/", suites: [upgrade] }],
+    }),
+  );
+  expectFloor(suites);
+  expectFloor([upgrade], "--map", join(repo, "verification/impact-map.yaml"));
+  assert.partialDeepStrictEqual(
+    evaluateTrustedRange(base, head, { repoRoot: repo, metadata }),
+    { suites, floor_suites: [upgrade], unmapped_files: [] },
+  );
 });
 
 test("Git ranges follow both rename paths and fail closed for non-regular entries", () => {

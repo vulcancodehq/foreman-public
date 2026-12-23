@@ -1374,7 +1374,7 @@ test("release records refuse unknown fields, foreign identities and inconsistent
     { request_id: "00000000-0000-1000-8000-000000000001" },
     { expires_at: at(9).toISOString() },
     { expires_at: "2027-02-31T00:00:00.000Z" },
-    { status: "promoted" },
+    { status: "published" },
     { release_id: 0 },
     { assets },
     { assets: [...assets, asset] },
@@ -1724,6 +1724,9 @@ test("a publisher is a release workflow run on main", () => {
     },
     {
       GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/other.yml@refs/heads/main`,
+    },
+    {
+      GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/promote-release.yml@refs/heads/main`,
     },
     {
       GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/ci.yml@refs/tags/v1.2.3`,

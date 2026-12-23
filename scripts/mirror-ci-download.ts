@@ -78,7 +78,8 @@ function listArtifacts(mirror: Mirror, { id, sha }: ExpectedBuild) {
   });
 }
 
-function downloadArtifact(
+/** Downloads an artifact ZIP by ID and refuses bytes that differ from its digest. */
+export function downloadArtifact(
   mirror: Mirror,
   { name, id, digest }: BuildArtifact,
   temp: string,

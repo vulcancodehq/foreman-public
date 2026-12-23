@@ -324,6 +324,7 @@ function options() {
       json: { type: "boolean" },
       repo: { type: "string" },
       metadata: { type: "string" },
+      map: { type: "string" },
       base: { type: "string" },
       head: { type: "string" },
       files: { type: "string" },
@@ -368,6 +369,35 @@ function readWorkspace(
   return workspacePackages(JSON.parse(run("cargo", args, repoRoot)));
 }
 
+/**
+ * Evaluates a range with the impact map and crates of the checkout at
+ * `repoRoot`, so the evaluated commit cannot exempt itself.
+ */
+export function evaluateTrustedRange(
+  base: string,
+  head: string,
+  { repoRoot = root, metadata }: { repoRoot?: string; metadata?: string } = {},
+) {
+  const packages = readWorkspace(repoRoot, metadata);
+  const map = validateImpactMap(loadImpactMap(repoRoot), packages, repoRoot);
+  const range = gitRange(repoRoot, base, head);
+
+  return { suites: map.suites, ...evaluateImpact(map, packages, range) };
+}
+
+function readImpactMap(
+  repoRoot: string,
+  mapPath: string | undefined,
+  range?: Range,
+): unknown {
+  if (mapPath !== undefined)
+    return parseImpactMap(readFileSync(mapPath, "utf8"));
+
+  return range
+    ? parseImpactMap(range.readFile(range.headRef, impactMapPath))
+    : loadImpactMap(repoRoot);
+}
+
 function main(): void {
   const args = options();
   const repoRoot = realpathSync(args.repo ?? root);
@@ -376,9 +406,7 @@ function main(): void {
     : { repoRoot, files: args.explicitFiles };
   const { range } = input;
   const packages = readWorkspace(repoRoot, args.metadata, range);
-  const source = range
-    ? parseImpactMap(range.readFile(range.headRef, impactMapPath))
-    : loadImpactMap(repoRoot);
+  const source = readImpactMap(repoRoot, args.map, range);
   const map = validateImpactMap(source, packages, repoRoot);
   if (args.validate) {
     console.log(

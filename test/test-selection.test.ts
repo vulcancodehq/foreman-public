@@ -35,11 +35,24 @@ const noticesTests = [
   "test/third-party-notices.test.ts",
   "test/notices-inventory.test.ts",
 ];
+const promotionTests = [
+  "test/promote-release.test.ts",
+  "test/promotion-workflow.test.ts",
+  "test/release.test.ts",
+];
 const distributionTests = [
   "test/distribution.test.ts",
   "test/distribution-host-readme.test.ts",
   "test/release-distribution.test.ts",
 ];
+
+const packagingTests = ["test/native-packaging.test.ts", ...noticesTests];
+
+const edited = (path: string, expected: string[]) => ({
+  name: `${path} edit`,
+  paths: [path],
+  expected,
+});
 
 const cases: {
   name: string;
@@ -287,11 +300,7 @@ const example = 'import "./support/skill-text.ts";';`,
     ],
     expected: [...skillTests, ...pairTests, "test/docs.test.ts"],
   },
-  {
-    name: "native packaging script edit",
-    paths: ["scripts/packaging/native-release.ts"],
-    expected: ["test/native-packaging.test.ts", ...noticesTests],
-  },
+  edited("scripts/packaging/native-release.ts", packagingTests),
   ...[
     "release-state.ts",
     "release-records.ts",
@@ -301,21 +310,23 @@ const example = 'import "./support/skill-text.ts";';`,
     "publish-release.ts",
     "github-api.ts",
     "github-release.ts",
-  ].map((name) => ({
-    name: `${name} edit`,
-    paths: [`scripts/packaging/${name}`],
-    expected: [
-      "test/native-packaging.test.ts",
-      ...noticesTests,
-      "test/release.test.ts",
+  ].map((name) =>
+    edited(`scripts/packaging/${name}`, [
+      ...packagingTests,
+      ...promotionTests,
       "test/mirror-ci.test.ts",
-    ],
-  })),
-  {
-    name: "homebrew template edit",
-    paths: ["packaging/homebrew/foreman.rb.tmpl"],
-    expected: ["test/native-packaging.test.ts", ...noticesTests],
-  },
+    ]),
+  ),
+  ...[
+    "promote-release.ts",
+    "promotion-gate.ts",
+    "promotion-record.ts",
+    "sandbox-evidence.ts",
+  ].map((name) =>
+    edited(`scripts/packaging/${name}`, [...packagingTests, ...promotionTests]),
+  ),
+  edited(".github/workflows/promote-release.yml", promotionTests),
+  edited("packaging/homebrew/foreman.rb.tmpl", packagingTests),
   {
     name: "native release workflow edit",
     paths: [".github/workflows/release-binaries.yml"],
@@ -335,32 +346,28 @@ const example = 'import "./support/skill-text.ts";';`,
       "test/mirror-ci.test.ts",
     ],
   },
-  {
-    name: "public build workflow edit",
-    paths: [".github/workflows/build-binaries.yml"],
-    expected: ["test/native-packaging.test.ts"],
-  },
+  edited(".github/workflows/build-binaries.yml", [
+    "test/native-packaging.test.ts",
+  ]),
   ...[
     "scripts/mirror-ci.ts",
     "scripts/mirror-ci-lib.ts",
     "scripts/mirror-ci-poll.ts",
-  ].map((path) => ({
-    name: path,
-    paths: [path],
-    expected: ["test/mirror-ci.test.ts"],
-  })),
+  ].map((path) => edited(path, ["test/mirror-ci.test.ts"])),
   {
     name: "formal verification model edit",
     paths: ["verification/tla/LaneLifecycle.tla"],
     expected: [formalVerificationTest, impactMapTest],
   },
-  ...["scripts/impact-map.ts", "scripts/triage-impact.ts", "Cargo.toml"].map(
-    (path) => ({
-      name: path,
-      paths: [path],
-      expected: [impactMapTest],
-    }),
-  ),
+  ...["scripts/impact-map.ts", "Cargo.toml"].map((path) => ({
+    name: path,
+    paths: [path],
+    expected: [impactMapTest],
+  })),
+  edited("scripts/triage-impact.ts", [
+    impactMapTest,
+    "test/promote-release.test.ts",
+  ]),
   ...["Cargo.lock", "rust-toolchain.toml"].map((path) => ({
     name: path,
     paths: [path],
@@ -386,11 +393,7 @@ const example = 'import "./support/skill-text.ts";';`,
     paths: [".agents/skills/verify-store-shutdown/SKILL.md"],
     expected: [formalVerificationTest],
   },
-  {
-    name: "formal verification runner edit",
-    paths: ["scripts/verify-formal.ts"],
-    expected: [formalVerificationTest],
-  },
+  edited("scripts/verify-formal.ts", [formalVerificationTest]),
 ];
 
 test("changed asset paths select their inventory checks", () => {

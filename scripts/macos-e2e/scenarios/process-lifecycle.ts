@@ -10,7 +10,6 @@ import {
 } from "../../packaging/json-fields.ts";
 import { SEEDS } from "../lib/configure.ts";
 import { pathExists } from "../lib/absence.ts";
-import { PublicFailure } from "../lib/failure.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
 import {
   founderRpc,
@@ -31,7 +30,14 @@ import {
   RUN_DIR,
   SHARED,
 } from "../lib/layout.ts";
-import { asUser, run, sudo, until } from "../lib/process.ts";
+import {
+  asUser,
+  isGone,
+  processGroup,
+  run,
+  sudo,
+  until,
+} from "../lib/process.ts";
 import { ensureFullHost } from "../lib/provision.ts";
 import {
   laneRecord,
@@ -44,7 +50,7 @@ import {
   withLane,
   type Lane,
 } from "../lib/repository.ts";
-import { foremandLeaks, runningPid } from "../lib/services.ts";
+import { crashForemand, foremandLeaks } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
 
 const stat = async (format: string, path: string) =>
@@ -52,27 +58,9 @@ const stat = async (format: string, path: string) =>
 
 async function groupsOf(pids: readonly number[]): Promise<number[]> {
   const groups: number[] = [];
-  for (const pid of pids) {
-    const args = ["-o", "pgid=", "-p", String(pid)];
-    const group = Number((await run("/bin/ps", args)).stdout.trim());
-    if (!Number.isSafeInteger(group) || group < 2)
-      throw new PublicFailure("A lane process has no process group");
-    groups.push(group);
-  }
+  for (const pid of pids) groups.push(await processGroup(pid));
 
   return [...new Set(groups)];
-}
-
-function isGone(id: number): boolean {
-  try {
-    process.kill(id, 0);
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error)) throw error;
-    if (error.code === "ESRCH") return true;
-    if (error.code !== "EPERM") throw error;
-  }
-
-  return false;
 }
 
 /** Waits for ESRCH, which a zombie or a process of another account does not give. */
@@ -219,13 +207,7 @@ async function launchTracked(
 }
 
 async function killForemand(check: Check): Promise<void> {
-  const before = await runningPid("foremand");
-  process.kill(before, "SIGKILL");
-  await until("launchd to restart foremand", async () => {
-    const pid = await runningPid("foremand");
-
-    return pid !== before && pid;
-  });
+  await crashForemand();
   await waitForForemand(false);
   const leaks = await foremandLeaks();
   check(

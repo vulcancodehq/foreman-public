@@ -1,0 +1,46 @@
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  min-height: 100vh;
+  font:
+    16px/1.5 Arial,
+    sans-serif;
+  color: #1f2933;
+  background: #f5f7fa;
+}
+
+nav {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 24px;
+  background: #ffffff;
+}
+
+a {
+  color: #334e68;
+  text-decoration: none;
+}
+
+a[aria-current="page"] {
+  font-weight: bold;
+}
+
+main {
+  padding: 24px;
+}
+
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+li {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 16px;
+  background: #ffffff;
+}

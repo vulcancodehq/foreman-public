@@ -159,9 +159,13 @@ export async function configureBrokerSecrets(keys: string): Promise<void> {
   await installJson({}, join(BROKER_DIR, "reviewer-credential.json"), own);
 }
 
+/** What the loopback suite adds to a service's configuration. The stock suite adds nothing. */
+export type Overrides = Readonly<Record<string, unknown>>;
+
 export async function configureRelay(
   mode: Mode,
   founder: string,
+  overrides: Overrides = {},
 ): Promise<void> {
   const home = homeOf(USERS.relay);
   const directory = ".config/foreman-relay";
@@ -172,6 +176,7 @@ export async function configureRelay(
       broker_user: USERS.broker,
       gh_bin: "/usr/bin/false",
       protected_branches: ["main"],
+      ...overrides,
     },
     join(home, directory, "relayd.json"),
     privateTo(USERS.relay),
@@ -179,9 +184,9 @@ export async function configureRelay(
 }
 
 export async function configureReviewerAndQa(
-  mode: Mode,
-  founder: string,
+  { mode, founder }: { mode: Mode; founder: string },
   uids: Uids,
+  overrides: { reviewer?: Overrides; qa?: Overrides } = {},
 ): Promise<void> {
   const broker = uidOf(uids, USERS.broker);
   await installPrivateDirectory(
@@ -198,6 +203,7 @@ export async function configureReviewerAndQa(
       backend_command: "/usr/bin/false",
       review_mode: "single",
       broker_uid: broker,
+      ...overrides.reviewer,
     },
     "/private/etc/pair/reviewerd.json",
     ROOT_FILE,
@@ -216,6 +222,7 @@ export async function configureReviewerAndQa(
       },
       vision_backend: "claude",
       vision_command: "/usr/bin/false",
+      ...overrides.qa,
     },
     "/private/etc/pair/qad.json",
     ROOT_FILE,
@@ -239,7 +246,10 @@ const ROLES = {
 export const installRoles = () =>
   installJson(ROLES, `/private${ROLES_FILE}`, ROOT_FILE);
 
-export async function configureDiagnostics(founder: string): Promise<void> {
+export async function configureDiagnostics(
+  founder: string,
+  overrides: Overrides = {},
+): Promise<void> {
   const home = homeOf(USERS.diag);
   await installPrivateDirectory(USERS.diag, home, "state");
   await installDirectory("/private/etc/foreman", ROOT_PROGRAM);
@@ -257,6 +267,7 @@ export async function configureDiagnostics(founder: string): Promise<void> {
       trash_root: join(DIAG_STATE, "trash"),
       seed_cache_root: SEEDS,
       node_binary: NODE,
+      ...overrides,
     },
     "/private/etc/foreman/diagd.json",
     ROOT_FILE,
@@ -265,7 +276,10 @@ export async function configureDiagnostics(founder: string): Promise<void> {
 
 export const SEEDS = "/Library/ForemanE2E/seeds";
 
-export async function configureForemand(uids: Uids): Promise<void> {
+export async function configureForemand(
+  uids: Uids,
+  overrides: Overrides = {},
+): Promise<void> {
   const paths = founderPaths();
   const config = {
     socket_path: paths.socket,
@@ -291,6 +305,7 @@ export async function configureForemand(uids: Uids): Promise<void> {
       bind_addr: `127.0.0.1:${String(WEBHOOK_PORT)}`,
       secret: WEBHOOK_SECRET,
     },
+    ...overrides,
   };
   await writePrivateFile(paths.config, JSON.stringify(config, null, 2));
 }
@@ -302,8 +317,12 @@ export async function installDrivers(source: string): Promise<void> {
   for (const name of [
     "claude-plugins",
     "egress-probe",
+    "fixture-change",
+    "implement-lane",
     "isolation-probes",
     "scripted-lane",
+    "scripted-reviewer",
+    "scripted-vision",
     "unix-rpc",
   ])
     await installFile(

@@ -1,6 +1,6 @@
 /**
- * Attempts one connection to a documentation address (RFC 5737, RFC 3849) and prints the
- * outcome. It runs as fenced accounts from a root-owned copy, so it imports only Node built-ins.
+ * Attempts one connection to a documentation address (RFC 5737, RFC 3849) or to a loopback port,
+ * and prints the outcome. It runs as fenced accounts from a root-owned copy, so it imports only Node built-ins.
  */
 import { execFile } from "node:child_process";
 import { createSocket } from "node:dgram";
@@ -119,6 +119,7 @@ async function redirect(): Promise<Outcome> {
   }
 }
 
+const [, , name = "", port = "7432"] = process.argv;
 const PROBES = new Map<string, () => Promise<Outcome>>([
   ["ipv4", () => tcp("192.0.2.1", 443)],
   ["ipv6", () => tcp("2001:db8::1", 443)],
@@ -126,8 +127,8 @@ const PROBES = new Map<string, () => Promise<Outcome>>([
   ["dns-udp6", () => udp("2001:db8::53", 53)],
   ["dns-tcp", () => tcp("192.0.2.53", 53)],
   ["redirect", redirect],
-  ["loopback-tcp", () => tcp("127.0.0.1", 7432)],
-  ["loopback-udp", () => udp("127.0.0.1", 7432)],
+  ["loopback-tcp", () => tcp("127.0.0.1", Number(port))],
+  ["loopback-udp", () => udp("127.0.0.1", Number(port))],
   [
     "proxy",
     () =>
@@ -137,6 +138,6 @@ const PROBES = new Map<string, () => Promise<Outcome>>([
   ],
 ]);
 
-const probe = PROBES.get(process.argv[2] ?? "");
+const probe = PROBES.get(name);
 if (!probe) throw new Error(`Expected one of ${[...PROBES.keys()].join(", ")}`);
 console.log(JSON.stringify(await probe()));

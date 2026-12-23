@@ -1,0 +1,275 @@
+import { isRecord } from "../../distribution/json.ts";
+import { rows } from "../../packaging/json-fields.ts";
+import { REVOKED_CASES } from "../drivers/isolation-probes.ts";
+import { FIXTURE_REPO } from "../lib/fixture.ts";
+import { until } from "../lib/process.ts";
+import { checkProbes } from "../lib/probes.ts";
+import type { Check } from "../lib/summary.ts";
+import { CI_CHECK, TARGETS, PR_CHECK } from "../loopback/fixture-repository.ts";
+import { appActorOf } from "../loopback/identities.ts";
+import type { Stage } from "../loopback/stage.ts";
+import {
+  eventCursor,
+  fileIssue,
+  lanePull,
+  laneRecord,
+  launch,
+  noticeOpen,
+  planOf,
+  setHold,
+  waitForEvent,
+  waitForLane,
+  waitForMain,
+  withLane,
+  type FiledIssue,
+  type LaunchedLane,
+  LONG_WAIT_MS,
+} from "../loopback/lane-steps.ts";
+import {
+  armed,
+  finishCi,
+  merged,
+  reviewPull,
+  checkDelivered,
+  reviewedWebhooks,
+} from "../loopback/pull-steps.ts";
+import type { Pull } from "../loopback/model.ts";
+import { checkNamed, passedCheck } from "../loopback/check-evidence.ts";
+
+const MILESTONE = "v1";
+const REVIEW = "Pair review";
+
+interface ArmedLane {
+  issue: FiledIssue;
+  lane: LaunchedLane;
+  pull: Pull;
+  cursor: number;
+  noticeId: unknown;
+}
+
+async function openNotice(stage: Stage, check: Check, pull: Pull) {
+  const { notice } = await stage.foreman([
+    "notify",
+    FIXTURE_REPO,
+    "--kind",
+    "info",
+    "--pr",
+    String(pull.number),
+    "--message",
+    "Synthetic notice that waits for the merge",
+  ]);
+  const id = isRecord(notice) ? notice.notice_id : undefined;
+  check(
+    "armed: the fixture notice is open before the merge",
+    id !== undefined && (await noticeOpen(stage, id)),
+    notice,
+  );
+
+  return id;
+}
+
+/** Every status that the fake GitHub announced for one check run, in order. */
+const announcedStatuses = ({ github }: Stage, id: number) =>
+  github.events.flatMap(({ fields: { check_run: run } }) =>
+    isRecord(run) && run.id === id ? [run.status] : [],
+  );
+
+async function checkParked(
+  stage: Stage,
+  check: Check,
+  { lane, pull, cursor }: ArmedLane,
+): Promise<void> {
+  const parked = await waitForEvent(
+    stage,
+    [cursor, "lane_parked_armed"],
+    (event) =>
+      event.attempt_id === lane.attemptId && event.pr_number === pull.number,
+  );
+  const review = await passedCheck(stage, pull.headSha, REVIEW);
+  const statuses = announcedStatuses(stage, review.id);
+  check(
+    "armed: the reviewer published one check in progress and then completed it",
+    review.actor === appActorOf("reviewer") &&
+      statuses[0] === "in_progress" &&
+      statuses.at(-1) === "completed",
+    statuses,
+  );
+  check(
+    "armed: foremand armed squash auto-merge while the CI check was missing",
+    pull.state === "open" &&
+      pull.autoMerge?.enabledBy === appActorOf("control") &&
+      checkNamed(stage, pull.headSha, CI_CHECK) === undefined,
+    { parked, armed: pull.autoMerge },
+  );
+  checkProbes(check, "armed: the parked lane", {
+    reported: await stage.probeRevoked("primary"),
+    cases: REVOKED_CASES,
+  });
+}
+
+async function checkMerged(
+  stage: Stage,
+  check: Check,
+  { issue, lane, pull, cursor, noticeId }: ArmedLane,
+): Promise<void> {
+  const { git } = stage.github.product;
+  const mergeSha = await merged(pull);
+  await waitForEvent(
+    stage,
+    [cursor, "pr_merged"],
+    (event) => event.pr_number === pull.number && event.merge_sha === mergeSha,
+  );
+  await waitForLane(stage, lane, "merged");
+  await checkDelivered(stage, check, [
+    "merged",
+    [
+      ...reviewedWebhooks(pull, [REVIEW]),
+      { event: "pull_request", action: "closed", subject: pull.number },
+    ],
+  ]);
+  check(
+    "merged: the fake GitHub squashed the reviewed head onto main",
+    (await git.parents(mergeSha)).join() === issue.base &&
+      (await git.treeOf(mergeSha)) === (await git.treeOf(pull.headSha)),
+    mergeSha,
+  );
+  const acknowledged = await until(
+    "the merge to acknowledge the notice",
+    async () => !(await noticeOpen(stage, noticeId)),
+  ).catch(() => false);
+  check("merged: the merge acknowledged the notice", acknowledged);
+  await waitForMain(stage, mergeSha);
+  await stage.foreman(["verify", FIXTURE_REPO]);
+  const reclaimed = await until(
+    "the merged workspace to disappear",
+    async () => !(await stage.exists(lane.workspace)),
+  ).catch(() => false);
+  check("merged: foreman verify reclaims the workspace", reclaimed);
+}
+
+async function armAndMerge(stage: Stage, check: Check): Promise<void> {
+  const { product } = stage.github;
+  const issue = await fileIssue(stage, {
+    title: "Arm an approved pull request while its CI is pending",
+    milestone: MILESTONE,
+    file: TARGETS.armed,
+  });
+  const cursor = await eventCursor(stage);
+  const lane = await launch(stage, issue, { after: "review" });
+  await withLane(stage, lane, async () => {
+    const pull = await lanePull(stage, lane);
+    check(
+      "armed: the relay published the commit and the pull request as the lane App",
+      pull.author === appActorOf("lanes") &&
+        pull.headSha === (await product.branch(lane.plan.branch)),
+      pull,
+    );
+    const noticeId = await openNotice(stage, check, pull);
+    const armed = { issue, lane, pull, cursor, noticeId };
+    await checkParked(stage, check, armed);
+    await finishCi(stage, pull.headSha);
+    await checkMerged(stage, check, armed);
+  });
+}
+
+async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
+  const issue = await fileIssue(stage, {
+    title: "Merge a pull request that is already clean",
+    milestone: MILESTONE,
+    file: TARGETS.clean,
+  });
+  const lane = await launch(stage, issue, { after: "hold" });
+  await withLane(stage, lane, async () => {
+    const pull = await lanePull(stage, lane);
+    await setHold(stage, issue, true);
+    const verdict = await reviewPull(stage, pull);
+    await finishCi(stage, pull.headSha);
+    await passedCheck(stage, pull.headSha, PR_CHECK);
+    const status = await until(
+      "the held pull request to be clean",
+      async () => {
+        const state = await stage.github.product.pulls.mergeState(pull);
+
+        return state.status === "CLEAN" && state.status;
+      },
+      { timeoutMs: LONG_WAIT_MS },
+    );
+    check(
+      "clean: the held pull request is approved, clean and not armed",
+      verdict === "approve" && pull.autoMerge === null,
+      { verdict, status },
+    );
+    await setHold(stage, issue, false);
+    const reviewed = pull.headSha;
+    const report = await stage.foreman([
+      "rearm",
+      FIXTURE_REPO,
+      "--pr",
+      String(pull.number),
+    ]);
+    await merged(pull);
+    check(
+      "clean: rearm merged the reviewed head without arming auto-merge",
+      pull.headSha === reviewed &&
+        pull.armingEvents.length === 0 &&
+        rows(report, "results").some(
+          ({ pr, reason }) =>
+            pr === pull.number && reason === "merged already-clean PR",
+        ),
+      report,
+    );
+  });
+}
+
+async function mergeRouted(stage: Stage, check: Check): Promise<void> {
+  const issue = await fileIssue(stage, {
+    title: "Merge the change of a routed lane",
+    milestone: MILESTONE,
+    file: TARGETS.routed,
+  });
+  const lane = await launch(stage, issue, {
+    after: "review",
+    account: "routed",
+  });
+  await withLane(stage, lane, async () => {
+    const record = await laneRecord(stage, lane);
+    check(
+      "routed: the lane runs on the routed account and its own route",
+      record.account === "routed" && record.route === "e2e-routed",
+      record,
+    );
+    const pull = await lanePull(stage, lane);
+    await armed(pull);
+    await finishCi(stage, pull.headSha);
+    await waitForMain(stage, await merged(pull));
+    await waitForLane(stage, lane, "merged");
+    check("routed: the pull request merged", pull.mergedAt !== null);
+  });
+}
+
+async function checkGoalClosed(stage: Stage, check: Check): Promise<void> {
+  const plan = await until("the milestone goal to complete", async () => {
+    const current = await planOf(stage, { milestone: MILESTONE });
+    const goal = current?.goal;
+
+    return isRecord(goal) && goal.outcome === "completed" && current;
+  }).catch(() => null);
+  check(
+    "goal: the plan of the closed milestone has no ready or running work",
+    plan !== null &&
+      ["ready", "running"].every(
+        (key) => plan[key] === undefined || rows(plan, key).length === 0,
+      ),
+    plan,
+  );
+}
+
+export async function lifecycleAndArm(
+  stage: Stage,
+  check: Check,
+): Promise<void> {
+  await armAndMerge(stage, check);
+  await mergeAlreadyClean(stage, check);
+  await mergeRouted(stage, check);
+  await checkGoalClosed(stage, check);
+}

@@ -7,8 +7,16 @@ publish.workspace = true
 rust-version.workspace = true
 
 [[bin]]
+name = "foreman-e2e-brokerd"
+path = "src/bin/foreman-e2e-brokerd.rs"
+
+[[bin]]
 name = "foreman-e2e-foreman"
 path = "src/bin/foreman-e2e-foreman.rs"
+
+[[bin]]
+name = "foreman-e2e-foremand"
+path = "src/bin/foreman-e2e-foremand.rs"
 
 [[bin]]
 name = "foreman-e2e-pair"
@@ -18,18 +26,21 @@ path = "src/bin/foreman-e2e-pair.rs"
 workspace = true
 
 [dependencies]
+foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
 foreman-cli = { path = "../foreman-cli", features = ["test-support"] }
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-protocol.workspace = true
+foreman-qad = { path = "../foreman-qad" }
+foremand = { path = "../foremand" }
 pair-cli = { path = "../pair-cli" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 foreman-contract.workspace = true
-foreman-ipc.workspace = true
 foreman-protocol = { workspace = true, features = ["async-io"] }
 foreman-test-support.workspace = true
-foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
 foreman-relayd = { path = "../foreman-relayd" }
 foreman-reviewerd = { path = "../foreman-reviewerd" }
-foreman-qad = { path = "../foreman-qad" }
 foreman-qa = { workspace = true, features = ["test-support"] }
 foremand = { path = "../foremand", features = ["test-support"] }
 base64.workspace = true

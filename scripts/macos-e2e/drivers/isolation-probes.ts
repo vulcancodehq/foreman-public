@@ -74,7 +74,8 @@ export const REVOKED_CASES = {
   "revoked-lane": ["forbidden-revoked"],
 } as const satisfies Cases;
 
-const RUN_DIR = "/private/var/run/foreman";
+const { FOREMAN_E2E_RUN_DIR: RUN_DIR = "/private/var/run/foreman" } =
+  process.env;
 const LANE_SOCKET = "lane/foremand-lane.sock";
 
 const rpc = (socket: string, op: string, params: unknown) =>

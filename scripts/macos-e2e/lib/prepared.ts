@@ -9,16 +9,32 @@ import { PublicFailure } from "./failure.ts";
 import { compareVersions, type VersionPair } from "./versions.ts";
 
 const MANIFEST = "prepared.json";
+const SHA_RE = /^[0-9a-f]{40}$/;
 
 interface Prepared {
   versions: VersionPair;
   headSha: string;
+  /** The first commit of the loopback fixture, when the connected phase built it. */
+  loopbackSha?: string;
 }
 
-export interface Artifacts extends Prepared {
+/** Everything that only the loopback suite uses, apart from the release bundles. */
+export interface LoopbackPaths {
+  hosts: string;
+  playwright: string;
+  product: string;
+  evidence: string;
+}
+
+export interface LoopbackArtifacts extends LoopbackPaths {
+  headSha: string;
+}
+
+export interface Artifacts extends Omit<Prepared, "loopbackSha"> {
   gh: string;
   keys: string;
   repository: string;
+  loopback?: LoopbackArtifacts;
 }
 
 export function artifactPaths(root: string) {
@@ -26,6 +42,12 @@ export function artifactPaths(root: string) {
     gh: join(root, "gh"),
     keys: join(root, "keys"),
     repository: join(root, "repository.git"),
+    loopback: {
+      hosts: join(root, "e2e-hosts"),
+      playwright: join(root, "playwright"),
+      product: join(root, "loopback/origin.git"),
+      evidence: join(root, "loopback/evidence.git"),
+    },
   };
 }
 
@@ -72,9 +94,16 @@ export function openArtifacts(root: string): Artifacts {
   if (compareVersions(versions.previous, versions.current) >= 0)
     throw new PublicFailure("The prepared releases are not in upgrade order");
 
+  const { loopback, ...paths } = artifactPaths(root);
+  const headSha = matching(manifest, "headSha", SHA_RE);
+  if (manifest.loopbackSha === undefined)
+    return { versions, headSha, ...paths };
+  const loopbackSha = matching(manifest, "loopbackSha", SHA_RE);
+
   return {
     versions,
-    headSha: matching(manifest, "headSha", /^[0-9a-f]{40}$/),
-    ...artifactPaths(root),
+    headSha,
+    ...paths,
+    loopback: { ...loopback, headSha: loopbackSha },
   };
 }

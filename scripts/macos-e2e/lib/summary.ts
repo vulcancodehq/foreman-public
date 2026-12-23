@@ -13,6 +13,13 @@ interface ScenarioResult {
   assertions: Assertion[];
 }
 
+/** Assertions that a scenario reports a second time, apart from the rest of its own. */
+export interface NestedResult {
+  ok: boolean;
+  assertion_count: number;
+  failed_count: number;
+}
+
 export type RunFailure =
   | "scenario-run"
   | "interrupted"
@@ -20,11 +27,18 @@ export type RunFailure =
   | "final-egress-check"
   | "teardown";
 
+/** Scenario that reports its delegated-acceptance assertions apart from the others. */
+export const DELEGATED_SCENARIO = "loopback-visual-qa-and-delegated";
+
+export type SuiteName = "stock" | "loopback" | "all";
+
 export interface RunSummary {
   format: 1;
-  suite: "macos-e2e-stock";
+  suite: `macos-e2e-${SuiteName}`;
   versions: { previous: string; current: string };
   scenarios: ScenarioResult[];
+  /** Present only when the plan includes the scenario that delegates an acceptance. */
+  delegated_acceptance?: NestedResult;
   skipped: string[];
   offline: {
     /** Whether PF still had every rule, and no new packet, after all services stopped. */
@@ -35,9 +49,12 @@ export interface RunSummary {
   failures: RunFailure[];
 }
 
-export const emptySummary = (versions: RunSummary["versions"]): RunSummary => ({
+export const emptySummary = (
+  versions: RunSummary["versions"],
+  suite: SuiteName = "stock",
+): RunSummary => ({
   format: 1,
-  suite: "macos-e2e-stock",
+  suite: `macos-e2e-${suite}`,
   versions,
   scenarios: [],
   skipped: [],
@@ -48,6 +65,26 @@ export const emptySummary = (versions: RunSummary["versions"]): RunSummary => ({
   },
   failures: [],
 });
+
+export const emptyNestedResult = (): NestedResult => ({
+  ok: false,
+  assertion_count: 0,
+  failed_count: 0,
+});
+
+/** Runs `work` and counts its assertions in `result`, which stays failed until all of them hold. */
+export async function countAssertions(
+  result: NestedResult,
+  check: Check,
+  work: (check: Check) => Promise<void>,
+): Promise<void> {
+  await work((id, ok, detail) => {
+    result.assertion_count += 1;
+    if (!ok) result.failed_count += 1;
+    check(id, ok, detail);
+  });
+  result.ok = result.assertion_count > 0 && result.failed_count === 0;
+}
 
 /**
  * Records an assertion, then throws when it does not hold. `id` is public, so it may contain only
@@ -119,6 +156,23 @@ function offlineProblems(
   ];
 }
 
+/** Refuses a missing, empty or failed result, and one that no planned scenario explains. */
+function delegatedProblems(
+  result: NestedResult | undefined,
+  isPlanned: boolean,
+): string[] {
+  if (!isPlanned)
+    return result === undefined
+      ? []
+      : ["delegated acceptance ran without its scenario"];
+
+  return result?.ok === true &&
+    result.assertion_count > 0 &&
+    result.failed_count === 0
+    ? []
+    : ["delegated acceptance did not pass"];
+}
+
 export interface ExpectedRun {
   scenarios: readonly string[];
   accounts: readonly string[];
@@ -138,6 +192,10 @@ export function runProblems(
       : ["the run differs from its plan"]),
     ...summary.skipped.map((id) => `${id} was skipped`),
     ...summary.scenarios.flatMap(scenarioProblems),
+    ...delegatedProblems(
+      summary.delegated_acceptance,
+      scenarios.includes(DELEGATED_SCENARIO),
+    ),
     ...offlineProblems(summary.offline, accounts),
     ...summary.failures.map((failure) => `${failure} failed`),
   ];

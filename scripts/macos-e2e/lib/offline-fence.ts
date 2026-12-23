@@ -1,6 +1,7 @@
 import { oneOf, text, type Fields } from "../../packaging/json-fields.ts";
 import { PublicFailure } from "./failure.ts";
 import {
+  FIRST_LANE_PORT,
   OFFLINE_ANCHOR,
   blockedSince,
   offlineRules,
@@ -37,6 +38,11 @@ const RULE_OF: Readonly<Record<EgressProbe, RuleKind>> = {
   "loopback-tcp": "lo0 tcp",
   "loopback-udp": "lo0 udp",
 };
+
+interface Account {
+  user: string;
+  uid: number;
+}
 
 type ProbeRunner = (probe: EgressProbe) => Promise<Fields>;
 
@@ -147,14 +153,34 @@ export class OfflineFence {
   }
 
   /** Proves that each probe advances exactly the rule that covers it, then sets a new baseline. */
-  async verifyAccount(
-    account: { user: string; uid: number },
+  async verifyAccount(account: Account, runProbe: ProbeRunner): Promise<void> {
+    const { user, uid } = account;
+    await this.#probe(account, this.probesOf(uid), runProbe);
+    this.#verified.add(user);
+  }
+
+  /**
+   * Proves that PF keeps a lane from a loopback port of the suite, then sets a new baseline. The
+   * caller proves that something listens there, because a closed port refuses everyone.
+   */
+  async verifyLowPort(
+    account: Account,
+    port: number,
     runProbe: ProbeRunner,
   ): Promise<void> {
-    const { user, uid } = account;
+    if (!this.#lanes.has(account.uid) || port >= FIRST_LANE_PORT)
+      throw new PublicFailure("PF leaves this loopback port open");
+    await this.#probe(account, ["loopback-tcp"], runProbe);
+  }
+
+  async #probe(
+    { user, uid }: Account,
+    probes: readonly EgressProbe[],
+    runProbe: ProbeRunner,
+  ): Promise<void> {
     await this.assertQuiet(`before the negative control of ${user}`);
     let before = this.#baseline;
-    for (const probe of this.probesOf(uid)) {
+    for (const probe of probes) {
       failedStatus(probe, await runProbe(probe));
       const after = await this.#read();
       const counted = blockedSince(before, after).map(({ rule }) => rule);
@@ -168,7 +194,6 @@ export class OfflineFence {
       before = after;
     }
     this.#baseline = before;
-    this.#verified.add(user);
   }
 
   /** Fails on any packet blocked since the last baseline, even when its sender hid the error. */

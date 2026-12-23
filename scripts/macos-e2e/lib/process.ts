@@ -233,3 +233,25 @@ export function asUser(
     ...options,
   });
 }
+
+export async function processGroup(pid: number): Promise<number> {
+  const args = ["-o", "pgid=", "-p", String(pid)];
+  const group = Number((await run("/bin/ps", args)).stdout.trim());
+  if (!Number.isSafeInteger(group) || group < 2)
+    throw new PublicFailure("A scripted process has no process group");
+
+  return group;
+}
+
+/** Whether signal 0 gives ESRCH for a process, or for a group when `id` is negative. */
+export function isGone(id: number): boolean {
+  try {
+    process.kill(id, 0);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error)) throw error;
+    if (error.code === "ESRCH") return true;
+    if (error.code !== "EPERM") throw error;
+  }
+
+  return false;
+}

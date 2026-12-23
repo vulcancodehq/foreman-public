@@ -15,7 +15,13 @@ const noticesTests = [
 
 const macosE2eTests = [
   "test/macos-e2e.test.ts",
+  "test/macos-e2e-fake-github.test.ts",
+  "test/macos-e2e-fake-github-boundary.test.ts",
+  "test/macos-e2e-fake-github-rest.test.ts",
   "test/macos-e2e-fence.test.ts",
+  "test/macos-e2e-loopback.test.ts",
+  "test/macos-e2e-loopback-steps.test.ts",
+  "test/macos-e2e-relay-gh.test.ts",
   "test/macos-e2e-upgrade.test.ts",
 ];
 

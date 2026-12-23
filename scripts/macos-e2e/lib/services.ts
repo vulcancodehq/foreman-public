@@ -85,7 +85,7 @@ export async function processOwner(pid: number): Promise<number> {
   return Number((await run("/bin/ps", args)).stdout.trim());
 }
 
-async function waitForSidecar(
+export async function waitForSidecar(
   { name, runDir, sockets, ping }: Sidecar,
   controlPlane: boolean,
 ): Promise<void> {
@@ -185,6 +185,22 @@ async function waitForLaneSocket(): Promise<void> {
   });
   if ((await foremandLeaks()).length > 0)
     throw new PublicFailure("foremand inherited a listed credential or proxy");
+}
+
+/** Ends foremand with SIGKILL and returns once launchd runs its successor. */
+export async function crashForemand(): Promise<{
+  before: number;
+  after: number;
+}> {
+  const before = await runningPid("foremand");
+  process.kill(before, "SIGKILL");
+  const after = await until("launchd to restart foremand", async () => {
+    const pid = await runningPid("foremand");
+
+    return pid !== before && pid;
+  });
+
+  return { before, after };
 }
 
 export async function startForemand(): Promise<void> {

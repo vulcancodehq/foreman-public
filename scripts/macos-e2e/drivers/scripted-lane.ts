@@ -2,18 +2,13 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { claudePlugins } from "./claude-plugins.ts";
+import { implement, writeMarker } from "./implement-lane.ts";
 import { captureCapability, writeFenceCodes } from "./isolation-probes.ts";
 
 const { FOREMAN_E2E_REPO = "", FOREMAN_E2E_CAPABILITY_FILE = "" } = process.env;
-
-function writeMarker(name: string, value: object): void {
-  const target = `.foreman-e2e-${name}.json`;
-  writeFileSync(`${target}.tmp`, JSON.stringify(value), { mode: 0o600 });
-  renameSync(`${target}.tmp`, target);
-}
 
 async function holdUntilStopped(): Promise<void> {
   const timer = setInterval(String, 60_000);
@@ -46,6 +41,9 @@ const LANES: Readonly<Record<string, () => Promise<void>>> = {
     while (!existsSync(".foreman-e2e-exit")) await delay(200);
   },
   hold: holdUntilStopped,
+  implement: async () => {
+    if (await implement()) await holdUntilStopped();
+  },
   isolation: async () => {
     writeMarker("isolation", {
       ...writeFenceCodes(),
@@ -66,7 +64,12 @@ async function runLane(): Promise<void> {
     JSON.stringify({ type: "system", subtype: "init", session_id: session }),
   );
   writeMarker("session", { session, pid: process.pid });
-  await lane();
+  try {
+    await lane();
+  } catch (error) {
+    writeMarker("error", { error: String(error) });
+    throw error;
+  }
 }
 
 const argv = process.argv.slice(2);

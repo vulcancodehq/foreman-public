@@ -1,5 +1,6 @@
 mod admin_cli;
 mod foreman_daemon_e2e;
+mod loopback_hosts;
 mod pair_daemon_e2e;
 mod parity_cli;
 mod qad_e2e;

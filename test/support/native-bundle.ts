@@ -89,7 +89,12 @@ export const TEST_ONLY_RE =
 
 const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"];
 
-const TEST_BINARIES = ["foreman-e2e-foreman", "foreman-e2e-pair"];
+const TEST_BINARIES = [
+  "foreman-e2e-brokerd",
+  "foreman-e2e-foreman",
+  "foreman-e2e-foremand",
+  "foreman-e2e-pair",
+];
 
 /** Accepts exactly the ten production programs and no test-only path. */
 export function assertProductionBundle(

@@ -43,7 +43,7 @@ import {
   type RunSummary,
 } from "../scripts/macos-e2e/lib/summary.ts";
 import { planVersions } from "../scripts/macos-e2e/lib/versions.ts";
-import { SCENARIOS, planScenarios } from "../scripts/macos-e2e/run.ts";
+import { planScenarios } from "../scripts/macos-e2e/run.ts";
 import {
   EXPECTED,
   disposableHost,
@@ -265,10 +265,9 @@ test("sealed artifacts refuse a later change and releases out of order", (t) => 
 });
 
 test("scenario selection keeps run order and refuses unknown or repeated IDs", () => {
-  const all = [...SCENARIOS.keys()];
+  const all = planScenarios([]);
   const [first = "", second = "", third = ""] = all;
   assert.equal(all.length, 3);
-  assert.deepEqual(planScenarios([]), all);
   assert.deepEqual(planScenarios([third, first]), [first, third]);
   assert.throws(() => planScenarios(["missing"]), /unknown scenario/);
   assert.throws(() => planScenarios([second, second]), /more than once/);

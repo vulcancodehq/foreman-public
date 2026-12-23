@@ -25,9 +25,11 @@ import {
   SHIPPED_CARGO_PACKAGES,
   generateThirdPartyNotices,
 } from "../../packaging/third-party-notices.ts";
+import { prepareLoopback } from "../loopback/prepare-loopback.ts";
 import { withoutCredentials } from "./environment.ts";
 import { PublicFailure } from "./failure.ts";
 import { writeGhFixture } from "./fake-gh.ts";
+import { commitAll, git } from "./fixture-git.ts";
 import { BROKER_APPS, FIXTURE_REPO, REPOSITORY_FILES } from "./fixture.ts";
 import { artifactPaths, releaseAssets, sealArtifacts } from "./prepared.ts";
 import { run } from "./process.ts";
@@ -46,36 +48,9 @@ interface PrepareOptions {
   repoRoot: string;
   /** New directory outside every Git checkout. */
   artifacts: string;
+  /** Also builds the test-only hosts and installs the browser. */
+  loopback: boolean;
   report: (message: string) => void;
-}
-
-const git = (cwd: string, args: readonly string[]) =>
-  run(
-    "git",
-    [
-      "-c",
-      "user.name=Foreman E2E Fixture",
-      "-c",
-      "user.email=fixture@example.test",
-      ...args,
-    ],
-    {
-      cwd,
-      timeoutMs: 120_000,
-      env: {
-        ...withoutCredentials(process.env),
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-    },
-  );
-
-async function commitAll(directory: string): Promise<string> {
-  await git(directory, ["init", "--quiet", "--initial-branch=main"]);
-  await git(directory, ["add", "--all"]);
-  await git(directory, ["commit", "--quiet", "--message=Synthetic fixture"]);
-
-  return (await git(directory, ["rev-parse", "HEAD"])).stdout.trim();
 }
 
 async function copyAtVersion(
@@ -189,7 +164,7 @@ async function writeRepository(scratch: string, bare: string): Promise<string> {
 
 /** Builds both releases and every fixture. This is the only phase that may use the network. */
 export async function prepareArtifacts(options: PrepareOptions): Promise<void> {
-  const { repoRoot, artifacts, report } = options;
+  const { repoRoot, artifacts, loopback, report } = options;
   const versions = planVersions(workspaceVersion(repoRoot));
   const paths = artifactPaths(artifacts);
   mkdirSync(artifacts, { mode: 0o700 });
@@ -228,7 +203,17 @@ export async function prepareArtifacts(options: PrepareOptions): Promise<void> {
     writeGhFixture(paths.gh, FIXTURE_REPO);
     writeKeys(paths.keys);
     const headSha = await writeRepository(scratch, paths.repository);
-    sealArtifacts(artifacts, { versions, headSha });
+    const loopbackSha = loopback
+      ? await prepareLoopback({
+          repoRoot,
+          targetDir,
+          scratch,
+          version: versions.current,
+          paths: paths.loopback,
+          report,
+        })
+      : undefined;
+    sealArtifacts(artifacts, { versions, headSha, loopbackSha });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

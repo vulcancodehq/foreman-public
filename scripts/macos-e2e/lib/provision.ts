@@ -106,7 +106,7 @@ async function configureServices(host: Host, mode: Mode): Promise<void> {
   await configureSudoers(mode, founder);
   await configureBroker(mode, founder, { controlPlane: true });
   await configureRelay(mode, founder);
-  await configureReviewerAndQa(mode, founder, uids);
+  await configureReviewerAndQa({ mode, founder }, uids);
 }
 
 async function provisionRuntimeDirectories(): Promise<void> {
@@ -125,17 +125,22 @@ async function provisionRuntimeDirectories(): Promise<void> {
   ]);
 }
 
-async function installAgent(): Promise<void> {
+/** Writes the launch agent that `program` renders for itself. */
+export async function installAgent(
+  program = FOREMAND,
+  flags: readonly string[] = [],
+): Promise<void> {
   const { home, config, agent } = founderPaths();
-  const { stdout } = await run(FOREMAND, [
+  const { stdout } = await run(program, [
     "render-launchagent",
     "--home",
     home,
     "--bin",
-    FOREMAND,
+    program,
     "--config",
     config,
     "--create-log-dir",
+    ...flags,
   ]);
   mkdirSync(dirname(agent), { recursive: true, mode: 0o700 });
   await writePrivateFile(agent, stdout);

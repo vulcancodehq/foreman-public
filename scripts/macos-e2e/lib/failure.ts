@@ -20,7 +20,7 @@ export class CommandFailure extends PublicFailure {
 }
 
 const FRAME_RE =
-  /^\s+at .*\/scripts\/macos-e2e\/((?:lib|scenarios)\/[a-z-]+|run)\.ts:(\d{1,4}):\d+\)?$/;
+  /^\s+at .*\/scripts\/macos-e2e\/((?:lib|loopback|scenarios)\/[a-z-]+|run)\.ts:(\d{1,4}):\d+\)?$/;
 const MAX_FRAMES = 3;
 
 function sourceLines(error: Error): string {

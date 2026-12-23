@@ -3,7 +3,8 @@ import { PublicFailure } from "./failure.ts";
 /** The stock main ruleset evaluates `com.apple/*`, so a child anchor needs no change to host rules. */
 export const OFFLINE_ANCHOR = "com.apple/com.vulcancodehq.foreman.e2e.offline";
 
-const FIRST_LANE_PORT = 49_152;
+/** Lanes reach no loopback port below this one. */
+export const FIRST_LANE_PORT = 49_152;
 /** Login accounts, including the one that runs the CI agent, stay below every fenced UID. */
 export const LAST_LOGIN_UID = 600;
 

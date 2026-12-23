@@ -1,9 +1,13 @@
 /**
- * Runs the stock release binaries on a disposable macOS host.
+ * Runs Foreman's release binaries on a disposable macOS host.
  *
- *   run.ts prepare --artifacts <dir>                          builds fixtures; may use the network
- *   run.ts run --artifacts <dir> --home <dir> --summary <file> [--scenario <id>]...
- *   run.ts all --artifacts <dir> --home <dir> --summary <file> [--scenario <id>]...
+ *   run.ts prepare --artifacts <dir> [selection]              builds fixtures; may use the network
+ *   run.ts run --artifacts <dir> --home <dir> --summary <file> [selection]
+ *   run.ts all --artifacts <dir> --home <dir> --summary <file> [selection]
+ *
+ * The selection is `--suite stock|loopback|all`, or `--scenario <id>` once for each scenario. The
+ * default is the stock suite. The loopback suite replaces `foreman-brokerd` and `foremand` with
+ * test-only hosts that talk to a fake GitHub on 127.0.0.1.
  */
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -23,35 +27,88 @@ import { assertPristineHost } from "./lib/pristine.ts";
 import { interruptCommands } from "./lib/process.ts";
 import { quiesceHost } from "./lib/quiesce.ts";
 import {
+  DELEGATED_SCENARIO,
+  emptyNestedResult,
   emptySummary,
   recordScenario,
   type Check,
+  type NestedResult,
   type RunSummary,
+  type SuiteName,
 } from "./lib/summary.ts";
 import { supervise } from "./lib/supervise.ts";
+import { lifecycleAndArm } from "./scenarios/loopback-lifecycle-and-arm.ts";
+import { racesConflictsAndCatchup } from "./scenarios/loopback-races-conflicts-and-catchup.ts";
+import { visualQaAndDelegated } from "./scenarios/loopback-visual-qa-and-delegated.ts";
+import { onStage } from "./scenarios/loopback.ts";
 import { negativeSecurityIsolation } from "./scenarios/negative-security-isolation.ts";
 import { processLifecycle } from "./scenarios/process-lifecycle.ts";
 import { provisionAndUpgrade } from "./scenarios/provision-and-upgrade.ts";
 
-/** In run order: the upgrade scenario needs a host that no other scenario has provisioned. */
-export const SCENARIOS: ReadonlyMap<
-  string,
-  (host: Host, check: Check) => Promise<void>
-> = new Map([
-  ["stock-provision-and-upgrade", provisionAndUpgrade],
-  ["stock-negative-security-isolation", negativeSecurityIsolation],
-  ["stock-apfs-git-process-lifecycle", processLifecycle],
+type Scenario = (
+  host: Host,
+  check: Check,
+  nested: NestedResult,
+) => Promise<void>;
+
+/**
+ * In run order. The upgrade scenario needs a host that no other scenario has provisioned, and the
+ * loopback scenarios replace two services of the stock ones.
+ */
+const SUITES = {
+  stock: new Map<string, Scenario>([
+    ["stock-provision-and-upgrade", provisionAndUpgrade],
+    ["stock-negative-security-isolation", negativeSecurityIsolation],
+    ["stock-apfs-git-process-lifecycle", processLifecycle],
+  ]),
+  loopback: new Map<string, Scenario>([
+    ["loopback-lifecycle-and-arm", onStage(lifecycleAndArm)],
+    ["loopback-races-conflicts-and-catchup", onStage(racesConflictsAndCatchup)],
+    [DELEGATED_SCENARIO, onStage(visualQaAndDelegated)],
+  ]),
+} as const;
+
+const SCENARIOS: ReadonlyMap<string, Scenario> = new Map([
+  ...SUITES.stock,
+  ...SUITES.loopback,
 ]);
 
-export function planScenarios(requested: readonly string[]): string[] {
-  if (requested.some((id) => !SCENARIOS.has(id)))
+function parseSuite(value: string | undefined): SuiteName | undefined {
+  if (value === undefined) return undefined;
+  const suite = (["stock", "loopback", "all"] as const).find(
+    (name) => name === value,
+  );
+  if (!suite) throw new PublicFailure("An unknown suite is requested");
+
+  return suite;
+}
+
+/** Scenario IDs may come from either suite, unless `--suite` names one as well. */
+export function planScenarios(
+  requested: readonly string[],
+  suiteFlag?: string,
+): string[] {
+  const suite =
+    parseSuite(suiteFlag) ?? (requested.length === 0 ? "stock" : "all");
+  const available = [...(suite === "all" ? SCENARIOS : SUITES[suite]).keys()];
+  if (requested.some((id) => !available.includes(id)))
     throw new PublicFailure("An unknown scenario is requested");
   if (new Set(requested).size !== requested.length)
     throw new PublicFailure("A scenario is requested more than once");
 
-  return [...SCENARIOS.keys()].filter(
+  return available.filter(
     (id) => requested.length === 0 || requested.includes(id),
   );
+}
+
+/** Names the suite that a plan needs, which also decides what `prepare` builds. */
+export function suiteOf(planned: readonly string[]): SuiteName {
+  const [stock, loopback] = [SUITES.stock, SUITES.loopback].map((suite) =>
+    planned.some((id) => suite.has(id)),
+  );
+  if (stock && loopback) return "all";
+
+  return loopback ? "loopback" : "stock";
 }
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -70,10 +127,12 @@ async function runScenarios(
     const scenario = SCENARIOS.get(id);
     if (!scenario) throw new PublicFailure("An unknown scenario is planned");
     report(`running ${id}`);
+    const nested = emptyNestedResult();
+    if (id === DELEGATED_SCENARIO) summary.delegated_acceptance = nested;
     const result = await recordScenario(
       id,
       async (check) => {
-        await scenario(host, check);
+        await scenario(host, check, nested);
         await host.fence.assertQuiet(`during ${id}`);
         check("offline: PF blocked no unexpected packet", true);
       },
@@ -81,6 +140,14 @@ async function runScenarios(
     );
     summary.scenarios.push(result);
     if (result.status === "failed") return;
+  }
+}
+
+async function quiesce(host: Host): Promise<void> {
+  try {
+    await quiesceHost(host.uids, { urgent: interrupted });
+  } finally {
+    await host.closeLoopback?.();
   }
 }
 
@@ -94,7 +161,7 @@ async function runOffline(
   keepDiagnosticsIn(join(options.home, "diagnostics.ndjson"));
   enterOfflineEnvironment(realpathSync(options.home));
   const host = await openHost(repoRoot, artifacts);
-  const summary = emptySummary(artifacts.versions);
+  const summary = emptySummary(artifacts.versions, suiteOf(planned));
 
   return supervise(
     summary,
@@ -102,7 +169,7 @@ async function runOffline(
     {
       fence: host.fence,
       runScenarios: () => runScenarios(host, planned, summary),
-      quiesce: () => quiesceHost(host.uids, { urgent: interrupted }),
+      quiesce: () => quiesce(host),
       interrupted: () => interrupted,
       writeSummary: (final) => {
         mkdirSync(dirname(options.summary), { recursive: true });
@@ -123,6 +190,7 @@ function parseCommand(argv: string[]) {
       artifacts: { type: "string" },
       home: { type: "string" },
       summary: { type: "string" },
+      suite: { type: "string" },
       scenario: { type: "string", multiple: true, default: [] },
     },
   });
@@ -137,7 +205,11 @@ function parseCommand(argv: string[]) {
     return resolve(value);
   };
 
-  return { command, path, planned: planScenarios(values.scenario) };
+  return {
+    command,
+    path,
+    planned: planScenarios(values.scenario, values.suite),
+  };
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -151,7 +223,12 @@ async function main(argv: string[]): Promise<void> {
   if (command !== "prepare") assertDisposableMacOSRunner(currentHost());
   if (command !== "run") {
     keepDiagnosticsIn(`${artifacts}.diagnostics.ndjson`);
-    await prepareArtifacts({ repoRoot, artifacts, report });
+    await prepareArtifacts({
+      repoRoot,
+      artifacts,
+      loopback: suiteOf(planned) !== "stock",
+      report,
+    });
   }
   if (command === "prepare") return;
   const problems = await runOffline(

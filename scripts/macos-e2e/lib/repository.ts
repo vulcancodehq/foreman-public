@@ -44,14 +44,31 @@ export async function registerRepository(host: Host): Promise<void> {
   await restartSidecars(["brokerd"], false);
   await restartForemand();
   await waitForForemand(false);
-  const config = join(founderPaths().home, "foreman.yml");
-  await writePrivateFile(config, CONTRACT_YAML);
   const { headSha, repository } = host.artifacts;
+  await registerCheckout({
+    checkout: repository,
+    headSha,
+    contract: CONTRACT_YAML,
+  });
+  host.repositoryRegistered = true;
+}
+
+export async function registerCheckout({
+  checkout,
+  headSha,
+  contract,
+}: {
+  checkout: string;
+  headSha: string;
+  contract: string;
+}): Promise<void> {
+  const config = join(founderPaths().home, "foreman.yml");
+  await writePrivateFile(config, contract);
   await foremanJson([
     "register",
     FIXTURE_REPO,
     "--checkout-path",
-    repository,
+    checkout,
     "--default-branch",
     "main",
     "--default-sha",
@@ -61,7 +78,6 @@ export async function registerRepository(host: Host): Promise<void> {
     "--config-sha",
     headSha,
   ]);
-  host.repositoryRegistered = true;
 }
 
 async function seedIssue(host: Host, number: number): Promise<void> {

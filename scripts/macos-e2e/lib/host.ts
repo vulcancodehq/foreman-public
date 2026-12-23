@@ -2,6 +2,7 @@ import { cpSync, constants, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { jsonRecord } from "../../distribution/json.ts";
+import type { Fields } from "../../packaging/json-fields.ts";
 import { USERS, reserveUids, uidOf, type Uids } from "./accounts.ts";
 import type { Mode } from "./configure.ts";
 import { PublicFailure } from "./failure.ts";
@@ -27,6 +28,8 @@ export interface Host {
   gh: string;
   fence: OfflineFence;
   mode?: Mode;
+  /** Ends the fake GitHub, which would otherwise keep this process alive. */
+  closeLoopback?: () => Promise<void>;
   repositoryRegistered: boolean;
 }
 
@@ -94,11 +97,35 @@ export async function verifyEgressBlocked(
   user: string,
 ): Promise<void> {
   const uid = uidOf(host.uids, user);
-  await host.fence.verifyAccount({ user, uid }, async (name) => {
-    const args = [NODE, `${DRIVERS}/egress-probe.ts`, name];
+  await host.fence.verifyAccount({ user, uid }, (name) => probeAs(user, name));
+}
 
-    return jsonRecord(JSON.parse((await asUser(user, args)).stdout));
-  });
+async function probeAs(user: string, ...args: string[]): Promise<Fields> {
+  const probe = [NODE, `${DRIVERS}/egress-probe.ts`, ...args];
+
+  return jsonRecord(JSON.parse((await asUser(user, probe)).stdout));
+}
+
+/**
+ * Proves that the founder and every service reach a loopback port, and that PF keeps both lanes
+ * from it.
+ */
+export async function verifyLowPort(host: Host, port: number): Promise<void> {
+  const lanes: string[] = [USERS.primary, USERS.routed];
+  const services = Object.values(USERS).filter((user) => !lanes.includes(user));
+  const probe = ["loopback-tcp", String(port)];
+  const reached = [
+    await runJson(NODE, [`${DRIVERS}/egress-probe.ts`, ...probe]),
+  ];
+  for (const user of services) reached.push(await probeAs(user, ...probe));
+  if (reached.some(({ status }) => status !== "connected"))
+    throw new PublicFailure("A service cannot reach a port of the suite");
+  for (const user of lanes)
+    await host.fence.verifyLowPort(
+      { user, uid: uidOf(host.uids, user) },
+      port,
+      () => probeAs(user, ...probe),
+    );
 }
 
 export const upgradeEnvironment = (host: Host): NodeJS.ProcessEnv => ({

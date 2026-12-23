@@ -102,10 +102,16 @@ export function ghFixture(t: TestContext, versions: readonly string[]): string {
   return fixture;
 }
 
-/** Answers `pfctl` and `route` from memory with one counter for each loaded rule. */
+/** What `route` prints when the kernel refuses a change. It still exits with 0. */
+const ROUTE_REFUSED =
+  "\nroute: writing to routing socket: Network is unreachable\n";
+
+/** Answers `pfctl`, `ifconfig` and `route` from memory with one counter for each loaded rule. */
 export class FakePacketFilter {
   readonly commands: string[] = [];
   readonly counters = new Map(offlineRules(UIDS).map((rule) => [rule, 0]));
+  /** The IPv6 addresses of `lo0`. */
+  loopback = new Set(["::1", "fe80::1%lo0"]);
   ipv6Route = false;
   failOn = "";
 
@@ -131,10 +137,14 @@ export class FakePacketFilter {
     const command = `${program} ${args.join(" ")}`;
     this.commands.push(command);
     if (this.failOn && command.includes(this.failOn))
-      return Promise.reject(new Error("the command failed"));
+      return program === "/sbin/route"
+        ? Promise.resolve(ROUTE_REFUSED)
+        : Promise.reject(new Error("the command failed"));
     if (args.includes("-E"))
       return Promise.resolve("No ALTQ support\npf enabled\nToken : 987654\n");
     if (args.includes("-vs")) return Promise.resolve(this.rules());
+    if (program === "/sbin/ifconfig")
+      return Promise.resolve(this.#ifconfig(args));
 
     return Promise.resolve(
       args.includes("get") && !this.ipv6Route
@@ -142,6 +152,17 @@ export class FakePacketFilter {
         : "",
     );
   };
+
+  #ifconfig([, , address, ...change]: readonly string[]): string {
+    if (address === undefined)
+      return [...this.loopback]
+        .map((owned) => `\tinet6 ${owned} prefixlen 128 \n`)
+        .join("");
+    if (change.includes("-alias")) this.loopback.delete(address);
+    else this.loopback.add(address);
+
+    return "";
+  }
 }
 
 export function passingSummary(): RunSummary {

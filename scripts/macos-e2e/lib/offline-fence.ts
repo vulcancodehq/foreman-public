@@ -47,12 +47,13 @@ interface Account {
 type ProbeRunner = (probe: EgressProbe) => Promise<Fields>;
 
 export type RootCommand = (
-  program: "/sbin/pfctl" | "/sbin/route",
+  program: "/sbin/ifconfig" | "/sbin/pfctl" | "/sbin/route",
   args: readonly string[],
   input?: string,
 ) => Promise<string>;
 
-const DOCUMENTATION_IPV6 = ["-inet6", "2001:db8::/32", "::1"] as const;
+const LOOPBACK_ALIAS = "2001:db8::2";
+const DOCUMENTATION_IPV6 = ["-inet6", "2001:db8::/32", LOOPBACK_ALIAS] as const;
 
 /** Refuses a redirect probe that did not first follow its loopback hop, and any connection. */
 function failedStatus(
@@ -129,14 +130,35 @@ export class OfflineFence {
     this.#baseline = await this.#read();
   }
 
-  /** Without an IPv6 route the kernel fails the call before PF can count the packet. */
+  /**
+   * Without an IPv6 route the kernel fails the call before PF can count the packet. Without a
+   * global address on `lo0` it sends from `fe80::1%lo0`, which PF cannot match to a user.
+   */
   async #routeDocumentationPrefix(): Promise<void> {
     const lookup = ["-n", "get", "-inet6", "2001:db8::1"];
     if (!/not in table/.test(await this.#root("/sbin/route", lookup))) return;
-    await this.#root("/sbin/route", ["-n", "add", ...DOCUMENTATION_IPV6]);
+    await this.#addLoopbackAlias();
+    await this.#changeRoute("add");
+    this.#release.push(() => this.#changeRoute("delete"));
+  }
+
+  /** `ifconfig` also accepts an address that the host already has, which the fence must keep. */
+  async #addLoopbackAlias(): Promise<void> {
+    const list = ["lo0", "inet6"];
+    const addresses = await this.#root("/sbin/ifconfig", list);
+    if (addresses.split(/\s+/).includes(LOOPBACK_ALIAS)) return;
+    const alias = [...list, LOOPBACK_ALIAS];
+    await this.#root("/sbin/ifconfig", [...alias, "prefixlen", "128", "alias"]);
     this.#release.push(() =>
-      this.#root("/sbin/route", ["-n", "delete", ...DOCUMENTATION_IPV6]),
+      this.#root("/sbin/ifconfig", [...alias, "-alias"]),
     );
+  }
+
+  /** `route` exits with 0 even when the kernel refuses the change. */
+  async #changeRoute(change: "add" | "delete"): Promise<void> {
+    const args = ["-n", change, ...DOCUMENTATION_IPV6];
+    if (/writing to routing socket/.test(await this.#root("/sbin/route", args)))
+      throw new PublicFailure(`The kernel refused to ${change} the IPv6 route`);
   }
 
   async #read(): Promise<RuleCounters> {
@@ -152,7 +174,7 @@ export class OfflineFence {
     return this.#lanes.has(uid) ? LANE_PROBES : EGRESS_PROBES;
   }
 
-  /** Proves that each probe advances exactly the rule that covers it, then sets a new baseline. */
+  /** Proves that each probe advances exactly the rule that covers it, and moves the baseline past it. */
   async verifyAccount(account: Account, runProbe: ProbeRunner): Promise<void> {
     const { user, uid } = account;
     await this.#probe(account, this.probesOf(uid), runProbe);
@@ -179,11 +201,12 @@ export class OfflineFence {
     runProbe: ProbeRunner,
   ): Promise<void> {
     await this.assertQuiet(`before the negative control of ${user}`);
-    let before = this.#baseline;
     for (const probe of probes) {
       failedStatus(probe, await runProbe(probe));
       const after = await this.#read();
-      const counted = blockedSince(before, after).map(({ rule }) => rule);
+      const counted = blockedSince(this.#baseline, after).map(
+        ({ rule }) => rule,
+      );
       const expected = ruleText(RULE_OF[probe], uid);
       if (!counted.includes(expected))
         throw new PublicFailure(
@@ -191,9 +214,8 @@ export class OfflineFence {
         );
       if (counted.length > 1)
         throw new PublicFailure(`PF counted other packets during ${probe}`);
-      before = after;
+      this.#baseline = after;
     }
-    this.#baseline = before;
   }
 
   /** Fails on any packet blocked since the last baseline, even when its sender hid the error. */

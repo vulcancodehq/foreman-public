@@ -181,34 +181,29 @@ test("a sample without the exact rule set fails closed", async () => {
   assert.throws(() => parseRuleCounters(counterOnly, offlineRules(UIDS)));
 });
 
-test("lowering the fence releases only what raising it added", async () => {
-  for (const ipv6Route of [false, true]) {
-    const pf = Object.assign(new FakePacketFilter(), { ipv6Route });
+test("a failed probe leaves only its own packets unexpected", async () => {
+  for (const stray of [0, 2]) {
+    const pf = new FakePacketFilter();
     const fence = await OfflineFence.raise(pf.run, UIDS);
-    pf.commands.length = 0;
-    await fence.lower();
-    await fence.lower();
-    const [token, rules] = pf.commands.slice(-2);
-    assert.equal(token, "/sbin/pfctl -X 987654");
-    assert.match(rules ?? "", FLUSH);
-    assert.equal(pf.commands.length, ipv6Route ? 2 : 3);
-  }
-});
+    const probed: string[] = [];
+    await assert.rejects(
+      fence.verifyAccount(LANE, (probe) => {
+        probed.push(probe);
+        if (probe === "ipv4") pf.block("inet tcp", LANE_UID);
+        else pf.block("inet udp", LANE_UID, stray);
 
-test("a partly raised fence is lowered", async () => {
-  for (const [failOn, released] of [
-    [" -f -", []],
-    ["-E", []],
-    ["route -n add", ["/sbin/pfctl -X 987654"]],
-    ["-vs", [/route -n delete/, "/sbin/pfctl -X 987654"]],
-  ] as const) {
-    const pf = Object.assign(new FakePacketFilter(), { failOn });
-    await assert.rejects(OfflineFence.raise(pf.run, UIDS), failOn);
-    const commands = pf.commands.slice(-1 - released.length);
-    assert.match(commands.pop() ?? "", FLUSH);
-    for (const [index, expected] of released.entries())
-      if (typeof expected === "string") assert.equal(commands[index], expected);
-      else assert.match(commands[index] ?? "", expected);
+        return Promise.resolve(refusal(probe));
+      }),
+    );
+    assert.deepEqual(probed, ["ipv4", "ipv6"]);
+    assert.deepEqual(fence.verifiedAccounts, []);
+    const quiet = fence.assertQuiet("after the failed probe");
+    if (stray === 0) await quiet;
+    else await assert.rejects(quiet);
+    assert.equal(fence.unexpectedBlockedPackets, stray);
+    pf.block("inet tcp", LANE_UID);
+    await assert.rejects(fence.assertQuiet("after another packet"));
+    assert.equal(fence.unexpectedBlockedPackets, stray + 1);
   }
 });
 
@@ -298,6 +293,7 @@ test("every failure around the scenarios fails the verdict and lowers the fence"
     ["interrupted", { interrupted: () => true }, ""],
     ["final-egress-check", {}, "-vs"],
     ["teardown", {}, "-X"],
+    ["teardown", {}, "route -n delete"],
   ];
   for (const [failure, overrides, failOn] of cases) {
     const pf = new FakePacketFilter();

@@ -154,9 +154,41 @@ fn a_review_refused_for_a_moved_head_exits_like_a_stale_wait() {
     }
 }
 
+const TOKEN: &str = "v1.fixture-claims.fixture-signature";
+
+fn refuse_and_echo_capability(code: &'static str) -> MockRpcServer {
+    MockRpcServer::start("daemon.sock", move |_: &str, params: &Value| {
+        let sent = params["capability"].as_str().unwrap_or("nothing");
+        Err(RpcError::new(code, format!("refused {sent}")))
+    })
+}
+
+fn refused_call(
+    server: &MockRpcServer,
+    (command, extra, socket_env, capability): (&str, &[&str], &str, Option<&str>),
+    exit: i32,
+) -> (String, Value) {
+    let mut pair = Command::new(pair_bin());
+    pair.arg("--json")
+        .args(command.split_whitespace())
+        .args(extra)
+        .env(socket_env, &server.socket_path)
+        .env_remove(FOREMAN_LANE_CAP_ENV);
+    if let Some(token) = capability {
+        pair.env(FOREMAN_LANE_CAP_ENV, token);
+    }
+    let out = pair.output().unwrap();
+    let shown = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{command}: {shown}");
+    assert!(shown.contains("refused"), "{command}: {shown}");
+    assert!(!shown.contains("fixture"), "{command}: {shown}");
+    let mut calls = std::mem::take(&mut *server.captured.lock().unwrap());
+    assert_eq!(calls.len(), 1, "{command}");
+    calls.remove(0)
+}
+
 #[test]
 fn reviewer_operations_forward_the_lane_capability_and_never_show_it() {
-    const TOKEN: &str = "v1.fixture-claims.fixture-signature";
     let (sha, digest) = ("a".repeat(40), "c".repeat(64));
     let finding = "--repo acme/app --pr 7 --loop-id l1 --round 1 --finding 1.1";
     let operations = [
@@ -185,33 +217,83 @@ fn reviewer_operations_forward_the_lane_capability_and_never_show_it() {
         ),
         ("reviewer.ping", "ping".to_owned()),
     ];
-    let echo = |_: &str, params: &Value| {
-        let sent = params["capability"].as_str().unwrap_or("nothing");
-        Err(RpcError::new("forbidden", format!("refused {sent}")))
-    };
-    let server = MockRpcServer::start("reviewer.sock", echo);
-    for (op, command) in operations {
-        for (env, sent) in [(Some(TOKEN), Some(TOKEN)), (Some("  "), None), (None, None)] {
-            let sent = sent.filter(|_| op != "reviewer.ping");
-            let mut pair = Command::new(pair_bin());
-            pair.arg("--json")
-                .args(command.split_whitespace())
-                .env("PAIR_REVIEWER_SOCKET", &server.socket_path)
-                .env_remove(FOREMAN_LANE_CAP_ENV);
-            if let Some(token) = env {
-                pair.env(FOREMAN_LANE_CAP_ENV, token);
+    for code in ["forbidden", "stale_pr"] {
+        let server = refuse_and_echo_capability(code);
+        for (op, command) in &operations {
+            let has_stale_exit = matches!(*op, "reviewer.review" | "reviewer.wait");
+            let exit = match code {
+                "stale_pr" if has_stale_exit => 3,
+                _ => EXIT_USAGE_OR_ERROR,
+            };
+            for (env, sent) in [(Some(TOKEN), Some(TOKEN)), (Some("  "), None), (None, None)] {
+                let sent = sent.filter(|_| *op != "reviewer.ping");
+                let (called, params) =
+                    refused_call(&server, (command, &[], "PAIR_REVIEWER_SOCKET", env), exit);
+                assert_eq!(called, *op);
+                let capability = params.get("capability");
+                assert_eq!(capability, sent.map(Value::from).as_ref(), "{op} {env:?}");
             }
-            let out = pair.output().unwrap();
-            assert_eq!(out.status.code(), Some(EXIT_USAGE_OR_ERROR), "{op}");
-            let shown = [out.stdout, out.stderr].concat();
-            let shown = String::from_utf8(shown).unwrap();
-            assert!(shown.contains("refused"), "{op}: {shown}");
-            assert!(!shown.contains(TOKEN), "{op}: {shown}");
-            let calls = std::mem::take(&mut *server.captured.lock().unwrap());
-            assert_eq!(calls.len(), 1, "{op}");
-            assert_eq!(calls[0].0, op);
-            let capability = calls[0].1.get("capability");
-            assert_eq!(capability, sent.map(Value::from).as_ref(), "{op} {env:?}");
+        }
+    }
+}
+
+#[test]
+fn qa_operations_forward_the_lane_capability_only_to_the_lane_socket() {
+    const LANE: &str = "PAIR_QA_LANE_SOCKET";
+    const FOUNDER: &str = "PAIR_QA_FOUNDER_SOCKET";
+    const OWN_TOKEN: &str = "v1.fixture-input.fixture-signature";
+    let tmp = TempDir::new().unwrap();
+    let sha = "a".repeat(40);
+    let revision = json!({ "repo": "acme/app", "pr": 7, "head_sha": sha, "base_sha": sha });
+    let mut authorized = revision.clone();
+    authorized["capability"] = json!(OWN_TOKEN);
+    let [plain, with_token] =
+        [("plain.json", &revision), ("token.json", &authorized)].map(|(name, params)| {
+            let path = tmp.path().join(name);
+            fs::write(&path, params.to_string()).unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+    let status = format!("status-qa --repo acme/app --pr 7 --head {sha} --base {sha}");
+    let founder_status = format!("{status} --founder");
+    let nothing = json!({});
+    let server = refuse_and_echo_capability("forbidden");
+    let check = |op: &str, command, input: Option<&str>, socket, params: &Value, forwards| {
+        let input = input.map(|path| ["--input", path]);
+        let input = input.as_ref().map_or(&[][..], |input| input);
+        for (env, token) in [(Some(TOKEN), Some(TOKEN)), (Some("  "), None), (None, None)] {
+            let mut expected = params.clone();
+            if let Some(token) = token.filter(|_| forwards) {
+                expected["capability"] = json!(token);
+            }
+            let sent = refused_call(&server, (command, input, socket, env), EXIT_USAGE_OR_ERROR);
+            assert_eq!(
+                sent,
+                (op.to_owned(), expected),
+                "{command} {input:?} {env:?}"
+            );
+        }
+    };
+    check("qa.ping", "qa-ping", None, LANE, &nothing, false);
+    check("qa.status", &status, None, LANE, &revision, true);
+    check(
+        "qa.status",
+        &founder_status,
+        None,
+        FOUNDER,
+        &revision,
+        false,
+    );
+    for (op, command) in [("qa.gate", "qa-gate"), ("qa.publish", "qa-publish")] {
+        check(op, command, Some(&plain), LANE, &revision, true);
+        check(op, command, Some(&with_token), LANE, &authorized, false);
+    }
+    for (op, command) in [
+        ("qa.gate", "qa-gate --founder"),
+        ("qa.publish", "qa-publish --founder"),
+        ("qa.assess", "qa-assess"),
+    ] {
+        for input in [&plain, &with_token] {
+            check(op, command, Some(input), FOUNDER, &revision, false);
         }
     }
 }

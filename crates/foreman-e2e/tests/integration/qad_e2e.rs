@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use foreman_ipc::current_euid;
+use foreman_ipc::{IpcError, current_euid};
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, PeerRole, WatchEvent};
 use foreman_qa::test_support::{MockCapture, MockQaGitHub, MockQaGitHubSpec, MockVision};
 use foreman_qad::broker::{
     BoxFuture as BrokerBoxFuture, BrokerClientError, BrokerPingStatus, BrokerResult, BrokerToken,
-    QaBrokerClient,
+    CapabilityBroker, CapabilitySyncState, QaBrokerClient, RevocationCheck,
 };
 use foreman_qad::config::{QadConfig, SystemQaConfigLayer};
 use foreman_qad::foreman_github::{GitHubClient, GovernorConfig};
@@ -26,7 +26,7 @@ use foreman_qad::peer::OsPeerAuthenticator;
 use foreman_qad::rpc::{ERR_BROKER_ERROR, ERR_FORBIDDEN};
 use foreman_qad::secrecy::SecretString;
 use foreman_qad::service::{QadServer, QadService};
-use foreman_test_support::{FixedClock, make_seeded_png, rpc_ok};
+use foreman_test_support::{FakeCapabilityBroker, FixedClock, make_seeded_png, rpc_ok};
 use foremand::{ForemandBuilder, InMemoryBrokerClient, SidecarEndpoints};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -48,7 +48,8 @@ const APP_IDS: AppIdentities = AppIdentities {
     foreman_app_id: 1001,
 };
 
-struct StaticBroker;
+#[derive(Default)]
+struct StaticBroker(FakeCapabilityBroker);
 fn mk_tok(s: &'static str) -> BrokerBoxFuture<'static, BrokerResult<BrokerToken>> {
     Box::pin(async move {
         Ok(BrokerToken {
@@ -59,6 +60,14 @@ fn mk_tok(s: &'static str) -> BrokerBoxFuture<'static, BrokerResult<BrokerToken>
             app_slug: None,
         })
     })
+}
+impl CapabilityBroker for StaticBroker {
+    fn sync_capability_state(&self) -> BrokerBoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
+        self.0.sync_capability_state()
+    }
+    fn is_revoked(&self, cap_id: Uuid) -> BrokerBoxFuture<'_, Result<RevocationCheck, IpcError>> {
+        self.0.is_revoked(cap_id)
+    }
 }
 impl QaBrokerClient for StaticBroker {
     fn ping(&self) -> BrokerBoxFuture<'_, BrokerResult<BrokerPingStatus>> {
@@ -213,7 +222,7 @@ fn pair_cli_dual_socket_qad_e2e_covers_ping_status_assess_publish_and_gate() {
             cfg,
             store,
             foreman_qad::service::QadDependencies {
-                broker: Arc::new(StaticBroker),
+                broker: Arc::new(StaticBroker::default()),
                 github: gh,
                 executor: Arc::new(cap),
                 assessor: foreman_qad::service::QaAssessor::Injected(Arc::new(vis)),

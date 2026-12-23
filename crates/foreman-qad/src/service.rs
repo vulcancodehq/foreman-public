@@ -5,6 +5,7 @@
 //! enforcing channel and peer-role separation exclusively via listener identity + kernel UID,
 //! with separate lane/founder connection pools so lane traffic can never starve founder traffic.
 
+mod lane_auth;
 mod watch_events;
 
 use std::collections::{BTreeSet, HashMap};
@@ -16,9 +17,9 @@ use std::time::Duration;
 use foreman_github::{GitHubClient, GitHubError, RequestOptions, SecretString};
 use foreman_host_config::roles::RolesError;
 use foreman_ipc::{
-    BoundUnixSocket, BoxFuture as IpcBoxFuture, IpcError, PeerCredentials, RpcAction,
-    RpcConnection, RpcHandler, ServerShutdown, UnixRpcDaemonServer, UnixRpcServerConfig,
-    bind_unix_socket,
+    BoundUnixSocket, BoxFuture as IpcBoxFuture, CapabilityVerifier, IpcError, PeerCredentials,
+    RevocationPolicy, RpcAction, RpcConnection, RpcHandler, ServerShutdown, UnixRpcDaemonServer,
+    UnixRpcServerConfig, bind_unix_socket,
 };
 use foreman_protocol::sidecar_watch::SidecarChange;
 use foreman_protocol::{
@@ -50,10 +51,11 @@ use crate::rpc::{
     AssessParams, AssessmentTarget, CancelTarget, ERR_BROKER_ERROR, ERR_CANCELLED, ERR_FORBIDDEN,
     ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_FOUND, ERR_QA_ERROR,
     ERR_RATE_LIMITED, ERR_SHUTTING_DOWN, ERR_STORE_ERROR, ERR_UNKNOWN_OP, GateParams,
-    PublishParams, QaOp, is_op_allowed_on_channel, parse_assess_params, parse_cancel_params,
-    parse_gate_params, parse_publish_params_with_policy, parse_status_params,
+    PublishParams, QaOp, StatusParams, is_op_allowed_on_channel, parse_assess_params,
+    parse_cancel_params, parse_gate_params, parse_publish_params_with_policy, parse_status_params,
 };
 use crate::vision_backend::{VisionBackend, VisionSelection, sweep_orphaned_vision_dirs_in};
+use lane_auth::{Caller, PullTarget, VerifiedPulls};
 use watch_events::{QaSubject, QaWatch, assessment_change, gate_change};
 
 const DEFAULT_MAX_LANE_CONNS: usize = 48;
@@ -158,6 +160,8 @@ pub struct QadService {
     limits: QadServerLimits,
     store: Store,
     broker: Arc<dyn QaBrokerClient>,
+    capabilities: CapabilityVerifier,
+    verified_pulls: Mutex<VerifiedPulls>,
     github: Arc<GitHubClient>,
     executor: Arc<dyn CaptureExecutor>,
     assessor: QaAssessor,
@@ -172,11 +176,18 @@ pub struct QadService {
 impl QadService {
     pub fn new(config: QadConfig, store: Store, deps: QadDependencies) -> Self {
         let started_at = deps.clock.now_unix();
+        let capabilities = CapabilityVerifier::new(
+            deps.broker.clone(),
+            Arc::clone(&deps.clock),
+            RevocationPolicy::AskBroker,
+        );
         Self {
             config: Arc::new(config),
             limits: QadServerLimits::default(),
             store,
             broker: deps.broker,
+            capabilities,
+            verified_pulls: Mutex::default(),
             github: deps.github,
             executor: deps.executor,
             assessor: deps.assessor,
@@ -278,9 +289,9 @@ impl QadService {
             QaOp::Assess => self.handle_assess(req.params).await,
             QaOp::Cancel => self.handle_cancel(req.params),
             QaOp::Publish => self.handle_publish(ch, role, req.params).await,
-            QaOp::Gate => self.handle_gate(req.params).await,
+            QaOp::Gate => self.handle_gate(role, req.params).await,
             QaOp::RevokeNonUiGate => self.revoke_non_ui_gate(req.params).await,
-            QaOp::Status => self.handle_status(req.params).await,
+            QaOp::Status => self.handle_status(role, req.params).await,
             QaOp::WatchEvents => {
                 parse_empty_params(req.params, op.as_str())?;
                 self.watch_events.snapshot()
@@ -453,7 +464,7 @@ impl QadService {
                 base_sha: input.base_sha,
                 evidence_commit: None,
             };
-            self.reconcile_gate(revision, &qa).await?;
+            self.reconcile_gate(&Caller::Founder, revision, &qa).await?;
             return Ok((
                 json!({"already_assessed": true}),
                 AssessmentOutcome::AlreadyAssessed,
@@ -488,10 +499,12 @@ impl QadService {
             .qa_evidence_token(&config.evidence_repo)
             .await
             .map_err(map_broker)?;
-        let (summary, gate) = pipe
+        let published = pipe
             .run_pinned(&config, &qa.token, &ev.token, input.screens)
-            .await
-            .map_err(map_qa)?;
+            .await;
+        let target = PullTarget::new(&config.repo, config.pr, &config.head_sha);
+        self.observe_publication(target, &published);
+        let (summary, gate) = published.map_err(map_qa)?;
         if matches!(
             gate.conclusion,
             GateConclusion::Failure | GateConclusion::ActionRequired
@@ -630,14 +643,18 @@ impl QadService {
         &self,
         ch: QaChannel,
         role: Option<PeerRole>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, RpcError> {
+        let caller = self.authenticate(role, &mut params).await?;
         let allow_images = ch == QaChannel::Founder && matches!(role, Some(PeerRole::Founder));
         let i = tokio::task::spawn_blocking(move || {
             parse_publish_params_with_policy(params, allow_images)
         })
         .await
         .map_err(|error| rpc_err(ERR_INTERNAL, error.to_string()))??;
+        let qa = self.broker.qa_token(&i.repo).await.map_err(map_broker)?;
+        let target = PullTarget::new(&i.repo, i.pr, &i.head_sha);
+        self.authorize_pull(&caller, target, &qa.token).await?;
         let (findings, verified_ev_commit) = if !allow_images {
             self.assessed_evidence(&i).await?
         } else {
@@ -650,7 +667,6 @@ impl QadService {
             None
         };
 
-        let qa = self.broker.qa_token(&i.repo).await.map_err(map_broker)?;
         let (evidence, commit) = if let Some(planned) = planned {
             let ev_repo = &self.config.evidence_repo;
             let ev = self
@@ -695,9 +711,10 @@ impl QadService {
             findings,
             evidence_commit: commit,
         };
-        let review = publish_pr_review(&self.github, &qa.token, &req)
-            .await
-            .map_err(map_qa)?;
+        let published = publish_pr_review(&self.github, &qa.token, &req).await;
+        let target = PullTarget::new(&req.repo, req.pr, &req.head_sha);
+        self.observe_publication(target, &published);
+        let review = published.map_err(map_qa)?;
         Ok(json!({ "evidence": evidence, "review": review }))
     }
 
@@ -774,13 +791,25 @@ impl QadService {
         Ok((derived_findings, Some(authoritative.to_owned())))
     }
 
-    async fn handle_gate(&self, params: Value) -> Result<Value, RpcError> {
+    async fn handle_gate(
+        &self,
+        role: Option<PeerRole>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.authenticate(role, &mut params).await?;
         let p = parse_gate_params(params)?;
         let qa = self.broker.qa_token(&p.repo).await.map_err(map_broker)?;
-        self.reconcile_gate(p, &qa).await
+        let target = PullTarget::new(&p.repo, p.pr, &p.head_sha);
+        self.authorize_pull(&caller, target, &qa.token).await?;
+        self.reconcile_gate(&caller, p, &qa).await
     }
 
-    async fn reconcile_gate(&self, p: GateParams, qa: &BrokerToken) -> Result<Value, RpcError> {
+    async fn reconcile_gate(
+        &self,
+        caller: &Caller,
+        p: GateParams,
+        qa: &BrokerToken,
+    ) -> Result<Value, RpcError> {
         let qa_token = &qa.token;
         let _guard = self
             .gate_locks
@@ -819,7 +848,10 @@ impl QadService {
                 },
             )
         } else {
-            self.review_gate_evidence(&p, qa).await?
+            let evidence = self.review_gate_evidence(&p, qa).await?;
+            let target = PullTarget::new(&p.repo, p.pr, &p.head_sha);
+            self.authorize_live_pull(caller, target, qa_token).await?;
+            evidence
         };
         let eval = evaluate_qa_gate(&GateEvaluationInput {
             repo: p.repo.clone(),
@@ -895,14 +927,19 @@ impl QadService {
         pr: u64,
         token: &SecretString,
     ) -> Result<Value, RpcError> {
-        self.github
+        let live: Value = self
+            .github
             .get(
                 token,
                 &format!("/repos/{repo}/pulls/{pr}"),
                 RequestOptions::default(),
             )
             .await
-            .map_err(|error| map_qa(error.into()))
+            .map_err(|error| map_qa(error.into()))?;
+        if let Some(head) = live["head"]["sha"].as_str() {
+            self.observe_head(repo, pr, head);
+        }
+        Ok(live)
     }
 
     async fn review_gate_evidence(
@@ -1002,13 +1039,31 @@ impl QadService {
         Ok(json!({ "gate_check_run_id": first_id }))
     }
 
-    async fn handle_status(&self, params: Value) -> Result<Value, RpcError> {
-        let p = parse_status_params(params)?;
-        let token = match self.broker.qa_token(&p.repo).await {
-            Ok(token) => Some(token),
-            Err(error) if !p.visual_qa_required_check && error.is_qa_app_unconfigured() => None,
+    async fn status_token(
+        &self,
+        caller: &Caller,
+        p: &StatusParams,
+    ) -> Result<Option<BrokerToken>, RpcError> {
+        let qa = match self.broker.qa_token(&p.repo).await {
+            Ok(token) => token,
+            Err(error) if !p.visual_qa_required_check && error.is_qa_app_unconfigured() => {
+                return Ok(None);
+            }
             Err(error) => return Err(map_broker(error)),
         };
+        let target = PullTarget::new(&p.repo, p.pr, &p.head_sha);
+        self.authorize_pull(caller, target, &qa.token).await?;
+        Ok(Some(qa))
+    }
+
+    async fn handle_status(
+        &self,
+        role: Option<PeerRole>,
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        let caller = self.authenticate(role, &mut params).await?;
+        let p = parse_status_params(params)?;
+        let token = self.status_token(&caller, &p).await?;
         let ids = self.config.app_identities;
         let (readable, att, pair_chk, gate, revs) = match &token {
             Some(qa) => match Box::pin(fetch_gate_checks_with(

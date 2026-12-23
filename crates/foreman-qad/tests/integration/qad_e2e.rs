@@ -12,8 +12,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use foreman_github::{GitHubClient, GovernorConfig};
 use foreman_ipc::{IpcError, TargetUser, drop_privileges_permanently};
 use foreman_protocol::{
-    ERR_CONCURRENCY_LIMIT, FrameReader, HarnessKind, MAX_ARTIFACT_FRAME_BYTES as MAX_F, PeerRole,
-    RpcError, RpcRequest, RpcResponse, write_json_frame,
+    ERR_CONCURRENCY_LIMIT, FrameReader, HarnessKind, LaneAccount,
+    MAX_ARTIFACT_FRAME_BYTES as MAX_F, PeerRole, RpcError, RpcRequest, RpcResponse,
+    write_json_frame,
 };
 use foreman_qa::test_support::{MockCapture, MockQaGitHub, MockVision, make_qa_png as make_png};
 use foreman_qa::*;
@@ -34,9 +35,9 @@ use foreman_store::{
     Store, StoreConfig,
 };
 use foreman_test_support::{
-    FixedClock, SwitchPeerAuth, UID_BROKER, UID_DIAGNOSTIC, UID_FOUNDER, UID_LANE_PRIMARY,
-    UID_LANE_ROUTED, UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN, assert_dropped,
-    rpc_call_with_limit, test_uid_role_map, wait_until_async,
+    FakeCapabilityBroker, FixedClock, SwitchPeerAuth, UID_BROKER, UID_DIAGNOSTIC, UID_FOUNDER,
+    UID_LANE_PRIMARY, UID_LANE_ROUTED, UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN,
+    assert_dropped, lane_claims, rpc_call_with_limit, test_uid_role_map, wait_until_async,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -59,7 +60,7 @@ const ALL_ROLES: &[PeerRole] = &[
     PeerRole::Diagnostic,
     PeerRole::Qa,
 ];
-const APP_IDS: AppIdentities = AppIdentities {
+pub(super) const APP_IDS: AppIdentities = AppIdentities {
     qa_app_id: 3001,
     reviewer_app_id: 2001,
     foreman_app_id: 1001,
@@ -73,9 +74,11 @@ const BOX4: PixelBox = PixelBox {
 };
 
 #[derive(Default)]
-struct MockBroker {
+pub(super) struct MockBroker {
+    pub(super) capabilities: FakeCapabilityBroker,
     evidence_reads: AtomicUsize,
-    qa_token_error: Mutex<Option<BrokerClientError>>,
+    pub(super) qa_token_calls: AtomicUsize,
+    pub(super) qa_token_error: Mutex<Option<BrokerClientError>>,
     qa_app_id: Mutex<Option<u64>>,
     token_gate: Mutex<Option<TokenGate>>,
 }
@@ -103,6 +106,14 @@ fn btok(s: &str) -> Bf<'static, BrokerResult<BrokerToken>> {
     };
     Box::pin(async move { Ok(t) })
 }
+impl CapabilityBroker for MockBroker {
+    fn sync_capability_state(&self) -> Bf<'_, Result<CapabilitySyncState, IpcError>> {
+        self.capabilities.sync_capability_state()
+    }
+    fn is_revoked(&self, cap_id: Uuid) -> Bf<'_, Result<RevocationCheck, IpcError>> {
+        self.capabilities.is_revoked(cap_id)
+    }
+}
 impl QaBrokerClient for MockBroker {
     fn ping(&self) -> Bf<'_, BrokerResult<BrokerPingStatus>> {
         Box::pin(async {
@@ -114,6 +125,7 @@ impl QaBrokerClient for MockBroker {
         })
     }
     fn qa_token<'a>(&'a self, _: &'a str) -> Bf<'a, BrokerResult<BrokerToken>> {
+        self.qa_token_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.qa_token_error.lock().unwrap().take() {
             return Box::pin(async move { Err(error) });
         }
@@ -138,22 +150,22 @@ impl QaBrokerClient for MockBroker {
     }
 }
 
-fn hex_n(ch: char, n: usize) -> String {
+pub(super) fn hex_n(ch: char, n: usize) -> String {
     std::iter::repeat_n(ch, n).collect()
 }
 
-struct TestRig {
+pub(super) struct TestRig {
     cfg: QadConfig,
-    svc: Arc<QadService>,
+    pub(super) svc: Arc<QadService>,
     auth: Arc<SwitchPeerAuth>,
-    broker: Arc<MockBroker>,
+    pub(super) broker: Arc<MockBroker>,
     cap: Arc<MockCapture>,
     vis: Arc<MockVision>,
-    tx: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<Result<(), IpcError>>,
+    pub(super) tx: watch::Sender<bool>,
+    pub(super) task: tokio::task::JoinHandle<Result<(), IpcError>>,
 }
 
-fn spawn_qad(
+pub(super) fn spawn_qad(
     dir: &Path,
     gh_uri: String,
     store: Store,
@@ -168,7 +180,7 @@ fn spawn_qad(
     )
 }
 
-fn qad_system_layer(dir: &Path, gh_uri: &str) -> SystemQaConfigLayer {
+pub(super) fn qad_system_layer(dir: &Path, gh_uri: &str) -> SystemQaConfigLayer {
     serde_json::from_value(json!({
         "lane_socket_path": dir.join("qa-lane.sock"), "founder_socket_path": dir.join("qa-founder.sock"),
         "broker_socket_path": dir.join("broker.sock"), "diag_socket_path": dir.join("diag.sock"),
@@ -253,6 +265,26 @@ fn spawn_qad_with_backends(
         tx: tx.clone(),
         task: tokio::spawn(srv.serve((tx, rx))),
     }
+}
+
+impl TestRig {
+    fn as_lane(&self, mut params: Value) -> Value {
+        let claims = lane_claims("acme/app", 12, LaneAccount::Primary, 1_700_003_800);
+        params["capability"] = json!(self.broker.capabilities.sign(&claims));
+        params
+    }
+}
+
+pub(super) async fn mount_owned_pull(gh: &MockServer, pr: u64, head: &str) {
+    let repo = json!({ "full_name": "acme/app" });
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/acme/app/pulls/{pr}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": { "sha": head, "ref": "feat/12-own", "repo": repo }, "base": { "repo": repo },
+        })))
+        .with_priority(1)
+        .mount(gh)
+        .await;
 }
 
 async fn rpc_raw(sock: &Path, op: &str, params: Value) -> RpcResponse {
@@ -892,6 +924,7 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
         gate_check_id: 8801,
     };
     Mock::given(any()).respond_with(mock_gh).mount(&gh).await;
+    mount_owned_pull(&gh, pr, &head).await;
 
     let rig = spawn_qad(
         dir.path(),
@@ -902,12 +935,13 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
     );
     *rig.broker.qa_app_id.lock().unwrap() = Some(APP_IDS.qa_app_id);
     let (fnd, lane) = (&rig.cfg.founder_socket_path, &rig.cfg.lane_socket_path);
+    let as_lane = |params| rig.as_lane(params);
 
     rig.auth.set_uid(UID_LANE_PRIMARY);
     let forged_r0 = json!({ "receipt_sha256": hex_n('d', 64), "review_id": obs[0], "run": "run-0", "verdict": "passed" });
-    let forged_resp = rpc_raw(lane, "qa.publish", json!({
+    let forged_resp = rpc_raw(lane, "qa.publish", as_lane(json!({
         "repo": repo, "pr": pr, "head_sha": head, "findings": [], "evidence_commit": c_ev, "rounds": [forged_r0]
-    })).await;
+    }))).await;
     assert_eq!(forged_resp.error().unwrap().code, ERR_NOT_FOUND);
 
     rig.auth.set_uid(UID_FOUNDER);
@@ -930,19 +964,19 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
     );
 
     rig.auth.set_uid(UID_LANE_PRIMARY);
-    let spoof_status = rpc_raw(lane, "qa.status", json!({
+    let spoof_status = rpc_raw(lane, "qa.status", as_lane(json!({
         "repo": repo, "pr": pr, "head_sha": head, "base_sha": base,
         "code_job": { "state": "finished", "head_sha": head, "round": 1, "approved": true, "reviewer_approved_on_github": true }
-    })).await;
+    }))).await;
     assert_eq!(spoof_status.error().unwrap().code, ERR_INVALID_PARAMS);
 
     let sq = json!({ "repo": repo, "pr": pr, "head_sha": head, "base_sha": base, "visual_qa_required_check": true });
     assert_eq!(
-        rpc_ok(lane, "qa.status", sq.clone()).await["qa"]["state"],
+        rpc_ok(lane, "qa.status", as_lane(sq.clone())).await["qa"]["state"],
         "changes_requested"
     );
     *rig.broker.qa_app_id.lock().unwrap() = Some(APP_IDS.reviewer_app_id);
-    let mismatched = rpc_ok(lane, "qa.status", sq).await;
+    let mismatched = rpc_ok(lane, "qa.status", as_lane(sq)).await;
     assert_eq!(mismatched["qa"]["lacks"][0]["reason"], "qa_review");
     *rig.broker.qa_app_id.lock().unwrap() = Some(APP_IDS.qa_app_id);
 
@@ -950,7 +984,7 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
     let g = rpc_ok(
         lane,
         "qa.gate",
-        json!({ "repo": repo, "pr": pr, "head_sha": head, "base_sha": base }),
+        as_lane(json!({ "repo": repo, "pr": pr, "head_sha": head, "base_sha": base })),
     )
     .await;
     assert_eq!(g["evidence_verification"]["status"], "verified");
@@ -963,17 +997,17 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
     let g_bad = rpc_ok(
         lane,
         "qa.gate",
-        json!({ "repo": repo, "pr": pr, "head_sha": head, "base_sha": base }),
+        as_lane(json!({ "repo": repo, "pr": pr, "head_sha": head, "base_sha": base })),
     )
     .await;
     assert_eq!(g_bad["evidence_verification"]["status"], "unverified");
     assert_eq!(g_bad["evaluation"]["conclusion"], "failure");
     tamper.store(false, Ordering::SeqCst);
 
-    let forged_bad_receipt = rpc_raw(lane, "qa.publish", json!({
+    let forged_bad_receipt = rpc_raw(lane, "qa.publish", as_lane(json!({
         "repo": repo, "pr": pr, "head_sha": head, "findings": [], "evidence_commit": c_ev,
         "rounds": [{ "receipt_sha256": hex_n('d', 64), "review_id": obs[0], "run": "run-0", "verdict": "passed" }]
-    })).await;
+    }))).await;
     assert_eq!(forged_bad_receipt.error().unwrap().code, ERR_FORBIDDEN);
 
     let runs = rig
@@ -984,17 +1018,17 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
         .unwrap();
     let run0 = runs.iter().find(|r| r.run_name == "run-0").unwrap();
     let real_receipt = sha256_hex(run0.result_json.as_deref().unwrap().as_bytes());
-    let lane_img_resp = rpc_raw(lane, "qa.publish", json!({
+    let lane_img_resp = rpc_raw(lane, "qa.publish", as_lane(json!({
         "repo": repo, "pr": pr, "head_sha": head, "findings": [], "evidence_commit": c_ev,
         "rounds": [{ "receipt_sha256": real_receipt, "review_id": obs[0], "run": "run-0", "verdict": "passed" }],
         "images": [{ "repo_path": format!("{repo}/pr-{pr}/{head}/forged.png"), "png_b64": "NOT_EVEN_VALID_BASE64!!!" }]
-    })).await;
+    }))).await;
     assert_eq!(lane_img_resp.error().unwrap().code, ERR_FORBIDDEN);
 
-    let pub_ok = rpc_ok(lane, "qa.publish", json!({
+    let pub_ok = rpc_ok(lane, "qa.publish", as_lane(json!({
         "repo": repo, "pr": pr, "head_sha": head, "findings": [], "evidence_commit": c_ev,
         "rounds": [{ "receipt_sha256": real_receipt, "review_id": obs[0], "run": "run-0", "verdict": "passed" }]
-    })).await;
+    }))).await;
     assert_eq!(pub_ok["review"]["verdict"], "passed");
     assert_eq!(pub_ok["review"]["superseded_reviews"], 1);
 
@@ -1638,7 +1672,7 @@ fn config_and_privilege_hardening() {
     }
 }
 
-fn managed_assessment(pr: u64, head: &str, base: &str, png: &[u8]) -> Value {
+pub(super) fn managed_assessment(pr: u64, head: &str, base: &str, png: &[u8]) -> Value {
     json!({
         "repo": "acme/app", "pr": pr, "head_sha": head, "base_sha": base,
         "dep_manifest_hash": base, "recipe_revision": base, "policy_digest": hex_n('d', 64),
@@ -1735,7 +1769,7 @@ async fn exhausted_github_quota_is_reported_with_its_reset_and_held_instead_of_f
         ("qa.assess", managed_assessment(42, &head, &base, &png)),
         ("qa.assess", merge),
         ("qa.gate", revision.clone()),
-        ("qa.revoke_non_ui_gate", revision),
+        ("qa.revoke_non_ui_gate", revision.clone()),
     ] {
         let response = rpc_raw(sock, op, params).await;
         let error = response.error().unwrap();
@@ -1745,6 +1779,15 @@ async fn exhausted_github_quota_is_reported_with_its_reset_and_held_instead_of_f
             "{op}"
         );
     }
+    rig.auth.set_uid(UID_LANE_PRIMARY);
+    let params = rig.as_lane(revision);
+    let response = rpc_raw(&rig.cfg.lane_socket_path, "qa.status", params).await;
+    let error = response.error().unwrap();
+    assert_eq!(
+        (error.code.as_str(), error.retry_at),
+        (ERR_RATE_LIMITED, Some(RESET))
+    );
+    rig.auth.set_uid(UID_FOUNDER);
     let observed = rpc_ok(sock, "qa.watch_events", json!({})).await;
     let observed = observed.as_array().unwrap();
     assert_eq!(observed.len(), 2);

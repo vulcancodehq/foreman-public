@@ -18,7 +18,7 @@ use foreman_protocol::{
     QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET, SocketEndpoint,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 pub const PAIR_REVIEWER_UID_ENV: &str = "PAIR_REVIEWER_UID";
@@ -87,6 +87,24 @@ pub(crate) fn trim_secret(raw: String) -> Option<SecretString> {
     }
 }
 
+pub(crate) fn lane_capability() -> Option<SecretString> {
+    trim_secret(std::env::var(FOREMAN_LANE_CAP_ENV).ok()?)
+}
+
+pub(crate) fn attach_capability(
+    mut params: Map<String, Value>,
+    capability: Option<SecretString>,
+) -> (Value, Option<SecretString>) {
+    if let Some(capability) = capability {
+        params
+            .entry("capability")
+            .or_insert_with(|| json!(capability.expose_secret()));
+    }
+    let sent = params.get("capability").and_then(Value::as_str);
+    let sent = sent.map(SecretString::from);
+    (Value::Object(params), sent)
+}
+
 /// Scrubs occurrences of `secret` from `text` before rendering CLI error messages.
 pub fn scrub_secret(secret: &SecretString, text: &str) -> String {
     let needle = secret.expose_secret();
@@ -96,7 +114,7 @@ pub fn scrub_secret(secret: &SecretString, text: &str) -> String {
     text.replace(needle, "[REDACTED]")
 }
 
-fn scrub_opt(secret: Option<&SecretString>, text: &str) -> String {
+pub(crate) fn scrub_opt(secret: Option<&SecretString>, text: &str) -> String {
     match secret {
         Some(s) => scrub_secret(s, text),
         None => text.to_owned(),

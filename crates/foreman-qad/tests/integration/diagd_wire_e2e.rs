@@ -18,7 +18,7 @@ use foreman_diagd::recipe::BrowserProfile;
 use foreman_diagd::service::{DiagServer, DiagService};
 use foreman_diagd::workspace::DiagWorkspaceManager;
 use foreman_github::{GitHubClient, GovernorConfig};
-use foreman_ipc::current_euid;
+use foreman_ipc::{IpcError, current_euid};
 use foreman_protocol::{
     FrameReader, MAX_ARTIFACT_FRAME_BYTES, PeerRole, RpcRequest, RpcResponse, write_json_frame,
 };
@@ -28,7 +28,8 @@ use foreman_qa::{
     VisionAssessmentRequest, VisionAssessor, git_blob_sha1,
 };
 use foreman_qad::broker::{
-    BoxFuture as BrokerBoxFuture, BrokerPingStatus, BrokerResult, BrokerToken, QaBrokerClient,
+    BoxFuture as BrokerBoxFuture, BrokerPingStatus, BrokerResult, BrokerToken, CapabilityBroker,
+    CapabilitySyncState, QaBrokerClient, RevocationCheck,
 };
 use foreman_qad::config::{QadConfig, SystemQaConfigLayer};
 use foreman_qad::diag_client::{
@@ -42,7 +43,7 @@ use foreman_store::{
     PrCheckClaimOutcome, PrCheckClaimRequest, QaRunRecord, QaRunStage,
     QaRunVerdict as StoreVerdict, SchemaProfile, Store, StoreConfig,
 };
-use foreman_test_support::{FixedClock, SwitchPeerAuth, TestGitRepo};
+use foreman_test_support::{FakeCapabilityBroker, FixedClock, SwitchPeerAuth, TestGitRepo};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -539,7 +540,16 @@ async fn qad_to_diagd_wire_threads_replay_persists_baseline_and_transfers_17mib_
     diag_handle.await.unwrap().unwrap();
 }
 
-struct DummyBroker;
+#[derive(Default)]
+struct DummyBroker(FakeCapabilityBroker);
+impl CapabilityBroker for DummyBroker {
+    fn sync_capability_state(&self) -> BrokerBoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
+        self.0.sync_capability_state()
+    }
+    fn is_revoked(&self, cap_id: Uuid) -> BrokerBoxFuture<'_, Result<RevocationCheck, IpcError>> {
+        self.0.is_revoked(cap_id)
+    }
+}
 impl QaBrokerClient for DummyBroker {
     fn ping(&self) -> BrokerBoxFuture<'_, BrokerResult<BrokerPingStatus>> {
         Box::pin(async {
@@ -742,7 +752,7 @@ async fn qad_startup_crash_recovery_and_cancel_by_pr_work_end_to_end() {
         cfg,
         store.clone(),
         QadDependencies {
-            broker: Arc::new(DummyBroker),
+            broker: Arc::new(DummyBroker::default()),
             github: gh,
             executor: Arc::new(BlockingCapture {
                 entered: Arc::clone(&entered),

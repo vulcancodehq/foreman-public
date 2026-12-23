@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use foreman_protocol::MAX_ARTIFACT_FRAME_BYTES;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::rpc_client::SocketKind;
+use crate::rpc_client::{SocketKind, lane_capability};
 use crate::{
     CliError, GlobalRpcConfig, JsonView, emit_json_or, read_bounded_utf8, validate_repo_pr,
     validate_sha40,
@@ -55,16 +55,16 @@ pub struct QaAssessArgs {
     pub input: PathBuf,
 }
 
-fn read_qa_json_object(path: &Path, max_bytes: usize) -> Result<Value, CliError> {
+fn read_qa_json_object(path: &Path, max_bytes: usize) -> Result<Map<String, Value>, CliError> {
     let text = read_bounded_utf8(path, max_bytes, "--input")?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| CliError::usage(format!("--input is not valid JSON: {e}")))?;
-    if !value.is_object() {
-        return Err(CliError::usage(
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(CliError::usage(
             "--input JSON payload must be a JSON object",
-        ));
+        )),
     }
-    Ok(value)
 }
 
 const fn socket_kind(founder: bool) -> SocketKind {
@@ -75,15 +75,31 @@ const fn socket_kind(founder: bool) -> SocketKind {
     }
 }
 
+fn call_operation(
+    cfg: &GlobalRpcConfig<'_>,
+    founder: bool,
+    op: &str,
+    mut params: Map<String, Value>,
+) -> Result<Value, CliError> {
+    let kind = socket_kind(founder);
+    if founder {
+        params.remove("capability");
+        return cfg.call(kind, op, Value::Object(params));
+    }
+    cfg.call_with_capability(kind, op, params, lane_capability())
+}
+
 pub fn run_status_qa(cfg: &GlobalRpcConfig<'_>, args: &StatusQaArgs) -> Result<i32, CliError> {
     validate_repo_pr(&args.repo, args.pr)?;
     let head = validate_sha40("--head", &args.head)?;
     let base = validate_sha40("--base", &args.base)?;
-    let res = cfg.call(
-        socket_kind(args.founder),
-        "qa.status",
-        json!({"repo": args.repo, "pr": args.pr, "head_sha": head, "base_sha": base}),
-    )?;
+    let params = Map::from_iter([
+        ("repo".into(), json!(args.repo)),
+        ("pr".into(), json!(args.pr)),
+        ("head_sha".into(), json!(head)),
+        ("base_sha".into(), json!(base)),
+    ]);
+    let res = call_operation(cfg, args.founder, "qa.status", params)?;
     emit_json_or(cfg.json, &res, || {
         let st = if res["unavailable_reason"] == "qa_app_unconfigured" {
             "unconfigured (Visual QA App unavailable for this repository)"
@@ -111,20 +127,14 @@ pub fn run_qa_ping(cfg: &GlobalRpcConfig<'_>, args: &QaPingArgs) -> Result<i32, 
 }
 
 pub fn run_qa_publish(cfg: &GlobalRpcConfig<'_>, args: &QaPayloadArgs) -> Result<i32, CliError> {
-    let res = cfg.call(
-        socket_kind(args.founder),
-        "qa.publish",
-        read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?,
-    )?;
+    let params = read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?;
+    let res = call_operation(cfg, args.founder, "qa.publish", params)?;
     emit_qa_result("qa.publish", &res, cfg.json)
 }
 
 pub fn run_qa_gate(cfg: &GlobalRpcConfig<'_>, args: &QaPayloadArgs) -> Result<i32, CliError> {
-    let res = cfg.call(
-        socket_kind(args.founder),
-        "qa.gate",
-        read_qa_json_object(&args.input, MAX_QA_CONTROL_INPUT_BYTES)?,
-    )?;
+    let params = read_qa_json_object(&args.input, MAX_QA_CONTROL_INPUT_BYTES)?;
+    let res = call_operation(cfg, args.founder, "qa.gate", params)?;
     emit_qa_result("qa.gate", &res, cfg.json)
 }
 
@@ -134,11 +144,8 @@ pub fn run_qa_assess(cfg: &GlobalRpcConfig<'_>, args: &QaAssessArgs) -> Result<i
             "--qa-socket cannot override qa-assess; use PAIR_QA_FOUNDER_SOCKET",
         ));
     }
-    let res = cfg.call(
-        SocketKind::QaFounder,
-        "qa.assess",
-        read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?,
-    )?;
+    let params = read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?;
+    let res = call_operation(cfg, true, "qa.assess", params)?;
     emit_qa_result("qa.assess", &res, cfg.json)
 }
 

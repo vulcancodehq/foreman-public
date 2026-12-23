@@ -16,7 +16,7 @@ pub(crate) use foreman_ipc::cli::{CliError, JsonView, emit_json_or};
 use foreman_ipc::cli::{emit_cli_error, resolve_timeout_ms, validate_socket_override};
 use foreman_ipc::{TrustedFileError, read_regular_file_bounded_nofollow};
 use secrecy::SecretString;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::land_ops::{LandArgs, WaitChecksArgs};
 use crate::local::{
@@ -30,7 +30,7 @@ use crate::reviewer_ops::{
     CancelArgs, DiscussArgs, JobArgs, MergePlanArgs, RespondArgs, ReviewArgs,
 };
 use crate::rpc_client::{
-    DEFAULT_RPC_TIMEOUT, RpcClient, SocketKind, connect_daemon, map_rpc_error,
+    DEFAULT_RPC_TIMEOUT, RpcClient, SocketKind, attach_capability, connect_daemon, map_rpc_error,
 };
 
 #[derive(Debug, Parser)]
@@ -163,6 +163,17 @@ impl GlobalRpcConfig<'_> {
         params: Value,
     ) -> Result<Value, CliError> {
         self.call_secret(kind, op, params, None)
+    }
+
+    pub(crate) fn call_with_capability(
+        &self,
+        kind: SocketKind,
+        op: &str,
+        params: Map<String, Value>,
+        capability: Option<SecretString>,
+    ) -> Result<Value, CliError> {
+        let (params, sent) = attach_capability(params, capability);
+        self.call_secret(kind, op, params, sent.as_ref())
     }
 
     pub(crate) fn call_secret(

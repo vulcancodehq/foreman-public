@@ -19,6 +19,9 @@ flowchart LR
     subgraph Reviewer["foreman-reviewer"]
         R["foreman-reviewerd (/var/run/foreman/reviewer/reviewer.sock)"]
     end
+    subgraph Qa["vulcan-qa"]
+        Q["foreman-qad (/var/run/foreman/qa/qa-lane.sock)"]
+    end
     subgraph Relay["foreman-relay"]
         T["foreman-relayd (/var/run/foreman/relay/relay.sock)"]
     end
@@ -28,9 +31,11 @@ flowchart LR
     F -->|"Privilege drop: /usr/bin/env"| L
     F -->|"broker.control_plane_token and lane capabilities"| B
     L -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP -> reviewer.sock"| R
+    L -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP -> qa-lane.sock"| Q
     L -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP -> relay.sock"| T
     T -->|"lane-token via broker.sock"| B
     R -->|"reviewer-token + credential via broker.sock"| B
+    Q -->|"qa-token via broker.sock"| B
 ```
 
 GitHub is outside these accounts; the later diagrams show its API traffic. Only founder → lane (`foreman-lane` / `foreman-routed`) uses a one-time `sudo -n -H -u <lane-user> -- /usr/bin/env` privilege drop to spawn or signal lane process groups and reclaim workspaces. All broker, relay, reviewer, QA, and diagnostic calls cross Unix domain sockets in `/var/run/foreman` authenticated by kernel peer credentials (`LOCAL_PEERCRED` / `SO_PEERCRED`), with zero per-call `sudo`. The only other use of `sudo` is `foreman roles set`, which runs the root-owned roles helper (`/usr/local/libexec/foreman/roles-helper`) as root to write `/etc/foreman/roles.json`; its sudoers rule allows only the founder and that exact path with no arguments. `foreman upgrade` also prompts for `sudo` when a root-owned file or directory needs repair. Exact account setup and daemon configurations belong in [lane identity setup](setup.md#12-lane-identity), [broker setup](setup.md#credential-broker), [reviewer setup](setup.md#reviewer-isolation), [QA setup](setup.md#qa-isolation), and [diagnostic boundary](setup.md#14-diagnostic-identity).
@@ -46,7 +51,7 @@ Foreman v2 replaces per-call `sudo` helper hops across the security boundary wit
 | `foreman-brokerd`   | `/var/run/foreman/broker/broker.sock`     | Holds App PEM keys and reviewer credentials; mints scoped installation tokens and capability tokens; zero per-call `sudo`.                                                |
 | `foreman-relayd`    | `/var/run/foreman/relay/relay.sock`       | Serves `relay.ping`, the founder's `relay.restart`, and allowlisted `relay.graphql` and `relay.gh` requests for verified lane capabilities.                               |
 | `foreman-reviewerd` | `/var/run/foreman/reviewer/reviewer.sock` | Runs independent Pair code reviews under `foreman-reviewer` for the founder and for verified lane capabilities; fetches reviewer credentials directly from `broker.sock`. |
-| `foreman-qad`       | `/var/run/foreman/qa/qa-lane.sock`        | Lane-facing QA channel (`qa.ping`, `qa.publish`, `qa.gate`, `qa.status`); hard-refuses founder-only assessment ops.                                                       |
+| `foreman-qad`       | `/var/run/foreman/qa/qa-lane.sock`        | Lane-facing QA channel: `qa.ping`, plus `qa.publish`, `qa.gate` and `qa.status` for the founder and verified lane capabilities; refuses founder-only assessment ops.      |
 | `foreman-qad`       | `/var/run/foreman/qa/qa-founder.sock`     | Founder-only QA channel with all lane-facing operations plus `qa.assess`, `qa.cancel` and `qa.restart`.                                                                   |
 | `foreman-diagd`     | `/var/run/foreman/diag/diag.sock`         | Credential-free PR-check and Visual QA replay worker under `foreman-diagnostic`; allows only founder and QA peer UIDs.                                                    |
 
@@ -370,6 +375,10 @@ Use [setup step 12](setup.md#12-lane-identity), [credential broker](setup.md#cre
 ## Visual QA gate
 
 `pair qa-gate` evaluates the QA App's `Visual QA` check through `foreman-qad` (`/var/run/foreman/qa/qa-lane.sock`). The QA account alone obtains the broker's QA token. Its account-owned reviewer and Foreman App pins select trusted approvals, `Pair review` and classification checks; labels and caller-supplied configuration cannot satisfy the gate. The evaluator checks local publication/report hashes, serializes per PR and rechecks inputs before writing its QA App `Visual QA` check. See [protected delegation](pilot/visual-assessment.md#protected-qa-delegation) for lock, receipt and result rules and [Pair CLI](commands.md#pair-cli-pair) for QA subcommands. Live required-check changes remain founder rollout work (#895).
+
+On `qa-lane.sock`, a lane authorizes `qa.status`, `qa.gate` and `qa.publish` with its `FOREMAN_LANE_CAP`, which `pair` sends when the variable is set and `--founder` is not. `foreman-qad` verifies it as `foreman-reviewerd` does and refuses the call with the same codes, before it reads the rest of the request, its store or GitHub. The pull request must belong to the lane's issue under the [reviewer's branch rule](#review-lifecycle); otherwise the lane gets `forbidden`. The daemon remembers the last head that it confirmed for each pull request. When `head_sha` names another head, the daemon asks GitHub for the current one, and the lane gets `forbidden` if they differ. `qa.ping` and founder calls need no capability.
+
+A head can move without the daemon noticing. `qa.status` can then still answer for the last confirmed head, but a lane's write checks the live head on GitHub first. `qa.gate` does so before it writes the check, and returns `forbidden` if the head moved. `qa.publish` does so before it posts the review, and returns `qa_error`. Neither publishes anything in that case, and later lane calls for the old head get `forbidden`. `qa.publish` also returns `qa_error` if the head moves while it posts; that review stays on the old commit.
 
 When a GitHub pull request review omits its App ID, Visual QA accepts a `Bot` author whose login matches the QA App's `<slug>[bot]` case-insensitively. The broker retrieves and validates the App ID and slug with a QA App JWT and caches the result. The QA daemon uses the slug only when the broker's App ID matches its configured pin. If the lookup fails, the broker can still issue the token and retries the lookup on the next QA token request. [GitHub App API](https://docs.github.com/en/rest/apps/apps#get-the-authenticated-app), [Pull request review API](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request).
 

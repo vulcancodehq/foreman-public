@@ -37,9 +37,15 @@ impl BrokerState {
 
 pub struct FakeCapabilityBroker(Mutex<BrokerState>);
 
+impl Default for FakeCapabilityBroker {
+    fn default() -> Self {
+        Self(Mutex::new(BrokerState::boot()))
+    }
+}
+
 impl FakeCapabilityBroker {
     pub fn arc() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(BrokerState::boot())))
+        Arc::default()
     }
 
     fn state(&self) -> MutexGuard<'_, BrokerState> {

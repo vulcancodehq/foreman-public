@@ -4,6 +4,8 @@
 //! peer credentials (`getpeereid`/`LOCAL_PEERPID` on macOS/BSD, `SO_PEERCRED` on Linux):
 //! - `/var/run/foreman/qa/qa-lane.sock` ([`peer::QaChannel::Lane`]): lanes and founder may call
 //!   only `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status`.
+//!   For lane peers, every operation except `qa.ping` needs the lane's `FOREMAN_LANE_CAP` and a
+//!   pull request of its issue.
 //! - `/var/run/foreman/qa/qa-founder.sock` ([`peer::QaChannel::Founder`]): the founder may call
 //!   all lane-channel operations plus `qa.assess` and `qa.cancel`.
 

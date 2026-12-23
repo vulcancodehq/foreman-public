@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueEnum};
-use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV};
-use secrecy::{ExposeSecret, SecretString};
+use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR};
 use serde_json::{Map, Value, json};
 
 use crate::rpc_client::{
-    DEFAULT_RPC_TIMEOUT, RpcClientError, SocketKind, connect_daemon, map_rpc_error, trim_secret,
+    DEFAULT_RPC_TIMEOUT, RpcClientError, SocketKind, attach_capability, connect_daemon,
+    lane_capability, map_rpc_error, scrub_opt,
 };
 use crate::{
     CliError, GlobalRpcConfig, JsonView, emit_json_or, read_bounded_utf8, validate_git_ref,
@@ -214,8 +214,7 @@ fn exec_wait(cfg: &GlobalRpcConfig<'_>, job_id: &str) -> Result<i32, CliError> {
     if let Some(ms) = wait_ms {
         params.insert("timeout_ms".into(), json!(ms));
     }
-    let capability = lane_capability();
-    let params = with_capability(params, capability.as_ref());
+    let (params, capability) = attach_capability(params, lane_capability());
     let kind = SocketKind::Reviewer;
     let result = connect_daemon(
         kind,
@@ -228,7 +227,10 @@ fn exec_wait(cfg: &GlobalRpcConfig<'_>, job_id: &str) -> Result<i32, CliError> {
     .map_err(|err| match err {
         RpcClientError::Daemon { code, message, .. } if code == "stale_pr" => {
             CliError::runtime_coded(
-                format!("PR comparison stale: {message}"),
+                scrub_opt(
+                    capability.as_ref(),
+                    &format!("PR comparison stale: {message}"),
+                ),
                 Some(code),
                 EXIT_STALE_PR,
             )
@@ -264,25 +266,12 @@ fn render_job_result(res: &Value, json_mode: bool) -> Result<i32, CliError> {
     })
 }
 
-fn lane_capability() -> Option<SecretString> {
-    trim_secret(std::env::var(FOREMAN_LANE_CAP_ENV).ok()?)
-}
-
-fn with_capability(mut params: Map<String, Value>, capability: Option<&SecretString>) -> Value {
-    if let Some(capability) = capability {
-        params.insert("capability".into(), json!(capability.expose_secret()));
-    }
-    Value::Object(params)
-}
-
 fn call_operation(
     cfg: &GlobalRpcConfig<'_>,
     op: &str,
     params: Map<String, Value>,
 ) -> Result<Value, CliError> {
-    let capability = lane_capability();
-    let params = with_capability(params, capability.as_ref());
-    cfg.call_secret(SocketKind::Reviewer, op, params, capability.as_ref())
+    cfg.call_with_capability(SocketKind::Reviewer, op, params, lane_capability())
 }
 
 fn finish_queued_job(

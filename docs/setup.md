@@ -566,7 +566,7 @@ Both commands must fail with permission denied.
 - The founder UID (`foremand`) alone can request `broker.control_plane_token` and manage per-lane capabilities.
 - `foreman-relay`: requests repository-scoped `lane-token` installation tokens.
 - `foreman-reviewer`: requests `reviewer-token` and `reviewer-credential`, and reads the capability key and revocations to verify lanes.
-- `vulcan-qa`: requests `qa-token` and evidence tokens, and may read the capability key and revocations.
+- `vulcan-qa`: requests `qa-token` and evidence tokens, and reads the capability key and revocations to verify lanes.
 - `foreman-lane` / `foreman-routed`: refused all secret/token operations.
 
 Verify `broker.sock` reachability and peer credentials with `foreman doctor --strict`.
@@ -611,6 +611,8 @@ Optional visual QA isolation runs `foreman-qad` as `vulcan-qa` via `/Library/Lau
 
 - `/var/run/foreman/qa/qa-lane.sock` serves `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status` for lane and founder peers.
 - `/var/run/foreman/qa/qa-founder.sock` serves the same four operations plus `qa.assess` and `qa.cancel` for the founder peer only.
+
+On `qa-lane.sock`, `qa.publish`, `qa.gate` and `qa.status` calls from `foreman-lane` and `foreman-routed` need a valid `FOREMAN_LANE_CAP` and reach only the pull requests of the lane's own issue. Founder calls need none. As with the [reviewer](#reviewer-isolation), lane calls fail with `broker_error` until `foreman-brokerd` supports the capability operations, so restart the broker first if you restart the daemons by hand. [Lane authorization](isolation.md#visual-qa-gate)
 
 Configure `foreman-qad` through these layers and its private credential file.
 

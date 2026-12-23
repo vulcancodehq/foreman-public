@@ -16,7 +16,7 @@ const RUNNERS = {
   ],
 } as const;
 
-const PATH_STEP = {
+export const PATH_STEP = {
   name: "Add rustup to PATH",
   shell: "bash",
   run: `for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do

@@ -22,6 +22,7 @@ import {
   writeSha256Sums,
 } from "../scripts/packaging/native-release.ts";
 import { readTargetChecksums } from "../scripts/packaging/homebrew.ts";
+import { assertOnlyShadowJob } from "./support/macos-e2e-job.ts";
 import {
   assertRefusesOtherBuilds,
   verifyBuildWorkflow,
@@ -339,6 +340,13 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
       ),
     );
   }
+});
+
+test("the macOS E2E job is isolated on the public mirror and gates nothing", () => {
+  const [ci = "", build = ""] = ["ci.yml", "build-binaries.yml"].map((name) =>
+    readFileSync(join(WORKFLOWS, name), "utf8"),
+  );
+  assertOnlyShadowJob(ci, build);
 });
 
 test("publication verifies every archive before uploading it", () => {

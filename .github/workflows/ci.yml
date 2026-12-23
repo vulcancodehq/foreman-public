@@ -149,6 +149,55 @@ jobs:
           cargo test --locked -p foreman-runtime -- --ignored
           cargo test --locked -p foremand -- --ignored
 
+  macos-e2e:
+    needs: [changes, repo-checks]
+    if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && needs.changes.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: macos-15
+    timeout-minutes: 40
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+      # GitHub cancels a job that reaches its own limit, and continue-on-error
+      # does not cover a cancelled job. These steps must time out first.
+      - name: Prepare offline macOS E2E artifacts
+        timeout-minutes: 22
+        run: node scripts/macos-e2e/run.ts prepare --suite all --artifacts "$RUNNER_TEMP/foreman-e2e-artifacts"
+      - name: Run offline macOS E2E suite
+        timeout-minutes: 14
+        env:
+          FOREMAN_MACOS_E2E_DISPOSABLE_HOST: "1"
+        run: |
+          node scripts/macos-e2e/run.ts run \
+            --suite all \
+            --artifacts "$RUNNER_TEMP/foreman-e2e-artifacts" \
+            --home "$RUNNER_TEMP/foreman-e2e-home" \
+            --summary "$RUNNER_TEMP/foreman-e2e-summary.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-e2e-summary-shard-1
+          path: ${{ runner.temp }}/foreman-e2e-summary.json
+          if-no-files-found: warn
+          retention-days: 1
+
   # Linux Rust coverage bypasses CI_MACOS_RUNS_ON, runs after repo-checks
   # when Rust paths changed, and gates main health through `check`.
   rust-linux:

@@ -8,15 +8,19 @@ use foreman_brokerd::test_support::{
     FakeTokenIssuer, TestBrokerHarness, test_config, test_secrets,
 };
 use foreman_github::{GitHubClient, GovernorConfig};
-use foreman_ipc::{Clock, current_euid};
-use foreman_protocol::{HarnessKind, PeerRole};
+use foreman_ipc::{CapabilityVerifier, Clock, IpcError, RevocationPolicy, current_euid};
+use foreman_protocol::{
+    CapabilityAudience, ERR_CAPABILITY_REVOKED, ExpectedBinding, HarnessKind, LaneAccount,
+    PeerRole, RpcRequest,
+};
 use foreman_reviewerd::backend::{
     BackendError, BoxFuture as BackendBoxFuture, ReviewBackend, ReviewBackendOutput,
     ReviewBackendRequest,
 };
 use foreman_reviewerd::broker::{
     BoxFuture as RevBrokerBoxFuture, BrokerClientError, BrokerPingStatus,
-    BrokerReviewerCredentials, BrokerReviewerToken, ReviewerBrokerClient, UnixReviewerBrokerClient,
+    BrokerReviewerCredentials, BrokerReviewerToken, CapabilityBroker, CapabilitySyncState,
+    ReviewerBrokerClient, RevocationCheck, UnixReviewerBrokerClient,
 };
 use foreman_reviewerd::config::{ReviewMode, ReviewerConfig, ReviewerEffort, ReviewerProfile};
 use foreman_reviewerd::peer::{OsPeerAuthenticator, UidRoleMap};
@@ -24,7 +28,8 @@ use foreman_reviewerd::service::{ReviewerServer, ReviewerServerLimits, ReviewerS
 use foreman_reviewerd::store::{JobState, ReviewerStore};
 use foreman_reviewerd::workspace::ReviewerWorkspaceManager;
 use foreman_test_support::{
-    FixedClock, SwitchPeerAuth, TestGitRepo, UID_QA, UID_REVIEWER, rpc_call, test_uid_role_map,
+    FakeCapabilityBroker, FixedClock, SwitchPeerAuth, TestGitRepo, UID_QA, UID_REVIEWER, rpc_call,
+    test_uid_role_map,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -86,6 +91,36 @@ async fn reviewerd_broker_client_talks_to_real_brokerd_with_caching_credentials_
         Some("sk-ant-reviewerd-e2e-test")
     );
 
+    let mint = json!({
+        "repo": APP_REPO, "issue": 12, "attempt_id": Uuid::new_v4(), "account": "primary",
+        "ttl_secs": 3600
+    });
+    let founder = Some(PeerRole::Founder);
+    let mint = RpcRequest::new("broker.capability.mint", mint);
+    let minted = broker.service().handle_request(founder, mint).await;
+    let minted = minted.result().unwrap();
+    let capability = minted["token"].as_str().unwrap();
+    let client = Arc::new(client);
+    let verifier = CapabilityVerifier::new(
+        client.clone(),
+        FixedClock::arc(BASE_TS),
+        RevocationPolicy::AskBroker,
+    );
+    let binding = ExpectedBinding::Peer {
+        aud: CapabilityAudience::Relay,
+        account: LaneAccount::Primary,
+    };
+    let claims = verifier.verify(capability, binding).await.unwrap();
+    assert_eq!((claims.repo.as_str(), claims.issue), (APP_REPO, 12));
+    let revoke = RpcRequest::new(
+        "broker.capability.revoke",
+        json!({ "cap_id": claims.cap_id }),
+    );
+    let revoked = broker.service().handle_request(founder, revoke).await;
+    assert!(revoked.is_ok(), "{revoked:?}");
+    let refused = verifier.verify(capability, binding).await.unwrap_err();
+    assert_eq!(refused.code, ERR_CAPABILITY_REVOKED);
+
     auth.set_uid(UID_QA);
     let client_as_qa =
         UnixReviewerBrokerClient::with_options(broker_sock, Duration::from_secs(10), Some(my_uid));
@@ -103,7 +138,17 @@ async fn reviewerd_broker_client_talks_to_real_brokerd_with_caching_credentials_
     broker.shutdown().await.unwrap();
 }
 
-struct DummyRevBroker;
+struct DummyRevBroker(Arc<FakeCapabilityBroker>);
+impl CapabilityBroker for DummyRevBroker {
+    fn sync_capability_state(
+        &self,
+    ) -> RevBrokerBoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
+        self.0.sync_capability_state()
+    }
+    fn is_revoked(&self, id: Uuid) -> RevBrokerBoxFuture<'_, Result<RevocationCheck, IpcError>> {
+        self.0.is_revoked(id)
+    }
+}
 impl ReviewerBrokerClient for DummyRevBroker {
     fn ping(&self) -> RevBrokerBoxFuture<'_, Result<BrokerPingStatus, BrokerClientError>> {
         Box::pin(async {
@@ -295,7 +340,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         cfg,
         store,
         ReviewerDependencies {
-            broker: Arc::new(DummyRevBroker),
+            broker: Arc::new(DummyRevBroker(FakeCapabilityBroker::arc())),
             github,
             workspaces,
             backend,

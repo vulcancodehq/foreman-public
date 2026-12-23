@@ -3,11 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::time::Duration;
 
+pub use foreman_ipc::{BoxFuture, CapabilityBroker, CapabilitySyncState, RevocationCheck};
 use foreman_ipc::{BrokerRpcClient, IpcError, UnixRpcPool, UnixRpcPoolConfig};
 pub use foreman_protocol::{
     BrokerPingStatus, DEFAULT_BROKER_MAX_FRAME_BYTES as BROKER_MAX_FRAME_BYTES,
@@ -17,8 +16,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const DEFAULT_BROKER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -83,7 +80,7 @@ impl From<IpcError> for BrokerClientError {
     }
 }
 
-pub trait ReviewerBrokerClient: Send + Sync {
+pub trait ReviewerBrokerClient: CapabilityBroker {
     fn ping(&self) -> BoxFuture<'_, Result<BrokerPingStatus, BrokerClientError>>;
     fn reviewer_token<'a>(
         &'a self,
@@ -119,6 +116,16 @@ impl UnixReviewerBrokerClient {
         Self {
             rpc: BrokerRpcClient::from_pool(UnixRpcPool::new(socket_path.into(), cfg)),
         }
+    }
+}
+
+impl CapabilityBroker for UnixReviewerBrokerClient {
+    fn sync_capability_state(&self) -> BoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
+        self.rpc.sync_capability_state()
+    }
+
+    fn is_revoked(&self, cap_id: Uuid) -> BoxFuture<'_, Result<RevocationCheck, IpcError>> {
+        self.rpc.is_revoked(cap_id)
     }
 }
 

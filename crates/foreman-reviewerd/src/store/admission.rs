@@ -1,12 +1,12 @@
-use foreman_store::sql::{RowExt, query_opt};
-use foreman_store::{StoreResult, u64_to_sql};
-use rusqlite::Connection;
+use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt};
+use foreman_store::{StoreError, StoreResult, u64_to_sql};
+use rusqlite::{Connection, Row};
 use uuid::Uuid;
 
 use super::history::{latest_reviewed_job, reviewed_loop, round_record, spent_reviews};
 use super::{
-    DiscussionActor, DiscussionTurnRecord, JobKind, ReviewFinding, ReviewRoundRecord, ReviewScope,
-    ReviewerStore, is_closed_by,
+    DiscussionActor, DiscussionTurnRecord, JobKind, JobOrigin, ReviewFinding, ReviewRoundRecord,
+    ReviewScope, ReviewerStore, is_closed_by,
 };
 
 pub const PRIMARY_REVIEWER: &str = "primary";
@@ -121,11 +121,15 @@ impl TrackInDb {
 
     fn insert_job(&self, conn: &Connection, job: QueuedJob<'_>) -> StoreResult<String> {
         let job_id = Uuid::new_v4().to_string();
+        let origin = job.origin;
+        let origin_issue = opt_u64_to_sql(origin.map(|origin| origin.issue), "origin_issue")?;
         conn.execute(
             "INSERT INTO review_jobs (
                  job_id, loop_id, repo, pr_number, reviewer_id, kind, scope, round, state,
-                 head_sha, base_sha, base_ref_name, merge_base_sha, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?13)",
+                 head_sha, base_sha, base_ref_name, merge_base_sha, created_at, updated_at,
+                 origin_issue, origin_attempt_id, origin_account
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?13,
+                 ?14, ?15, ?16)",
             (
                 &job_id,
                 job.loop_id,
@@ -140,6 +144,9 @@ impl TrackInDb {
                 job.base_ref,
                 job.merge_base,
                 job.now,
+                origin_issue,
+                origin.map(|origin| origin.attempt_id.to_string()),
+                origin.map(|origin| origin.account.as_str()),
             ),
         )?;
         conn.execute(
@@ -160,6 +167,22 @@ struct QueuedJob<'a> {
     base_ref: &'a str,
     merge_base: &'a str,
     now: i64,
+    origin: Option<&'a JobOrigin>,
+}
+
+pub(super) fn origin_from_row(row: &Row<'_>, first: usize) -> StoreResult<Option<JobOrigin>> {
+    let Some(issue) = row.get_opt_u64(first, "origin_issue")? else {
+        return Ok(None);
+    };
+    let attempt_id: String = row.get(first + 1)?;
+    Ok(Some(JobOrigin {
+        issue,
+        attempt_id: Uuid::parse_str(&attempt_id).map_err(|error| StoreError::InvalidValue {
+            field: "origin_attempt_id",
+            detail: error.to_string(),
+        })?,
+        account: row.get_enum(first + 2)?,
+    }))
 }
 
 pub struct ReviewAdmission<'a> {
@@ -171,6 +194,7 @@ pub struct ReviewAdmission<'a> {
     pub base_ref_name: &'a str,
     pub max_rounds: u32,
     pub now: i64,
+    pub origin: Option<&'a JobOrigin>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +232,7 @@ impl ReviewerStore {
         let base = input.base_sha.to_ascii_lowercase();
         let base_ref = input.base_ref_name.to_owned();
         let explicit = input.loop_id.map(ToOwned::to_owned);
+        let origin = input.origin.cloned();
         let ReviewAdmission {
             scope,
             max_rounds,
@@ -258,12 +283,14 @@ impl ReviewerStore {
                         base_ref: &base_ref,
                         merge_base: "",
                         now,
+                        origin: origin.as_ref(),
                     },
                 )?;
                 Ok(AdmitOutcome::Admitted(AdmittedReviewJob {
                     job_id,
                     loop_id,
                     round,
+                    origin,
                 }))
             })
             .await
@@ -272,10 +299,12 @@ impl ReviewerStore {
     pub async fn admit_discuss_job(
         &self,
         target: FindingTarget<'_>,
+        origin: Option<&JobOrigin>,
         max_exchanges: u32,
         now: i64,
     ) -> StoreResult<AdmitOutcome<AdmittedDiscussJob>> {
         let track = target.track.db()?;
+        let origin = origin.cloned();
         let lid = target.loop_id.to_owned();
         let fid = target.finding_id.to_owned();
         let round = target.round;
@@ -326,6 +355,7 @@ impl ReviewerStore {
                         base_ref: &round_record.base_ref_name,
                         merge_base: &round_record.merge_base_sha,
                         now,
+                        origin: origin.as_ref(),
                     },
                 )?;
                 Ok(AdmitOutcome::Admitted(AdmittedDiscussJob {
@@ -334,6 +364,32 @@ impl ReviewerStore {
                     finding,
                     existing_turns,
                 }))
+            })
+            .await
+    }
+}
+
+impl ReviewerStore {
+    /// Whether a lane of `issue` was admitted to a job on this pull request, which means that it
+    /// proved then that the pull request belongs to its issue.
+    pub(crate) async fn has_job_from_issue(
+        &self,
+        (repo, pr_number): (&str, u64),
+        issue: u64,
+    ) -> StoreResult<bool> {
+        let repo = repo.to_ascii_lowercase();
+        let pr_number = u64_to_sql(pr_number, "pr_number")?;
+        let issue = u64_to_sql(issue, "origin_issue")?;
+        self.store
+            .read(move |conn| {
+                query_opt(
+                    conn,
+                    "SELECT 1 FROM review_jobs
+                     WHERE repo = ?1 AND pr_number = ?2 AND origin_issue = ?3 LIMIT 1",
+                    (&repo, pr_number, issue),
+                    |_| Ok(()),
+                )
+                .map(|found| found.is_some())
             })
             .await
     }
@@ -376,6 +432,7 @@ pub struct AdmittedReviewJob {
     pub job_id: String,
     pub loop_id: String,
     pub round: u32,
+    pub origin: Option<JobOrigin>,
 }
 
 #[derive(Debug, Clone)]

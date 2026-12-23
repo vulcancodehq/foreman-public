@@ -27,7 +27,7 @@ flowchart LR
     end
     F -->|"Privilege drop: /usr/bin/env"| L
     F -->|"broker.control_plane_token and lane capabilities"| B
-    L -->|"LOCAL_PEERCRED + reviewer.sock"| R
+    L -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP -> reviewer.sock"| R
     L -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP -> relay.sock"| T
     T -->|"lane-token via broker.sock"| B
     R -->|"reviewer-token + credential via broker.sock"| B
@@ -39,16 +39,16 @@ GitHub is outside these accounts; the later diagrams show its API traffic. Only 
 
 Foreman v2 replaces per-call `sudo` helper hops across the security boundary with persistent Unix-domain socket daemons authenticated by kernel peer credentials (`LOCAL_PEERCRED` / `getpeereid` on macOS, `SO_PEERCRED` on Linux) and short-lived HMAC capability tokens (`FOREMAN_LANE_CAP`). Each security daemon runs permanently under its dedicated OS account and listens under `/var/run/foreman` (root-owned, mode `0755`, non-world-writable ancestors):
 
-| Daemon              | Socket path                               | Role and peer policy                                                                                                                        |
-| ------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `foremand`          | `<state>/control/foremand.sock`           | Mode `0600` founder-only control plane (`ping`, `status`, `plan`, `launch`, `resume`, `stop`, `verify`, `reconcile`, slots).                |
-| `foremand` (lane)   | `/var/run/foreman/foremand-lane.sock`     | Capability-scoped lane socket (`ping`, `lane.park_armed`, minimal `status`, repo-scoped `events.subscribe`, `slot.*`).                      |
-| `foreman-brokerd`   | `/var/run/foreman/broker/broker.sock`     | Holds App PEM keys and reviewer credentials; mints scoped installation tokens and capability tokens; zero per-call `sudo`.                  |
-| `foreman-relayd`    | `/var/run/foreman/relay/relay.sock`       | Serves `relay.ping`, the founder's `relay.restart`, and allowlisted `relay.graphql` and `relay.gh` requests for verified lane capabilities. |
-| `foreman-reviewerd` | `/var/run/foreman/reviewer/reviewer.sock` | Runs independent Pair code reviews under `foreman-reviewer`; fetches reviewer credentials directly from `broker.sock`.                      |
-| `foreman-qad`       | `/var/run/foreman/qa/qa-lane.sock`        | Lane-facing QA channel (`qa.ping`, `qa.publish`, `qa.gate`, `qa.status`); hard-refuses founder-only assessment ops.                         |
-| `foreman-qad`       | `/var/run/foreman/qa/qa-founder.sock`     | Founder-only QA channel with all lane-facing operations plus `qa.assess`, `qa.cancel` and `qa.restart`.                                     |
-| `foreman-diagd`     | `/var/run/foreman/diag/diag.sock`         | Credential-free PR-check and Visual QA replay worker under `foreman-diagnostic`; allows only founder and QA peer UIDs.                      |
+| Daemon              | Socket path                               | Role and peer policy                                                                                                                                                      |
+| ------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `foremand`          | `<state>/control/foremand.sock`           | Mode `0600` founder-only control plane (`ping`, `status`, `plan`, `launch`, `resume`, `stop`, `verify`, `reconcile`, slots).                                              |
+| `foremand` (lane)   | `/var/run/foreman/foremand-lane.sock`     | Capability-scoped lane socket (`ping`, `lane.park_armed`, minimal `status`, repo-scoped `events.subscribe`, `slot.*`).                                                    |
+| `foreman-brokerd`   | `/var/run/foreman/broker/broker.sock`     | Holds App PEM keys and reviewer credentials; mints scoped installation tokens and capability tokens; zero per-call `sudo`.                                                |
+| `foreman-relayd`    | `/var/run/foreman/relay/relay.sock`       | Serves `relay.ping`, the founder's `relay.restart`, and allowlisted `relay.graphql` and `relay.gh` requests for verified lane capabilities.                               |
+| `foreman-reviewerd` | `/var/run/foreman/reviewer/reviewer.sock` | Runs independent Pair code reviews under `foreman-reviewer` for the founder and for verified lane capabilities; fetches reviewer credentials directly from `broker.sock`. |
+| `foreman-qad`       | `/var/run/foreman/qa/qa-lane.sock`        | Lane-facing QA channel (`qa.ping`, `qa.publish`, `qa.gate`, `qa.status`); hard-refuses founder-only assessment ops.                                                       |
+| `foreman-qad`       | `/var/run/foreman/qa/qa-founder.sock`     | Founder-only QA channel with all lane-facing operations plus `qa.assess`, `qa.cancel` and `qa.restart`.                                                                   |
+| `foreman-diagd`     | `/var/run/foreman/diag/diag.sock`         | Credential-free PR-check and Visual QA replay worker under `foreman-diagnostic`; allows only founder and QA peer UIDs.                                                    |
 
 On macOS, the root-owned `/usr/local/libexec/foreman/rundir-helper` provisions the runtime and log directories. The boot LaunchDaemon `com.vulcancodehq.foreman.rundir.plist` runs it as root, so a process with founder access cannot replace the code that root runs at boot through this job. `foreman upgrade` and `foreman doctor` reject the helper, its boot plist or their parent directories if an ACL lets anyone else change them. Each installed sidecar account owns two directories:
 
@@ -70,7 +70,7 @@ Because callers connect directly over Unix sockets and kernel credentials identi
 
 Restricted launches and resumes put `.local/bin` from the lane account's passwd home first on `PATH`. With `sudo -H`, `/usr/bin/env` applies the lane `PATH` after the user switch, and `sudo` sets `HOME`. Non-login subprocesses inherit the launcher environment and resolve `gh` to the wrapper from `foreman upgrade`. The wrapper runs `foreman relay-gh`, which sends the arguments over the authenticated relay socket. [Lane credential relay](setup.md#lane-credential-relay).
 
-Set `lane_capability_ttl_secs` in the YAML file passed to `foremand --config` to change the lifetime of capabilities minted on launch and resume. It accepts `60..=86400` seconds and defaults to `14400` seconds (4 hours). On lane exit, park, or stop, `foremand` revokes the capability immediately in its local registry, records unexpired revocations in SQLite, and sends the revocation to `foreman-brokerd`. The lane socket checks the stored revocations after a restart. Resume revokes the attempt's previous capability in the same transaction that moves the lane to `resuming`.
+Set `lane_capability_ttl_secs` in the YAML file passed to `foremand --config` to change the lifetime of capabilities minted on launch and resume. It accepts `60..=86400` seconds and defaults to `14400` seconds (4 hours). On lane exit, park, or stop, `foremand` revokes the capability immediately in its local registry, records unexpired revocations in SQLite, and sends the revocation to `foreman-brokerd`. With each live lane, SQLite holds the SHA-256 digest and expiry of its token, never the token. After a `foremand` restart, the lane socket authenticates a surviving lane against that digest and checks the stored revocations. The digest is cleared when the lane exits, parks, merges or retires, and when its capability is revoked. A lane that was launched before the upgrade that introduced the digest cannot use the lane socket after a restart until it is resumed. Resume revokes the attempt's previous capability in the same transaction that moves the lane to `resuming`.
 
 Each spawned lane receives a deterministic, non-overlapping ephemeral port block allocated by `foreman-runtime`'s `PortAllocator` inside macOS PF's open ephemeral loopback range (`49152–65535`):
 
@@ -120,14 +120,14 @@ Restricted lanes append `/opt/homebrew/opt/rustup/bin` when present. With caches
 
 `foreman-brokerd` authorizes each operation on `/var/run/foreman/broker/broker.sock` by kernel peer UID. Every admitted peer can call `broker.ping`. Untrusted lane peers (`foreman-lane` and `foreman-routed`) receive only minimal liveness fields (`status`, `generation`, `role`); trusted internal peers receive telemetry including the boolean `control_plane_app_configured` as the only control-plane App detail.
 
-| Peer                               | Additional permitted broker operations                                                                                |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Founder (`foremand`)               | `broker.control_plane_token`, `broker.capability.mint`, `broker.capability.revoke`, `broker.rate_limit.snapshot`      |
-| `foreman-relay`                    | `broker.lane_token`, `broker.capability.sync_secret`, `broker.capability.is_revoked`, `broker.capability.revocations` |
-| `foreman-reviewer`                 | `broker.reviewer_token`, `broker.reviewer_credential`                                                                 |
-| `vulcan-qa`                        | `broker.qa_token`, `broker.qa_evidence_token`, `broker.qa_evidence_read_token`                                        |
-| `foreman-lane`, `foreman-routed`   | None                                                                                                                  |
-| Diagnostic, broker or unmapped UID | Connection refused, including ping                                                                                    |
+| Peer                               | Additional permitted broker operations                                                                                                                                           |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Founder (`foremand`)               | `broker.control_plane_token`, `broker.capability.mint`, `broker.capability.revoke`, `broker.rate_limit.snapshot`                                                                 |
+| `foreman-relay`                    | `broker.lane_token`, `broker.capability.sync_secret`, `broker.capability.is_revoked`, `broker.capability.revocations`                                                            |
+| `foreman-reviewer`                 | `broker.reviewer_token`, `broker.reviewer_credential`, `broker.capability.sync_secret`, `broker.capability.is_revoked`, `broker.capability.revocations`                          |
+| `vulcan-qa`                        | `broker.qa_token`, `broker.qa_evidence_token`, `broker.qa_evidence_read_token`, `broker.capability.sync_secret`, `broker.capability.is_revoked`, `broker.capability.revocations` |
+| `foreman-lane`, `foreman-routed`   | None                                                                                                                                                                             |
+| Diagnostic, broker or unmapped UID | Connection refused, including ping                                                                                                                                               |
 
 The [control-plane App](setup.md#4-create-and-install-the-github-app-identity) is optional. Its `control_plane_app` entry in `/Users/foreman-broker/.config/foreman-broker/brokerd.json` contains a distinct `app_id`, `installation_ids` keyed by lowercase owner and a `key_path` under the broker home. The broker owns both files (mode `0600`, private `0700` parents) and keeps the PEM in protected memory. For custom broker socket locations, pin `expected_broker_uid` in `foremand.yml` to the numeric UID of `foreman-broker`. The client verifies that UID on every connection.
 
@@ -192,7 +192,9 @@ sequenceDiagram
     T->>G: gh API write/read or upload-pack fetch
     G-->>T: Response
     T-->>L: stdout, stderr and status; no token
-    L->>R: reviewer.review on reviewer.sock
+    L->>R: reviewer.review with FOREMAN_LANE_CAP on reviewer.sock
+    R->>B: Check signature key and revocation status
+    B-->>R: Broker generation and answer
     R-->>L: Queued job identity
     R->>B: reviewer-token for repository
     B->>G: Mint scoped reviewer installation token
@@ -223,6 +225,10 @@ sequenceDiagram
     G-->>B: Token
     B-->>L: Token for this gh or Git call
 ```
+
+A lane authorizes every reviewer operation except `reviewer.ping` with its `FOREMAN_LANE_CAP`, which `pair` sends when the variable is set. `foreman-reviewerd` verifies the signature, account, repository and expiry, and asks the broker on each call whether the capability is revoked. It refuses the call with `unauthorized_capability`, `capability_revoked` or, if the broker does not answer, `broker_error`.
+
+The capability reaches only the reviews of its own issue. A pull request belongs to the issue if its head branch is in the same repository and is named `<type>/<issue>-<slug>`. Each job records the issue, attempt and account of the lane that started it. `reviewer.status`, `reviewer.result`, `reviewer.wait` and `reviewer.cancel` compare that issue with the capability, so a resumed attempt keeps its reviews and other lanes get `forbidden`. For a job that the founder started, or that predates the check, the daemon compares the pull request instead. The founder needs no capability.
 
 Each primary review round creates an `in_progress` **`Pair review`** GitHub check run for its PR head SHA when the job starts. The check gives the job, loop, round, scope and head. `reviewer.status` and `reviewer.result` expose its `check_run_id` once recorded. A completed review updates that check with the verdict and summary, or creates a completed check if the initial publication failed.
 

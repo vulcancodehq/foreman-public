@@ -92,7 +92,12 @@ pub const fn is_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
         ),
         PeerRole::Reviewer => matches!(
             op,
-            BrokerOp::Ping | BrokerOp::ReviewerToken | BrokerOp::ReviewerCredential
+            BrokerOp::Ping
+                | BrokerOp::ReviewerToken
+                | BrokerOp::ReviewerCredential
+                | BrokerOp::CapabilitySyncSecret
+                | BrokerOp::CapabilityIsRevoked
+                | BrokerOp::CapabilityRevocations
         ),
         PeerRole::Qa => matches!(
             op,
@@ -100,6 +105,9 @@ pub const fn is_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
                 | BrokerOp::QaToken
                 | BrokerOp::QaEvidenceToken
                 | BrokerOp::QaEvidenceReadToken
+                | BrokerOp::CapabilitySyncSecret
+                | BrokerOp::CapabilityIsRevoked
+                | BrokerOp::CapabilityRevocations
         ),
         PeerRole::LanePrimary | PeerRole::LaneRouted => matches!(op, BrokerOp::Ping),
         PeerRole::Founder => matches!(

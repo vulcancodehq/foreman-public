@@ -2,6 +2,7 @@ mod discuss_flow;
 pub(crate) mod github_ops;
 mod job_lifecycle;
 mod job_status;
+mod lane_auth;
 mod merge_plan;
 mod publication;
 #[path = "../replies.rs"]
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use foreman_git::ConflictOracle;
 use foreman_github::GitHubClient;
+use foreman_ipc::{CapabilityVerifier, RevocationPolicy};
 use foreman_protocol::{PeerRole, RestartAck, RpcError, RpcRequest, RpcResponse};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -23,6 +25,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use self::job_lifecycle::JobFailure;
+use self::lane_auth::{Caller, VerifiedPulls};
 use crate::backend::{
     BackendError, ReviewBackend, ReviewBackendOutput, ReviewBackendRequest,
     sensitive_credential_values,
@@ -32,7 +35,7 @@ use crate::config::ReviewerConfig;
 use crate::peer::{Clock, SystemClock, is_peer_role_allowed};
 use crate::rpc::{ERR_BACKEND_ERROR, ERR_FORBIDDEN, ERR_UNKNOWN_OP, ReviewerOp, parse_ping_params};
 use crate::store::{
-    DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, JobPayload, JobState, ReviewerStore,
+    DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, JobOrigin, JobPayload, JobState, ReviewerStore,
 };
 use crate::workspace::ReviewerWorkspaceManager;
 
@@ -46,6 +49,7 @@ struct ActiveJobHandle {
     repo: String,
     pr: u64,
     reviewer_id: String,
+    origin: Option<JobOrigin>,
     state_tx: watch::Sender<JobState>,
     cancel_tx: watch::Sender<Option<String>>,
 }
@@ -63,6 +67,8 @@ pub struct ReviewerService {
     limits: ReviewerServerLimits,
     store: ReviewerStore,
     broker: Arc<dyn ReviewerBrokerClient>,
+    capabilities: CapabilityVerifier,
+    verified_pulls: Mutex<VerifiedPulls>,
     github: Arc<GitHubClient>,
     workspaces: Arc<ReviewerWorkspaceManager>,
     oracle: ConflictOracle,
@@ -87,11 +93,18 @@ impl ReviewerService {
     ) -> Self {
         let total_slots = Arc::new(Semaphore::new(config.max_concurrent_total.max(1)));
         let session_slots = Arc::new(Semaphore::new(config.max_concurrent_sessions.max(1)));
+        let capabilities = CapabilityVerifier::new(
+            deps.broker.clone(),
+            Arc::clone(&deps.clock),
+            RevocationPolicy::AskBroker,
+        );
         Self {
             config,
             limits,
             store,
             broker: deps.broker,
+            capabilities,
+            verified_pulls: Mutex::default(),
             github: deps.github,
             workspaces: deps.workspaces,
             oracle: ConflictOracle::new(),
@@ -258,20 +271,26 @@ impl ReviewerService {
                 RpcError::new(ERR_UNKNOWN_OP, format!("unknown reviewer op: {op_name}")),
             );
         };
+        let (id, mut params) = (req.id, req.params);
+        let caller = match Caller::from_request(role, op, &mut params) {
+            Ok(caller) => caller,
+            Err(err) => return RpcResponse::err(id, err),
+        };
+        let caller = &caller;
         match op {
-            ReviewerOp::Ping => self.handle_ping(req.id, role, req.params),
-            ReviewerOp::Restart => match RestartAck::authorize(Some(role), &op_name, req.params) {
-                Ok(ack) => RpcResponse::ok(req.id, json!(ack)),
-                Err(err) => RpcResponse::err(req.id, err),
+            ReviewerOp::Ping => self.handle_ping(id, role, params),
+            ReviewerOp::Restart => match RestartAck::authorize(Some(role), &op_name, params) {
+                Ok(ack) => RpcResponse::ok(id, json!(ack)),
+                Err(err) => RpcResponse::err(id, err),
             },
-            ReviewerOp::Review => self.handle_review(req.id, req.params).await,
-            ReviewerOp::Discuss => self.handle_discuss(req.id, req.params).await,
-            ReviewerOp::Respond => self.handle_respond(req.id, req.params).await,
-            ReviewerOp::Status => self.handle_status(req.id, req.params).await,
-            ReviewerOp::Result => self.handle_result(req.id, req.params).await,
-            ReviewerOp::Wait => self.handle_wait(req.id, req.params).await,
-            ReviewerOp::Cancel => self.handle_cancel(req.id, req.params).await,
-            ReviewerOp::MergePlan => self.handle_merge_plan(req.id, req.params).await,
+            ReviewerOp::Review => self.handle_review(id, caller, params).await,
+            ReviewerOp::Discuss => self.handle_discuss(id, caller, params).await,
+            ReviewerOp::Respond => self.handle_respond(id, caller, params).await,
+            ReviewerOp::Status => self.handle_status(id, caller, params).await,
+            ReviewerOp::Result => self.handle_result(id, caller, params).await,
+            ReviewerOp::Wait => self.handle_wait(id, caller, params).await,
+            ReviewerOp::Cancel => self.handle_cancel(id, caller, params).await,
+            ReviewerOp::MergePlan => self.handle_merge_plan(id, caller, params).await,
         }
     }
 

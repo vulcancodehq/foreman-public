@@ -257,6 +257,19 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
                 assert_eq!(is_op_allowed(role, op), role == PeerRole::Founder);
                 assert!(!format!("{resp:?}").contains("ghs_fake_"));
             }
+            if matches!(
+                op,
+                BrokerOp::CapabilitySyncSecret
+                    | BrokerOp::CapabilityIsRevoked
+                    | BrokerOp::CapabilityRevocations
+            ) {
+                assert_eq!(
+                    resp.is_ok(),
+                    matches!(role, PeerRole::Relay | PeerRole::Reviewer | PeerRole::Qa),
+                    "role {role} on {}",
+                    op.as_str()
+                );
+            }
             if is_op_allowed(role, op) {
                 assert!(
                     resp.is_ok(),

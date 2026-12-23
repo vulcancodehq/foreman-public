@@ -18,6 +18,7 @@ use super::job_lifecycle::{
     JobFailure, JobRun, JobSuccess, check_not_cancelled, map_admit_error, run_cancellable,
     store_failed, wrong_answer,
 };
+use super::lane_auth::{Caller, PullTarget};
 use super::review_track::{ReviewTrack, workspace_failed};
 use crate::backend::ReviewerAnswer;
 use crate::comparison::{ComparisonOutcome, JobComparisonAnchor};
@@ -52,9 +53,23 @@ struct DiscussionResult {
 }
 
 impl ReviewerService {
-    pub(super) async fn handle_discuss(self: &Arc<Self>, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_discuss(
+        self: &Arc<Self>,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let (parsed, slug) = match parse_discuss_params(params) {
             Ok(v) => v,
+            Err(err) => return RpcResponse::err(id, err),
+        };
+        let pull = PullTarget {
+            repo: &parsed.repo,
+            pr: parsed.pr,
+            head: None,
+        };
+        let origin = match self.authorize_pull(caller, pull).await {
+            Ok(origin) => origin,
             Err(err) => return RpcResponse::err(id, err),
         };
         let repo = parsed.repo.clone();
@@ -75,7 +90,12 @@ impl ReviewerService {
         };
         let admitted = match self
             .store
-            .admit_discuss_job(target, self.config.max_exchanges, self.clock.now_unix())
+            .admit_discuss_job(
+                target,
+                origin.as_ref(),
+                self.config.max_exchanges,
+                self.clock.now_unix(),
+            )
             .await
         {
             Ok(AdmitOutcome::Admitted(a)) => a,
@@ -86,6 +106,7 @@ impl ReviewerService {
             job_id: admitted.job_id.clone(),
             loop_id: admitted.round_record.loop_id.clone(),
             round: admitted.round_record.round,
+            origin,
         };
         self.spawn_tracked_job((id, key), job, permits, move |svc, run| async move {
             let discussion = Discussion {
@@ -364,11 +385,24 @@ impl ReviewerService {
         Ok((url, check))
     }
 
-    pub(super) async fn handle_respond(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_respond(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let (parsed, _) = match parse_respond_params(params) {
             Ok(v) => v,
             Err(err) => return RpcResponse::err(id, err),
         };
+        let pull = PullTarget {
+            repo: &parsed.repo,
+            pr: parsed.pr,
+            head: None,
+        };
+        if let Err(err) = self.authorize_pull(caller, pull).await {
+            return RpcResponse::err(id, err);
+        }
         let key = match self
             .panel(&parsed.repo, parsed.pr)
             .select_key(parsed.reviewer_id.as_deref())

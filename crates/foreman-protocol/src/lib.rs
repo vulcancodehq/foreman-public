@@ -44,8 +44,9 @@ pub use admin::{
 pub use broker::{BrokerPingGeneration, BrokerPingResult, BrokerPingStatus};
 pub use capability::{
     CAPABILITY_TOKEN_VERSION, CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret,
-    ExpectedBinding, FOREMAN_DAEMON_UID_ENV, FOREMAN_LANE_CAP_ENV, LaneAccount,
-    MAX_CAPABILITY_TTL_SECS, sign_capability, verify_capability,
+    ERR_CAPABILITY_REVOKED, ERR_UNAUTHORIZED_CAPABILITY, ExpectedBinding, FOREMAN_DAEMON_UID_ENV,
+    FOREMAN_LANE_CAP_ENV, LaneAccount, MAX_CAPABILITY_TTL_SECS, is_issue_branch, sign_capability,
+    verify_capability,
 };
 pub use control::{
     EventsSubscribeParams, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchParams,

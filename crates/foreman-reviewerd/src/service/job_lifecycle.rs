@@ -103,7 +103,7 @@ impl ReviewerService {
 
     fn register_active_job(
         &self,
-        job_id: &str,
+        admitted: &AdmittedReviewJob,
         track: ReviewTrackKey<'_>,
     ) -> (watch::Sender<JobState>, watch::Receiver<Option<String>>) {
         let (state_tx, _) = watch::channel(JobState::Queued);
@@ -112,11 +112,12 @@ impl ReviewerService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(
-                job_id.to_owned(),
+                admitted.job_id.clone(),
                 ActiveJobHandle {
                     repo: track.repo.to_owned(),
                     pr: track.pr_number,
                     reviewer_id: track.reviewer_id.to_owned(),
+                    origin: admitted.origin.clone(),
                     state_tx: state_tx.clone(),
                     cancel_tx,
                 },
@@ -198,7 +199,7 @@ impl ReviewerService {
                 RpcError::new(ERR_SHUTTING_DOWN, "reviewer daemon is shutting down"),
             );
         }
-        let (state_tx, cancel_rx) = self.register_active_job(&job_id, track);
+        let (state_tx, cancel_rx) = self.register_active_job(&admitted, track);
         let response = json!({
             "job_id": job_id,
             "loop_id": admitted.loop_id,

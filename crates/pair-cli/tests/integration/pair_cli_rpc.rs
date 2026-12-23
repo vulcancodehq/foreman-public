@@ -136,6 +136,87 @@ fn pair_ping_reports_roles_file_errors() {
 }
 
 #[test]
+fn a_review_refused_for_a_moved_head_exits_like_a_stale_wait() {
+    let sha = "a".repeat(40);
+    let review = format!("review --repo acme/app --pr 7 --head {sha} --base {sha} --base-ref main");
+    for (code, exit) in [("stale_pr", 3), ("forbidden", EXIT_USAGE_OR_ERROR)] {
+        let refuse = move |_: &str, _: &Value| Err(RpcError::new(code, "refused"));
+        let server = MockRpcServer::start("reviewer.sock", refuse);
+        let socket = server.socket_path.to_str().unwrap();
+        for command in [
+            review.clone(),
+            format!("{review} --wait"),
+            "wait --job j1".to_owned(),
+        ] {
+            let out = run_pair(&command, &["--reviewer-socket", socket], &[]);
+            assert_eq!(out.status.code(), Some(exit), "{code}: {command}");
+        }
+    }
+}
+
+#[test]
+fn reviewer_operations_forward_the_lane_capability_and_never_show_it() {
+    const TOKEN: &str = "v1.fixture-claims.fixture-signature";
+    let (sha, digest) = ("a".repeat(40), "c".repeat(64));
+    let finding = "--repo acme/app --pr 7 --loop-id l1 --round 1 --finding 1.1";
+    let operations = [
+        (
+            "reviewer.review",
+            format!("review --repo acme/app --pr 7 --head {sha} --base {sha} --base-ref main"),
+        ),
+        (
+            "reviewer.discuss",
+            format!("discuss {finding} --message why"),
+        ),
+        (
+            "reviewer.respond",
+            format!("respond {finding} --response ok"),
+        ),
+        ("reviewer.status", "status --job j1".to_owned()),
+        ("reviewer.result", "result --job j1".to_owned()),
+        ("reviewer.wait", "wait --job j1".to_owned()),
+        ("reviewer.cancel", "cancel --job j1".to_owned()),
+        (
+            "reviewer.merge_plan",
+            format!(
+                "merge-plan --repo acme/app --pr 7 --head {sha} --base {sha} --base-ref main \
+                 --default-branch main --declaration-identity {digest}"
+            ),
+        ),
+        ("reviewer.ping", "ping".to_owned()),
+    ];
+    let echo = |_: &str, params: &Value| {
+        let sent = params["capability"].as_str().unwrap_or("nothing");
+        Err(RpcError::new("forbidden", format!("refused {sent}")))
+    };
+    let server = MockRpcServer::start("reviewer.sock", echo);
+    for (op, command) in operations {
+        for (env, sent) in [(Some(TOKEN), Some(TOKEN)), (Some("  "), None), (None, None)] {
+            let sent = sent.filter(|_| op != "reviewer.ping");
+            let mut pair = Command::new(pair_bin());
+            pair.arg("--json")
+                .args(command.split_whitespace())
+                .env("PAIR_REVIEWER_SOCKET", &server.socket_path)
+                .env_remove(FOREMAN_LANE_CAP_ENV);
+            if let Some(token) = env {
+                pair.env(FOREMAN_LANE_CAP_ENV, token);
+            }
+            let out = pair.output().unwrap();
+            assert_eq!(out.status.code(), Some(EXIT_USAGE_OR_ERROR), "{op}");
+            let shown = [out.stdout, out.stderr].concat();
+            let shown = String::from_utf8(shown).unwrap();
+            assert!(shown.contains("refused"), "{op}: {shown}");
+            assert!(!shown.contains(TOKEN), "{op}: {shown}");
+            let calls = std::mem::take(&mut *server.captured.lock().unwrap());
+            assert_eq!(calls.len(), 1, "{op}");
+            assert_eq!(calls[0].0, op);
+            let capability = calls[0].1.get("capability");
+            assert_eq!(capability, sent.map(Value::from).as_ref(), "{op} {env:?}");
+        }
+    }
+}
+
+#[test]
 fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
     let files_tmp = TempDir::new().unwrap();
     let local_file = files_tmp.path().join("hello.txt");

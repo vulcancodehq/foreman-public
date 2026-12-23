@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueEnum};
-use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR};
+use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
 use crate::rpc_client::{
-    DEFAULT_RPC_TIMEOUT, RpcClientError, SocketKind, connect_daemon, map_rpc_error,
+    DEFAULT_RPC_TIMEOUT, RpcClientError, SocketKind, connect_daemon, map_rpc_error, trim_secret,
 };
 use crate::{
     CliError, GlobalRpcConfig, JsonView, emit_json_or, read_bounded_utf8, validate_git_ref,
@@ -209,10 +210,12 @@ fn exec_wait(cfg: &GlobalRpcConfig<'_>, job_id: &str) -> Result<i32, CliError> {
     let wait_ms = resolve_wait_timeout_ms(cfg)?;
     let read_to = Duration::from_millis(wait_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))
         .saturating_add(WAIT_SOCKET_GRACE);
-    let mut params = Map::from_iter([("job_id".into(), json!(job_id))]);
+    let mut params = job_params(job_id);
     if let Some(ms) = wait_ms {
         params.insert("timeout_ms".into(), json!(ms));
     }
+    let capability = lane_capability();
+    let params = with_capability(params, capability.as_ref());
     let kind = SocketKind::Reviewer;
     let result = connect_daemon(
         kind,
@@ -221,7 +224,7 @@ fn exec_wait(cfg: &GlobalRpcConfig<'_>, job_id: &str) -> Result<i32, CliError> {
         DEFAULT_RPC_TIMEOUT,
         false,
     )
-    .and_then(|mut client| client.call("reviewer.wait", Value::Object(params)))
+    .and_then(|mut client| client.call("reviewer.wait", params))
     .map_err(|err| match err {
         RpcClientError::Daemon { code, message, .. } if code == "stale_pr" => {
             CliError::runtime_coded(
@@ -230,7 +233,7 @@ fn exec_wait(cfg: &GlobalRpcConfig<'_>, job_id: &str) -> Result<i32, CliError> {
                 EXIT_STALE_PR,
             )
         }
-        other => map_rpc_error(kind, other, None),
+        other => map_rpc_error(kind, other, capability.as_ref()),
     })?;
     render_job_result(&result, cfg.json)?;
     Ok(wait_result_exit_code(&result))
@@ -261,8 +264,25 @@ fn render_job_result(res: &Value, json_mode: bool) -> Result<i32, CliError> {
     })
 }
 
-fn call_unary(cfg: &GlobalRpcConfig<'_>, op: &str, params: Value) -> Result<Value, CliError> {
-    cfg.call(SocketKind::Reviewer, op, params)
+fn lane_capability() -> Option<SecretString> {
+    trim_secret(std::env::var(FOREMAN_LANE_CAP_ENV).ok()?)
+}
+
+fn with_capability(mut params: Map<String, Value>, capability: Option<&SecretString>) -> Value {
+    if let Some(capability) = capability {
+        params.insert("capability".into(), json!(capability.expose_secret()));
+    }
+    Value::Object(params)
+}
+
+fn call_operation(
+    cfg: &GlobalRpcConfig<'_>,
+    op: &str,
+    params: Map<String, Value>,
+) -> Result<Value, CliError> {
+    let capability = lane_capability();
+    let params = with_capability(params, capability.as_ref());
+    cfg.call_secret(SocketKind::Reviewer, op, params, capability.as_ref())
 }
 
 fn finish_queued_job(
@@ -282,6 +302,10 @@ fn finish_queued_job(
     emit_json_or(cfg.json, &res, || human(JsonView(&res)))
 }
 
+fn job_params(job_id: &str) -> Map<String, Value> {
+    Map::from_iter([("job_id".into(), json!(job_id))])
+}
+
 fn target_params(t: &FindingTargetArgs) -> Map<String, Value> {
     Map::from_iter([
         ("repo".into(), json!(t.repo)),
@@ -293,7 +317,7 @@ fn target_params(t: &FindingTargetArgs) -> Map<String, Value> {
 }
 
 pub fn run_ping(cfg: &GlobalRpcConfig<'_>) -> Result<i32, CliError> {
-    let res = call_unary(cfg, "reviewer.ping", json!({}))?;
+    let res = cfg.call(SocketKind::Reviewer, "reviewer.ping", json!({}))?;
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
         let summary = format!(
@@ -345,7 +369,18 @@ pub fn run_review(cfg: &GlobalRpcConfig<'_>, args: &ReviewArgs) -> Result<i32, C
     insert_opt_str(&mut params, "failed_check", args.failed_check.as_deref());
     insert_opt_str(&mut params, "context_text", ctx.as_deref());
 
-    let res = call_unary(cfg, "reviewer.review", Value::Object(params))?;
+    let res = call_operation(cfg, "reviewer.review", params).map_err(|mut err| {
+        if let CliError::Runtime {
+            code: Some(code),
+            exit_code,
+            ..
+        } = &mut err
+            && code == "stale_pr"
+        {
+            *exit_code = EXIT_STALE_PR;
+        }
+        err
+    })?;
     finish_queued_job(cfg, args.wait, "reviewer.review", res, |v| {
         format!(
             "queued job={} loop={} round={}",
@@ -362,7 +397,7 @@ pub fn run_wait(cfg: &GlobalRpcConfig<'_>, args: &JobArgs) -> Result<i32, CliErr
 
 pub fn run_status(cfg: &GlobalRpcConfig<'_>, args: &JobArgs) -> Result<i32, CliError> {
     validate_id("--job", &args.job)?;
-    let res = call_unary(cfg, "reviewer.status", json!({"job_id": args.job}))?;
+    let res = call_operation(cfg, "reviewer.status", job_params(&args.job))?;
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
         format!(
@@ -376,7 +411,7 @@ pub fn run_status(cfg: &GlobalRpcConfig<'_>, args: &JobArgs) -> Result<i32, CliE
 
 pub fn run_result(cfg: &GlobalRpcConfig<'_>, args: &JobArgs) -> Result<i32, CliError> {
     validate_id("--job", &args.job)?;
-    let res = call_unary(cfg, "reviewer.result", json!({"job_id": args.job}))?;
+    let res = call_operation(cfg, "reviewer.result", job_params(&args.job))?;
     render_job_result(&res, cfg.json)
 }
 
@@ -394,7 +429,7 @@ pub fn run_respond(cfg: &GlobalRpcConfig<'_>, args: &RespondArgs) -> Result<i32,
         "disposition",
         args.disposition.map(CliDisposition::wire_str),
     );
-    let res = call_unary(cfg, "reviewer.respond", Value::Object(params))?;
+    let res = call_operation(cfg, "reviewer.respond", params)?;
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
         format!(
@@ -426,7 +461,7 @@ pub fn run_discuss(cfg: &GlobalRpcConfig<'_>, args: &DiscussArgs) -> Result<i32,
     let mut params = target_params(&args.target);
     params.insert("message".into(), json!(msg));
     insert_opt_str(&mut params, "context_text", ctx.as_deref());
-    let res = call_unary(cfg, "reviewer.discuss", Value::Object(params))?;
+    let res = call_operation(cfg, "reviewer.discuss", params)?;
     finish_queued_job(cfg, args.wait, "reviewer.discuss", res, |v| {
         format!("queued discuss job={}", v.str("job_id", "?"))
     })
@@ -434,12 +469,12 @@ pub fn run_discuss(cfg: &GlobalRpcConfig<'_>, args: &DiscussArgs) -> Result<i32,
 
 pub fn run_cancel(cfg: &GlobalRpcConfig<'_>, args: &CancelArgs) -> Result<i32, CliError> {
     validate_id("--job", &args.job)?;
-    let mut params = Map::from_iter([("job_id".into(), json!(args.job))]);
+    let mut params = job_params(&args.job);
     if let Some(ref reason) = args.reason {
         validate_inline_text("--reason", reason, MAX_INLINE_TEXT_BYTES)?;
         params.insert("reason".into(), json!(reason));
     }
-    let res = call_unary(cfg, "reviewer.cancel", Value::Object(params))?;
+    let res = call_operation(cfg, "reviewer.cancel", params)?;
     emit_json_or(cfg.json, &res, || {
         format!(
             "cancel job={} state={}",

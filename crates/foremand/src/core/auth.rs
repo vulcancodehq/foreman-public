@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use foreman_ipc::{IpcError, PeerCredentials, resolve_user_uid};
 use foreman_protocol::{
     CAPABILITY_TOKEN_VERSION, CapClaims, CapabilitySecret, ExpectedBinding, LaneAccount, LaneState,
-    RpcError, verify_capability,
+    RpcError, sha256_hex, verify_capability,
 };
 use foreman_store::LaneRecord;
 use secrecy::ExposeSecret;
@@ -117,8 +117,11 @@ impl DaemonCore {
     /// Records the SHA-256 digest and claims of a newly minted lane capability token so
     /// `foremand-lane.sock` can authenticate the lane without needing broker secret sync.
     pub fn register_minted_capability(&self, minted: &MintedLaneCapability) {
-        let digest: [u8; 32] = Sha256::digest(minted.token.expose_secret().as_bytes()).into();
         let now = self.clock.now_unix();
+        self.register_lane_token(minted.token.expose_secret(), &minted.claims, now);
+    }
+
+    fn register_lane_token(&self, token: &str, claims: &CapClaims, now: i64) {
         let mut guard = self
             .auth
             .active_lane_caps
@@ -126,10 +129,10 @@ impl DaemonCore {
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| entry.claims.exp_unix > now);
         guard.insert(
-            minted.cap_id,
+            claims.cap_id,
             RegisteredLaneCap {
-                token_sha256: digest,
-                claims: minted.claims.clone(),
+                token_sha256: Sha256::digest(token.as_bytes()).into(),
+                claims: claims.clone(),
             },
         );
     }
@@ -229,26 +232,36 @@ impl DaemonCore {
         Ok(())
     }
 
-    fn verify_lane_token_auth(
+    fn is_registered_lane_token(&self, token: &str, claims: &CapClaims) -> bool {
+        self.auth
+            .active_lane_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&claims.cap_id)
+            .is_some_and(|entry| entry.matches(token, claims))
+    }
+
+    async fn verify_unregistered_lane_token(
         &self,
         token: &str,
         claims: &CapClaims,
         now: i64,
     ) -> Result<(), RpcError> {
-        let registered_ok = {
-            let guard = self
-                .auth
-                .active_lane_caps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&claims.cap_id)
-                .is_some_and(|entry| entry.matches(token, claims))
-        };
-        if registered_ok {
-            return Ok(());
+        if self.auth.capability_secret.is_some() {
+            return self.verify_signed_lane_token(token, claims, now, |id| {
+                self.is_cap_revoked_locally(id)
+            });
         }
-        self.verify_signed_lane_token(token, claims, now, |id| self.is_cap_revoked_locally(id))
+        let lane = self
+            .store
+            .get_lane(&claims.attempt_id.to_string())
+            .await
+            .map_err(|err| ForemandError::Store(err).to_rpc_error())?;
+        if lane.is_some_and(|lane| is_stored_lane_token(&lane, token, claims)) {
+            Ok(())
+        } else {
+            Err(forbidden("unknown or revoked lane capability"))
+        }
     }
 
     fn verify_signed_lane_token(
@@ -281,7 +294,8 @@ impl DaemonCore {
     }
 
     /// Verifies token authenticity, expiry and revocation, then binds the kernel peer
-    /// and capability to the matching active lane record.
+    /// and capability to the matching active lane record. A token minted before the daemon
+    /// restarted is authentic if its digest is the one stored with the lane.
     pub async fn verify_lane_capability(
         &self,
         token: &str,
@@ -297,7 +311,11 @@ impl DaemonCore {
         if self.is_cap_revoked_locally(claims.cap_id) {
             return Err(forbidden("lane capability revoked"));
         }
-        self.verify_lane_token_auth(token, &claims, now)?;
+        let is_registered = self.is_registered_lane_token(token, &claims);
+        if !is_registered {
+            self.verify_unregistered_lane_token(token, &claims, now)
+                .await?;
+        }
         self.check_capability_revocations(claims.cap_id, now)
             .await?;
 
@@ -308,6 +326,9 @@ impl DaemonCore {
             founder_uid,
         )?;
         self.check_lane_binding(&claims).await?;
+        if !is_registered {
+            self.register_lane_token(token, &claims, now);
+        }
         Ok(claims)
     }
 
@@ -614,6 +635,15 @@ impl DaemonCore {
                 warn!(error = %err, "failed to read the pending revocation queue; backing off");
             })
     }
+}
+
+fn is_stored_lane_token(lane: &LaneRecord, token: &str, claims: &CapClaims) -> bool {
+    let presented = sha256_hex(token.as_bytes());
+    lane.token_exp_unix == Some(claims.exp_unix)
+        && lane
+            .token_sha256
+            .as_deref()
+            .is_some_and(|stored| presented.as_bytes().ct_eq(stored.as_bytes()).into())
 }
 
 pub(crate) fn lane_matches_capability(lane: &LaneRecord, claims: &CapClaims) -> bool {

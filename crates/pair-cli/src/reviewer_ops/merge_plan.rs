@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use clap::Args;
 use foreman_ipc::cli::{CliError, JsonView, emit_json_or};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::call_unary;
+use super::call_operation;
 use crate::local::effective_evidence_repeat;
 use crate::{
     GlobalRpcConfig, validate_git_ref, validate_repo_pr, validate_sha40, validate_sha256_hex,
@@ -51,20 +51,23 @@ pub fn run_merge_plan(cfg: &GlobalRpcConfig<'_>, args: &MergePlanArgs) -> Result
     validate_sha256_hex("--declaration-identity", &args.declaration_identity)?;
     let issues = parse_merge_plan_issues(&args.issues)?;
 
-    let mut params = json!({
-        "repo": args.repo,
-        "pr": args.pr,
-        "head_sha": head_sha,
-        "base_sha": base_sha,
-        "base_ref_name": args.base_ref,
-        "default_branch": args.default_branch,
-        "declaration_identity": args.declaration_identity,
-        "issues": issues,
-    });
+    let mut params = Map::from_iter([
+        ("repo".into(), json!(args.repo)),
+        ("pr".into(), json!(args.pr)),
+        ("head_sha".into(), json!(head_sha)),
+        ("base_sha".into(), json!(base_sha)),
+        ("base_ref_name".into(), json!(args.base_ref)),
+        ("default_branch".into(), json!(args.default_branch)),
+        (
+            "declaration_identity".into(),
+            json!(args.declaration_identity),
+        ),
+        ("issues".into(), json!(issues)),
+    ]);
     if let Some(repeat) = effective_evidence_repeat()? {
-        params["evidence_repeat"] = json!(repeat);
+        params.insert("evidence_repeat".into(), json!(repeat));
     }
-    let res = call_unary(cfg, "reviewer.merge_plan", params)?;
+    let res = call_operation(cfg, "reviewer.merge_plan", params)?;
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
         let arm = v.bool("arm", false);

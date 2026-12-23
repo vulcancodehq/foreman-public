@@ -16,7 +16,9 @@ use foreman_runtime::{
     OutputLimits, PrivilegeStrategy, RuntimeError, SandboxPolicy, SessionDescriptor,
     SessionProcess, SessionRequest, SessionRole, SpawnSpec, SpawnedLane, StopAction,
 };
-use foreman_store::lanes::{LaneReservation, RoutePersistUpdate, SpawnedLaneActivation};
+use foreman_store::lanes::{
+    LaneCapability, LaneReservation, RoutePersistUpdate, SpawnedLaneActivation,
+};
 use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
     EventPruneStats, LaneRecord, LaneTransition, NewEvent, NoticeRecord, PortLeaseRecord,
@@ -1119,7 +1121,7 @@ impl LaneLifecycle {
             session_id: Uuid::new_v4().to_string(),
             attachable: false,
         };
-        let spawned = match self.spawn_marked(spec, descriptor, &cap_id).await {
+        let spawned = match self.spawn_marked(spec, descriptor, minted).await {
             Ok(spawned) => spawned,
             Err(failure) => {
                 self.reclaim_tmpdir(tmpdir, target.account).await;
@@ -1130,7 +1132,7 @@ impl LaneLifecycle {
         let (event, route_update, attempt_spent, settled) = activation.event(&target, now);
         let pid = spawned.identity.pid;
         let port_base = spawned.port_lease.base_port();
-        let activation = activation_record(&spawned, key, cap_id.clone(), route_update, now);
+        let activation = activation_record(&spawned, key, minted, route_update, now);
         let record = match self
             .core
             .commit_event(event, |row, now| {
@@ -1171,11 +1173,11 @@ impl LaneLifecycle {
         &self,
         spec: SpawnSpec,
         descriptor: SessionDescriptor,
-        cap_id: &str,
+        minted: &MintedLaneCapability,
     ) -> Result<SpawnedLane, SpawnFailure> {
         self.core
             .store
-            .mark_lane_spawn_with_capability(&descriptor.target_id, Some(cap_id.to_owned()))
+            .mark_lane_spawn_with_capability(&descriptor.target_id, Some(stored_capability(minted)))
             .await
             .map_err(|err| SpawnFailure::NotSpawned(err.into()))?;
         let (handle, process) = self
@@ -1480,17 +1482,25 @@ pub(super) fn lane_env(
     env_allowlist
 }
 
+fn stored_capability(minted: &MintedLaneCapability) -> LaneCapability {
+    LaneCapability::of_token(
+        minted.cap_id.to_string(),
+        minted.token.expose_secret(),
+        minted.claims.exp_unix,
+    )
+}
+
 fn activation_record(
     spawned: &SpawnedLane,
     attempt_id: String,
-    capability_id: String,
+    minted: &MintedLaneCapability,
     route_update: Option<RoutePersistUpdate>,
     now: i64,
 ) -> SpawnedLaneActivation {
     SpawnedLaneActivation {
         pid: spawned.identity.pid,
         start_time_ns: i64::try_from(spawned.identity.start_time_ns).ok(),
-        capability_id,
+        capability: stored_capability(minted),
         route_update,
         lease: PortLeaseRecord {
             slot: spawned.port_lease.slot(),

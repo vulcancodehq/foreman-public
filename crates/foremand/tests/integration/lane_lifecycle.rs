@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use foreman_contract::schema::{validate_watch_event, validate_watch_event_envelope};
 use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_protocol::{
@@ -3867,6 +3868,106 @@ async fn failed_stop_keeps_capability_revoked_across_restart() {
             "{op}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_surviving_lane_authenticates_by_its_stored_digest_until_the_capability_ends() {
+    const PR: u64 = 52;
+    let tmp = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+    cfg.lane_socket_path = Some(tmp.path().join("run/foremand-lane.sock"));
+    let broker = RecordingBroker::signed(CapabilitySecret::new([42; 32]));
+    let rt = GatedPosixRuntime::new(52_900, 3, None);
+    let start = async |now: i64| {
+        builder(tmp.path(), cfg.clone(), broker.clone(), rt.clone(), now)
+            .start()
+            .await
+            .unwrap()
+    };
+    let token_of = |spec: usize| {
+        let specs = rt.captured_specs.lock().unwrap();
+        specs[spec].capability_token.clone().unwrap()
+    };
+    let code = async |h: &ForemandDaemon, op: &str, token: &str| {
+        let mut params = json!({ "capability": token });
+        if op == "lane.park_armed" {
+            params["pr_number"] = json!(PR);
+        }
+        let response = rpc(h.lane_socket_path().unwrap(), op, params).await;
+        response.error().map(|error| error.code.clone())
+    };
+    let forbidden = Some(ERR_FORBIDDEN.to_owned());
+
+    let h = start(T0).await;
+    register_repo(h.socket_path(), None, &base, CFG_YAML).await;
+    for issue in [42, 43] {
+        let file = format!("src/{issue}.rs");
+        put_issue(&h, ready_issue(issue, &base, &[&file])).await;
+    }
+    let parked = jstr(&launch_one(h.socket_path(), 42).await, "attempt_id");
+    let stopped = jstr(&launch_one(h.socket_path(), 43).await, "attempt_id");
+    let (parked_token, stopped_token) = (token_of(0), token_of(1));
+    h.shutdown().await.unwrap();
+
+    let h = start(T0 + 1).await;
+    let payload = parked_token.split('.').nth(1).unwrap();
+    let claims: CapClaims =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    let other_key = CapabilitySecret::new([7; 32]);
+    let longer = CapClaims {
+        exp_unix: claims.exp_unix + 60,
+        ..claims.clone()
+    };
+    for forged in [&claims, &longer] {
+        let forged = sign_capability(&other_key, forged).unwrap();
+        assert_eq!(code(&h, "status", &forged).await, forbidden);
+    }
+    assert_eq!(code(&h, "status", &parked_token).await, None);
+    assert_eq!(code(&h, "status", &stopped_token).await, None);
+    let forged = sign_capability(&other_key, &claims).unwrap();
+    assert_eq!(code(&h, "status", &forged).await, forbidden);
+    for _ in 0..2 {
+        assert_eq!(code(&h, "lane.park_armed", &parked_token).await, None);
+        assert_eq!(code(&h, "status", &parked_token).await, forbidden);
+    }
+    stop_kill(h.socket_path(), &stopped).await;
+    assert_eq!(code(&h, "status", &stopped_token).await, forbidden);
+    let resume = json!({ "attempt_id": stopped, "reason": "manual" });
+    rpc_ok(h.socket_path(), "resume", resume).await;
+    let resumed_token = token_of(2);
+    h.shutdown().await.unwrap();
+
+    let h = start(T0 + 2).await;
+    for ended in [&parked_token, &stopped_token] {
+        assert_eq!(code(&h, "status", ended).await, forbidden);
+        assert_eq!(code(&h, "lane.park_armed", ended).await, forbidden);
+    }
+    assert_eq!(get_lane(&h, &parked).await.state, LaneState::ParkedArmed);
+    assert_eq!(code(&h, "status", &resumed_token).await, None);
+    h.shutdown().await.unwrap();
+
+    let h = start(claims.exp_unix).await;
+    assert_eq!(get_lane(&h, &stopped).await.state, LaneState::Running);
+    assert_eq!(code(&h, "status", &resumed_token).await, forbidden);
+    h.shutdown().await.unwrap();
+
+    let h = start(T0 + 3).await;
+    h.core()
+        .store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE lanes SET token_sha256 = NULL, token_exp_unix = NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before_migration = code(&h, "status", &resumed_token).await;
+    stop_kill(h.socket_path(), &stopped).await;
+    h.shutdown().await.unwrap();
+    assert_eq!(before_migration, forbidden);
 }
 
 #[tokio::test]

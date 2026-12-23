@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
@@ -17,14 +17,17 @@ use foreman_ipc::server::{
     BoxFuture as IpcBoxFuture, RpcAction, RpcConnection, RpcHandler, UnixRpcDaemonServer,
     UnixRpcServerConfig,
 };
-use foreman_ipc::{IpcError, OsPeerAuthenticator, PeerAuthenticator, PeerCredentials};
+use foreman_ipc::{
+    CapabilityVerifier, IpcError, OsPeerAuthenticator, PeerAuthenticator, PeerCredentials,
+    RevocationPolicy,
+};
 use foreman_protocol::relay::{
     GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RelayGhResult,
 };
 use foreman_protocol::{
-    CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret, ExpectedBinding, LaneAccount,
+    CapClaims, CapabilityAudience, CapabilitySecret, ExpectedBinding, LaneAccount,
     MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RepoSlug, RestartAck, RpcError,
-    RpcRequest, RpcResponse, verify_capability,
+    RpcRequest, RpcResponse, is_issue_branch,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -41,18 +44,15 @@ use crate::gh_exec::{GhRunError, GhRunner, ProcessGhRunner};
 use crate::peer::{Clock, SystemClock, is_connection_allowed, lane_account_for_role};
 use crate::proxy::{GraphqlCall, ProxyError, ScrubbedResponse, UpstreamProxy, scrub_bytes};
 
-pub use foreman_protocol::{ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_INVALID_PARAMS, ERR_UNKNOWN_OP};
+pub use foreman_protocol::{
+    ERR_BROKER_ERROR, ERR_CAPABILITY_REVOKED, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
+    ERR_UNAUTHORIZED_CAPABILITY, ERR_UNKNOWN_OP,
+};
 
 const RESTART_OP: &str = "relay.restart";
 
 /// Fallback lifetime for revocations synced without an explicit expiry.
 pub use foreman_protocol::MAX_CAPABILITY_TTL_SECS as DEFAULT_REVOKED_CAP_TTL_SECS;
-
-/// Canonical RPC error code returned when capability verification fails.
-pub const ERR_UNAUTHORIZED_CAPABILITY: &str = "unauthorized_capability";
-
-/// Canonical RPC error code returned when a capability token has been revoked.
-pub const ERR_CAPABILITY_REVOKED: &str = "capability_revoked";
 
 /// Canonical RPC error code returned when a request violates a relay allowlist.
 pub const ERR_DISALLOWED_OPERATION: &str = "disallowed_operation";
@@ -104,24 +104,6 @@ impl Default for RelayServerLimits {
             frame_read_timeout: DEFAULT_RELAY_FRAME_READ_TIMEOUT,
             frame_write_timeout: DEFAULT_RELAY_FRAME_WRITE_TIMEOUT,
         }
-    }
-}
-
-#[derive(Clone)]
-struct CapabilityKeyState {
-    generation: Option<Uuid>,
-    secret: CapabilitySecret,
-}
-
-/// Consolidated atomic capability verification key + TTL-pruned revocation cache.
-struct CapabilityCacheState {
-    key: Option<CapabilityKeyState>,
-    revoked_caps: HashMap<Uuid, i64>,
-}
-
-impl CapabilityCacheState {
-    fn prune_expired(&mut self, now_unix: i64) {
-        self.revoked_caps.retain(|_, exp_unix| *exp_unix > now_unix);
     }
 }
 
@@ -183,7 +165,7 @@ fn parse_rpc_params<T: DeserializeOwned>(params: Value, label: &str) -> Result<T
 pub struct RelayService {
     config: RelayConfig,
     limits: RelayServerLimits,
-    cap_state: RwLock<CapabilityCacheState>,
+    capabilities: CapabilityVerifier,
     broker_client: Arc<dyn BrokerTokenClient>,
     proxy: UpstreamProxy,
     repo_ids: Mutex<HashMap<String, Arc<OnceCell<String>>>>,
@@ -219,14 +201,20 @@ impl RelayService {
     ) -> Result<Self, ProxyError> {
         let proxy = UpstreamProxy::with_governor(config.api_base_url.clone(), governor)?;
         let gh_runner = Arc::new(ProcessGhRunner::new(config.gh_bin.as_deref()));
-        let key = capability.map(|(secret, generation)| CapabilityKeyState { generation, secret });
+        let policy = if config.verify_revocation_with_broker {
+            RevocationPolicy::AskBroker
+        } else {
+            RevocationPolicy::LastSync
+        };
+        let mut capabilities =
+            CapabilityVerifier::new(broker_client.clone(), Arc::clone(&clock), policy);
+        if let Some((secret, generation)) = capability {
+            capabilities = capabilities.with_key(secret, generation);
+        }
         Ok(Self {
             config,
             limits,
-            cap_state: RwLock::new(CapabilityCacheState {
-                key,
-                revoked_caps: HashMap::new(),
-            }),
+            capabilities,
             broker_client,
             proxy,
             repo_ids: Mutex::default(),
@@ -267,53 +255,18 @@ impl RelayService {
 
     /// Returns the currently synced broker generation UUID, if known.
     pub fn broker_generation(&self) -> Option<Uuid> {
-        self.cap_state
-            .read()
-            .ok()
-            .and_then(|g| g.key.as_ref().and_then(|s| s.generation))
+        self.capabilities.broker_generation()
     }
 
     /// Returns the current number of cached revoked capability IDs.
     pub fn revoked_cache_len(&self) -> usize {
-        self.cap_state
-            .read()
-            .map(|g| g.revoked_caps.len())
-            .unwrap_or(0)
+        self.capabilities.revoked_len()
     }
 
     /// Atomically pulls the ephemeral per-boot capability secret, broker generation, and
     /// revocation snapshot from `foreman-brokerd`, pruning expired revocations under a single lock.
     pub async fn sync_from_broker(&self) -> Result<Uuid, BrokerClientError> {
-        let state = self.broker_client.sync_capability_state().await?;
-        let new_gen = state.generation;
-        let now_unix = self.clock.now_unix();
-        let default_exp = now_unix.saturating_add(DEFAULT_REVOKED_CAP_TTL_SECS);
-
-        let generation_changed = {
-            let mut guard = self.cap_state.write().map_err(|_| {
-                BrokerClientError::MalformedResponse("capability state lock poisoned".to_owned())
-            })?;
-            let prev_gen = guard.key.as_ref().and_then(|s| s.generation);
-            let changed = prev_gen != Some(new_gen);
-            guard.key = Some(CapabilityKeyState {
-                generation: Some(new_gen),
-                secret: state.secret,
-            });
-            if changed {
-                guard.revoked_caps.clear();
-            } else {
-                guard.prune_expired(now_unix);
-            }
-            for cap_id in state.revoked_cap_ids {
-                guard.revoked_caps.entry(cap_id).or_insert(default_exp);
-            }
-            changed
-        };
-
-        if generation_changed {
-            tracing::info!(generation = %new_gen, "synced capability key for broker generation");
-        }
-        Ok(new_gen)
+        Ok(self.capabilities.sync().await?)
     }
 
     /// Marks `cap_id` revoked immediately in local in-memory state with default 24h TTL.
@@ -327,17 +280,7 @@ impl RelayService {
 
     /// Marks `cap_id` revoked immediately until `exp_unix`, pruning expired entries.
     pub fn revoke_local_with_exp(&self, cap_id: Uuid, exp_unix: i64) {
-        let now_unix = self.clock.now_unix();
-        if let Ok(mut guard) = self.cap_state.write() {
-            guard.prune_expired(now_unix);
-            if exp_unix > now_unix {
-                guard
-                    .revoked_caps
-                    .entry(cap_id)
-                    .and_modify(|cur| *cur = (*cur).max(exp_unix))
-                    .or_insert(exp_unix);
-            }
-        }
+        self.capabilities.revoke_local(cap_id, exp_unix);
     }
 
     /// Dispatches a single decoded [`RpcRequest`] for in-process callers expecting one response.
@@ -392,20 +335,11 @@ impl RelayService {
     }
 
     fn handle_ping(&self, id: Uuid, role: PeerRole) -> RpcResponse {
-        let (loaded, generation) = self
-            .cap_state
-            .read()
-            .map(|g| match g.key.as_ref() {
-                Some(s) => (true, s.generation),
-                None => (false, None),
-            })
-            .unwrap_or((false, None));
-
         let mut body = json!({
             "status": "ok",
             "role": role.as_str(),
-            "capability_secret_loaded": loaded,
-            "broker_generation": generation,
+            "capability_secret_loaded": self.capabilities.has_key(),
+            "broker_generation": self.capabilities.broker_generation(),
             "pid": std::process::id(),
             "restart_supported": true,
         });
@@ -415,146 +349,6 @@ impl RelayService {
             obj.insert("account".to_owned(), json!(account.as_str()));
         }
         RpcResponse::ok(id, body)
-    }
-
-    fn current_key_state(&self) -> Result<CapabilityKeyState, RpcError> {
-        let guard = self.cap_state.read().map_err(|_| {
-            RpcError::new(
-                ERR_UNAUTHORIZED_CAPABILITY,
-                "capability secret lock poisoned",
-            )
-        })?;
-        guard.key.clone().ok_or_else(|| {
-            RpcError::new(
-                ERR_UNAUTHORIZED_CAPABILITY,
-                "relay capability secret is not initialized",
-            )
-        })
-    }
-
-    fn verify_with_state(
-        &self,
-        state: &CapabilityKeyState,
-        token: &str,
-        binding: ExpectedBinding<'_>,
-    ) -> Result<CapClaims, CapabilityError> {
-        let now_unix = self.clock.now_unix();
-        let saw_expired = std::sync::atomic::AtomicBool::new(false);
-        let res = verify_capability(&state.secret, token, now_unix, binding, |cap_id| {
-            self.cap_state
-                .read()
-                .map(|g| match g.revoked_caps.get(&cap_id) {
-                    Some(&exp) if exp > now_unix => true,
-                    Some(_) => {
-                        saw_expired.store(true, std::sync::atomic::Ordering::Relaxed);
-                        false
-                    }
-                    None => false,
-                })
-                .unwrap_or(true)
-        });
-        if saw_expired.load(std::sync::atomic::Ordering::Relaxed)
-            && let Ok(mut guard) = self.cap_state.write()
-        {
-            guard.prune_expired(now_unix);
-        }
-        res
-    }
-
-    async fn verify_request_capability(
-        &self,
-        token: &str,
-        binding: ExpectedBinding<'_>,
-    ) -> Result<CapClaims, RpcError> {
-        if token.trim().is_empty() {
-            return Err(RpcError::new(
-                ERR_UNAUTHORIZED_CAPABILITY,
-                "missing capability token",
-            ));
-        }
-
-        let mut key_state = self.current_key_state()?;
-        let mut claims = match self.verify_with_state(&key_state, token, binding) {
-            Ok(claims) => claims,
-            Err(CapabilityError::InvalidSignature) if self.config.verify_revocation_with_broker => {
-                let prev_gen = key_state.generation;
-                let new_gen = self.sync_from_broker().await.map_err(|err| {
-                    tracing::error!(error = %err, "broker secret re-sync failed; failing closed");
-                    RpcError::new(
-                        ERR_BROKER_ERROR,
-                        "unable to verify broker capability generation",
-                    )
-                })?;
-                if Some(new_gen) == prev_gen {
-                    return Err(map_capability_error(CapabilityError::InvalidSignature));
-                }
-                key_state = self.current_key_state()?;
-                self.verify_with_state(&key_state, token, binding)
-                    .map_err(map_capability_error)?
-            }
-            Err(err) => return Err(map_capability_error(err)),
-        };
-
-        if self.config.verify_revocation_with_broker {
-            claims = self
-                .verify_broker_revocation(token, binding, key_state.generation, claims)
-                .await?;
-        }
-        Ok(claims)
-    }
-
-    async fn verify_broker_revocation(
-        &self,
-        token: &str,
-        binding: ExpectedBinding<'_>,
-        generation: Option<Uuid>,
-        mut claims: CapClaims,
-    ) -> Result<CapClaims, RpcError> {
-        let check = self
-            .broker_client
-            .is_revoked(claims.cap_id)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "broker revocation check failed; failing closed");
-                RpcError::new(
-                    ERR_BROKER_ERROR,
-                    "unable to verify capability revocation status with broker",
-                )
-            })?;
-
-        let revoked = if generation == Some(check.generation) {
-            check.revoked
-        } else {
-            let synced_gen = self.sync_from_broker().await.map_err(|err| {
-                tracing::error!(error = %err, "broker generation re-sync failed; failing closed");
-                RpcError::new(
-                    ERR_BROKER_ERROR,
-                    "unable to re-sync capability secret after broker restart",
-                )
-            })?;
-            claims = self
-                .verify_with_state(&self.current_key_state()?, token, binding)
-                .map_err(map_capability_error)?;
-            let recheck = self.broker_client.is_revoked(claims.cap_id).await.map_err(|err| {
-                tracing::error!(error = %err, "broker revocation recheck failed; failing closed");
-                RpcError::new(ERR_BROKER_ERROR, "unable to verify capability revocation status with broker")
-            })?;
-            if recheck.generation != synced_gen {
-                return Err(RpcError::new(
-                    ERR_UNAUTHORIZED_CAPABILITY,
-                    "broker generation changed during capability verification",
-                ));
-            }
-            recheck.revoked
-        };
-        if revoked {
-            self.revoke_local_with_exp(claims.cap_id, claims.exp_unix);
-            return Err(RpcError::new(
-                ERR_CAPABILITY_REVOKED,
-                format!("capability token {} has been revoked", claims.cap_id),
-            ));
-        }
-        Ok(claims)
     }
 
     async fn fetch_lane_token(&self, repo: &str) -> Result<BrokerLaneToken, RpcError> {
@@ -582,7 +376,8 @@ impl RelayService {
             ExpectedBinding::Peer { aud, account }
         };
         let claims = self
-            .verify_request_capability(parsed.capability.expose_secret(), binding)
+            .capabilities
+            .verify(parsed.capability.expose_secret(), binding)
             .await?;
         if parsed.issue.is_some_and(|issue| issue != claims.issue)
             || parsed
@@ -728,7 +523,8 @@ impl RelayService {
             }
         };
         let claims = self
-            .verify_request_capability(parsed.capability.expose_secret(), binding)
+            .capabilities
+            .verify(parsed.capability.expose_secret(), binding)
             .await?;
         let validated_gql = validate_graphql_request(
             &claims.repo,
@@ -818,20 +614,6 @@ impl RelayService {
     }
 }
 
-fn is_issue_branch(branch: &str, issue: u64) -> bool {
-    let Some((kind, suffix)) = branch.split_once('/') else {
-        return false;
-    };
-    let Some((number, slug)) = suffix.split_once('-') else {
-        return false;
-    };
-    !kind.is_empty()
-        && kind.bytes().all(|b| b.is_ascii_lowercase())
-        && number == issue.to_string()
-        && !slug.is_empty()
-        && !slug.contains('/')
-}
-
 fn decode_gh_stdin(encoded: Option<&str>) -> Result<Vec<u8>, RpcError> {
     let oversized = || RpcError::new(ERR_PAYLOAD_TOO_LARGE, "relay gh stdin exceeds 1 MiB");
     let Some(encoded) = encoded else {
@@ -856,13 +638,6 @@ fn map_gh_run_error(error: GhRunError) -> RpcError {
         ERR_UPSTREAM_ERROR
     };
     RpcError::new(code, error.to_string())
-}
-
-fn map_capability_error(err: CapabilityError) -> RpcError {
-    match err {
-        CapabilityError::Revoked { .. } => RpcError::new(ERR_CAPABILITY_REVOKED, err.to_string()),
-        other => RpcError::new(ERR_UNAUTHORIZED_CAPABILITY, other.to_string()),
-    }
 }
 
 fn map_proxy_error(err: ProxyError) -> RpcError {

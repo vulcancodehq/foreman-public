@@ -1,7 +1,7 @@
 //! Implementer lane lifecycle persistence and state-transition enforcement (`lanes` table).
 
 use foreman_protocol::{
-    HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError,
+    HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError, sha256_hex,
 };
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,8 @@ const LANE_SELECT: &str = "\
 SELECT attempt_id, repo, issue, attempt_num, state, route, account,
        pid, start_time_ns, thread_id, workspace_path, port_base,
        capability_id, pr_number, exit_cause, started_at, ended_at, retirement,
-       spawn_attempted, skill, role_harness, role_model, role_effort
+       spawn_attempted, skill, role_harness, role_model, role_effort,
+       token_sha256, token_exp_unix
 FROM lanes";
 
 /// How a `retired` lane ended (`lanes.retirement`).
@@ -61,6 +62,24 @@ pub struct LaneRoleSelection {
     pub effort: Option<String>,
 }
 
+/// A minted capability in the form that the store keeps: a digest in place of the bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneCapability {
+    id: String,
+    token_sha256: String,
+    exp_unix: i64,
+}
+
+impl LaneCapability {
+    pub fn of_token(id: impl Into<String>, token: &str, exp_unix: i64) -> Self {
+        Self {
+            id: id.into(),
+            token_sha256: sha256_hex(token.as_bytes()),
+            exp_unix,
+        }
+    }
+}
+
 /// Persisted implementer lane attempt record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneRecord {
@@ -81,6 +100,11 @@ pub struct LaneRecord {
     pub workspace_path: Option<String>,
     pub port_base: Option<u16>,
     pub capability_id: Option<String>,
+    /// Digest of the token of an unrevoked `capability_id`, kept only while the lane is live.
+    #[serde(skip)]
+    pub token_sha256: Option<String>,
+    #[serde(skip)]
+    pub token_exp_unix: Option<i64>,
     pub pr_number: Option<u64>,
     pub exit_cause: Option<String>,
     pub started_at: i64,
@@ -117,6 +141,8 @@ impl LaneRecord {
             workspace_path: row.get(10)?,
             port_base: row.get_opt_u16(11, "lanes.port_base")?,
             capability_id: row.get(12)?,
+            token_sha256: row.get(23)?,
+            token_exp_unix: row.get(24)?,
             pr_number: row.get_opt_u64(13, "lanes.pr_number")?,
             exit_cause: row.get(14)?,
             started_at: row.get(15)?,
@@ -315,7 +341,7 @@ pub struct SpawnedLaneActivation {
     pub lease: crate::PortLeaseRecord,
     pub pid: u32,
     pub start_time_ns: Option<i64>,
-    pub capability_id: String,
+    pub capability: LaneCapability,
     pub route_update: Option<RoutePersistUpdate>,
 }
 
@@ -338,12 +364,13 @@ impl Store {
                      attempt_id, repo, issue, attempt_num, state, route, account,
                      pid, start_time_ns, thread_id, workspace_path, port_base,
                      capability_id, pr_number, exit_cause, started_at, ended_at, retirement,
-                     spawn_attempted, skill, role_harness, role_model, role_effort
+                     spawn_attempted, skill, role_harness, role_model, role_effort,
+                     token_sha256, token_exp_unix
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                      ?8, ?9, ?10, ?11, ?12,
                      ?13, ?14, ?15, ?16, ?17, ?18,
-                     ?19, ?20, ?21, ?22, ?23
+                     ?19, ?20, ?21, ?22, ?23, ?24, ?25
                  )",
                 params![
                     lane.attempt_id,
@@ -369,6 +396,8 @@ impl Store {
                     role.map(|role| role.harness.as_str()),
                     role.and_then(|role| role.model.as_deref()),
                     role.and_then(|role| role.effort.as_deref()),
+                    lane.token_sha256,
+                    lane.token_exp_unix,
                 ],
             )?;
             Ok(())
@@ -731,7 +760,9 @@ impl Store {
                          start_time_ns = NULL,
                          exit_cause = ?3,
                          ended_at = ?4,
-                         pr_number = COALESCE(pr_number, ?5)
+                         pr_number = COALESCE(pr_number, ?5),
+                         token_sha256 = NULL,
+                         token_exp_unix = NULL
                      WHERE attempt_id = ?1",
                     params![attempt_id, target.as_str(), exit_cause, ended_at, pr_number],
                 )?;
@@ -776,9 +807,10 @@ impl Store {
     pub async fn mark_lane_spawn_with_capability(
         &self,
         attempt_id: &str,
-        capability_id: Option<String>,
+        capability: Option<LaneCapability>,
     ) -> StoreResult<()> {
         let attempt_id = attempt_id.to_owned();
+        let (cap_id, token_sha256, token_exp_unix) = capability_columns(capability);
         self.write_tx(move |tx| {
             let current = require_pre_running_lane_tx(tx, &attempt_id)?;
             if let Some(pid) = current.pid {
@@ -786,9 +818,12 @@ impl Store {
             }
             tx.execute(
                 "UPDATE lanes
-                 SET spawn_attempted = 1, exit_cause = NULL, capability_id = COALESCE(?2, capability_id)
+                 SET spawn_attempted = 1, exit_cause = NULL,
+                     capability_id = COALESCE(?2, capability_id),
+                     token_sha256 = COALESCE(?3, token_sha256),
+                     token_exp_unix = COALESCE(?4, token_exp_unix)
                  WHERE attempt_id = ?1",
-                params![&attempt_id, capability_id],
+                params![&attempt_id, cap_id, token_sha256, token_exp_unix],
             )?;
             Ok(())
         })
@@ -837,6 +872,7 @@ impl Store {
         move |tx| {
             let lease = activation.lease;
             let id = &lease.attempt_id;
+            let capability = activation.capability;
             let current = require_pre_running_lane_tx(tx, id)?;
             let (route, thread_id) = match activation.route_update {
                 Some(update) => update.resolve(current.thread_id)?,
@@ -844,10 +880,12 @@ impl Store {
             };
             tx.execute(
                 "UPDATE lanes SET state = ?2, pid = ?3, start_time_ns = ?4, port_base = ?5,
-                     capability_id = ?6, route = ?7, thread_id = ?8, exit_cause = NULL, ended_at = NULL
+                     capability_id = ?6, route = ?7, thread_id = ?8, exit_cause = NULL, ended_at = NULL,
+                     token_sha256 = ?9, token_exp_unix = ?10
                  WHERE attempt_id = ?1",
                 params![id, LaneState::Running.as_str(), activation.pid, activation.start_time_ns,
-                    lease.port_base, activation.capability_id, route, thread_id],
+                    lease.port_base, capability.id, route, thread_id, capability.token_sha256,
+                    capability.exp_unix],
             )?;
             Self::delete_departing_process_on(tx, id, lease.port_base)?;
             Self::write_port_lease_on(tx, &lease)?;
@@ -1015,7 +1053,7 @@ impl Store {
         .await
     }
 
-    /// Explicitly updates persisted `capability_id` and `port_base` bindings for an existing lane.
+    /// Explicitly updates the persisted capability and `port_base` bindings of an existing lane.
     ///
     /// Refuses to mutate a [`LaneState::Retired`] lane.
     pub async fn update_lane_capability(
@@ -1034,10 +1072,14 @@ impl Store {
                 });
             }
 
-            let next_cap = match update.capability_id {
-                FieldUpdate::Keep => current.capability_id,
-                FieldUpdate::Set(v) => Some(v),
-                FieldUpdate::Clear => None,
+            let (cap_id, token_sha256, token_exp_unix) = match update.capability {
+                FieldUpdate::Keep => (
+                    current.capability_id,
+                    current.token_sha256,
+                    current.token_exp_unix,
+                ),
+                FieldUpdate::Set(capability) => capability_columns(Some(capability)),
+                FieldUpdate::Clear => (None, None, None),
             };
             let next_port = match update.port_base {
                 FieldUpdate::Keep => current.port_base.map(i64::from),
@@ -1046,8 +1088,10 @@ impl Store {
             };
 
             tx.execute(
-                "UPDATE lanes SET capability_id = ?2, port_base = ?3 WHERE attempt_id = ?1",
-                params![&attempt_id, next_cap, next_port],
+                "UPDATE lanes SET capability_id = ?2, port_base = ?3, token_sha256 = ?4,
+                     token_exp_unix = ?5
+                 WHERE attempt_id = ?1",
+                params![&attempt_id, cap_id, next_port, token_sha256, token_exp_unix],
             )?;
             require_lane_tx(tx, &attempt_id)
         })
@@ -1221,12 +1265,26 @@ fn insert_reserved_lane(
         workspace_path: item.workspace_path,
         port_base: None,
         capability_id: item.capability_id,
+        token_sha256: None,
+        token_exp_unix: None,
         pr_number: None,
         exit_cause: None,
         started_at: item.started_at,
         ended_at: None,
         retirement: None,
         spawn_attempted: false,
+    })
+}
+
+fn capability_columns(
+    capability: Option<LaneCapability>,
+) -> (Option<String>, Option<String>, Option<i64>) {
+    capability.map_or((None, None, None), |capability| {
+        (
+            Some(capability.id),
+            Some(capability.token_sha256),
+            Some(capability.exp_unix),
+        )
     })
 }
 
@@ -1288,7 +1346,9 @@ fn write_parked_lane(
              pid = NULL,
              start_time_ns = NULL,
              pr_number = COALESCE(?3, pr_number),
-             ended_at = COALESCE(?4, ended_at)
+             ended_at = COALESCE(?4, ended_at),
+             token_sha256 = NULL,
+             token_exp_unix = NULL
          WHERE attempt_id = ?1",
         params![
             current.attempt_id,
@@ -1350,7 +1410,9 @@ fn write_lane_end(
              pr_number = COALESCE(?3, pr_number),
              ended_at = ?4,
              exit_cause = COALESCE(?5, exit_cause),
-             retirement = ?6
+             retirement = ?6,
+             token_sha256 = NULL,
+             token_exp_unix = NULL
          WHERE attempt_id = ?1",
         params![
             &current.attempt_id,
@@ -1400,7 +1462,7 @@ pub enum FieldUpdate<T> {
 /// Explicit binding update passed to [`Store::update_lane_capability`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaneBindingUpdate {
-    pub capability_id: FieldUpdate<String>,
+    pub capability: FieldUpdate<LaneCapability>,
     pub port_base: FieldUpdate<u16>,
 }
 

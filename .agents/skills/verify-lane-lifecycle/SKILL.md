@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: a2eab2f1e5e4db665a63d77781e6d48b05ec7179
+sync_commit: 7bfa8d5129268e20d003c95f11d2000b62c6dd9c
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -33,14 +33,17 @@ mutations:
   - name: LaneLifecycleMut1966
     config: verification/tla/LaneLifecycleMut1966.cfg
     expected_violation: OwedArmSurvivesRestart
+  - name: LaneLifecycleMut2010
+    config: verification/tla/LaneLifecycleMut2010.cfg
+    expected_violation: SurvivingLaneAuthenticates
 covered_files:
-  crates/foreman-store/src/lanes.rs: "3083cdabb1cc24e6e5c08bbf232fc6d60ed6a2e2"
+  crates/foreman-store/src/lanes.rs: "16898c401dc4a30721a11755ffea814df8553e53"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
-  crates/foreman-store/src/sidecar.rs: "3a7ff657d0d6926c56f05a5523996c786c97686c"
+  crates/foreman-store/src/sidecar.rs: "539318f04254437d242aa29de57beca134235a80"
   crates/foremand/src/config/mod.rs: "43c1c47b32c7aec5ef4d80d5858869dd26b1a8c5"
   crates/foremand/src/daemon/catchup.rs: "f314713a28bc90c41e9bcaeb541b284cb19db6e7"
   crates/foremand/src/lifecycle/mod.rs: "32ecb454bccc8375d9e5a0e7512a26123bfeffbd"
-  crates/foremand/src/lifecycle/launch.rs: "9d7ea9045fcf316a6b4b8eb3da7ed8e14e82d1a7"
+  crates/foremand/src/lifecycle/launch.rs: "07a9d67b40900eade2f93bddc1f63be256eb0dca"
   crates/foremand/src/lifecycle/resume.rs: "f0a647404a313d840a81f5b6643ef57738369dc6"
   crates/foremand/src/lifecycle/supervisor.rs: "2208c90ba82a7360c6733e2746497b9eb88a7a21"
   crates/foremand/src/lifecycle/verify.rs: "100058673216d3b061ed26e3cc7c4301806343f0"
@@ -51,7 +54,7 @@ covered_files:
   crates/foremand/src/tracker_ops/rearm_disarm.rs: "56e0d2bb4e11d3f3ce3f5282bfcedc9678cf4195"
   crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "afda1bec5e54269f57018ec06cf7a0382da4beda"
   crates/foremand/src/rpc/lane.rs: "7fe279aa8c54481c302738a0185003ef6b56884c"
-  crates/foremand/src/core/auth.rs: "ae12d39a06aae0c47b0362ec41c589ce292b0e56"
+  crates/foremand/src/core/auth.rs: "70e7299e92f801ebac7a03bb6851be4d2db25116"
   crates/foreman-brokerd/src/capability.rs: "b1acf7327196cb897cf66bb0f765333296cad976"
 ---
 

@@ -811,11 +811,13 @@ dependencies = [
 name = "foreman-ipc"
 version = "0.320.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "clap",
  "foreman-protocol",
  "libc",
  "nix",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",
@@ -1045,6 +1047,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

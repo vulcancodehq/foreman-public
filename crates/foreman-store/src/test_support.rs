@@ -143,6 +143,8 @@ pub fn starting_lane(attempt_id: &str, repo: &str, issue: u64, attempt_num: u32)
         workspace_path: Some(format!("/worktrees/{attempt_id}")),
         port_base: Some(4100),
         capability_id: Some("cap-1".to_owned()),
+        token_sha256: None,
+        token_exp_unix: None,
         pr_number: None,
         exit_cause: None,
         started_at: 1_700_000_000,

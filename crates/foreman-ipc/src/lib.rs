@@ -16,12 +16,19 @@ pub mod sync_client;
 #[cfg(feature = "async-server")]
 pub mod broker_client;
 #[cfg(feature = "async-server")]
+pub mod capability_verifier;
+#[cfg(feature = "async-server")]
 pub mod pool;
 #[cfg(feature = "async-server")]
 pub mod server;
 
 #[cfg(feature = "async-server")]
 pub use broker_client::BrokerRpcClient;
+#[cfg(feature = "async-server")]
+pub use capability_verifier::{
+    CapabilityBroker, CapabilitySyncState, CapabilityVerifier, RevocationCheck, RevocationPolicy,
+    lane_account_for_role,
+};
 pub use config::{
     DEFAULT_MAX_CONFIG_BYTES, TrustedFileError, TrustedFileMode, TrustedFilePolicy,
     default_foreman_state_dir, default_foreman_state_dir_from, map_trusted_file_error,

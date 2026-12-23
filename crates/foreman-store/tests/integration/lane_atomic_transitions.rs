@@ -1,5 +1,7 @@
 use foreman_protocol::{LaneState, NoticeKind};
-use foreman_store::lanes::{RoutePersistUpdate, SpawnedLaneActivation};
+use foreman_store::lanes::{
+    LaneBindingUpdate, LaneCapability, RoutePersistUpdate, SpawnedLaneActivation,
+};
 use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
 use foreman_store::{
     DepartingProcess, FieldUpdate, LaneRecord, LaneTransition, NewEvent, NoticeRecord,
@@ -50,7 +52,7 @@ async fn committing_a_resumed_or_retired_lane_acknowledges_its_issue_notices()
                     SpawnedLaneActivation {
                         pid: 12,
                         start_time_ns: Some(34),
-                        capability_id: "cap".to_owned(),
+                        capability: LaneCapability::of_token("cap", "token", now + 60),
                         route_update: None,
                         lease: PortLeaseRecord {
                             slot: 0,
@@ -220,7 +222,7 @@ async fn spawned_lane_activation_commits_the_entire_generation_or_nothing() {
         lease,
         pid: 42,
         start_time_ns: Some(77),
-        capability_id: "cap-2".into(),
+        capability: LaneCapability::of_token("cap-2", "token-2", 9),
         route_update: Some(RoutePersistUpdate {
             route: "codex".into(),
             thread_id: FieldUpdate::Clear,
@@ -297,6 +299,8 @@ async fn spawned_lane_activation_commits_the_entire_generation_or_nothing() {
             start_time_ns: Some(77),
             port_base: Some(lease.port_base),
             capability_id: Some("cap-2".into()),
+            token_sha256: Some(foreman_protocol::sha256_hex(b"token-2")),
+            token_exp_unix: Some(9),
             route: "codex".into(),
             thread_id: None,
             ..before
@@ -494,5 +498,126 @@ async fn repo_snapshot_cursor_matches_its_lanes_notices_and_pulls() {
     assert_eq!(new.plan.lanes[0].state, LaneState::Exited);
     assert_eq!(new.plan.pulls[0].state, "closed");
     assert!(new.open_notices.is_empty());
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_token_digest_is_kept_only_while_its_lane_is_live_and_the_capability_unrevoked() {
+    const TOKEN: &str = "v1.fixture-claims.fixture-signature";
+    const EXP: i64 = 1_700_003_600;
+    enum End {
+        Transition(LaneTransition),
+        Revoke,
+        QueueRevocation,
+        Clear,
+    }
+    let departing = DepartingProcess {
+        pid: 9,
+        start_time_ns: 1,
+        port_base: 51_000,
+    };
+    let ends = [
+        End::Transition(LaneTransition::Exited {
+            exit_cause: None,
+            ended_at: 2,
+            pr_number: None,
+        }),
+        End::Transition(LaneTransition::ParkedArmed { pr_number: Some(1) }),
+        End::Transition(LaneTransition::ParkedArmedWithDepartingProcess {
+            pr_number: Some(1),
+            parked_at: 2,
+            released_ports: Vec::new(),
+            departing: Some(departing),
+        }),
+        End::Transition(LaneTransition::Merged {
+            pr_number: Some(1),
+            ended_at: 2,
+        }),
+        End::Transition(LaneTransition::Retired { ended_at: 2 }),
+        End::Revoke,
+        End::QueueRevocation,
+        End::Clear,
+    ];
+    let store = TempStore::open().unwrap();
+    store.upsert_repo(make_repo("acme/app")).await.unwrap();
+    let digest = Some(foreman_protocol::sha256_hex(TOKEN.as_bytes()));
+    let start = async |id: &str, issue: u64| {
+        let lane = LaneRecord {
+            capability_id: None,
+            ..starting_lane(id, "acme/app", issue, 1)
+        };
+        store.insert_lane(lane).await.unwrap();
+        let capability = LaneCapability::of_token(format!("cap-{id}"), TOKEN, EXP);
+        store
+            .mark_lane_spawn_with_capability(id, Some(capability))
+            .await
+            .unwrap();
+        store.mark_lane_spawn_attempted(id).await.unwrap();
+        let running = LaneTransition::Running {
+            pid: Some(9),
+            start_time_ns: Some(1),
+            thread_id: None,
+        };
+        let lane = store.transition_lane(id, running).await.unwrap();
+        assert_eq!(
+            (lane.token_sha256, lane.token_exp_unix),
+            (digest.clone(), Some(EXP))
+        );
+    };
+    start("bystander", 100).await;
+    for (index, end) in ends.into_iter().enumerate() {
+        let (id, cap) = (format!("a{index}"), format!("cap-a{index}"));
+        start(&id, index as u64 + 1).await;
+        let kept_id = match end {
+            End::Transition(transition) => {
+                store.transition_lane(&id, transition).await.unwrap();
+                true
+            }
+            End::Revoke => {
+                store.record_capability_revocation(&cap, EXP).await.unwrap();
+                true
+            }
+            End::QueueRevocation => {
+                store.enqueue_pending_revocation(&cap, EXP).await.unwrap();
+                true
+            }
+            End::Clear => {
+                let update = LaneBindingUpdate {
+                    capability: FieldUpdate::Clear,
+                    ..Default::default()
+                };
+                store.update_lane_capability(&id, update).await.unwrap();
+                false
+            }
+        };
+        let lane = store.get_lane(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (lane.token_sha256, lane.token_exp_unix),
+            (None, None),
+            "{index}"
+        );
+        assert_eq!(lane.capability_id, kept_id.then_some(cap), "{index}");
+    }
+    let bystander = store.get_lane("bystander").await.unwrap().unwrap();
+    assert_eq!(bystander.token_sha256, digest);
+    let shown = serde_json::to_string(&bystander).unwrap();
+    assert!(!shown.contains("token"), "{shown}");
+
+    let dump: Vec<String> = store
+        .read(|conn| {
+            let mut statement = conn.prepare("SELECT * FROM lanes")?;
+            let columns = statement.column_count();
+            let mut rows = statement.query([])?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next()? {
+                for column in 0..columns {
+                    values.push(format!("{:?}", row.get_ref(column)?));
+                }
+            }
+            Ok(values)
+        })
+        .await
+        .unwrap();
+    assert!(dump.iter().all(|value| !value.contains("fixture")));
     store.shutdown().await.unwrap();
 }

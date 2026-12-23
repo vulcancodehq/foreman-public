@@ -18,6 +18,7 @@ Disarms == {"None", "Deliberate", "Lane", "HandedBack"}
 EnforceDisarm == TRUE
 QueueRevocationOnPark == TRUE
 StoreOwedArm == TRUE
+StoreTokenDigest == TRUE
 NonDeparting == processes.alivePids \ processes.departingPids
 StartInFlight == processes.phase \in {"Marked", "Spawned"}
 Eligible == lane.state \in ParkableStates /\ processes.phase # "Interrupted"
@@ -38,7 +39,7 @@ Init ==
                     notSpawnedProof |-> FALSE, alivePids |-> {}, watchedPids |-> {},
                     departingPids |-> {}, autoParked |-> FALSE,
                     portLeaseHeld |-> {}, tmpdirHeld |-> {}]
-    /\ auth = [issued |-> {}, expired |-> {}, registered |-> {}, remembered |-> {},
+    /\ auth = [issued |-> {}, expired |-> {}, registered |-> {}, stored |-> {}, remembered |-> {},
                localRevoked |-> {}, durablyRevoked |-> {}, unsavedRevocations |-> {}]
     /\ pr = [prState |-> "None", issueClosed |-> FALSE, pairReviewCheck |-> "None", reviewState |-> "None",
              autoMergeState |-> "None", autoArmPending |-> FALSE, cleanObserved |-> FALSE,
@@ -54,7 +55,7 @@ TypeOK ==
                       alivePids: SUBSET Pids, watchedPids: SUBSET Pids, departingPids: SUBSET Pids,
                       autoParked: BOOLEAN, portLeaseHeld: SUBSET Pids, tmpdirHeld: SUBSET Pids]
     /\ auth \in [issued: SUBSET Pids, expired: SUBSET Pids, registered: SUBSET Pids,
-                 remembered: SUBSET Pids, localRevoked: SUBSET Pids, durablyRevoked: SUBSET Pids,
+                 stored: SUBSET Pids, remembered: SUBSET Pids, localRevoked: SUBSET Pids, durablyRevoked: SUBSET Pids,
                  unsavedRevocations: SUBSET Pids]
     /\ pr \in [prState: {"None", "Open", "Merged", "Closed"}, issueClosed: BOOLEAN, pairReviewCheck: Checks,
                reviewState: Reviews, autoMergeState: ArmOutcomes \cup {"None"},
@@ -67,7 +68,8 @@ Unexpired(p) == p \in auth.issued \ auth.expired
 \* Durably revoked: the broker has confirmed it, or SQLite holds it until the broker does.
 Revoke(p) ==
     IF RevokeOnLeave /\ Unexpired(p)
-    THEN [auth EXCEPT !.registered = @ \ {p}, !.localRevoked = @ \cup {p}, !.durablyRevoked = @ \cup {p}]
+    THEN [auth EXCEPT !.registered = @ \ {p}, !.stored = @ \ {p},
+                      !.localRevoked = @ \cup {p}, !.durablyRevoked = @ \cup {p}]
     ELSE auth
 
 \* Without the queue, a revocation still owed to the broker is lost when the daemon stops (#1953).
@@ -117,7 +119,7 @@ BeginResume ==
     /\ lane' = [lane EXCEPT !.state = "Resuming", !.resumedFrom = lane.state]
     /\ pr' = [pr EXCEPT !.cleanObserved = FALSE]
     /\ auth' = IF Unexpired(p)
-               THEN [auth EXCEPT !.registered = @ \ {p}, !.localRevoked = @ \cup {p}]
+               THEN [auth EXCEPT !.registered = @ \ {p}, !.stored = @ \ {p}, !.localRevoked = @ \cup {p}]
                ELSE auth
     /\ UNCHANGED processes
 
@@ -126,7 +128,8 @@ MarkSpawn ==
     /\ p \in Pids /\ processes.phase = "Idle" /\ lane.persistedPid = 0
     /\ lane' = [lane EXCEPT !.spawnAttempted = TRUE, !.capabilityId = p]
     /\ processes' = [processes EXCEPT !.generation = p, !.phase = "Marked", !.notSpawnedProof = FALSE]
-    /\ auth' = [auth EXCEPT !.issued = @ \cup {p}, !.registered = @ \cup {p}]
+    /\ auth' = [auth EXCEPT !.issued = @ \cup {p}, !.registered = @ \cup {p},
+                            !.stored = IF StoreTokenDigest THEN {p} ELSE {}]
 
 Spawn ==
     LET p == processes.generation IN
@@ -240,7 +243,13 @@ RetireOrVerify(to) ==
 
 GeneralRpc(p, signed) ==
     /\ Unexpired(p) /\ p = lane.capabilityId /\ lane.state \in LiveStates
-    /\ p \notin auth.localRevoked /\ (p \in auth.registered \/ signed)
+    /\ p \notin auth.localRevoked /\ (p \in auth.registered \cup auth.stored \/ signed)
+
+\* The first call after a restart matches the digest in the lane's row and registers the token (#2010).
+RegisterStored(p) ==
+    /\ Serving /\ p \notin auth.registered /\ p \in auth.stored /\ GeneralRpc(p, FALSE)
+    /\ auth' = [auth EXCEPT !.registered = @ \cup {p}]
+    /\ UNCHANGED <<lane, processes, pr>>
 
 ParkRpc(p, number, signed) ==
     /\ \/ GeneralRpc(p, signed) /\ Eligible /\ lane.boundPr \in {0, number}
@@ -249,7 +258,8 @@ ParkRpc(p, number, signed) ==
 
 Expire(p) ==
     /\ Unexpired(p)
-    /\ auth' = [auth EXCEPT !.expired = @ \cup {p}, !.registered = @ \ {p}, !.remembered = @ \ {p},
+    /\ auth' = [auth EXCEPT !.expired = @ \cup {p}, !.registered = @ \ {p}, !.stored = @ \ {p},
+                !.remembered = @ \ {p},
                 !.localRevoked = @ \ {p}, !.durablyRevoked = @ \ {p}, !.unsavedRevocations = @ \ {p}]
     /\ UNCHANGED <<lane, processes, pr, daemonUp>>
 
@@ -338,7 +348,7 @@ Next ==
     \/ StartStep \/ Suspend \/ CrashBeforeSpawn \/ Recover \/ DispatchArm \/ ArmOnRequest
     \/ \E byLane \in BOOLEAN : Disarm(byLane)
     \/ BeginResume \/ StopLane \/ RetryPark \/ BindExitedPull \/ SendUnsavedRevocations \/ Terminal
-    \/ \E p \in Pids : Expire(p) \/ (\E failed \in BOOLEAN : ExitProcess(p, failed))
+    \/ \E p \in Pids : Expire(p) \/ RegisterStored(p) \/ (\E failed \in BOOLEAN : ExitProcess(p, failed))
     \/ \E founder \in BOOLEAN : ManualPark(founder)
     \/ \E to \in {"Merged", "Retired"} : RetireOrVerify(to)
     \/ \E to \in {"Open", "Closed", "Merged"} : ObservePull(to)
@@ -370,9 +380,10 @@ NoUnchargedRetirementWithSpawnedProcess ==
         /\ ~processes.spawnedChild /\ processes.alivePids = {} /\ lane.persistedPid = 0
 
 RevokedCapFailClosed ==
-    /\ auth.registered \cap (auth.durablyRevoked \cup auth.expired \cup processes.departingPids) = {}
+    /\ (auth.registered \cup auth.stored)
+         \cap (auth.durablyRevoked \cup auth.expired \cup processes.departingPids) = {}
     /\ auth.remembered \cap auth.expired = {}
-    /\ \A p \in auth.registered :
+    /\ \A p \in auth.registered \cup auth.stored :
            p = lane.capabilityId /\ lane.state \in LiveStates /\ processes.phase # "Interrupted"
     /\ daemonUp => \A p \in Pids, signed \in BOOLEAN :
          /\ GeneralRpc(p, signed) =>
@@ -382,6 +393,12 @@ RevokedCapFailClosed ==
               \A number \in Pids : ParkRpc(p, number, signed) =
                   (Unexpired(p) /\ p = lane.capabilityId /\ lane.state = "ParkedArmed"
                    /\ lane.boundPr = number /\ (p \in auth.remembered \/ signed))
+
+\* A daemon that lost its registrations still recognizes a live lane's token without a signing key.
+SurvivingLaneAuthenticates ==
+    LET p == lane.capabilityId IN
+    (daemonUp /\ lane.state \in LiveStates /\ Unexpired(p)
+     /\ p \notin auth.localRevoked \cup auth.durablyRevoked) => GeneralRpc(p, FALSE)
 
 ParkedCapRevocationSurvivesRestart ==
     lane.state = "ParkedArmed" /\ Unexpired(lane.capabilityId) =>

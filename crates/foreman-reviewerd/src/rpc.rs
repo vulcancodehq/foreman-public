@@ -7,9 +7,10 @@ use std::collections::HashSet;
 use foreman_contract::evidence::EvidenceRepeat;
 use foreman_git::{RepoSlug, validate_commit_sha, validate_git_ref};
 pub use foreman_protocol::{
-    CancelParams, ERR_BROKER_ERROR, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_GITHUB_ERROR,
-    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_JOB_CONFLICT, ERR_NOT_FOUND, ERR_SHUTTING_DOWN,
-    ERR_UNKNOWN_OP, EmptyParams as PingParams, JobIdParams,
+    CancelParams, ERR_BROKER_ERROR, ERR_CAPABILITY_REVOKED, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN,
+    ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_JOB_CONFLICT, ERR_NOT_FOUND,
+    ERR_SHUTTING_DOWN, ERR_UNAUTHORIZED_CAPABILITY, ERR_UNKNOWN_OP, EmptyParams as PingParams,
+    JobIdParams,
 };
 use foreman_protocol::{
     FailedCheckError, RpcError, is_sha256_hex, parse_strict_params as proto_parse_strict_params,
@@ -86,6 +87,11 @@ impl ReviewerOp {
 
     pub fn as_str(self) -> &'static str {
         self.into()
+    }
+
+    /// Whether a lane has to authorize the operation with a `capability` parameter.
+    pub const fn accepts_capability(self) -> bool {
+        !matches!(self, Self::Ping | Self::Restart)
     }
 }
 

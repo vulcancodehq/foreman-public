@@ -9,12 +9,13 @@ use foreman_ipc::{Clock, current_euid};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, FrameReader, LaneAccount, LaneState,
     MAX_CONTROL_FRAME_BYTES, PeerRole, PressureLevel, RpcError, RpcPayload, RpcRequest,
-    RpcResponse, WatchEvent, sign_capability, write_json_frame,
+    RpcResponse, WatchEvent, sha256_hex, sign_capability, write_json_frame,
 };
 use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient};
 use foreman_relayd::config::{RelayConfig, default_protected_branches};
 use foreman_relayd::server::{RelayServer, RelayService};
 use foreman_runtime::StaticPressureProbe;
+use foreman_store::lanes::LaneCapability;
 use foreman_store::test_support::starting_lane;
 use foreman_test_support::{
     FifoRendezvous, FixedClock, SwitchPeerAuth, TestGitRepo, UID_FOUNDER, UID_RELAY, rpc_call,
@@ -711,9 +712,6 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
         "lane_socket_path inside workspaces/ must be rejected"
     );
 
-    // Set up DropUidGid policy with distinct primary (3001) and routed (3002) UIDs plus a
-    // switchable PeerAuthenticator and a shared CapabilitySecret (simulating surviving reattached
-    // lanes across a daemon restart where `active_lane_caps` is empty).
     const UID_PRIMARY: u32 = 3001;
     const UID_ROUTED: u32 = 3002;
     const UID_UNAUTH: u32 = 3999;
@@ -747,7 +745,6 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
             PressureLevel::Normal,
         )))
         .with_authenticator(auth.clone())
-        .with_capability_secret(secret.clone())
         .start()
         .await
         .unwrap();
@@ -765,8 +762,6 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
         .await
         .unwrap();
 
-    // Insert a persisted Running lane (simulating a surviving lane reattached after restart,
-    // not present in `active_lane_caps`) with a Primary capability signed by `secret`.
     let attempt_id = Uuid::new_v4();
     let cap_id = Uuid::new_v4();
     let now = BASE_TS;
@@ -794,6 +789,8 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
             port_base: Some(50_000),
             workspace_path: None,
             capability_id: Some(cap_id.to_string()),
+            token_sha256: Some(sha256_hex(token.as_bytes())),
+            token_exp_unix: Some(now + 3600),
             started_at: now,
             ..starting_lane(&attempt_id.to_string(), TEST_REPO, 7, 1)
         })
@@ -848,7 +845,7 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
     .await;
     assert!(
         ok_reattach.is_ok(),
-        "reattached surviving lane should authenticate via capability_secret: {ok_reattach:?}"
+        "surviving lane should authenticate by its stored digest: {ok_reattach:?}"
     );
 
     let mut sub_stream = UnixStream::connect(&lane_sock).await.unwrap();
@@ -926,7 +923,11 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
         .update_lane_capability(
             &attempt_id.to_string(),
             foreman_store::lanes::LaneBindingUpdate {
-                capability_id: foreman_store::lanes::FieldUpdate::Set(cap2.to_string()),
+                capability: foreman_store::lanes::FieldUpdate::Set(LaneCapability::of_token(
+                    cap2.to_string(),
+                    &token2,
+                    now + 3600,
+                )),
                 port_base: foreman_store::lanes::FieldUpdate::Keep,
             },
         )

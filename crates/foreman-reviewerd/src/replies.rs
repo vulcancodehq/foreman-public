@@ -435,6 +435,7 @@ mod tests {
                 base_ref_name: "main",
                 max_rounds: 3,
                 now: sent_at,
+                origin: None,
             })
             .await
             .unwrap();

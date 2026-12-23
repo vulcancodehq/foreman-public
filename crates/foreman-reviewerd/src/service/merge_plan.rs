@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::lane_auth::{Caller, PullTarget};
 use super::{ReviewerService, job_status::serialize_result};
 use crate::comparison::{
     ComparisonOutcome, JobComparisonAnchor, PerformanceGateInput, PerformanceGateOutcome,
@@ -18,11 +19,24 @@ use crate::rpc::{
 use crate::store::{ReviewRoundRecord, ReviewVerdict, StoredPerformanceDecision};
 
 impl ReviewerService {
-    pub(super) async fn handle_merge_plan(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_merge_plan(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let (parsed, slug) = match parse_merge_plan_params(params) {
             Ok(v) => v,
             Err(err) => return RpcResponse::err(id, err),
         };
+        let target = PullTarget {
+            repo: &parsed.repo,
+            pr: parsed.pr,
+            head: Some(&parsed.head_sha),
+        };
+        if let Err(err) = self.authorize_pull(caller, target).await {
+            return RpcResponse::err(id, err);
+        }
         let perf = match self.performance_for_merge(&parsed).await {
             Ok(perf) => perf,
             Err(error) => return RpcResponse::err(id, error),
@@ -94,6 +108,7 @@ impl ReviewerService {
             .get(&token.token, &path, RequestOptions::default())
             .await
             .map_err(|error| RpcError::new(ERR_GITHUB_ERROR, error.to_string()))?;
+        self.observe_pull_head(&parsed.repo, parsed.pr, &pull.head.sha);
         if !pull.head.sha.eq_ignore_ascii_case(&parsed.head_sha) {
             return Err(RpcError::new(
                 ERR_STALE_PR,

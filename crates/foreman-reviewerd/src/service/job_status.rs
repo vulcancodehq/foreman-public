@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::lane_auth::{Caller, PullTarget};
 use super::{ReviewerService, github_ops::clip, replies::MAX_REPLY_ERROR_BYTES};
 use crate::rpc::{
     CancelTarget, ERR_INTERNAL, ERR_NOT_FOUND, ERR_STALE_PR, ERR_TIMEOUT, JobHeader, JobIdParams,
@@ -25,22 +26,38 @@ impl ReviewerService {
             .ok_or_else(|| RpcError::new(ERR_NOT_FOUND, format!("job {job_id} not found")))
     }
 
-    pub(super) async fn handle_status(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_status(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let p: JobIdParams = match parse_strict_params(params, "status") {
             Ok(p) => p,
             Err(err) => return RpcResponse::err(id, err),
         };
+        if let Err(err) = self.authorize_job(caller, &p.job_id).await {
+            return RpcResponse::err(id, err);
+        }
         match self.load_job(&p.job_id).await {
             Ok(job) => serialize_result(id, job_to_status(job)),
             Err(err) => RpcResponse::err(id, err),
         }
     }
 
-    pub(super) async fn handle_result(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_result(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let p: JobIdParams = match parse_strict_params(params, "result") {
             Ok(p) => p,
             Err(err) => return RpcResponse::err(id, err),
         };
+        if let Err(err) = self.authorize_job(caller, &p.job_id).await {
+            return RpcResponse::err(id, err);
+        }
         match self.load_job(&p.job_id).await {
             Ok(job) => serialize_result(id, job_to_result(job)),
             Err(err) => RpcResponse::err(id, err),
@@ -53,11 +70,19 @@ impl ReviewerService {
         job.ok().flatten().is_some_and(|j| j.state.is_terminal())
     }
 
-    pub(super) async fn handle_wait(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_wait(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let (job_id, timeout_ms) = match parse_wait_params(params) {
             Ok(v) => v,
             Err(err) => return RpcResponse::err(id, err),
         };
+        if let Err(err) = self.authorize_job(caller, &job_id).await {
+            return RpcResponse::err(id, err);
+        }
 
         let maybe_rx = self
             .active_jobs
@@ -101,11 +126,30 @@ impl ReviewerService {
         }
     }
 
-    pub(super) async fn handle_cancel(&self, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_cancel(
+        &self,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let parsed = match parse_cancel_params(params) {
             Ok(v) => v,
             Err(err) => return RpcResponse::err(id, err),
         };
+        let authorized = match &parsed.target {
+            CancelTarget::JobId(job_id) => self.authorize_job(caller, job_id).await,
+            CancelTarget::RepoPr { repo, pr_number } => {
+                let target = PullTarget {
+                    repo,
+                    pr: *pr_number,
+                    head: None,
+                };
+                self.authorize_pull(caller, target).await.map(|_| ())
+            }
+        };
+        if let Err(err) = authorized {
+            return RpcResponse::err(id, err);
+        }
         let reason_str = parsed
             .reason
             .unwrap_or_else(|| "job cancelled by caller".to_owned());

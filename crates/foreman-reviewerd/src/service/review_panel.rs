@@ -12,6 +12,7 @@ use super::job_lifecycle::{
     JobFailure, JobRun, JobSuccess, check_not_cancelled, map_admit_error, map_backend_failure,
     run_cancellable, store_failed, wrong_answer,
 };
+use super::lane_auth::{Caller, PullTarget};
 use super::review_track::{ReviewMaterials, ReviewRun, ReviewTrack};
 use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
 use crate::config::ReviewerProfile;
@@ -56,9 +57,23 @@ impl ReviewerService {
         Ok((key, profile))
     }
 
-    pub(super) async fn handle_review(self: &Arc<Self>, id: Uuid, params: Value) -> RpcResponse {
+    pub(super) async fn handle_review(
+        self: &Arc<Self>,
+        id: Uuid,
+        caller: &Caller,
+        params: Value,
+    ) -> RpcResponse {
         let (parsed, slug) = match parse_review_params(params) {
             Ok(v) => v,
+            Err(err) => return RpcResponse::err(id, err),
+        };
+        let target = PullTarget {
+            repo: &parsed.repo,
+            pr: parsed.pr,
+            head: Some(&parsed.head_sha),
+        };
+        let origin = match self.authorize_pull(caller, target).await {
+            Ok(origin) => origin,
             Err(err) => return RpcResponse::err(id, err),
         };
         let repo = parsed.repo.clone();
@@ -82,6 +97,7 @@ impl ReviewerService {
                 base_ref_name: &parsed.base_ref_name,
                 max_rounds: self.config.max_rounds,
                 now: self.clock.now_unix(),
+                origin: origin.as_ref(),
             })
             .await
         {

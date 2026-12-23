@@ -351,6 +351,8 @@ impl InProcessForemand {
                     workspace_path: None,
                     port_base: None,
                     capability_id: None,
+                    token_sha256: None,
+                    token_exp_unix: None,
                     pr_number: Some(pr_number),
                     exit_cause: Some("done".into()),
                     started_at: 1_800_000_000,

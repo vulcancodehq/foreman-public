@@ -1550,6 +1550,7 @@ async fn admit_pr(store: &ReviewerStore, pr: u64, now: i64) -> AdmitOutcome<Admi
             base_ref_name: "main",
             max_rounds: 2,
             now,
+            origin: None,
         })
         .await
         .unwrap()
@@ -1649,6 +1650,7 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
     let AdmitOutcome::Admitted(disc) = store
         .admit_discuss_job(
             FindingTarget::primary("acme/app", 21, &first.loop_id, 1, "F1"),
+            None,
             1,
             1012,
         )
@@ -1688,6 +1690,7 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
     let capped = store
         .admit_discuss_job(
             FindingTarget::primary("acme/app", 21, &first.loop_id, 1, "F1"),
+            None,
             1,
             1014,
         )
@@ -1806,6 +1809,7 @@ async fn a_review_after_an_approval_has_its_own_limit_and_spends_a_round_only_fo
                 base_ref_name: "main",
                 max_rounds: 2,
                 now: 1000,
+                origin: None,
             });
             match admitted.await.unwrap() {
                 AdmitOutcome::Admitted(job) => Some(job),
@@ -1862,6 +1866,7 @@ async fn a_review_after_an_approval_has_its_own_limit_and_spends_a_round_only_fo
                 base_ref_name: "main",
                 max_rounds: 1,
                 now: 1000,
+                origin: None,
             });
             match admitted.await.unwrap() {
                 AdmitOutcome::Admitted(job) => Some(job),
@@ -1962,6 +1967,7 @@ async fn an_older_loop_cannot_be_continued_past_a_newer_one() {
             base_ref_name: "main",
             max_rounds: 5,
             now,
+            origin: None,
         });
         admitted.await.unwrap()
     };
@@ -2000,6 +2006,7 @@ async fn an_older_loop_cannot_be_continued_past_a_newer_one() {
     );
     let refused = store.admit_discuss_job(
         FindingTarget::primary("acme/app", 5, &old.loop_id, 1, "F1"),
+        None,
         3,
         1003,
     );
@@ -2038,6 +2045,7 @@ async fn a_closing_approval_counts_only_once_its_job_completes() {
                 base_ref_name: "main",
                 max_rounds: 2,
                 now: 1000,
+                origin: None,
             });
             admitted.await.unwrap()
         };
@@ -2055,6 +2063,7 @@ async fn a_closing_approval_counts_only_once_its_job_completes() {
 
         let discussion = store.admit_discuss_job(
             FindingTarget::primary("acme/app", pr, &review.loop_id, 1, "F1"),
+            None,
             3,
             1001,
         );

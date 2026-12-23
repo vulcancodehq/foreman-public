@@ -184,7 +184,7 @@ export async function launch(
     ...rest,
     issue: number,
     file,
-    branch: branch ?? `lane/issue-${String(number)}`,
+    branch: branch ?? `test/${String(number)}-lane`,
     note: `Synthetic lane change for #${String(number)}`,
   };
   await waitForReady(stage, issue);

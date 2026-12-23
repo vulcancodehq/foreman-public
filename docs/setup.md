@@ -565,8 +565,8 @@ Both commands must fail with permission denied.
 
 - The founder UID (`foremand`) alone can request `broker.control_plane_token` and manage per-lane capabilities.
 - `foreman-relay`: requests repository-scoped `lane-token` installation tokens.
-- `foreman-reviewer`: requests `reviewer-token` and `reviewer-credential`.
-- `vulcan-qa`: requests `qa-token` and evidence tokens.
+- `foreman-reviewer`: requests `reviewer-token` and `reviewer-credential`, and reads the capability key and revocations to verify lanes.
+- `vulcan-qa`: requests `qa-token` and evidence tokens, and may read the capability key and revocations.
 - `foreman-lane` / `foreman-routed`: refused all secret/token operations.
 
 Verify `broker.sock` reachability and peer credentials with `foreman doctor --strict`.
@@ -584,6 +584,8 @@ Run `foreman upgrade` to provision `~/.local/bin/gh` for each installed lane acc
 ##### Reviewer isolation
 
 `foreman-reviewerd` runs as `foreman-reviewer` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.reviewerd.plist` and listens on `/var/run/foreman/reviewer/reviewer.sock`. Its mandatory, root-owned `/etc/pair/reviewerd.json` (mode `0644`) sets peer users, sockets, state, `performance_app_id`, and `review_mode` with `split_min_lines`. The optional reviewer-owned `/Users/foreman-reviewer/.config/pair/config.json` can override concurrency, round limits, and backend timeout. See [review mode](../packages/pair/hosts/claude/README.md#review-mode).
+
+Calls from `foreman-lane` and `foreman-routed` need a valid `FOREMAN_LANE_CAP` and reach only the reviews of the lane's own issue. Founder calls need none. An older `foreman-brokerd` refuses the capability operations, and lane calls then fail with `broker_error`. `foreman upgrade` restarts the broker first. If you restart the daemons by hand, do the same. [Lane authorization](isolation.md#review-lifecycle)
 
 The [roles file](#roles-file) supplies the primary model and effort. The model determines the backend. A missing, untrusted or invalid file or an unset or invalid `reviewer` entry refuses new reviews and discussions with a `roles_file` error naming the path. Admitted jobs keep their selected reviewer through any session waits.
 

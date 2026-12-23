@@ -1,5 +1,6 @@
-use foreman_protocol::{ParseEnumError, wire_enum};
+use foreman_protocol::{CapClaims, LaneAccount, ParseEnumError, wire_enum};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::decision::LoopDecision;
 use crate::split::ModeSelection;
@@ -397,6 +398,24 @@ pub struct ReviewLoopRecord {
     pub updated_at: i64,
 }
 
+/// The lane that asked for a job, as its verified capability proved it at admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOrigin {
+    pub issue: u64,
+    pub attempt_id: Uuid,
+    pub account: LaneAccount,
+}
+
+impl From<&CapClaims> for JobOrigin {
+    fn from(claims: &CapClaims) -> Self {
+        Self {
+            issue: claims.issue,
+            attempt_id: claims.attempt_id,
+            account: claims.account,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewJobRecord {
     pub job_id: String,
@@ -423,6 +442,9 @@ pub struct ReviewJobRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    /// `None` for a job that the founder started, or that predates capability checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<JobOrigin>,
 }
 
 #[derive(Debug, Clone)]

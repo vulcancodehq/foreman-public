@@ -29,6 +29,12 @@ pub const MAX_CAPABILITY_TTL_SECS: i64 = 86_400;
 /// Expected byte length of the symmetric HMAC capability secret.
 pub const CAPABILITY_SECRET_LEN: usize = 32;
 
+/// RPC error code for a missing, malformed, expired or mismatched capability token.
+pub const ERR_UNAUTHORIZED_CAPABILITY: &str = "unauthorized_capability";
+
+/// RPC error code for a capability token that the broker has revoked.
+pub const ERR_CAPABILITY_REVOKED: &str = "capability_revoked";
+
 /// Lane execution account identity encoded in a capability token.
 #[derive(
     Debug,
@@ -350,9 +356,49 @@ fn verify_binding(
     Ok(claims)
 }
 
+/// Returns `true` if `branch` is `<kind>/<issue>-<slug>`: a lowercase ASCII kind, the exact
+/// `issue` and a non-empty slug without `/`. No branch belongs to issue 0.
+pub fn is_issue_branch(branch: &str, issue: u64) -> bool {
+    let Some((kind, suffix)) = branch.split_once('/') else {
+        return false;
+    };
+    let Some((number, slug)) = suffix.split_once('-') else {
+        return false;
+    };
+    issue != 0
+        && !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase())
+        && number == issue.to_string()
+        && !slug.is_empty()
+        && !slug.contains('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_issue_branch_names_its_exact_issue() {
+        for (branch, issue, owned) in [
+            ("feat/12-relay", 12, true),
+            ("fix/12-a-b.c", 12, true),
+            ("feat/12-relay", 1, false),
+            ("feat/12-relay", 120, false),
+            ("feat/012-relay", 12, false),
+            ("feat/+12-relay", 12, false),
+            ("Feat/12-relay", 12, false),
+            ("/12-relay", 12, false),
+            ("feat/12-", 12, false),
+            ("feat/12", 12, false),
+            ("feat/12-a/b", 12, false),
+            ("feat/x/12-relay", 12, false),
+            ("12-relay", 12, false),
+            ("feat/0-relay", 0, false),
+            ("", 12, false),
+        ] {
+            assert_eq!(is_issue_branch(branch, issue), owned, "{branch:?} {issue}");
+        }
+    }
 
     fn sample_secret() -> CapabilitySecret {
         CapabilitySecret::new([0x42; CAPABILITY_SECRET_LEN])

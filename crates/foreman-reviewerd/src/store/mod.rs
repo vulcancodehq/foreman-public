@@ -35,6 +35,12 @@ const REVIEW_TRACKS: Migration = Migration::from_static(
     include_str!("../../migrations/0101_review_tracks.sql"),
 );
 
+const JOB_ORIGIN: Migration = Migration::from_static(
+    102,
+    "reviewerd_job_origin_ownership",
+    include_str!("../../migrations/0102_job_origin_ownership.sql"),
+);
+
 #[derive(Debug, Clone)]
 pub struct ReviewerStore {
     store: Store,
@@ -50,7 +56,7 @@ pub(crate) struct OrphanedCheck {
 impl ReviewerStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let cfg = StoreConfig {
-            extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS],
+            extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS, JOB_ORIGIN],
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };
         Ok(Self {
@@ -236,7 +242,8 @@ impl ReviewerStore {
                     "SELECT job_id, loop_id, repo, pr_number, kind, scope, round, state,
                             head_sha, base_sha, base_ref_name, merge_base_sha, verdict, summary,
                             review_url, check_run_id, error_code, error_message, payload_json,
-                            created_at, updated_at, completed_at, reviewer_id
+                            created_at, updated_at, completed_at, reviewer_id,
+                            origin_issue, origin_attempt_id, origin_account
                      FROM review_jobs WHERE job_id = ?1",
                     (&id,),
                     |row| {
@@ -264,6 +271,7 @@ impl ReviewerStore {
                             updated_at: row.get(20)?,
                             completed_at: row.get(21)?,
                             reviewer_id: row.get(22)?,
+                            origin: admission::origin_from_row(row, 23)?,
                         })
                     },
                 )
@@ -448,6 +456,7 @@ mod tests {
             base_ref_name: "main",
             max_rounds: 3,
             now: 2,
+            origin: None,
         };
         let outcome = store
             .admit_review_job(request(primary, None))

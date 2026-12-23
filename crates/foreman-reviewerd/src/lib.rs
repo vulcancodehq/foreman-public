@@ -48,8 +48,8 @@ pub use rpc::{JobHeader, JobResultResponse, JobStatusResponse, MergePlanResponse
 pub use service::{ReviewerDependencies, ReviewerServer, ReviewerServerLimits, ReviewerService};
 pub use store::{
     AdmitOutcome, AdmittedDiscussJob, AdmittedReviewJob, DiscussionActor, DiscussionTurnRecord,
-    FindingCategory, FindingDisposition, FindingResolution, FindingSeverity, JobKind, JobPayload,
-    JobState, LoopHistory, LoopRound, PendingReply, PerformanceVerdict,
+    FindingCategory, FindingDisposition, FindingResolution, FindingSeverity, JobKind, JobOrigin,
+    JobPayload, JobState, LoopHistory, LoopRound, PendingReply, PerformanceVerdict,
     REVIEWERD_MIGRATION_VERSION, ReviewFinding, ReviewJobRecord, ReviewLoopRecord,
     ReviewRoundRecord, ReviewScope, ReviewVerdict, ReviewerStore, SettledFinding, SpentReviews,
     StoredPerformanceDecision,

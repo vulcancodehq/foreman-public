@@ -1,5 +1,5 @@
 use foreman_protocol::{LaneAccount, LaneState, NoticeKind, WatchEvent};
-use foreman_store::lanes::RecentLaunchFailures;
+use foreman_store::lanes::{FieldUpdate, LaneBindingUpdate, LaneCapability, RecentLaunchFailures};
 use foreman_store::test_support::{TempStore, make_issue, make_pull, make_repo, starting_lane};
 use foreman_store::{
     ApprovalRecord, DEFAULT_EVENT_RETENTION_SECS, LaneRetirement, LaneThreadIdUpdate,
@@ -946,9 +946,9 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     let u = s
         .update_lane_capability(
             "a1",
-            foreman_store::lanes::LaneBindingUpdate {
-                capability_id: foreman_store::lanes::FieldUpdate::Set("c1".into()),
-                port_base: foreman_store::lanes::FieldUpdate::Set(4200),
+            LaneBindingUpdate {
+                capability: FieldUpdate::Set(LaneCapability::of_token("c1", "token-1", 60)),
+                port_base: FieldUpdate::Set(4200),
             },
         )
         .await
@@ -960,9 +960,9 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     let u2 = s
         .update_lane_capability(
             "a1",
-            foreman_store::lanes::LaneBindingUpdate {
-                capability_id: foreman_store::lanes::FieldUpdate::Clear,
-                port_base: foreman_store::lanes::FieldUpdate::Keep,
+            LaneBindingUpdate {
+                capability: FieldUpdate::Clear,
+                port_base: FieldUpdate::Keep,
             },
         )
         .await
@@ -971,9 +971,9 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     let u3 = s
         .update_lane_capability(
             "a1",
-            foreman_store::lanes::LaneBindingUpdate {
-                capability_id: foreman_store::lanes::FieldUpdate::Keep,
-                port_base: foreman_store::lanes::FieldUpdate::Clear,
+            LaneBindingUpdate {
+                capability: FieldUpdate::Keep,
+                port_base: FieldUpdate::Clear,
             },
         )
         .await
@@ -1001,9 +1001,9 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     s.transition_lane("a1", run.clone()).await.unwrap();
     s.update_lane_capability(
         "a1",
-        foreman_store::lanes::LaneBindingUpdate {
-            capability_id: foreman_store::lanes::FieldUpdate::Set("cap-gen-1".into()),
-            port_base: foreman_store::lanes::FieldUpdate::Keep,
+        LaneBindingUpdate {
+            capability: FieldUpdate::Set(LaneCapability::of_token("cap-gen-1", "token", 60)),
+            port_base: FieldUpdate::Keep,
         },
     )
     .await

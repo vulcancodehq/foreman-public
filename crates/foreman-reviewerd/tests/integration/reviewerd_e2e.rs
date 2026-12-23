@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use foreman_git::RepoSlug;
 use foreman_github::{GitHubClient, GovernorConfig};
-use foreman_ipc::bind_unix_socket;
+use foreman_ipc::{IpcError, bind_unix_socket};
 use foreman_protocol::{
     FrameReader, HarnessKind, PeerRole, RpcRequest, RpcResponse, write_json_frame,
 };
@@ -22,7 +22,8 @@ use foreman_reviewerd::backend::{
 };
 use foreman_reviewerd::broker::{
     BROKER_MAX_FRAME_BYTES, BoxFuture as BrokerBoxFuture, BrokerClientError, BrokerPingStatus,
-    BrokerReviewerCredentials, BrokerReviewerToken, ReviewerBrokerClient, UnixReviewerBrokerClient,
+    BrokerReviewerCredentials, BrokerReviewerToken, CapabilityBroker, CapabilitySyncState,
+    ReviewerBrokerClient, RevocationCheck, UnixReviewerBrokerClient,
 };
 use foreman_reviewerd::comparison::{
     PERFORMANCE_DECISION_MARKER, PerformanceBlockReason, PerformanceGateOutcome,
@@ -44,8 +45,8 @@ use foreman_reviewerd::store::{
 };
 use foreman_reviewerd::workspace::ReviewerWorkspaceManager;
 use foreman_test_support::{
-    AtomicClock, SwitchPeerAuth, TestGitRepo, UID_BROKER, UID_DIAGNOSTIC, UID_FOUNDER,
-    UID_LANE_PRIMARY, UID_LANE_ROUTED, UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN,
+    AtomicClock, FakeCapabilityBroker, SwitchPeerAuth, TestGitRepo, UID_BROKER, UID_DIAGNOSTIC,
+    UID_FOUNDER, UID_LANE_PRIMARY, UID_LANE_ROUTED, UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN,
     expect_connection_refused_as, rpc_call, rpc_call_as, rpc_ok, test_uid_role_map,
 };
 use secrecy::SecretString;
@@ -124,19 +125,30 @@ fn block<'a>(prompt: &'a str, name: &str) -> &'a str {
 
 const STUB_OPENAI_KEY: &str = "sk-test";
 
-struct StubBroker {
+pub(super) struct StubBroker {
     cred_env: HashMap<String, String>,
+    pub(super) capabilities: Arc<FakeCapabilityBroker>,
 }
 impl StubBroker {
-    fn with_openai() -> Self {
+    pub(super) fn with_openai() -> Self {
         Self {
             cred_env: HashMap::from([("OPENAI_API_KEY".into(), STUB_OPENAI_KEY.into())]),
+            capabilities: FakeCapabilityBroker::arc(),
         }
     }
     fn empty() -> Self {
         Self {
             cred_env: HashMap::new(),
+            capabilities: FakeCapabilityBroker::arc(),
         }
+    }
+}
+impl CapabilityBroker for StubBroker {
+    fn sync_capability_state(&self) -> BrokerBoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
+        self.capabilities.sync_capability_state()
+    }
+    fn is_revoked(&self, id: Uuid) -> BrokerBoxFuture<'_, Result<RevocationCheck, IpcError>> {
+        self.capabilities.is_revoked(id)
     }
 }
 impl ReviewerBrokerClient for StubBroker {
@@ -173,7 +185,7 @@ impl ReviewerBrokerClient for StubBroker {
     }
 }
 
-type BackendHook = Arc<
+pub(super) type BackendHook = Arc<
     dyn Fn(
             &ReviewBackendRequest,
             watch::Receiver<Option<String>>,
@@ -181,7 +193,7 @@ type BackendHook = Arc<
         + Send
         + Sync,
 >;
-struct ScriptedBackend(BackendHook);
+pub(super) struct ScriptedBackend(pub(super) BackendHook);
 impl ReviewBackend for ScriptedBackend {
     fn execute<'a>(
         &'a self,
@@ -192,7 +204,7 @@ impl ReviewBackend for ScriptedBackend {
     }
 }
 
-fn build_service_with_config(
+pub(super) fn build_service_with_config(
     cfg: ReviewerConfig,
     broker: Arc<dyn ReviewerBrokerClient>,
     backend: Arc<dyn ReviewBackend>,
@@ -239,7 +251,7 @@ fn build_service_with_config(
     ))
 }
 
-fn test_config(
+pub(super) fn test_config(
     state_dir: PathBuf,
     sock: PathBuf,
     broker_sock: PathBuf,
@@ -306,6 +318,7 @@ async fn seed_approved_round(
             base_ref_name: "main",
             max_rounds: 5,
             now,
+            origin: None,
         })
         .await
         .unwrap()
@@ -590,7 +603,7 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
         )
     };
     let j1 = svc
-        .handle_request(Some(PeerRole::LanePrimary), start_job(21))
+        .handle_request(Some(PeerRole::Founder), start_job(21))
         .await
         .result()
         .unwrap()["job_id"]
@@ -599,7 +612,7 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
         .to_owned();
 
     assert_eq!(
-        svc.handle_request(Some(PeerRole::LanePrimary), start_job(21))
+        svc.handle_request(Some(PeerRole::Founder), start_job(21))
             .await
             .error()
             .unwrap()
@@ -608,7 +621,7 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
     );
 
     let j2 = svc
-        .handle_request(Some(PeerRole::LanePrimary), start_job(22))
+        .handle_request(Some(PeerRole::Founder), start_job(22))
         .await
         .result()
         .unwrap()["job_id"]
@@ -618,11 +631,11 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
 
     let (w1, w2) = tokio::join!(
         svc.handle_request(
-            Some(PeerRole::LanePrimary),
+            Some(PeerRole::Founder),
             RpcRequest::new("reviewer.wait", json!({ "job_id": j1 }))
         ),
         svc.handle_request(
-            Some(PeerRole::LanePrimary),
+            Some(PeerRole::Founder),
             RpcRequest::new("reviewer.wait", json!({ "job_id": j2 }))
         ),
     );
@@ -646,6 +659,7 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
             base_ref_name: "main",
             max_rounds: 5,
             now: 100,
+            origin: None,
         })
         .await
         .unwrap()
@@ -1070,7 +1084,7 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
     let server = ReviewerServer::bind(
         &sock,
         Arc::clone(&svc),
-        Arc::new(SwitchPeerAuth::new(UID_LANE_PRIMARY)),
+        Arc::new(SwitchPeerAuth::new(UID_FOUNDER)),
         0o600,
     )
     .unwrap();
@@ -1469,7 +1483,7 @@ async fn github_failures_stop_a_review_before_it_posts_and_degrade_what_is_optio
         });
         let call = async |op: &str, params| {
             let request = RpcRequest::new(op, params);
-            let response = svc.handle_request(Some(PeerRole::LanePrimary), request);
+            let response = svc.handle_request(Some(PeerRole::Founder), request);
             response.await.result().unwrap().clone()
         };
         let job = call("reviewer.review", params).await;
@@ -1621,7 +1635,7 @@ fi
     let server = ReviewerServer::bind(
         &sock,
         Arc::clone(&svc),
-        Arc::new(SwitchPeerAuth::new(UID_LANE_PRIMARY)),
+        Arc::new(SwitchPeerAuth::new(UID_FOUNDER)),
         0o600,
     )
     .unwrap();
@@ -1991,9 +2005,7 @@ impl LoopHarness {
 
     async fn call(&self, op: &str, params: Value) -> Value {
         let request = RpcRequest::new(op, params);
-        let response = self
-            .svc
-            .handle_request(Some(PeerRole::LanePrimary), request);
+        let response = self.svc.handle_request(Some(PeerRole::Founder), request);
         let response = response.await;
         response
             .result()
@@ -2142,7 +2154,7 @@ async fn retired_role_settings_cannot_replace_the_roles_file_for_reviews_and_dis
         }
         for (op, params) in [("reviewer.review", &review), ("reviewer.discuss", &discuss)] {
             let response = h.svc.handle_request(
-                Some(PeerRole::LanePrimary),
+                Some(PeerRole::Founder),
                 RpcRequest::new(op, params.clone()),
             ).await;
             let error = response.error().unwrap();
@@ -2154,7 +2166,7 @@ async fn retired_role_settings_cannot_replace_the_roles_file_for_reviews_and_dis
             let mut disallowed = params.clone();
             disallowed["reviewer_effort"] = json!("low");
             let response = h.svc.handle_request(
-                Some(PeerRole::LanePrimary),
+                Some(PeerRole::Founder),
                 RpcRequest::new(op, disallowed),
             ).await;
             assert_eq!(response.error().unwrap().code, ERR_FORBIDDEN_OVERRIDE);
@@ -2710,7 +2722,7 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
         });
         let stale = h.call("reviewer.review", params).await;
         let request = RpcRequest::new("reviewer.wait", json!({ "job_id": stale["job_id"] }));
-        let done = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+        let done = h.svc.handle_request(Some(PeerRole::Founder), request);
         assert_eq!(done.await.error().unwrap().code, ERR_STALE_PR, "{scope}");
 
         h.pull.lock().unwrap().0 =
@@ -2731,7 +2743,7 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
             "head_sha": head, "base_sha": base, "base_ref_name": "main"
         });
         let request = RpcRequest::new("reviewer.review", params);
-        let refused = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+        let refused = h.svc.handle_request(Some(PeerRole::Founder), request);
         assert_eq!(refused.await.error().unwrap().code, ERR_INVALID_PARAMS);
         let concerns =
             ["correctness", "security", "compatibility"].map(|role| (role, Ok(approve())));
@@ -2795,7 +2807,7 @@ async fn a_review_after_an_approval_sees_only_what_the_approval_does_not_cover()
         let evidence = evidence.as_object().unwrap().clone();
         params.as_object_mut().unwrap().extend(evidence);
         let request = RpcRequest::new("reviewer.review", params);
-        let refused = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+        let refused = h.svc.handle_request(Some(PeerRole::Founder), request);
         assert_eq!(refused.await.error().unwrap().code, ERR_INVALID_PARAMS);
     }
     assert_eq!(h.review("ci_fix", approve()).await["verdict"], "approve");
@@ -3071,7 +3083,7 @@ async fn a_push_while_the_new_base_is_fetched_stops_the_review() {
     });
     let job = h.call("reviewer.review", params).await;
     let request = RpcRequest::new("reviewer.wait", json!({ "job_id": job["job_id"] }));
-    let done = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+    let done = h.svc.handle_request(Some(PeerRole::Founder), request);
     assert_eq!(done.await.error().unwrap().code, ERR_STALE_PR);
     let requests = h.gh_mock.received_requests().await.unwrap();
     assert!(!requests.iter().any(|r| r.url.path().ends_with("/reviews")));
@@ -3110,6 +3122,7 @@ async fn a_review_that_left_no_round_makes_the_next_one_whole() {
         base_ref_name: "main",
         max_rounds: 5,
         now: 1_700_000_000,
+        origin: None,
     });
     let foreman_reviewerd::AdmitOutcome::Admitted(lost) = lost.await.unwrap() else {
         panic!("expected admission");
@@ -3349,7 +3362,7 @@ async fn merge_plan_requires_failed_pr_evidence_to_be_cleared() {
     let blocked = Ok(Some("evidence result failed: cargo test red"));
     let merge_plan = |params| {
         h.svc.handle_request(
-            Some(PeerRole::LanePrimary),
+            Some(PeerRole::Founder),
             RpcRequest::new("reviewer.merge_plan", params),
         )
     };
@@ -3467,7 +3480,7 @@ async fn reviewer_roles_file_supplies_the_discussion_and_closing_approval_profil
         "finding_id": "1.2", "message": "one more thing"
     });
     let request = RpcRequest::new("reviewer.discuss", params);
-    let refused = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+    let refused = h.svc.handle_request(Some(PeerRole::Founder), request);
     assert_eq!(refused.await.error().unwrap().code, ERR_INVALID_PARAMS);
 
     h.pull.lock().unwrap().0 = h
@@ -3683,9 +3696,7 @@ async fn a_change_while_the_closing_approval_is_posted_gets_no_check() {
         let job = h.call("reviewer.discuss", params).await;
         let job = json!({ "job_id": job["job_id"] });
         let request = RpcRequest::new("reviewer.wait", job.clone());
-        h.svc
-            .handle_request(Some(PeerRole::LanePrimary), request)
-            .await;
+        h.svc.handle_request(Some(PeerRole::Founder), request).await;
 
         let result = h.call("reviewer.result", job).await;
         let approved = state == "completed";
@@ -3764,7 +3775,7 @@ async fn a_push_during_a_discussion_leaves_no_decision_and_no_approval() {
     });
     let job = h.call("reviewer.discuss", params).await;
     let request = RpcRequest::new("reviewer.wait", json!({ "job_id": job["job_id"] }));
-    let done = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+    let done = h.svc.handle_request(Some(PeerRole::Founder), request);
     assert_eq!(done.await.error().unwrap().code, ERR_STALE_PR);
     assert_eq!(h.posted("/reviews").await.len(), 1);
     assert_eq!(h.posted("/check-runs").await.len(), 1);
@@ -4217,6 +4228,7 @@ async fn a_restart_posts_the_replies_that_were_recorded_once() {
     let store = h.svc.store();
     let admitted = store.admit_discuss_job(
         FindingTarget::primary("acme/loop", 5, loop_id, 1, "1.1"),
+        None,
         3,
         1_700_000_000,
     );

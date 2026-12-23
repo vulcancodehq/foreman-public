@@ -3,6 +3,7 @@
 //! Zero-cycle leaf dev crate: depends only on `foreman-protocol`, `foreman-ipc`, and
 //! already-locked workspace crates. Never added to any production `[dependencies]`.
 
+pub mod capability;
 pub mod clocks;
 pub mod git;
 pub mod peer;
@@ -11,6 +12,7 @@ pub mod proc;
 pub mod rpc;
 pub mod rsa;
 
+pub use capability::{FakeCapabilityBroker, lane_claims};
 pub use clocks::{AtomicClock, FixedClock, ManualClock};
 pub use git::{TestGitRepo, git};
 pub use peer::{

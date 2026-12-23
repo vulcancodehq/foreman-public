@@ -30,7 +30,57 @@ const MAX_FINAL_PR_READS: usize = 4;
 pub(crate) const MAX_GITHUB_TEXT_BYTES: usize = 65_000;
 pub(crate) const MAX_TITLE_BYTES: usize = 300;
 
+pub(super) struct PullHead {
+    pub(super) sha: String,
+    pub(super) branch: String,
+    pub(super) is_cross_repository: bool,
+}
+
 impl ReviewerService {
+    pub(super) async fn fetch_pull_head(
+        &self,
+        token: &SecretString,
+        repo: &str,
+        pr: u64,
+    ) -> Result<PullHead, GitHubError> {
+        #[derive(Deserialize)]
+        struct Repo {
+            full_name: String,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            sha: String,
+            #[serde(rename = "ref")]
+            branch: String,
+            /// `null` once a fork is deleted.
+            repo: Option<Repo>,
+        }
+        #[derive(Deserialize)]
+        struct Base {
+            repo: Repo,
+        }
+        #[derive(Deserialize)]
+        struct Pull {
+            head: Head,
+            base: Base,
+        }
+        let Pull { head, base }: Pull = self
+            .github
+            .get(
+                token,
+                &format!("/repos/{repo}/pulls/{pr}"),
+                RequestOptions::default(),
+            )
+            .await?;
+        Ok(PullHead {
+            sha: head.sha,
+            branch: head.branch,
+            is_cross_repository: head
+                .repo
+                .is_none_or(|repo| !repo.full_name.eq_ignore_ascii_case(&base.repo.full_name)),
+        })
+    }
+
     pub(super) async fn confirm_current_comparison(
         &self,
         token: &SecretString,
@@ -129,6 +179,7 @@ impl ReviewerService {
             )
             .await
             .map_err(|e| JobFailure::failed(ERR_GITHUB_ERROR, e.to_string()))?;
+        self.observe_pull_head(repo, pr, &pull.head.sha);
         let snapshot = PrComparisonSnapshot {
             repo: repo.to_owned(),
             pr_number: pr,

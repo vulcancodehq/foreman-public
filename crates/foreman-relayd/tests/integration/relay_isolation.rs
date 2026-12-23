@@ -12,6 +12,7 @@ use base64::{
     engine::general_purpose::URL_SAFE_NO_PAD,
 };
 use foreman_github::{GovernorConfig, RateLimitGovernor};
+use foreman_ipc::{CapabilityBroker, IpcError};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
     FrameReader, LaneAccount, MAX_CONTROL_FRAME_BYTES, PeerRole, RpcRequest, RpcResponse,
@@ -112,10 +113,10 @@ impl BrokerTokenClient for FakeBrokerClient {
             })
         })
     }
+}
 
-    fn sync_capability_state(
-        &self,
-    ) -> BoxFuture<'_, Result<CapabilitySyncState, BrokerClientError>> {
+impl CapabilityBroker for FakeBrokerClient {
+    fn sync_capability_state(&self) -> BoxFuture<'_, Result<CapabilitySyncState, IpcError>> {
         let generation = *self.generation.read().unwrap();
         let secret = self.secret.read().unwrap().clone();
         let ids: Vec<Uuid> = self.revoked.read().unwrap().iter().copied().collect();
@@ -123,16 +124,12 @@ impl BrokerTokenClient for FakeBrokerClient {
             Ok(CapabilitySyncState {
                 generation,
                 secret,
-                revocation_version: ids.len() as u64,
                 revoked_cap_ids: ids,
             })
         })
     }
 
-    fn is_revoked(
-        &self,
-        cap_id: Uuid,
-    ) -> BoxFuture<'_, Result<RevocationCheck, BrokerClientError>> {
+    fn is_revoked(&self, cap_id: Uuid) -> BoxFuture<'_, Result<RevocationCheck, IpcError>> {
         let generation = *self.generation.read().unwrap();
         let revoked = self.revoked.read().unwrap().contains(&cap_id);
         Box::pin(async move {

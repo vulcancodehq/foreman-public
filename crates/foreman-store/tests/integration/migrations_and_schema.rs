@@ -408,6 +408,7 @@ async fn migration_0010_treats_existing_lanes_as_possibly_spawned() {
     let store = Store::open(&db_path).unwrap();
     let lane = store.get_lane("left-starting").await.unwrap().unwrap();
     assert!(lane.spawn_attempted);
+    assert_eq!((lane.token_sha256, lane.token_exp_unix), (None, None));
     store
         .write_conn(|conn| {
             conn.execute_batch(
@@ -524,7 +525,7 @@ async fn lane_configuration_survives_schema_upgrade_and_reservation() {
 
 #[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 16), (SchemaProfile::Full, 15, 17)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 16), (SchemaProfile::Full, 15, 18)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1378,7 +1379,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
         .collect();
     assert_eq!(
         foremand_versions,
-        vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]
+        vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18]
     );
     foremand_store.shutdown().await.unwrap();
 
@@ -1399,7 +1400,9 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
         .collect();
     assert_eq!(
         full_versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+        ]
     );
 
     let now = 1_700_000_100;

@@ -17,6 +17,8 @@ use crate::tracker::PullRecord;
 
 pub const MAX_MAIN_HEALTH_COMMITS: usize = 5;
 pub const MAX_CHECKS_PER_COMMIT: usize = 256;
+const FORGET_CAPABILITY_TOKEN: &str = "UPDATE lanes SET token_sha256 = NULL, token_exp_unix = NULL
+     WHERE capability_id = ?1 AND token_sha256 IS NOT NULL";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPrFiles {
@@ -831,6 +833,11 @@ impl Store {
              ON CONFLICT(cap_id) DO UPDATE SET exp_unix = MAX(exp_unix, excluded.exp_unix)",
             params![cap_id, exp_unix],
         )?;
+        Self::forget_capability_token_on(tx, cap_id)
+    }
+
+    fn forget_capability_token_on(tx: &Transaction<'_>, cap_id: &str) -> StoreResult<()> {
+        tx.execute(FORGET_CAPABILITY_TOKEN, params![cap_id])?;
         Ok(())
     }
 
@@ -865,7 +872,7 @@ impl Store {
                  ON CONFLICT(cap_id) DO UPDATE SET exp_unix = MAX(exp_unix, excluded.exp_unix)",
                 params![&cap_id, exp_unix],
             )?;
-            Ok(())
+            Self::forget_capability_token_on(tx, &cap_id)
         })
         .await
     }
@@ -920,6 +927,7 @@ mod tests {
     use super::*;
     use crate::test_support::{TempStore, make_pull, make_repo};
     use crate::tracker::PullEffects;
+    use crate::{SchemaProfile, run_migrations};
 
     type Rows = &'static [(&'static str, &'static str)];
 
@@ -949,6 +957,25 @@ mod tests {
                 checks: checks.split_whitespace().map(check).collect(),
             })
             .collect()
+    }
+
+    #[test]
+    fn forgetting_a_capability_token_does_not_scan_the_lane_history() {
+        for profile in [SchemaProfile::Full, SchemaProfile::Foremand] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            run_migrations(&mut conn, profile.builtin_migrations(), 0).unwrap();
+            let plan = query_vec(
+                &conn,
+                &format!("EXPLAIN QUERY PLAN {FORGET_CAPABILITY_TOKEN}"),
+                ["cap"],
+                |row| Ok(row.get::<_, String>(3)?),
+            )
+            .unwrap();
+            assert_eq!(
+                plan,
+                ["SEARCH lanes USING INDEX idx_lanes_capability_token (capability_id=?)"]
+            );
+        }
     }
 
     #[tokio::test]

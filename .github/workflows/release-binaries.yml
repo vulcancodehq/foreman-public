@@ -164,10 +164,15 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
+          notices=dist-native-notices/THIRD_PARTY_NOTICES.md
+          node scripts/packaging/third-party-notices.ts generate \
+            --target "$TARGET" \
+            --out "$notices"
           node scripts/packaging/native-release.ts bundle \
             --target-dir "target/$TARGET/release" \
             --version "$VERSION" \
             --target "$TARGET" \
+            --notices "$notices" \
             --out-dir dist-native
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -239,6 +244,9 @@ jobs:
               sha256sum -c "foreman-${VERSION}-${target}.tar.gz.sha256"
             done
           )
+          node scripts/packaging/native-release.ts verify-release \
+            --dir dist-native \
+            --version "$VERSION"
           node scripts/packaging/native-release.ts checksums \
             --out dist-native/SHA256SUMS \
             "dist-native/foreman-${VERSION}-aarch64-apple-darwin.tar.gz" \

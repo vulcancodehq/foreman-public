@@ -3,6 +3,10 @@ import { posix } from "node:path";
 const formalVerificationTest = "test/formal-verification.test.ts";
 const impactMapTest = "test/impact-map.test.ts";
 const mirrorCiTest = "test/mirror-ci.test.ts";
+const noticesTests = [
+  "test/third-party-notices.test.ts",
+  "test/notices-inventory.test.ts",
+];
 
 const inventoryTests = [
   {
@@ -50,7 +54,10 @@ const inventoryTests = [
     prefix: "scripts/release.ts",
     tests: ["test/release.test.ts", "test/release-distribution.test.ts"],
   },
-  { exact: "scripts/distribution/json.ts", tests: [impactMapTest] },
+  {
+    exact: "scripts/distribution/json.ts",
+    tests: [impactMapTest, ...noticesTests],
+  },
   {
     prefix: "scripts/check-rust-invariants.ts",
     tests: ["test/rust-source-ratchets.test.ts"],
@@ -66,6 +73,8 @@ const inventoryTests = [
   { exact: "scripts/triage-impact.ts", tests: [impactMapTest] },
   { exact: "scripts/impact-map.ts", tests: [impactMapTest] },
   { exact: "Cargo.toml", tests: [impactMapTest] },
+  { exact: "Cargo.lock", tests: noticesTests },
+  { exact: "rust-toolchain.toml", tests: noticesTests },
   { prefix: ".agents/skills/", tests: [formalVerificationTest] },
   {
     prefix: "scripts/verify-formal.ts",
@@ -125,7 +134,7 @@ const inventoryTests = [
   },
   {
     prefix: "scripts/packaging/",
-    tests: ["test/native-packaging.test.ts"],
+    tests: ["test/native-packaging.test.ts", ...noticesTests],
   },
   {
     exact: "scripts/packaging/cargo-version.ts",
@@ -133,7 +142,7 @@ const inventoryTests = [
   },
   {
     prefix: "packaging/",
-    tests: ["test/native-packaging.test.ts"],
+    tests: ["test/native-packaging.test.ts", ...noticesTests],
   },
   {
     prefix: ".github/workflows/release-binaries.yml",

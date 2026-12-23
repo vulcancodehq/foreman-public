@@ -3,7 +3,6 @@ import { execFile, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -24,26 +23,12 @@ import {
 } from "../scripts/packaging/native-release.ts";
 import { readTargetChecksums } from "../scripts/packaging/homebrew.ts";
 import { verifyBuildWorkflow } from "./support/native-build-workflows.ts";
+import { bundleOptions } from "./support/native-bundle.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const TEMPLATE_PATH = join(REPO_ROOT, "packaging/homebrew/foreman.rb.tmpl");
 const WORKFLOWS = join(REPO_ROOT, ".github/workflows");
 const execFileAsync = promisify(execFile);
-
-function createFakeBinaries(dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  for (const name of [
-    ...NATIVE_BINARIES,
-    "foreman-roles-helper",
-    "foreman-rundir-helper",
-  ]) {
-    const filePath = join(dir, name);
-    writeFileSync(filePath, `#!/bin/sh\necho "${name} 1.2.3"\n`, {
-      mode: 0o755,
-    });
-    chmodSync(filePath, 0o755);
-  }
-}
 
 async function listTarEntries(tarballPath: string): Promise<string[]> {
   const { stdout } = await execFileAsync("tar", ["-tzf", tarballPath]);
@@ -61,21 +46,14 @@ const REQUIRED_SHARE_FILES = {
   "share/foreman/skills/foreman-coordinator/SKILL.md": 0o644,
   "share/foreman/libexec/foreman-roles-helper": 0o755,
   "share/foreman/libexec/foreman-rundir-helper": 0o755,
+  "share/foreman/THIRD_PARTY_NOTICES.md": 0o644,
 } as const;
 
 test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256", async () => {
   const work = mkdtempSync(join(tmpdir(), "foreman-native-pkg-"));
   try {
-    const targetDir = join(work, "release");
-    const outDir = join(work, "out");
-    createFakeBinaries(targetDir);
-    const result = await stageNativeBundle({
-      repoRoot: REPO_ROOT,
-      targetDir,
-      version: "1.2.3",
-      target: "aarch64-apple-darwin",
-      outDir,
-    });
+    const options = bundleOptions(work, "aarch64-apple-darwin");
+    const result = await stageNativeBundle(options);
     assert.equal(result.bundleName, "foreman-1.2.3-aarch64-apple-darwin");
     assert.equal(result.manifest.format, 1);
     assert.equal(result.manifest.version, "1.2.3");
@@ -108,7 +86,7 @@ test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256
     assert.ok(entries.includes(`${result.bundleName}/bin/foreman`));
     assert.ok(entries.includes(`${result.bundleName}/bin/foreman-diagd`));
     assert.equal(
-      writeSha256Sums([result.tarballPath], join(outDir, "SHA256SUMS")),
+      writeSha256Sums([result.tarballPath], join(options.outDir, "SHA256SUMS")),
       `${actualSha}  foreman-1.2.3-aarch64-apple-darwin.tar.gz\n`,
     );
   } finally {
@@ -120,33 +98,16 @@ test("stageNativeBundle fails closed on missing or non-executable binary", async
   const work = mkdtempSync(join(tmpdir(), "foreman-native-fail-"));
   try {
     for (const helper of ["foreman-roles-helper", "foreman-rundir-helper"]) {
-      const missingDir = join(work, `missing-${helper}`);
-      createFakeBinaries(missingDir);
-      rmSync(join(missingDir, helper));
+      const options = bundleOptions(work, "aarch64-apple-darwin");
+      rmSync(join(options.targetDir, helper));
       await assert.rejects(
-        stageNativeBundle({
-          repoRoot: REPO_ROOT,
-          targetDir: missingDir,
-          version: "1.2.3",
-          target: "aarch64-apple-darwin",
-          outDir: join(work, "out-missing"),
-        }),
+        stageNativeBundle(options),
         /Missing required native binary/,
       );
     }
-    const nonExecDir = join(work, "non-exec");
-    createFakeBinaries(nonExecDir);
-    chmodSync(join(nonExecDir, "pair"), 0o644);
-    await assert.rejects(
-      stageNativeBundle({
-        repoRoot: REPO_ROOT,
-        targetDir: nonExecDir,
-        version: "1.2.3",
-        target: "x86_64-unknown-linux-gnu",
-        outDir: join(work, "out-non-exec"),
-      }),
-      /not executable/,
-    );
+    const options = bundleOptions(work, "x86_64-unknown-linux-gnu");
+    chmodSync(join(options.targetDir, "pair"), 0o644);
+    await assert.rejects(stageNativeBundle(options), /not executable/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -172,6 +133,10 @@ test("renderHomebrewFormula expands all targets and rejects invalid inputs", () 
   for (const bin of NATIVE_BINARIES) {
     assert.match(formula, new RegExp(`bin\\.install "bin/${bin}"`));
   }
+  assert.match(
+    formula,
+    /pkgshare\.install "share\/foreman\/THIRD_PARTY_NOTICES\.md"/,
+  );
   const invalidChecksums = { ...checksums, "aarch64-apple-darwin": "bad" };
   for (const [overrides, error] of [
     [{ version: "v2.3.4" }, /Invalid semver/],
@@ -368,6 +333,38 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
       ),
     );
   }
+});
+
+test("publication verifies every archive before uploading it", () => {
+  const yaml = readFileSync(join(WORKFLOWS, "release-binaries.yml"), "utf8");
+  assert.match(
+    yaml,
+    /sha256sum -c "foreman-[^]*\n +node scripts\/packaging\/native-release\.ts verify-release \\\n +--dir dist-native \\\n +--version "\$VERSION"\n[^]*gh release upload/,
+  );
+});
+
+test("main CI checks every target's notices when packaging changes", () => {
+  const ci = parseDocument(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
+  const run =
+    "node scripts/packaging/third-party-notices.ts check --all-targets";
+  for (const job of ["rust", "rust-linux"]) {
+    const steps = ci.getIn(["jobs", job, "steps"]);
+    assert.ok(isSeq(steps));
+    assert.ok(
+      steps.items.some((step) => isMap(step) && step.get("run") === run),
+    );
+  }
+  const select = ci.getIn(["jobs", "changes", "steps", 1, "run"]);
+  assert.ok(typeof select === "string");
+  const rust = /rust=\$\(grep -qE '([^']+)'/.exec(select)?.[1];
+  assert.ok(rust);
+  for (const [path, selected] of [
+    ["scripts/packaging/spdx.ts", true],
+    ["packaging/notices/inventory.json", true],
+    ["packaging/homebrew/foreman.rb.tmpl", true],
+    ["scripts/release.ts", false],
+  ] as const)
+    assert.equal(new RegExp(rust).test(path), selected, path);
 });
 
 test("the main CI check requires one successful validation path", () => {

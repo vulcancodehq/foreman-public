@@ -85,6 +85,8 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
 
     fs::create_dir_all(prefix.join("share/foreman/old")).unwrap();
     fs::write(prefix.join("share/foreman/old/stale.txt"), "stale").unwrap();
+    let notices = prefix.join("share/foreman/THIRD_PARTY_NOTICES.md");
+    write_file(&notices, "old notices", 0o600);
     for ver in ["0.266.9", "0.266.10"] {
         let d = releases
             .join(ver)
@@ -114,6 +116,10 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
     .unwrap();
 
     let mut ops = FakeOps::new_happy("0.266.12", "aarch64-apple-darwin");
+    ops.native_assets.insert(
+        "share/foreman/THIRD_PARTY_NOTICES.md".to_owned(),
+        "new notices".to_owned(),
+    );
     ops.loaded_services = Some(
         [
             "com.vulcancodehq.foreman.brokerd".to_owned(),
@@ -162,6 +168,8 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
             .is_file()
     );
     assert!(!prefix.join("share/foreman/old/stale.txt").exists());
+    assert_eq!(fs::read_to_string(&notices).unwrap(), "new notices");
+    assert_eq!(fs::metadata(&notices).unwrap().mode() & 0o777, 0o644);
     assert!(ops.sudo_installs.borrow().is_empty());
 
     assert_eq!(fs::read_dir(&env.temp_dir).unwrap().count(), 0);

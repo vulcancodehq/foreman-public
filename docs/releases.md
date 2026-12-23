@@ -7,7 +7,7 @@ A successful `main` CI run launches the `release` job after `check`. It runs onl
 The release script compares the last `vX.Y.Z` tag with the checked source commit, or the empty tree for the first release. It counts:
 
 - Rust workspace sources and toolchain pins: `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `crates/` (excluding `crates/foreman-bench/`, `crates/foreman-e2e/`, and `crates/foreman-test-support/`).
-- Native runtime and packaging inputs: `scripts/qa/`, `scripts/launchd/`, `packaging/homebrew/`, `scripts/packaging/`, and `scripts/distribution/`.
+- Native runtime and packaging inputs: `scripts/qa/`, `scripts/launchd/`, `packaging/homebrew/`, `packaging/notices/`, `scripts/packaging/`, and `scripts/distribution/`.
 - Contract, skills, and distribution assets: `contract/CONTRACT.md`, `contract/schema/`, `contract/examples/`, `skills/`, `packages/pair/{skills,hosts/claude,hosts/codex,hosts/agy}/`, Pair's JSON schemas (`config.schema.json`, `launcher.schema.json`, `qa-*.schema.json`) and `LICENSE`, and `packages/workflow/skills/`.
 - Runtime `package.json` fields (ignoring `version`, `devDependencies`, `packageManager`, and scripts other than `preinstall`, `install`, and `postinstall`), plus changes to `version`, `engines`, or `interfaces` in `contract/package.json`, `packages/pair/package.json`, and `packages/workflow/package.json`.
 
@@ -30,11 +30,11 @@ During publication from the signed tag, the job verifies the tag and release dif
 
 Each checksum contains `<sha256>  <asset-name>`. The archive has one top-level `foreman-distribution-X.Y.Z/` directory. All assets are uploaded with `--clobber` while the release is a draft; a refreshed release lookup must show exactly those three names before finalization. Both the initial lookup and refreshed reconciliation start at page 1 of the REST releases listing using the release App credentials, so interrupted drafts remain visible. Each subprocess requests one page of 100 releases and projects only the unfiltered page count and matching releases' tag, draft state, and complete asset names before returning output. Lookup continues through pages without a match and past the first match until a short page (including an empty page after a full final page), refusing duplicate tags on any page. Historical release notes never enter the captured output. Missing or stray assets stop finalization. A retry completes the same tag without version drift or duplicate names; archive bytes may differ on retry, and the archive and checksum are replaced together. The release script skips published releases and older tags.
 
-`ci.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles and retains the three target artifacts for one day.
+`ci.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles, each with a `share/foreman/THIRD_PARTY_NOTICES.md` generated offline from the target's crates, and retains the three target artifacts for one day.
 
-The private `publish` job verifies the public tag, workflow, commit, event, and run result before downloading artifacts. To build in the private repository, set `MIRROR_CI_ENABLED=false` or dispatch `release-binaries.yml` with `local_fallback=true`. Use the fallback for repairs of tags cut before the public build workflow was added. The private matrix retains `CI_MACOS_RUNS_ON`, `CI_RUNS_ON`, and `CI_LINUX_ARM_RUNS_ON` routing for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` respectively.
+The private `publish` job verifies the public tag, workflow, commit, event, and run result before downloading artifacts. To build in the private repository, set `MIRROR_CI_ENABLED=false` or dispatch `release-binaries.yml` with `local_fallback=true`. Use the fallback for repairs of tags cut before the public build workflow was added. To repair a tag cut before bundles carried third-party notices, also pass `--ref vX.Y.Z` so that the workflow matches the scripts at that tag. The private matrix retains `CI_MACOS_RUNS_ON`, `CI_RUNS_ON`, and `CI_LINUX_ARM_RUNS_ON` routing for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` respectively.
 
-With either build path, `publish` verifies the native checksums, renders `SHA256SUMS` and `foreman.rb` from `packaging/homebrew/foreman.rb.tmpl`, uploads the native assets, and checks the combined inventory and distribution checksum. By default, it publishes the draft using `--draft=false --prerelease --latest=false`.
+With either build path, `publish` verifies the native checksums, checks each archive against its own manifest and the reviewed notices with `native-release.ts verify-release`, renders `SHA256SUMS` and `foreman.rb` from `packaging/homebrew/foreman.rb.tmpl`, uploads the native assets, and checks the combined inventory and distribution checksum. By default, it publishes the draft using `--draft=false --prerelease --latest=false`.
 
 With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds in main CI. The dispatch includes the candidate tag and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites and promotes the candidate to `latest` on success. A failed verification leaves the candidate as a prerelease.
 
@@ -46,6 +46,20 @@ After a manual `release-binaries.yml` repair or once the CI re-run window expire
 
 ```sh
 gh workflow run verify-candidate.yml -R vulcancodehq/foreman-sandbox -f candidate_release=vX.Y.Z -f promote=true
+```
+
+## Third-party notices
+
+Each native bundle carries the licenses of the crates compiled for its target, of the Rust standard library and of the bundled SQLite. `third-party-notices.ts` generates them offline from the downloaded crates and refuses unapproved licenses and missing license texts.
+
+- `packaging/notices/reviewed.json` pins, by version and checksum, the upstream licenses that published crates omit, the source file headers with their own terms, and the notices for the pinned Rust toolchain. `packaging/notices/upstream/` holds the texts it pins.
+- `packaging/notices/inventory.json` records the toolchain channel, a digest of the third-party `Cargo.lock` entries, and each target's crates and notices digest. Main CI regenerates and compares all three targets. Bundling and publication accept only the recorded digest. Release version bumps do not change it.
+
+After changing a dependency or the toolchain, review the new terms, update `reviewed.json` if generation refuses them, and run:
+
+```sh
+cargo fetch --locked
+node scripts/packaging/third-party-notices.ts update-inventory
 ```
 
 ## Release promotion gate

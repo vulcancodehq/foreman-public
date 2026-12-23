@@ -155,6 +155,7 @@ test("the floor classifies local and workspace paths", () => {
     ],
     "packages/workflow/skills/foo/SKILL.md": [upgrade],
     "scripts/packaging/native-release.ts": [upgrade],
+    "packaging/notices/inventory.json": [upgrade],
     "scripts/mirror-ci.ts": [upgrade],
     "scripts/mirror-ci-lib.ts": [upgrade],
     "scripts/mirror-ci-poll.ts": [upgrade],

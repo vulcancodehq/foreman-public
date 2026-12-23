@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { parseDocument } from "yaml";
 import { RELEASE_TARGETS } from "../../scripts/packaging/native-release.ts";
+import { SHIPPED_CARGO_PACKAGES } from "../../scripts/packaging/third-party-notices.ts";
 
 export function verifyBuildWorkflow(yaml: string, runners: string[]) {
   const workflow = parseDocument(yaml);
   assert.deepEqual(workflow.errors, []);
   assert.ok(yaml.includes("ref: refs/tags/${{ steps.release.outputs.tag }}"));
   assert.match(yaml, /test "\$out" = "\$bin \$VERSION"/);
+  assert.deepEqual(
+    [...yaml.matchAll(/^ +-p (\S+)/gm)].map(([, name]) => name),
+    [...SHIPPED_CARGO_PACKAGES],
+  );
+  assert.match(
+    yaml,
+    /third-party-notices\.ts generate \\\n +--target "\$TARGET" \\\n +--out "\$notices"\n +node scripts\/packaging\/native-release\.ts bundle (?:.*\\\n)+? +--notices "\$notices" /,
+  );
   const uses = [...yaml.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)];
   assert.ok(uses.length >= 4);
   for (const [, ref] of uses) assert.match(ref ?? "", /^[^@]+@[0-9a-f]{40}$/);

@@ -13,6 +13,14 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
+  NOTICES_PATH,
+  assertStagedNotices,
+  buildManifest,
+  listRegularFiles,
+  verifyNativeRelease,
+  type NativeBundleManifest,
+} from "./native-bundle.ts";
+import {
   DEFAULT_REPO,
   RELEASE_TARGETS,
   SEMVER_RE,
@@ -54,24 +62,14 @@ const QA_SHIMS = [
   "qa-mockup-shim.mjs",
 ] as const;
 
-export interface ManifestFileEntry {
-  sha256: string;
-  mode: number;
-}
-
-export interface NativeBundleManifest {
-  format: 1;
-  kind: "foreman-native-bundle";
-  version: string;
-  target: ReleaseTarget;
-  files: Record<string, ManifestFileEntry>;
-}
-
 export interface StageNativeBundleOptions {
   repoRoot: string;
   targetDir: string;
   version: string;
   target: ReleaseTarget;
+  noticesPath: string;
+  /** Replaces the reviewed inventory digest for synthetic notices. */
+  expectedNoticesSha256?: string;
   outDir: string;
 }
 
@@ -81,26 +79,6 @@ export interface StageNativeBundleResult {
   checksumPath: string;
   sha256: string;
   manifest: NativeBundleManifest;
-}
-
-function listRegularFiles(directory: string, prefix = ""): string[] {
-  const entries = readdirSync(join(directory, prefix), {
-    withFileTypes: true,
-  }).sort((a, b) => a.name.localeCompare(b.name));
-  const out: string[] = [];
-  for (const entry of entries) {
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
-      throw new Error(`Non-regular file refused in bundle: ${rel}`);
-    }
-    if (entry.isDirectory()) {
-      out.push(...listRegularFiles(directory, rel));
-    } else {
-      out.push(rel);
-    }
-  }
-
-  return out;
 }
 
 function copyFileWithMode(src: string, dest: string, mode: number): void {
@@ -186,30 +164,6 @@ function stageShareAssets(repoRoot: string, bundleDir: string): void {
   }
 }
 
-function buildManifest(
-  bundleDir: string,
-  version: string,
-  target: ReleaseTarget,
-): NativeBundleManifest {
-  const relFiles = listRegularFiles(bundleDir);
-  const files: Record<string, ManifestFileEntry> = {};
-  for (const rel of relFiles) {
-    const abs = join(bundleDir, rel);
-    files[rel] = {
-      sha256: sha256File(abs),
-      mode: lstatSync(abs).mode & 0o777,
-    };
-  }
-
-  return {
-    format: 1,
-    kind: "foreman-native-bundle",
-    version,
-    target,
-    files,
-  };
-}
-
 async function packTarball(
   stageRoot: string,
   bundleName: string,
@@ -246,7 +200,7 @@ async function packTarball(
 export async function stageNativeBundle(
   options: StageNativeBundleOptions,
 ): Promise<StageNativeBundleResult> {
-  const { repoRoot, targetDir, version, outDir } = options;
+  const { repoRoot, targetDir, version, noticesPath, outDir } = options;
   assert.match(version, SEMVER_RE, `Invalid semver: ${version}`);
   const target = assertReleaseTarget(options.target);
   const bundleName = `foreman-${version}-${target}`;
@@ -256,6 +210,8 @@ export async function stageNativeBundle(
   try {
     stageBinaries(targetDir, bundleDir);
     stageShareAssets(repoRoot, bundleDir);
+    copyFileWithMode(noticesPath, join(bundleDir, NOTICES_PATH), 0o644);
+    assertStagedNotices(bundleDir, options);
     const manifest = buildManifest(bundleDir, version, target);
     const manifestPath = join(bundleDir, "NATIVE-MANIFEST.json");
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
@@ -363,6 +319,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
       "target-dir",
       "version",
       "target",
+      "notices",
       "out-dir",
     ]);
     assertNoPositional(positional);
@@ -371,9 +328,22 @@ async function runCli(argv: readonly string[]): Promise<void> {
       targetDir: resolve(requireFlag(flags, "target-dir")),
       version: requireFlag(flags, "version"),
       target: assertReleaseTarget(requireFlag(flags, "target")),
+      noticesPath: resolve(requireFlag(flags, "notices")),
       outDir: resolve(requireFlag(flags, "out-dir")),
     });
     console.log(JSON.stringify(result, null, 2));
+
+    return;
+  }
+  if (subcommand === "verify-release") {
+    assertAllowedFlags(flags, ["repo-root", "dir", "version"]);
+    assertNoPositional(positional);
+    const archives = verifyNativeRelease(
+      resolve(requireFlag(flags, "dir")),
+      requireFlag(flags, "version"),
+      { repoRoot: resolve(flags.get("repo-root") ?? defaultRoot) },
+    );
+    console.log(archives.map((archive) => `Verified ${archive}`).join("\n"));
 
     return;
   }
@@ -395,7 +365,7 @@ async function runCli(argv: readonly string[]): Promise<void> {
     return;
   }
   throw new Error(
-    "Usage: native-release.ts <bundle|formula|checksums> [options]",
+    "Usage: native-release.ts <bundle|verify-release|formula|checksums> [options]",
   );
 }
 

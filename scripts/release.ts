@@ -129,6 +129,7 @@ export function sourcePath(path: string): boolean {
       "scripts/qa/",
       "scripts/launchd/",
       "packaging/homebrew/",
+      "packaging/notices/",
       "scripts/packaging/",
       "scripts/distribution/",
       ...pairSourcePrefixes,

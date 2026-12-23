@@ -31,6 +31,10 @@ const contractTests = [
   "test/workspace.test.ts",
 ];
 
+const noticesTests = [
+  "test/third-party-notices.test.ts",
+  "test/notices-inventory.test.ts",
+];
 const distributionTests = [
   "test/distribution.test.ts",
   "test/distribution-host-readme.test.ts",
@@ -282,12 +286,12 @@ const example = 'import "./support/skill-text.ts";';`,
   {
     name: "native packaging script edit",
     paths: ["scripts/packaging/native-release.ts"],
-    expected: ["test/native-packaging.test.ts"],
+    expected: ["test/native-packaging.test.ts", ...noticesTests],
   },
   {
     name: "homebrew template edit",
     paths: ["packaging/homebrew/foreman.rb.tmpl"],
-    expected: ["test/native-packaging.test.ts"],
+    expected: ["test/native-packaging.test.ts", ...noticesTests],
   },
   {
     name: "native release workflow edit",
@@ -334,16 +338,22 @@ const example = 'import "./support/skill-text.ts";';`,
       expected: [impactMapTest],
     }),
   ),
+  ...["Cargo.lock", "rust-toolchain.toml"].map((path) => ({
+    name: path,
+    paths: [path],
+    expected: noticesTests,
+  })),
   {
     name: "impact map JSON reader edit",
     paths: ["scripts/distribution/json.ts"],
-    expected: [...distributionTests, impactMapTest],
+    expected: [...distributionTests, impactMapTest, ...noticesTests],
   },
   {
     name: "impact map Cargo release helper edit",
     paths: ["scripts/packaging/cargo-version.ts"],
     expected: [
       "test/native-packaging.test.ts",
+      ...noticesTests,
       impactMapTest,
       "test/release.test.ts",
     ],

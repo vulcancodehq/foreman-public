@@ -164,6 +164,7 @@ test("source path policy and version bumps", () => {
     "scripts/qa/capture-shim.mjs",
     "scripts/launchd/com.vulcancodehq.foreman.diagd.plist",
     "packaging/homebrew/foreman.rb.tmpl",
+    "packaging/notices/reviewed.json",
     "scripts/packaging/native-release.ts",
     "package.json",
   ])

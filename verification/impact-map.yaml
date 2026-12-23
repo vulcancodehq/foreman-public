@@ -106,6 +106,8 @@ paths:
     suites: [upgrade-doctor]
   - prefix: packaging/homebrew/
     suites: [upgrade-doctor]
+  - prefix: packaging/notices/
+    suites: [upgrade-doctor]
   - prefix: scripts/distribution/
     suites: [upgrade-doctor, lifecycle-clean-and-arm]
   - exact: scripts/release.ts

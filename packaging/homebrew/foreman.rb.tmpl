@@ -38,6 +38,7 @@ class Foreman < Formula
     pkgshare.install "share/foreman/contract"
     pkgshare.install "share/foreman/skills"
     pkgshare.install "share/foreman/libexec"
+    pkgshare.install "share/foreman/THIRD_PARTY_NOTICES.md"
   end
 
   def caveats
@@ -45,6 +46,9 @@ class Foreman < Formula
       Foreman share assets (QA Playwright shims, launchd plist templates,
       contract schemas, packaged skills, and the roles helper) are installed at:
         #{opt_pkgshare}
+
+      Third-party license notices are in:
+        #{opt_pkgshare}/THIRD_PARTY_NOTICES.md
 
       Launchd templates are available under:
         #{opt_pkgshare}/launchd

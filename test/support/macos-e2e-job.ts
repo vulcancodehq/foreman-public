@@ -24,22 +24,41 @@ const joinContinuations = ({ run, ...step }: Fields): Fields =>
     ? { ...step, run: run.replace(/ *\\\n */g, " ").trimEnd() }
     : step;
 
-function approvedSteps(buildWorkflow: string, limits: number[]): Fields[] {
-  const build = jsonRecord(parseJobs(buildWorkflow).build);
-  const uses = rows(build, "steps").flatMap((step) => step.uses ?? []);
+export interface ReleaseWorkflows {
+  build: string;
+  release: string;
+}
 
-  const pinned = (action: string) =>
-    uses.find((ref) => typeof ref === "string" && ref.startsWith(`${action}@`));
+type Pinned = (action: string) => string;
 
+/** Finds each action at the commit that the release workflows already pin. */
+function pinnedActions({ build, release }: ReleaseWorkflows): Pinned {
+  const uses = [parseJobs(build).build, parseJobs(release).publish]
+    .flatMap((job) => rows(jsonRecord(job), "steps"))
+    .map(({ uses }) => String(uses));
+
+  return (action) => {
+    const pinned = uses.find((ref) => ref.startsWith(`${action}@`));
+    assert.ok(pinned, `No release workflow pins ${action}`);
+
+    return pinned;
+  };
+}
+
+const checkoutSteps = (pinned: Pinned): Fields[] => [
+  {
+    uses: pinned("actions/checkout"),
+    with: { "persist-credentials": false },
+  },
+  {
+    uses: pinned("actions/setup-node"),
+    with: { "node-version-file": ".node-version" },
+  },
+];
+
+function suiteSteps(pinned: Pinned, limits: number[]): Fields[] {
   return [
-    {
-      uses: pinned("actions/checkout"),
-      with: { "persist-credentials": false },
-    },
-    {
-      uses: pinned("actions/setup-node"),
-      with: { "node-version-file": ".node-version" },
-    },
+    ...checkoutSteps(pinned),
     PATH_STEP,
     {
       uses: pinned("dtolnay/rust-toolchain"),
@@ -62,36 +81,52 @@ function approvedSteps(buildWorkflow: string, limits: number[]): Fields[] {
       with: {
         name: "macos-e2e-summary-shard-1",
         path: "${{ runner.temp }}/foreman-e2e-summary.json",
-        "if-no-files-found": "warn",
+        "if-no-files-found": "error",
         "retention-days": 1,
       },
     },
   ];
 }
 
-function verifyShadowJob(yaml: string, buildWorkflow: string): void {
-  const jobs = parseJobs(yaml);
+const summarySteps = (pinned: Pinned): Fields[] => [
+  ...checkoutSteps(pinned),
+  {
+    name: "Require every upstream job to succeed",
+    env: { NEEDS: "${{ toJSON(needs) }}" },
+    run: `jq -e 'all(.["changes", "repo-checks", "macos-e2e"]; .result == "success")' <<<"$NEEDS"`,
+  },
+  {
+    uses: pinned("actions/download-artifact"),
+    with: {
+      pattern: "macos-e2e-summary-shard-*",
+      path: "${{ runner.temp }}/macos-e2e-summaries/macos-e2e-summary-shard-1",
+      "merge-multiple": false,
+    },
+  },
+  {
+    run: 'node scripts/macos-e2e/verify-summary.ts --shards 1 --dir "$RUNNER_TEMP/macos-e2e-summaries"',
+  },
+];
+
+const PUBLIC_RUN =
+  "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+
+function verifySuiteJob(jobs: Fields, pinned: Pinned): void {
   const { steps: _, ...job } = jsonRecord(jobs["macos-e2e"]);
   assert.deepEqual(job, {
     needs: ["changes", "repo-checks"],
-    if: "${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && needs.changes.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}",
+    if: `\${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && needs.changes.result == 'success' && ${PUBLIC_RUN} }}`,
     "runs-on": "macos-15",
     "timeout-minutes": JOB_LIMIT,
-    "continue-on-error": true,
     permissions: { contents: "read" },
   });
-  for (const [name, other] of Object.entries(jobs))
-    assert.ok(
-      ![jsonRecord(other).needs].flat().includes("macos-e2e"),
-      `${name} waits for the shadow job`,
-    );
   const steps = rows(jsonRecord(jobs["macos-e2e"]), "steps");
   const limits = steps
     .filter(({ run }) => String(run).includes("macos-e2e"))
     .map((step) => Number(step["timeout-minutes"]));
   assert.deepEqual(
     steps.map(joinContinuations),
-    approvedSteps(buildWorkflow, limits).map(joinContinuations),
+    suiteSteps(pinned, limits).map(joinContinuations),
   );
   assert.ok(
     limits.reduce((sum, limit) => sum + limit, 0) < JOB_LIMIT,
@@ -99,50 +134,124 @@ function verifyShadowJob(yaml: string, buildWorkflow: string): void {
   );
 }
 
+function verifySummaryJob(jobs: Fields, pinned: Pinned): void {
+  const { steps: _, ...job } = jsonRecord(jobs["macos-e2e-summary"]);
+  assert.deepEqual(job, {
+    needs: ["changes", "repo-checks", "macos-e2e"],
+    if: `\${{ always() && github.repository == 'vulcancodehq/foreman-public' && ${PUBLIC_RUN} }}`,
+    "runs-on": "ubuntu-24.04",
+    "timeout-minutes": 5,
+    permissions: { contents: "read" },
+  });
+  assert.deepEqual(
+    rows(jsonRecord(jobs["macos-e2e-summary"]), "steps").map(joinContinuations),
+    summarySteps(pinned),
+  );
+}
+
+function verifyGatingJobs(yaml: string, workflows: ReleaseWorkflows): void {
+  const jobs = parseJobs(yaml);
+  const pinned = pinnedActions(workflows);
+  verifySuiteJob(jobs, pinned);
+  verifySummaryJob(jobs, pinned);
+
+  const dependents = (needed: string) =>
+    Object.entries(jobs)
+      .filter(([, job]) => [jsonRecord(job).needs].flat().includes(needed))
+      .map(([name]) => name);
+
+  assert.deepEqual(dependents("macos-e2e"), ["macos-e2e-summary", "check"]);
+  assert.deepEqual(dependents("macos-e2e-summary"), ["check"]);
+}
+
 const SUMMARY_PATH = "$RUNNER_TEMP/foreman-e2e-summary.json";
 const PREPARE_STEP = "- name: Prepare offline macOS E2E artifacts\n";
 const RUN_STEP = "- name: Run offline macOS E2E suite\n";
+const UPSTREAM_STEP = "- name: Require every upstream job to succeed\n";
+const VERIFY_STEP = "- run: node scripts/macos-e2e/verify-summary.ts";
 const OPT_IN = 'FOREMAN_MACOS_E2E_DISPOSABLE_HOST: "1"\n';
+const IGNORED = "continue-on-error: true\n";
 
-const CHANGES: readonly (readonly [string | RegExp, string])[] = [
-  ["$RUNNER_TEMP/foreman-e2e-home", SUMMARY_PATH],
-  ["$RUNNER_TEMP/foreman-e2e-artifacts", SUMMARY_PATH],
-  [/(?<=run \\\n.*\n.*)\$RUNNER_TEMP\/foreman-e2e-artifacts/, SUMMARY_PATH],
-  [SUMMARY_PATH, "$RUNNER_TEMP/foreman-e2e-home/summary.json"],
-  ["}}/foreman-e2e-summary.json", "}}/foreman-e2e-home/diagnostics.ndjson"],
-  [RUN_STEP, `${RUN_STEP}        if: \${{ false }}\n`],
-  [PREPARE_STEP, `${PREPARE_STEP}        if: always()\n`],
-  ["run.ts run \\\n", "run.ts run --scenario stock-provision-and-upgrade \\\n"],
-  ["run: node", "run: FOREMAN_MACOS_E2E_DISPOSABLE_HOST=1 node"],
-  [PREPARE_STEP, `${PREPARE_STEP}        env:\n          ${OPT_IN}`],
-  [/(?<=foreman-e2e-summary\.json"\n)/, "          curl example.com\n"],
-  [OPT_IN, `${OPT_IN}          GH_TOKEN: \${{ github.token }}\n`],
+type Change = readonly [string | RegExp, string];
+
+const SHARED_CHANGES: readonly Change[] = [
   [/(?<=checkout@)\w+/, "0".repeat(40)],
   ["persist-credentials: false", "persist-credentials: true"],
-  [RUN_STEP, `- uses: actions/cache@${"0".repeat(40)}\n      ${RUN_STEP}`],
-  ["continue-on-error: true", "continue-on-error: false"],
   ["contents: read", "contents: write"],
-  ["timeout-minutes: 22", "timeout-minutes: 30"],
-  ["        timeout-minutes: 14\n", ""],
-  ["rust-linux, formal]", "rust-linux, formal, macos-e2e]"],
+  [/(?=    permissions:)/, `    ${IGNORED}`],
+  [/(?=    permissions:)/, "    env:\n      TOKEN: ${{ secrets.TOKEN }}\n"],
+  ["      - macos-e2e\n", ""],
+  ["      - macos-e2e-summary\n", ""],
 ];
 
-/** Accepts the shadow job in `yaml`, and proves that each unsafe change to it is refused. */
-export function assertOnlyShadowJob(yaml: string, buildWorkflow: string): void {
-  verifyShadowJob(yaml, buildWorkflow);
-  const start = yaml.indexOf("  macos-e2e:\n");
-  for (const [before, after] of CHANGES) {
-    const job = yaml.slice(start);
-    const changed = job.replace(before, () => after);
-    assert.notEqual(changed, job, `Nothing matches ${String(before)}`);
-    const mutated = yaml.slice(0, start) + changed;
-    assert.deepEqual(parseDocument(mutated).errors, []);
-    assert.throws(
-      () => {
-        verifyShadowJob(mutated, buildWorkflow);
-      },
-      { name: "AssertionError" },
-      `Accepted ${after} in place of ${String(before)}`,
-    );
-  }
+const CHANGES: Readonly<Record<string, readonly Change[]>> = {
+  "macos-e2e": [
+    ...SHARED_CHANGES,
+    ["$RUNNER_TEMP/foreman-e2e-home", SUMMARY_PATH],
+    ["$RUNNER_TEMP/foreman-e2e-artifacts", SUMMARY_PATH],
+    [/(?<=run \\\n.*\n.*)\$RUNNER_TEMP\/foreman-e2e-artifacts/, SUMMARY_PATH],
+    [SUMMARY_PATH, "$RUNNER_TEMP/foreman-e2e-home/summary.json"],
+    ["}}/foreman-e2e-summary.json", "}}/foreman-e2e-home/diagnostics.ndjson"],
+    [RUN_STEP, `${RUN_STEP}        if: \${{ false }}\n`],
+    [RUN_STEP, `${RUN_STEP}        ${IGNORED}`],
+    [PREPARE_STEP, `${PREPARE_STEP}        if: always()\n`],
+    [
+      "run.ts run \\\n",
+      "run.ts run --scenario stock-provision-and-upgrade \\\n",
+    ],
+    ["run: node", "run: FOREMAN_MACOS_E2E_DISPOSABLE_HOST=1 node"],
+    [PREPARE_STEP, `${PREPARE_STEP}        env:\n          ${OPT_IN}`],
+    [/(?<=foreman-e2e-summary\.json"\n)/, "          curl example.com\n"],
+    [OPT_IN, `${OPT_IN}          GH_TOKEN: \${{ github.token }}\n`],
+    [RUN_STEP, `- uses: actions/cache@${"0".repeat(40)}\n      ${RUN_STEP}`],
+    ["timeout-minutes: 22", "timeout-minutes: 30"],
+    ["        timeout-minutes: 14\n", ""],
+    ["if-no-files-found: error", "if-no-files-found: warn"],
+    ["- if: always()\n        uses", "- uses"],
+  ],
+  "macos-e2e-summary": [
+    ...SHARED_CHANGES,
+    ["always()", "!cancelled()"],
+    ["needs: [changes, repo-checks, macos-e2e]", "needs: [macos-e2e]"],
+    ['"repo-checks", "macos-e2e"]', '"repo-checks"]'],
+    [UPSTREAM_STEP, `${UPSTREAM_STEP}        ${IGNORED}`],
+    [/(?<=download-artifact@)\w+/, "0".repeat(40)],
+    ["pattern: macos-e2e-summary-shard-*", "pattern: macos-*"],
+    ["summaries/macos-e2e-summary-shard-1", "summaries"],
+    ["merge-multiple: false", "merge-multiple: true"],
+    ["--shards 1", "--shards 2"],
+    [/(?<=-summaries")\n/, " || true\n"],
+    [VERIFY_STEP, `- if: \${{ false }}\n        ${VERIFY_STEP.slice(2)}`],
+  ],
+};
+
+function mutate(yaml: string, job: string, [before, after]: Change): string {
+  const start = yaml.indexOf(`  ${job}:\n`);
+  assert.ok(start >= 0);
+  const rest = yaml.slice(start);
+  const changed = rest.replace(before, () => after);
+  assert.ok(changed !== rest, `Nothing matches ${String(before)}`);
+  const mutated = yaml.slice(0, start) + changed;
+  assert.deepEqual(parseDocument(mutated).errors, []);
+
+  return mutated;
+}
+
+/** Accepts both macOS jobs in `yaml`, and proves that each unsafe change to one is refused. */
+export function assertGatingJobs(
+  yaml: string,
+  workflows: ReleaseWorkflows,
+): void {
+  verifyGatingJobs(yaml, workflows);
+  for (const [job, changes] of Object.entries(CHANGES))
+    for (const change of changes) {
+      const mutated = mutate(yaml, job, change);
+      assert.throws(
+        () => {
+          verifyGatingJobs(mutated, workflows);
+        },
+        { name: "AssertionError" },
+        `${job} accepted ${change[1]} in place of ${String(change[0])}`,
+      );
+    }
 }

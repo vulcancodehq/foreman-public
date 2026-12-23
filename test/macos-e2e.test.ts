@@ -24,6 +24,7 @@ import {
 } from "../scripts/macos-e2e/lib/failure.ts";
 import { assertDisposableMacOSRunner } from "../scripts/macos-e2e/lib/host-guard.ts";
 import { linksRelativeLibraries } from "../scripts/macos-e2e/lib/node-runtime.ts";
+import { planScenarios } from "../scripts/macos-e2e/lib/plan.ts";
 import {
   openArtifacts,
   sealArtifacts,
@@ -43,7 +44,6 @@ import {
   type RunSummary,
 } from "../scripts/macos-e2e/lib/summary.ts";
 import { planVersions } from "../scripts/macos-e2e/lib/versions.ts";
-import { planScenarios } from "../scripts/macos-e2e/run.ts";
 import {
   EXPECTED,
   disposableHost,

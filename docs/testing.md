@@ -65,6 +65,19 @@ A crate with more than one Rust integration suite links them into one test execu
 
 A new shared test should finish well under a second. If it cannot, explain why in the PR body. Prefer one process-boundary test for a mechanism plus fast data-driven coverage of its decisions. See [development](development.md#continuous-integration) for how the shared and serial groups run.
 
+## Offline macOS suite
+
+`scripts/macos-e2e/run.ts` tests Foreman's release binaries on a disposable `macos-15` runner, in three stock scenarios and three loopback scenarios against a fake GitHub on 127.0.0.1. `prepare` uses the network to build the fixtures and to install Playwright without a cache. During `run`, a PF fence blocks TCP and UDP from the Foreman service and lane accounts to every address except 127.0.0.1 and ::1. Loopback stays open for the local fixtures, but lane accounts cannot use ports below 49152. The fence does not cover the account that runs the job. `run` refuses any host that has not opted in. In the public repository, the `macos-e2e` job runs every scenario on one shard and uploads a synthetic summary.
+
+The `macos-e2e-summary` job checks that summary with `node scripts/macos-e2e/verify-summary.ts --shards <n> --dir <dir>`. The directory must hold exactly one `macos-e2e-summary-shard-<i>/foreman-e2e-summary.json` for each shard. The verifier requires:
+
+- every scenario to have run exactly once across the shards and passed, with at least one assertion and no failed or repeated one;
+- passing delegated-acceptance assertions from the shard that ran `loopback-visual-qa-and-delegated`, and from no other;
+- a PF fence that covered every Foreman account and blocked no unexpected packet;
+- no skipped scenario, no run failure and no unknown field.
+
+It exits `0` when the run passed, `1` on findings, and `2` on a usage error or a file that it cannot read or parse. Add a scenario to `scripts/macos-e2e/lib/plan.ts`, which both the runner and the verifier use.
+
 ## Formal verification
 
 `pnpm verify:formal` runs every TLA+ baseline and its mutation proofs with Java and the pinned TLC JAR. `pnpm verify:formal:drift` compares working-tree bytes with the Git blob SHA-1 IDs in each manifest's `covered_files` map. It detects uncommitted edits and works in a shallow checkout. Drift diagnostics list each changed path with its audited and current blob IDs.

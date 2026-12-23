@@ -1,6 +1,8 @@
 import { PublicFailure } from "./failure.ts";
 
-const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+/** Each part has at most nine digits, so it converts to an exact number. */
+export const SEMVER_RE =
+  /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
 export interface VersionPair {
   previous: string;

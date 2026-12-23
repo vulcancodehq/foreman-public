@@ -39,11 +39,20 @@ export function apiList(
   return list.map(jsonRecord);
 }
 
-function matchingRuns(mirror: Mirror, { workflow, sha, event }: ExpectedRun) {
+function hasIdentity(run: Record<string, unknown>, expected: ExpectedRun) {
+  return (
+    run.head_sha === expected.sha &&
+    run.event === expected.event &&
+    run.path === `.github/workflows/${expected.workflow}`
+  );
+}
+
+function matchingRuns(mirror: Mirror, expected: ExpectedRun) {
+  const { workflow, sha, event } = expected;
   const path = `actions/workflows/${workflow}/runs?head_sha=${sha}&event=${event}&per_page=20`;
 
-  return apiList(mirror, path, "workflow_runs").filter(
-    (run) => run.head_sha === sha && run.event === event,
+  return apiList(mirror, path, "workflow_runs").filter((run) =>
+    hasIdentity(run, expected),
   );
 }
 
@@ -145,11 +154,7 @@ async function discoverRun(
 
 function completedRun(mirror: Mirror, id: number, expected: ExpectedRun) {
   const run = api(mirror, `actions/runs/${id}`);
-  if (
-    run.id !== id ||
-    run.head_sha !== expected.sha ||
-    run.event !== expected.event
-  )
+  if (run.id !== id || !hasIdentity(run, expected))
     throw new Error(`Unexpected identity for mirror run ${id}`);
 
   return run.status === "completed" ? run : undefined;

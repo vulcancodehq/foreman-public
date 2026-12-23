@@ -1,6 +1,18 @@
 # Releases
 
-A successful `main` CI run launches the `release` job after `check`. It runs only in `vulcancodehq/foreman` on `main`, for a push or a manually dispatched workflow. Release automation publishes a signed tag and stages a portable distribution on a draft GitHub Release. Publication finishes in [the native binary release workflow](../.github/workflows/release-binaries.yml).
+A successful `main` CI run launches the `release` job after `check`. It runs only in `vulcancodehq/foreman` on `main`, for a push or a manually dispatched workflow, and only when `mirror-ci` verified the public run or the dispatch [authorizes the private fallback](#releases-from-the-private-fallback). Release automation publishes a signed tag and stages a portable distribution on a draft GitHub Release. Publication finishes in [the native binary release workflow](../.github/workflows/release-binaries.yml).
+
+## Releases from the private fallback
+
+The [offline macOS suite](testing.md#offline-macos-suite) runs only in the public repository. When `ci.yml` validates in the private repository instead, because `MIRROR_CI_ENABLED` is `false` or a dispatch sets `local_fallback=true`, `check` still reports main health but the `release` job is skipped. The next `main` run that the mirror verifies releases the held changes.
+
+To release without the macOS suite, dispatch `ci.yml` and authorize it explicitly:
+
+```sh
+gh workflow run ci.yml --ref main -f local_fallback=true -f allow_fallback_release=true
+```
+
+`allow_fallback_release` has no effect on a push, and it never releases a commit whose `check` failed.
 
 ## What changes a version
 
@@ -57,7 +69,7 @@ With the promotion gate enabled, `dispatch-verification` sends `verify-candidate
 
 To rotate the key, create a new date-suffixed `RELEASE_SIGNING_KEY_YYYY_MM` environment secret and a PR replacing the pinned `.github/release-signing.pub` value and workflow reference. Register the public key as an SSH signing key on the founder's account. Before you merge that PR, finish pending publications and promote or abandon held prereleases: `publish` accepts only tags signed with the key pinned on `main`. Do not move tags or edit package versions by hand.
 
-If the `release` job fails, re-run that job or run `gh workflow run ci.yml --ref main`. The script fetches tags, finishes pending publication before planning a new version, and skips stale source commits. It can recover a tag already pushed by the same checked source commit. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
+If the `release` job fails, re-run that job or run `gh workflow run ci.yml --ref main`. A skipped `release` job after private validation is [held](#releases-from-the-private-fallback), not failed. The script fetches tags, finishes pending publication before planning a new version, and skips stale source commits. It can recover a tag already pushed by the same checked source commit. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
 
 A request ID expires 48 hours after it is issued. To renew it for a held prerelease, dispatch the release workflow with `reauthorize_only=true`:
 

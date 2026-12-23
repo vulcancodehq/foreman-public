@@ -8,18 +8,20 @@ import { verifyLocalMirror } from "./support/mirror-ci-git.ts";
 import {
   byGh,
   byGit,
+  ciJobs,
   completed,
+  completedCi,
   fixture,
+  lastRead,
   nativeFiles,
+  refusedCiRuns,
   releaseJobs,
   repo,
   sha,
   source,
-  successfulJob,
   tag,
   tagRef,
   token,
-  type Scenario,
 } from "./support/mirror-ci.ts";
 import {
   acceptedBuilds,
@@ -53,7 +55,7 @@ test("sync-ci selects the push run or a new dispatch for the mirrored tree", asy
   for (const { event, changed, dispatch, skip } of variants)
     await t.test(`${event}, changed=${changed}`, async (t) => {
       const run = {
-        ...completed,
+        ...completedCi,
         event: dispatch ? "workflow_dispatch" : "push",
       };
       const earlier = { ...run, id: 41 };
@@ -97,43 +99,12 @@ test("sync-ci selects the push run or a new dispatch for the mirrored tree", asy
     });
 });
 
-test("sync-ci fails closed when the run or required check cannot pass", async (t) => {
-  const variants: { name: string; scenario: Scenario; error: RegExp }[] = [
-    {
-      name: "failed workflow",
-      scenario: { polls: [[{ ...completed, conclusion: "failure" }]] },
-      error: /concluded failure/,
-    },
-    {
-      name: "missing check",
-      scenario: { jobs: [successfulJob("repo-checks")] },
-      error: /jobs without success: check/,
-    },
-    {
-      name: "skipped check",
-      scenario: {
-        jobs: [{ ...successfulJob("check"), conclusion: "skipped" }],
-      },
-      error: /jobs without success: check/,
-    },
-    {
-      name: "startup timeout",
-      scenario: { polls: [[], [], []] },
-      error: /Timed out.*ci\.yml push run/,
-    },
-    {
-      name: "completion timeout",
-      scenario: {
-        polls: [[{ ...completed, status: "in_progress" }]],
-        run: { status: "in_progress" },
-      },
-      error: /Timed out.*completion/,
-    },
-  ];
-  for (const { name, scenario, error } of variants)
+test("sync-ci fails closed when the run or a required job cannot pass", async (t) => {
+  for (const [name, refusal] of Object.entries(refusedCiRuns))
     await t.test(name, async (t) => {
-      const f = fixture(t, scenario);
-      await assert.rejects(f.run([...ciOptions, "--event", "push"]), error);
+      const f = fixture(t, refusal.scenario);
+      await assert.rejects(f.run([...ciOptions, "--event", "push"]), Error);
+      assert.equal(lastRead(f.calls), refusal.lastRead);
     });
 });
 
@@ -160,9 +131,9 @@ test("mirror repository components must start with an alphanumeric character", a
 test("sync-ci retries run discovery, completion and job reads after a transient GitHub error", async (t) => {
   const failure = { stderr: `HTTP 502 from GitHub for ${token}` };
   const f = fixture(t, {
-    polls: [failure, [{ ...completed, status: "queued" }]],
-    completions: [failure, completed],
-    jobReads: [failure, [successfulJob("check")]],
+    polls: [failure, [{ ...completedCi, status: "queued" }]],
+    completions: [failure, completedCi],
+    jobReads: [failure, ciJobs],
   });
   await f.run([...ciOptions, "--event", "push"]);
   assert.equal(f.warnings.length, 3);
@@ -183,7 +154,7 @@ test("sync-ci bounds consecutive read failures and resets the count on a success
   await assert.rejects(failing.run(options), /HTTP 503 from the last read/);
   assert.equal(failing.now(), 5000);
   const recovered = fixture(t, {
-    polls: [...failures, [], ...failures, [completed]],
+    polls: [...failures, [], ...failures, [completedCi]],
   });
   await recovered.run(options);
   assert.equal(recovered.warnings.length, 10);
@@ -299,6 +270,11 @@ test("sync-release refuses a mismatched tree or incomplete build matrix", async 
         polls: [[{ ...completed, run_attempt: 2 }]],
       },
       error: /re-run/,
+    },
+    {
+      name: "run of another workflow",
+      scenario: { jobs: releaseJobs, polls: [[completedCi]] },
+      error: Error,
     },
   ];
   for (const { name, scenario, error } of variants)

@@ -36,6 +36,7 @@ export const completed = {
   html_url: `https://github.com/${repo}/actions/runs/42`,
   path: buildPath,
 };
+export const completedCi = { ...completed, path: ".github/workflows/ci.yml" };
 
 export const zipDigest = (zip: Buffer | undefined) =>
   `sha256:${createHash("sha256")
@@ -47,6 +48,8 @@ export const successfulJob = (name: string) => ({
   status: "completed",
   conclusion: "success",
 });
+
+export const ciJobs = ["check", "macos-e2e-summary"].map(successfulJob);
 
 export const releaseJobs = RELEASE_TARGETS.map((target) =>
   successfulJob(`build (${target})`),
@@ -94,6 +97,65 @@ export interface Scenario {
   /** Replaces the ZIP served for the first artifact. */
   zip?: Buffer;
 }
+
+/** The last thing that `sync-ci` reads about a public run before it gives its verdict. */
+type Read = "runs" | "run" | "jobs";
+
+interface Refusal {
+  scenario: Scenario;
+  lastRead: Read;
+}
+
+function withoutSuccess({ name }: Job): [string, Refusal][] {
+  const others = ciJobs.filter((job) => job.name !== name);
+
+  const refusal = (jobs: Job[]): Refusal => ({
+    scenario: { jobs },
+    lastRead: "jobs",
+  });
+
+  return [
+    [`missing ${name}`, refusal(others)],
+    ...["skipped", "failure", "cancelled"].map(
+      (conclusion): [string, Refusal] => [
+        `${conclusion} ${name}`,
+        refusal([...others, { ...successfulJob(name), conclusion }]),
+      ],
+    ),
+  ];
+}
+
+const running = { ...completedCi, status: "in_progress" };
+
+/** Public `ci.yml` runs that `sync-ci` must refuse when it polls for two seconds. */
+export const refusedCiRuns: Record<string, Refusal> = {
+  ...Object.fromEntries(ciJobs.flatMap(withoutSuccess)),
+  "failed workflow": {
+    scenario: { polls: [[{ ...completedCi, conclusion: "failure" }]] },
+    lastRead: "jobs",
+  },
+  "startup timeout": { scenario: { polls: [[], [], []] }, lastRead: "runs" },
+  "completion timeout": {
+    scenario: { polls: [[running]], run: running },
+    lastRead: "run",
+  },
+  "run of another workflow": {
+    scenario: { polls: [[completed]] },
+    lastRead: "runs",
+  },
+  "run without a workflow path": {
+    scenario: { polls: [[{ ...completedCi, path: undefined }]] },
+    lastRead: "runs",
+  },
+  "completed run of another workflow": {
+    scenario: { polls: [[running]], run: { path: buildPath } },
+    lastRead: "run",
+  },
+  "completed run without a workflow path": {
+    scenario: { polls: [[running]], run: { path: undefined } },
+    lastRead: "run",
+  },
+};
 
 function gitArgs({ args }: Command): string[] {
   let first = 0;
@@ -182,20 +244,23 @@ function serveZip(path: string, stdoutFile: string, { zip }: Scenario) {
 }
 
 function fakeApi(scenario: Scenario) {
-  const polls = (scenario.polls ?? [[completed]])[Symbol.iterator]();
+  const polls = scenario.polls?.[Symbol.iterator]();
   const completions = (scenario.completions ?? [])[Symbol.iterator]();
   const jobReads = (scenario.jobReads ?? [])[Symbol.iterator]();
 
   return (path: string) => {
     assert.ok(path.startsWith(`repos/${repo}/`));
     const endpoint = path.slice(`repos/${repo}/`.length);
-    if (endpoint.startsWith("actions/workflows/"))
-      return response(polls.next().value ?? [], "workflow_runs");
+    if (endpoint.startsWith("actions/workflows/")) {
+      const isCi = endpoint.startsWith("actions/workflows/ci.yml/");
+      const runs = polls
+        ? polls.next().value
+        : [isCi ? completedCi : completed];
+
+      return response(runs ?? [], "workflow_runs");
+    }
     if (/^actions\/runs\/42\/attempts\/\d+\/jobs\?per_page=100$/.test(endpoint))
-      return response(
-        jobReads.next().value ?? scenario.jobs ?? [successfulJob("check")],
-        "jobs",
-      );
+      return response(jobReads.next().value ?? scenario.jobs ?? ciJobs, "jobs");
     const metadata = buildMetadata(scenario)[endpoint];
     if (metadata) return response(metadata);
     assert.equal(endpoint, `actions/runs/${completed.id}`);
@@ -281,3 +346,11 @@ export const byGh = (calls: Command[], verb: string) =>
   calls
     .filter(({ file, args }) => file === "gh" && args[0] === verb)
     .map(({ args }) => args);
+
+export function lastRead(calls: Command[]): Read | undefined {
+  const endpoint = byGh(calls, "api").at(-1)?.[1];
+  if (endpoint === undefined) return undefined;
+  if (endpoint.includes("/actions/workflows/")) return "runs";
+
+  return endpoint.includes("/jobs?") ? "jobs" : "run";
+}

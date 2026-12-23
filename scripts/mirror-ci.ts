@@ -186,7 +186,7 @@ async function syncCi(
   await verifyMirrorRun(
     mirror,
     { workflow: "ci.yml", ...synced },
-    { ...wait, ref: "main", jobs: ["check"] },
+    { ...wait, ref: "main", jobs: ["check", "macos-e2e-summary"] },
   );
 }
 

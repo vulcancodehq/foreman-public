@@ -1854,8 +1854,11 @@ test("main CI gates release and passes only the mirror credential to native publ
     "workflow",
     "rust",
     "rust-linux",
+    "formal",
+    "macos-e2e",
+    "macos-e2e-summary",
   ];
-  assert.deepEqual(needs.items.map(String), [...gates, "formal"]);
+  assert.deepEqual(needs.items.map(String), gates);
   assert.partialDeepStrictEqual(ci.toJS(), {
     jobs: {
       release: {

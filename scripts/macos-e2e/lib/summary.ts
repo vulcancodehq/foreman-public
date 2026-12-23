@@ -20,17 +20,22 @@ export interface NestedResult {
   failed_count: number;
 }
 
-export type RunFailure =
-  | "scenario-run"
-  | "interrupted"
-  | "quiesce"
-  | "final-egress-check"
-  | "teardown";
+export const RUN_FAILURES = [
+  "scenario-run",
+  "interrupted",
+  "quiesce",
+  "final-egress-check",
+  "teardown",
+] as const;
+
+export type RunFailure = (typeof RUN_FAILURES)[number];
 
 /** Scenario that reports its delegated-acceptance assertions apart from the others. */
 export const DELEGATED_SCENARIO = "loopback-visual-qa-and-delegated";
 
-export type SuiteName = "stock" | "loopback" | "all";
+export const SUITE_NAMES = ["stock", "loopback", "all"] as const;
+
+export type SuiteName = (typeof SUITE_NAMES)[number];
 
 export interface RunSummary {
   format: 1;

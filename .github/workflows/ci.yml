@@ -10,6 +10,11 @@ on:
         type: boolean
         required: false
         default: false
+      allow_fallback_release:
+        description: Allow release publication from private local_fallback without public macOS Layer 3A
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -154,7 +159,6 @@ jobs:
     if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && needs.changes.result == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-15
     timeout-minutes: 40
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -175,8 +179,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
         with:
           toolchain: 1.100.1
-      # GitHub cancels a job that reaches its own limit, and continue-on-error
-      # does not cover a cancelled job. These steps must time out first.
       - name: Prepare offline macOS E2E artifacts
         timeout-minutes: 22
         run: node scripts/macos-e2e/run.ts prepare --suite all --artifacts "$RUNNER_TEMP/foreman-e2e-artifacts"
@@ -195,8 +197,36 @@ jobs:
         with:
           name: macos-e2e-summary-shard-1
           path: ${{ runner.temp }}/foreman-e2e-summary.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 1
+
+  macos-e2e-summary:
+    needs: [changes, repo-checks, macos-e2e]
+    if: ${{ always() && github.repository == 'vulcancodehq/foreman-public' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Require every upstream job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'all(.["changes", "repo-checks", "macos-e2e"]; .result == "success")' <<<"$NEEDS"
+      # With exactly one match, download-artifact extracts into `path` itself
+      # and creates no directory named after the artifact.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-e2e-summary-shard-*
+          path: ${{ runner.temp }}/macos-e2e-summaries/macos-e2e-summary-shard-1
+          merge-multiple: false
+      - run: node scripts/macos-e2e/verify-summary.ts --shards 1 --dir "$RUNNER_TEMP/macos-e2e-summaries"
 
   # Linux Rust coverage bypasses CI_MACOS_RUNS_ON, runs after repo-checks
   # when Rust paths changed, and gates main health through `check`.
@@ -260,23 +290,42 @@ jobs:
 
   # Main health (.github/foreman.yml) and release read this single context.
   check:
-    needs: [mirror-ci, changes, repo-checks, workflow, rust, rust-linux, formal]
+    needs:
+      - mirror-ci
+      - changes
+      - repo-checks
+      - workflow
+      - rust
+      - rust-linux
+      - formal
+      - macos-e2e
+      - macos-e2e-summary
     if: ${{ always() }}
     runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 2
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          jq -e 'all(.[]; .result == "success" or .result == "skipped") and
-            (.["mirror-ci"].result == "success" or .["repo-checks"].result == "success")' <<<"$NEEDS"
+          jq -e --arg repo "$REPOSITORY" '
+            def results($jobs; $result): all(.[$jobs[]]; .result == $result);
+            all(.[]; .result == "success" or .result == "skipped") and
+            if $repo == "vulcancodehq/foreman-public" then
+              results(["changes", "repo-checks", "macos-e2e", "macos-e2e-summary"]; "success") and
+              results(["mirror-ci"]; "skipped")
+            else
+              results(["macos-e2e", "macos-e2e-summary"]; "skipped") and
+              ((results(["mirror-ci"]; "success") and results(["changes", "repo-checks"]; "skipped")) or
+                (results(["mirror-ci"]; "skipped") and results(["changes", "repo-checks"]; "success")))
+            end' <<<"$NEEDS"
 
   release:
-    needs: check
+    needs: [check, mirror-ci]
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     # Explicit: a skipped suite upstream of check would otherwise skip release.
-    if: ${{ !cancelled() && needs.check.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && (needs.mirror-ci.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.allow_fallback_release == true)) && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10

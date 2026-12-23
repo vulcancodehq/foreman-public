@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -22,7 +22,8 @@ import {
   writeSha256Sums,
 } from "../scripts/packaging/native-release.ts";
 import { readTargetChecksums } from "../scripts/packaging/homebrew.ts";
-import { assertOnlyShadowJob } from "./support/macos-e2e-job.ts";
+import { assertCompletePaths, assertReleaseHold } from "./support/ci-gates.ts";
+import { assertGatingJobs } from "./support/macos-e2e-job.ts";
 import {
   assertRefusesOtherBuilds,
   verifyBuildWorkflow,
@@ -299,7 +300,14 @@ test("private native publication accepts artifacts from exactly one build path",
 test("main CI uses hosted public runners and an opt-in private fallback", () => {
   const ci = parseDocument(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
   assert.partialDeepStrictEqual(ci.toJS(), {
-    on: { workflow_dispatch: { inputs: { local_fallback: fallbackInput } } },
+    on: {
+      workflow_dispatch: {
+        inputs: {
+          local_fallback: fallbackInput,
+          allow_fallback_release: fallbackInput,
+        },
+      },
+    },
     jobs: {
       "mirror-ci": {
         if: "${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}",
@@ -342,11 +350,13 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
   }
 });
 
-test("the macOS E2E job is isolated on the public mirror and gates nothing", () => {
-  const [ci = "", build = ""] = ["ci.yml", "build-binaries.yml"].map((name) =>
-    readFileSync(join(WORKFLOWS, name), "utf8"),
-  );
-  assertOnlyShadowJob(ci, build);
+test("the macOS E2E jobs are isolated on the public mirror and gate main", () => {
+  const [ci = "", build = "", release = ""] = [
+    "ci.yml",
+    "build-binaries.yml",
+    "release-binaries.yml",
+  ].map((name) => readFileSync(join(WORKFLOWS, name), "utf8"));
+  assertGatingJobs(ci, { build, release });
 });
 
 test("publication verifies every archive before uploading it", () => {
@@ -381,36 +391,10 @@ test("main CI checks every target's notices when packaging changes", () => {
     assert.equal(new RegExp(rust).test(path), selected, path);
 });
 
-test("the main CI check requires one successful validation path", () => {
-  const ci = parseDocument(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
-  const check = ci.getIn(["jobs", "check", "steps", 0, "run"]);
-  assert.ok(typeof check === "string");
-  const expression = /jq -e '([^']+)'/.exec(check)?.[1];
-  assert.ok(expression);
-  const jobs = ci.getIn(["jobs", "check", "needs"]);
-  assert.ok(isSeq(jobs));
-  const skipped = Object.fromEntries(
-    jobs.items.map((job) => [String(job), "skipped"]),
-  );
-  const cases = [
-    [{ "mirror-ci": "success" }, 0],
-    [{ changes: "success", "repo-checks": "success", rust: "success" }, 0],
-    [{}, 1],
-    [{ "mirror-ci": "failure", "repo-checks": "success" }, 1],
-    [{ "mirror-ci": "success", formal: "cancelled" }, 1],
-  ] as const;
-  for (const [results, status] of cases) {
-    const needs = Object.fromEntries(
-      Object.entries({ ...skipped, ...results }).map(([job, result]) => [
-        job,
-        { result },
-      ]),
-    );
-    const jq: SpawnSyncReturns<string> = spawnSync("jq", ["-e", expression], {
-      input: JSON.stringify(needs),
-      encoding: "utf8",
-    });
-    assert.ifError(jq.error);
-    assert.equal(jq.status, status, jq.stderr);
-  }
+test("the main CI gates pass only for one complete validation path", () => {
+  assertCompletePaths(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
+});
+
+test("main CI holds a release that no public run validated until it is authorized", () => {
+  assertReleaseHold(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
 });

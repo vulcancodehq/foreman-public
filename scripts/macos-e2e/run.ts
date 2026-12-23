@@ -21,6 +21,7 @@ import {
 } from "./lib/failure.ts";
 import { assertDisposableMacOSRunner, currentHost } from "./lib/host-guard.ts";
 import { openHost, type Host } from "./lib/host.ts";
+import { planScenarios, suiteOf, type ScenarioId } from "./lib/plan.ts";
 import { openArtifacts } from "./lib/prepared.ts";
 import { prepareArtifacts } from "./lib/prepare.ts";
 import { assertPristineHost } from "./lib/pristine.ts";
@@ -34,7 +35,6 @@ import {
   type Check,
   type NestedResult,
   type RunSummary,
-  type SuiteName,
 } from "./lib/summary.ts";
 import { supervise } from "./lib/supervise.ts";
 import { lifecycleAndArm } from "./scenarios/loopback-lifecycle-and-arm.ts";
@@ -51,65 +51,14 @@ type Scenario = (
   nested: NestedResult,
 ) => Promise<void>;
 
-/**
- * In run order. The upgrade scenario needs a host that no other scenario has provisioned, and the
- * loopback scenarios replace two services of the stock ones.
- */
-const SUITES = {
-  stock: new Map<string, Scenario>([
-    ["stock-provision-and-upgrade", provisionAndUpgrade],
-    ["stock-negative-security-isolation", negativeSecurityIsolation],
-    ["stock-apfs-git-process-lifecycle", processLifecycle],
-  ]),
-  loopback: new Map<string, Scenario>([
-    ["loopback-lifecycle-and-arm", onStage(lifecycleAndArm)],
-    ["loopback-races-conflicts-and-catchup", onStage(racesConflictsAndCatchup)],
-    [DELEGATED_SCENARIO, onStage(visualQaAndDelegated)],
-  ]),
-} as const;
-
-const SCENARIOS: ReadonlyMap<string, Scenario> = new Map([
-  ...SUITES.stock,
-  ...SUITES.loopback,
-]);
-
-function parseSuite(value: string | undefined): SuiteName | undefined {
-  if (value === undefined) return undefined;
-  const suite = (["stock", "loopback", "all"] as const).find(
-    (name) => name === value,
-  );
-  if (!suite) throw new PublicFailure("An unknown suite is requested");
-
-  return suite;
-}
-
-/** Scenario IDs may come from either suite, unless `--suite` names one as well. */
-export function planScenarios(
-  requested: readonly string[],
-  suiteFlag?: string,
-): string[] {
-  const suite =
-    parseSuite(suiteFlag) ?? (requested.length === 0 ? "stock" : "all");
-  const available = [...(suite === "all" ? SCENARIOS : SUITES[suite]).keys()];
-  if (requested.some((id) => !available.includes(id)))
-    throw new PublicFailure("An unknown scenario is requested");
-  if (new Set(requested).size !== requested.length)
-    throw new PublicFailure("A scenario is requested more than once");
-
-  return available.filter(
-    (id) => requested.length === 0 || requested.includes(id),
-  );
-}
-
-/** Names the suite that a plan needs, which also decides what `prepare` builds. */
-export function suiteOf(planned: readonly string[]): SuiteName {
-  const [stock, loopback] = [SUITES.stock, SUITES.loopback].map((suite) =>
-    planned.some((id) => suite.has(id)),
-  );
-  if (stock && loopback) return "all";
-
-  return loopback ? "loopback" : "stock";
-}
+const SCENARIOS: Readonly<Record<ScenarioId, Scenario>> = {
+  "stock-provision-and-upgrade": provisionAndUpgrade,
+  "stock-negative-security-isolation": negativeSecurityIsolation,
+  "stock-apfs-git-process-lifecycle": processLifecycle,
+  "loopback-lifecycle-and-arm": onStage(lifecycleAndArm),
+  "loopback-races-conflicts-and-catchup": onStage(racesConflictsAndCatchup),
+  [DELEGATED_SCENARIO]: onStage(visualQaAndDelegated),
+};
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 let interrupted = false;
@@ -120,19 +69,17 @@ const report = (message: string) => {
 
 async function runScenarios(
   host: Host,
-  planned: readonly string[],
+  planned: readonly ScenarioId[],
   summary: RunSummary,
 ): Promise<void> {
   for (const id of planned) {
-    const scenario = SCENARIOS.get(id);
-    if (!scenario) throw new PublicFailure("An unknown scenario is planned");
     report(`running ${id}`);
     const nested = emptyNestedResult();
     if (id === DELEGATED_SCENARIO) summary.delegated_acceptance = nested;
     const result = await recordScenario(
       id,
       async (check) => {
-        await scenario(host, check, nested);
+        await SCENARIOS[id](host, check, nested);
         await host.fence.assertQuiet(`during ${id}`);
         check("offline: PF blocked no unexpected packet", true);
       },
@@ -153,7 +100,7 @@ async function quiesce(host: Host): Promise<void> {
 
 async function runOffline(
   options: { artifacts: string; home: string; summary: string },
-  planned: readonly string[],
+  planned: readonly ScenarioId[],
 ): Promise<string[]> {
   await assertPristineHost();
   const artifacts = openArtifacts(options.artifacts);

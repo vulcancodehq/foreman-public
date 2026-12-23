@@ -11,10 +11,11 @@ import {
 } from "../../scripts/mirror-ci-lib.ts";
 import { runMirrorCi } from "../../scripts/mirror-ci.ts";
 import {
+  ciJobs,
   completed,
   releaseJobs,
   repo,
-  successfulJob,
+  type successfulJob,
   tag,
   tagRef,
   token,
@@ -98,14 +99,22 @@ function fakeGitHub(jobs: ReturnType<typeof successfulJob>[]) {
       `repos/${repo}/actions/runs/${completed.id}/attempts/1/jobs?per_page=100`
     )
       return { status: 0, stdout: JSON.stringify({ jobs }) };
-    assert.ok(path.startsWith(`repos/${repo}/actions/workflows/`));
+    const workflow = /\/actions\/workflows\/([\w.-]+)\/runs\?/.exec(path)?.[1];
+    assert.ok(workflow, path);
     const query = new URL(path, "https://api.github.com/").searchParams;
     const event = query.get("event");
     const head_sha = query.get("head_sha");
     const workflow_runs =
       event === "workflow_dispatch" && dispatches === 0
         ? []
-        : [{ ...completed, event, head_sha }];
+        : [
+            {
+              ...completed,
+              event,
+              head_sha,
+              path: `.github/workflows/${workflow}`,
+            },
+          ];
 
     return { status: 0, stdout: JSON.stringify({ workflow_runs }) };
   };
@@ -154,17 +163,16 @@ async function syncLocalMirror(
 export async function verifyLocalMirror(t: TestContext) {
   const fixture = localRepos(t);
   const { bare, source, git, commit } = fixture;
-  const checks = [successfulJob("check")];
   const syncCi = ["sync-ci", "--event=push"];
   commit("checked tree");
-  assert.equal(await syncLocalMirror(fixture, syncCi, checks), 0);
+  assert.equal(await syncLocalMirror(fixture, syncCi, ciJobs), 0);
   const publicMain = git(bare, "rev-parse", main);
   assert.notEqual(publicMain, git(source, "rev-parse", main));
   assert.equal(
     git(bare, "rev-parse", `${main}^{tree}`),
     git(source, "rev-parse", `${main}^{tree}`),
   );
-  assert.equal(await syncLocalMirror(fixture, syncCi, checks), 1);
+  assert.equal(await syncLocalMirror(fixture, syncCi, ciJobs), 1);
   assert.equal(git(bare, "rev-parse", main), publicMain);
   commit("release tree");
   git(source, "tag", tag);

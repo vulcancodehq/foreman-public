@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { jsonRecord } from "../scripts/distribution/json.ts";
 import { scriptedReview } from "../scripts/macos-e2e/drivers/scripted-reviewer.ts";
 import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
+import { planScenarios, suiteOf } from "../scripts/macos-e2e/lib/plan.ts";
 import {
   openArtifacts,
   sealArtifacts,
@@ -31,7 +32,6 @@ import {
   missingDeliveries,
   type Delivery,
 } from "../scripts/macos-e2e/loopback/webhooks.ts";
-import { planScenarios, suiteOf } from "../scripts/macos-e2e/run.ts";
 import {
   GithubHarness,
   bareRepository,

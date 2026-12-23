@@ -34,6 +34,8 @@ pub(crate) enum WakeKey {
     VisualQaPass { repo: String, pr: u64 },
     /// Retries a failed assessment of the same head, base and policy.
     VisualQaAttempt { repo: String, pr: u64 },
+    /// Looks up or assesses one default-branch commit again, whatever the branch's head is by then.
+    DefaultQa { repo: String, sha: String },
     /// Projects a repository's alerts and readiness again.
     Watch { repo: String },
 }
@@ -42,7 +44,7 @@ impl WakeKey {
     pub(crate) const fn is_visual_qa(&self) -> bool {
         matches!(
             self,
-            Self::VisualQaPass { .. } | Self::VisualQaAttempt { .. }
+            Self::VisualQaPass { .. } | Self::VisualQaAttempt { .. } | Self::DefaultQa { .. }
         )
     }
 }
@@ -52,6 +54,7 @@ impl fmt::Display for WakeKey {
         match self {
             Self::VisualQaPass { repo, pr } => write!(f, "visual_qa_pass:{repo}#{pr}"),
             Self::VisualQaAttempt { repo, pr } => write!(f, "visual_qa_attempt:{repo}#{pr}"),
+            Self::DefaultQa { repo, sha } => write!(f, "default_qa:{repo}@{sha}"),
             Self::Watch { repo } => write!(f, "watch:{repo}"),
         }
     }

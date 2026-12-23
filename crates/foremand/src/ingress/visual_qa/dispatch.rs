@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use foreman_ipc::{Clock, IpcError, UnixRpcPool};
-use foreman_protocol::{ERR_CONCURRENCY_LIMIT, ERR_INVALID_PARAMS, ERR_SHUTTING_DOWN};
+use foreman_protocol::{
+    ERR_CONCURRENCY_LIMIT, ERR_INVALID_PARAMS, ERR_RATE_LIMITED, ERR_SHUTTING_DOWN,
+};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -14,9 +16,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::evidence::{EvidenceCache, Screens};
-use super::{PullRevision, attempt_key, qa_gate_pool};
-use crate::core::Wakes;
-use crate::core::wakes::{RetryBackoff, Wake, WakeCause};
+use super::{PullRevision, attempt_key, qa_error, qa_gate_pool};
+use crate::core::wakes::{RetryBackoff, Wake, WakeCause, WakeKey};
+use crate::core::{Wakes, quota_reset};
 use crate::error::{ForemandError, ForemandResult};
 use crate::ingress::SyncContext;
 use crate::ingress::diagnostic::handoff_mirror;
@@ -26,15 +28,15 @@ const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const RECENT_ASSESSMENTS: usize = 256;
 const MAX_ATTEMPTS: u8 = 6;
-const DEFAULT_LOOKUP_RETRY_SECS: i64 = 60;
+const MAX_DEFAULT_LOOKUPS: u8 = 3;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Target {
+pub(in crate::ingress) enum Target {
     Pull(u64),
     DefaultBranch(String),
 }
 
-type JobKey = (String, Target);
+pub(in crate::ingress) type JobKey = (String, Target);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Fingerprint {
@@ -83,10 +85,64 @@ enum Outcome {
     },
 }
 
+/// What a default-branch commit still owes before it is assessed.
 #[derive(Clone, Copy)]
-pub(super) enum DefaultLookup {
-    Complete,
-    Missing,
+enum DefaultProgress {
+    /// Only GitHub's answer that no pull request is behind the commit counts as a miss. `quota`
+    /// marks a retry that waits for GitHub's quota to reset.
+    Searching {
+        misses: u8,
+        retry: RetryBackoff,
+        quota: bool,
+    },
+    /// The pull request is known, but a later read has not succeeded yet.
+    Found {
+        retry: RetryBackoff,
+    },
+    NoPull,
+    Settled,
+}
+
+impl DefaultProgress {
+    fn retry(self) -> Option<RetryBackoff> {
+        match self {
+            Self::Searching { retry, .. } | Self::Found { retry } => Some(retry),
+            Self::NoPull | Self::Settled => None,
+        }
+    }
+
+    /// Forgets the misses and any wait except the one for a quota reset.
+    fn restarted(self) -> Option<Self> {
+        match self {
+            Self::Searching {
+                retry, quota: true, ..
+            } => Some(Self::Searching {
+                misses: 0,
+                retry,
+                quota: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn availability(self, now: i64) -> Availability {
+        match self {
+            Self::Settled => Availability::Completed,
+            Self::NoPull => Availability::Exhausted,
+            Self::Searching { retry, .. } | Self::Found { retry } if now < retry.at => {
+                Availability::Deferred(retry.at)
+            }
+            Self::Searching { .. } | Self::Found { .. } => Availability::Ready,
+        }
+    }
+}
+
+/// How a pass over a default-branch commit ended.
+pub(super) enum DefaultPass {
+    NoPull,
+    Settled,
+    /// An assessment runs, or waits for this deadline.
+    Assessing(Option<i64>),
 }
 
 #[derive(Default)]
@@ -94,7 +150,7 @@ struct State {
     active: HashMap<JobKey, Job>,
     outcomes: VecDeque<(JobKey, Fingerprint, Outcome)>,
     launched: VecDeque<String>,
-    default_lookups: VecDeque<(JobKey, Option<i64>)>,
+    default_passes: VecDeque<(JobKey, DefaultProgress)>,
     stopped: bool,
 }
 
@@ -157,33 +213,94 @@ impl AssessmentJobs {
         }
     }
 
-    pub(super) fn observed_default(&self, repo: &str, sha: &str, retry_missing: bool) -> bool {
+    /// Whether a pass over this default-branch commit may start now. A merge restarts a search that
+    /// has not found the pull request, but not before a quota reset.
+    pub(super) fn default_availability(&self, repo: &str, sha: &str, merged: bool) -> Availability {
         let key = default_key(repo, sha);
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.clock.now_unix();
-        state.active.contains_key(&key)
-            || state
-                .outcomes
-                .iter()
-                .any(|(known, _, outcome)| *known == key && !outcome.availability(now).can_start())
-            || state.default_lookups.iter().any(|(known, retry_at)| {
-                *known == key && retry_at.is_none_or(|retry| !retry_missing && now < retry)
-            })
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.contains_key(&key) {
+            return Availability::Active;
+        }
+        let mut progress = state.default_progress(&key);
+        if merged
+            && let Some(DefaultProgress::Searching { .. } | DefaultProgress::NoPull) = progress
+        {
+            state.default_passes.retain(|(known, _)| *known != key);
+            progress = progress.and_then(DefaultProgress::restarted);
+            if let Some(waiting) = progress {
+                state.record_progress(key.clone(), waiting);
+            }
+        }
+        let assessed = state.outcomes.iter().find(|(known, _, _)| *known == key);
+        match progress.map_or(Availability::Ready, |progress| progress.availability(now)) {
+            Availability::Ready => assessed.map_or(Availability::Ready, |(_, _, outcome)| {
+                outcome.availability(now)
+            }),
+            held => held,
+        }
     }
 
-    pub(super) fn remember_default(&self, repo: &str, sha: &str, lookup: DefaultLookup) {
+    pub(super) fn default_pull_found(&self, repo: &str, sha: &str) {
         let key = default_key(repo, sha);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let retry_at = match lookup {
-            DefaultLookup::Complete => None,
-            DefaultLookup::Missing => Some(
-                self.clock
-                    .now_unix()
-                    .saturating_add(DEFAULT_LOOKUP_RETRY_SECS),
-            ),
+        let known = state.default_progress(&key);
+        let retry = known.and_then(DefaultProgress::retry).unwrap_or_default();
+        state.record_progress(key, DefaultProgress::Found { retry });
+    }
+
+    /// Records how a pass ended and returns when the next one is due, if one is still owed.
+    pub(super) fn end_default_pass(
+        &self,
+        repo: &str,
+        sha: &str,
+        ended: ForemandResult<DefaultPass>,
+    ) -> Option<i64> {
+        let key = default_key(repo, sha);
+        let now = self.clock.now_unix();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let known = state.default_progress(&key);
+        let misses = match known {
+            Some(DefaultProgress::Searching { misses, .. }) => misses,
+            _ => 0,
         };
-        state.default_lookups.retain(|(known, _)| *known != key);
-        remember(&mut state.default_lookups, (key, retry_at));
+        let progress = match ended {
+            Ok(DefaultPass::Assessing(next)) => {
+                state.default_passes.retain(|(known, _)| *known != key);
+                return next;
+            }
+            Ok(DefaultPass::Settled) => DefaultProgress::Settled,
+            Ok(DefaultPass::NoPull) if misses + 1 >= MAX_DEFAULT_LOOKUPS => DefaultProgress::NoPull,
+            Ok(DefaultPass::NoPull) => {
+                let misses = misses + 1;
+                let retry = RetryBackoff::first_at(now.saturating_add(backoff_secs(misses)));
+                DefaultProgress::Searching {
+                    misses,
+                    retry,
+                    quota: false,
+                }
+            }
+            Err(error) => {
+                let mut retry = known.and_then(DefaultProgress::retry).unwrap_or_default();
+                retry.defer(now);
+                let reset = quota_reset(&error).filter(|reset| *reset > now);
+                retry.at = reset.unwrap_or(retry.at);
+                match known {
+                    Some(DefaultProgress::Found { .. }) => DefaultProgress::Found { retry },
+                    _ => DefaultProgress::Searching {
+                        misses,
+                        retry,
+                        quota: reset.is_some(),
+                    },
+                }
+            }
+        };
+        let next = progress.retry().map(|retry| retry.at);
+        if next.is_none() {
+            state.outcomes.retain(|(known, _, _)| *known != key);
+        }
+        state.record_progress(key, progress);
+        next
     }
 
     /// Starts the assessment, or returns the deadline that still holds it back.
@@ -208,13 +325,13 @@ impl AssessmentJobs {
         pool: &UnixRpcPool,
         repo: &str,
         assessment: Assessment<'_>,
-    ) {
+    ) -> Option<i64> {
         self.enqueue(
             ctx,
             pool,
             default_key(repo, assessment.revision.head),
             assessment,
-        );
+        )
     }
 
     fn enqueue(
@@ -327,12 +444,9 @@ impl AssessmentJobs {
         let head = &fingerprint.head;
         let (outcome, cause) = match result {
             Ok(_) => (Outcome::Completed, None),
-            Err(error) if uncharged(&key.1, &error) => {
-                if matches!(key.1, Target::DefaultBranch(_)) {
-                    return;
-                }
+            Err(error) if uncharged(&error) => {
                 info!(repo = %key.0, %head, %error, "Visual QA assessment not accepted");
-                let refused = Outcome::refusal(previous, now);
+                let refused = Outcome::refusal(previous, now, &error);
                 (refused, Some(WakeCause::AssessmentRefused))
             }
             Err(error) => {
@@ -342,11 +456,12 @@ impl AssessmentJobs {
         };
         state.record_outcome(key.clone(), fingerprint, outcome);
         drop(state);
-        if let (repo, Target::Pull(pr)) = &key
-            && let (Some(at), Some(cause)) = (outcome.retry_at(), cause)
-        {
-            self.wakes
-                .raise(&attempt_key(repo, *pr), Wake { at, cause });
+        if let (Some(at), Some(cause)) = (outcome.retry_at(), cause) {
+            let key = match key {
+                (repo, Target::Pull(pr)) => attempt_key(&repo, pr),
+                (repo, Target::DefaultBranch(sha)) => WakeKey::DefaultQa { repo, sha },
+            };
+            self.wakes.raise(&key, Wake { at, cause });
         }
     }
 
@@ -489,19 +604,22 @@ impl State {
         self.outcomes
             .retain(|(job, revision, _)| *job != key || *revision != fingerprint);
         self.outcomes.push_back((key, fingerprint, outcome));
-        let history = |job: &JobKey, outcome: &Outcome| {
-            matches!(job.1, Target::DefaultBranch(_)) || matches!(outcome, Outcome::Superseded)
-        };
-        let mut excess = self
-            .outcomes
-            .iter()
-            .filter(|(job, _, outcome)| history(job, outcome))
-            .count()
-            .saturating_sub(RECENT_ASSESSMENTS);
-        self.outcomes.retain(|(job, _, outcome)| {
-            let evict = excess > 0 && history(job, outcome);
-            excess -= usize::from(evict);
-            !evict
+        evict_settled(&mut self.outcomes, |(job, _, outcome)| match outcome {
+            Outcome::Superseded => true,
+            _ => matches!(job.1, Target::DefaultBranch(_)) && outcome.retry_at().is_none(),
+        });
+    }
+
+    fn default_progress(&self, key: &JobKey) -> Option<DefaultProgress> {
+        let known = self.default_passes.iter().find(|(known, _)| known == key);
+        known.map(|(_, progress)| *progress)
+    }
+
+    fn record_progress(&mut self, key: JobKey, progress: DefaultProgress) {
+        self.default_passes.retain(|(known, _)| *known != key);
+        self.default_passes.push_back((key, progress));
+        evict_settled(&mut self.default_passes, |(_, progress)| {
+            progress.retry().is_none()
         });
     }
 
@@ -546,16 +664,22 @@ impl Outcome {
         }
     }
 
-    fn refusal(previous: Option<Self>, now: i64) -> Self {
+    /// Retries when GitHub's quota resets if the error says when, or on the refusal backoff.
+    fn refusal(previous: Option<Self>, now: i64, error: &IpcError) -> Self {
         let (attempts, mut refusals) = match previous {
             Some(Self::Failed {
                 attempts, refusals, ..
             }) => (attempts, refusals),
             _ => (0, RetryBackoff::default()),
         };
+        let backoff = refusals.defer(now);
+        let reset = match error {
+            IpcError::Remote { retry_at, .. } => retry_at.filter(|reset| *reset > now),
+            _ => None,
+        };
         Self::Failed {
             attempts,
-            retry_at: refusals.defer(now),
+            retry_at: reset.unwrap_or(backoff),
             refusals,
         }
     }
@@ -610,15 +734,13 @@ fn backoff_secs(attempts: u8) -> i64 {
     (1_i64 << (attempts - 1)).min(30) * 60
 }
 
-fn uncharged(target: &Target, error: &IpcError) -> bool {
-    let pull = matches!(target, Target::Pull(_));
+fn uncharged(error: &IpcError) -> bool {
     match error {
-        IpcError::Connect { .. } => pull,
-        IpcError::Remote { code, .. } => match code.as_str() {
-            ERR_CONCURRENCY_LIMIT | "cancelled" => true,
-            ERR_SHUTTING_DOWN => pull,
-            _ => false,
-        },
+        IpcError::Connect { .. } => true,
+        IpcError::Remote { code, .. } => matches!(
+            code.as_str(),
+            ERR_CONCURRENCY_LIMIT | ERR_RATE_LIMITED | ERR_SHUTTING_DOWN | "cancelled"
+        ),
         _ => false,
     }
 }
@@ -630,6 +752,17 @@ fn remember<T>(history: &mut VecDeque<T>, item: T) {
     history.push_back(item);
 }
 
+/// Drops the oldest settled entries above the limit. An entry that still owes a retry is kept.
+fn evict_settled<T>(entries: &mut VecDeque<T>, settled: impl Fn(&T) -> bool) {
+    let known = entries.iter().filter(|entry| settled(entry)).count();
+    let mut excess = known.saturating_sub(RECENT_ASSESSMENTS);
+    entries.retain(|entry| {
+        let evict = excess > 0 && settled(entry);
+        excess -= usize::from(evict);
+        !evict
+    });
+}
+
 async fn cancel(pool: &UnixRpcPool, id: &str, reason: &str) -> ForemandResult<()> {
     pool.call_with_timeout(
         "qa.cancel",
@@ -637,7 +770,7 @@ async fn cancel(pool: &UnixRpcPool, id: &str, reason: &str) -> ForemandResult<()
         CANCEL_TIMEOUT,
     )
     .await
-    .map_err(|error| ForemandError::Plan(error.to_string()))?;
+    .map_err(qa_error)?;
     Ok(())
 }
 
@@ -693,6 +826,10 @@ mod tests {
 
     fn remote(code: &str) -> IpcError {
         IpcError::from_rpc_error(RpcError::new(code, "test"))
+    }
+
+    fn quota_resets_at(at: i64) -> IpcError {
+        IpcError::from_rpc_error(RpcError::with_retry_at(ERR_RATE_LIMITED, "test", at))
     }
 
     fn assessment() -> Assessment<'static> {
@@ -831,7 +968,8 @@ mod tests {
         spawn_pull(&jobs, &pool);
         spawn_default(&jobs, &pool, assessment());
         assert!(wakes(&jobs).is_empty());
-        assert!(!jobs.observed_default("acme/app", revision.head, false));
+        let default = jobs.default_availability("acme/app", revision.head, false);
+        assert_eq!(default, Availability::Ready);
         assert_eq!(
             jobs.availability("acme/app", revision, policy),
             Availability::Ready
@@ -893,45 +1031,135 @@ mod tests {
         assert_eq!(known, RECENT_ASSESSMENTS + 1);
     }
 
+    fn fail_default(jobs: &Arc<AssessmentJobs>, head: &str, error: IpcError) {
+        let pool = UnixRpcPool::new(PathBuf::from("unused-qa.sock"), Default::default());
+        let (mut request, mut dispatched) = (assessment(), assessment());
+        request.revision.head = head;
+        dispatched.revision.head = head;
+        spawn_default(jobs, &pool, dispatched);
+        assert_eq!(available(jobs, head), Availability::Active, "{head}");
+        let key = default_key("acme/app", head);
+        let id = jobs.state.lock().unwrap().active[&key].id.clone();
+        let request = QueuedAssessment {
+            key,
+            id,
+            fingerprint: Fingerprint::new(request.revision, request.policy),
+            screens: request.screens,
+            pr: request.revision.pr,
+        };
+        jobs.finish(request, Err(error));
+    }
+
+    fn available(jobs: &AssessmentJobs, head: &str) -> Availability {
+        jobs.default_availability("acme/app", head, false)
+    }
+
     #[tokio::test]
-    async fn an_unavailable_qa_daemon_still_backs_off_default_branch_assessments() {
-        let unreachable = || IpcError::Connect {
+    async fn default_branch_commits_keep_their_own_deadlines_under_the_pull_charging_rule() {
+        let unreachable = IpcError::Connect {
             path: PathBuf::from("unused-qa.sock"),
             source: io::ErrorKind::ConnectionRefused.into(),
         };
-        for (error, backs_off) in [
-            (unreachable(), true),
-            (remote(ERR_SHUTTING_DOWN), true),
-            (remote(ERR_CONCURRENCY_LIMIT), false),
-            (remote("cancelled"), false),
+        let (clock, jobs) = jobs_at(1_000);
+        let _slots = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+        let mut expected = Vec::new();
+        for (head, error, delay) in [
+            ("a", remote("qa_error"), 60),
+            ("b", unreachable, 15),
+            ("c", remote(ERR_SHUTTING_DOWN), 15),
+            ("d", remote(ERR_CONCURRENCY_LIMIT), 15),
+            ("e", remote("cancelled"), 15),
+            ("f", quota_resets_at(1_500), 495),
         ] {
-            let case = error.to_string();
-            let (clock, jobs) = jobs_at(1_000);
-            let pool = UnixRpcPool::new(PathBuf::from("unused-qa.sock"), Default::default());
-            let Assessment {
-                revision,
-                policy,
-                screens,
-            } = assessment();
-            spawn_default(&jobs, &pool, assessment());
-            let key = default_key("acme/app", revision.head);
-            let id = jobs.state.lock().unwrap().active[&key].id.clone();
-            let request = QueuedAssessment {
-                key,
-                id,
-                fingerprint: Fingerprint::new(revision, policy),
-                screens,
-                pr: revision.pr,
-            };
-            jobs.finish(request, Err(error));
-            let observed = || jobs.observed_default("acme/app", revision.head, false);
-            assert_eq!(observed(), backs_off, "{case}");
-            clock.advance(59);
-            assert_eq!(observed(), backs_off, "{case}");
+            assert_eq!(available(&jobs, head), Availability::Ready, "{head}");
+            fail_default(&jobs, head, error);
+            let due = clock.get() + delay;
+            assert_eq!(
+                available(&jobs, head),
+                Availability::Deferred(due),
+                "{head}"
+            );
+            expected.push((format!("default_qa:acme/app@{head}"), due));
             clock.advance(1);
-            assert!(!observed(), "{case}");
-            assert!(wakes(&jobs).is_empty(), "{case}");
         }
+        let schedule = jobs.wakes.schedule();
+        let waiting = schedule.waiting().map(|(key, at)| (key.to_string(), at));
+        assert_eq!(waiting.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_merge_clears_the_misses_of_a_search_but_not_its_quota_reset() {
+        let (clock, jobs) = jobs_at(1_000);
+        let end = |ended| jobs.end_default_pass("acme/app", "head", ended);
+        let merged = || jobs.default_availability("acme/app", "head", true);
+        assert_eq!(end(Ok(DefaultPass::NoPull)), Some(1_060));
+        assert_eq!(end(Ok(DefaultPass::NoPull)), Some(1_120));
+        let quota = ForemandError::ConcurrencyLimit {
+            message: "quota".into(),
+            retry_at: Some(1_600),
+        };
+        assert_eq!(end(Err(quota)), Some(1_600));
+        for now in [1_010, 1_599] {
+            clock.set(now);
+            assert_eq!(merged(), Availability::Deferred(1_600));
+            assert_eq!(available(&jobs, "head"), Availability::Deferred(1_600));
+        }
+        clock.set(1_600);
+        assert_eq!(available(&jobs, "head"), Availability::Ready);
+        assert_eq!(end(Ok(DefaultPass::NoPull)), Some(1_660));
+        assert_eq!(merged(), Availability::Ready);
+    }
+
+    #[tokio::test]
+    async fn settled_commits_never_push_out_one_that_still_owes_a_retry() {
+        let (clock, jobs) = jobs_at(1_000);
+        let _slots = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+        fail_default(&jobs, "assessed", remote("qa_error"));
+        clock.advance(60);
+        fail_default(&jobs, "assessed", remote("qa_error"));
+        let quota = ForemandError::ConcurrencyLimit {
+            message: "quota".into(),
+            retry_at: Some(2_000),
+        };
+        let end = |head: &str, ended| jobs.end_default_pass("acme/app", head, ended);
+        assert_eq!(end("refused", Err(quota)), Some(2_000));
+        assert_eq!(end("searched", Ok(DefaultPass::NoPull)), Some(1_120));
+
+        for n in 0..RECENT_ASSESSMENTS * 2 {
+            let head = n.to_string();
+            assert_eq!(end(&head, Ok(DefaultPass::Settled)), None);
+            let Assessment {
+                revision, policy, ..
+            } = assessment();
+            jobs.state.lock().unwrap().record_outcome(
+                default_key("acme/app", &format!("assessed-{n}")),
+                Fingerprint::new(revision, policy),
+                Outcome::Completed,
+            );
+        }
+        for (head, due) in [("assessed", 1_180), ("refused", 2_000), ("searched", 1_120)] {
+            assert_eq!(
+                available(&jobs, head),
+                Availability::Deferred(due),
+                "{head}"
+            );
+        }
+        {
+            let state = jobs.state.lock().unwrap();
+            assert_eq!(state.outcomes.len(), RECENT_ASSESSMENTS + 1);
+            assert_eq!(state.default_passes.len(), RECENT_ASSESSMENTS + 2);
+        }
+
+        clock.advance(120);
+        assert_eq!(available(&jobs, "assessed"), Availability::RetryDue);
+        fail_default(&jobs, "assessed", remote("qa_error"));
+        assert_eq!(
+            available(&jobs, "assessed"),
+            Availability::Deferred(1_180 + 240)
+        );
+        assert_eq!(end("searched", Ok(DefaultPass::NoPull)), Some(1_180 + 120));
+        assert_eq!(end("searched", Ok(DefaultPass::NoPull)), None);
+        assert_eq!(available(&jobs, "searched"), Availability::Exhausted);
     }
 
     #[tokio::test]
@@ -954,6 +1182,7 @@ mod tests {
             (remote("qa_error"), Some(60)),
             (IpcError::UnexpectedEof, Some(120)),
             (remote(ERR_CONCURRENCY_LIMIT), Some(15)),
+            (quota_resets_at(1_510), Some(90)),
             (IpcError::Timeout(ASSESSMENT_TIMEOUT), Some(240)),
             (remote("qa_error"), Some(480)),
             (remote("qa_error"), Some(960)),

@@ -240,10 +240,11 @@ async fn validation_defect(
             file.paths()
                 .filter_map(|path| design_directory(path, &scenario_root)),
         );
-        if file.status.as_deref() == Some("removed")
-            || !path.starts_with(&scenario_root)
-            || !path.ends_with(".json")
-        {
+        if file.status.as_deref() == Some("removed") || !path.starts_with(&scenario_root) {
+            continue;
+        }
+        tree.confirm_listed(file, &scenario_root).await?;
+        if !path.ends_with(".json") {
             continue;
         }
         let Some(scenario) = read_scenario(&mut tree, github.repo(), path).await? else {
@@ -270,12 +271,13 @@ async fn validation_defect(
             return Ok(Some(defect));
         }
     }
-    companion_defect(&mut tree, policy, files).await
+    companion_defect(&mut tree, policy, &scenario_root, files).await
 }
 
 async fn companion_defect(
     tree: &mut Tree<'_>,
     policy: &VisualQaPolicy,
+    scenario_root: &str,
     files: &[ChangedFile],
 ) -> ForemandResult<Option<String>> {
     for companion in policy.generated_acceptance.iter().flatten() {
@@ -300,6 +302,9 @@ async fn companion_defect(
                 "{}: associated recipe checks.json did not change",
                 companion.path
             )));
+        }
+        for file in files.iter().filter(|file| file.filename == companion.path) {
+            tree.confirm_listed(file, scenario_root).await?;
         }
         let data = tree
             .read(&companion.path, MAX_ACCEPTANCE_JSON_BYTES)
@@ -337,7 +342,7 @@ async fn on_default_branch(
     };
     Ok(sha == base
         || matches!(
-            github.compare(&sha, base).await?.status.as_deref(),
+            github.compare(&sha, base).await?.relation()?,
             Some("ahead" | "identical")
         ))
 }

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use foreman_contract::config::MergeMethod;
 use foreman_contract::snapshot::{BaseComparison, ComparisonStatus};
+use foreman_github::GitHubError;
 use foreman_protocol::{MergeableLocal, is_zero_sha, validate_commit_sha};
 use foreman_store::parse_rfc3339_to_unix;
 use serde::Deserialize;
@@ -306,6 +307,8 @@ pub(crate) struct Comparison {
     pub total_commits: Option<u64>,
     #[serde(deserialize_with = "default_if_invalid")]
     files: Option<Vec<Value>>,
+    #[serde(skip)]
+    not_found: bool,
 }
 
 #[derive(Deserialize)]
@@ -326,7 +329,19 @@ impl ChangedFile {
     }
 }
 
+fn incomplete_answer(what: &str) -> ForemandError {
+    let detail = format!("incomplete {what} from GitHub");
+    GitHubError::Json(serde::de::Error::custom(detail)).into()
+}
+
 impl Comparison {
+    fn not_found() -> Self {
+        Self {
+            not_found: true,
+            ..Self::default()
+        }
+    }
+
     fn files(&self) -> Vec<String> {
         decode_items::<ChangedFile>(self.files.as_deref().unwrap_or_default())
             .flat_map(|file| {
@@ -340,7 +355,8 @@ impl Comparison {
 
     pub(crate) fn complete_files(&self) -> Option<Vec<String>> {
         Some(
-            self.complete_changes()?
+            self.changed_files()
+                .ok()??
                 .iter()
                 .flat_map(ChangedFile::paths)
                 .collect::<BTreeSet<_>>()
@@ -350,30 +366,38 @@ impl Comparison {
         )
     }
 
-    pub(crate) fn complete_changes(&self) -> Option<Vec<ChangedFile>> {
-        let files = self.files.as_deref()?;
-        if self.truncated()
-            || !matches!(
-                self.status.as_deref(),
-                Some("identical" | "ahead" | "behind" | "diverged")
-            )
-        {
-            return None;
+    /// Returns `None` when GitHub cut the list short. Both commits must be ones that GitHub has
+    /// reported, so an answer without a status or a readable file list is a failed read.
+    pub(crate) fn changed_files(&self) -> ForemandResult<Option<Vec<ChangedFile>>> {
+        let files = self.relation()?.and(self.files.as_deref());
+        let files = files.ok_or_else(|| incomplete_answer("comparison"))?;
+        if self.truncated() {
+            return Ok(None);
         }
         files
             .iter()
             .map(|file| {
-                let file = ChangedFile::deserialize(file).ok()?;
+                let file = ChangedFile::deserialize(file)?;
+                let renamed = file.status.as_deref() == Some("renamed");
                 if file.filename.is_empty()
                     || file.previous_filename.as_deref() == Some("")
-                    || (file.status.as_deref() == Some("renamed")
-                        && file.previous_filename.is_none())
+                    || (renamed && file.previous_filename.is_none())
                 {
-                    return None;
+                    return Err(incomplete_answer("comparison"));
                 }
-                Some(file)
+                Ok(file)
             })
-            .collect()
+            .collect::<ForemandResult<_>>()
+            .map(Some)
+    }
+
+    /// How the head relates to the base, or `None` when GitHub finds no such comparison.
+    pub(crate) fn relation(&self) -> ForemandResult<Option<&str>> {
+        match self.status.as_deref() {
+            status @ Some("identical" | "ahead" | "behind" | "diverged") => Ok(status),
+            _ if self.not_found => Ok(None),
+            _ => Err(incomplete_answer("comparison")),
+        }
     }
 
     fn truncated(&self) -> bool {
@@ -594,9 +618,9 @@ impl GitHubGateway<'_> {
         let path = self.rest_path(&format!("compare/{base}...{head}?per_page=1"))?;
         match self.writer.rest_get(self.repo, &path).await {
             Ok(data) => Ok(Comparison::deserialize(data).unwrap_or_default()),
-            Err(ForemandError::NotFound { .. }) => Ok(Comparison::default()),
+            Err(ForemandError::NotFound { .. }) => Ok(Comparison::not_found()),
             Err(ForemandError::GitHub(error)) if matches!(error.status_code(), Some(404 | 422)) => {
-                Ok(Comparison::default())
+                Ok(Comparison::not_found())
             }
             Err(err) => Err(err),
         }
@@ -630,26 +654,22 @@ impl GitHubGateway<'_> {
     ) -> ForemandResult<Option<LivePullBase>> {
         let path = self.rest_path(&format!("pulls/{pr}"))?;
         let pull = self.writer.rest_get(self.repo, &path).await?;
-        if pull["state"] != "open"
-            || !pull
-                .pointer("/head/sha")
-                .and_then(Value::as_str)
-                .is_some_and(|head| head.eq_ignore_ascii_case(expected_head))
-        {
+        let incomplete = || incomplete_answer("pull request revision");
+        let state = pull["state"].as_str().ok_or_else(incomplete)?;
+        let head = pull["head"]["sha"].as_str().ok_or_else(incomplete)?;
+        if state != "open" || !head.eq_ignore_ascii_case(expected_head) {
             return Ok(None);
         }
-        let base_ref = pull.pointer("/base/ref").and_then(Value::as_str);
-        let base_sha = pull
-            .pointer("/base/sha")
-            .and_then(Value::as_str)
+        let base_ref = pull["base"]["ref"].as_str().ok_or_else(incomplete)?;
+        let base_sha = pull["base"]["sha"]
+            .as_str()
             .and_then(validate_commit_sha)
-            .filter(|sha| !is_zero_sha(sha));
-        Ok(base_ref
-            .zip(base_sha)
-            .map(|(base_ref, base_sha)| LivePullBase {
-                base_ref: base_ref.to_owned(),
-                base_sha,
-            }))
+            .filter(|sha| !is_zero_sha(sha))
+            .ok_or_else(incomplete)?;
+        Ok(Some(LivePullBase {
+            base_ref: base_ref.to_owned(),
+            base_sha,
+        }))
     }
 
     pub(crate) async fn pull_base_ref_at_revision(

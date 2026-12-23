@@ -7160,6 +7160,9 @@ fn acceptance_only_pulls_publish_visual_qa_and_arm_after_pair_review_when_covere
                 let dir = design_dir.as_str();
                 let entries = replies.remove(&format!("{head}:qa/designs/7-demo")).unwrap();
                 replies.insert(format!("{head}:{dir}"), entries);
+                replies.insert(format!("{head}:qa/designs"), json!({"entries": [
+                    {"name": format!("{product}-demo"), "oid": head, "size": 0, "mode": 0o040000},
+                ]}));
                 let annotated = (15..=17).contains(&pr);
                 let mockup = if annotated { r#"<span data-seed="header">Heading</span>"# } else { "<span>Heading</span>" };
                 let export = r#"{"version":1,"values":{"header":"Heading"},"rules":{}}"#;
@@ -7173,6 +7176,9 @@ fn acceptance_only_pulls_publish_visual_qa_and_arm_after_pair_review_when_covere
                         "states": [{"state": "header", "checked": 1}],
                     });
                     add_qa_tree_file(&mut replies, &head, dir, "seed-check.yml", &record.to_string());
+                }
+                if pr == 14 {
+                    add_qa_tree_file(&mut replies, &head, dir, "orphan.png", "orphan");
                 }
                 if pr == 18 {
                     add_qa_tree_file(&mut replies, &head, dir, "uncertified.yml", "states: invalid");
@@ -7285,6 +7291,10 @@ fn opened_non_ui_pull_publishes_visual_classification() {
                 check["id"] = json!(1000 + tracker.check_runs.len());
                 tracker.check_runs.push(check.clone());
                 Some(Ok(check))
+            }
+            RecordedCall::GraphqlQuery(query, _) if query.contains("VisualQaHeadRepository") => {
+                let deleted_fork = json!({"headRepository": null});
+                Some(Ok(json!({"repository": {"pullRequest": deleted_fork}})))
             }
             _ => None,
         }
@@ -8053,7 +8063,8 @@ fn qa_github_fixture(base: &str, commit: &str) -> HashMap<String, Value> {
             format!("merge:{commit}"),
             json!({"parents": {"nodes": [{"oid": base}]},
             "associatedPullRequests": {"nodes": [{"number": QA_PR, "merged": true,
-                "baseRefName": "main", "mergeCommit": {"oid": commit}}]}}),
+                "baseRefName": "main", "mergeCommit": {"oid": commit},
+                "closingIssuesReferences": {"nodes": []}}]}}),
         ),
     ]);
     for (oid, bytes) in blobs

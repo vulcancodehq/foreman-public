@@ -8,13 +8,14 @@ use foreman_store::RepoRecord;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::dispatch::{Assessment, DefaultLookup};
+use super::dispatch::{Assessment, Availability, DefaultPass, Target};
 use super::evidence::{Screens, insufficient_evidence, read_scenario};
 use super::scenario::warn_rejected;
-use super::tree::Tree;
-use super::{PullRevision, latest_check, qa_peer};
-use crate::error::ForemandResult;
-use crate::github_gateway::GitHubGateway;
+use super::tree::{Tree, answered_object, file_text};
+use super::{PullRevision, incomplete_answer, keep_deadline, latest_check, qa_peer};
+use crate::core::wakes::{WakeKey, WakeRun};
+use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::{ChangedFile, GitHubGateway};
 use crate::ingress::SyncContext;
 
 const DEFAULT_CHECK: &str = "Visual QA (default branch)";
@@ -27,18 +28,9 @@ pub(in crate::ingress) enum DefaultHead<'a> {
 pub(in crate::ingress) async fn reconcile_default_visual_qa(
     ctx: &SyncContext,
     record: &RepoRecord,
-    trigger: Option<DefaultHead<'_>>,
+    head: Option<DefaultHead<'_>>,
 ) {
-    if ctx.core.tracker_write().is_none()
-        || record
-            .config_yaml
-            .as_deref()
-            .and_then(|yaml| parse_config(yaml).ok())
-            .is_none_or(|cfg| cfg.visual_qa.is_none())
-    {
-        return;
-    }
-    let (raw, retry_missing) = match trigger {
+    let (raw, merged) = match head {
         Some(DefaultHead::Observed(head)) => (head, false),
         Some(DefaultHead::Merged(head)) => (head, true),
         None => return,
@@ -46,44 +38,75 @@ pub(in crate::ingress) async fn reconcile_default_visual_qa(
     let Some(head) = validate_commit_sha(raw).filter(|sha| !is_zero_sha(sha)) else {
         return;
     };
-    if let Err(error) = reconcile(ctx, record, &head, retry_missing).await {
-        warn!(repo = %record.repo, %head, %error, "could not reconcile default-branch Visual QA");
+    if let Some(at) = Box::pin(reconcile(ctx, record, &head, merged)).await {
+        let key = WakeKey::DefaultQa {
+            repo: record.repo.clone(),
+            sha: head,
+        };
+        keep_deadline(ctx, &key, at);
     }
 }
 
+pub(in crate::ingress) async fn wake_default_visual_qa(
+    ctx: &SyncContext,
+    repo: &str,
+    head: &str,
+) -> ForemandResult<WakeRun> {
+    let mut run = WakeRun::default();
+    if let Some(record) = ctx.core.store.get_repo(repo).await? {
+        run.next = Box::pin(reconcile(ctx, &record, head, false)).await;
+    }
+    Ok(run)
+}
+
+/// Returns when this commit is due again, or `None` once nothing more is owed for it.
 async fn reconcile(
     ctx: &SyncContext,
     record: &RepoRecord,
     head: &str,
-    retry_missing: bool,
-) -> ForemandResult<()> {
+    merged: bool,
+) -> Option<i64> {
+    if ctx.core.tracker_write().is_none()
+        || record
+            .config_yaml
+            .as_deref()
+            .and_then(|yaml| parse_config(yaml).ok())
+            .is_none_or(|cfg| cfg.visual_qa.is_none())
+    {
+        return None;
+    }
     let repo = record.repo.as_str();
     let _guard = ctx
         .visual_qa_locks
-        .get((repo.to_owned(), 0))
+        .get((repo.to_owned(), Target::DefaultBranch(head.to_owned())))
         .lock_owned()
         .await;
-    if ctx
-        .visual_qa_jobs
-        .observed_default(repo, head, retry_missing)
-    {
-        return Ok(());
+    let jobs = &ctx.visual_qa_jobs;
+    match jobs.default_availability(repo, head, merged) {
+        availability if availability.can_start() => {}
+        Availability::Deferred(at) => return Some(at),
+        _ => return None,
     }
+    let ended = pass(ctx, record, head).await.inspect_err(
+        |error| warn!(%repo, %head, %error, "could not reconcile default-branch Visual QA"),
+    );
+    jobs.end_default_pass(repo, head, ended)
+}
+
+async fn pass(ctx: &SyncContext, record: &RepoRecord, head: &str) -> ForemandResult<DefaultPass> {
+    let repo = record.repo.as_str();
+    let jobs = &ctx.visual_qa_jobs;
     let github = GitHubGateway::for_repo(&ctx.core, repo)?;
     let Some(mut merged) = merged_pull(&github, &record.default_branch, head).await? else {
-        ctx.visual_qa_jobs
-            .remember_default(repo, head, DefaultLookup::Missing);
-        return Ok(());
+        return Ok(DefaultPass::NoPull);
     };
-    let Some(policy) = github
-        .file_at_ref(head, ".github/foreman.yml")
+    jobs.default_pull_found(repo, head);
+    let Some(policy) = file_text(&github, head, ".github/foreman.yml")
         .await?
         .and_then(|yaml| parse_config(&yaml).ok())
         .and_then(|cfg| cfg.visual_qa)
     else {
-        ctx.visual_qa_jobs
-            .remember_default(repo, head, DefaultLookup::Complete);
-        return Ok(());
+        return Ok(DefaultPass::Settled);
     };
     let digest = canonical_json_digest(&serde_json::to_value(&policy)?);
     let (pool, pins) = qa_peer(ctx).await?;
@@ -93,9 +116,7 @@ async fn reconcile(
     if latest_check(&runs, (DEFAULT_CHECK, &external_id), head, pins.qa_app_id)
         .is_some_and(|check| check.status.as_deref() == Some("completed"))
     {
-        ctx.visual_qa_jobs
-            .remember_default(repo, head, DefaultLookup::Complete);
-        return Ok(());
+        return Ok(DefaultPass::Settled);
     }
     if let Some(pull) = ctx.core.store.get_pull(repo, pr).await? {
         merged.closing_issues.extend(pull.closing_issues);
@@ -106,24 +127,20 @@ async fn reconcile(
         base: &merged.base,
         base_ref: &record.default_branch,
     };
-    if let Some(screens) =
-        new_screens(ctx, &github, revision, &policy, &merged.closing_issues).await?
-    {
-        ctx.visual_qa_jobs.default_branch(
-            ctx,
-            pool,
-            repo,
-            Assessment {
-                revision,
-                policy: &digest,
-                screens: Arc::new(screens),
-            },
-        );
-    } else {
-        ctx.visual_qa_jobs
-            .remember_default(repo, head, DefaultLookup::Missing);
-    }
-    Ok(())
+    let screens = match new_screens(ctx, &github, revision, &policy, &merged.closing_issues).await {
+        Err(ForemandError::Plan(defect)) => {
+            warn!(%repo, %head, pr, %defect, "default-branch Visual QA evidence rejected");
+            return Ok(DefaultPass::Settled);
+        }
+        read => read?,
+    };
+    let assessment = Assessment {
+        revision,
+        policy: &digest,
+        screens: Arc::new(screens),
+    };
+    let deferred = jobs.default_branch(ctx, pool, repo, assessment);
+    Ok(DefaultPass::Assessing(deferred))
 }
 
 struct MergedPull {
@@ -132,51 +149,66 @@ struct MergedPull {
     closing_issues: BTreeSet<u64>,
 }
 
+/// Returns `None` only when GitHub answers that no pull request merged as this commit.
 async fn merged_pull(
     github: &GitHubGateway<'_>,
     default_branch: &str,
     head: &str,
 ) -> ForemandResult<Option<MergedPull>> {
-    const QUERY: &str = "query VisualQaMerge($owner: String!, $repo: String!, $sha: String!) { repository(owner: $owner, name: $repo) { object(expression: $sha) { ... on Commit { parents(first: 1) { nodes { oid } } associatedPullRequests(first: 20) { nodes { number baseRefName merged mergeCommit { oid } closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } } } } } } } }";
+    const QUERY: &str = "query VisualQaMerge($owner: String!, $repo: String!, $sha: String!) { repository(owner: $owner, name: $repo) { object(expression: $sha) { ... on Commit { parents(first: 1) { nodes { oid } } associatedPullRequests(first: 100) { pageInfo { hasNextPage } nodes { number baseRefName merged mergeCommit { oid } closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } } } } } } } }";
     let data = github.repo_query(QUERY, json!({"sha": head})).await?;
-    let Some(commit) = data.pointer("/repository/object") else {
-        return Ok(None);
+    let commit = answered_object(&data, "Commit")?.ok_or_else(|| incomplete_answer(head))?;
+    let associated = &commit["associatedPullRequests"];
+    let incomplete = || incomplete_answer("associated pull requests");
+    let pulls = associated["nodes"].as_array().ok_or_else(incomplete)?;
+    let merged = |pull: &Value| merged_as(pull, default_branch, head);
+    let Some(pull) = pulls.iter().find(|pull| merged(pull) == Some(true)) else {
+        let conclusive = associated["pageInfo"]["hasNextPage"] == false
+            && pulls.iter().all(|pull| merged(pull).is_some());
+        return if conclusive {
+            Ok(None)
+        } else {
+            Err(incomplete())
+        };
     };
-    let parent = commit
+    let base = commit
         .pointer("/parents/nodes/0/oid")
         .and_then(Value::as_str)
         .and_then(validate_commit_sha)
-        .filter(|sha| !is_zero_sha(sha));
-    let merged = commit
-        .pointer("/associatedPullRequests/nodes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|pr| {
-            pr["merged"] == true
-                && pr["baseRefName"] == default_branch
-                && pr.pointer("/mergeCommit/oid").and_then(Value::as_str) == Some(head)
-        });
-    Ok(merged.zip(parent).and_then(|(pull, base)| {
-        let pr = pull["number"].as_u64().filter(|&pr| pr > 0)?;
-        let closing_issues = pull
-            .pointer("/closingIssuesReferences/nodes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|issue| {
-                issue["repository"]["nameWithOwner"]
-                    .as_str()
-                    .is_some_and(|repo| repo.eq_ignore_ascii_case(github.repo()))
-            })
-            .filter_map(|issue| issue["number"].as_u64())
-            .collect();
-        Some(MergedPull {
-            pr,
-            base,
-            closing_issues,
+        .filter(|sha| !is_zero_sha(sha))
+        .ok_or_else(|| incomplete_answer("merge commit parent"))?;
+    let pr = pull["number"]
+        .as_u64()
+        .filter(|&pr| pr > 0)
+        .ok_or_else(|| incomplete_answer("merged pull request number"))?;
+    let closing_issues = pull["closingIssuesReferences"]["nodes"]
+        .as_array()
+        .ok_or_else(|| incomplete_answer("closing issues"))?
+        .iter()
+        .filter(|issue| {
+            issue["repository"]["nameWithOwner"]
+                .as_str()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(github.repo()))
         })
+        .filter_map(|issue| issue["number"].as_u64())
+        .collect();
+    Ok(Some(MergedPull {
+        pr,
+        base,
+        closing_issues,
     }))
+}
+
+/// Whether this pull request merged as `head`, or `None` if the answer does not say.
+fn merged_as(pull: &Value, default_branch: &str, head: &str) -> Option<bool> {
+    if !pull["merged"].as_bool()? || pull["baseRefName"].as_str()? != default_branch {
+        return Some(false);
+    }
+    let oid = pull["mergeCommit"]["oid"].as_str();
+    let oid = oid
+        .and_then(validate_commit_sha)
+        .filter(|sha| !is_zero_sha(sha))?;
+    Some(oid == head)
 }
 
 async fn new_screens(
@@ -185,21 +217,24 @@ async fn new_screens(
     revision: PullRevision<'_>,
     policy: &VisualQaPolicy,
     closing_issues: &BTreeSet<u64>,
-) -> ForemandResult<Option<Screens>> {
-    let Some(files) = github
+) -> ForemandResult<Screens> {
+    let files = github
         .compare(revision.base, revision.head)
         .await?
-        .complete_files()
-    else {
-        return Ok(None);
-    };
+        .changed_files()?
+        .ok_or_else(insufficient_evidence)?;
     let root = format!("{}/", policy.scenario_dir);
     let design_root = format!("{root}designs/");
     let mut previous = Tree::new(github, revision.base);
     let mut current = Tree::new(github, revision.head);
+    for file in files.iter().filter(|file| file.filename.starts_with(&root)) {
+        current.confirm_listed(file, &root).await?;
+    }
     let mut paths: BTreeSet<_> = files
-        .into_iter()
+        .iter()
+        .flat_map(ChangedFile::paths)
         .filter(|path| path.starts_with(&root) && path.ends_with(".json"))
+        .map(str::to_owned)
         .collect();
     paths.extend(closing_design_paths(&mut current, &design_root, closing_issues).await?);
     let mut screens = Screens::default();
@@ -235,7 +270,7 @@ async fn new_screens(
             return Err(insufficient_evidence());
         }
     }
-    Ok(Some(screens))
+    Ok(screens)
 }
 
 async fn closing_design_paths(

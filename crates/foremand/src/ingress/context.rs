@@ -18,7 +18,9 @@ use crate::sidecar::SidecarEndpoints;
 use super::engine::{ConflictOutcome, TrackerStateEngine};
 use super::merge_plan::{MergePlanEvaluator, UnixSidecarMergePlanner};
 use super::pr_check::PrCheckJobs;
-use super::visual_qa::{AssessmentJobs, VisualQaTrigger, wake_pull_visual_qa};
+use super::visual_qa::{
+    AssessmentJobs, JobKey, VisualQaTrigger, wake_default_visual_qa, wake_pull_visual_qa,
+};
 use super::watch::{MergeCommits, WatchSource};
 use super::{DeltaSyncer, is_zero_sha, sync_sha, valid_candidate};
 
@@ -121,7 +123,7 @@ pub struct SyncContext {
     pub(super) merge_planner: Arc<dyn MergePlanEvaluator>,
     pub(super) base_refs: Arc<PullBaseRefs>,
     pub(super) pending_merges: Mutex<HashMap<String, MergeCommits>>,
-    pub(super) visual_qa_locks: WeakLockMap<(String, u64)>,
+    pub(super) visual_qa_locks: WeakLockMap<JobKey>,
     pub(super) qa_gate_pool: OnceCell<UnixRpcPool>,
     pub(super) diagnostic: Arc<super::diagnostic::DiagnosticSidecar>,
     pub(super) visual_qa_jobs: Arc<AssessmentJobs>,
@@ -199,6 +201,7 @@ impl SyncContext {
             WakeKey::VisualQaAttempt { repo, pr } => {
                 wake_pull_visual_qa(self, repo, pr, VisualQaTrigger::RetryAttempt).await
             }
+            WakeKey::DefaultQa { repo, sha } => wake_default_visual_qa(&self, &repo, &sha).await,
             WakeKey::Watch { repo } => {
                 Box::pin(self.reconcile_repo_transitions(&repo, Vec::new(), WatchSource::Wake))
                     .await?;

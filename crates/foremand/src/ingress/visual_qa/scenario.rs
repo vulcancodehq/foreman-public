@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
+use super::incomplete_answer;
 use super::steps::{Scope, capture_steps};
-use super::tree::Tree;
+use super::tree::{Tree, answered_object, file_text};
 use crate::error::ForemandResult;
 use crate::github_gateway::GitHubGateway;
 
@@ -192,8 +193,7 @@ impl Scenario {
             return Ok(None);
         };
         let recipe_path = format!("{dir}/checks.json");
-        let raw = github
-            .file_at_ref(&revision, &recipe_path)
+        let raw = file_text(github, &revision, &recipe_path)
             .await
             .inspect_err(|error| {
                 self.warn_rejected(github.repo(), &error.to_string());
@@ -261,22 +261,23 @@ impl Scenario {
             let data = github
                 .repo_query(QUERY, json!({"sha": trusted_sha, "path": self.path}))
                 .await?;
-            return Ok(data
-                .pointer("/repository/object/history/nodes/0/oid")
-                .and_then(Value::as_str)
-                .and_then(validate_commit_sha)
-                .filter(|sha| !is_zero_sha(sha)));
+            let incomplete = || incomplete_answer("declaration history");
+            let commit = answered_object(&data, "Commit")?.ok_or_else(incomplete)?;
+            let history = commit["history"]["nodes"].as_array();
+            return history
+                .ok_or_else(incomplete)?
+                .first()
+                .map(|declared| {
+                    let oid = declared["oid"].as_str().and_then(validate_commit_sha);
+                    oid.filter(|sha| !is_zero_sha(sha)).ok_or_else(incomplete)
+                })
+                .transpose();
         }
         let Some(revision) = validate_commit_sha(raw).filter(|sha| !is_zero_sha(sha)) else {
             return Ok(None);
         };
         if revision != trusted_sha
-            && github
-                .compare(&revision, trusted_sha)
-                .await?
-                .status
-                .as_deref()
-                != Some("ahead")
+            && github.compare(&revision, trusted_sha).await?.relation()? != Some("ahead")
         {
             return Ok(None);
         }

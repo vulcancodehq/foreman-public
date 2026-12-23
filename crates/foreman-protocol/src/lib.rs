@@ -109,8 +109,8 @@ pub use rpc::{
 pub use rpc_common::{
     CancelParams, ERR_BROKER_ERROR, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_GITHUB_ERROR,
     ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_JOB_CONFLICT, ERR_NOT_FOUND, ERR_OUTSIDE_GOAL,
-    ERR_SHUTTING_DOWN, ERR_UNKNOWN_OP, EmptyParams, JobIdParams, parse_empty_params,
-    parse_strict_or_empty, parse_strict_params,
+    ERR_RATE_LIMITED, ERR_SHUTTING_DOWN, ERR_UNKNOWN_OP, EmptyParams, JobIdParams,
+    parse_empty_params, parse_strict_or_empty, parse_strict_params,
 };
 pub use scheduler::{
     GovernorStatusView, HostPressureView, PressureLevel, RepoQuotaParams, RepoQuotaView,

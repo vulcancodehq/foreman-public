@@ -4,9 +4,10 @@ use foreman_protocol::{is_clean_relative_path, validate_commit_sha};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::incomplete_answer;
 use super::scenario::MAX_SCENARIO_BYTES;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
+use crate::github_gateway::{ChangedFile, GitHubGateway};
 
 const MAX_TREE_ENTRIES: usize = 2_000;
 
@@ -44,10 +45,15 @@ impl<'a> Tree<'a> {
     }
 
     pub(super) async fn directory(&mut self, path: &str) -> ForemandResult<&[TreeEntry]> {
-        const QUERY: &str = "query VisualQaTree($owner: String!, $repo: String!, $expr: String!) { repository(owner: $owner, name: $repo) { object(expression: $expr) { ... on Tree { entries { name mode oid size } } } } }";
+        const QUERY: &str = "query VisualQaTree($owner: String!, $repo: String!, $expr: String!) { repository(owner: $owner, name: $repo) { object(expression: $expr) { __typename ... on Tree { entries { name mode oid size } } } } }";
         if !path.is_empty() && !is_clean_relative_path(path) {
             return Ok(&[]);
         }
+        let listed = path.rsplit_once('/').is_some_and(|(parent, name)| {
+            let siblings = self.entries.get(parent).map_or(&[][..], Vec::as_slice);
+            let is_child = |entry: &TreeEntry| entry.name == name && entry.is_directory();
+            siblings.iter().any(is_child)
+        });
         let entries = match self.entries.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -55,12 +61,11 @@ impl<'a> Tree<'a> {
                     .github
                     .repo_query(QUERY, json!({"expr": format!("{}:{path}", self.revision)}))
                     .await?;
-                let mut rows: Vec<TreeEntry> = data
-                    .pointer("/repository/object/entries")
-                    .filter(|value| !value.is_null())
-                    .map(Vec::deserialize)
-                    .transpose()?
-                    .unwrap_or_default();
+                let mut rows = match answered_object(&data, "Tree")? {
+                    Some(tree) => Vec::<TreeEntry>::deserialize(&tree["entries"])?,
+                    None if listed => return Err(incomplete_answer(path)),
+                    None => Vec::new(),
+                };
                 if rows.len() > MAX_TREE_ENTRIES {
                     return Err(ForemandError::Plan(
                         "Visual QA directory exceeds the entry limit".into(),
@@ -120,17 +125,41 @@ impl<'a> Tree<'a> {
             "query VisualQaScenarios({variables}) {{ repository(owner: $owner, name: $repo) {{ {fields} }} }}"
         );
         let data = self.github.repo_query(&query, Value::Object(args)).await?;
-        Ok((0..paths.len())
-            .map(|index| {
-                let entry = &data["repository"][format!("entry{index}")];
-                entry["text"]
-                    .as_str()
-                    .filter(|text| {
-                        entry["isTruncated"] == false && text.len() <= MAX_SCENARIO_BYTES
-                    })
-                    .map(ToOwned::to_owned)
+        paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let blob = &data["repository"][format!("entry{index}")];
+                let text = blob_text(blob, path)?;
+                Ok(text.filter(|text| text.len() <= MAX_SCENARIO_BYTES))
             })
-            .collect())
+            .collect()
+    }
+
+    /// Fails when GitHub reported a changed file at this revision but its directory, or one that
+    /// encloses it below `root`, is not listed. `root` ends with a slash.
+    pub(super) async fn confirm_listed(
+        &mut self,
+        file: &ChangedFile,
+        root: &str,
+    ) -> ForemandResult<()> {
+        let path = file.filename.as_str();
+        if file.status.as_deref() == Some("removed") || !is_clean_relative_path(path) {
+            return Ok(());
+        }
+        let mut child = path;
+        loop {
+            let (parent, name) = child.rsplit_once('/').unwrap_or(("", child));
+            let is_child =
+                |entry: &TreeEntry| entry.name == name && (child == path || entry.is_directory());
+            if !self.directory(parent).await?.iter().any(is_child) {
+                return Err(incomplete_answer(child));
+            }
+            if !parent.starts_with(root) {
+                return Ok(());
+            }
+            child = parent;
+        }
     }
 
     pub(super) async fn has_file(&mut self, path: &str) -> ForemandResult<bool> {
@@ -149,14 +178,13 @@ impl<'a> Tree<'a> {
         else {
             return Ok(None);
         };
-        let Some(oid) = validate_commit_sha(&entry.oid) else {
-            return Ok(None);
+        let blob = match validate_commit_sha(&entry.oid) {
+            Some(oid) => self.github.git_blob(&oid, entry.size).await?,
+            None => None,
         };
-        Ok(self
-            .github
-            .git_blob(&oid, entry.size)
-            .await?
-            .filter(|bytes| bytes.len() == entry.size))
+        blob.filter(|bytes| bytes.len() == entry.size)
+            .map(Some)
+            .ok_or_else(|| incomplete_answer(path))
     }
 
     async fn file_entry(&mut self, path: &str) -> ForemandResult<Option<TreeEntry>> {
@@ -167,5 +195,40 @@ impl<'a> Tree<'a> {
             .iter()
             .find(|entry| entry.name == name && entry.is_file())
             .cloned())
+    }
+}
+
+/// Returns `None` when GitHub answers that the object does not exist or is not a `kind`.
+pub(super) fn answered_object<'a>(
+    data: &'a Value,
+    kind: &str,
+) -> ForemandResult<Option<&'a Value>> {
+    let object = data
+        .pointer("/repository/object")
+        .ok_or_else(|| incomplete_answer("repository object"))?;
+    let other_kind = object.get("__typename").is_some_and(|name| name != kind);
+    Ok(Some(object).filter(|object| !object.is_null() && !other_kind))
+}
+
+/// Reads a text file, or returns `None` when the revision has no such file or GitHub cannot send
+/// it as text.
+pub(super) async fn file_text(
+    github: &GitHubGateway<'_>,
+    revision: &str,
+    path: &str,
+) -> ForemandResult<Option<String>> {
+    const QUERY: &str = "query VisualQaFile($owner: String!, $repo: String!, $expr: String!) { repository(owner: $owner, name: $repo) { object(expression: $expr) { __typename ... on Blob { text isTruncated } } } }";
+    let expr = format!("{revision}:{path}");
+    let data = github.repo_query(QUERY, json!({"expr": expr})).await?;
+    let blob = answered_object(&data, "Blob")?;
+    blob.map_or(Ok(None), |blob| blob_text(blob, path))
+}
+
+/// Returns `None` for a binary file, or one that GitHub cut short.
+fn blob_text(blob: &Value, path: &str) -> ForemandResult<Option<String>> {
+    match (blob["isTruncated"].as_bool(), blob.get("text")) {
+        (Some(false), Some(Value::String(text))) => Ok(Some(text.clone())),
+        (Some(false), Some(Value::Null)) | (Some(true), _) => Ok(None),
+        _ => Err(incomplete_answer(path)),
     }
 }

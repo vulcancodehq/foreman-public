@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy, parse_config};
 use foreman_contract::sha256::canonical_json_digest;
+use foreman_github::GitHubError;
 use foreman_ipc::peer::{SidecarPeerUidError, resolve_sidecar_expected_peer_uid};
-use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
+use foreman_ipc::{IpcError, UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::{
     MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
 };
@@ -28,10 +29,13 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{ChangedFile, CheckRun, GitHubGateway};
 use crate::refine::{visual_acceptance_matcher, visual_recipes_for_paths};
 
-pub(super) use self::default_branch::{DefaultHead, reconcile_default_visual_qa};
-pub(super) use self::dispatch::AssessmentJobs;
-use self::dispatch::{Assessment, Availability, cancel_superseded};
+pub(super) use self::default_branch::{
+    DefaultHead, reconcile_default_visual_qa, wake_default_visual_qa,
+};
+use self::dispatch::{Assessment, Availability, Target, cancel_superseded};
+pub(super) use self::dispatch::{AssessmentJobs, JobKey};
 use self::evidence::{Evidence, EvidenceKey};
+use self::tree::file_text;
 use super::sync::RefreshedPullFiles;
 use super::{MergePlanRequest, SyncContext};
 
@@ -99,7 +103,7 @@ pub(super) async fn reconcile_pull_visual_qa(
             ctx.core.wakes.recovered(&key);
             match pass {
                 Pass::Settled => {}
-                Pass::Deferred(at) => keep_deadline(ctx, repo, pr, at),
+                Pass::Deferred(at) => keep_deadline(ctx, &attempt_key(repo, pr), at),
                 Pass::Arm { head } => {
                     ctx.tracker().maybe_auto_arm_and_park(repo, pr, &head).await;
                 }
@@ -127,7 +131,7 @@ pub(super) async fn wake_pull_visual_qa(
     match Box::pin(reconcile(&ctx, &repo, pr, &pull.head_sha, trigger)).await? {
         Pass::Settled => {}
         Pass::Deferred(at) if retry => run.next = Some(at),
-        Pass::Deferred(at) => keep_deadline(&ctx, &repo, pr, at),
+        Pass::Deferred(at) => keep_deadline(&ctx, &attempt_key(&repo, pr), at),
         Pass::Arm { head } => {
             let arm: BoxFuture<'static, ()> = Box::pin(async move {
                 ctx.tracker()
@@ -140,11 +144,9 @@ pub(super) async fn wake_pull_visual_qa(
     Ok(run)
 }
 
-fn keep_deadline(ctx: &SyncContext, repo: &str, pr: u64, at: i64) {
+fn keep_deadline(ctx: &SyncContext, key: &WakeKey, at: i64) {
     let cause = WakeCause::DeadlineStands;
-    ctx.core
-        .wakes
-        .raise(&attempt_key(repo, pr), Wake { at, cause });
+    ctx.core.wakes.raise(key, Wake { at, cause });
 }
 
 fn attempt_key(repo: &str, pr: u64) -> WakeKey {
@@ -157,7 +159,7 @@ fn attempt_key(repo: &str, pr: u64) -> WakeKey {
 pub(super) async fn cancel_closed_visual_qa(ctx: &SyncContext, repo: &str, pr: u64) {
     let _guard = ctx
         .visual_qa_locks
-        .get((repo.to_owned(), pr))
+        .get((repo.to_owned(), Target::Pull(pr)))
         .lock_owned()
         .await;
     let result = async {
@@ -202,7 +204,7 @@ async fn reconcile(
     };
     let _guard = ctx
         .visual_qa_locks
-        .get((repo.to_owned(), pr))
+        .get((repo.to_owned(), Target::Pull(pr)))
         .lock_owned()
         .await;
     let store = &ctx.core.store;
@@ -249,8 +251,7 @@ async fn reconcile(
     let (previous_pass, revocable_pass) =
         automatic_gate_passes(&runs, revision, pins.qa_app_id, default_target);
     let default_config = if default_target {
-        github
-            .file_at_ref(revision.base, ".github/foreman.yml")
+        file_text(&github, revision.base, ".github/foreman.yml")
             .await?
             .and_then(|text| parse_config(&text).ok())
     } else {
@@ -364,7 +365,6 @@ async fn reconcile_gate(
     if classification.reasons == ["acceptance_inputs_changed"] {
         return reconcile_acceptance(ctx, github, revision, &inputs, classification).await;
     }
-    revoke_gate(inputs.pool, github.repo(), revision, inputs.revocable_pass).await?;
     reconcile_owed(
         ctx,
         github,
@@ -588,30 +588,36 @@ async fn reconcile_owed(
     let digest = owed.classification.digest;
     let review_approved = pair_review_approved(&inputs.runs, revision.head, &inputs.pins);
     let availability = ctx.visual_qa_jobs.availability(repo, revision, digest);
-    if owed.retry && availability == Availability::Ready {
-        return Ok(Pass::Settled);
-    }
     let pass = || match availability {
         Availability::Deferred(at) => Pass::Deferred(at),
         _ => Pass::Settled,
     };
-    if owed.classification.previous.is_some_and(current_ui) {
-        let completed = availability == Availability::Completed;
-        if availability != Availability::Active
-            && gate_waits_for_review(&inputs.runs, revision, &inputs.pins, completed)
-        {
-            call_gate(inputs.pool, "qa.gate", repo, revision).await?;
-            if availability != Availability::RetryDue {
-                return Ok(pass());
-            }
-        }
-        if !availability.can_start() || !review_approved {
-            return Ok(pass());
-        }
+    let superseded = owed.retry && availability == Availability::Ready;
+    let classified = owed.classification.previous.is_some_and(current_ui);
+    let gate_waits = classified
+        && !superseded
+        && availability != Availability::Active
+        && gate_waits_for_review(
+            &inputs.runs,
+            revision,
+            &inputs.pins,
+            availability == Availability::Completed,
+        );
+    let assesses = review_approved
+        && availability.can_start()
+        && (!gate_waits || availability == Availability::RetryDue);
+    let evidence = if superseded || (classified && !assesses) {
+        None
+    } else {
+        Some(owed_evidence(ctx, github, revision, &owed, &inputs.issues).await?)
+    };
+    revoke_gate(inputs.pool, repo, revision, inputs.revocable_pass).await?;
+    if gate_waits {
+        call_gate(inputs.pool, "qa.gate", repo, revision).await?;
     }
-    let evidence = owed_evidence(ctx, github, revision, &owed, &inputs.issues).await
-        .inspect_err(|error| warn!(repo, pr = revision.pr, %error, "could not read pinned Visual QA evidence"))
-        .unwrap_or_default();
+    let Some(evidence) = evidence else {
+        return Ok(pass());
+    };
     let Classification {
         digest,
         previous,
@@ -619,21 +625,7 @@ async fn reconcile_owed(
         ..
     } = owed.classification;
     let ui = !evidence.screens.rows.is_empty();
-    let mut payload = classification_payload(
-        revision,
-        digest,
-        if ui { "ui" } else { "unknown" },
-        &reasons,
-    );
-    payload["obligations"] = serde_json::to_value(
-        evidence
-            .screens
-            .rows
-            .iter()
-            .map(|screen| screen.obligation(revision.head))
-            .collect::<Vec<_>>(),
-    )?;
-    evidence.add_uncertified(&mut payload)?;
+    let mut payload = evidence_payload(revision, digest, &reasons, &evidence)?;
     if let Some(att) = previous.filter(|att| richer_attestation(att)) {
         if !ui || att.get("delegation").is_some() {
             return Ok(pass());
@@ -660,6 +652,24 @@ async fn reconcile_owed(
         },
     );
     Ok(deferred.map_or(Pass::Settled, Pass::Deferred))
+}
+
+fn evidence_payload(
+    revision: PullRevision<'_>,
+    digest: &str,
+    reasons: &[&str],
+    evidence: &Evidence,
+) -> ForemandResult<Value> {
+    let screens = &evidence.screens.rows;
+    let classification = if screens.is_empty() { "unknown" } else { "ui" };
+    let mut payload = classification_payload(revision, digest, classification, reasons);
+    let obligations: Vec<_> = screens
+        .iter()
+        .map(|screen| screen.obligation(revision.head))
+        .collect();
+    payload["obligations"] = serde_json::to_value(obligations)?;
+    evidence.add_uncertified(&mut payload)?;
+    Ok(payload)
 }
 
 async fn owed_evidence(
@@ -694,19 +704,32 @@ async fn owed_evidence(
         recipes: owed.recipes.clone(),
         issues: issues.iter().copied().collect(),
     };
-    ctx.visual_qa_jobs
+    let evidence = ctx
+        .visual_qa_jobs
         .evidence
         .get_or_load(github, owed.classification.policy, key)
-        .await
+        .await;
+    match evidence {
+        Err(ForemandError::Plan(defect)) => {
+            warn_unclassified(github.repo(), revision.pr, &defect);
+            Ok(Arc::default())
+        }
+        read => read,
+    }
 }
 
 async fn same_head_repository(github: &GitHubGateway<'_>, pr: u64) -> ForemandResult<bool> {
     const QUERY: &str = "query VisualQaHeadRepository($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { headRepository { nameWithOwner } } } }";
     let data = github.repo_query(QUERY, json!({"pr": pr})).await?;
-    Ok(data
-        .pointer("/repository/pullRequest/headRepository/nameWithOwner")
-        .and_then(Value::as_str)
-        .is_some_and(|name| name.eq_ignore_ascii_case(github.repo())))
+    let incomplete = || incomplete_answer("pull request head repository");
+    let head = data
+        .pointer("/repository/pullRequest/headRepository")
+        .ok_or_else(incomplete)?;
+    if head.is_null() {
+        return Ok(false);
+    }
+    let name = head["nameWithOwner"].as_str().ok_or_else(incomplete)?;
+    Ok(name.eq_ignore_ascii_case(github.repo()))
 }
 
 fn warn_unclassified(repo: &str, pr: u64, reason: &str) {
@@ -827,12 +850,14 @@ async fn confirmed_files(
     trigger: VisualQaTrigger,
 ) -> ForemandResult<Option<Vec<ChangedFile>>> {
     let PullRevision { pr, head, base, .. } = revision;
+    let Some(pinned) = github.compare(base, head).await?.changed_files()? else {
+        return Ok(None);
+    };
     let files = match trigger {
         VisualQaTrigger::PullUpdated(Some(files)) if files.base_sha.eq_ignore_ascii_case(base) => {
             Some(files)
         }
-        VisualQaTrigger::PullUpdated(None) => return Ok(None),
-        VisualQaTrigger::PullUpdated(Some(_))
+        VisualQaTrigger::PullUpdated(_)
         | VisualQaTrigger::Backfill
         | VisualQaTrigger::RetryAttempt => {
             let Some(syncer) = &ctx.delta_syncer else {
@@ -848,18 +873,22 @@ async fn confirmed_files(
     };
     files.files.sort_unstable();
     files.files.dedup();
-    let pinned = github.compare(base, head).await?.complete_changes();
     if !revision.is_current(github).await? {
         return Ok(None);
     }
-    Ok(pinned.filter(|pinned| {
-        pinned
-            .iter()
-            .flat_map(ChangedFile::paths)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .eq(files.files.iter().map(String::as_str))
-    }))
+    let confirmed = pinned
+        .iter()
+        .flat_map(ChangedFile::paths)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .eq(files.files.iter().map(String::as_str));
+    Ok(confirmed.then_some(pinned))
+}
+
+/// GitHub answered without the part that was asked for, which says nothing about what exists.
+fn incomplete_answer(missing: &str) -> ForemandError {
+    let detail = format!("incomplete answer from GitHub: {missing}");
+    GitHubError::Json(serde::de::Error::custom(detail)).into()
 }
 
 fn latest_check<'a>(
@@ -980,7 +1009,7 @@ async fn qa_peer(ctx: &SyncContext) -> ForemandResult<(&UnixRpcPool, AppPins)> {
     let ping: QaPing = pool
         .call_typed("qa.ping", json!({}))
         .await
-        .map_err(|error| ForemandError::Plan(error.to_string()))?;
+        .map_err(qa_error)?;
     let pins = ping.app_identities;
     if pins.foreman_app_id == 0 || pins.qa_app_id == 0 || pins.foreman_app_id == pins.qa_app_id {
         return Err(ForemandError::Plan(
@@ -1001,8 +1030,22 @@ async fn call_gate(
         json!({"repo": repo, "pr": pr, "head_sha": head, "base_sha": base}),
     )
     .await
-    .map_err(|error| ForemandError::Plan(error.to_string()))?;
+    .map_err(qa_error)?;
     Ok(())
+}
+
+/// Keeps the time a refused call may be retried at, such as when GitHub's quota resets.
+fn qa_error(error: IpcError) -> ForemandError {
+    let message = error.to_string();
+    match error {
+        IpcError::Remote {
+            retry_at: Some(at), ..
+        } => ForemandError::ConcurrencyLimit {
+            message,
+            retry_at: Some(at),
+        },
+        _ => ForemandError::Plan(message),
+    }
 }
 
 async fn qa_gate_pool(ctx: &SyncContext) -> Result<&UnixRpcPool, SidecarPeerUidError> {

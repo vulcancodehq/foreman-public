@@ -172,9 +172,11 @@ impl Wakes {
     }
 }
 
-fn quota_reset(error: &ForemandError) -> Option<i64> {
-    let ForemandError::GitHub(error) = error else {
-        return None;
+pub(crate) fn quota_reset(error: &ForemandError) -> Option<i64> {
+    let error = match error {
+        ForemandError::GitHub(error) => error,
+        ForemandError::ConcurrencyLimit { retry_at, .. } => return *retry_at,
+        _ => return None,
     };
     match error.root_cause() {
         GitHubError::RateLimited { retry_at, .. }

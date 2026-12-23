@@ -1657,6 +1657,56 @@ async fn managed_pull_assessment_refuses_stale_or_untrusted_revisions() {
 }
 
 #[tokio::test]
+async fn exhausted_github_quota_is_reported_with_its_reset_and_held_instead_of_failed() {
+    const RESET: i64 = 4_000_000_000;
+    let dir = tempdir().unwrap();
+    let gh = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", RESET.to_string())
+                .set_body_json(json!({"message": "API rate limit exceeded"})),
+        )
+        .mount(&gh)
+        .await;
+    let rig = spawn_qad(
+        dir.path(),
+        gh.uri(),
+        Store::open(dir.path().join("qad.db")).unwrap(),
+        (BTreeMap::new(), ""),
+        (UID_FOUNDER, Default::default()),
+    );
+    let (head, base) = (hex_n('a', 40), hex_n('b', 40));
+    let png = make_png(8, 8, [8, 24, 32, 255], None);
+    let revision = json!({"repo": "acme/app", "pr": 42, "head_sha": head, "base_sha": base});
+    let mut merge = managed_assessment(43, &head, &base, &png);
+    merge["target"] = json!("default_branch");
+    let sock = &rig.cfg.founder_socket_path;
+    for (op, params) in [
+        ("qa.assess", managed_assessment(42, &head, &base, &png)),
+        ("qa.assess", merge),
+        ("qa.gate", revision.clone()),
+        ("qa.revoke_non_ui_gate", revision),
+    ] {
+        let response = rpc_raw(sock, op, params).await;
+        let error = response.error().unwrap();
+        assert_eq!(
+            (error.code.as_str(), error.retry_at),
+            (ERR_RATE_LIMITED, Some(RESET)),
+            "{op}"
+        );
+    }
+    let observed = rpc_ok(sock, "qa.watch_events", json!({})).await;
+    let observed = observed.as_array().unwrap();
+    assert_eq!(observed.len(), 2);
+    assert!(observed.iter().all(|row| row["state"] == "held"));
+    rig.tx.send(true).unwrap();
+    rig.task.await.unwrap().unwrap();
+    rig.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn already_assessed_pull_refreshes_its_gate_without_replaying() {
     let dir = tempdir().unwrap();
     let gh = MockServer::start().await;

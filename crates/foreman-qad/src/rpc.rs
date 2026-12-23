@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use foreman_protocol::diag::VisualState;
 pub use foreman_protocol::{
     ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS,
-    ERR_NOT_FOUND, ERR_SHUTTING_DOWN, ERR_UNKNOWN_OP,
+    ERR_NOT_FOUND, ERR_RATE_LIMITED, ERR_SHUTTING_DOWN, ERR_UNKNOWN_OP,
 };
 use foreman_protocol::{PeerRole, RpcError};
 use foreman_qa::pipeline::PinnedScreen;

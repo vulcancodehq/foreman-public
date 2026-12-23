@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use foreman_github::{GitHubClient, RequestOptions, SecretString};
+use foreman_github::{GitHubClient, GitHubError, RequestOptions, SecretString};
 use foreman_host_config::roles::RolesError;
 use foreman_ipc::{
     BoundUnixSocket, BoxFuture as IpcBoxFuture, IpcError, PeerCredentials, RpcAction,
@@ -48,9 +48,9 @@ use crate::peer::{Clock, PeerAuthenticator, QaChannel, is_peer_allowed_on_channe
 use crate::rpc::{
     AssessParams, AssessmentTarget, CancelTarget, ERR_BROKER_ERROR, ERR_CANCELLED, ERR_FORBIDDEN,
     ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_FOUND, ERR_QA_ERROR,
-    ERR_SHUTTING_DOWN, ERR_STORE_ERROR, ERR_UNKNOWN_OP, GateParams, PublishParams, QaOp,
-    is_op_allowed_on_channel, parse_assess_params, parse_cancel_params, parse_gate_params,
-    parse_publish_params_with_policy, parse_status_params,
+    ERR_RATE_LIMITED, ERR_SHUTTING_DOWN, ERR_STORE_ERROR, ERR_UNKNOWN_OP, GateParams,
+    PublishParams, QaOp, is_op_allowed_on_channel, parse_assess_params, parse_cancel_params,
+    parse_gate_params, parse_publish_params_with_policy, parse_status_params,
 };
 use crate::vision_backend::{VisionBackend, VisionSelection, sweep_orphaned_vision_dirs_in};
 use watch_events::{QaSubject, QaWatch, assessment_change, gate_change};
@@ -1178,6 +1178,13 @@ fn map_store(e: impl std::fmt::Display) -> RpcError {
     rpc_err(ERR_STORE_ERROR, e.to_string())
 }
 fn map_qa(e: QaError) -> RpcError {
+    if let QaError::GitHub(github) = &e
+        && let GitHubError::RateLimited { retry_at, .. }
+        | GitHubError::SecondaryRateLimited { retry_at, .. } = github.root_cause()
+    {
+        let reset = retry_at.timestamp() + i64::from(retry_at.timestamp_subsec_nanos() > 0);
+        return RpcError::with_retry_at(ERR_RATE_LIMITED, e.to_string(), reset);
+    }
     let code = match &e {
         QaError::InvalidInput {
             field: "finding_box",
@@ -1342,10 +1349,48 @@ impl QadServer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use foreman_github::{GitHubError, Priority, RateLimitBucket, RateLimitReason};
     use foreman_qa::{PixelBox, QaError, RgbaImage, mark_findings};
 
     use super::map_qa;
-    use crate::rpc::{ERR_INVALID_PARAMS, ERR_QA_ERROR};
+    use crate::rpc::{ERR_GITHUB_ERROR, ERR_INVALID_PARAMS, ERR_QA_ERROR, ERR_RATE_LIMITED};
+
+    #[test]
+    fn only_quota_errors_carry_the_second_by_which_github_has_reset() {
+        let reset = |millis| chrono::DateTime::from_timestamp_millis(millis).unwrap();
+        let secondary = || GitHubError::SecondaryRateLimited {
+            bucket: RateLimitBucket::Core,
+            retry_after: Duration::from_secs(90),
+            retry_at: reset(1_700_000_000_001),
+        };
+        let primary = GitHubError::RateLimited {
+            bucket: RateLimitBucket::Graphql,
+            priority: Priority::Normal,
+            retry_at: reset(1_700_000_000_000),
+            reason: RateLimitReason::PrimaryExhausted,
+        };
+        let unavailable = GitHubError::Api {
+            status: 503,
+            message: String::new(),
+            body: None,
+        };
+        for (error, code, retry_at) in [
+            (primary, ERR_RATE_LIMITED, Some(1_700_000_000)),
+            (secondary(), ERR_RATE_LIMITED, Some(1_700_000_001)),
+            (
+                GitHubError::Shared(Arc::new(secondary())),
+                ERR_RATE_LIMITED,
+                Some(1_700_000_001),
+            ),
+            (unavailable, ERR_GITHUB_ERROR, None),
+        ] {
+            let mapped = map_qa(error.into());
+            assert_eq!((mapped.code.as_str(), mapped.retry_at), (code, retry_at));
+        }
+    }
 
     #[test]
     fn vision_finding_and_request_errors_receive_distinct_rpc_codes() {

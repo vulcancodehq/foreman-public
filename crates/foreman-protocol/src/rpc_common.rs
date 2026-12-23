@@ -15,6 +15,8 @@ pub const ERR_SHUTTING_DOWN: &str = "shutting_down";
 pub const ERR_INTERNAL: &str = "internal_error";
 pub const ERR_BROKER_ERROR: &str = "broker_error";
 pub const ERR_GITHUB_ERROR: &str = "github_error";
+/// GitHub's quota is exhausted. The error's `retry_at` says when it resets.
+pub const ERR_RATE_LIMITED: &str = "rate_limited";
 pub const ERR_OUTSIDE_GOAL: &str = "outside_goal";
 
 /// Empty strict parameter object rejecting any unexpected fields.

@@ -508,6 +508,10 @@ A QA daemon refusal with `invalid_params` ends retries for the current PR head, 
 
 `foremand` retries other failed PR assessments when their backoff ends: 60 seconds after the first failure, doubling to 30 minutes. It stops after six failures for the same head, base and policy. A retry never starts the first assessment of a new head or base; webhooks, catch-up sync and retried passes do. An assessment that the QA daemon refuses for capacity, cancels, or never accepts because it is unreachable or shutting down does not count as a failure. It is retried after 15 seconds, doubling to 5 minutes. A Visual QA pass that fails on a GitHub or sidecar error uses the same 15-second backoff, or waits until GitHub's quota resets when the error gives a reset time. Unrelated webhooks and host pressure do not postpone these retries. `foremand` logs each one as `wake scheduled`, `wake replaced`, `wake run` and `wake settled`, with its key, cause and due time.
 
+A pass that cannot read a PR's changed files or evidence is retried on the same 15-second backoff. Until a retry succeeds, it publishes no `Visual QA classification` and leaves a passing `Visual QA` check in place. When GitHub's quota runs out during an assessment, the QA daemon refuses it with `rate_limited` and the reset time. That does not count as a failure, and the next attempt waits for the reset.
+
+Default-branch assessments follow the same retry rules, and each commit keeps its own deadline. A push or sync does not bring that deadline forward. When GitHub answers that no merged pull request is behind a commit, `foremand` asks again after 60 seconds and once more 120 seconds later, then stops. A merge webhook for that commit restarts the search. A failed or incomplete answer is retried and does not count towards the three. A commit whose evidence is itself invalid or over the limits is not assessed, and `foremand` logs a warning. After a restart, only the branch's current commit is picked up again.
+
 #### foreman verify
 
 ```sh

@@ -378,7 +378,10 @@ impl MockTrackerState {
                 let config = self.config_yaml.as_ref();
                 let default = config.filter(|_| expr.ends_with(":.github/foreman.yml"));
                 let file = self.file_at_ref.get(expr).map_or(default, Option::as_ref);
-                ("object", json!(file.map(|text| json!({ "text": text }))))
+                (
+                    "object",
+                    json!(file.map(|text| json!({ "text": text, "isTruncated": false }))),
+                )
             }
             _ => return Err(unexpected(query)),
         };

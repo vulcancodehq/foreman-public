@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::slice;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ const FOREMAN_APP: u64 = 1001;
 const REVIEWER_APP: u64 = 2001;
 const QA_APP: u64 = 3001;
 const HANG_GUARD: Duration = Duration::from_secs(10);
-const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [Pair review, Visual QA]\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n";
+const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [Pair review, Visual QA]\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n  generated_acceptance:\n    - path: generated.json\n      recipes: [recipes/screen#header]\n";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
 
 struct ScheduledWakes(mpsc::UnboundedSender<i64>);
@@ -91,7 +92,7 @@ impl Subscriber for ScheduledWakes {
     fn exit(&self, _: &span::Id) {}
 }
 
-struct ChangedFiles(&'static str);
+struct ChangedFiles(Vec<&'static str>, Arc<Mutex<Script>>);
 
 impl TrackerDeltaClient for ChangedFiles {
     fn fetch_issues_delta<'a>(
@@ -134,7 +135,12 @@ impl TrackerDeltaClient for ChangedFiles {
         _: &'a RepoSlug,
         _: u64,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<String>>>> {
-        Box::pin(async { Ok(Some(vec![self.0.to_owned()])) })
+        Box::pin(async {
+            match self.1.lock().unwrap().broken_answer(FILE_LISTING) {
+                Some(answer) => answer.map(|_| None),
+                None => Ok(Some(self.0.iter().map(ToString::to_string).collect())),
+            }
+        })
     }
 }
 
@@ -159,6 +165,15 @@ impl MergePlanEvaluator for ApproveMergePlan {
 
 type Outage = Box<dyn Fn() -> GitHubError + Send>;
 
+const FILE_LISTING: &str = "pull request file listing";
+
+/// Every read that names `target` gets `answer`, or an HTTP 503 without one.
+struct BrokenRead {
+    target: &'static str,
+    answer: Option<Value>,
+    served: bool,
+}
+
 struct ClockStep {
     during: &'static str,
     to: i64,
@@ -168,8 +183,9 @@ struct Script {
     clock: Arc<AtomicClock>,
     clock_step: Option<ClockStep>,
     gate_after_review: Option<&'static str>,
-    qa_unreachable: bool,
+    qa_refuses: Option<RpcError>,
     github_outage: Option<Outage>,
+    broken_read: Option<BrokenRead>,
     assessments: VecDeque<&'static str>,
     live: HashMap<String, Value>,
 }
@@ -180,8 +196,9 @@ impl Script {
             clock,
             clock_step: None,
             gate_after_review: None,
-            qa_unreachable: false,
+            qa_refuses: None,
             github_outage: None,
+            broken_read: None,
             assessments: VecDeque::new(),
             live,
         }
@@ -192,6 +209,24 @@ impl Script {
             self.clock.set(step.to);
         }
     }
+
+    fn broken_answer(&mut self, read: &str) -> Option<ForemandResult<Value>> {
+        let broken = self.broken_read.as_mut()?;
+        if !read.contains(broken.target) {
+            return None;
+        }
+        broken.served = true;
+        Some(broken.answer.clone().ok_or_else(|| {
+            let message = "scripted outage".into();
+            let (status, body) = (503, None);
+            GitHubError::Api {
+                status,
+                message,
+                body,
+            }
+            .into()
+        }))
+    }
 }
 
 struct Rig {
@@ -201,12 +236,19 @@ struct Rig {
     script: Arc<Mutex<Script>>,
     scheduled: mpsc::UnboundedReceiver<i64>,
     assessed: mpsc::UnboundedReceiver<Value>,
-    changed_file: &'static str,
+    changed_files: Vec<&'static str>,
     base: String,
     heads: [String; 2],
 }
 
 fn with_rig<F: Future<Output = ()>>(changed_file: &'static str, test: impl FnOnce(Rig) -> F) {
+    with_changes(vec![changed_file], test);
+}
+
+fn with_changes<F: Future<Output = ()>>(
+    changed_files: Vec<&'static str>,
+    test: impl FnOnce(Rig) -> F,
+) {
     let (log, scheduled) = mpsc::unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -243,7 +285,10 @@ fn with_rig<F: Future<Output = ()>>(changed_file: &'static str, test: impl FnOnc
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
             PressureLevel::Critical,
         )))
-        .with_delta_client(Arc::new(ChangedFiles(changed_file)))
+        .with_delta_client(Arc::new(ChangedFiles(
+            changed_files.clone(),
+            script.clone(),
+        )))
         .with_tracker_write(github.clone())
         .with_merge_planner(Arc::new(ApproveMergePlan));
     tracing::subscriber::with_default(ScheduledWakes(log), || {
@@ -261,7 +306,7 @@ fn with_rig<F: Future<Output = ()>>(changed_file: &'static str, test: impl FnOnc
                 script,
                 scheduled,
                 assessed,
-                changed_file,
+                changed_files,
                 base,
                 heads,
             })
@@ -305,7 +350,22 @@ fn ui_evidence(base: &str) -> HashMap<String, Value> {
             format!("/repos/{REPO}/git/blobs/{oid}"),
             json!({"encoding": "base64", "size": png.len(), "sha": oid, "content": PNG}),
         ),
+        (
+            format!("/repos/{REPO}/git/blobs/{}", "a".repeat(40)),
+            json!({"encoding": "base64", "size": scenario.len(), "sha": "a".repeat(40),
+                "content": base64::engine::general_purpose::STANDARD.encode(&scenario)}),
+        ),
     ])
+}
+
+fn add_file(live: &mut HashMap<String, Value>, directory: &str, name: &str, text: &str) {
+    let oid = &sha256_hex(text.as_bytes())[..40];
+    let entries = live.get_mut(directory).unwrap()["entries"].as_array_mut();
+    let entry = json!({"name": name, "oid": oid, "size": text.len(), "mode": 0o100644});
+    entries.unwrap().push(entry);
+    let content = base64::engine::general_purpose::STANDARD.encode(text);
+    let blob = json!({"encoding": "base64", "size": text.len(), "sha": oid, "content": content});
+    live.insert(format!("/repos/{REPO}/git/blobs/{oid}"), blob);
 }
 
 fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &str) {
@@ -331,14 +391,20 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
         if let RecordedCall::RestGet(path) = call {
             script.step_clock(path);
         }
+        let read = match call {
+            RecordedCall::RestGet(path) => path.clone(),
+            RecordedCall::GraphqlQuery(query, vars) => format!("{query} {vars}"),
+            _ => return None,
+        };
+        if let Some(answer) = script.broken_answer(&read) {
+            return Some(answer);
+        }
+        if let Some(outage) = &script.github_outage {
+            return Some(Err(outage().into()));
+        }
         let object = |key: &Value| script.live.get(key.as_str().unwrap()).cloned();
         match call {
-            RecordedCall::RestGet(path) => {
-                if let Some(outage) = &script.github_outage {
-                    return Some(Err(outage().into()));
-                }
-                script.live.get(path).cloned().map(Ok)
-            }
+            RecordedCall::RestGet(path) => script.live.get(path).cloned().map(Ok),
             RecordedCall::GraphqlQuery(query, vars) => {
                 let object = if query.contains("VisualQaHeadRepository") {
                     let head = json!({"headRepository": {"nameWithOwner": REPO}});
@@ -349,6 +415,8 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
                     ));
                 } else if query.contains("VisualQaTree") {
                     json!(object(&vars["expr"]))
+                } else if query.contains("VisualQaMerge") {
+                    json!(object(&json!(merge_key(vars["sha"].as_str().unwrap()))))
                 } else if query.contains("VisualQaDeclarationPin") {
                     json!({"history": {"nodes": [{"oid": pin}]}})
                 } else {
@@ -369,12 +437,12 @@ fn serve_qa(
     let (github, script) = (github.clone(), script.clone());
     MockUnixRpcServer::start("qa-founder.sock", move |op, params| match op {
         "qa.watch_events" => Ok(json!([])),
-        "qa.ping" if script.lock().unwrap().qa_unreachable => {
-            Err(RpcError::new("unavailable", "qa daemon is restarting"))
-        }
-        "qa.ping" => Ok(json!({"app_identities": {
-            "foreman_app_id": FOREMAN_APP, "qa_app_id": QA_APP, "reviewer_app_id": REVIEWER_APP,
-        }})),
+        "qa.ping" => match script.lock().unwrap().qa_refuses.clone() {
+            Some(refusal) => Err(refusal),
+            None => Ok(json!({"app_identities": {
+                "foreman_app_id": FOREMAN_APP, "qa_app_id": QA_APP, "reviewer_app_id": REVIEWER_APP,
+            }})),
+        },
         "qa.assess" => {
             let outcome = script.lock().unwrap().assessments.pop_front();
             assessed.send(params.clone()).unwrap();
@@ -395,8 +463,33 @@ fn serve_qa(
             github.state().check_runs.push(gate);
             Ok(json!({"gate_check_run_id": 9_000}))
         }
+        "qa.revoke_non_ui_gate" => {
+            for check in &mut github.state().check_runs {
+                if check["app"]["id"] == QA_APP && check["head_sha"] == params["head_sha"] {
+                    check["conclusion"] = json!("action_required");
+                }
+            }
+            Ok(json!({"gate_check_run_id": null}))
+        }
         _ => Err(RpcError::new("unknown_op", op)),
     })
+}
+
+fn quota_exhausted_until(reset: i64) -> Option<Outage> {
+    Some(Box::new(move || GitHubError::RateLimited {
+        bucket: RateLimitBucket::Core,
+        priority: Priority::Critical,
+        retry_at: chrono::DateTime::from_timestamp(reset, 0).unwrap(),
+        reason: RateLimitReason::PrimaryExhausted,
+    }))
+}
+
+fn qa_restarting() -> Option<RpcError> {
+    Some(RpcError::new("unavailable", "qa daemon is restarting"))
+}
+
+fn merge_key(sha: &str) -> String {
+    format!("merge:{sha}")
 }
 
 fn gate_check(id: u64, head: &str, conclusion: &str, reason: &str) -> Value {
@@ -416,11 +509,16 @@ impl Rig {
         });
         let path = format!("/repos/{REPO}/pulls/{PR}");
         self.script.lock().unwrap().live.insert(path, live);
+        let changed: Vec<_> = self
+            .changed_files
+            .iter()
+            .map(|path| json!({"filename": path, "status": "modified"}))
+            .collect();
         let mut github = self.github.state();
         github.compare_responses.insert(
             format!("{}...{head}", self.base),
             json!({"status": "ahead", "total_commits": 1,
-                "files": [{"filename": self.changed_file, "status": "modified"}]}),
+                "files": changed}),
         );
         drop(github);
         if approved {
@@ -463,6 +561,69 @@ impl Rig {
             json!({"action": action, "pull_request": pull}),
         )
         .await;
+    }
+
+    fn break_read(&self, target: &'static str, answer: Option<Value>) {
+        self.script.lock().unwrap().broken_read = Some(BrokenRead {
+            target,
+            answer,
+            served: false,
+        });
+    }
+
+    fn repair_read(&self, case: &str) {
+        let broken = self.script.lock().unwrap().broken_read.take().unwrap();
+        assert!(broken.served, "{case}: the pass never made this read");
+    }
+
+    /// Makes `sha` a default-branch commit that merged `pull`, or that no pull request merged as.
+    fn publish_merge(&self, sha: &str, parent: &str, pull: Option<u64>) {
+        let merged_as = |number: u64, base: &str, oid: &str| {
+            json!({"number": number, "merged": true, "baseRefName": base, "mergeCommit": {"oid": oid},
+                "closingIssuesReferences": {"nodes": []}})
+        };
+        let mut pulls = vec![
+            json!({"number": 1, "merged": false}),
+            merged_as(2, "release", sha),
+            merged_as(3, "main", parent),
+        ];
+        pulls.extend(pull.map(|number| merged_as(number, "main", sha)));
+        let commit = json!({
+            "parents": {"nodes": [{"oid": parent}]},
+            "associatedPullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": pulls},
+        });
+        self.script
+            .lock()
+            .unwrap()
+            .live
+            .insert(merge_key(sha), commit);
+    }
+
+    async fn push(&self, sha: &str) {
+        self.deliver("push", json!({"ref": "refs/heads/main", "after": sha}))
+            .await;
+    }
+
+    async fn deliver_merge(&self, sha: &str) {
+        let merged = json!({
+            "number": PR, "state": "closed", "merged": true, "merge_commit_sha": sha,
+            "draft": false, "body": "", "head": {"sha": self.heads[1], "ref": "feat/7-ui"},
+            "base": {"sha": self.base, "ref": "main"},
+        });
+        let body = json!({"action": "closed", "pull_request": merged});
+        self.deliver("pull_request", body).await;
+    }
+
+    fn merge_lookups(&self) -> usize {
+        let calls = self.github.calls();
+        let lookup = |call: &&RecordedCall| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.contains("VisualQaMerge"));
+        calls.iter().filter(lookup).count()
+    }
+
+    fn checks(&self, name: &str) -> Vec<Value> {
+        let mut checks = self.github.state().check_runs.clone();
+        checks.retain(|check| check["name"] == name);
+        checks
     }
 
     async fn next_due(&mut self) -> i64 {
@@ -530,24 +691,24 @@ fn failed_visual_qa_passes_are_retried_until_one_dispatches() {
     with_rig("ui/header.ts", async |mut rig: Rig| {
         let head = rig.heads[0].clone();
         rig.publish_head(&head, true);
-        rig.script.lock().unwrap().qa_unreachable = true;
+        rig.script.lock().unwrap().qa_refuses = qa_restarting();
         rig.deliver_pull("opened", &head).await;
         assert_eq!(rig.next_due().await, 15);
         rig.tick_after(15).await;
         assert_eq!(rig.next_due().await, 30);
+        let reset = rig.clock.get() + 30 + 200;
+        rig.script.lock().unwrap().qa_refuses =
+            Some(RpcError::with_retry_at("rate_limited", "quota", reset));
+        rig.tick_after(30).await;
+        assert_eq!(rig.next_due().await, 200);
 
-        let reset = rig.clock.get() + 30 + 400;
+        let reset = rig.clock.get() + 200 + 400;
         {
             let mut script = rig.script.lock().unwrap();
-            script.qa_unreachable = false;
-            script.github_outage = Some(Box::new(move || GitHubError::RateLimited {
-                bucket: RateLimitBucket::Core,
-                priority: Priority::Critical,
-                retry_at: chrono::DateTime::from_timestamp(reset, 0).unwrap(),
-                reason: RateLimitReason::PrimaryExhausted,
-            }));
+            script.qa_refuses = None;
+            script.github_outage = quota_exhausted_until(reset);
         }
-        rig.tick_after(30).await;
+        rig.tick_after(200).await;
         assert_eq!(rig.next_due().await, 400);
         rig.script.lock().unwrap().github_outage = None;
         rig.tick_after(399).await;
@@ -579,10 +740,10 @@ fn a_deadline_survives_the_clock_moving_while_a_pass_runs() {
             rig.script.lock().unwrap().gate_after_review = Some("qa_review_missing");
             if pass_at < 60 {
                 rig.clock.set(NOW + pass_at - 15);
-                rig.script.lock().unwrap().qa_unreachable = true;
+                rig.script.lock().unwrap().qa_refuses = qa_restarting();
                 rig.deliver_review(review).await;
                 assert_eq!(rig.next_due().await, 15, "{call}");
-                rig.script.lock().unwrap().qa_unreachable = false;
+                rig.script.lock().unwrap().qa_refuses = None;
             }
             rig.script.lock().unwrap().clock_step = Some(ClockStep {
                 during: call,
@@ -628,64 +789,70 @@ fn a_retry_deadline_starts_nothing_for_a_closed_pull_or_another_head() {
     }
 }
 
+/// Lets `rig` delegate the acceptance of the pull request's first head, and returns its lane.
+async fn delegate_acceptance(rig: &Rig) -> String {
+    let issue = PR + 100;
+    let head = rig.heads[0].clone();
+    let refreshed = foreman_store::format_rfc3339_utc(NOW);
+    let mut item = make_issue(REPO, issue, "open");
+    item.issue_type = Some("Task".into());
+    item.body = format!(
+        "## Goal\nShip\n\n## Done when\n- [ ] Passes\n\n## Out of scope\nNone\n\n## Choices made\nDirect\n\n## Foreman\n```yaml\nlane:\n  base: {}\n  refreshed_at: {refreshed}\n  touches: [src/a.rs]\n```\n",
+        rig.base
+    );
+    let node = MockIssue::new(
+        &item.title,
+        &item.body,
+        Some("Task"),
+        None,
+        item.labels.clone(),
+    );
+    rig.github.seed_issue(REPO, issue, node);
+    let branch = format!("fix/{issue}-acceptance");
+    let mut live = MockPull::open(&branch, &head, vec![issue]);
+    live.node["baseRefOid"] = json!(rig.base);
+    live.node["body"] = json!(format!("Closes #{issue}"));
+    rig.github.seed_pull(REPO, PR, live);
+
+    let core = rig.daemon.core();
+    core.store.upsert_issue(item).await.unwrap();
+    let grant = AuthorityGrantParams {
+        repo: REPO.into(),
+        id: "acceptance".into(),
+        allow: vec![AuthorityAction::AcceptanceChange],
+        expires: foreman_store::format_rfc3339_utc(NOW + 86_400),
+        actor: None,
+        subjects: vec![issue],
+        retry_allowance: None,
+        intake_org: None,
+        environment: None,
+        workload: None,
+        staging_reasons: vec![],
+        expect_revision: None,
+        dry_run: false,
+    };
+    handle_authority_grant(core, grant).await.unwrap();
+    let attempt = Uuid::new_v4().to_string();
+    let lane = LaneRecord {
+        state: LaneState::Running,
+        pr_number: Some(PR),
+        ..starting_lane(&attempt, REPO, issue, 1)
+    };
+    core.store.insert_lane(lane).await.unwrap();
+    let mut pull = make_pull(REPO, PR, &head, &rig.base);
+    pull.branch = branch;
+    pull.closing_issues = vec![issue];
+    core.store.upsert_pull(pull).await.unwrap();
+    attempt
+}
+
 #[test]
 fn a_retried_pass_arms_a_delegated_acceptance_pull_and_parks_its_lane() {
     with_rig("recipes/screen/checks.json", async |mut rig: Rig| {
-        let issue = PR + 100;
         let head = rig.heads[0].clone();
-        let refreshed = foreman_store::format_rfc3339_utc(NOW);
-        let mut item = make_issue(REPO, issue, "open");
-        item.issue_type = Some("Task".into());
-        item.body = format!(
-            "## Goal\nShip\n\n## Done when\n- [ ] Passes\n\n## Out of scope\nNone\n\n## Choices made\nDirect\n\n## Foreman\n```yaml\nlane:\n  base: {}\n  refreshed_at: {refreshed}\n  touches: [src/a.rs]\n```\n",
-            rig.base
-        );
-        let node = MockIssue::new(
-            &item.title,
-            &item.body,
-            Some("Task"),
-            None,
-            item.labels.clone(),
-        );
-        rig.github.seed_issue(REPO, issue, node);
-        let branch = format!("fix/{issue}-acceptance");
-        let mut live = MockPull::open(&branch, &head, vec![issue]);
-        live.node["baseRefOid"] = json!(rig.base);
-        live.node["body"] = json!(format!("Closes #{issue}"));
-        rig.github.seed_pull(REPO, PR, live);
-
-        let core = rig.daemon.core();
-        core.store.upsert_issue(item).await.unwrap();
-        let grant = AuthorityGrantParams {
-            repo: REPO.into(),
-            id: "acceptance".into(),
-            allow: vec![AuthorityAction::AcceptanceChange],
-            expires: foreman_store::format_rfc3339_utc(NOW + 86_400),
-            actor: None,
-            subjects: vec![issue],
-            retry_allowance: None,
-            intake_org: None,
-            environment: None,
-            workload: None,
-            staging_reasons: vec![],
-            expect_revision: None,
-            dry_run: false,
-        };
-        handle_authority_grant(core, grant).await.unwrap();
-        let attempt = Uuid::new_v4().to_string();
-        let lane = LaneRecord {
-            state: LaneState::Running,
-            pr_number: Some(PR),
-            ..starting_lane(&attempt, REPO, issue, 1)
-        };
-        core.store.insert_lane(lane).await.unwrap();
-        let mut pull = make_pull(REPO, PR, &head, &rig.base);
-        pull.branch = branch;
-        pull.closing_issues = vec![issue];
-        core.store.upsert_pull(pull).await.unwrap();
-
+        let attempt = delegate_acceptance(&rig).await;
         rig.publish_head(&head, true);
-        rig.script.lock().unwrap().qa_unreachable = true;
+        rig.script.lock().unwrap().qa_refuses = qa_restarting();
         let review = rig.github.state().check_runs[0].clone();
         rig.deliver_review(review).await;
         assert_eq!(rig.next_due().await, 15);
@@ -693,10 +860,486 @@ fn a_retried_pass_arms_a_delegated_acceptance_pull_and_parks_its_lane() {
         let state = || async { store.get_lane(&attempt).await.unwrap().unwrap().state };
         assert_eq!(state().await, LaneState::Running);
 
-        rig.script.lock().unwrap().qa_unreachable = false;
+        rig.script.lock().unwrap().qa_refuses = None;
         rig.tick_after(15).await;
         assert_eq!(state().await, LaneState::ParkedArmed);
         assert!(store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+/// The tree that `live` serves at `key`, listing only `names`, or `null` without any.
+fn listing_only(live: &HashMap<String, Value>, key: &str, names: Option<&[&str]>) -> Value {
+    let Some(names) = names else {
+        return Value::Null;
+    };
+    let mut tree = live[key].clone();
+    let entries = tree["entries"].as_array_mut().unwrap();
+    entries.retain(|entry| names.contains(&entry["name"].as_str().unwrap()));
+    assert_eq!(entries.len(), names.len(), "{names:?}");
+    tree
+}
+
+#[test]
+fn a_changed_input_missing_from_the_head_tree_is_retried_before_acceptance() {
+    type Directory = (&'static str, &'static str);
+    type Listed = Option<&'static [&'static str]>;
+    type Case = (Vec<&'static str>, Directory, Listed, bool);
+    const DESIGN: Directory = ("qa/designs/7-demo", ":qa/designs/7-demo\"");
+    const ROOT: Directory = ("", ":\",");
+    const NESTED: &str = "qa/designs/7-demo/assets/illustration.svg";
+    let cases: [Case; 8] = [
+        (vec![NESTED], DESIGN, None, false),
+        (
+            vec![NESTED],
+            DESIGN,
+            Some(&["header.json", "header.png"]),
+            false,
+        ),
+        (vec!["qa/designs/7-demo/header.json"], DESIGN, None, true),
+        (
+            vec!["qa/designs/7-demo/header.json"],
+            DESIGN,
+            Some(&["header.png"]),
+            true,
+        ),
+        (vec!["qa/designs/7-demo/header.png"], DESIGN, None, true),
+        (
+            vec!["qa/designs/7-demo/header.png"],
+            DESIGN,
+            Some(&["header.json"]),
+            true,
+        ),
+        (
+            vec!["qa/designs/7-demo/uncertified.yml"],
+            DESIGN,
+            Some(&["header.json", "header.png"]),
+            false,
+        ),
+        (
+            vec!["recipes/screen/checks.json", "generated.json"],
+            ROOT,
+            Some(&["README.md"]),
+            true,
+        ),
+    ];
+    for (changed, (directory, read), listed, delegated) in cases {
+        let case = format!("{changed:?} changed, only {listed:?} listed");
+        with_changes(changed, async |mut rig: Rig| {
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            let partial = {
+                let live = &mut rig.script.lock().unwrap().live;
+                live.extend(ui_evidence(&head));
+                let root = format!("{head}:");
+                live.insert(root.clone(), json!({"entries": []}));
+                add_file(live, &root, "README.md", "App");
+                add_file(live, &root, "generated.json", "{}");
+                let design = format!("{head}:qa/designs/7-demo");
+                let assets = format!("{design}/assets");
+                live.insert(assets.clone(), json!({"entries": []}));
+                add_file(live, &assets, "illustration.svg", "<svg/>");
+                let entries = live.get_mut(&design).unwrap()["entries"].as_array_mut();
+                entries
+                    .unwrap()
+                    .push(json!({"name": "assets", "oid": head, "size": 0, "mode": 0o040000}));
+                if !delegated {
+                    add_file(live, &design, "uncertified.yml", "states: invalid");
+                }
+                listing_only(live, &format!("{head}:{directory}"), listed)
+            };
+            rig.publish_head(&head, true);
+            let passing = gate_check(8_000, &head, "success", "non_ui_classification");
+            rig.github.state().check_runs.push(passing.clone());
+            rig.break_read(read, answered(partial));
+            let review = rig.github.state().check_runs[0].clone();
+            rig.deliver_review(review).await;
+            let store = &rig.daemon.core().store;
+            let lane = || async { store.get_lane(&attempt).await.unwrap().unwrap().state };
+            let armed = || async { store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge };
+            assert_eq!(rig.checks("Visual QA"), [passing], "{case}");
+            assert!(rig.checks("Visual QA classification").is_empty(), "{case}");
+            assert_eq!(
+                (lane().await, armed().await),
+                (LaneState::Running, false),
+                "{case}"
+            );
+            let due = rig.scheduled.try_recv().unwrap() - rig.clock.get();
+            assert_eq!(due, 15, "{case}");
+            rig.repair_read(&case);
+
+            rig.tick_after(15).await;
+            let [classification] = &rig.checks("Visual QA classification")[..] else {
+                panic!("{case}: expected one classification");
+            };
+            let text = classification["output"]["text"].as_str().unwrap();
+            assert_eq!(text.contains("\"delegation\""), delegated, "{case}: {text}");
+            let settled = if delegated {
+                LaneState::ParkedArmed
+            } else {
+                LaneState::Running
+            };
+            assert_eq!(
+                (lane().await, armed().await),
+                (settled, delegated),
+                "{case}"
+            );
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+fn answered(object: Value) -> Option<Value> {
+    Some(json!({"repository": {"object": object}}))
+}
+
+fn scenario_answered(entry: Value) -> Option<Value> {
+    Some(json!({"repository": {"entry0": entry}}))
+}
+
+#[test]
+fn a_failed_read_of_files_or_evidence_changes_no_check_until_a_retry_succeeds() {
+    let no_repository = || Some(json!({"repository": null}));
+    let head_repository = |pull: Value| Some(json!({"repository": {"pullRequest": pull}}));
+    let reads = [
+        (FILE_LISTING, None),
+        ("/pulls/7", Some(json!({"state": "open"}))),
+        ("/compare/", None),
+        ("/compare/", Some(json!({"message": "Not ready"}))),
+        (
+            "/compare/",
+            Some(json!({"status": "ahead", "total_commits": 1})),
+        ),
+        ("/compare/", Some(json!({"status": "unknown", "files": []}))),
+        (
+            "/compare/",
+            Some(json!({"status": "ahead", "files": [{"status": "modified"}]})),
+        ),
+        ("foreman.yml", None),
+        ("foreman.yml", no_repository()),
+        ("foreman.yml", Some(json!({"repository": {}}))),
+        ("foreman.yml", answered(json!({"isTruncated": false}))),
+        ("VisualQaHeadRepository", None),
+        ("VisualQaHeadRepository", no_repository()),
+        ("VisualQaHeadRepository", head_repository(json!(null))),
+        ("VisualQaHeadRepository", head_repository(json!({}))),
+        ("VisualQaTree", None),
+        ("VisualQaTree", no_repository()),
+        ("VisualQaTree", answered(json!({"entries": null}))),
+        ("VisualQaTree", answered(json!({}))),
+        (":qa/designs\"", answered(json!(null))),
+        (":qa/designs/7-demo\"", answered(json!(null))),
+        (
+            ":qa/designs/7-demo\"",
+            answered(json!({"__typename": "Blob"})),
+        ),
+        ("VisualQaScenarios", scenario_answered(json!(null))),
+        (
+            "VisualQaScenarios",
+            scenario_answered(json!({"isTruncated": false})),
+        ),
+        (
+            "VisualQaScenarios",
+            scenario_answered(json!({"text": "{}"})),
+        ),
+        ("VisualQaDeclarationPin", answered(json!(null))),
+        ("VisualQaDeclarationPin", answered(json!({"history": null}))),
+        ("checks.json", no_repository()),
+        ("checks.json", Some(json!({"repository": {}}))),
+        ("checks.json", answered(json!({"isTruncated": false}))),
+        ("/git/blobs/", None),
+        (
+            "/git/blobs/",
+            Some(json!({"encoding": "base64", "size": 1})),
+        ),
+    ];
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let head = rig.heads[0].clone();
+        rig.publish_head(&head, true);
+        let passing = gate_check(8_000, &head, "success", "non_ui_classification");
+        rig.github.state().check_runs.push(passing.clone());
+        let mut due = 0;
+        for (n, (target, answer)) in reads.into_iter().enumerate() {
+            let case = format!("{target}: {answer:?}");
+            rig.break_read(target, answer);
+            if n == 0 {
+                rig.deliver_pull("opened", &head).await;
+            } else {
+                rig.tick_after(due).await;
+            }
+            assert_eq!(rig.checks("Visual QA"), slice::from_ref(&passing), "{case}");
+            assert!(rig.checks("Visual QA classification").is_empty(), "{case}");
+            assert!(rig.assessed.try_recv().is_err(), "{case}");
+            due = rig.next_due().await;
+            assert_eq!(due, (15 << n.min(5)).min(300), "{case}");
+            rig.repair_read(&case);
+        }
+        rig.tick_after(due).await;
+        assert_eq!(rig.checks("Visual QA")[0]["conclusion"], "action_required");
+        let [classification] = &rig.checks("Visual QA classification")[..] else {
+            panic!("expected one classification");
+        };
+        assert_eq!(classification["conclusion"], "success");
+        assert_eq!(rig.assessment().await["head_sha"], head);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn an_answer_that_evidence_does_not_exist_still_withdraws_the_automatic_pass() {
+    let files = vec![json!({"filename": "ui/header.ts", "status": "modified"}); 300];
+    for (target, answer) in [
+        (
+            "/compare/",
+            Some(json!({"status": "ahead", "files": files})),
+        ),
+        ("foreman.yml", answered(json!(null))),
+        ("VisualQaTree", answered(json!(null))),
+        ("VisualQaTree", answered(json!({"__typename": "Blob"}))),
+        (
+            "VisualQaScenarios",
+            scenario_answered(json!({"text": null, "isTruncated": false})),
+        ),
+        (
+            "VisualQaScenarios",
+            scenario_answered(json!({"text": "{", "isTruncated": true})),
+        ),
+        ("checks.json", answered(json!(null))),
+    ] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, true);
+            let passing = gate_check(8_000, &head, "success", "non_ui_classification");
+            rig.github.state().check_runs.push(passing);
+            rig.break_read(target, answer);
+            rig.deliver_pull("opened", &head).await;
+            rig.repair_read(target);
+            let gate = &rig.checks("Visual QA")[0];
+            assert_eq!(gate["conclusion"], "action_required", "{target}");
+            assert!(rig.scheduled.try_recv().is_err(), "{target}");
+            assert!(rig.assessed.try_recv().is_err(), "{target}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn each_default_branch_commit_is_assessed_again_at_its_own_deadline() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let [first, second] = rig.heads.clone();
+        rig.script.lock().unwrap().assessments = ["qa_error", "qa_error"].into();
+        rig.publish_merge(&first, &rig.base, Some(71));
+        rig.publish_merge(&second, &first, Some(72));
+        for sha in [&first, &second] {
+            rig.push(sha).await;
+            assert_eq!(rig.assessment().await["head_sha"], *sha);
+            assert_eq!(rig.next_due().await, 60);
+            rig.clock.advance(20);
+        }
+        rig.tick_after(19).await;
+        assert!(rig.assessed.try_recv().is_err());
+        for (wait, sha, pr) in [(1, &first, 71), (20, &second, 72)] {
+            rig.tick_after(wait).await;
+            let retried = rig.assessment().await;
+            assert_eq!(retried["target"], "default_branch");
+            assert_eq!(
+                (&retried["head_sha"], &retried["pr"]),
+                (&json!(sha), &json!(pr))
+            );
+            assert!(rig.assessed.try_recv().is_err(), "{pr}");
+        }
+        rig.tick_after(3_600).await;
+        assert!(rig.assessed.try_recv().is_err());
+        assert!(rig.scheduled.try_recv().is_err());
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn an_incomplete_answer_about_a_default_branch_commit_is_retried() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let commit = rig.heads[0].clone();
+        rig.publish_merge(&commit, &rig.base, Some(PR));
+        let reads = [
+            ("foreman.yml", Some(json!({"repository": null}))),
+            ("foreman.yml", answered(json!({"isTruncated": false}))),
+            (
+                "/compare/",
+                Some(json!({"status": "ahead", "total_commits": 1})),
+            ),
+        ];
+        let mut due = 0;
+        for (n, (target, answer)) in reads.into_iter().enumerate() {
+            let case = format!("{target}: {answer:?}");
+            rig.break_read(target, answer);
+            if n == 0 {
+                rig.push(&commit).await;
+            } else {
+                rig.tick_after(due).await;
+            }
+            due = rig.next_due().await;
+            assert_eq!(due, 15 << n, "{case}");
+            rig.repair_read(&case);
+        }
+        rig.tick_after(due).await;
+        assert_eq!(rig.assessment().await["head_sha"], commit);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn an_added_file_missing_from_the_merged_tree_is_retried_until_it_is_assessed() {
+    let directory = "qa/designs/7-demo";
+    for (status, listed, screens) in [
+        ("added", None, 1),
+        ("added", Some(&[][..]), 1),
+        ("added", Some(&["header.json"][..]), 1),
+        ("removed", None, 0),
+    ] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            let case = format!("{status}: only {listed:?} listed");
+            let commit = rig.heads[0].clone();
+            rig.publish_merge(&commit, &rig.base, Some(PR));
+            let partial = {
+                let live = &mut rig.script.lock().unwrap().live;
+                live.extend(ui_evidence(&commit));
+                live.remove(&format!("{}:{directory}", rig.base));
+                listing_only(live, &format!("{commit}:{directory}"), listed)
+            };
+            rig.github.state().compare_responses.insert(
+                format!("{}...{commit}", rig.base),
+                json!({"status": "ahead", "total_commits": 1, "files": [
+                    {"filename": format!("{directory}/header.json"), "status": status},
+                    {"filename": format!("{directory}/header.png"), "status": status},
+                ]}),
+            );
+            rig.break_read(":qa/designs/7-demo\"", answered(partial));
+            rig.push(&commit).await;
+            if status == "added" {
+                assert_eq!(rig.next_due().await, 15, "{case}");
+                assert!(rig.assessed.try_recv().is_err(), "{case}");
+                rig.repair_read(&case);
+                rig.tick_after(15).await;
+            }
+            let assessed = rig.assessment().await;
+            assert_eq!(
+                assessed["screens"].as_array().unwrap().len(),
+                screens,
+                "{case}"
+            );
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn an_earlier_wake_waits_for_the_quota_reset_that_a_later_pass_reported() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let commit = rig.heads[0].clone();
+        rig.publish_merge(&commit, &rig.base, None);
+        rig.push(&commit).await;
+        assert_eq!(rig.next_due().await, 60);
+
+        rig.publish_merge(&commit, &rig.base, Some(PR));
+        let quota = RpcError::with_retry_at("rate_limited", "quota", NOW + 600);
+        rig.script.lock().unwrap().qa_refuses = Some(quota);
+        rig.deliver_merge(&commit).await;
+        rig.script.lock().unwrap().qa_refuses = None;
+
+        rig.tick_after(60).await;
+        rig.push(&commit).await;
+        rig.deliver_merge(&commit).await;
+        assert_eq!(rig.merge_lookups(), 0);
+        assert_eq!(rig.next_due().await, 540);
+        rig.tick_after(539).await;
+        assert_eq!(rig.merge_lookups(), 0);
+        assert!(rig.assessed.try_recv().is_err());
+        rig.tick_after(1).await;
+        assert_eq!(rig.assessment().await["head_sha"], commit);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_merge_webhook_waits_for_the_quota_reset_that_stopped_the_search() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let commit = rig.heads[0].clone();
+        rig.publish_merge(&commit, &rig.base, Some(PR));
+        rig.script.lock().unwrap().github_outage = quota_exhausted_until(NOW + 600);
+        rig.push(&commit).await;
+        assert_eq!(rig.next_due().await, 600);
+        rig.script.lock().unwrap().github_outage = None;
+
+        rig.tick_after(10).await;
+        rig.deliver_merge(&commit).await;
+        assert_eq!(rig.merge_lookups(), 0);
+        rig.tick_after(589).await;
+        assert_eq!(rig.merge_lookups(), 0);
+        assert!(rig.assessed.try_recv().is_err());
+        rig.tick_after(1).await;
+        assert_eq!(rig.merge_lookups(), 1);
+        assert_eq!(rig.assessment().await["head_sha"], commit);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn the_search_for_a_merged_pull_stops_after_three_misses_until_a_merge_reopens_it() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        let commit = rig.heads[0].clone();
+        rig.publish_merge(&commit, &rig.base, None);
+        let pulls = |more: Value, pulls: Value| {
+            let page = json!({"pageInfo": {"hasNextPage": more}, "nodes": pulls});
+            answered(json!({"associatedPullRequests": page}))
+        };
+        let merged_as =
+            |commit: Value| json!([{"merged": true, "baseRefName": "main", "mergeCommit": commit}]);
+        let unanswered = [
+            None,
+            Some(json!({"repository": null})),
+            answered(json!(null)),
+            answered(json!({"associatedPullRequests": null})),
+            pulls(json!(true), json!([])),
+            pulls(json!(null), json!([])),
+            pulls(json!(false), json!([null])),
+            pulls(json!(false), json!([{"baseRefName": "main"}])),
+            pulls(json!(false), json!([{"merged": true}])),
+            pulls(json!(false), merged_as(json!(null))),
+            pulls(json!(false), merged_as(json!({"oid": ""}))),
+            pulls(json!(false), merged_as(json!({"oid": "0".repeat(40)}))),
+        ];
+        let mut due = 0;
+        for (n, answer) in unanswered.into_iter().enumerate() {
+            let case = format!("{answer:?}");
+            rig.break_read("VisualQaMerge", answer);
+            if n == 0 {
+                rig.push(&commit).await;
+            } else {
+                rig.tick_after(due).await;
+            }
+            assert_eq!(rig.merge_lookups(), 1, "{case}");
+            due = rig.next_due().await;
+            assert_eq!(due, (15 << n.min(5)).min(300), "{case}");
+            rig.repair_read(&case);
+        }
+        for next in [60, 120] {
+            rig.tick_after(due).await;
+            assert_eq!(rig.merge_lookups(), 1, "{next}");
+            due = rig.next_due().await;
+            assert_eq!(due, next);
+            rig.push(&commit).await;
+            assert_eq!(rig.merge_lookups(), 1, "{next}");
+        }
+        rig.tick_after(due).await;
+        assert_eq!(rig.merge_lookups(), 1);
+        rig.tick_after(3_600).await;
+        rig.push(&commit).await;
+        assert_eq!(rig.merge_lookups(), 0);
+        assert!(rig.scheduled.try_recv().is_err());
+
+        rig.publish_merge(&commit, &rig.base, Some(PR));
+        rig.deliver_merge(&commit).await;
+        assert_eq!(rig.assessment().await["head_sha"], commit);
         rig.daemon.shutdown().await.unwrap();
     });
 }

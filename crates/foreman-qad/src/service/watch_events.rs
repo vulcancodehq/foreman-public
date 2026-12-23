@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use foreman_protocol::events::VisualDefaultScenario;
 use foreman_protocol::sidecar_watch::{SidecarChange, SidecarObservation};
-use foreman_protocol::{ERR_CONCURRENCY_LIMIT, RpcError};
+use foreman_protocol::{ERR_CONCURRENCY_LIMIT, ERR_RATE_LIMITED, RpcError};
 use foreman_qa::{DefaultOutcome, GateEvaluation, QaVerdict, SanitizedDetail};
 use serde::Serialize;
 use serde_json::Value;
@@ -52,10 +52,17 @@ pub(super) fn assessment_change(
                 reason: None,
             },
         },
-        Err(error) if error.code == ERR_CONCURRENCY_LIMIT => SidecarChange::Held {
-            reason: error.code.clone(),
-            status: Some("resource_waiting".to_owned()),
-        },
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                ERR_CONCURRENCY_LIMIT | ERR_RATE_LIMITED
+            ) =>
+        {
+            SidecarChange::Held {
+                reason: error.code.clone(),
+                status: Some("resource_waiting".to_owned()),
+            }
+        }
         Err(error) if matches!(error.code.as_str(), ERR_BROKER_ERROR | ERR_INVALID_PARAMS) => {
             SidecarChange::Held {
                 reason: error.code.clone(),
@@ -229,6 +236,7 @@ mod tests {
         let watch = QaWatch::default();
         let cases = [
             (ERR_CONCURRENCY_LIMIT, "held", "resource_waiting"),
+            (ERR_RATE_LIMITED, "held", "resource_waiting"),
             (ERR_BROKER_ERROR, "held", "refused"),
             (ERR_INVALID_PARAMS, "held", "refused"),
             (ERR_CANCELLED, "result", "interrupted"),

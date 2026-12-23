@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { readJsonRecord } from "../distribution/json.ts";
-import { line, rows, text } from "./json-fields.ts";
+import { positiveInteger, rows, text } from "./json-fields.ts";
 
 export interface LockedCrate {
   name: string;
@@ -159,8 +159,8 @@ export function loadReviewedNotices(directory: string): ReviewedNotices {
       ...lockedCrate(record),
       files: rows(record, "files").map((file) => ({
         ...pinnedFile(file),
-        firstLine: line(file, "firstLine"),
-        lastLine: line(file, "lastLine"),
+        firstLine: positiveInteger(file, "firstLine"),
+        lastLine: positiveInteger(file, "lastLine"),
       })),
     })),
     licenseFiles: rows(reviewed, "licenseFiles").map((record) => ({

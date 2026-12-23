@@ -114,6 +114,8 @@ paths:
     suites: [upgrade-doctor]
   - exact: scripts/mirror-ci.ts
     suites: [upgrade-doctor]
+  - exact: scripts/mirror-ci-download.ts
+    suites: [upgrade-doctor]
   - exact: scripts/mirror-ci-lib.ts
     suites: [upgrade-doctor]
   - exact: scripts/mirror-ci-poll.ts

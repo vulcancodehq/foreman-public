@@ -168,7 +168,11 @@ const cases: {
   {
     name: "release script change",
     paths: ["scripts/release.ts"],
-    expected: ["test/release.test.ts", "test/release-distribution.test.ts"],
+    expected: [
+      "test/release.test.ts",
+      "test/release-distribution.test.ts",
+      "test/mirror-ci.test.ts",
+    ],
   },
   {
     name: "Rust invariant script edit",
@@ -288,6 +292,25 @@ const example = 'import "./support/skill-text.ts";';`,
     paths: ["scripts/packaging/native-release.ts"],
     expected: ["test/native-packaging.test.ts", ...noticesTests],
   },
+  ...[
+    "release-state.ts",
+    "release-records.ts",
+    "release-baseline.ts",
+    "release-tag.ts",
+    "artifact-zip.ts",
+    "publish-release.ts",
+    "github-api.ts",
+    "github-release.ts",
+  ].map((name) => ({
+    name: `${name} edit`,
+    paths: [`scripts/packaging/${name}`],
+    expected: [
+      "test/native-packaging.test.ts",
+      ...noticesTests,
+      "test/release.test.ts",
+      "test/mirror-ci.test.ts",
+    ],
+  })),
   {
     name: "homebrew template edit",
     paths: ["packaging/homebrew/foreman.rb.tmpl"],

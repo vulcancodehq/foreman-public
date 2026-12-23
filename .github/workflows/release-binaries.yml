@@ -13,9 +13,15 @@ on:
     secrets:
       MIRROR_PUSH_TOKEN:
         required: false
+      RELEASE_APP_PRIVATE_KEY:
+        required: false
     outputs:
       promotion_gate_bypassed:
         value: ${{ jobs.publish.outputs.promotion_gate_bypassed }}
+      already_promoted:
+        value: ${{ jobs.publish.outputs.already_promoted }}
+      request_id:
+        value: ${{ jobs.publish.outputs.request_id }}
   workflow_dispatch:
     inputs:
       tag:
@@ -24,6 +30,11 @@ on:
         type: string
       local_fallback:
         description: Build native binaries in the private repository
+        type: boolean
+        required: false
+        default: false
+      reauthorize_only:
+        description: Issue a new request ID for a held prerelease without building
         type: boolean
         required: false
         default: false
@@ -37,13 +48,14 @@ concurrency:
 
 jobs:
   mirror-build:
-    if: ${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}
+    if: ${{ github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && inputs.reauthorize_only != true && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 65
     permissions:
       contents: read
     outputs:
       mirror_run_id: ${{ steps.sync.outputs.mirror_run_id }}
+      mirror_run_attempt: ${{ steps.sync.outputs.mirror_run_attempt }}
       mirror_tag_sha: ${{ steps.sync.outputs.mirror_tag_sha }}
       mirror_expected_event: ${{ steps.sync.outputs.mirror_expected_event }}
     steps:
@@ -61,7 +73,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -73,7 +85,7 @@ jobs:
           MIRROR_PUSH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
 
   build:
-    if: ${{ github.repository == 'vulcancodehq/foreman' && (vars.MIRROR_CI_ENABLED == 'false' || inputs.local_fallback == true) }}
+    if: ${{ github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && inputs.reauthorize_only != true && (vars.MIRROR_CI_ENABLED == 'false' || inputs.local_fallback == true) }}
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 30
@@ -183,9 +195,11 @@ jobs:
 
   publish:
     needs: [mirror-build, build]
-    if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && ((needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}
+    if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && ((inputs.reauthorize_only == true && needs.mirror-build.result == 'skipped' && needs.build.result == 'skipped') || (needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}
     outputs:
       promotion_gate_bypassed: ${{ steps.publish.outputs.promotion_gate_bypassed }}
+      already_promoted: ${{ steps.publish.outputs.already_promoted }}
+      request_id: ${{ steps.publish.outputs.request_id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -209,10 +223,23 @@ jobs:
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
+      - name: Verify signed tag and read its packaging inputs
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          node scripts/packaging/release-tag.ts --tag "$TAG"
+          mkdir "$RUNNER_TEMP/release-tag"
+          git archive "refs/tags/$TAG" Cargo.lock rust-toolchain.toml packaging |
+            tar -x -C "$RUNNER_TEMP/release-tag"
       - name: Download verified mirror artifacts
         if: ${{ needs.mirror-build.result == 'success' }}
         shell: bash
@@ -220,12 +247,16 @@ jobs:
           GH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
           MIRROR_RUN_ID: ${{ needs.mirror-build.outputs.mirror_run_id }}
+          MIRROR_RUN_ATTEMPT: ${{ needs.mirror-build.outputs.mirror_run_attempt }}
           MIRROR_TAG_SHA: ${{ needs.mirror-build.outputs.mirror_tag_sha }}
           MIRROR_EXPECTED_EVENT: ${{ needs.mirror-build.outputs.mirror_expected_event }}
+          TREE_SHA: ${{ steps.tag.outputs.tree_sha }}
         run: |
           node scripts/mirror-ci.ts download-release --tag "$TAG" \
-            --run-id "$MIRROR_RUN_ID" --expected-sha "$MIRROR_TAG_SHA" \
-            --expected-event "$MIRROR_EXPECTED_EVENT" --out-dir dist-native
+            --run-id "$MIRROR_RUN_ID" --expected-attempt "$MIRROR_RUN_ATTEMPT" \
+            --expected-sha "$MIRROR_TAG_SHA" --expected-tree "$TREE_SHA" \
+            --expected-event "$MIRROR_EXPECTED_EVENT" --out-dir dist-native \
+            --provenance-out "$RUNNER_TEMP/build-provenance.json"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.build.result == 'success' }}
         with:
@@ -233,6 +264,7 @@ jobs:
           merge-multiple: true
           path: dist-native
       - name: Verify checksums and render release metadata
+        if: ${{ inputs.reauthorize_only != true }}
         shell: bash
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -245,6 +277,7 @@ jobs:
             done
           )
           node scripts/packaging/native-release.ts verify-release \
+            --repo-root "$RUNNER_TEMP/release-tag" \
             --dir dist-native \
             --version "$VERSION"
           node scripts/packaging/native-release.ts checksums \
@@ -253,6 +286,7 @@ jobs:
             "dist-native/foreman-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             "dist-native/foreman-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
           node scripts/packaging/native-release.ts formula \
+            --template "$RUNNER_TEMP/release-tag/packaging/homebrew/foreman.rb.tmpl" \
             --version "$VERSION" \
             --checksums-dir dist-native \
             --out dist-native/foreman.rb
@@ -262,56 +296,56 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          MIRROR_BUILD: ${{ needs.mirror-build.result }}
+          REAUTHORIZE_ONLY: ${{ inputs.reauthorize_only }}
           RELEASE_PROMOTION_GATE: ${{ vars.RELEASE_PROMOTION_GATE }}
         run: |
           set -euo pipefail
-          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
-          [[ "$draft" == true || "$draft" == false ]]
-          native=()
-          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-            archive="foreman-${VERSION}-${target}.tar.gz"
-            native+=("$archive" "$archive.sha256")
-          done
-          native+=(SHA256SUMS foreman.rb)
-          gh release upload "$TAG" "${native[@]/#/dist-native/}" --repo "$GITHUB_REPOSITORY" --clobber
+          source=(--dir dist-native --local-fallback)
+          if [[ "$REAUTHORIZE_ONLY" == true ]]; then
+            source=(--reauthorize)
+          elif [[ "$MIRROR_BUILD" == success ]]; then
+            source=(--dir dist-native --provenance "$RUNNER_TEMP/build-provenance.json")
+          fi
+          node scripts/packaging/publish-release.ts --tag "$TAG" "${source[@]}"
 
-          inventory=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '
-            .assets[] | select(.state == "uploaded" and (.size | type) == "number" and .size > 0) | .name
-          ')
-          distribution="foreman-distribution-${VERSION}.tar.gz"
-          for name in "${native[@]}" "$distribution" "$distribution.sha256" release.json; do
-            if ! grep -Fxq -- "$name" <<< "$inventory"; then
-              echo "Missing or incomplete release asset $name on $TAG" >&2
+  # A called workflow sees its caller's github context, so workflow_ref excludes ci.yml, which dispatches itself.
+  dispatch-verification:
+    needs: publish
+    if: ${{ !cancelled() && github.workflow_ref == 'vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && needs.publish.result == 'success' && needs.publish.outputs.promotion_gate_bypassed != 'true' && needs.publish.outputs.already_promoted != 'true' && needs.publish.outputs.request_id != '' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: sandbox-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman-sandbox
+          permission-contents: write
+      - name: Dispatch candidate verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
+          TAG: ${{ inputs.tag }}
+          REQUEST_ID: ${{ needs.publish.outputs.request_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          payload=(-f "client_payload[candidate_release]=$TAG" -F "client_payload[promote]=true")
+          if [[ -n "$REQUEST_ID" ]]; then
+            if [[ ! "$REQUEST_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+              echo "Invalid request ID: $REQUEST_ID" >&2
               exit 1
             fi
-          done
-          # An interrupted retry can leave two uploaded files from different builds.
-          verify_dir=$(mktemp -d)
-          trap 'rm -rf -- "$verify_dir"' EXIT
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$verify_dir" \
-            --pattern "$distribution" --pattern "$distribution.sha256"
-          (
-            cd "$verify_dir"
-            for path in "$distribution" "$distribution.sha256"; do
-              if [[ -L "$path" || ! -f "$path" || ! -s "$path" ]]; then
-                echo "Expected a nonempty regular file for $path" >&2
-                exit 1
-              fi
-            done
-            if [[ ! $(cat "$distribution.sha256") =~ ^[0-9a-f]{64}"  $distribution"$ ]]; then
-              echo "Invalid checksum file for $distribution" >&2
-              exit 1
-            fi
-            sha256sum -c "$distribution.sha256"
-          )
-          publish_flags=(--prerelease --latest=false)
-          promotion_gate_bypassed=false
-          if [[ "${RELEASE_PROMOTION_GATE:-}" == false ]]; then
-            publish_flags=(--latest)
-            promotion_gate_bypassed=true
+            payload+=(-f "client_payload[request_id]=$REQUEST_ID")
           fi
-          if [[ "$draft" == true ]]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${publish_flags[@]}"
-          fi
-          echo "promotion_gate_bypassed=$promotion_gate_bypassed" >> "$GITHUB_OUTPUT"
+          gh api repos/vulcancodehq/foreman-sandbox/dispatches \
+            -f event_type=verify-candidate \
+            "${payload[@]}"

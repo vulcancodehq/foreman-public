@@ -238,10 +238,12 @@ test("private native publication accepts artifacts from exactly one build path",
     "${{ fromJSON(vars.CI_LINUX_ARM_RUNS_ON || '\"ubuntu-24.04-arm\"') }}",
   ]);
   assert.doesNotMatch(yaml, /^  (?:push|pull_request(?:_target)?|release):/m);
-  assert.doesNotMatch(
-    yaml,
-    /environment:|create-github-app-token|RELEASE_APP_PRIVATE_KEY|RELEASE_SIGNING_KEY/,
-  );
+  assert.doesNotMatch(yaml, /RELEASE_SIGNING_KEY/);
+  for (const job of ["mirror-build", "build", "publish"])
+    assert.doesNotMatch(
+      JSON.stringify(workflow.getIn(["jobs", job])),
+      /"environment"|create-github-app-token|RELEASE_APP_PRIVATE_KEY/,
+    );
   const inputs = {
     tag: { type: "string", required: true },
     local_fallback: fallbackInput,
@@ -258,7 +260,7 @@ test("private native publication accepts artifacts from exactly one build path",
       "mirror-build": { "timeout-minutes": 65 },
       publish: {
         needs: ["mirror-build", "build"],
-        if: "${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && ((needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}",
+        if: "${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && ((inputs.reauthorize_only == true && needs.mirror-build.result == 'skipped' && needs.build.result == 'skipped') || (needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}",
         concurrency: lock,
         "runs-on": "ubuntu-24.04",
         permissions: { contents: "write" },
@@ -339,7 +341,7 @@ test("publication verifies every archive before uploading it", () => {
   const yaml = readFileSync(join(WORKFLOWS, "release-binaries.yml"), "utf8");
   assert.match(
     yaml,
-    /sha256sum -c "foreman-[^]*\n +node scripts\/packaging\/native-release\.ts verify-release \\\n +--dir dist-native \\\n +--version "\$VERSION"\n[^]*gh release upload/,
+    /sha256sum -c "foreman-[^]*\n +node scripts\/packaging\/native-release\.ts verify-release \\\n(?: +--.* \\\n)+ +--version "\$VERSION"\n[^]*node scripts\/packaging\/publish-release\.ts /,
   );
 });
 

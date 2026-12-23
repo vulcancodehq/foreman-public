@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 import { PAIR_HOSTS, pairAssets } from "./distribution/generate.ts";
 import { isRecord, jsonRecord, readJsonRecord } from "./distribution/json.ts";
 import {
@@ -23,7 +22,22 @@ import {
   updateCargoLockWorkspaceVersions,
   updateCargoTomlVersion,
 } from "./packaging/cargo-version.ts";
-import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
+import {
+  findRelease,
+  matchAssets,
+  measureAsset,
+} from "./packaging/github-release.ts";
+import {
+  publisherFromEnv,
+  releaseAssetNames,
+  type DraftProgress,
+  type ReleaseIdentity,
+} from "./packaging/release-records.ts";
+import {
+  draftIntentWriter,
+  releaseStateStore,
+  type DraftIntentWriter,
+} from "./packaging/release-state.ts";
 
 export { syncCargoWorkspaceVersion };
 
@@ -543,94 +557,23 @@ function verifyCargoReleaseDiff(params: {
   );
 }
 
-interface ReleaseAsset {
-  name: string;
-  state: unknown;
-  size: unknown;
-}
+/** Verifies the signed tag, then resolves every object it pins. */
+export function verifiedReleaseIdentity(
+  cwd: string,
+  tag: string,
+  cmd: Command = run,
+): ReleaseIdentity {
+  const checked_parent_sha = verifyVersionTag(cwd, tag, cmd);
 
-interface Release {
-  draft: boolean;
-  assets: ReleaseAsset[];
-}
-
-function parseRelease(value: unknown): Release {
-  const { draft, assets } = jsonRecord(value);
-  assert.ok(
-    typeof draft === "boolean" && Array.isArray(assets),
-    "Invalid GitHub release",
-  );
+  const resolve = (peel = "") =>
+    git(cmd, cwd, "rev-parse", "--verify", `refs/tags/${tag}${peel}`);
 
   return {
-    draft,
-    assets: assets.map((asset: unknown) => {
-      const { name, state, size } = jsonRecord(asset);
-      assert.ok(typeof name === "string", "Invalid GitHub release asset name");
-
-      return { name, state, size };
-    }),
+    checked_parent_sha,
+    release_commit_sha: resolve("^{commit}"),
+    tag_object_sha: resolve(),
+    tree_sha: resolve("^{tree}"),
   };
-}
-
-function isReadyAsset(asset: ReleaseAsset): boolean {
-  return (
-    asset.state === "uploaded" &&
-    typeof asset.size === "number" &&
-    asset.size > 0
-  );
-}
-
-function findRelease(tag: string, cwd: string, cmd: Command): Release | null {
-  let release: Release | null = null;
-  // The tag lookup sees published releases only. Listing with the release App's
-  // push access also sees drafts left by an interrupted publication.
-  const projection = `{count: length, releases: [.[] | select(.tag_name == ${JSON.stringify(tag)}) | {tag_name, draft, assets: [.assets[] | {name, state, size}]}]}`;
-  for (let page = 1; ; page++) {
-    const { count, releases } = jsonRecord(
-      JSON.parse(
-        cmd(
-          "gh",
-          [
-            "api",
-            `repos/${REPOSITORY}/releases?per_page=100&page=${page}`,
-            "--jq",
-            projection,
-          ],
-          cwd,
-        ),
-      ),
-    );
-    assert.ok(
-      typeof count === "number" && Array.isArray(releases),
-      "Invalid GitHub release page",
-    );
-    const matches: unknown[] = releases;
-    for (const match of matches) {
-      assert.ok(!release, `Multiple GitHub releases use ${tag}`);
-      release = parseRelease(match);
-    }
-    if (count < 100) return release;
-  }
-}
-
-function hasReadyDistribution(
-  release: Release,
-  version: string,
-  expected: string[],
-): boolean {
-  const native = new Set(["SHA256SUMS", "foreman.rb"]);
-  for (const target of RELEASE_TARGETS) {
-    const archive = `foreman-${version}-${target}.tar.gz`;
-    native.add(archive);
-    native.add(`${archive}.sha256`);
-  }
-
-  const distribution = release.assets.filter(({ name }) => !native.has(name));
-
-  return (
-    distribution.every(isReadyAsset) &&
-    isDeepStrictEqual(distribution.map(({ name }) => name).sort(), expected)
-  );
 }
 
 function buildDistributionAssets(
@@ -683,25 +626,36 @@ function taggedChangelogSection(source: string, version: string): string {
   return section;
 }
 
+export interface PublishOptions {
+  cwd?: string;
+  cmd?: Command;
+  recordDraft?: DraftIntentWriter;
+}
+
 /** Prepare distribution assets and return the tag awaiting native publication. */
 export function publish(
   tag: string,
-  cwd = ROOT,
-  cmd: Command = run,
+  { cwd = ROOT, cmd = run, recordDraft }: PublishOptions = {},
 ): string | null {
-  verifyVersionTag(cwd, tag, cmd);
+  const identity = verifiedReleaseIdentity(cwd, tag, cmd);
   const version = tag.slice(1);
-  const release = findRelease(tag, cwd, cmd);
+  const release = findRelease(cmd, tag);
   if (release && !release.draft) return null;
-  const distributionName = `foreman-distribution-${version}`;
-  const archive = `${distributionName}.tar.gz`;
-  const expected = [archive, `${archive}.sha256`, "release.json"];
+
+  const record = (progress: DraftProgress) =>
+    recordDraft?.({ tag, identity, progress });
+
   const temp = mkdtempSync(join(tmpdir(), "foreman-publish-"));
   const source = join(temp, "source");
   try {
     git(cmd, cwd, "worktree", "add", "--detach", source, tag);
     const notes = join(temp, "notes.md");
     writeFileSync(notes, taggedChangelogSection(source, version));
+    record({
+      status: "draft_pending",
+      release_id: release?.id ?? null,
+      distribution_assets: [],
+    });
     if (!release)
       cmd(
         "gh",
@@ -720,6 +674,7 @@ export function publish(
         ],
         source,
       );
+    const distributionName = `foreman-distribution-${version}`;
     const assets = buildDistributionAssets(
       { temp, source, tag, distributionName },
       cmd,
@@ -729,13 +684,7 @@ export function publish(
       ["release", "upload", tag, ...assets, "--repo", REPOSITORY, "--clobber"],
       source,
     );
-    const refreshed = findRelease(tag, source, cmd);
-    assert.ok(refreshed, "Expected exactly one release draft");
-    assert.equal(refreshed.draft, true, "Published release is immutable");
-    assert.ok(
-      hasReadyDistribution(refreshed, version, expected),
-      "Draft asset inventory differs from expected release assets or contains incomplete uploads",
-    );
+    record(verifiedDraft(cmd, tag, assets));
 
     return tag;
   } finally {
@@ -745,11 +694,44 @@ export function publish(
   }
 }
 
+function verifiedDraft(
+  cmd: Command,
+  tag: string,
+  files: string[],
+): DraftProgress {
+  const release = findRelease(cmd, tag);
+  assert.ok(release, "Expected exactly one release draft");
+  assert.equal(release.draft, true, "Published release is immutable");
+  const { native } = releaseAssetNames(tag.slice(1));
+  const distribution = release.assets.filter(
+    ({ name }) => !native.includes(name),
+  );
+
+  return {
+    status: "draft_ready",
+    release_id: release.id,
+    distribution_assets: matchAssets(
+      { tag, assets: distribution },
+      new Map(files.map((file) => [basename(file), measureAsset(file)])),
+    ),
+  };
+}
+
+const publishFromActions = (tag: string, cwd: string) =>
+  publish(tag, {
+    cwd,
+    recordDraft: draftIntentWriter(
+      releaseStateStore(run),
+      publisherFromEnv(process.env),
+      () => new Date(),
+    ),
+  });
+
 export async function releaseMain(
   cwd: string,
   expected: string,
   publisher: (tag: string) => string | null | Promise<string | null> = (tag) =>
-    publish(tag, cwd),
+    publishFromActions(tag, cwd),
   cmd: Command = run,
   githubOutput?: string,
 ): Promise<string> {

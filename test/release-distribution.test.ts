@@ -138,8 +138,8 @@ test("refreshed reconciliation when release history exceeds 1 MiB", async (t) =>
   );
   assert.equal(recovered.release.draft, true);
   for (const [fault, message] of [
-    ["missing", /Draft asset inventory differs/],
-    ["duplicate asset", /Draft asset inventory differs/],
+    ["missing", /Asset inventory/],
+    ["duplicate asset", /Asset inventory/],
     ["published", /Published release is immutable/],
     ["absent", /Expected exactly one release draft/],
   ] as const) {

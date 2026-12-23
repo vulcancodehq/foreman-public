@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,6 +20,7 @@ type Command = {
   args: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  stdoutFile?: string;
 };
 
 type CommandResult = {
@@ -30,13 +38,19 @@ export interface MirrorRuntime {
 }
 
 export const systemRuntime: MirrorRuntime = {
-  run: ({ file, args, cwd, env }) =>
-    spawnSync(file, args, {
-      cwd,
-      env,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }),
+  run: ({ file, args, cwd, env, stdoutFile }) => {
+    const output = stdoutFile ? openSync(stdoutFile, "wx", 0o600) : null;
+    try {
+      return spawnSync(file, args, {
+        cwd,
+        env,
+        encoding: "utf8",
+        stdio: ["ignore", output ?? "pipe", "pipe"],
+      });
+    } finally {
+      if (output !== null) closeSync(output);
+    }
+  },
   now: () => performance.now(),
   sleep,
   log: console.log,
@@ -88,16 +102,18 @@ export function git(mirror: Mirror, args: string[], cwd?: string): string {
   return execute(mirror, { file: "git", args, cwd }).stdout.trim();
 }
 
+const ghCommand = (mirror: Mirror, args: string[]) => ({
+  file: "gh" as const,
+  args,
+  env: {
+    GH_HOST: "github.com",
+    GH_TOKEN: mirror.token,
+    GH_PROMPT_DISABLED: "1",
+  },
+});
+
 export function gh(mirror: Mirror, ...args: string[]): string {
-  return execute(mirror, {
-    file: "gh",
-    args,
-    env: {
-      GH_HOST: "github.com",
-      GH_TOKEN: mirror.token,
-      GH_PROMPT_DISABLED: "1",
-    },
-  }).stdout;
+  return execute(mirror, ghCommand(mirror, args)).stdout;
 }
 
 const askpassScript = `#!/bin/sh
@@ -246,4 +262,13 @@ export function api(mirror: Mirror, path: string): Record<string, unknown> {
   );
 
   return jsonRecord(json);
+}
+
+export function downloadApi(
+  mirror: Mirror,
+  path: string,
+  stdoutFile: string,
+): void {
+  const args = ["api", `repos/${mirror.repo}/${path}`];
+  execute(mirror, { ...ghCommand(mirror, args), stdoutFile });
 }

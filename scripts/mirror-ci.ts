@@ -1,11 +1,8 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { jsonRecord } from "./distribution/json.ts";
 import {
-  api,
   cloneMain,
   commitSnapshot,
-  gh,
   git,
   hasStagedChanges,
   pushTag,
@@ -19,12 +16,22 @@ import {
   type MirrorEvent,
   type MirrorRuntime,
 } from "./mirror-ci-lib.ts";
+import { downloadBuild, type ExpectedBuild } from "./mirror-ci-download.ts";
 import { verifyMirrorRun, type PollOptions } from "./mirror-ci-poll.ts";
+import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
 
 const DEFAULT_REPO = "vulcancodehq/foreman-public";
 const repoOption = { "mirror-repo": { type: "string" } } as const;
 const tagOption = { tag: { type: "string" } } as const;
+const buildOptions = {
+  ...tagOption,
+  "run-id": { type: "string" },
+  "expected-attempt": { type: "string" },
+  "expected-sha": { type: "string" },
+  "expected-tree": { type: "string" },
+  "expected-event": { type: "string" },
+} as const;
 const waitOptions = {
   "timeout-secs": { type: "string" },
   "poll-interval-secs": { type: "string" },
@@ -241,7 +248,7 @@ async function syncRelease(
     runtime,
   );
   const synced = syncTag(mirror, tag);
-  const id = await verifyMirrorRun(
+  const { id, attempt } = await verifyMirrorRun(
     mirror,
     { workflow: RELEASE_WORKFLOW, ...synced },
     {
@@ -251,24 +258,31 @@ async function syncRelease(
       jobs: RELEASE_TARGETS.map((target) => `build (${target})`),
     },
   );
+  if (attempt !== 1)
+    throw new Error(`Mirror run ${id} was re-run; start a new release build`);
   const output = values["github-output"] ?? env.GITHUB_OUTPUT;
   if (output)
     appendFileSync(
       output,
-      `mirror_run_id=${id}\nmirror_tag_sha=${synced.sha}\nmirror_expected_event=${synced.event}\n`,
+      `mirror_run_id=${id}\nmirror_run_attempt=${attempt}\nmirror_tag_sha=${synced.sha}\nmirror_expected_event=${synced.event}\n`,
     );
 }
 
-function tagCommit(mirror: Mirror, tag: string): Record<string, unknown> {
-  const ref = jsonRecord(api(mirror, `git/ref/tags/${tag}`).object);
-  if (ref.type !== "tag") return ref;
-  const sha = validated(
-    typeof ref.sha === "string" ? ref.sha : undefined,
-    /^[0-9a-f]{40}$/,
-    "annotated tag SHA",
-  );
+function expectedBuild(
+  values: Partial<Record<keyof typeof buildOptions, string>>,
+): ExpectedBuild {
+  const object = (name: "expected-sha" | "expected-tree") =>
+    validated(values[name], GIT_SHA_RE, `--${name}`);
 
-  return jsonRecord(api(mirror, `git/tags/${sha}`).object);
+  validated(values["expected-attempt"], /^1$/, "--expected-attempt");
+
+  return {
+    tag: validated(values.tag, /^v[0-9]+\.[0-9]+\.[0-9]+$/, "--tag"),
+    id: Number(validated(values["run-id"], /^[1-9]\d{0,14}$/, "--run-id")),
+    sha: object("expected-sha"),
+    tree: object("expected-tree"),
+    event: eventName(values["expected-event"]),
+  };
 }
 
 function downloadRelease(
@@ -280,21 +294,12 @@ function downloadRelease(
     args,
     options: {
       ...repoOption,
-      ...tagOption,
-      "run-id": { type: "string" },
-      "expected-sha": { type: "string" },
-      "expected-event": { type: "string" },
+      ...buildOptions,
       "out-dir": { type: "string" },
+      "provenance-out": { type: "string" },
     },
   });
-  const tag = validated(values.tag, /^v[0-9]+\.[0-9]+\.[0-9]+$/, "--tag");
-  const id = validated(values["run-id"], /^[0-9]+$/, "--run-id");
-  const sha = validated(
-    values["expected-sha"],
-    /^[0-9a-f]{40}$/,
-    "--expected-sha",
-  );
-  const event = eventName(values["expected-event"]);
+  const expected = expectedBuild(values);
   const outDir = values["out-dir"];
   if (!outDir) throw new Error("Missing --out-dir");
   const mirror = mirrorContext(
@@ -302,33 +307,11 @@ function downloadRelease(
     env,
     runtime,
   );
-  const commit = tagCommit(mirror, tag);
-  if (commit.type !== "commit" || commit.sha !== sha)
-    throw new Error(`Mirror tag ${tag} does not resolve to ${sha}`);
-  const run = api(mirror, `actions/runs/${id}`);
-  if (
-    run.path !== `.github/workflows/${RELEASE_WORKFLOW}` ||
-    run.head_sha !== sha ||
-    run.event !== event ||
-    run.status !== "completed" ||
-    run.conclusion !== "success"
-  )
-    throw new Error(
-      `Mirror run ${id} is not a successful ${RELEASE_WORKFLOW} ${event} run for ${sha}`,
-    );
-  mkdirSync(outDir, { recursive: true });
-  for (const target of RELEASE_TARGETS)
-    gh(
-      mirror,
-      "run",
-      "download",
-      id,
-      "--repo",
-      mirror.repo,
-      "-n",
-      `native-${target}`,
-      "-D",
-      outDir,
+  const provenance = downloadBuild(mirror, expected, outDir);
+  if (values["provenance-out"])
+    writeFileSync(
+      values["provenance-out"],
+      `${JSON.stringify(provenance, null, 2)}\n`,
     );
 }
 

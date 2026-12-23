@@ -21,6 +21,7 @@ import {
   run,
   type Command,
 } from "../../scripts/release.ts";
+import { projected } from "./release-host.ts";
 export const root = resolve(import.meta.dirname, "../..");
 
 function sourceVersion(source: string): string {
@@ -39,7 +40,7 @@ function projectedTag(args: string[]): string {
   assert.ok(typeof tag === "string");
   assert.equal(
     projection,
-    `{count: length, releases: [.[] | select(.tag_name == ${JSON.stringify(tag)}) | {tag_name, draft, assets: [.assets[] | {name, state, size}]}]}`,
+    `{count: length, releases: [.[] | select(.tag_name == ${JSON.stringify(tag)}) | {id, tag_name, draft, prerelease, immutable, published_at, assets: [.assets[] | {id, name, state, size, digest}]}]}`,
   );
 
   return tag;
@@ -137,7 +138,7 @@ export async function releaseFixture() {
               }
             : release,
         );
-        const pages = [current];
+        const pages = [current.map(projected)];
         const history = join(lab, "history.json");
         writeFileSync(history, JSON.stringify(pages));
         const endpoint = args.find((arg) => arg.startsWith("repos/"));
@@ -158,7 +159,7 @@ export async function releaseFixture() {
           const pages = JSON.parse(readFileSync(process.argv[1], 'utf8'));
           const page = pages[Number(process.argv[2]) - 1] ?? [];
           process.stdout.write(JSON.stringify(process.argv[3] === 'true'
-            ? {count: page.length, releases: page.filter(r => r.tag_name === process.argv[4]).map(({tag_name, draft, assets}) => ({tag_name, draft, assets}))}
+            ? {count: page.length, releases: page.filter(r => r.tag_name === process.argv[4])}
             : pages));
         `,
             history,
@@ -188,7 +189,8 @@ export async function releaseFixture() {
     return run(file, args, cwd);
   };
 
-  const publisher = (tag: string) => publish(tag, source, command);
+  const publisher = (tag: string) =>
+    publish(tag, { cwd: source, cmd: command });
 
   const finishNativePublication = (tag: string) => {
     const release = releases.get(tag);
@@ -220,7 +222,7 @@ export async function releaseFixture() {
   extraAsset = true;
   await assert.rejects(
     releaseMain(source, secondChecked, publisher),
-    /Draft asset inventory differs/,
+    /Asset inventory/,
   );
   assert.equal(releaseByTag(secondTag).draft, true);
   extraAsset = false;

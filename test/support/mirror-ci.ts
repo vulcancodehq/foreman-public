@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -14,11 +15,12 @@ import type { TestContext } from "node:test";
 import { runMirrorCi } from "../../scripts/mirror-ci.ts";
 import type { MirrorRuntime } from "../../scripts/mirror-ci-lib.ts";
 import { RELEASE_TARGETS } from "../../scripts/packaging/native-release.ts";
+import { zipArchive } from "./zip.ts";
 
 export const token = "fixture-mirror-token";
 export const repo = "fixture/mirror";
 export const source = "a".repeat(40);
-const tree = "b".repeat(40);
+export const tree = "b".repeat(40);
 export const sha = "c".repeat(40);
 export const tag = "v1.2.3";
 export const tagRef = `refs/tags/${tag}`;
@@ -30,9 +32,15 @@ export const completed = {
   head_sha: sha,
   status: "completed",
   conclusion: "success",
+  run_attempt: 1,
   html_url: `https://github.com/${repo}/actions/runs/42`,
   path: buildPath,
 };
+
+export const zipDigest = (zip: Buffer | undefined) =>
+  `sha256:${createHash("sha256")
+    .update(zip ?? "")
+    .digest("hex")}`;
 
 export const successfulJob = (name: string) => ({
   name,
@@ -43,6 +51,24 @@ export const successfulJob = (name: string) => ({
 export const releaseJobs = RELEASE_TARGETS.map((target) =>
   successfulJob(`build (${target})`),
 );
+
+export const nativeFiles = RELEASE_TARGETS.map((target) => {
+  const archive = `foreman-1.2.3-${target}.tar.gz`;
+
+  return [
+    { name: archive, content: `bytes of ${target}` },
+    { name: `${archive}.sha256`, content: `checksum of ${target}` },
+  ];
+});
+const nativeZips = nativeFiles.map((files) => zipArchive(files));
+
+export const nativeArtifacts = RELEASE_TARGETS.map((target, index) => ({
+  id: index + 1,
+  name: `native-${target}`,
+  digest: zipDigest(nativeZips[index]),
+  expired: false,
+  workflow_run: { id: completed.id, head_sha: sha },
+}));
 
 type Command = Parameters<MirrorRuntime["run"]>[0];
 type Run = Partial<typeof completed>;
@@ -63,6 +89,10 @@ export interface Scenario {
   run?: Run;
   ref?: Target;
   peeled?: Target;
+  taggedTree?: string;
+  artifacts?: object[];
+  /** Replaces the ZIP served for the first artifact. */
+  zip?: Buffer;
 }
 
 function gitArgs({ args }: Command): string[] {
@@ -132,6 +162,25 @@ function response(
   return { status: 0, stdout: JSON.stringify(key ? { [key]: value } : value) };
 }
 
+const buildMetadata = (scenario: Scenario): Record<string, object> => ({
+  [`git/ref/tags/${tag}`]: { object: scenario.ref ?? { type: "commit", sha } },
+  [`git/tags/${annotatedSha}`]: { object: scenario.peeled },
+  [`git/commits/${sha}`]: { sha, tree: { sha: scenario.taggedTree ?? tree } },
+  [`actions/runs/${completed.id}/artifacts?per_page=100`]: {
+    artifacts: scenario.artifacts ?? nativeArtifacts,
+  },
+});
+
+function serveZip(path: string, stdoutFile: string, { zip }: Scenario) {
+  const id = /\/actions\/artifacts\/([123])\/zip$/.exec(path)?.[1];
+  assert.ok(id, path);
+  const served = id === "1" && zip ? zip : nativeZips[Number(id) - 1];
+  assert.ok(served);
+  writeFileSync(stdoutFile, served, { flag: "wx" });
+
+  return { status: 0, stdout: "" };
+}
+
 function fakeApi(scenario: Scenario) {
   const polls = (scenario.polls ?? [[completed]])[Symbol.iterator]();
   const completions = (scenario.completions ?? [])[Symbol.iterator]();
@@ -142,15 +191,13 @@ function fakeApi(scenario: Scenario) {
     const endpoint = path.slice(`repos/${repo}/`.length);
     if (endpoint.startsWith("actions/workflows/"))
       return response(polls.next().value ?? [], "workflow_runs");
-    if (endpoint === `actions/runs/${completed.id}/jobs?per_page=100`)
+    if (/^actions\/runs\/42\/attempts\/\d+\/jobs\?per_page=100$/.test(endpoint))
       return response(
         jobReads.next().value ?? scenario.jobs ?? [successfulJob("check")],
         "jobs",
       );
-    if (endpoint === `git/ref/tags/${tag}`)
-      return response({ object: scenario.ref ?? { type: "commit", sha } });
-    if (endpoint === `git/tags/${annotatedSha}`)
-      return response({ object: scenario.peeled });
+    const metadata = buildMetadata(scenario)[endpoint];
+    if (metadata) return response(metadata);
     assert.equal(endpoint, `actions/runs/${completed.id}`);
 
     return response(
@@ -190,13 +237,14 @@ export function fixture(t: TestContext, scenario: Scenario = {}) {
       const [verb, path] = command.args;
       if (verb === "api") {
         assert.ok(path);
+        if (command.stdoutFile)
+          return serveZip(path, command.stdoutFile, scenario);
         time += scenario.readMs ?? 0;
 
         return api(path);
       }
-      assert.ok(verb === "workflow" || verb === "run");
-      if (verb === "workflow" && scenario.dispatchFailure)
-        return response(scenario.dispatchFailure);
+      assert.equal(verb, "workflow");
+      if (scenario.dispatchFailure) return response(scenario.dispatchFailure);
 
       return { status: 0, stdout: "" };
     },

@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { publish, run, type Command } from "../../scripts/release.ts";
+import { projected } from "./release-host.ts";
 
 type InventoryFault =
   "" | "missing" | "duplicate asset" | "published" | "absent";
@@ -139,7 +140,7 @@ export function releasePublishFake() {
             reads.push(page);
             assert.equal(
               args[args.indexOf("--jq") + 1],
-              `{count: length, releases: [.[] | select(.tag_name == ${JSON.stringify(tag)}) | {tag_name, draft, assets: [.assets[] | {name, state, size}]}]}`,
+              `{count: length, releases: [.[] | select(.tag_name == ${JSON.stringify(tag)}) | {id, tag_name, draft, prerelease, immutable, published_at, assets: [.assets[] | {id, name, state, size, digest}]}]}`,
             );
             const history = pages[page - 1] ?? [];
 
@@ -147,11 +148,7 @@ export function releasePublishFake() {
               count: history.length,
               releases: history
                 .filter((r) => r.tag_name === tag)
-                .map(({ tag_name, draft, assets }) => ({
-                  tag_name,
-                  draft,
-                  assets,
-                })),
+                .map(projected),
             });
           }
           if (args[1] === "upload") {
@@ -183,7 +180,11 @@ export function releasePublishFake() {
         throw new Error(`Unexpected command: ${file} ${args.join(" ")}`);
       };
 
-      return { release, reads, publish: () => publish(tag, source, command) };
+      return {
+        release,
+        reads,
+        publish: () => publish(tag, { cwd: source, cmd: command }),
+      };
     },
   };
 }

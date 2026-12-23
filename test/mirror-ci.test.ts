@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { systemRuntime } from "../scripts/mirror-ci-lib.ts";
 import { runMirrorCi } from "../scripts/mirror-ci.ts";
-import { RELEASE_TARGETS } from "../scripts/packaging/native-release.ts";
 import { verifyLocalMirror } from "./support/mirror-ci-git.ts";
 import {
-  annotatedSha,
   byGh,
   byGit,
   completed,
   fixture,
+  nativeFiles,
   releaseJobs,
   repo,
   sha,
@@ -21,6 +21,12 @@ import {
   token,
   type Scenario,
 } from "./support/mirror-ci.ts";
+import {
+  acceptedBuilds,
+  downloadOptions,
+  provenance,
+  refusedBuilds,
+} from "./support/mirror-download.ts";
 
 const ciOptions = [
   "sync-ci",
@@ -81,13 +87,12 @@ test("sync-ci selects the push run or a new dispatch for the mirrored tree", asy
           ? [["workflow", "run", "ci.yml", "--repo", repo, "--ref", "main"]]
           : [],
       );
-      assert.ok(
-        byGh(f.calls, "api").some(
-          ([, endpoint]) =>
-            endpoint ===
-            `repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=${run.event}&per_page=20`,
-        ),
-      );
+      const endpoints = byGh(f.calls, "api").map(([, endpoint]) => endpoint);
+      for (const endpoint of [
+        `workflows/ci.yml/runs?head_sha=${sha}&event=${run.event}&per_page=20`,
+        "runs/42/attempts/1/jobs?per_page=100",
+      ])
+        assert.ok(endpoints.includes(`repos/${repo}/actions/${endpoint}`));
       assert.ok(f.now() >= 1000);
     });
 });
@@ -270,7 +275,7 @@ test("sync-release pushes only a new tag or dispatches a matching existing tag",
       assert.deepEqual(byGh(f.calls, "workflow"), tagExists ? [dispatch] : []);
       assert.equal(
         readFileSync(output, "utf8"),
-        `mirror_run_id=42\nmirror_tag_sha=${sha}\nmirror_expected_event=${event}\n`,
+        `mirror_run_id=42\nmirror_run_attempt=1\nmirror_tag_sha=${sha}\nmirror_expected_event=${event}\n`,
       );
     });
 });
@@ -287,6 +292,14 @@ test("sync-release refuses a mismatched tree or incomplete build matrix", async 
       scenario: { jobs: releaseJobs.slice(1) },
       error: /jobs without success: build/,
     },
+    {
+      name: "re-run build",
+      scenario: {
+        jobs: releaseJobs,
+        polls: [[{ ...completed, run_attempt: 2 }]],
+      },
+      error: /re-run/,
+    },
   ];
   for (const { name, scenario, error } of variants)
     await t.test(name, async (t) => {
@@ -302,68 +315,82 @@ test("sync-release refuses a mismatched tree or incomplete build matrix", async 
     });
 });
 
-const downloadOptions = [
-  "download-release",
-  "--tag",
-  tag,
-  "--run-id",
-  "42",
-  "--expected-sha",
-  sha,
-  "--expected-event",
-  "push",
-];
-const annotated = { type: "tag", sha: annotatedSha } as const;
-
-test("download-release downloads only the three named artifacts from the verified run", async (t) => {
-  for (const ref of [undefined, annotated])
-    await t.test(ref ? "annotated tag" : "lightweight tag", async (t) => {
-      const f = fixture(t, { ref, peeled: { type: "commit", sha } });
+test("download-release downloads and records only the three artifacts of the verified build", async (t) => {
+  for (const [name, scenario] of Object.entries(acceptedBuilds))
+    await t.test(name, async (t) => {
+      const f = fixture(t, { ...scenario, peeled: { type: "commit", sha } });
       const out = join(f.dir, "out");
-      await f.run([...downloadOptions, "--out-dir", out]);
-      assert.ok(existsSync(out));
+      const receipt = join(f.dir, "provenance.json");
+      const event = scenario.run?.event ?? "push";
+      await f.run([
+        ...downloadOptions,
+        `--expected-event=${event}`,
+        `--out-dir=${out}`,
+        `--provenance-out=${receipt}`,
+      ]);
       assert.deepEqual(
-        byGh(f.calls, "run"),
-        RELEASE_TARGETS.map((target) => [
-          "run",
-          "download",
-          "42",
-          "--repo",
-          repo,
-          "-n",
-          `native-${target}`,
-          "-D",
-          out,
-        ]),
+        Object.fromEntries(
+          readdirSync(out).map((name) => [
+            name,
+            readFileSync(join(out, name), "utf8"),
+          ]),
+        ),
+        Object.fromEntries(
+          nativeFiles.flat().map(({ name, content }) => [name, content]),
+        ),
       );
+      assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), {
+        ...provenance,
+        mirror_event: event,
+      });
     });
 });
 
-test("download-release refuses unexpected tag and run metadata before downloading", async (t) => {
-  const variants: { name: string; scenario: Scenario }[] = [
-    {
-      name: "wrong tag SHA",
-      scenario: { ref: { type: "commit", sha: source } },
-    },
-    {
-      name: "wrong peeled SHA",
-      scenario: { ref: annotated, peeled: { type: "commit", sha: source } },
-    },
-    { name: "wrong run SHA", scenario: { run: { head_sha: source } } },
-    {
-      name: "wrong workflow path",
-      scenario: { run: { path: ".github/workflows/ci.yml" } },
-    },
-    { name: "pull request run", scenario: { run: { event: "pull_request" } } },
-    { name: "ongoing run", scenario: { run: { status: "in_progress" } } },
-    { name: "failed run", scenario: { run: { conclusion: "failure" } } },
-  ];
-  for (const { name, scenario } of variants)
+test("download-release never overwrites an existing file", async (t) => {
+  const f = fixture(t);
+  const name = nativeFiles[0]?.[0]?.name ?? "";
+  writeFileSync(join(f.dir, name), "existing");
+  await assert.rejects(
+    f.run([...downloadOptions, `--out-dir=${f.dir}`]),
+    /EEXIST/,
+  );
+  assert.equal(readFileSync(join(f.dir, name), "utf8"), "existing");
+});
+
+test("the system runtime saves binary output unchanged", (t) => {
+  const { dir } = fixture(t);
+  const bytes = Buffer.from(Array.from({ length: 256 }, (_, byte) => byte));
+  writeFileSync(join(dir, "bytes"), bytes);
+  const stdoutFile = join(dir, "bytes.tar");
+  const { status } = systemRuntime.run({
+    file: "tar",
+    args: ["-cf", "-", "-C", dir, "bytes"],
+    stdoutFile,
+  });
+  assert.equal(status, 0);
+  assert.ok(readFileSync(stdoutFile).includes(bytes));
+});
+
+test("download-release refuses unexpected tag, run and artifact metadata before downloading", async (t) => {
+  for (const [name, scenario] of Object.entries(refusedBuilds))
     await t.test(name, async (t) => {
       const f = fixture(t, scenario);
       const out = join(f.dir, "out");
-      await assert.rejects(f.run([...downloadOptions, "--out-dir", out]));
-      assert.deepEqual(byGh(f.calls, "run"), []);
+      const receipt = join(f.dir, "provenance.json");
+      await assert.rejects(
+        f.run([
+          ...downloadOptions,
+          `--out-dir=${out}`,
+          `--provenance-out=${receipt}`,
+        ]),
+      );
       assert.equal(existsSync(out), false);
+      assert.equal(existsSync(receipt), false);
     });
+  for (const flag of ["--expected-attempt", "--expected-tree"]) {
+    const f = fixture(t);
+    const options = downloadOptions.filter((item) => !item.startsWith(flag));
+    await assert.rejects(f.run([...options, "--out-dir=out"]), RegExp(flag));
+    assert.deepEqual(f.calls, []);
+  }
 });

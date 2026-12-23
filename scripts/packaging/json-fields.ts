@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { jsonRecord } from "../distribution/json.ts";
 
-type Fields = Record<string, unknown>;
+export type Fields = Record<string, unknown>;
 
 export function optionalText(record: Fields, key: string): string | undefined {
   const value = record[key];
@@ -18,10 +18,28 @@ export function text(record: Fields, key: string): string {
   return value;
 }
 
-export function line(record: Fields, key: string): number {
+export function matching(record: Fields, key: string, pattern: RegExp): string {
+  const value = record[key];
+  assert.ok(typeof value === "string" && pattern.test(value), `Invalid ${key}`);
+
+  return value;
+}
+
+export function oneOf<const T>(
+  record: Fields,
+  key: string,
+  values: readonly T[],
+): T {
+  const found = values.find((value) => value === record[key]);
+  assert.ok(found !== undefined, `Invalid ${key}`);
+
+  return found;
+}
+
+export function positiveInteger(record: Fields, key: string): number {
   const value = record[key];
   assert.ok(
-    typeof value === "number" && Number.isInteger(value) && value > 0,
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
     `Invalid ${key}`,
   );
 

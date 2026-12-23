@@ -7,6 +7,7 @@ import {
   type MirrorEvent,
   type RELEASE_WORKFLOW,
 } from "./mirror-ci-lib.ts";
+import { positiveInteger } from "./packaging/json-fields.ts";
 
 interface ExpectedRun {
   workflow: "ci.yml" | typeof RELEASE_WORKFLOW;
@@ -27,7 +28,7 @@ type RunOptions = PollOptions & {
   jobs: string[];
 };
 
-function apiList(
+export function apiList(
   mirror: Mirror,
   path: string,
   key: string,
@@ -162,8 +163,9 @@ async function verifyJobs(
   mirror: Mirror,
   run: Record<string, unknown>,
   options: RunOptions,
-): Promise<void> {
+): Promise<{ id: number; attempt: number }> {
   const id = runId(run);
+  const attempt = positiveInteger(run, "run_attempt");
   mirror.runtime.log(`Public workflow run: ${logText(run.html_url)}`);
   const jobs = await poll(
     mirror,
@@ -172,7 +174,12 @@ async function verifyJobs(
       timeoutMs: options.startupMs,
       label: `jobs for mirror run ${id}`,
     },
-    () => apiList(mirror, `actions/runs/${id}/jobs?per_page=100`, "jobs"),
+    () =>
+      apiList(
+        mirror,
+        `actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
+        "jobs",
+      ),
   );
   for (const job of jobs)
     mirror.runtime.log(
@@ -191,13 +198,15 @@ async function verifyJobs(
     throw new Error(
       `Mirror run ${id} concluded ${logText(run.conclusion)}; jobs without success: ${missing.join(", ") || "none"}`,
     );
+
+  return { id, attempt };
 }
 
 export async function verifyMirrorRun(
   mirror: Mirror,
   expected: ExpectedRun,
   options: RunOptions,
-): Promise<number> {
+): Promise<{ id: number; attempt: number }> {
   const initial = await discoverRun(mirror, expected, options);
   const id = runId(initial);
   const finished =
@@ -208,7 +217,6 @@ export async function verifyMirrorRun(
           { ...options, label: `completion of mirror run ${id}` },
           () => completedRun(mirror, id, expected),
         );
-  await verifyJobs(mirror, finished, options);
 
-  return id;
+  return verifyJobs(mirror, finished, options);
 }

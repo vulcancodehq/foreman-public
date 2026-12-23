@@ -52,7 +52,11 @@ const inventoryTests = [
   },
   {
     prefix: "scripts/release.ts",
-    tests: ["test/release.test.ts", "test/release-distribution.test.ts"],
+    tests: [
+      "test/release.test.ts",
+      "test/release-distribution.test.ts",
+      mirrorCiTest,
+    ],
   },
   {
     exact: "scripts/distribution/json.ts",
@@ -140,6 +144,12 @@ const inventoryTests = [
     exact: "scripts/packaging/cargo-version.ts",
     tests: [impactMapTest, "test/release.test.ts"],
   },
+  ...["release-", "publish-release.ts", "github-", "artifact-zip.ts"].map(
+    (name) => ({
+      prefix: `scripts/packaging/${name}`,
+      tests: ["test/release.test.ts", mirrorCiTest],
+    }),
+  ),
   {
     prefix: "packaging/",
     tests: ["test/native-packaging.test.ts", ...noticesTests],

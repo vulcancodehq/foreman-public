@@ -157,6 +157,7 @@ test("the floor classifies local and workspace paths", () => {
     "scripts/packaging/native-release.ts": [upgrade],
     "packaging/notices/inventory.json": [upgrade],
     "scripts/mirror-ci.ts": [upgrade],
+    "scripts/mirror-ci-download.ts": [upgrade],
     "scripts/mirror-ci-lib.ts": [upgrade],
     "scripts/mirror-ci-poll.ts": [upgrade],
     ".github/workflows/build-binaries.yml": [upgrade],

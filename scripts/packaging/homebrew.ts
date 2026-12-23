@@ -14,7 +14,7 @@ export type ReleaseTarget = (typeof RELEASE_TARGETS)[number];
 export const DEFAULT_REPO = "vulcancodehq/foreman";
 
 export const SEMVER_RE = /^\d+\.\d+\.\d+$/;
-const SHA256_RE = /^[0-9a-f]{64}$/;
+export const SHA256_RE = /^[0-9a-f]{64}$/;
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]*\/(?![.]{1,2}$)[A-Za-z0-9._-]+$/;
 
 export interface RenderHomebrewFormulaOptions {

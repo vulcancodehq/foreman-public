@@ -10,14 +10,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { isMap, isSeq, parseDocument } from "yaml";
 import { jsonRecord, readJsonRecord } from "../scripts/distribution/json.ts";
 import {
   extractWorkspaceMembers,
   syncCargoWorkspaceVersion,
 } from "../scripts/packaging/cargo-version.ts";
-import { RELEASE_TARGETS } from "../scripts/packaging/homebrew.ts";
 import {
   bumpType,
   changedSource,
@@ -31,103 +31,62 @@ import {
   verifyVersionTag,
   type Command,
 } from "../scripts/release.ts";
-
-function exec(cwd: string, file: string, ...args: string[]): string {
-  const result = spawnSync(file, args, { cwd, encoding: "utf8" });
-  assert.equal(result.status, 0, `${file} ${args.join(" ")}: ${result.stderr}`);
-
-  return result.stdout.trim();
-}
-
-interface Fixture {
-  directory: string;
-  source: string;
-  origin: string;
-  cleanup(): void;
-  git(...args: string[]): string;
-  change(path: string, text: string, message: string): string;
-}
-
-function fixture(): Fixture {
-  const directory = mkdtempSync(join(tmpdir(), "foreman-release-test-"));
-  const source = join(directory, "source");
-  const origin = join(directory, "origin.git");
-  mkdirSync(source);
-  exec(directory, "git", "init", "--bare", origin);
-  exec(source, "git", "init", "-b", "main");
-
-  const git = (...args: string[]) => exec(source, "git", ...args);
-
-  git("remote", "add", "origin", origin);
-  git("config", "user.name", "Release Test");
-  git("config", "user.email", "release@example.test");
-  git("config", "commit.gpgsign", "false");
-  const key = join(directory, "signing-key");
-  exec(
-    directory,
-    "ssh-keygen",
-    "-q",
-    "-t",
-    "ed25519",
-    "-N",
-    "",
-    "-C",
-    "release-test",
-    "-f",
-    key,
-  );
-  writeFileSync(
-    join(directory, "allowed-signers"),
-    `release@example.test ${readFileSync(`${key}.pub`, "utf8")}`,
-  );
-  git("config", "gpg.format", "ssh");
-  git("config", "user.signingkey", key);
-  git(
-    "config",
-    "gpg.ssh.allowedSignersFile",
-    join(directory, "allowed-signers"),
-  );
-
-  const change = (path: string, text: string, message: string) => {
-    mkdirSync(join(source, path, ".."), { recursive: true });
-    writeFileSync(join(source, path), text);
-    git("add", "--", path);
-    git("-c", "commit.gpgsign=false", "commit", "-m", message);
-
-    return git("rev-parse", "HEAD");
-  };
-
-  writeFileSync(
-    join(source, "package.json"),
-    '{"name":"@vulcancodehq/foreman","version":"0.1.0","private":true,"scripts":{}}\n',
-  );
-  mkdirSync(join(source, "crates/foreman-cli/src"), { recursive: true });
-  writeFileSync(join(source, "crates/foreman-cli/src/main.rs"), "first\n");
-  writeFileSync(join(source, ".gitignore"), "node_modules/\ntarget/\n");
-  mkdirSync(join(source, "changes"));
-  writeFileSync(
-    join(source, "changes/100-package.md"),
-    "# feat(package): package foreman\n\n## What changed\nA package.\n",
-  );
-  git("add", ".");
-  git(
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "-m",
-    "feat(package): initial package",
-  );
-  git("push", "-u", "origin", "main");
-
-  return {
-    directory,
-    source,
-    origin,
-    git,
-    change,
-    cleanup: () => rmSync(directory, { recursive: true, force: true }),
-  };
-}
+import {
+  buildProvenance,
+  type PublicationResult,
+  type PublicationSource,
+} from "../scripts/packaging/publish-release.ts";
+import { resolveBaseline } from "../scripts/packaging/release-baseline.ts";
+import {
+  parseCandidatePublication,
+  parseDraftIntent,
+  publisherFromEnv,
+  type DraftIntentRecord,
+} from "../scripts/packaging/release-records.ts";
+import { verifySignedTag } from "../scripts/packaging/release-tag.ts";
+import {
+  draftIntentWriter,
+  releaseStateStore,
+} from "../scripts/packaging/release-state.ts";
+import {
+  hostRelease,
+  releaseHost,
+  type HostAsset,
+  type HostFaults,
+} from "./support/release-host.ts";
+import {
+  addBaseline,
+  alternateRelease,
+  assetNames,
+  assetRecords,
+  at,
+  baselineTag,
+  candidatePath,
+  candidatePublisher,
+  changeRecordedHash,
+  changedBaselines,
+  draftFaults,
+  draftPath,
+  driftedBuilds,
+  driftedReleases,
+  incompleteUploads,
+  mirrorProvenance,
+  movedBaselines,
+  noBaseline,
+  pendingDraft,
+  publicationLab,
+  publisherRun,
+  reauthorize,
+  releaseTag,
+  replacedDistributions,
+  requestIds,
+  taggedIdentity,
+  untrustedDrafts,
+  withDraft,
+  type Lab,
+  type Publication,
+} from "./support/release-publication.ts";
+import { exec, fixture, type Fixture } from "./support/release-repo.ts";
 
 test("source path policy and version bumps", () => {
   for (const path of [
@@ -483,153 +442,113 @@ test("escaped fallback notes when no fragment was added", async () => {
   }
 });
 
-function parseDestinationOption(script: string): string {
-  const raw = /generateDistribution\((.+)\);$/.exec(script)?.[1];
-  assert.ok(raw, "expected generateDistribution call");
-  const parsed: unknown = JSON.parse(raw);
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("destination" in parsed) ||
-    typeof parsed.destination !== "string"
-  )
-    throw new Error("expected destination string");
+function draftPublisher(f: Fixture, faults: HostFaults = {}) {
+  const host = releaseHost(faults);
+  const clock = { hour: 1 };
+  const recordDraft = draftIntentWriter(
+    releaseStateStore(host.command),
+    publisherRun,
+    () => at(clock.hour),
+  );
 
-  return parsed.destination;
+  const prepare = (tag: string) =>
+    publish(tag, { cwd: f.source, cmd: host.command, recordDraft });
+
+  return { host, clock, prepare, intent: () => host.state.files()[draftPath] };
 }
 
-function uploaded(name: string) {
-  return { name, state: "uploaded", size: 1 };
-}
-
-const incompleteUploads = [
-  { state: "starter", size: 0 },
-  { state: "starter", size: 1 },
-  { state: "uploaded", size: 0 },
+const draftAttempt = [
+  "state v0.1.0: draft_pending",
+  "upload v0.1.0 --clobber",
+  "state v0.1.0: draft_ready",
 ];
 
-test("publisher leaves a verified draft, recovers partial native uploads and skips published releases", async () => {
+test("publisher records draft intent before creating a draft and again once it is verified", async (t) => {
   const f = fixture();
-  try {
-    await releaseMain(f.source, f.git("rev-parse", "HEAD"), () => null);
-    const calls: string[] = [];
-    let state: {
-      draft: boolean;
-      assets: ReturnType<typeof uploaded>[];
-    } | null = null;
-    let interrupted = false;
 
-    const command: Command = (file, args, cwd = f.source) => {
-      if (file === "node" && args[0] === "--input-type=module") {
-        calls.push("generateDistribution");
-        const destination = parseDestinationOption(args[2] ?? "");
-        mkdirSync(destination);
-        writeFileSync(join(destination, "release.json"), "{}\n");
+  t.after(() => f.cleanup());
 
-        return "";
-      }
-      if (file === "tar" && args[0] === "-czf") {
-        const archive = args[1];
-        assert.ok(archive);
-        writeFileSync(archive, "synthetic distribution");
+  await releaseMain(f.source, f.git("rev-parse", "HEAD"), () => null);
+  const faults: HostFaults = {};
+  const { host, clock, prepare, intent } = draftPublisher(f, faults);
+  assert.equal(prepare(releaseTag), releaseTag);
+  assert.deepEqual(
+    host.log,
+    draftAttempt.toSpliced(1, 0, "create v0.1.0 --draft"),
+  );
+  const { id, draft, assets } = host.catalog.find(releaseTag);
+  assert.equal(draft, true);
+  assert.deepEqual(
+    assets.map(({ name }) => name),
+    assetNames.distribution,
+  );
+  const ready = {
+    schema_version: 1,
+    kind: "draft_intent",
+    repository: "vulcancodehq/foreman",
+    tag: releaseTag,
+    version: "0.1.0",
+    ...taggedIdentity(f),
+    status: "draft_ready",
+    created_at: at(1).toISOString(),
+    updated_at: at(1).toISOString(),
+    publisher: publisherRun,
+    release_id: id,
+    distribution_assets: assetRecords(host, releaseTag),
+  };
+  assert.deepEqual(intent(), ready);
 
-        return "";
-      }
-      if (file === "gh") {
-        calls.push(
-          `gh ${args[0]}${args[0] === "release" ? ` ${args[1]}` : ""}`,
-        );
-        if (args[0] === "api")
-          return JSON.stringify({
-            count: state ? 1 : 0,
-            releases: state
-              ? [
-                  {
-                    tag_name: "v0.1.0",
-                    draft: state.draft,
-                    assets: state.assets,
-                  },
-                ]
-              : [],
-          });
-        if (args[0] === "release" && args[1] === "create") {
-          assert.ok(args.includes("--draft"));
-          state = { draft: true, assets: [] };
-        }
-        if (args[0] === "release" && args[1] === "upload" && state) {
-          assert.ok(args.includes("--clobber"));
-          const assets = new Map(
-            state.assets.map((asset) => [asset.name, asset]),
-          );
-          for (const path of args.slice(3, args.indexOf("--repo"))) {
-            const name = path.split("/").at(-1) ?? path;
-            assets.set(
-              name,
-              interrupted && name.endsWith(".tar.gz")
-                ? { name, state: "starter", size: 0 }
-                : uploaded(name),
-            );
-          }
-          state.assets = [...assets.values()];
-        }
-        if (args[0] === "release" && args[1] === "edit" && state)
-          state.draft = false;
-
-        return "";
-      }
-
-      return exec(cwd, file, ...args);
-    };
-
-    const prepare = (tag: string) => publish(tag, f.source, command);
-
-    const draft = prepare("v0.1.0");
-    assert.ok(!calls.includes("gh release edit"));
-    assert.equal(draft, "v0.1.0");
-    const archive = "foreman-distribution-0.1.0.tar.gz";
-    const distribution = [archive, `${archive}.sha256`, "release.json"].map(
-      uploaded,
-    );
-    assert.deepEqual(state, { draft: true, assets: distribution });
-
-    const priorAttemptUploadedAsset = { state: "uploaded", size: 2 };
-    for (const fault of [priorAttemptUploadedAsset, ...incompleteUploads]) {
-      state = {
-        draft: true,
-        assets: distribution.map((asset) =>
-          asset.name === archive
-            ? { ...asset, ...fault }
-            : { ...asset, ...priorAttemptUploadedAsset },
-        ),
-      };
-      calls.length = 0;
-      prepare("v0.1.0");
-      assert.deepEqual(state.assets, distribution);
-      assert.ok(calls.includes("generateDistribution"));
-      assert.ok(calls.includes("gh release upload"));
-    }
-    state = { draft: true, assets: [] };
-    interrupted = true;
-    assert.throws(() => prepare("v0.1.0"), /Draft asset inventory differs/);
-    interrupted = false;
-
-    const native = uploaded("foreman-0.1.0-aarch64-apple-darwin.tar.gz");
-    state = { draft: true, assets: [native] };
-    const output = join(f.directory, "output");
-    const head = f.git("rev-parse", "HEAD");
-    await releaseMain(f.source, head, prepare, run, output);
-    assert.equal(readFileSync(output, "utf8"), "tag=v0.1.0\n");
-    assert.equal(state.draft, true);
-    assert.deepEqual(state.assets, [native, ...distribution]);
-
-    state.draft = false;
-    calls.length = 0;
-    await releaseMain(f.source, head, prepare, run, output);
-    assert.deepEqual(calls, ["gh api"]);
-    assert.equal(readFileSync(output, "utf8"), "tag=v0.1.0\n");
-  } finally {
-    f.cleanup();
+  clock.hour = 5;
+  for (const fault of [{ state: "starter" }, { size: 2 }]) {
+    faults.uploaded = (release) =>
+      Object.assign(release.assets[0] ?? {}, fault);
+    assert.throws(() => prepare(releaseTag), /v0\.1\.0/);
+    assert.deepEqual(intent(), {
+      ...ready,
+      status: "draft_pending",
+      updated_at: at(5).toISOString(),
+      distribution_assets: [],
+    });
   }
+});
+
+test("publisher recovers partial uploads and skips published releases", async (t) => {
+  const f = fixture();
+
+  t.after(() => f.cleanup());
+
+  await releaseMain(f.source, f.git("rev-parse", "HEAD"), () => null);
+  const { host, prepare, intent } = draftPublisher(f);
+  prepare(releaseTag);
+  const release = host.catalog.find(releaseTag);
+  for (const fault of [{ size: 2 }, ...incompleteUploads]) {
+    Object.assign(release.assets[0] ?? {}, fault);
+    host.log.length = 0;
+    prepare(releaseTag);
+    assert.deepEqual(host.log, draftAttempt);
+    assert.equal(release.assets.length, 3);
+  }
+
+  const [native = ""] = assetNames.native;
+  host.catalog.attach(releaseTag, native, Buffer.from("native"));
+  const output = join(f.directory, "output");
+  const head = f.git("rev-parse", "HEAD");
+  await releaseMain(f.source, head, prepare, run, output);
+  assert.equal(readFileSync(output, "utf8"), "tag=v0.1.0\n");
+  assert.equal(release.draft, true);
+  assert.equal(release.assets.length, 4);
+  assert.partialDeepStrictEqual(intent(), {
+    status: "draft_ready",
+    distribution_assets: assetRecords(host, releaseTag).filter(
+      ({ name }) => name !== native,
+    ),
+  });
+
+  release.draft = false;
+  host.log.length = 0;
+  await releaseMain(f.source, head, prepare, run, output);
+  assert.deepEqual(host.log, []);
+  assert.equal(readFileSync(output, "utf8"), "tag=v0.1.0\n");
 });
 
 test("a competing push rejects both release refs", async () => {
@@ -703,7 +622,7 @@ test("initial lookup when release history exceeds 1 MiB", async () => {
         body: "x".repeat(12_000),
         assets: [],
       })),
-      [{ tag_name: "v0.1.0", draft: false, assets: [] }],
+      [hostRelease({ id: 1, tag_name: "v0.1.0", draft: false })],
     ];
     writeFileSync(history, JSON.stringify(pages));
     assert.ok(readFileSync(history).length > 1024 * 1024);
@@ -722,7 +641,7 @@ test("initial lookup when release history exceeds 1 MiB", async () => {
         if (args.includes("--jq"))
           assert.equal(
             filter,
-            '{count: length, releases: [.[] | select(.tag_name == "v0.1.0") | {tag_name, draft, assets: [.assets[] | {name, state, size}]}]}',
+            '{count: length, releases: [.[] | select(.tag_name == "v0.1.0") | {id, tag_name, draft, prerelease, immutable, published_at, assets: [.assets[] | {id, name, state, size, digest}]}]}',
           );
 
         return run(
@@ -735,7 +654,7 @@ test("initial lookup when release history exceeds 1 MiB", async () => {
           const pages = JSON.parse(readFileSync(process.argv[1], 'utf8'));
           const page = pages[Number(process.argv[2]) - 1] ?? [];
           process.stdout.write(JSON.stringify(process.argv[3] === 'true'
-            ? {count: page.length, releases: page.filter(r => r.tag_name === 'v0.1.0').map(({tag_name, draft, assets}) => ({tag_name, draft, assets}))}
+            ? {count: page.length, releases: page.filter(r => r.tag_name === 'v0.1.0')}
             : pages));
         `,
             history,
@@ -750,7 +669,7 @@ test("initial lookup when release history exceeds 1 MiB", async () => {
       return run(file, args, cwd);
     };
 
-    publish("v0.1.0", f.source, command);
+    publish("v0.1.0", { cwd: f.source, cmd: command });
     assert.deepEqual(requested, [1, 2]);
   } finally {
     f.cleanup();
@@ -761,7 +680,7 @@ test("release lookup consumes unfiltered pages and refuses duplicate tags and fa
   const f = fixture();
   try {
     await releaseMain(f.source, f.git("rev-parse", "HEAD"), () => null);
-    const match = { tag_name: "v0.1.0", draft: false, assets: [] };
+    const match = hostRelease({ id: 1, tag_name: "v0.1.0", draft: false });
     for (const scenario of [
       {
         name: "later published release",
@@ -827,7 +746,7 @@ test("release lookup consumes unfiltered pages and refuses duplicate tags and fa
             assert.equal(args[2], "--jq");
             assert.equal(
               args[3],
-              '{count: length, releases: [.[] | select(.tag_name == "v0.1.0") | {tag_name, draft, assets: [.assets[] | {name, state, size}]}]}',
+              '{count: length, releases: [.[] | select(.tag_name == "v0.1.0") | {id, tag_name, draft, prerelease, immutable, published_at, assets: [.assets[] | {id, name, state, size, digest}]}]}',
             );
             const endpoint = args[1];
             assert.ok(endpoint);
@@ -860,10 +779,10 @@ test("release lookup consumes unfiltered pages and refuses duplicate tags and fa
 
         if (scenario.error)
           assert.throws(
-            () => publish("v0.1.0", f.source, command),
+            () => publish("v0.1.0", { cwd: f.source, cmd: command }),
             scenario.error,
           );
-        else publish("v0.1.0", f.source, command);
+        else publish("v0.1.0", { cwd: f.source, cmd: command });
         assert.deepEqual(requested, scenario.expected);
       });
   } finally {
@@ -871,189 +790,972 @@ test("release lookup consumes unfiltered pages and refuses duplicate tags and fa
   }
 });
 
-interface PublicationCase {
-  assets: ReturnType<typeof uploaded>[];
-  isDraft: boolean;
-  ready: boolean;
-  promotionGate?: string;
-  fault?:
-    | "mismatch"
-    | "no-archive"
-    | "no-checksum"
-    | "link-archive"
-    | "link-checksum";
+let openedLab: Promise<Lab> | undefined;
+
+const sharedLab = () => (openedLab ??= publicationLab());
+
+after(async () => (await openedLab)?.f.cleanup());
+
+test("native publication freezes a verified draft and replaces its intent with a candidate record", async (t) => {
+  const { identity, provenance, setup } = await sharedLab();
+  const held = "--prerelease --latest=false";
+  for (const [promotionGate, status, flags] of [
+    [undefined, "held_prerelease", held],
+    ["", "held_prerelease", held],
+    ["true", "held_prerelease", held],
+    ["anything-else", "held_prerelease", held],
+    ["FALSE", "held_prerelease", held],
+    ["false", "bypassed_latest", "--latest"],
+  ] as const)
+    await t.test(`gate ${promotionGate}`, () => {
+      const p = setup();
+      const result = p.publish({ promotionGate });
+      assert.deepEqual(p.host.log, [
+        "upload v0.1.0 --clobber",
+        "state v0.1.0: publish_pending",
+        `edit v0.1.0 --draft=false ${flags}`,
+        `state v0.1.0: ${status}`,
+      ]);
+      assert.deepEqual(result, {
+        promotion_gate_bypassed: status === "bypassed_latest",
+        request_id: requestIds[0],
+        release_id: 7,
+        published_immutable: false,
+        already_promoted: false,
+      });
+      assert.equal(p.release.assets.length, 11);
+      assert.deepEqual(p.host.state.files(), {
+        [candidatePath]: {
+          schema_version: 1,
+          kind: "candidate_publication",
+          repository: "vulcancodehq/foreman",
+          tag: releaseTag,
+          version: "0.1.0",
+          ...identity,
+          request_id: requestIds[0],
+          published_at: at(10).toISOString(),
+          expires_at: at(58).toISOString(),
+          status,
+          release_id: 7,
+          immutable: false,
+          publisher: candidatePublisher,
+          build_provenance: provenance,
+          baseline_transition: noBaseline,
+          assets: assetRecords(p.host, releaseTag),
+        },
+      });
+    });
+});
+
+test("a candidate record binds the latest release as its baseline", async (t) => {
+  const { setup } = await sharedLab();
+  for (const [immutable, mode] of [
+    [true, "immutable"],
+    [false, "last_mutable_baseline"],
+  ] as const)
+    await t.test(mode, () => {
+      const p = setup({
+        edited: (release) => (release.immutable = immutable),
+      });
+      const baseline = addBaseline(p, { immutable });
+      const assets = assetRecords(p.host, baselineTag);
+      for (const asset of baseline.assets) asset.digest = null;
+      assert.equal(p.publish().published_immutable, immutable);
+      assert.partialDeepStrictEqual(p.candidate(), {
+        immutable,
+        baseline_transition: {
+          mode,
+          tag: baselineTag,
+          release_id: 5,
+          immutable,
+          peeled_commit_sha: "d".repeat(40),
+          assets,
+        },
+      });
+    });
+});
+
+function refuseDraft(p: Publication, log: string[], error = /./) {
+  const records = p.host.state.files();
+  assert.throws(() => p.publish(), error);
+  assert.deepEqual(p.host.log, log);
+  assert.deepEqual(p.host.state.files(), records);
 }
 
-function runPublication(
-  script: string,
-  { assets, isDraft, fault, promotionGate }: PublicationCase,
+test("native publication refuses a draft without its trusted record before any write", async (t) => {
+  const { setup } = await sharedLab();
+  for (const [name, change] of Object.entries(untrustedDrafts))
+    await t.test(name, () => {
+      const p = setup();
+      change(p);
+      refuseDraft(p, [], /draft record/);
+      assert.equal(p.release.draft, true);
+    });
+  const published = setup();
+  published.publish();
+  const candidate = parseCandidatePublication(published.candidate());
+  const conflicting = setup();
+  conflicting.setState(({ draft }) => ({ draft, candidate }));
+  refuseDraft(conflicting, [], /already has a candidate/);
+  assert.equal(conflicting.release.draft, true);
+});
+
+test("native publication refuses to freeze an unverified draft", async (t) => {
+  const { setup } = await sharedLab();
+  const uploaded = ["upload v0.1.0 --clobber"];
+  for (const [name, faults] of Object.entries(draftFaults))
+    await t.test(name, () => refuseDraft(setup(faults), uploaded));
+  for (const [name, change] of Object.entries(replacedDistributions))
+    await t.test(`replaced ${name}`, () => {
+      const p = setup();
+      change(p);
+      refuseDraft(p, uploaded, /draft record|Invalid checksum/);
+      assert.equal(p.release.draft, true);
+    });
+  for (const name of assetNames.distribution)
+    await t.test(`recorded hash of ${name}`, () => {
+      const p = setup();
+      changeRecordedHash("distribution_assets", name)(p);
+      refuseDraft(p, uploaded, /differs from its draft record/);
+      assert.equal(p.release.draft, true);
+    });
+  const moved = setup();
+  moved.host.tags.set(releaseTag, { type: "tag", sha: "9".repeat(40) });
+  assert.throws(() => moved.publish(), /not the verified signed tag/);
+  assert.deepEqual(moved.host.log, [
+    ...uploaded,
+    "state v0.1.0: publish_pending",
+  ]);
+  assert.equal(moved.release.draft, true);
+  assert.deepEqual(Object.keys(moved.host.state.files()), [draftPath]);
+});
+
+test("native publication refuses an incomplete or newer baseline", async (t) => {
+  const { setup } = await sharedLab();
+  const uploaded = ["upload v0.1.0 --clobber"];
+  for (const [name, change] of Object.entries({
+    empty: () => [],
+    "missing one target": (assets: HostAsset[]) =>
+      assets.filter(({ name }) => !name.includes("aarch64-unknown-linux")),
+    "incomplete upload": ([first, ...rest]: HostAsset[]) =>
+      first ? [{ ...first, state: "starter" }, ...rest] : rest,
+  }))
+    await t.test(name, () => {
+      const p = setup();
+      const baseline = addBaseline(p);
+      baseline.assets = change(baseline.assets);
+      refuseDraft(p, uploaded, /inventory of v0\.0\.9/);
+    });
+  const superseded = setup();
+  addBaseline(superseded, { tag_name: "v0.10.0" });
+  refuseDraft(superseded, uploaded, /superseded/);
+  const ordered = setup();
+  addBaseline(ordered, { tag_name: "v0.9.0" });
+  const { command } = ordered.host;
+  assert.equal(resolveBaseline(command, "v0.10.0").tag, "v0.9.0");
+  assert.throws(() => resolveBaseline(command, "v0.8.10"), /superseded/);
+});
+
+test("native publication keeps a draft record that changed while it published", async () => {
+  const { setup } = await sharedLab();
+  const faults: HostFaults = {};
+  const p = setup(faults);
+  const changed = { ...p.draft, updated_at: at(2).toISOString() };
+  faults.edited = () => p.setState(withDraft(changed));
+  assert.throws(() => p.publish(), /changed during publication/);
+  assert.deepEqual(p.host.state.files(), { [draftPath]: changed });
+});
+
+test("native publication trusts only the release key pinned in its own checkout", async (t) => {
+  const { f, identity, provenance, setup } = await sharedLab();
+
+  t.after(() =>
+    f.git("update-ref", `refs/tags/${releaseTag}`, identity.tag_object_sha),
+  );
+
+  const p = setup();
+  const { command: cmd } = p.host;
+  const otherTree = { ...provenance, mirror_tree_sha: "b".repeat(40) };
+  const source = { mode: "build", dir: p.dir, provenance: otherTree } as const;
+  assert.throws(() => p.publish({ source }), /tree/);
+  assert.deepEqual(p.host.log, []);
+
+  const tag = "v0.1.1";
+  const elsewhere = alternateRelease(f, tag);
+  assert.equal(
+    verifySignedTag(elsewhere, tag, run).release_commit_sha,
+    f.git("rev-parse", `${tag}^{commit}`),
+  );
+  assert.throws(() => p.publish({ tag, cmd }), /verify-tag/);
+  assert.deepEqual(p.host.log, []);
+
+  const commit = identity.release_commit_sha;
+  f.git("tag", "-f", "-a", "-m", "unsigned", releaseTag, commit);
+  assert.throws(() => p.publish({ cmd }), /verify-tag/);
+  assert.deepEqual(p.host.log, []);
+
+  p.host.catalog.releases.length = 0;
+  assert.throws(() => p.publish(), /No GitHub release/);
+});
+
+test("retrying a published release leaves it untouched and renews only a held request", async (t) => {
+  const { setup } = await sharedLab();
+  for (const mode of ["build", "reauthorize"] as const)
+    for (const promoted of [false, true])
+      for (const promotionGate of [undefined, "false"])
+        await t.test(`${mode}, ${promoted}, gate ${promotionGate}`, () => {
+          const p = setup();
+          addBaseline(p);
+          p.publish();
+          const first = jsonRecord(p.candidate());
+          if (promoted) p.host.catalog.promote(releaseTag);
+          for (const asset of p.release.assets) asset.digest = null;
+          const release = structuredClone(p.release);
+          p.clock.hour = 100;
+          if (mode === "reauthorize") rmSync(p.dir, { recursive: true });
+          const result = p.publish({
+            promotionGate,
+            ...(mode === "reauthorize" ? { source: reauthorize } : {}),
+          });
+          const renewed = !promoted && promotionGate === undefined;
+          assert.deepEqual(
+            p.host.log,
+            renewed ? ["state v0.1.0: held_prerelease"] : [],
+          );
+          assert.deepEqual(p.release, release);
+          assert.deepEqual(result, {
+            promotion_gate_bypassed: !renewed,
+            request_id: requestIds[renewed ? 1 : 0],
+            release_id: 7,
+            published_immutable: false,
+            already_promoted: promoted,
+          });
+          assert.deepEqual(p.host.state.files(), {
+            [candidatePath]: renewed
+              ? {
+                  ...first,
+                  request_id: requestIds[1],
+                  expires_at: at(148).toISOString(),
+                }
+              : first,
+          });
+        });
+});
+
+function refusePublished(
+  p: Publication,
+  source?: PublicationSource,
+  error = /./,
 ) {
-  const fake = `
-    mktemp() {
-      command mktemp "$@" "$TMPDIR/publication.XXXXXX"
+  const records = p.host.state.files();
+  assert.throws(() => p.publish(source ? { source } : {}), error);
+  assert.deepEqual(p.host.log, []);
+  assert.deepEqual(p.host.state.files(), records);
+}
+
+test("a published release that drifted from its record or build is refused without writes", async (t) => {
+  const { setup } = await sharedLab();
+
+  const published = () => {
+    const p = setup();
+    addBaseline(p);
+    p.publish();
+
+    return p;
+  };
+
+  for (const [name, change] of Object.entries({
+    ...driftedReleases,
+    ...changedBaselines,
+    ...movedBaselines,
+    immutability: ({ release }: Publication) => {
+      release.immutable = true;
+    },
+  }))
+    await t.test(name, () => {
+      const p = published();
+      change(p);
+      refusePublished(p);
+      refusePublished(p, reauthorize);
+    });
+  for (const [name, change] of Object.entries(driftedBuilds))
+    await t.test(name, () => {
+      const p = published();
+      change(p);
+      refusePublished(p, undefined, /release a new version/);
+    });
+
+  await t.test("bytes changed where GitHub reports no digest", () => {
+    const p = published();
+    for (const asset of p.release.assets) asset.digest = null;
+    p.host.catalog.contents.set(
+      `${releaseTag}/foreman.rb`,
+      Buffer.from("foreman.py"),
+    );
+    refusePublished(p, reauthorize, /candidate record/);
+  });
+});
+
+test("reauthorization requires a published release with a candidate record", async () => {
+  const { setup } = await sharedLab();
+  const draft = setup();
+  refusePublished(draft, reauthorize, /still a draft/);
+  const unrecorded = setup();
+  unrecorded.publish();
+  unrecorded.setState(({ draft }) => ({ draft, candidate: null }));
+  refusePublished(unrecorded, reauthorize, /no candidate record/);
+});
+
+/** Publishes against a baseline, then loses the write of the candidate record. */
+function interruptedPublication(
+  { setup }: Lab,
+  promotionGate?: string,
+): Publication {
+  const faults: HostFaults = {};
+  const p = setup(faults);
+  addBaseline(p);
+  faults.edited = () => {
+    faults.beforeWrite = () => {
+      throw new Error("HTTP 502");
+    };
+  };
+  assert.throws(() => p.publish({ promotionGate }), /502/);
+  assert.equal(p.release.draft, false);
+  assert.deepEqual(Object.keys(p.host.state.files()), [draftPath]);
+  faults.beforeWrite = undefined;
+
+  return p;
+}
+
+test("a retry recovers a lost candidate record from the evidence saved before publication", async (t) => {
+  const lab = await sharedLab();
+  for (const [promotionGate, status] of [
+    [undefined, "held_prerelease"],
+    ["false", "bypassed_latest"],
+  ] as const)
+    await t.test(status, () => {
+      const p = interruptedPublication(lab, promotionGate);
+      const baseline = assetRecords(p.host, baselineTag);
+      const provenance = mirrorProvenance(lab.identity.tree_sha, 43);
+      p.publish({
+        promotionGate,
+        source: { mode: "build", dir: p.dir, provenance },
+      });
+      assert.deepEqual(p.host.log, [`state v0.1.0: ${status}`]);
+      assert.deepEqual(Object.keys(p.host.state.files()), [candidatePath]);
+      assert.partialDeepStrictEqual(p.candidate(), {
+        status,
+        request_id: requestIds[1],
+        build_provenance: lab.provenance,
+        assets: assetRecords(p.host, releaseTag),
+        baseline_transition: { release_id: 5, assets: baseline },
+      });
+    });
+
+  await t.test("held candidate promoted before recovery", () => {
+    const p = interruptedPublication(lab);
+    p.host.catalog.promote(releaseTag);
+    assert.equal(p.publish().already_promoted, true);
+    assert.partialDeepStrictEqual(p.candidate(), {
+      status: "held_prerelease",
+      baseline_transition: { release_id: 5 },
+    });
+  });
+
+  await t.test("first release without a baseline", () => {
+    const faults: HostFaults = {};
+    const p = lab.setup(faults);
+    faults.edited = () => {
+      throw new Error("connection lost");
+    };
+    assert.throws(() => p.publish({ promotionGate: "false" }), /lost/);
+    p.publish({ promotionGate: "false" });
+    assert.partialDeepStrictEqual(p.candidate(), {
+      status: "bypassed_latest",
+      baseline_transition: noBaseline,
+    });
+  });
+});
+
+test("a retry refuses to recover a candidate from missing or contradicted evidence", async (t) => {
+  const lab = await sharedLab();
+  const [native = ""] = assetNames.native;
+  const [archive = ""] = assetNames.distribution;
+  const contradictions: Record<string, (p: Publication) => void> = {
+    ...untrustedDrafts,
+    ...replacedDistributions,
+    ...driftedReleases,
+    ...changedBaselines,
+    "recorded native hash": changeRecordedHash("assets", native),
+    "recorded archive hash": changeRecordedHash("assets", archive),
+    "recorded distribution hash": changeRecordedHash(
+      "distribution_assets",
+      archive,
+    ),
+  };
+  for (const [name, change] of Object.entries({
+    ...contradictions,
+    ...movedBaselines,
+  }))
+    await t.test(name, () => {
+      const p = interruptedPublication(lab);
+      change(p);
+      refusePublished(p);
+    });
+  for (const [name, change] of Object.entries({
+    ...contradictions,
+    "baseline recreated under its tag": ({ host }: Publication) => {
+      host.catalog.find(baselineTag).id = 6;
+    },
+    "demoted release": ({ release }: Publication) => {
+      release.prerelease = true;
+    },
+  }))
+    await t.test(`gate off, ${name}`, () => {
+      const p = interruptedPublication(lab, "false");
+      change(p);
+      refusePublished(p);
+    });
+  for (const promotionGate of [undefined, "false"]) {
+    const p = interruptedPublication(lab, promotionGate);
+    p.setState(withDraft(p.draft));
+    refusePublished(p, undefined, /without recorded evidence/);
+  }
+  const changed = interruptedPublication(lab);
+  driftedBuilds["native bytes without a published digest"]?.(changed);
+  refusePublished(changed, undefined, /release a new version/);
+});
+
+test("a draft interrupted before publication resumes and replaces its evidence", async () => {
+  const lab = await sharedLab();
+  const faults: HostFaults = {};
+  const p = lab.setup(faults);
+  faults.editing = () => {
+    throw new Error("runner lost");
+  };
+  assert.throws(() => p.publish(), /runner lost/);
+  assert.equal(p.release.draft, true);
+  assert.partialDeepStrictEqual(p.host.state.files()[draftPath], {
+    ...p.draft,
+    status: "publish_pending",
+    updated_at: at(10).toISOString(),
+    bypassed: false,
+    baseline_transition: noBaseline,
+    build_provenance: lab.provenance,
+  });
+  const [archive = ""] = assetNames.distribution;
+  const tampered = lab.setup(faults);
+  assert.throws(() => tampered.publish(), /runner lost/);
+  faults.editing = undefined;
+  changeRecordedHash("distribution_assets", archive)(tampered);
+  refuseDraft(tampered, ["upload v0.1.0 --clobber"], /its draft record/);
+
+  addBaseline(p);
+  const provenance = mirrorProvenance(lab.identity.tree_sha, 43);
+  p.publish({ source: { mode: "build", dir: p.dir, provenance } });
+  assert.deepEqual(p.host.log, [
+    "upload v0.1.0 --clobber",
+    "state v0.1.0: publish_pending",
+    "edit v0.1.0 --draft=false --prerelease --latest=false",
+    "state v0.1.0: held_prerelease",
+  ]);
+  assert.deepEqual(Object.keys(p.host.state.files()), [candidatePath]);
+  assert.partialDeepStrictEqual(p.candidate(), {
+    build_provenance: provenance,
+    assets: assetRecords(p.host, releaseTag),
+    baseline_transition: { release_id: 5 },
+  });
+});
+
+test("release state replaces both records of a tag in one commit and skips unchanged state", async () => {
+  const { setup } = await sharedLab();
+  const { draft, publish, candidate: recorded } = setup();
+  publish();
+  const candidate = parseCandidatePublication(recorded());
+  const { command, state } = releaseHost();
+  const { read, update } = releaseStateStore(command);
+  const other = pendingDraft(draft, "0.0.8");
+  assert.deepEqual(read(releaseTag), { draft: null, candidate: null });
+  update(other.tag, withDraft(other));
+  update(releaseTag, withDraft(draft));
+  assert.equal(state.commits.size, 2);
+  assert.deepEqual(read(releaseTag), { draft, candidate: null });
+  update(releaseTag, () => ({ draft: null, candidate }));
+  update(releaseTag, (current) => current);
+  assert.equal(state.commits.size, 3);
+  assert.deepEqual(state.files(), {
+    "drafts/v0.0.8.json": other,
+    [candidatePath]: candidate,
+  });
+  assert.throws(() => update("v0.0.7", withDraft(draft)), /another tag/);
+});
+
+function racedStore(draft: DraftIntentRecord, message: string, races: number) {
+  const faults: HostFaults = {};
+  const { command, state } = releaseHost(faults);
+  const { update } = releaseStateStore(command);
+  let refWrites = 0;
+
+  const beforeWrite = (endpoint: string) => {
+    if (!endpoint.includes("refs")) return;
+    refWrites++;
+    if (refWrites > races) {
+      if (races > 0) return;
+      throw new Error(message);
     }
-    gh() {
-      echo "$*" >&2
-      case "$1 $2" in
-        "release view")
-          while [[ $# -gt 0 && "$1" != "--jq" ]]; do shift; done
-          jq -r "$2" <<< "$RELEASE" ;;
-        "release download")
-          while [[ $# -gt 0 && "$1" != "--dir" ]]; do shift; done
-          local archive="foreman-distribution-1.2.3.tar.gz"
-          [[ "$*" == *"--pattern $archive --pattern $archive.sha256" ]] || exit 2
-          (
-            cd "$2"
-            printf distribution > "$archive"
-            sha256sum "$archive" > "$archive.sha256"
-            case "$FAULT" in
-              mismatch) printf stale > "$archive" ;;
-              no-archive) rm "$archive" ;;
-              no-checksum) rm "$archive.sha256" ;;
-              link-archive) mv "$archive" data && ln -s data "$archive" ;;
-              link-checksum) mv "$archive.sha256" digest && ln -s digest "$archive.sha256" ;;
-            esac
-          ) ;;
-        "release upload"|"release edit") ;;
-        *) exit 2 ;;
-      esac
-    }
-  `;
-  const lab = mkdtempSync(join(tmpdir(), "foreman-native-publication-"));
-  const output = join(lab, "github-output");
-  try {
-    writeFileSync(output, "");
-    const result = spawnSync("/bin/bash", ["-c", fake + script], {
-      cwd: lab,
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH,
+    faults.beforeWrite = undefined;
+    const other = pendingDraft(draft, `0.0.${refWrites}`);
+    update(other.tag, withDraft(other));
+    faults.beforeWrite = beforeWrite;
+    throw new Error(message);
+  };
+
+  return {
+    state,
+    update,
+    start: () => (faults.beforeWrite = beforeWrite),
+    refWrites: () => refWrites,
+  };
+}
+
+test("release state retries a rejected ref write only after another writer moved the ref", async (t) => {
+  const { draft } = (await sharedLab()).setup();
+  for (const status of [409, 422])
+    for (const existing of [true, false])
+      await t.test(`HTTP ${status}, existing ref ${existing}`, () => {
+        const store = racedStore(draft, `refused (HTTP ${status})`, 2);
+        const earlier = pendingDraft(draft, "0.0.9");
+        if (existing) store.update(earlier.tag, withDraft(earlier));
+        store.start();
+        store.update(releaseTag, withDraft(draft));
+        assert.equal(store.refWrites(), 3);
+        assert.deepEqual(
+          Object.keys(store.state.files()).sort(),
+          [
+            "drafts/v0.0.1.json",
+            "drafts/v0.0.2.json",
+            ...(existing ? ["drafts/v0.0.9.json"] : []),
+            draftPath,
+          ].sort(),
+        );
+      });
+  for (const [message, races, attempts] of [
+    ["Update is not a fast forward (HTTP 422)", 0, 1],
+    ["Conflict (HTTP 409)", 0, 1],
+    ["Resource not accessible by integration (HTTP 403)", 1, 1],
+    ["Conflict (HTTP 409)", 9, 5],
+  ] as const)
+    await t.test(`${message}, ${races} races`, () => {
+      const store = racedStore(draft, message, races);
+      store.start();
+      assert.throws(() => store.update(releaseTag, withDraft(draft)));
+      assert.equal(store.refWrites(), attempts);
+      assert.equal(store.state.files()[draftPath], undefined);
+    });
+});
+
+test("release records refuse unknown fields, foreign identities and inconsistent contents", async () => {
+  const { provenance, setup } = await sharedLab();
+  const p = setup();
+  const { draft } = p;
+  addBaseline(p);
+  p.publish();
+  const candidate = parseCandidatePublication(p.candidate());
+  const [asset, ...assets] = candidate.assets;
+  const baseline = candidate.baseline_transition;
+  const build = { ...provenance, mirror_tree_sha: "b".repeat(40) };
+  for (const change of [
+    { note: "unknown" },
+    { schema_version: 2 },
+    { kind: "draft_intent" },
+    { repository: "vulcancodehq/other" },
+    { version: "0.1.1" },
+    { tree_sha: "abc123" },
+    { request_id: "00000000-0000-1000-8000-000000000001" },
+    { expires_at: at(9).toISOString() },
+    { expires_at: "2027-02-31T00:00:00.000Z" },
+    { status: "promoted" },
+    { release_id: 0 },
+    { assets },
+    { assets: [...assets, asset] },
+    { assets: [{ ...asset, sha256: "beef" }, ...assets] },
+    { assets: [{ ...asset, note: "unknown" }, ...assets] },
+    { publisher: { ...candidatePublisher, event: "pull_request" } },
+    { build_provenance: build },
+    { build_provenance: { ...provenance, artifacts: [] } },
+    { build_provenance: { ...provenance, mirror_run_attempt: 2 } },
+    { baseline_transition: { ...baseline, assets: [] } },
+    { baseline_transition: { ...baseline, assets: baseline.assets.slice(1) } },
+    { baseline_transition: { ...baseline, mode: "immutable" } },
+    { baseline_transition: { ...baseline, mode: "none" } },
+  ])
+    assert.throws(
+      () => parseCandidatePublication({ ...candidate, ...change }),
+      JSON.stringify(change),
+    );
+  for (const change of [
+    { distribution_assets: [] },
+    { release_id: null },
+    { status: "draft_pending" },
+    { publisher: { ...publisherRun, workflow: "CI" } },
+  ])
+    assert.throws(
+      () => parseDraftIntent({ ...draft, ...change }),
+      JSON.stringify(change),
+    );
+});
+
+test("publication evidence refuses incomplete or malformed snapshots", async () => {
+  const { provenance, setup } = await sharedLab();
+  const p = setup();
+  addBaseline(p);
+  p.publish();
+  const { draft } = p;
+  const candidate = parseCandidatePublication(p.candidate());
+  const pending = {
+    ...draft,
+    status: "publish_pending",
+    bypassed: false,
+    assets: candidate.assets,
+    baseline_transition: candidate.baseline_transition,
+    build_provenance: provenance,
+  };
+  assert.deepEqual(parseDraftIntent(pending), pending);
+  for (const change of [
+    { bypassed: "false" },
+    { assets: candidate.assets.slice(1) },
+    { baseline_transition: null },
+    { build_provenance: { ...provenance, artifacts: [] } },
+    { status: "draft_ready" },
+  ])
+    assert.throws(
+      () => parseDraftIntent({ ...pending, ...change }),
+      JSON.stringify(change),
+    );
+});
+
+function workflowStep(file: string, job: string, id: string): string {
+  const path = new URL(`../.github/workflows/${file}`, import.meta.url);
+  const workflow = parseDocument(readFileSync(path, "utf8"));
+  const index = stepNames(workflow, job).indexOf(id);
+  const script: unknown = workflow.getIn(["jobs", job, "steps", index, "run"]);
+  assert.ok(typeof script === "string");
+
+  return script;
+}
+
+function stepNames(workflow: ReturnType<typeof parseDocument>, job: string) {
+  const steps: unknown = workflow.getIn(["jobs", job, "steps"]);
+  assert.ok(isSeq(steps));
+
+  return steps.items.map((step) =>
+    isMap(step) ? String(step.get("id") ?? step.get("name")) : "",
+  );
+}
+
+function stepArguments(script: string, env: NodeJS.ProcessEnv): string[] {
+  const stub = `node() { printf '%s\\n' "$@"; }; gh() { printf '%s\\n' "$@"; }; cd() { :; }; sha256sum() { :; };\n`;
+  const result = spawnSync("/bin/bash", ["-c", stub + script], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, ...env },
+  });
+  assert.equal(result.status, 0, result.stderr);
+
+  return result.stdout.trim().split("\n");
+}
+
+type JobResult = "success" | "failure" | "cancelled" | "skipped";
+
+/** Evaluates a job's `if` the way GitHub does for the operators this workflow uses. */
+function jobRuns(
+  workflow: ReturnType<typeof parseDocument>,
+  job: string,
+  context: Record<string, unknown>,
+): boolean {
+  const condition: unknown = workflow.getIn(["jobs", job, "if"]);
+  assert.ok(typeof condition === "string");
+  const expression = condition
+    .replace(/^\$\{\{ (.*) \}\}$/, "$1")
+    .replaceAll("needs.mirror-build", 'needs["mirror-build"]');
+  const result: unknown = runInNewContext(expression, {
+    cancelled: () => false,
+    vars: {},
+    ...context,
+  });
+  assert.ok(typeof result === "boolean", expression);
+
+  return result;
+}
+
+const releaseWorkflow = () =>
+  parseDocument(
+    readFileSync(
+      new URL("../.github/workflows/release-binaries.yml", import.meta.url),
+      "utf8",
+    ),
+  );
+
+test("native publication runs trusted main scripts against a tag fetched as data", () => {
+  const onMain =
+    "github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && ";
+  const workflow = releaseWorkflow();
+  for (const job of ["mirror-build", "build", "publish"]) {
+    const condition = workflow.getIn(["jobs", job, "if"]);
+    assert.ok(typeof condition === "string" && condition.includes(onMain), job);
+  }
+  for (const job of ["mirror-build", "publish"]) {
+    const steps = workflow.getIn(["jobs", job, "steps"]);
+    assert.ok(isSeq(steps));
+    const [checkout, ...others] = steps.items.filter(
+      (step) =>
+        isMap(step) && String(step.get("uses")).startsWith("actions/checkout"),
+    );
+    assert.ok(isMap(checkout) && others.length === 0);
+    assert.equal(checkout.getIn(["with", "fetch-depth"]), 0);
+    assert.equal(checkout.getIn(["with", "ref"]), undefined);
+  }
+  const names = stepNames(workflow, "publish");
+  const verified = names.indexOf("tag");
+  assert.ok(verified > 0);
+  for (const later of [
+    "Download verified mirror artifacts",
+    "Verify checksums and render release metadata",
+    "publish",
+  ])
+    assert.ok(names.indexOf(later) > verified, later);
+  const metadata = stepArguments(
+    workflowStep(
+      "release-binaries.yml",
+      "publish",
+      "Verify checksums and render release metadata",
+    ),
+    { VERSION: "1.2.3", RUNNER_TEMP: "/runner" },
+  );
+  assert.equal(
+    metadata[metadata.indexOf("--repo-root") + 1],
+    "/runner/release-tag",
+  );
+  assert.equal(
+    metadata[metadata.indexOf("--template") + 1],
+    "/runner/release-tag/packaging/homebrew/foreman.rb.tmpl",
+  );
+});
+
+test("native publication names its source and exposes its outputs", () => {
+  const script = workflowStep("release-binaries.yml", "publish", "publish");
+  for (const [MIRROR_BUILD, REAUTHORIZE_ONLY, source] of [
+    [
+      "success",
+      "",
+      ["--dir", "dist-native", "--provenance", "/runner/build-provenance.json"],
+    ],
+    ["skipped", "false", ["--dir", "dist-native", "--local-fallback"]],
+    ["skipped", "true", ["--reauthorize"]],
+  ] as const)
+    assert.deepEqual(
+      stepArguments(script, {
         TAG: "v1.2.3",
-        VERSION: "1.2.3",
-        GITHUB_REPOSITORY: "test/repo",
-        GITHUB_OUTPUT: output,
-        RELEASE_PROMOTION_GATE: promotionGate,
-        RELEASE: JSON.stringify({ isDraft, assets }),
-        FAULT: fault ?? "",
-        TMPDIR: lab,
+        RUNNER_TEMP: "/runner",
+        MIRROR_BUILD,
+        REAUTHORIZE_ONLY,
+      }),
+      ["scripts/packaging/publish-release.ts", "--tag", "v1.2.3", ...source],
+    );
+  const workflow = releaseWorkflow();
+  assert.partialDeepStrictEqual(workflow.toJS(), {
+    on: {
+      workflow_dispatch: {
+        inputs: {
+          reauthorize_only: {
+            type: "boolean",
+            required: false,
+            default: false,
+          },
+        },
+      },
+    },
+  });
+  for (const output of [
+    "promotion_gate_bypassed",
+    "already_promoted",
+    "request_id",
+  ] satisfies (keyof PublicationResult)[]) {
+    assert.equal(
+      workflow.getIn(["jobs", "publish", "outputs", output]),
+      `\${{ steps.publish.outputs.${output} }}`,
+    );
+    assert.equal(
+      workflow.getIn(["on", "workflow_call", "outputs", output, "value"]),
+      `\${{ jobs.publish.outputs.${output} }}`,
+    );
+  }
+});
+
+const standaloneRun = {
+  repository: "vulcancodehq/foreman",
+  ref: "refs/heads/main",
+  event_name: "workflow_dispatch",
+  workflow_ref:
+    "vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main",
+};
+const calledRun = {
+  ...standaloneRun,
+  workflow_ref: "vulcancodehq/foreman/.github/workflows/ci.yml@refs/heads/main",
+};
+
+test("a standalone renewal skips both builds and dispatches its request once", () => {
+  const workflow = releaseWorkflow();
+  const inputs = { reauthorize_only: true, local_fallback: false };
+  const github = standaloneRun;
+  for (const job of ["mirror-build", "build"])
+    assert.equal(jobRuns(workflow, job, { github, inputs }), false, job);
+  const skipped = { result: "skipped" };
+  const builds = { "mirror-build": skipped, build: skipped };
+  assert.ok(jobRuns(workflow, "publish", { github, inputs, needs: builds }));
+
+  const dispatches = (
+    run: typeof standaloneRun,
+    result: JobResult = "success",
+    outputs: Record<string, string> = {},
+  ) =>
+    jobRuns(workflow, "dispatch-verification", {
+      github: run,
+      inputs,
+      needs: {
+        publish: {
+          result,
+          outputs: {
+            promotion_gate_bypassed: "false",
+            already_promoted: "false",
+            request_id: requestIds[1],
+            ...outputs,
+          },
+        },
       },
     });
-    const commands = result.stderr.match(/^release .+$/gm) ?? [];
 
-    return { commands, result, output: readFileSync(output, "utf8") };
-  } finally {
-    rmSync(lab, { recursive: true, force: true });
-  }
-}
-
-function publicationCases(native: string[]): PublicationCase[] {
-  const required = [
-    ...native,
-    "foreman-distribution-1.2.3.tar.gz",
-    "foreman-distribution-1.2.3.tar.gz.sha256",
-    "release.json",
-  ];
-  const complete = required.map(uploaded);
-
-  return [
-    { assets: complete, isDraft: true, ready: true, promotionGate: "false" },
-    { assets: complete, isDraft: true, ready: true },
-    ...["", "true", "anything-else", "FALSE"].map((promotionGate) => ({
-      assets: complete,
-      isDraft: true,
-      ready: true,
-      promotionGate,
-    })),
-    { assets: complete, isDraft: false, ready: true },
-    { assets: complete, isDraft: false, ready: true, promotionGate: "false" },
-    { assets: complete, isDraft: true, ready: false, fault: "mismatch" },
-    {
-      assets: complete,
-      isDraft: true,
-      ready: false,
-      fault: "mismatch",
-      promotionGate: "false",
-    },
-    { assets: complete, isDraft: true, ready: false, fault: "no-archive" },
-    { assets: complete, isDraft: true, ready: false, fault: "no-checksum" },
-    { assets: complete, isDraft: true, ready: false, fault: "link-archive" },
-    { assets: complete, isDraft: true, ready: false, fault: "link-checksum" },
-    ...required.map((missing) => ({
-      assets: complete.filter(({ name }) => name !== missing),
-      isDraft: true,
-      ready: false,
-    })),
-    ...incompleteUploads.map((fault) => ({
-      assets: complete.map((asset) =>
-        asset.name === "foreman-distribution-1.2.3.tar.gz"
-          ? { ...asset, ...fault }
-          : asset,
-      ),
-      isDraft: true,
-      ready: false,
-    })),
-  ];
-}
-
-test("native publication verifies every required asset before applying the promotion gate", () => {
-  const file = new URL(
-    "../.github/workflows/release-binaries.yml",
-    import.meta.url,
-  );
-  const workflow = parseDocument(readFileSync(file, "utf8"));
-  const steps = workflow.getIn(["jobs", "publish", "steps"]);
-  assert.ok(isSeq(steps));
-  const script = steps.getIn([steps.items.length - 1, "run"]);
-  assert.ok(typeof script === "string");
-  const native = RELEASE_TARGETS.flatMap((target) => {
-    const tar = `foreman-1.2.3-${target}.tar.gz`;
-
-    return [tar, `${tar}.sha256`];
-  });
-  native.push("SHA256SUMS", "foreman.rb");
-  for (const scenario of publicationCases(native)) {
-    const { ready, isDraft, fault, promotionGate } = scenario;
-    const { commands, result, output } = runPublication(script, scenario);
-    const bypassed = promotionGate === "false";
-    const flags = bypassed ? "--latest" : "--prerelease --latest=false";
-    const [view, upload, inventory, download] = commands;
-    assert.ok(view && inventory, result.stderr);
-    assert.match(view, /^release view v1\.2\.3 /);
+  assert.ok(dispatches(standaloneRun));
+  assert.equal(dispatches(calledRun), false);
+  assert.equal(dispatches({ ...calledRun, event_name: "push" }), false);
+  for (const change of [
+    { ref: "refs/heads/feature" },
+    { repository: "vulcancodehq/foreman-public" },
+  ])
+    assert.equal(dispatches({ ...standaloneRun, ...change }), false);
+  for (const result of ["failure", "cancelled", "skipped"] as const)
+    assert.equal(dispatches(standaloneRun, result), false);
+  for (const [output, value] of [
+    ["promotion_gate_bypassed", "true"],
+    ["already_promoted", "true"],
+    ["request_id", ""],
+  ] as const)
     assert.equal(
-      upload,
-      `release upload v1.2.3 ${native.map((name) => `dist-native/${name}`).join(" ")} --repo test/repo --clobber`,
-      result.stderr,
+      dispatches(standaloneRun, "success", { [output]: value }),
+      false,
+      output,
     );
-    assert.match(inventory, /^release view v1\.2\.3 .*--json assets/);
-    assert.deepEqual(
-      commands.filter((line) => line.startsWith("release edit")),
-      ready && isDraft
-        ? [`release edit v1.2.3 --repo test/repo --draft=false ${flags}`]
-        : [],
-      JSON.stringify(scenario),
+});
+
+test("standalone and main CI dispatch the same verification request", () => {
+  const name = "Dispatch candidate verification";
+  const script = workflowStep(
+    "release-binaries.yml",
+    "dispatch-verification",
+    name,
+  );
+  assert.equal(script, workflowStep("ci.yml", "dispatch-verification", name));
+  assert.partialDeepStrictEqual(releaseWorkflow().toJS(), {
+    jobs: {
+      "dispatch-verification": {
+        needs: "publish",
+        environment: "release",
+        "runs-on": "ubuntu-24.04",
+        permissions: { contents: "read" },
+        steps: [
+          {
+            uses: "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1",
+            with: {
+              "client-id": "${{ vars.RELEASE_APP_CLIENT_ID }}",
+              "private-key": "${{ secrets.RELEASE_APP_PRIVATE_KEY }}",
+              repositories: "foreman-sandbox",
+              "permission-contents": "write",
+            },
+          },
+          {
+            env: {
+              GH_TOKEN: "${{ steps.sandbox-token.outputs.token }}",
+              TAG: "${{ inputs.tag }}",
+              REQUEST_ID: "${{ needs.publish.outputs.request_id }}",
+            },
+          },
+        ],
+      },
+    },
+  });
+});
+
+test("a publisher is a release workflow run on main", () => {
+  const env = {
+    GITHUB_WORKFLOW_REF:
+      "vulcancodehq/foreman/.github/workflows/ci.yml@refs/heads/main",
+    GITHUB_RUN_ID: "77",
+    GITHUB_RUN_ATTEMPT: "2",
+    GITHUB_REF: "refs/heads/main",
+    GITHUB_SHA: "f".repeat(40),
+    GITHUB_EVENT_NAME: "push",
+  };
+  assert.deepEqual(publisherFromEnv(env), candidatePublisher);
+  const repair = {
+    ...env,
+    GITHUB_WORKFLOW_REF:
+      "vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main",
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+  };
+  assert.partialDeepStrictEqual(publisherFromEnv(repair), {
+    workflow: ".github/workflows/release-binaries.yml",
+    event: "workflow_dispatch",
+  });
+  const path = ".github/workflows";
+  for (const change of [
+    { GITHUB_WORKFLOW_REF: undefined },
+    { GITHUB_WORKFLOW_REF: `other/foreman/${path}/ci.yml@refs/heads/main` },
+    {
+      GITHUB_WORKFLOW_REF: `vulcancodehq/foreman-public/${path}/ci.yml@refs/heads/main`,
+    },
+    {
+      GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/other.yml@refs/heads/main`,
+    },
+    {
+      GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/ci.yml@refs/tags/v1.2.3`,
+    },
+    { GITHUB_REF: "refs/tags/v1.2.3" },
+    { GITHUB_EVENT_NAME: "pull_request" },
+    { GITHUB_RUN_ID: "" },
+    { GITHUB_SHA: "main" },
+  ])
+    assert.throws(
+      () => publisherFromEnv({ ...env, ...change }),
+      JSON.stringify(change),
     );
-    assert.equal(result.status === 0, ready, result.stderr);
-    assert.equal(output, ready ? `promotion_gate_bypassed=${bypassed}\n` : "");
-    if (fault || ready) {
-      assert.ok(download, result.stderr);
-      assert.match(download, /^release download v1\.2\.3 /);
-    } else assert.equal(commands.length, 3);
-  }
-  assert.equal(steps.getIn([steps.items.length - 1, "id"]), "publish");
-  assert.equal(
-    workflow.getIn(["jobs", "publish", "outputs", "promotion_gate_bypassed"]),
-    "${{ steps.publish.outputs.promotion_gate_bypassed }}",
-  );
-  assert.equal(
-    workflow.getIn([
-      "on",
-      "workflow_call",
-      "outputs",
-      "promotion_gate_bypassed",
-      "value",
-    ]),
-    "${{ jobs.publish.outputs.promotion_gate_bypassed }}",
-  );
+});
+
+test("build provenance comes from one mirror file or the local fallback", async () => {
+  const { f, provenance } = await sharedLab();
+  const mirror = join(f.directory, "mirror.json");
+  const fallback = join(f.directory, "fallback.json");
+  const { workflow, run_id, run_attempt } = candidatePublisher;
+  const local = { mode: "local_fallback", workflow, run_id, run_attempt };
+  writeFileSync(mirror, JSON.stringify(provenance));
+  writeFileSync(fallback, JSON.stringify(local));
+
+  const build = (path: string | undefined, localFallback: boolean) =>
+    buildProvenance(candidatePublisher, path, localFallback);
+
+  assert.deepEqual(build(mirror, false), provenance);
+  assert.deepEqual(build(undefined, true), local);
+  assert.throws(() => build(mirror, true), /exactly one/);
+  assert.throws(() => build(undefined, false), /exactly one/);
+  assert.throws(() => build(fallback, false), /mirror build/);
 });
 
 test("syncCargoWorkspaceVersion updates workspace members in Cargo.toml and Cargo.lock without touching third-party crates", () => {
@@ -1186,7 +1888,7 @@ test("main CI dispatches candidate verification after native publication", () =>
     jobs: {
       "dispatch-verification": {
         needs: ["release", "release-binaries"],
-        if: "${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' }}",
+        if: "${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' && needs.release-binaries.outputs.already_promoted != 'true' }}",
         environment: "release",
         "runs-on": "ubuntu-24.04",
         "timeout-minutes": 5,
@@ -1207,20 +1909,34 @@ test("main CI dispatches candidate verification after native publication", () =>
             env: {
               GH_TOKEN: "${{ steps.sandbox-token.outputs.token }}",
               TAG: "${{ needs.release.outputs.tag }}",
+              REQUEST_ID: "${{ needs.release-binaries.outputs.request_id }}",
             },
           },
         ],
       },
     },
   });
-  const run = ci.getIn(["jobs", "dispatch-verification", "steps", 1, "run"]);
-  assert.ok(typeof run === "string");
-  assert.ok(run.startsWith("set -euo pipefail\n"));
-  const tagPattern = String.raw`^v[0-9]+\.[0-9]+\.[0-9]+$`;
-  assert.ok(run.includes(`if [[ ! "$TAG" =~ ${tagPattern} ]]; then`));
-  const dispatch = "repos/vulcancodehq/foreman-sandbox/dispatches";
-  assert.ok(run.includes(`exit 1\nfi\ngh api ${dispatch}`));
-  assert.match(run, /-f event_type=verify-candidate\b/);
-  assert.ok(run.includes('-f "client_payload[candidate_release]=$TAG"'));
-  assert.ok(run.includes('-F "client_payload[promote]=true"'));
+  const script = workflowStep(
+    "ci.yml",
+    "dispatch-verification",
+    "Dispatch candidate verification",
+  );
+  for (const REQUEST_ID of ["", "00000000-0000-4000-8000-000000000001"])
+    assert.deepEqual(stepArguments(script, { TAG: "v1.2.3", REQUEST_ID }), [
+      "api",
+      "repos/vulcancodehq/foreman-sandbox/dispatches",
+      "-f",
+      "event_type=verify-candidate",
+      "-f",
+      "client_payload[candidate_release]=v1.2.3",
+      "-F",
+      "client_payload[promote]=true",
+      ...(REQUEST_ID ? ["-f", `client_payload[request_id]=${REQUEST_ID}`] : []),
+    ]);
+  for (const env of [
+    { TAG: "main", REQUEST_ID: "" },
+    { TAG: "v1.2.3", REQUEST_ID: "1" },
+    { TAG: "v1.2.3", REQUEST_ID: "00000000-0000-1000-8000-000000000001" },
+  ])
+    assert.throws(() => stepArguments(script, env), /Invalid/);
 });

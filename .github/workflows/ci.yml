@@ -291,7 +291,7 @@ jobs:
 
   dispatch-verification:
     needs: [release, release-binaries]
-    if: ${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' }}
+    if: ${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' && needs.release-binaries.outputs.already_promoted != 'true' }}
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -310,13 +310,21 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
           TAG: ${{ needs.release.outputs.tag }}
+          REQUEST_ID: ${{ needs.release-binaries.outputs.request_id }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $TAG" >&2
             exit 1
           fi
+          payload=(-f "client_payload[candidate_release]=$TAG" -F "client_payload[promote]=true")
+          if [[ -n "$REQUEST_ID" ]]; then
+            if [[ ! "$REQUEST_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+              echo "Invalid request ID: $REQUEST_ID" >&2
+              exit 1
+            fi
+            payload+=(-f "client_payload[request_id]=$REQUEST_ID")
+          fi
           gh api repos/vulcancodehq/foreman-sandbox/dispatches \
             -f event_type=verify-candidate \
-            -f "client_payload[candidate_release]=$TAG" \
-            -F "client_payload[promote]=true"
+            "${payload[@]}"

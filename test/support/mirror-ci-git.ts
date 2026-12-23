@@ -93,7 +93,10 @@ function fakeGitHub(jobs: ReturnType<typeof successfulJob>[]) {
     }
     assert.equal(command, "api");
     assert.ok(path);
-    if (path === `repos/${repo}/actions/runs/${completed.id}/jobs?per_page=100`)
+    if (
+      path ===
+      `repos/${repo}/actions/runs/${completed.id}/attempts/1/jobs?per_page=100`
+    )
       return { status: 0, stdout: JSON.stringify({ jobs }) };
     assert.ok(path.startsWith(`repos/${repo}/actions/workflows/`));
     const query = new URL(path, "https://api.github.com/").searchParams;

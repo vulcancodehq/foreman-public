@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, MutexGuard};
 
 use foreman_protocol::{PressureLevel, WatchEvent};
 use foreman_runtime::{HostPressureProbe, HostPressureSnapshot};
@@ -12,6 +13,7 @@ use crate::error::{ForemandError, ForemandResult};
 
 pub(super) struct PressureTracker {
     latest: HostPressureSnapshot,
+    pending: VecDeque<WatchEvent>,
     sampled_at_unix: i64,
     cpu_warn: CpuPressureBoundary,
     cpu_critical: CpuPressureBoundary,
@@ -47,6 +49,7 @@ impl PressureTracker {
     ) -> Self {
         let mut tracker = Self {
             latest: HostPressureSnapshot::synthetic(PressureLevel::Normal),
+            pending: VecDeque::new(),
             sampled_at_unix,
             cpu_warn: CpuPressureBoundary::default(),
             cpu_critical: CpuPressureBoundary::default(),
@@ -92,6 +95,26 @@ impl PressureTracker {
         self.latest = snapshot;
         self.sampled_at_unix = sampled_at_unix;
     }
+
+    fn record_transition(&mut self, previous_level: PressureLevel) {
+        let current = &self.latest;
+        if current.level == previous_level {
+            return;
+        }
+        let reason = format!(
+            "pressure transitioned {} -> {} (raw={})",
+            previous_level.as_str(),
+            current.level.as_str(),
+            current.raw_level
+        );
+        self.pending.push_back(WatchEvent::HostPressureChanged {
+            level: current.level,
+            free_ratio: current.free_ratio(),
+            swap_used_bytes: current.swap_used_bytes,
+            reason: Some(reason),
+            ts_unix: self.sampled_at_unix,
+        });
+    }
 }
 
 impl ResourceGovernor {
@@ -121,7 +144,8 @@ impl ResourceGovernor {
 
     /// Samples host pressure via the configured probe (offloaded via `spawn_blocking`
     /// so OS/procfs I/O never stalls Tokio workers), persists a bounded history row, and emits
-    /// [`WatchEvent::HostPressureChanged`] on any [`PressureLevel`] transition.
+    /// [`WatchEvent::HostPressureChanged`] on any [`PressureLevel`] transition. Events that could
+    /// not be stored are kept, and a later poll emits them in order.
     pub async fn poll_pressure(&self, core: &DaemonCore) -> ForemandResult<HostPressureSnapshot> {
         let probe = Arc::clone(&self.probe);
         let sample = tokio::task::spawn_blocking(move || probe.sample())
@@ -130,7 +154,7 @@ impl ResourceGovernor {
             .and_then(|sample| sample.map_err(ForemandError::from));
         let now = self.clock.now_unix();
 
-        let (previous_level, snap) = {
+        let snap = {
             let mut guard = self.pressure.lock().unwrap_or_else(|e| e.into_inner());
             let snapshot = match sample {
                 Ok(snapshot) => snapshot,
@@ -141,7 +165,8 @@ impl ResourceGovernor {
             };
             let previous_level = guard.latest.level;
             guard.update(snapshot, &self.config, now);
-            (previous_level, guard.latest.clone())
+            guard.record_transition(previous_level);
+            guard.latest.clone()
         };
 
         if let Err(err) = self
@@ -162,34 +187,25 @@ impl ResourceGovernor {
             warn!(error = %err, "failed to persist host pressure sample");
         }
 
-        if previous_level != snap.level {
-            emit_pressure_transition(core, previous_level, &snap, now).await;
-        }
-
+        self.emit_pending_transitions(core).await;
         Ok(snap)
     }
-}
 
-async fn emit_pressure_transition(
-    core: &DaemonCore,
-    previous_level: PressureLevel,
-    current: &HostPressureSnapshot,
-    now: i64,
-) {
-    let reason = format!(
-        "pressure transitioned {} -> {} (raw={})",
-        previous_level.as_str(),
-        current.level.as_str(),
-        current.raw_level
-    );
-    let event = WatchEvent::HostPressureChanged {
-        level: current.level,
-        free_ratio: current.free_ratio(),
-        swap_used_bytes: current.swap_used_bytes,
-        reason: Some(reason),
-        ts_unix: now,
-    };
-    if let Err(err) = core.emit_event(event).await {
-        warn!(error = %err, "failed to emit HostPressureChanged event");
+    async fn emit_pending_transitions(&self, core: &DaemonCore) {
+        loop {
+            let next = self.pressure_tracker().pending.pop_front();
+            let Some(event) = next else {
+                return;
+            };
+            if let Err(err) = core.emit_event(event.clone()).await {
+                warn!(error = %err, "failed to emit HostPressureChanged event");
+                self.pressure_tracker().pending.push_front(event);
+                return;
+            }
+        }
+    }
+
+    fn pressure_tracker(&self) -> MutexGuard<'_, PressureTracker> {
+        self.pressure.lock().unwrap_or_else(|e| e.into_inner())
     }
 }

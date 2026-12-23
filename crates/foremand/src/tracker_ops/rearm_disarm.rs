@@ -2,10 +2,11 @@ mod disarm;
 mod rearm;
 
 use foreman_contract::config::MergeMethod;
-use foreman_github::GitHubError;
+use foreman_github::{GitHubError, GraphQlErrorItem};
 use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::{LaneExitOutcome, WatchEvent};
 use foreman_store::{EventRecord, PullRecord, format_rfc3339_utc};
+use thiserror::Error;
 use uuid::Uuid;
 
 use crate::core::DaemonCore;
@@ -196,6 +197,49 @@ pub(crate) enum AutoMergeOutcome {
     Disabled,
 }
 
+/// Why GitHub did not change auto-merge.
+#[derive(Debug, Error)]
+pub(crate) enum AutoMergeFailure {
+    /// GitHub answered the change itself with a refusal.
+    #[error(transparent)]
+    Refused(ForemandError),
+    /// GitHub decided nothing, for example because the pull request could not be looked up.
+    #[error(transparent)]
+    Undecided(ForemandError),
+}
+
+impl AutoMergeFailure {
+    fn of_mutation(error: ForemandError) -> Self {
+        let refused = graphql_errors(&error).iter().any(|error| {
+            matches!(
+                error.error_type.as_deref(),
+                Some("UNPROCESSABLE" | "FORBIDDEN")
+            )
+        });
+        if refused {
+            Self::Refused(error)
+        } else {
+            Self::Undecided(error)
+        }
+    }
+
+    /// Returns GitHub's refusal, or as the error whatever kept GitHub from deciding.
+    pub(crate) fn into_refusal(self) -> ForemandResult<ForemandError> {
+        match self {
+            Self::Refused(refusal) => Ok(refusal),
+            Self::Undecided(error) => Err(error),
+        }
+    }
+}
+
+impl From<AutoMergeFailure> for ForemandError {
+    fn from(failure: AutoMergeFailure) -> Self {
+        match failure {
+            AutoMergeFailure::Refused(error) | AutoMergeFailure::Undecided(error) => error,
+        }
+    }
+}
+
 /// Changes auto-merge on GitHub and records it. GitHub returned the head of `pull` at `read_at`,
 /// and the caller holds the PR lock from before that read.
 pub(crate) async fn change_auto_merge(
@@ -203,14 +247,15 @@ pub(crate) async fn change_auto_merge(
     pull: &mut PullRecord,
     read_at: i64,
     change: AutoMerge,
-) -> ForemandResult<Result<AutoMergeOutcome, ForemandError>> {
+) -> ForemandResult<Result<AutoMergeOutcome, AutoMergeFailure>> {
     let github = GitHubGateway::for_repo(core, &pull.repo)?;
     let result = match change {
         AutoMerge::Enable(method) => enable_or_merge(&github, pull, method).await,
         AutoMerge::Disable => github
             .disable_auto_merge(pull.number)
             .await
-            .map(|written| (AutoMergeOutcome::Disabled, written)),
+            .map(|written| (AutoMergeOutcome::Disabled, written))
+            .map_err(AutoMergeFailure::Undecided),
     };
     let (outcome, written) = match result {
         Ok(changed) => changed,
@@ -225,28 +270,34 @@ async fn enable_or_merge(
     github: &GitHubGateway<'_>,
     pull: &PullRecord,
     method: MergeMethod,
-) -> ForemandResult<(AutoMergeOutcome, PullWrite)> {
-    match github
-        .enable_auto_merge(pull.number, &pull.head_sha, method)
+) -> Result<(AutoMergeOutcome, PullWrite), AutoMergeFailure> {
+    let id = github
+        .pull_id(pull.number)
         .await
-    {
+        .map_err(AutoMergeFailure::Undecided)?;
+    match github.enable_auto_merge(&id, &pull.head_sha, method).await {
         Ok(written) => Ok((AutoMergeOutcome::Armed, written)),
         Err(error) if is_clean_status_error(&error) => github
-            .merge_pull(pull.number, &pull.head_sha, method)
+            .merge_pull(&id, &pull.head_sha, method)
             .await
-            .map(|written| (AutoMergeOutcome::Merged, written)),
-        Err(error) => Err(error),
+            .map(|written| (AutoMergeOutcome::Merged, written))
+            .map_err(AutoMergeFailure::of_mutation),
+        Err(error) => Err(AutoMergeFailure::of_mutation(error)),
+    }
+}
+
+fn graphql_errors(error: &ForemandError) -> &[GraphQlErrorItem] {
+    let ForemandError::GitHub(error) = error else {
+        return &[];
+    };
+    match error.root_cause() {
+        GitHubError::GraphQl { errors } => errors,
+        _ => &[],
     }
 }
 
 fn is_clean_status_error(error: &ForemandError) -> bool {
-    let ForemandError::GitHub(error) = error else {
-        return false;
-    };
-    let GitHubError::GraphQl { errors } = error.root_cause() else {
-        return false;
-    };
-    let [error] = errors.as_slice() else {
+    let [error] = graphql_errors(error) else {
         return false;
     };
     error.error_type.as_deref() == Some("UNPROCESSABLE")

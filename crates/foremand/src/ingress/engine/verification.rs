@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use foreman_contract::config::parse_config;
 use foreman_contract::gates::{GateState, GateStatus, VerificationGate, all_gates_passed};
 use foreman_contract::pr_attention::{check_gate_state, required_verification_gates};
-use foreman_protocol::{LaneResumeReason, WatchEvent};
+use foreman_protocol::{LaneResumeReason, MergeableLocal, WatchEvent};
+use foreman_store::sidecar::PullFollowUp;
+use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
 
@@ -161,44 +163,38 @@ impl TrackerStateEngine<'_> {
             .is_some_and(|check| check.transitions.passed);
         let (events, wake_reasons) =
             verification_events(&pr, checked.as_ref(), reviewed.as_ref(), now);
-        let auto_arm = wake_reasons.is_empty()
-            && verification_triggers_auto_arm(&pr, repo, checked.as_ref(), reviewed.as_ref());
-        let head_sha = auto_arm.then(|| pr.head_sha.clone());
+        let mut follow_ups: Vec<_> = wake_reasons
+            .into_iter()
+            .map(PullFollowUp::WakeLanes)
+            .collect();
+        if follow_ups.is_empty()
+            && verification_triggers_auto_arm(&pr, repo, checked.as_ref(), reviewed.as_ref())
+        {
+            follow_ups.push(PullFollowUp::Arm {
+                head_sha: pr.head_sha.clone(),
+            });
+        }
         let round = reviewed.as_ref().map_or(1, |review| review.round);
-        let closing = if wake_reasons.is_empty() {
-            Vec::new()
-        } else {
-            pr.closing_issues.clone()
-        };
         let checks = checked
             .map(|check| check.json)
             .filter(|json| *json != pr.checks_json);
         let reviews = reviewed
             .map(|review| review.json)
             .filter(|json| *json != pr.reviews_json);
-        if checks.is_some() || reviews.is_some() {
+        let mut owed = Vec::new();
+        if checks.is_some() || reviews.is_some() || !follow_ups.is_empty() {
             pr.checks_json = checks.unwrap_or(pr.checks_json);
             pr.reviews_json = reviews.unwrap_or(pr.reviews_json);
-            core.store.upsert_pull(pr).await?;
-        }
-        for event in events {
-            self.emit(name, event).await?;
+            let effects = PullEffects {
+                events,
+                follow_ups,
+                base_ref: None,
+            };
+            owed = core.commit_pull(pr, effects).await?;
         }
         drop(guard);
 
-        let mut woken = Vec::new();
-        for reason in wake_reasons {
-            woken.extend(
-                self.ctx
-                    .lifecycle
-                    .wake_parked_lanes_for_pr(name, pr_number, &closing, reason)
-                    .await?,
-            );
-        }
-        if let Some(head_sha) = head_sha {
-            self.maybe_auto_arm_and_park(name, pr_number, &head_sha)
-                .await;
-        }
+        let woken = self.settle_all(name, owed).await;
         Ok(VerificationResult::Applied {
             round,
             woken,
@@ -522,6 +518,25 @@ fn has_failed_required_check(checks: &[DeltaCheckRun], required: &[String]) -> b
     checks.iter().any(|check| {
         check_required(required, &check.name) && check_gate_state(&check.state) == GateState::Failed
     })
+}
+
+/// Whether an open pull request still has the problem its parked lanes were to be woken for.
+pub(super) fn wake_still_applies(
+    pull: &PullRecord,
+    repo: &RepoRecord,
+    reason: LaneResumeReason,
+) -> bool {
+    match reason {
+        LaneResumeReason::Conflict => pull.mergeable_local == MergeableLocal::Conflicting,
+        LaneResumeReason::CheckFailed => has_failed_required_check(
+            &parse_stored_checks(&pull.checks_json),
+            &required_checks(repo),
+        ),
+        LaneResumeReason::ReviewChangesRequested => {
+            summarize_reviews(&pull.reviews_json).has_active_changes_requested
+        }
+        LaneResumeReason::Stalled | LaneResumeReason::Manual | LaneResumeReason::Retry => false,
+    }
 }
 
 pub(super) fn verification_blocks_parking(pull: &PullRecord, required: &[String]) -> bool {

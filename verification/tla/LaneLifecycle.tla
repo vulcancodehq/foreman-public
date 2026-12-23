@@ -17,6 +17,7 @@ ArmOutcomes == {"Armed", "CleanDirectMerged"}
 Disarms == {"None", "Deliberate", "Lane", "HandedBack"}
 EnforceDisarm == TRUE
 QueueRevocationOnPark == TRUE
+StoreOwedArm == TRUE
 NonDeparting == processes.alivePids \ processes.departingPids
 StartInFlight == processes.phase \in {"Marked", "Spawned"}
 Eligible == lane.state \in ParkableStates /\ processes.phase # "Interrupted"
@@ -168,7 +169,7 @@ GoDown ==
     /\ processes' = [processes EXCEPT !.watchedPids = {}]
     /\ auth' = [auth EXCEPT !.registered = {}, !.remembered = {}, !.unsavedRevocations = {},
                 !.localRevoked = IF PersistLocalRevocations THEN @ ELSE {}]
-    /\ pr' = [pr EXCEPT !.autoArmPending = FALSE, !.cleanObserved = FALSE]
+    /\ pr' = [pr EXCEPT !.autoArmPending = @ /\ StoreOwedArm]
 
 Suspend ==
     /\ ~StartInFlight /\ GoDown
@@ -389,6 +390,12 @@ ParkedCapRevocationSurvivesRestart ==
 DisarmHoldsUntilArmedOnRequest == DisarmStands => pr.autoMergeState = "None"
 
 Clean == pr.pairReviewCheck = "Success" /\ pr.reviewState = "Approved"
+
+\* The commit that stores a qualifying observation also stores the arm it owes (#1966).
+OwedArmSurvivesRestart ==
+    (Eligible /\ pr.prState = "Open" /\ Clean /\ pr.cleanObserved /\ ~DisarmStands
+     /\ pr.autoMergeState = "None") => pr.autoArmPending
+
 NoStrandedCleanPr ==
     (daemonUp /\ Eligible /\ pr.prState = "Open" /\ Clean /\ pr.cleanObserved /\ ~DisarmStands) ~>
     (lane.state \in {"ParkedArmed", "Merged", "Retired", "Exited"} \/ pr.prState # "Open"

@@ -422,6 +422,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(closed))
                 .mount_as_scoped(&server)
                 .await;
+            let id = gateway.pull_id(7).await.unwrap();
             for (change, result) in [
                 ("close", gateway.close_pull(7).await),
                 ("ready", gateway.mark_pull_ready(7).await),
@@ -429,12 +430,12 @@ mod tests {
                 (
                     "arm",
                     gateway
-                        .enable_auto_merge(7, "head", MergeMethod::Squash)
+                        .enable_auto_merge(&id, "head", MergeMethod::Squash)
                         .await,
                 ),
                 (
                     "merge",
-                    gateway.merge_pull(7, "head", MergeMethod::Squash).await,
+                    gateway.merge_pull(&id, "head", MergeMethod::Squash).await,
                 ),
             ] {
                 let expected = expected.map(|updated_at| PullWrite {

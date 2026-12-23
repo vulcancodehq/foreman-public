@@ -5,11 +5,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use foreman_protocol::{IssueRelationKind, MergeableLocal};
+use foreman_protocol::{IssueRelationKind, MergeableLocal, WatchEvent};
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
+use crate::events::commit_pull_events;
+use crate::sidecar::{OwedFollowUp, PullFollowUp, record_pull_ledger};
 use crate::sql::{RowExt as _, query_opt, query_vec};
 use crate::store::Store;
 
@@ -175,6 +177,22 @@ impl PullRecord {
             updated_at: row.get(14)?,
         })
     }
+}
+
+/// What a pull request change announces, and what foremand must then do about it.
+#[derive(Debug, Default)]
+pub struct PullEffects {
+    pub events: Vec<WatchEvent>,
+    pub follow_ups: Vec<PullFollowUp>,
+    /// The base branch, when GitHub named it. The row holds only its SHA.
+    pub base_ref: Option<String>,
+}
+
+/// The stored form of [`PullEffects`].
+#[derive(Debug)]
+pub struct CommittedPullEffects {
+    pub events: Vec<(i64, WatchEvent)>,
+    pub follow_ups: Vec<OwedFollowUp>,
 }
 
 pub struct PullMergeStatusUpdate<'a> {
@@ -562,72 +580,95 @@ impl Store {
 
     /// Inserts or updates a pull request row.
     pub async fn upsert_pull(&self, pull: PullRecord) -> StoreResult<()> {
+        self.write_tx(move |tx| Self::upsert_pull_on(tx, &pull))
+            .await
+    }
+
+    /// Stores a pull request row and its effects together, so a failure stores neither. A
+    /// repository without a watch baseline stays silent, but its follow-ups are still owed.
+    pub async fn upsert_pull_with_effects(
+        &self,
+        pull: PullRecord,
+        effects: PullEffects,
+        now: i64,
+    ) -> StoreResult<CommittedPullEffects> {
+        let retention = (
+            self.config().event_retention_secs,
+            self.config().event_max_rows,
+        );
+        let PullEffects {
+            events,
+            follow_ups,
+            base_ref,
+        } = effects;
         self.write_tx(move |tx| {
-            let number = u64_to_sql(pull.number, "pulls.number")?;
-            let conflicting_files_json = pull
-                .conflicting_files
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            let closing_issues_json = serde_json::to_string(&pull.closing_issues)?;
-            let merged = pull.state.eq_ignore_ascii_case("merged");
-            let terminal_changed = (!merged || !pull.closing_issues.is_empty())
-                && terminal_pull_changed(tx, &pull, number, &closing_issues_json)?;
-            if merged || terminal_changed {
-                Self::acknowledge_notices_for_pull_on(tx, &pull.repo, number, pull.updated_at)?;
-            }
-            if terminal_changed {
-                for &issue in &pull.closing_issues {
-                    Self::acknowledge_issue_notices_on(
-                        tx,
-                        &pull.repo,
-                        issue,
-                        pull.updated_at,
-                        merged,
-                    )?;
-                }
-            }
-            tx.execute(
-                "INSERT INTO pulls (
-                     repo, number, head_sha, base_sha, merge_base_sha, branch, state,
-                     draft, auto_merge, mergeable_local, conflicting_files_json,
-                     checks_json, reviews_json, closing_issues_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(repo, number) DO UPDATE SET
-                     head_sha = excluded.head_sha,
-                     base_sha = excluded.base_sha,
-                     merge_base_sha = excluded.merge_base_sha,
-                     branch = excluded.branch,
-                     state = excluded.state,
-                     draft = excluded.draft,
-                     auto_merge = excluded.auto_merge,
-                     mergeable_local = excluded.mergeable_local,
-                     conflicting_files_json = excluded.conflicting_files_json,
-                     checks_json = excluded.checks_json,
-                     reviews_json = excluded.reviews_json,
-                     closing_issues_json = excluded.closing_issues_json,
-                     updated_at = excluded.updated_at",
-                params![
-                    pull.repo,
-                    number,
-                    pull.head_sha,
-                    pull.base_sha,
-                    pull.merge_base_sha,
-                    pull.branch,
-                    pull.state,
-                    bool_to_sql(pull.draft),
-                    bool_to_sql(pull.auto_merge),
-                    pull.mergeable_local.as_str(),
-                    conflicting_files_json,
-                    pull.checks_json,
-                    pull.reviews_json,
-                    closing_issues_json,
-                    pull.updated_at,
-                ],
-            )?;
-            Ok(())
+            Self::upsert_pull_on(tx, &pull)?;
+            Ok(CommittedPullEffects {
+                events: commit_pull_events(tx, &pull.repo, events, now, retention)?,
+                follow_ups: record_pull_ledger(tx, &pull, follow_ups, base_ref, now)?,
+            })
         })
         .await
+    }
+
+    fn upsert_pull_on(tx: &Transaction<'_>, pull: &PullRecord) -> StoreResult<()> {
+        let number = u64_to_sql(pull.number, "pulls.number")?;
+        let conflicting_files_json = pull
+            .conflicting_files
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let closing_issues_json = serde_json::to_string(&pull.closing_issues)?;
+        let merged = pull.state.eq_ignore_ascii_case("merged");
+        let terminal_changed = (!merged || !pull.closing_issues.is_empty())
+            && terminal_pull_changed(tx, pull, number, &closing_issues_json)?;
+        if merged || terminal_changed {
+            Self::acknowledge_notices_for_pull_on(tx, &pull.repo, number, pull.updated_at)?;
+        }
+        if terminal_changed {
+            for &issue in &pull.closing_issues {
+                Self::acknowledge_issue_notices_on(tx, &pull.repo, issue, pull.updated_at, merged)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO pulls (
+                 repo, number, head_sha, base_sha, merge_base_sha, branch, state,
+                 draft, auto_merge, mergeable_local, conflicting_files_json,
+                 checks_json, reviews_json, closing_issues_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(repo, number) DO UPDATE SET
+                 head_sha = excluded.head_sha,
+                 base_sha = excluded.base_sha,
+                 merge_base_sha = excluded.merge_base_sha,
+                 branch = excluded.branch,
+                 state = excluded.state,
+                 draft = excluded.draft,
+                 auto_merge = excluded.auto_merge,
+                 mergeable_local = excluded.mergeable_local,
+                 conflicting_files_json = excluded.conflicting_files_json,
+                 checks_json = excluded.checks_json,
+                 reviews_json = excluded.reviews_json,
+                 closing_issues_json = excluded.closing_issues_json,
+                 updated_at = excluded.updated_at",
+            params![
+                pull.repo,
+                number,
+                pull.head_sha,
+                pull.base_sha,
+                pull.merge_base_sha,
+                pull.branch,
+                pull.state,
+                bool_to_sql(pull.draft),
+                bool_to_sql(pull.auto_merge),
+                pull.mergeable_local.as_str(),
+                conflicting_files_json,
+                pull.checks_json,
+                pull.reviews_json,
+                closing_issues_json,
+                pull.updated_at,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Fetches a pull request row by `(repo, number)`.

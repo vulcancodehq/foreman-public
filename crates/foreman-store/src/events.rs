@@ -220,14 +220,7 @@ impl Store {
     /// Returns whether ingress has seeded a repository watch baseline.
     pub async fn has_repo_watch_state(&self, repo: &str) -> StoreResult<bool> {
         let repo = repo.to_ascii_lowercase();
-        self.read(move |conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM repo_watch_state WHERE repo = ?1)",
-                [&repo],
-                |row| row.get(0),
-            )?)
-        })
-        .await
+        self.read(move |conn| has_watch_state_on(conn, &repo)).await
     }
 
     /// Commits the projection and its events together, presenting unreadable projections as absent.
@@ -245,32 +238,9 @@ impl Store {
         let retention_secs = self.config().event_retention_secs;
         let max_rows = self.config().event_max_rows;
         self.write_tx(move |tx| {
-            let stored: Option<String> = tx
-                .query_row(
-                    "SELECT state_json FROM repo_watch_state WHERE repo = ?1",
-                    [&repo],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let previous = stored
-                .as_deref()
-                .and_then(|state| match serde_json::from_str(state) {
-                    Ok(previous) => Some(previous),
-                    Err(error) => {
-                        tracing::warn!(repo, %error, "could not decode the watch baseline");
-                        None
-                    }
-                });
+            let (stored, previous) = read_watch_row(tx, &repo)?;
             let (next, events) = compute(previous);
-            let state_json = serde_json::to_string(&next)?;
-            if stored.as_ref() != Some(&state_json) {
-                tx.execute(
-                    "INSERT INTO repo_watch_state (repo, state_json, updated_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(repo) DO UPDATE SET state_json = excluded.state_json,
-                         updated_at = excluded.updated_at",
-                    params![repo, state_json, now],
-                )?;
-            }
+            write_watch_row(tx, &repo, stored.as_deref(), &next, now)?;
             let committed = insert_watch_events(tx, &repo, events)?;
             if !committed.is_empty() {
                 prune_events_in_tx(tx, now, retention_secs, max_rows)?;
@@ -516,6 +486,74 @@ fn delete_webhook_delivery_on(conn: &Connection, delivery_id: &str) -> StoreResu
         [delivery_id],
     )?;
     Ok(deleted > 0)
+}
+
+fn has_watch_state_on(conn: &Connection, repo: &str) -> StoreResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repo_watch_state WHERE repo = ?1)",
+        [repo],
+        |row| row.get(0),
+    )?)
+}
+
+/// Returns the stored JSON and its value, which is absent when unreadable.
+pub(crate) fn read_watch_row<S: DeserializeOwned>(
+    conn: &Connection,
+    key: &str,
+) -> StoreResult<(Option<String>, Option<S>)> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM repo_watch_state WHERE repo = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let value = stored
+        .as_deref()
+        .and_then(|state| match serde_json::from_str(state) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(repo = key, %error, "could not decode stored watch state");
+                None
+            }
+        });
+    Ok((stored, value))
+}
+
+pub(crate) fn write_watch_row<S: Serialize>(
+    tx: &Transaction<'_>,
+    key: &str,
+    stored: Option<&str>,
+    next: &S,
+    now: i64,
+) -> StoreResult<()> {
+    let state_json = serde_json::to_string(next)?;
+    if stored != Some(&state_json) {
+        tx.execute(
+            "INSERT INTO repo_watch_state (repo, state_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(repo) DO UPDATE SET state_json = excluded.state_json,
+                 updated_at = excluded.updated_at",
+            params![key, state_json, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts a pull request change's events, unless its repository has no watch baseline yet.
+pub(crate) fn commit_pull_events(
+    tx: &Transaction<'_>,
+    repo: &str,
+    events: Vec<WatchEvent>,
+    now: i64,
+    (retention_secs, max_rows): (i64, usize),
+) -> StoreResult<Vec<(i64, WatchEvent)>> {
+    let repo = repo.to_ascii_lowercase();
+    if events.is_empty() || !has_watch_state_on(tx, &repo)? {
+        return Ok(Vec::new());
+    }
+    let committed = insert_watch_events(tx, &repo, events)?;
+    prune_events_in_tx(tx, now, retention_secs, max_rows)?;
+    Ok(committed)
 }
 
 fn insert_watch_events(

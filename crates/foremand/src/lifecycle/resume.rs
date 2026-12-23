@@ -11,8 +11,9 @@ use foreman_protocol::{
 };
 use foreman_runtime::{PrivilegeStrategy, ProcessIdentity};
 use foreman_store::lanes::{FieldUpdate, RoutePersistUpdate};
+use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
-    DepartingProcess, LaneRecord, LaneTransition, NoticeRecord, RepoRecord,
+    DepartingProcess, LaneRecord, LaneTransition, NoticeRecord, PullRecord, RepoRecord,
     can_transition_lane_state,
 };
 use tokio::sync::OwnedMutexGuard;
@@ -20,7 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::{DaemonConfig, WakeHandlingMode, WorkspaceProvisioningMode};
-use crate::core::{ParkArmedAuthorization, lane_matches_capability};
+use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
     LaneInvocationMode, LaneRoleChoices, NOT_LOGGED_IN_CAUSE, NativeInvocationRequest,
@@ -49,17 +50,30 @@ pub struct ResumeLaneRequest {
 }
 
 #[derive(Clone, Copy)]
-enum ResumeScope {
+enum ResumeScope<'a> {
     Manual,
-    Wake,
+    Wake(&'a OwedFollowUp),
 }
 
-impl ResumeScope {
+impl ResumeScope<'_> {
     fn allows(self, state: LaneState) -> bool {
         state == LaneState::ParkedArmed
             || matches!(self, Self::Manual)
                 && matches!(state, LaneState::Exited | LaneState::Resuming)
     }
+
+    fn settled_by(self, attempt_id: &str) -> Option<OwedFollowUp> {
+        match self {
+            Self::Manual => None,
+            Self::Wake(owed) => Some(settling(owed, attempt_id)),
+        }
+    }
+}
+
+fn settling(owed: &OwedFollowUp, attempt_id: &str) -> OwedFollowUp {
+    let mut settled = owed.clone();
+    settled.settled_lanes.insert(attempt_id.to_owned());
+    settled
 }
 
 struct ResumeAdmission<'a> {
@@ -93,6 +107,7 @@ struct ResumePlan {
     thread_id: Option<String>,
     route_update: Option<RoutePersistUpdate>,
     conflicting_files: Vec<String>,
+    settled: Option<OwedFollowUp>,
 }
 
 struct ResumeSession {
@@ -101,9 +116,10 @@ struct ResumeSession {
     privilege: PrivilegeStrategy,
 }
 
+#[derive(Clone, Copy)]
 struct ParkedWake<'a> {
     repo: &'a str,
-    pr_number: u64,
+    owed: &'a OwedFollowUp,
     reason: LaneResumeReason,
 }
 
@@ -143,53 +159,79 @@ impl LaneLifecycle {
             LaneTransition::ParkedArmed { pr_number }
         }
     }
-    /// Rechecks the parked state and admission before dispatching or queuing a PR wake.
-    pub async fn wake_parked_lanes_for_pr(
+    /// Wakes each parked lane of `pull` that `owed` has not settled, after rechecking its state and
+    /// admission. A lane that admission declines is settled too. If another failure stops a lane,
+    /// the settled lanes are recorded and the first such error is returned.
+    pub(crate) async fn wake_parked_lanes_for_pr(
         self: &Arc<Self>,
-        repo: &str,
-        pr_number: u64,
-        closing_issues: &[u64],
+        pull: &PullRecord,
+        owed: &OwedFollowUp,
         reason: LaneResumeReason,
     ) -> ForemandResult<Vec<String>> {
-        let slug = RepoSlug::parse(repo)?.canonical();
+        let slug = RepoSlug::parse(&pull.repo)?.canonical();
         let wake = ParkedWake {
             repo: slug.as_str(),
-            pr_number,
+            owed,
             reason,
         };
         let active = self.core.store.list_active_lanes(Some(wake.repo)).await?;
         let mut woken = Vec::new();
-        for candidate in active {
-            let matches_pr = candidate.pr_number == Some(pr_number)
-                || (candidate.pr_number.is_none() && closing_issues.contains(&candidate.issue));
-            if candidate.state != LaneState::ParkedArmed || !matches_pr {
-                continue;
-            }
-            let accepted = match self.core.config.wake_handling {
-                WakeHandlingMode::AutoSpawn => {
-                    let request = ResumeLaneRequest {
-                        selector: LaneSelector::AttemptId(candidate.attempt_id.clone()),
-                        reason,
-                        command: None,
-                        args: None,
-                        env: BTreeMap::new(),
-                        dry_run: false,
-                        goal: None,
-                    };
-                    self.dispatch_resume(request, ResumeScope::Wake).await
-                        .inspect_err(|err| warn!(attempt_id = %candidate.attempt_id, pr_number, ?reason, error = %err, "auto-resume declined or failed for parked lane"))
-                        .is_ok()
+        let mut settled = owed.clone();
+        let mut failure = None;
+        for LaneRecord { attempt_id, .. } in active.into_iter().filter(|lane| {
+            lane.state == LaneState::ParkedArmed
+                && lane.pr_number.map_or_else(
+                    || pull.closing_issues.contains(&lane.issue),
+                    |number| number == pull.number,
+                )
+                && !owed.settled_lanes.contains(&lane.attempt_id)
+        }) {
+            match self.wake_parked_lane(&attempt_id, &wake).await {
+                Ok(true) => woken.push(attempt_id.clone()),
+                Ok(false) => {}
+                Err(error) if may_succeed_later(&error) => {
+                    failure.get_or_insert(error);
+                    continue;
                 }
-                WakeHandlingMode::QueueForResume => {
-                    self.queue_parked_resume(&candidate.attempt_id, &wake)
-                        .await?
+                Err(error) => {
+                    warn!(attempt_id, pr_number = pull.number, ?reason, %error, "automated wake declined for parked lane");
                 }
-            };
-            if accepted {
-                woken.push(candidate.attempt_id);
             }
+            settled.settled_lanes.insert(attempt_id);
         }
-        Ok(woken)
+        let Some(error) = failure else {
+            return Ok(woken);
+        };
+        let now = self.core.clock.now_unix();
+        self.core
+            .store
+            .settle_lanes(wake.repo, settled, now)
+            .await?;
+        Err(error)
+    }
+
+    async fn wake_parked_lane(
+        self: &Arc<Self>,
+        attempt_id: &str,
+        wake: &ParkedWake<'_>,
+    ) -> ForemandResult<bool> {
+        match self.core.config.wake_handling {
+            WakeHandlingMode::AutoSpawn => {
+                let request = ResumeLaneRequest {
+                    selector: LaneSelector::AttemptId(attempt_id.to_owned()),
+                    reason: wake.reason,
+                    command: None,
+                    args: None,
+                    env: BTreeMap::new(),
+                    dry_run: false,
+                    goal: None,
+                };
+                self.dispatch_resume(request, ResumeScope::Wake(wake.owed))
+                    .await?;
+                Ok(true)
+            }
+            WakeHandlingMode::QueueForResume => self.queue_parked_resume(attempt_id, wake).await,
+        }
     }
 
     async fn queue_parked_resume(
@@ -197,11 +239,8 @@ impl LaneLifecycle {
         attempt_id: &str,
         wake: &ParkedWake<'_>,
     ) -> ForemandResult<bool> {
-        let ParkedWake {
-            repo,
-            pr_number,
-            reason,
-        } = *wake;
+        let ParkedWake { repo, owed, reason } = *wake;
+        let pr_number = owed.pr;
         let (admission, guard) = self.lock_resume_attempt(repo, attempt_id).await?;
         let Some(lane) = self.core.store.get_lane(attempt_id).await? else {
             return Ok(false);
@@ -209,26 +248,32 @@ impl LaneLifecycle {
         if lane.state != LaneState::ParkedArmed || self.live_phase(attempt_id).await.is_some() {
             return Ok(false);
         }
-        if let Err(err) = self.admit_queued_wake(&lane, repo).await {
-            warn!(attempt_id, pr_number, ?reason, error = %err, "admission held automated wake for parked lane");
-            return Ok(false);
-        }
+        self.admit_queued_wake(&lane, repo).await?;
         drop(guard);
         drop(admission);
         let now = self.core.clock.now_unix();
         let issue = lane.issue;
         let reason_slug = reason.as_str();
-        self.core.persist_notice(NoticeRecord {
+        let notice = NoticeRecord {
             notice_id: format!("wake-{attempt_id}-{pr_number}-{reason_slug}"),
             repo: repo.to_owned(),
             kind: NoticeKind::ActionRequired,
-            message: format!("PR #{pr_number} (issue #{issue}, attempt {attempt_id}) queued for resume: {reason_slug}"),
+            message: format!(
+                "PR #{pr_number} (issue #{issue}, attempt {attempt_id}) queued for resume: {reason_slug}"
+            ),
             issue: Some(issue),
             pr: Some(pr_number),
             acknowledged: false,
             created_at: now,
             updated_at: now,
-        }).await?;
+        };
+        let settled = settling(owed, attempt_id);
+        let store = &self.core.store;
+        self.core
+            .commit_event(notice_event(&notice), |event, now| {
+                store.upsert_notice_settling_lanes(notice, settled, event, now)
+            })
+            .await?;
         Ok(true)
     }
 
@@ -403,6 +448,7 @@ impl LaneLifecycle {
         pr_number: u64,
         phase: GenerationPhase,
     ) -> ForemandResult<(LaneRecord, Option<(ProcessIdentity, Option<Uuid>)>)> {
+        let armed = matches!(phase, GenerationPhase::DepartingAutoParked);
         let phase = if self.stop_process_without_port(&lane.attempt_id).await? {
             GenerationPhase::DepartingAutoParked
         } else {
@@ -417,9 +463,19 @@ impl LaneLifecycle {
         let transition = self
             .park_transition(&lane.attempt_id, Some(pr_number), now, [])
             .await;
-        let updated = self
-            .commit_lane_transition(&lane.attempt_id, transition, Some(event), Vec::new())
-            .await?;
+        let updated = if armed {
+            let store = &self.core.store;
+            let (updated, _) = self
+                .core
+                .commit_event(event, |event, now| {
+                    store.park_lane_settling_arm(&lane.attempt_id, transition, event, now)
+                })
+                .await?;
+            updated
+        } else {
+            self.commit_lane_transition(&lane.attempt_id, transition, Some(event), Vec::new())
+                .await?
+        };
         let departing = self
             .active_lanes
             .lock()
@@ -464,7 +520,7 @@ impl LaneLifecycle {
     async fn dispatch_resume(
         self: &Arc<Self>,
         request: ResumeLaneRequest,
-        scope: ResumeScope,
+        scope: ResumeScope<'_>,
     ) -> ForemandResult<ResumeResult> {
         let initial = self.resolve_lane(&request.selector).await?;
         let slug = RepoSlug::parse(&initial.repo)?.canonical();
@@ -516,7 +572,7 @@ impl LaneLifecycle {
         slug: &RepoSlug,
         attempt_id: &str,
         request: &ResumeLaneRequest,
-        scope: ResumeScope,
+        scope: ResumeScope<'_>,
     ) -> ForemandResult<ResumeAdmission<'_>> {
         let explicit = request
             .command
@@ -560,7 +616,8 @@ impl LaneLifecycle {
                     continue;
                 }
             };
-            let plan = self.plan_resume(&context, &lane, request, program).await?;
+            let mut plan = self.plan_resume(&context, &lane, request, program).await?;
+            plan.settled = scope.settled_by(attempt_id);
             return Ok(ResumeAdmission {
                 guard,
                 attempt,
@@ -608,7 +665,7 @@ impl LaneLifecycle {
         &'a self,
         slug: &RepoSlug,
         request: &ResumeLaneRequest,
-        scope: ResumeScope,
+        scope: ResumeScope<'_>,
         admitted: ResumeAdmission<'a>,
     ) -> ForemandResult<(ResumeAdmission<'a>, Option<ProcessIdentity>)> {
         let Some(identity) = persisted_identity(&admitted.lane) else {
@@ -759,7 +816,11 @@ impl LaneLifecycle {
         Ok(())
     }
 
-    async fn check_resume_lane(&self, lane: &LaneRecord, scope: ResumeScope) -> ForemandResult<()> {
+    async fn check_resume_lane(
+        &self,
+        lane: &LaneRecord,
+        scope: ResumeScope<'_>,
+    ) -> ForemandResult<()> {
         if !scope.allows(lane.state) {
             return Err(ForemandError::InvalidLaneState {
                 attempt_id: lane.attempt_id.clone(),
@@ -822,6 +883,7 @@ impl LaneLifecycle {
                     thread_id: lane.thread_id.clone(),
                     route_update,
                     conflicting_files,
+                    settled: None,
                 })
             }
             ResumeProgram::Native(source) => {
@@ -914,16 +976,16 @@ impl LaneLifecycle {
             allocations: &allocations,
         }
         .build()?;
-        let execution = PreparedLaneExecution::NativeHarness(Box::new(inv));
         Ok(ResumePlan {
             launch: PlannedIssueLaunch {
                 resolved_route,
                 privilege: session.privilege,
-                execution,
+                execution: PreparedLaneExecution::NativeHarness(Box::new(inv)),
             },
             thread_id,
             route_update,
             conflicting_files: session.conflicting_files,
+            settled: None,
         })
     }
 
@@ -959,6 +1021,7 @@ impl LaneLifecycle {
                     reason,
                     route_update: plan.route_update,
                     attempt_spent: !had_no_login(lane.exit_cause.as_deref()),
+                    settled: plan.settled,
                 },
             })
             .await
@@ -1089,6 +1152,23 @@ impl LaneLifecycle {
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
     }
 }
+
+/// Whether a wake failed on storage or execution, not because the lane may not resume now.
+const fn may_succeed_later(error: &ForemandError) -> bool {
+    matches!(
+        error,
+        ForemandError::Store(_)
+            | ForemandError::GitHub(_)
+            | ForemandError::Git(_)
+            | ForemandError::Broker(_)
+            | ForemandError::BrokerUnavailable(_)
+            | ForemandError::Runtime(_)
+            | ForemandError::Io(_)
+            | ForemandError::IoPath { .. }
+            | ForemandError::TaskJoin(_)
+    )
+}
+
 fn resume_route_update(
     lane: &LaneRecord,
     route: &ResolvedRoute,

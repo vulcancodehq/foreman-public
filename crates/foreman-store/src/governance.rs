@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
 use crate::events::{EventPruneStats, NewEvent};
+use crate::sidecar::{OwedFollowUp, settle_lanes_on};
 use crate::sql::{RowExt as _, opt_u64_to_sql, query_opt, query_vec};
 use crate::store::Store;
 
@@ -411,6 +412,22 @@ impl Store {
     ) -> StoreResult<((), i64, EventPruneStats)> {
         self.write_tx_with_event(event, now, move |tx| Self::upsert_notice_in_tx(tx, notice))
             .await
+    }
+
+    /// Commits a parked lane's resume notice and event together with the lanes that `settled`
+    /// lists, so repeating an interrupted wake cannot announce the lane again.
+    pub async fn upsert_notice_settling_lanes(
+        &self,
+        notice: NoticeRecord,
+        settled: OwedFollowUp,
+        event: NewEvent,
+        now: i64,
+    ) -> StoreResult<((), i64, EventPruneStats)> {
+        self.write_tx_with_event(event, now, move |tx| {
+            settle_lanes_on(tx, &notice.repo, settled, now)?;
+            Self::upsert_notice_in_tx(tx, notice)
+        })
+        .await
     }
 
     fn upsert_notice_in_tx(tx: &Transaction<'_>, notice: NoticeRecord) -> StoreResult<()> {

@@ -1,4 +1,5 @@
 mod admin_governance;
+mod atomic_events;
 mod broker_app_tokens;
 mod broker_relay_e2e;
 mod core_rpc;

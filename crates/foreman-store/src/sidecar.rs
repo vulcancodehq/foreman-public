@@ -1,14 +1,16 @@
 //! Atomic SQLite WAL CRUD for `foremand`'s daemon sidecar state (`0005_daemon_sidecar_state.sql`):
 //! `pr_files`, `pr_attention_timestamps`, `main_health_commits`, `pending_revocations`,
-//! and `revoked_capabilities`.
+//! and `revoked_capabilities`. Also the pull request ledger kept in `repo_watch_state`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use foreman_protocol::LaneResumeReason;
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, u64_to_sql};
+use crate::events::{read_watch_row, write_watch_row};
 use crate::sql::{RowExt as _, query_vec};
 use crate::store::Store;
 use crate::tracker::PullRecord;
@@ -57,6 +59,144 @@ pub struct StoredMainHealthCommit {
 pub struct PendingRevocationRecord {
     pub cap_id: String,
     pub exp_unix: i64,
+}
+
+/// What a stored pull request change still requires of foremand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullFollowUp {
+    WakeLanes(LaneResumeReason),
+    Arm { head_sha: String },
+}
+
+impl PullFollowUp {
+    fn is_same_work(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::WakeLanes(reason), Self::WakeLanes(other)) => reason == other,
+            (Self::Arm { .. }, Self::Arm { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A [`PullFollowUp`] that stays stored until [`Store::settle_follow_up`] clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedFollowUp {
+    id: u64,
+    pub pr: u64,
+    pub action: PullFollowUp,
+    /// The attempts this wake needs no more work for.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub settled_lanes: BTreeSet<String>,
+}
+
+impl OwedFollowUp {
+    /// Whether both are the same obligation, however many lanes each has settled. The same work
+    /// owed again later is another obligation.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.id == other.id && self.pr == other.pr && self.action == other.action
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PullLedger {
+    last_id: u64,
+    follow_ups: Vec<OwedFollowUp>,
+    base_refs: BTreeMap<u64, String>,
+}
+
+/// Kept beside the watch baseline in `repo_watch_state`, because a repository that is still silent
+/// has no baseline. A colon cannot occur in a repository slug.
+fn ledger_key(repo: &str) -> String {
+    format!("follow-ups:{}", canonical_repo(repo))
+}
+
+fn read_ledger_on(conn: &Connection, repo: &str) -> StoreResult<PullLedger> {
+    let (_, ledger) = read_watch_row(conn, &ledger_key(repo))?;
+    Ok(ledger.unwrap_or_default())
+}
+
+fn update_ledger_on<T>(
+    tx: &Transaction<'_>,
+    repo: &str,
+    now: i64,
+    update: impl FnOnce(&mut PullLedger) -> T,
+) -> StoreResult<T> {
+    let key = ledger_key(repo);
+    let (stored, ledger) = read_watch_row(tx, &key)?;
+    let mut ledger = ledger.unwrap_or_default();
+    let updated = update(&mut ledger);
+    write_watch_row(tx, &key, stored.as_deref(), &ledger, now)?;
+    Ok(updated)
+}
+
+pub(crate) fn record_pull_ledger(
+    tx: &Transaction<'_>,
+    pull: &PullRecord,
+    follow_ups: Vec<PullFollowUp>,
+    base_ref: Option<String>,
+    now: i64,
+) -> StoreResult<Vec<OwedFollowUp>> {
+    update_ledger_on(tx, &pull.repo, now, |ledger| {
+        if !pull.state.eq_ignore_ascii_case("open") {
+            ledger.base_refs.remove(&pull.number);
+        } else if let Some(name) = base_ref {
+            ledger.base_refs.insert(pull.number, name);
+        }
+        follow_ups
+            .into_iter()
+            .map(|action| ledger.owe(pull.number, action))
+            .collect()
+    })
+}
+
+/// Adds the lanes that `settled` lists to the same stored follow-up.
+pub(crate) fn settle_lanes_on(
+    tx: &Transaction<'_>,
+    repo: &str,
+    settled: OwedFollowUp,
+    now: i64,
+) -> StoreResult<()> {
+    update_ledger_on(tx, repo, now, |ledger| {
+        let mut owed = ledger.follow_ups.iter_mut();
+        if let Some(owed) = owed.find(|owed| owed.is_same(&settled)) {
+            owed.settled_lanes.extend(settled.settled_lanes);
+        }
+    })
+}
+
+pub(crate) fn settle_arm_on(
+    tx: &Transaction<'_>,
+    repo: &str,
+    pr: u64,
+    now: i64,
+) -> StoreResult<()> {
+    let is_settled =
+        |owed: &OwedFollowUp| owed.pr == pr && matches!(owed.action, PullFollowUp::Arm { .. });
+    if !read_ledger_on(tx, repo)?.follow_ups.iter().any(is_settled) {
+        return Ok(());
+    }
+    update_ledger_on(tx, repo, now, |ledger| {
+        ledger.follow_ups.retain(|owed| !is_settled(owed));
+    })
+}
+
+impl PullLedger {
+    fn owe(&mut self, pr: u64, action: PullFollowUp) -> OwedFollowUp {
+        let stored = self.follow_ups.iter().map(|owed| owed.id).max();
+        self.last_id = self.last_id.max(stored.unwrap_or_default()) + 1;
+        let owed = OwedFollowUp {
+            id: self.last_id,
+            pr,
+            action,
+            settled_lanes: BTreeSet::new(),
+        };
+        self.follow_ups
+            .retain(|old| old.pr != pr || !owed.action.is_same_work(&old.action));
+        self.follow_ups.push(owed.clone());
+        owed
+    }
 }
 
 fn canonical_repo(repo: &str) -> String {
@@ -267,6 +407,46 @@ fn merge_main_health(
 }
 
 impl Store {
+    pub async fn owed_follow_ups(&self, repo: &str) -> StoreResult<Vec<OwedFollowUp>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Ok(read_ledger_on(conn, &repo)?.follow_ups))
+            .await
+    }
+
+    pub async fn settle_follow_up(
+        &self,
+        repo: &str,
+        settled: OwedFollowUp,
+        now: i64,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        self.write_tx(move |tx| {
+            update_ledger_on(tx, &repo, now, |ledger| {
+                ledger.follow_ups.retain(|owed| !owed.is_same(&settled));
+            })
+        })
+        .await
+    }
+
+    /// Records that an owed wake has settled the lanes that `settled` lists, and is still owed.
+    pub async fn settle_lanes(
+        &self,
+        repo: &str,
+        settled: OwedFollowUp,
+        now: i64,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        self.write_tx(move |tx| settle_lanes_on(tx, &repo, settled, now))
+            .await
+    }
+
+    /// The base branch GitHub last named for an open pull request.
+    pub async fn pull_base_ref(&self, repo: &str, pr: u64) -> StoreResult<Option<String>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Ok(read_ledger_on(conn, &repo)?.base_refs.remove(&pr)))
+            .await
+    }
+
     pub async fn set_pr_files(&self, update: PrFilesUpdate<'_>) -> StoreResult<()> {
         let PrFilesUpdate {
             repo,
@@ -738,7 +918,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TempStore, make_repo};
+    use crate::test_support::{TempStore, make_pull, make_repo};
+    use crate::tracker::PullEffects;
 
     type Rows = &'static [(&'static str, &'static str)];
 
@@ -768,6 +949,57 @@ mod tests {
                 checks: checks.split_whitespace().map(check).collect(),
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn settling_a_follow_up_keeps_the_same_work_owed_again() {
+        let store = TempStore::open().unwrap();
+        let repo = "org/app";
+        store.upsert_repo(make_repo(repo)).await.unwrap();
+        let wake = PullFollowUp::WakeLanes(LaneResumeReason::CheckFailed);
+        let arm = |head: &str| PullFollowUp::Arm {
+            head_sha: head.to_owned(),
+        };
+        let mut owed = Vec::new();
+        for follow_up in [wake.clone(), arm("a"), wake, arm("b")] {
+            let effects = PullEffects {
+                follow_ups: vec![follow_up],
+                ..PullEffects::default()
+            };
+            let write = store.upsert_pull_with_effects(make_pull(repo, 1, "a", "b"), effects, 1);
+            owed.extend(write.await.unwrap().follow_ups);
+        }
+        let [first_wake, first_arm, wake, arm] = owed.try_into().unwrap();
+        for settled in [first_wake, first_arm] {
+            store.settle_follow_up(repo, settled, 2).await.unwrap();
+        }
+        let left = store.owed_follow_ups(repo).await.unwrap();
+        assert_eq!(left, [wake.clone(), arm.clone()]);
+        for settled in [wake, arm] {
+            store.settle_follow_up(repo, settled, 3).await.unwrap();
+        }
+        assert!(store.owed_follow_ups(repo).await.unwrap().is_empty());
+        assert!(!store.has_repo_watch_state(repo).await.unwrap());
+
+        let mut settled = None;
+        for head in ["a", "a", "b"] {
+            let effects = PullEffects {
+                follow_ups: vec![PullFollowUp::Arm {
+                    head_sha: head.to_owned(),
+                }],
+                ..PullEffects::default()
+            };
+            let write = store.upsert_pull_with_effects(make_pull(repo, 1, head, "b"), effects, 4);
+            let owed = write.await.unwrap().follow_ups;
+            if let Some(stale) = settled.take() {
+                store.settle_follow_up(repo, stale, 5).await.unwrap();
+            }
+            assert_eq!(store.owed_follow_ups(repo).await.unwrap(), owed, "{head}");
+            for arm in owed {
+                store.settle_follow_up(repo, arm.clone(), 5).await.unwrap();
+                settled = Some(arm);
+            }
+        }
     }
 
     #[tokio::test]

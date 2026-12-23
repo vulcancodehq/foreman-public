@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use foreman_git::{ConflictCandidate, ConflictCheck, ConflictOracle, RepoSlug};
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
-use foreman_protocol::LaneResumeReason;
 use foreman_runtime::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
@@ -381,17 +380,7 @@ impl SyncContext {
             {
                 ConflictOutcome::Stale => continue,
                 ConflictOutcome::Applied => {}
-                ConflictOutcome::BecameConflicting(closing) => {
-                    self.lifecycle
-                        .wake_parked_lanes_for_pr(
-                            name,
-                            check.pr_number,
-                            &closing,
-                            LaneResumeReason::Conflict,
-                        )
-                        .await?;
-                    conflicting.push(check.pr_number);
-                }
+                ConflictOutcome::BecameConflicting => conflicting.push(check.pr_number),
             }
             applied.push(check.pr_number);
         }

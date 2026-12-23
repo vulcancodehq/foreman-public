@@ -1,5 +1,7 @@
 use foreman_git::ConflictCheck;
-use foreman_protocol::{MergeableLocal, WatchEvent};
+use foreman_protocol::{LaneResumeReason, MergeableLocal, WatchEvent};
+use foreman_store::sidecar::PullFollowUp;
+use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
 
@@ -148,7 +150,8 @@ impl TrackerStateEngine<'_> {
         };
         let open = update.state.eq_ignore_ascii_case("open");
         let prior_base = self
-            .base_ref(repo, pr_number)
+            .known_base_ref(repo, pr_number)
+            .await?
             .or(update.previous_base_ref.clone());
         let retargeted = prior_base
             .as_ref()
@@ -162,12 +165,6 @@ impl TrackerStateEngine<'_> {
             .as_ref()
             .is_some_and(|old| !old.head_sha.eq_ignore_ascii_case(&update.head_sha));
         let base_ref = update.base_ref.clone();
-        let head_change = previous
-            .as_ref()
-            .filter(|old| {
-                open && head_moved && !old.head_sha.is_empty() && !update.head_sha.is_empty()
-            })
-            .map(|old| (old.head_sha.clone(), update.head_sha.clone()));
         let newly_merged_or_closed = terminal_transition(previous.as_ref(), &update.state);
         let previous_open = previous
             .as_ref()
@@ -192,9 +189,12 @@ impl TrackerStateEngine<'_> {
 
         let merge_sha = update.merge_sha.clone();
         let head_time = self.head_time(repo, pr_number, previous.as_ref(), &update);
+        let effects = self.pull_effects((repo, pr_number), previous.as_ref(), &update, retargeted);
         let pull = pull_record(repo, pr_number, previous, update, base_changed);
         let binding = opened_or_linked.then(|| pull.clone());
-        self.ctx.persist_observed_pull(pull, merge_sha).await?;
+        self.ctx
+            .persist_observed_pull(pull, merge_sha, effects)
+            .await?;
         self.remember_base_ref(repo, pr_number, base_ref.as_deref(), open);
         self.remember_head(repo, pr_number, head_time);
         if let Some(pull) = binding
@@ -209,51 +209,53 @@ impl TrackerStateEngine<'_> {
             head_moved.then_some(transition.head_sha.as_str()),
         )
         .await;
-
-        self.emit_pull_changes(
-            repo,
-            pr_number,
-            head_change,
-            base_ref.filter(|_| open && retargeted),
-        )
-        .await?;
         Ok(Ok(transition))
     }
 
-    async fn emit_pull_changes(
+    async fn known_base_ref(&self, repo: &str, pr: u64) -> ForemandResult<Option<String>> {
+        match self.base_ref(repo, pr) {
+            Some(name) => Ok(Some(name)),
+            None => Ok(self.ctx.core.store.pull_base_ref(repo, pr).await?),
+        }
+    }
+
+    fn pull_effects(
         &self,
-        repo: &str,
-        pr_number: u64,
-        head_change: Option<(String, String)>,
-        base_ref: Option<String>,
-    ) -> ForemandResult<()> {
-        let now = self.ctx.core.clock.now_unix();
-        if let Some((previous_head_sha, head_sha)) = head_change {
-            self.emit(
-                repo,
-                WatchEvent::PrHeadChanged {
-                    repo: repo.to_owned(),
-                    pr_number,
-                    previous_head_sha,
-                    head_sha,
-                    ts_unix: now,
-                },
-            )
-            .await?;
+        (repo, pr_number): (&str, u64),
+        previous: Option<&PullRecord>,
+        update: &PullUpdate,
+        retargeted: bool,
+    ) -> PullEffects {
+        let ts_unix = self.ctx.core.clock.now_unix();
+        let open = update.state.eq_ignore_ascii_case("open");
+        let head = previous
+            .filter(|old| {
+                open && !old.head_sha.is_empty()
+                    && !update.head_sha.is_empty()
+                    && !old.head_sha.eq_ignore_ascii_case(&update.head_sha)
+            })
+            .map(|old| WatchEvent::PrHeadChanged {
+                repo: repo.to_owned(),
+                pr_number,
+                previous_head_sha: old.head_sha.clone(),
+                head_sha: update.head_sha.clone(),
+                ts_unix,
+            });
+        let base_ref = update.base_ref.clone();
+        let base = base_ref
+            .clone()
+            .filter(|_| open && retargeted)
+            .map(|base_ref| WatchEvent::PrBaseChanged {
+                repo: repo.to_owned(),
+                pr_number,
+                base_ref,
+                ts_unix,
+            });
+        PullEffects {
+            events: head.into_iter().chain(base).collect(),
+            base_ref,
+            ..PullEffects::default()
         }
-        if let Some(base_ref) = base_ref {
-            self.emit(
-                repo,
-                WatchEvent::PrBaseChanged {
-                    repo: repo.to_owned(),
-                    pr_number,
-                    base_ref,
-                    ts_unix: now,
-                },
-            )
-            .await?;
-        }
-        Ok(())
     }
 
     async fn update_pr_files(
@@ -292,7 +294,7 @@ impl TrackerStateEngine<'_> {
     ) -> ForemandResult<ConflictOutcome> {
         let core = &self.ctx.core;
         let lock = core.pr_lock(name, check.pr_number);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let repo = core.store.get_repo(name).await?;
         if !repo.is_some_and(|repo| {
             self.targets_default_branch(&repo, check.pr_number)
@@ -314,30 +316,43 @@ impl TrackerStateEngine<'_> {
             && (pr.mergeable_local != MergeableLocal::Conflicting
                 || pr.conflicting_files.as_ref() != Some(&check.conflicting_files)
                 || pr.merge_base_sha != check.merge_base_sha);
-        core.update_pull_merge_status(name, check, pr.updated_at)
-            .await?;
-        if !became_conflicting {
-            return Ok(ConflictOutcome::Applied);
-        }
-        self.emit(
-            name,
-            WatchEvent::PrConflictDetected {
-                repo: name.to_owned(),
-                pr_number: check.pr_number,
-                base_sha: base_sha.to_owned(),
-                head_sha: check.head_sha.clone(),
-                ts_unix: now,
-            },
-        )
-        .await?;
-        Ok(ConflictOutcome::BecameConflicting(pr.closing_issues))
+        let effects = if became_conflicting {
+            PullEffects {
+                events: vec![WatchEvent::PrConflictDetected {
+                    repo: name.to_owned(),
+                    pr_number: check.pr_number,
+                    base_sha: base_sha.to_owned(),
+                    head_sha: check.head_sha.clone(),
+                    ts_unix: now,
+                }],
+                follow_ups: vec![PullFollowUp::WakeLanes(LaneResumeReason::Conflict)],
+                base_ref: None,
+            }
+        } else {
+            PullEffects::default()
+        };
+        let checked = PullRecord {
+            mergeable_local: check.mergeable,
+            conflicting_files: (check.mergeable == MergeableLocal::Conflicting)
+                .then(|| check.conflicting_files.clone()),
+            merge_base_sha: check.merge_base_sha.clone().or(pr.merge_base_sha),
+            ..pr
+        };
+        let owed = core.commit_pull(checked, effects).await?;
+        drop(guard);
+        self.settle_all(name, owed).await;
+        Ok(if became_conflicting {
+            ConflictOutcome::BecameConflicting
+        } else {
+            ConflictOutcome::Applied
+        })
     }
 }
 
 pub(in crate::ingress) enum ConflictOutcome {
     Stale,
     Applied,
-    BecameConflicting(Vec<u64>),
+    BecameConflicting,
 }
 
 fn terminal_transition(previous: Option<&PullRecord>, state: &str) -> bool {

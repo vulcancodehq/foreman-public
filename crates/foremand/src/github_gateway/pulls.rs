@@ -479,7 +479,7 @@ impl GitHubGateway<'_> {
             .into_pull(self.repo)
     }
 
-    async fn pull_id(&self, pr: u64) -> ForemandResult<String> {
+    pub(crate) async fn pull_id(&self, pr: u64) -> ForemandResult<String> {
         let data = self
             .repo_number_query(PULL_ID_QUERY, pr, NumberedItem::PullRequest)
             .await?;
@@ -506,26 +506,27 @@ impl GitHubGateway<'_> {
 
     async fn change_pull(
         &self,
-        pr: u64,
+        id: &str,
         mutation: &str,
         op: &str,
         mut variables: Value,
     ) -> ForemandResult<PullWrite> {
-        variables["pullRequestId"] = json!(self.pull_id(pr).await?);
+        variables["pullRequestId"] = json!(id);
         let pull = self
             .mutate_node(mutation, variables, op, "pullRequest")
             .await?;
         PullWrite::confirmed(op, &pull["updatedAt"], &pull["headRefOid"])
     }
 
+    /// Takes the ID from [`Self::pull_id`], so an error here always comes from the mutation.
     pub(crate) async fn enable_auto_merge(
         &self,
-        pr: u64,
+        id: &str,
         head: &str,
         method: MergeMethod,
     ) -> ForemandResult<PullWrite> {
         self.change_pull(
-            pr,
+            id,
             ENABLE_AUTO_MERGE,
             "enablePullRequestAutoMerge",
             json!({ "expectedHeadOid": head, "mergeMethod": method.as_str().to_ascii_uppercase() }),
@@ -535,7 +536,7 @@ impl GitHubGateway<'_> {
 
     pub(crate) async fn disable_auto_merge(&self, pr: u64) -> ForemandResult<PullWrite> {
         self.change_pull(
-            pr,
+            &self.pull_id(pr).await?,
             DISABLE_AUTO_MERGE,
             "disablePullRequestAutoMerge",
             json!({}),
@@ -543,14 +544,15 @@ impl GitHubGateway<'_> {
         .await
     }
 
+    /// Takes the ID from [`Self::pull_id`], so an error here always comes from the mutation.
     pub(crate) async fn merge_pull(
         &self,
-        pr: u64,
+        id: &str,
         expected_head_oid: &str,
         method: MergeMethod,
     ) -> ForemandResult<PullWrite> {
         self.change_pull(
-            pr,
+            id,
             MERGE_PULL_REQUEST,
             "mergePullRequest",
             json!({
@@ -563,7 +565,7 @@ impl GitHubGateway<'_> {
 
     pub(crate) async fn mark_pull_ready(&self, pr: u64) -> ForemandResult<PullWrite> {
         self.change_pull(
-            pr,
+            &self.pull_id(pr).await?,
             MARK_PR_READY,
             "markPullRequestReadyForReview",
             json!({}),

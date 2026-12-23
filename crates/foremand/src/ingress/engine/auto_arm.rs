@@ -18,6 +18,13 @@ use crate::measure::{declaration_identity, spec_digest};
 use crate::tracker_body::branch_issue;
 use crate::tracker_ops::{ArmingGates, ArmingMode, AutoMerge, apply_live_pull, change_auto_merge};
 
+pub(super) enum ArmOutcome {
+    /// The lane is parked, and that commit settled the arm owed for the pull request.
+    Parked,
+    NotNeeded,
+    Refused(ForemandError),
+}
+
 struct ApprovalPlan {
     lane: LaneRecord,
     method: MergeMethod,
@@ -33,20 +40,23 @@ impl TrackerStateEngine<'_> {
         pr: u64,
         head_sha: &str,
     ) {
-        if let Err(error) = self.auto_arm_and_park_for_pr(repo, pr, head_sha).await {
-            warn!(repo, pr, head_sha, %error, "post-approval arming failed");
+        match self.auto_arm_and_park_for_pr(repo, pr, head_sha).await {
+            Ok(ArmOutcome::Refused(error)) | Err(error) => {
+                warn!(repo, pr, head_sha, %error, "post-approval arming failed");
+            }
+            Ok(ArmOutcome::Parked | ArmOutcome::NotNeeded) => {}
         }
     }
 
-    async fn auto_arm_and_park_for_pr(
+    pub(super) async fn auto_arm_and_park_for_pr(
         &self,
         name: &str,
         pr: u64,
         expected_head: &str,
-    ) -> ForemandResult<()> {
+    ) -> ForemandResult<ArmOutcome> {
         let core = &self.ctx.core;
         if core.tracker_write().is_none() {
-            return Ok(());
+            return Ok(ArmOutcome::NotNeeded);
         }
         let github = GitHubGateway::for_repo(core, name)?;
         let lock = core.pr_lock(name, pr);
@@ -59,29 +69,40 @@ impl TrackerStateEngine<'_> {
             request,
         }) = Box::pin(self.approval_plan(&github, name, pr, expected_head)).await?
         else {
-            return Ok(());
+            return Ok(ArmOutcome::NotNeeded);
         };
         let base_ref_name = request.base_ref_name.clone();
         let decision = self.ctx.merge_planner.evaluate(request).await?;
         if !decision.authorizes(name, pr, expected_head) {
             info!(repo = name, pr, reasons = ?decision.reasons, "merge plan did not authorize post-approval arming");
-            return Ok(());
+            return Ok(ArmOutcome::NotNeeded);
         }
-        let stop = self
+        let mut armed = None;
+        let parked = self
             .ctx
             .lifecycle
             .park_lane_armed_auto(&lane, pr, async || {
-                arm_or_confirm(core, &mut pull, read_at, &base_ref_name, method).await
+                let result =
+                    arm_or_confirm(core, &mut pull, read_at, &base_ref_name, method).await?;
+                armed = Some(result.is_ok());
+                result
             })
-            .await?;
+            .await;
         drop(guard);
+        let stop = match parked {
+            Err(refusal) if armed == Some(false) => return Ok(ArmOutcome::Refused(refusal)),
+            parked => parked?,
+        };
         if let Some(process) = stop {
             self.ctx
                 .lifecycle
                 .stop_auto_parked_generation(&lane, process)
                 .await;
         }
-        Ok(())
+        Ok(match armed {
+            Some(_) => ArmOutcome::Parked,
+            None => ArmOutcome::NotNeeded,
+        })
     }
 
     async fn approval_plan(
@@ -267,24 +288,32 @@ fn merge_plan_issue(number: u64, issue: Option<&IssueRecord>) -> Option<MergePla
     })
 }
 
+/// Returns GitHub's refusal as the inner error. It is final even if the pull request cannot be read
+/// again afterwards.
 async fn arm_or_confirm(
     core: &DaemonCore,
     pull: &mut PullRecord,
     read_at: i64,
     base_ref_name: &str,
     method: MergeMethod,
-) -> ForemandResult<()> {
-    let refused = if pull.auto_merge {
+) -> ForemandResult<Result<(), ForemandError>> {
+    let failed = if pull.auto_merge {
         None
     } else {
         match change_auto_merge(core, pull, read_at, AutoMerge::Enable(method)).await? {
-            Ok(_) => return Ok(()),
-            Err(error) => Some(error),
+            Ok(_) => return Ok(Ok(())),
+            Err(failure) => Some(failure.into_refusal()),
         }
     };
-    let live = GitHubGateway::for_repo(core, &pull.repo)?
-        .live_pull(pull.number)
-        .await?;
+    let not_armed = |error| match failed {
+        Some(refusal) => refusal.map(Err),
+        None => Err(error),
+    };
+    let github = GitHubGateway::for_repo(core, &pull.repo)?;
+    let live = match github.live_pull(pull.number).await {
+        Ok(live) => live,
+        Err(error) => return not_armed(error),
+    };
     if !is_current_open_pull(&live, &pull.head_sha)
         || !live.auto_merge
         || live.draft
@@ -304,14 +333,14 @@ async fn arm_or_confirm(
             .as_deref()
             .is_some_and(|branch| branch != base_ref_name)
     {
-        return Err(refused.unwrap_or_else(|| {
-            ForemandError::Plan("auto-merge is no longer armed on the evaluated PR revision".into())
-        }));
+        return not_armed(ForemandError::Plan(
+            "auto-merge is no longer armed on the evaluated PR revision".into(),
+        ));
     }
     apply_live_pull(pull, &live);
     core.store.upsert_pull(pull.clone()).await?;
     core.confirm_head(pull, &live.head_sha, live.updated_at);
-    Ok(())
+    Ok(Ok(()))
 }
 
 #[cfg(test)]

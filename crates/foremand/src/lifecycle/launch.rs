@@ -17,8 +17,10 @@ use foreman_runtime::{
     SessionProcess, SessionRequest, SessionRole, SpawnSpec, SpawnedLane, StopAction,
 };
 use foreman_store::lanes::{LaneReservation, RoutePersistUpdate, SpawnedLaneActivation};
+use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
-    LaneRecord, LaneTransition, NoticeRecord, PortLeaseRecord, RepoRecord, format_rfc3339_utc,
+    EventPruneStats, LaneRecord, LaneTransition, NewEvent, NoticeRecord, PortLeaseRecord,
+    RepoRecord, StoreResult, format_rfc3339_utc,
 };
 use secrecy::ExposeSecret;
 use tokio::task::JoinSet;
@@ -82,6 +84,7 @@ pub(super) enum LaneActivation {
         reason: LaneResumeReason,
         route_update: Option<RoutePersistUpdate>,
         attempt_spent: bool,
+        settled: Option<OwedFollowUp>,
     },
 }
 
@@ -90,7 +93,12 @@ impl LaneActivation {
         self,
         target: &WatchTarget,
         now: i64,
-    ) -> (WatchEvent, Option<RoutePersistUpdate>, bool) {
+    ) -> (
+        WatchEvent,
+        Option<RoutePersistUpdate>,
+        bool,
+        Option<OwedFollowUp>,
+    ) {
         let (repo, issue, attempt_id) = (target.repo.clone(), target.issue, target.attempt_id);
         match self {
             Self::Launch { started_at } => (
@@ -103,11 +111,13 @@ impl LaneActivation {
                 },
                 None,
                 false,
+                None,
             ),
             Self::Resume {
                 reason,
                 route_update,
                 attempt_spent,
+                settled,
             } => (
                 WatchEvent::LaneResumed {
                     repo,
@@ -118,6 +128,7 @@ impl LaneActivation {
                 },
                 route_update,
                 attempt_spent,
+                settled,
             ),
         }
     }
@@ -1054,6 +1065,28 @@ impl LaneLifecycle {
         Ok(())
     }
 
+    async fn commit_activation(
+        &self,
+        activation: SpawnedLaneActivation,
+        settled: Option<OwedFollowUp>,
+        event: NewEvent,
+        now: i64,
+    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+        let store = &self.core.store;
+        match settled {
+            Some(settled) => {
+                store
+                    .activate_spawned_lane_settling_lanes(activation, settled, event, now)
+                    .await
+            }
+            None => {
+                store
+                    .activate_spawned_lane_with_event(activation, event, now)
+                    .await
+            }
+        }
+    }
+
     async fn spawn_persist_and_attach(
         self: &Arc<Self>,
         prepared: SpawnPreparation<'_>,
@@ -1094,16 +1127,14 @@ impl LaneLifecycle {
             }
         };
         let now = self.core.clock.now_unix();
-        let (event, route_update, attempt_spent) = activation.event(&target, now);
+        let (event, route_update, attempt_spent, settled) = activation.event(&target, now);
         let pid = spawned.identity.pid;
         let port_base = spawned.port_lease.base_port();
         let activation = activation_record(&spawned, key, cap_id.clone(), route_update, now);
         let record = match self
             .core
             .commit_event(event, |row, now| {
-                self.core
-                    .store
-                    .activate_spawned_lane_with_event(activation, row, now)
+                self.commit_activation(activation, settled, row, now)
             })
             .await
         {

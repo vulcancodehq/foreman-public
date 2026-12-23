@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{StoreError, StoreResult, sql_to_u16, sql_to_u32, u64_to_sql};
 use crate::events::{EventPruneStats, NewEvent};
 use crate::scheduler::parse_rfc3339_to_unix;
+use crate::sidecar::{OwedFollowUp, settle_arm_on, settle_lanes_on};
 use crate::sql::{RowExt as _, opt_u64_to_sql, query_opt, query_vec};
 use crate::store::Store;
 
@@ -622,6 +623,28 @@ impl Store {
         .await
     }
 
+    /// Like [`Self::transition_lane_with_event`], for parking a lane once its pull request is armed.
+    /// Settles the arm owed for the pull request that `event` names, so repeating it cannot park a
+    /// lane that was resumed since.
+    pub async fn park_lane_settling_arm(
+        &self,
+        attempt_id: &str,
+        transition: LaneTransition,
+        event: NewEvent,
+        now: i64,
+    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+        let armed = event.pr.map(|pr| (event.repo.clone(), pr));
+        let park =
+            Self::apply_transition(attempt_id.to_owned(), transition, Some(event.created_at));
+        self.write_tx_with_event(event, now, move |tx| {
+            if let Some((repo, pr)) = armed {
+                settle_arm_on(tx, &repo, pr, now)?;
+            }
+            park(tx)
+        })
+        .await
+    }
+
     pub(crate) fn apply_transition(
         attempt_id: String,
         transition: LaneTransition,
@@ -789,6 +812,23 @@ impl Store {
     ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
         self.write_tx_with_event(event, now, Self::apply_activation(activation))
             .await
+    }
+
+    /// Like [`Self::activate_spawned_lane_with_event`], and commits the lanes that `settled` lists
+    /// with it, so repeating an interrupted wake cannot resume the lane again.
+    pub async fn activate_spawned_lane_settling_lanes(
+        &self,
+        activation: SpawnedLaneActivation,
+        settled: OwedFollowUp,
+        event: NewEvent,
+        now: i64,
+    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+        self.write_tx_with_event(event, now, move |tx| {
+            let lane = Self::apply_activation(activation)(tx)?;
+            settle_lanes_on(tx, &lane.repo, settled, now)?;
+            Ok(lane)
+        })
+        .await
     }
 
     fn apply_activation(

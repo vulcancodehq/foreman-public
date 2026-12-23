@@ -1,14 +1,16 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use foreman_git::{
-    ConflictCheck, RepoSlug, validate_commit_sha, validate_git_ref, validate_remote_url,
-};
-use foreman_protocol::{IssueRelationKind, MergeableLocal};
-use foreman_store::{IssueRelation, PullMergeStatusUpdate, RepoRecord, RepoRegistration};
+use foreman_git::{RepoSlug, validate_commit_sha, validate_git_ref, validate_remote_url};
+use foreman_protocol::IssueRelationKind;
+use foreman_store::sidecar::OwedFollowUp;
+use foreman_store::tracker::PullEffects;
+use foreman_store::{IssueRelation, PullRecord, RepoRecord, RepoRegistration};
+use tokio::sync::Mutex as TokioMutex;
 
-use super::{DaemonCore, RegisterRepoInput};
+use super::{DaemonCore, PersistedWatchEvent, RegisterRepoInput, canonical_repo_key};
 use crate::error::{ForemandError, ForemandResult};
 
 impl DaemonCore {
@@ -80,31 +82,34 @@ impl DaemonCore {
         Ok(())
     }
 
-    /// Atomically updates `pulls.mergeable_local`, `conflicting_files_json`, and `merge_base_sha`.
-    pub async fn update_pull_merge_status(
+    /// Commits a pull request change with its effects, then broadcasts its events and returns the
+    /// follow-ups it owes. The caller holds [`Self::pr_lock`].
+    pub(crate) async fn commit_pull(
         &self,
-        repo: &str,
-        check: &ConflictCheck,
-        updated_at: i64,
-    ) -> ForemandResult<bool> {
-        let key = RepoSlug::parse(repo)?.canonical().as_str().to_owned();
-        if i64::try_from(check.pr_number).is_err() {
-            return Err(ForemandError::InvalidParams(
-                "PR number out of range".into(),
-            ));
-        }
-        Ok(self
+        pull: PullRecord,
+        effects: PullEffects,
+    ) -> ForemandResult<Vec<OwedFollowUp>> {
+        let repo = canonical_repo_key(&pull.repo);
+        let _guard = self.event_publish_lock.lock().await;
+        let committed = self
             .store
-            .update_pull_merge_status(PullMergeStatusUpdate {
-                repo: &key,
-                pr: check.pr_number,
-                mergeable: check.mergeable,
-                conflicting_files: (check.mergeable == MergeableLocal::Conflicting)
-                    .then(|| check.conflicting_files.clone()),
-                merge_base_sha: check.merge_base_sha.clone(),
-                updated_at,
-            })
-            .await?)
+            .upsert_pull_with_effects(pull, effects, self.clock.now_unix())
+            .await?;
+        for (seq, event) in committed.events {
+            let _ = self.event_tx.send(PersistedWatchEvent {
+                seq,
+                repo: repo.clone(),
+                event,
+            });
+        }
+        Ok(committed.follow_ups)
+    }
+
+    /// Serializes a pull request's follow-ups. They take [`Self::pr_lock`] themselves, so this is
+    /// a separate lock and must be taken first.
+    pub(crate) fn follow_up_lock(&self, repo: &str, pr: u64) -> Arc<TokioMutex<()>> {
+        let key = format!("follow-ups:{}", canonical_repo_key(repo));
+        self.pr_locks.get((key, pr))
     }
 
     /// Atomically updates `repos.config_yaml` and `repos.config_sha` without clobbering sync cursors.

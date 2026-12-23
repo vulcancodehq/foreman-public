@@ -104,7 +104,11 @@ impl CatchupCoordinator {
                 let syncer = Arc::clone(syncer);
                 let ctx = Arc::clone(ctx);
                 let name = repo.clone();
-                let task = fetch.spawn(async move { syncer.sync_repo(&ctx, &name).await });
+                let task = fetch.spawn(async move {
+                    let report = syncer.sync_repo(&ctx, &name).await;
+                    ctx.settle_follow_ups(std::slice::from_ref(&name)).await;
+                    report
+                });
                 syncing.insert(task.id(), repo);
             }
             let Some(joined) = until_shutdown(stop, fetch.join_next_with_id())
@@ -185,9 +189,19 @@ impl CatchupCoordinator {
                 repo.clone()
             })
             .collect();
-        let report = syncer.sync_repos(ctx, &due_repos).await;
+        Ok(self.sync_due(syncer, ctx, &due_repos).await)
+    }
+
+    async fn sync_due(
+        &self,
+        syncer: &DeltaSyncer,
+        ctx: &SyncContext,
+        repos: &[String],
+    ) -> SyncSweepReport {
+        let report = syncer.sync_repos(ctx, repos).await;
+        ctx.settle_follow_ups(repos).await;
         self.record_successes(&report.succeeded).await;
-        Ok(report)
+        report
     }
 }
 

@@ -12,6 +12,7 @@ use foreman_contract::planner::{Plan, RefinementPlan};
 use foreman_contract::pr_attention::is_gate_label;
 use foreman_contract::snapshot::{MainCommit, Snapshot};
 use foreman_protocol::WatchEvent;
+use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
@@ -207,9 +208,10 @@ impl SyncContext {
         &self,
         pull: PullRecord,
         merge_sha: Option<String>,
+        effects: PullEffects,
     ) -> ForemandResult<()> {
         let Some(sha) = merge_sha else {
-            return Ok(self.core.store.upsert_pull(pull).await?);
+            return self.core.commit_pull(pull, effects).await.map(drop);
         };
         let repo = pull.repo.clone();
         let pr = pull.number;
@@ -227,11 +229,11 @@ impl SyncContext {
             }
             Entry::Occupied(_) => false,
         };
-        let result = self.core.store.upsert_pull(pull).await;
+        let result = self.core.commit_pull(pull, effects).await;
         if inserted && result.is_err() {
             self.clear_saved_merges(&repo, &[(pr, sha)].into());
         }
-        Ok(result?)
+        result.map(drop)
     }
 
     async fn load_watch_rows(

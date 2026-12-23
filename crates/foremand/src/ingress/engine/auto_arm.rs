@@ -4,6 +4,7 @@ use foreman_contract::body::{
 use foreman_contract::config::{MergeMethod, parse_config};
 use foreman_contract::evidence::EvidenceRepeat;
 use foreman_protocol::{LaneState, MergeableLocal};
+use foreman_runtime::BoxFuture;
 use foreman_store::{IssueRecord, LaneRecord, PullRecord};
 use tracing::{debug, info, warn};
 
@@ -12,11 +13,13 @@ use super::verification::verification_blocks_parking;
 use crate::core::{DaemonCore, LoadedRepoState};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{DisarmState, GitHubGateway, LivePull};
-use crate::ingress::visual_qa::acceptance_arming_blocked;
+use crate::ingress::visual_qa::{Acceptance, ArmingAuthority, arming_authority};
 use crate::ingress::{MergePlanIssue, MergePlanRequest, is_zero_sha, sync_sha};
 use crate::measure::{declaration_identity, spec_digest};
 use crate::tracker_body::branch_issue;
-use crate::tracker_ops::{ArmingGates, ArmingMode, AutoMerge, apply_live_pull, change_auto_merge};
+use crate::tracker_ops::{
+    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, apply_live_pull, change_auto_merge_while,
+};
 
 pub(super) enum ArmOutcome {
     /// The lane is parked, and that commit settled the arm owed for the pull request.
@@ -31,6 +34,7 @@ struct ApprovalPlan {
     pull: PullRecord,
     read_at: i64,
     request: MergePlanRequest,
+    acceptance: Option<Acceptance>,
 }
 
 impl TrackerStateEngine<'_> {
@@ -67,6 +71,7 @@ impl TrackerStateEngine<'_> {
             mut pull,
             read_at,
             request,
+            acceptance,
         }) = Box::pin(self.approval_plan(&github, name, pr, expected_head)).await?
         else {
             return Ok(ArmOutcome::NotNeeded);
@@ -82,8 +87,13 @@ impl TrackerStateEngine<'_> {
             .ctx
             .lifecycle
             .park_lane_armed_auto(&lane, pr, async || {
-                let result =
-                    arm_or_confirm(core, &mut pull, read_at, &base_ref_name, method).await?;
+                let arming = Arming {
+                    read_at,
+                    base_ref_name: &base_ref_name,
+                    method,
+                    acceptance: acceptance.as_ref(),
+                };
+                let result = arm_or_confirm(core, &mut pull, arming).await?;
                 armed = Some(result.is_ok());
                 result
             })
@@ -175,15 +185,18 @@ impl TrackerStateEngine<'_> {
             issues,
             evidence_repeat: EvidenceRepeat::from_config(&cfg),
         };
-        if acceptance_arming_blocked(self.ctx, github, &request, &cfg).await? {
-            return Ok(None);
-        }
+        let acceptance = match arming_authority(self.ctx, github, &request, &cfg).await? {
+            ArmingAuthority::NotNeeded => None,
+            ArmingAuthority::Missing => return Ok(None),
+            ArmingAuthority::Covers(acceptance) => Some(acceptance),
+        };
         Ok(Some(ApprovalPlan {
             lane: plan.lane.clone(),
             method: plan.method,
             pull,
             read_at: live.updated_at,
             request,
+            acceptance,
         }))
     }
 }
@@ -288,19 +301,47 @@ fn merge_plan_issue(number: u64, issue: Option<&IssueRecord>) -> Option<MergePla
     })
 }
 
-/// Returns GitHub's refusal as the inner error. It is final even if the pull request cannot be read
-/// again afterwards.
+async fn still_covered(
+    core: &DaemonCore,
+    repo: &str,
+    acceptance: Option<&Acceptance>,
+) -> Result<(), AutoMergeFailure> {
+    let Some(acceptance) = acceptance else {
+        return Ok(());
+    };
+    match acceptance.delegation(core, repo).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(reason)) => Err(AutoMergeFailure::Refused(ForemandError::Forbidden(reason))),
+        Err(error) => Err(AutoMergeFailure::Undecided(error)),
+    }
+}
+
+struct Arming<'a> {
+    read_at: i64,
+    base_ref_name: &'a str,
+    method: MergeMethod,
+    acceptance: Option<&'a Acceptance>,
+}
+
+/// Returns a refusal by GitHub, or because authority was lost, as the inner error. It is final even
+/// if the pull request cannot be read again afterwards.
 async fn arm_or_confirm(
     core: &DaemonCore,
     pull: &mut PullRecord,
-    read_at: i64,
-    base_ref_name: &str,
-    method: MergeMethod,
+    Arming {
+        read_at,
+        base_ref_name,
+        method,
+        acceptance,
+    }: Arming<'_>,
 ) -> ForemandResult<Result<(), ForemandError>> {
     let failed = if pull.auto_merge {
         None
     } else {
-        match change_auto_merge(core, pull, read_at, AutoMerge::Enable(method)).await? {
+        let repo = &pull.repo.clone();
+        let covered = || -> BoxFuture<'_, _> { Box::pin(still_covered(core, repo, acceptance)) };
+        let change = AutoMerge::Enable(method);
+        match change_auto_merge_while(core, pull, read_at, change, covered).await? {
             Ok(_) => return Ok(Ok(())),
             Err(failure) => Some(failure.into_refusal()),
         }

@@ -23,7 +23,7 @@ const MAX_ACCEPTANCE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_DESIGN_TEXT_BYTES: usize = 8 * MAX_ACCEPTANCE_JSON_BYTES;
 
 pub(super) enum Outcome {
-    Delegated(Value),
+    Delegated(Acceptance),
     Withheld(String),
 }
 
@@ -33,6 +33,29 @@ pub(super) struct Validation<'a> {
     pub(super) files: &'a [ChangedFile],
 }
 
+/// The authority that accepting a pull request's changed inputs takes.
+pub(in crate::ingress) struct Acceptance {
+    action: AuthorityAction,
+    subject: u64,
+}
+
+impl Acceptance {
+    /// Returns the grant that covers this at the moment of the call, or why none does.
+    pub(in crate::ingress) async fn delegation(
+        &self,
+        core: &DaemonCore,
+        repo: &str,
+    ) -> ForemandResult<Result<Value, String>> {
+        let Self { action, subject } = *self;
+        let check = eval_authority(core, repo, action, Some(subject), None).await?;
+        Ok(check
+            .grant_id
+            .filter(|_| check.decision == AuthorityDecisionKind::Allow)
+            .map(|grant| json!({"grant": grant, "revision": check.policy_revision, "decision_id": check.decision_id}))
+            .ok_or_else(|| format!("{action} authority does not cover issue #{subject}")))
+    }
+}
+
 pub(super) async fn evaluate(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
@@ -40,58 +63,14 @@ pub(super) async fn evaluate(
     validation: Validation<'_>,
     previous: Option<&Value>,
 ) -> ForemandResult<Outcome> {
-    let matches = visual_acceptance_matcher(validation.policy);
-    if let Some(path) = validation
-        .files
-        .iter()
-        .flat_map(ChangedFile::paths)
-        .find(|path| !is_clean_relative_path(path) || !matches(path))
-    {
-        return Ok(Outcome::Withheld(format!(
-            "{path}: outside visual acceptance inputs"
-        )));
-    }
-    if !same_head_repository(github, revision.pr).await? {
-        return Ok(Outcome::Withheld("unverified head repository".into()));
-    }
-    let live = github.live_pull(revision.pr).await?;
-    if live.state != "open"
-        || !live.head_sha.eq_ignore_ascii_case(revision.head)
-        || live.base_sha.as_deref() != Some(revision.base)
-        || live.base_ref_name.as_deref() != Some(revision.base_ref)
-    {
-        return Ok(Outcome::Withheld("pull request revision changed".into()));
-    }
-    let Some(subject) = resolve_subject(core, github.repo(), revision.pr, &live).await? else {
-        return Ok(Outcome::Withheld(
-            "no unambiguous issue for delegated acceptance".into(),
-        ));
-    };
-    let issue = match github.live_issue(subject).await {
-        Err(ForemandError::NotFound { .. }) => {
-            return Ok(Outcome::Withheld(format!("issue #{subject}: not found")));
-        }
-        result => result?,
-    };
-    if issue.body.trim().is_empty() {
-        return Ok(Outcome::Withheld(format!(
-            "issue #{subject}: body unavailable"
-        )));
-    }
-    let (action, subject) = match authority_subject(&issue, subject, &validation) {
-        Ok(subject) => subject,
+    let acceptance = match find_acceptance(core, github, revision, &validation).await? {
+        Ok(acceptance) => acceptance,
         Err(reason) => return Ok(Outcome::Withheld(reason)),
     };
-    let check = eval_authority(core, github.repo(), action, Some(subject), None).await?;
-    let Some(grant) = check
-        .grant_id
-        .filter(|_| check.decision == AuthorityDecisionKind::Allow)
-    else {
-        return Ok(Outcome::Withheld(format!(
-            "{action} authority does not cover issue #{subject}"
-        )));
+    let delegation = match acceptance.delegation(core, github.repo()).await? {
+        Ok(delegation) => delegation,
+        Err(reason) => return Ok(Outcome::Withheld(reason)),
     };
-    let delegation = json!({"grant": grant, "revision": check.policy_revision, "decision_id": check.decision_id});
     if previous.and_then(|payload| payload.get("delegation")) != Some(&delegation) {
         match validation_defect(github, revision, validation).await {
             Ok(Some(defect)) | Err(ForemandError::Plan(defect)) => {
@@ -102,16 +81,61 @@ pub(super) async fn evaluate(
             }
         }
     }
-    Ok(Outcome::Delegated(delegation))
+    Ok(Outcome::Delegated(acceptance))
 }
 
-fn authority_subject(
+/// Reads from GitHub which authority the changed inputs need, or why none can cover them.
+pub(super) async fn find_acceptance(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    validation: &Validation<'_>,
+) -> ForemandResult<Result<Acceptance, String>> {
+    let matches = visual_acceptance_matcher(validation.policy);
+    if let Some(path) = validation
+        .files
+        .iter()
+        .flat_map(ChangedFile::paths)
+        .find(|path| !is_clean_relative_path(path) || !matches(path))
+    {
+        return Ok(Err(format!("{path}: outside visual acceptance inputs")));
+    }
+    if !same_head_repository(github, revision.pr).await? {
+        return Ok(Err("unverified head repository".into()));
+    }
+    let live = github.live_pull(revision.pr).await?;
+    if live.state != "open"
+        || !live.head_sha.eq_ignore_ascii_case(revision.head)
+        || live.base_sha.as_deref() != Some(revision.base)
+        || live.base_ref_name.as_deref() != Some(revision.base_ref)
+    {
+        return Ok(Err("pull request revision changed".into()));
+    }
+    let Some(subject) = resolve_subject(core, github.repo(), revision.pr, &live).await? else {
+        return Ok(Err("no unambiguous issue for delegated acceptance".into()));
+    };
+    let issue = match github.live_issue(subject).await {
+        Err(ForemandError::NotFound { .. }) => {
+            return Ok(Err(format!("issue #{subject}: not found")));
+        }
+        result => result?,
+    };
+    if issue.body.trim().is_empty() {
+        return Ok(Err(format!("issue #{subject}: body unavailable")));
+    }
+    Ok(required_acceptance(&issue, subject, validation))
+}
+
+fn required_acceptance(
     issue: &LiveIssue,
     subject: u64,
     validation: &Validation<'_>,
-) -> Result<(AuthorityAction, u64), String> {
+) -> Result<Acceptance, String> {
     let Some(product) = design_for(&issue.body) else {
-        return Ok((AuthorityAction::AcceptanceChange, subject));
+        return Ok(Acceptance {
+            action: AuthorityAction::AcceptanceChange,
+            subject,
+        });
     };
     let block = trusted_design_block(&issue.body, issue.issue_type.as_deref(), &issue.labels)
         .filter(|_| issue.state.eq_ignore_ascii_case("open"))
@@ -121,7 +145,10 @@ fn authority_subject(
             "{path}: outside the scope of design approval for issue #{product}"
         ));
     }
-    Ok((AuthorityAction::DesignApproval, product))
+    Ok(Acceptance {
+        action: AuthorityAction::DesignApproval,
+        subject: product,
+    })
 }
 
 fn outside_design_scope<'a>(

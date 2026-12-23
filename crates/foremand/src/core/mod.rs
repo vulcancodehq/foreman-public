@@ -44,6 +44,8 @@ use auth::LaneAuth;
 use base_comparisons::BaseComparisonCache;
 use wakes::{Raised, Schedule, Wake, WakeCause, WakeKey};
 
+const LAUNCH_ROLLBACK_NOTICE: &str = "notice-launch-";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedWatchEvent {
     pub seq: i64,
@@ -421,9 +423,20 @@ impl DaemonCore {
             matches!(event, WatchEvent::LaneParkedArmed { .. }).then(|| self.revocation_wake());
         let _guard = self.event_publish_lock.lock().await;
         let (value, seq, _) = commit(new_ev, self.clock.now_unix()).await?;
+        if changes_lanes(&event) {
+            self.wake_watch(&repo, WakeCause::LaneChanged);
+        }
         let persisted = PersistedWatchEvent { seq, repo, event };
         let _ = self.event_tx.send(persisted.clone());
         Ok((value, persisted))
+    }
+
+    /// Projects the repository again now. The change must already be stored.
+    pub(crate) fn wake_watch(&self, repo: &str, cause: WakeCause) {
+        let repo = canonical_repo_key(repo);
+        let at = self.clock.now_unix();
+        self.wakes
+            .raise(&WakeKey::Watch { repo }, Wake { at, cause });
     }
 
     pub(crate) async fn commit_watch_state<S, F>(
@@ -522,6 +535,20 @@ impl DaemonCore {
     pub async fn shutdown(&self) -> ForemandResult<()> {
         self.store.shutdown().await?;
         Ok(())
+    }
+}
+
+/// The projection's own events are not listed: they would make it run again.
+fn changes_lanes(event: &WatchEvent) -> bool {
+    match event {
+        WatchEvent::LaneStarted { .. }
+        | WatchEvent::LaneParkedArmed { .. }
+        | WatchEvent::LaneResumed { .. }
+        | WatchEvent::LaneExited { .. } => true,
+        WatchEvent::NoticeEmitted { notice_id, .. } => {
+            notice_id.starts_with(LAUNCH_ROLLBACK_NOTICE)
+        }
+        _ => false,
     }
 }
 

@@ -10,20 +10,20 @@ use foreman_contract::sha256::sha256_hex;
 use foreman_git::RepoSlug;
 use foreman_github::{GitHubError, Priority, RateLimitBucket, RateLimitReason};
 use foreman_protocol::{
-    AuthorityAction, AuthorityGrantParams, ERR_CONCURRENCY_LIMIT, ERR_SHUTTING_DOWN, LaneState,
+    AuthorityAction, AuthorityRevokeParams, ERR_CONCURRENCY_LIMIT, ERR_SHUTTING_DOWN, LaneState,
     PressureLevel, RpcError,
 };
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::LaneRecord;
 use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
-use foreman_test_support::{AtomicClock, MockUnixRpcServer, TestGitRepo};
-use foremand::admin::handle_authority_grant;
+use foreman_test_support::{AtomicClock, MockUnixRpcServer, TestGitRepo, rpc_ok};
+use foremand::admin::{handle_authority_grant, handle_authority_revoke};
 use foremand::test_support::{
     MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
 };
 use foremand::{
-    DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandResult,
-    HydratedRelations, InMemoryBrokerClient, MergePlanDecision, MergePlanEvaluator,
+    DaemonCore, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon,
+    ForemandResult, HydratedRelations, InMemoryBrokerClient, MergePlanDecision, MergePlanEvaluator,
     MergePlanRequest, SidecarEndpoints, TrackerDeltaClient,
 };
 use serde_json::{Value, json};
@@ -42,6 +42,10 @@ const REVIEWER_APP: u64 = 2001;
 const QA_APP: u64 = 3001;
 const HANG_GUARD: Duration = Duration::from_secs(10);
 const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [Pair review, Visual QA]\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n  generated_acceptance:\n    - path: generated.json\n      recipes: [recipes/screen#header]\n";
+const CLASSIFICATION: &str = "Visual QA classification";
+const DELEGATION: &str = "\"delegation\"";
+const ENABLE_AUTO_MERGE: &str = "enablePullRequestAutoMerge";
+const GRANT_EXPIRES: i64 = NOW + 86_400;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
 
 struct ScheduledWakes(mpsc::UnboundedSender<i64>);
@@ -144,7 +148,10 @@ impl TrackerDeltaClient for ChangedFiles {
     }
 }
 
-struct ApproveMergePlan;
+type DuringPlanning = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+#[derive(Clone, Default)]
+struct ApproveMergePlan(Arc<Mutex<Option<DuringPlanning>>>);
 
 impl MergePlanEvaluator for ApproveMergePlan {
     fn evaluate(
@@ -152,6 +159,10 @@ impl MergePlanEvaluator for ApproveMergePlan {
         request: MergePlanRequest,
     ) -> BoxFuture<'_, ForemandResult<MergePlanDecision>> {
         Box::pin(async move {
+            let meanwhile = self.0.lock().unwrap().take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile().await;
+            }
             Ok(MergePlanDecision {
                 repo: request.repo,
                 pr: request.pr,
@@ -184,6 +195,8 @@ struct Script {
     clock_step: Option<ClockStep>,
     gate_after_review: Option<&'static str>,
     qa_refuses: Option<RpcError>,
+    gate_calls_until_qa_stops: Option<usize>,
+    already_clean: bool,
     github_outage: Option<Outage>,
     broken_read: Option<BrokenRead>,
     assessments: VecDeque<&'static str>,
@@ -197,6 +210,8 @@ impl Script {
             clock_step: None,
             gate_after_review: None,
             qa_refuses: None,
+            gate_calls_until_qa_stops: None,
+            already_clean: false,
             github_outage: None,
             broken_read: None,
             assessments: VecDeque::new(),
@@ -208,6 +223,16 @@ impl Script {
         if let Some(step) = self.clock_step.take_if(|step| call.contains(step.during)) {
             self.clock.set(step.to);
         }
+    }
+
+    fn answer_gate_call(&mut self, op: &str) -> Result<(), RpcError> {
+        if let Some(left) = &mut self.gate_calls_until_qa_stops {
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| qa_restarting().unwrap())?;
+        }
+        self.step_clock(op);
+        Ok(())
     }
 
     fn broken_answer(&mut self, read: &str) -> Option<ForemandResult<Value>> {
@@ -234,6 +259,7 @@ struct Rig {
     github: Arc<MockTrackerClient>,
     clock: Arc<AtomicClock>,
     script: Arc<Mutex<Script>>,
+    planner: ApproveMergePlan,
     scheduled: mpsc::UnboundedReceiver<i64>,
     assessed: mpsc::UnboundedReceiver<Value>,
     changed_files: Vec<&'static str>,
@@ -274,6 +300,7 @@ fn with_changes<F: Future<Output = ()>>(
         "diag.ping" => Ok(json!({"status": "ok", "mirror_root": mirrors})),
         _ => Ok(json!([])),
     });
+    let planner = ApproveMergePlan::default();
     let builder = ForemandBuilder::new(config)
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_sidecar_endpoints(SidecarEndpoints {
@@ -290,7 +317,7 @@ fn with_changes<F: Future<Output = ()>>(
             script.clone(),
         )))
         .with_tracker_write(github.clone())
-        .with_merge_planner(Arc::new(ApproveMergePlan));
+        .with_merge_planner(Arc::new(planner.clone()));
     tracing::subscriber::with_default(ScheduledWakes(log), || {
         runtime.block_on(async {
             let daemon = builder.start().await.unwrap();
@@ -304,6 +331,7 @@ fn with_changes<F: Future<Output = ()>>(
                 github,
                 clock,
                 script,
+                planner,
                 scheduled,
                 assessed,
                 changed_files,
@@ -394,6 +422,16 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
         let read = match call {
             RecordedCall::RestGet(path) => path.clone(),
             RecordedCall::GraphqlQuery(query, vars) => format!("{query} {vars}"),
+            RecordedCall::GraphqlMutation { query, .. }
+                if script.already_clean && query.contains(ENABLE_AUTO_MERGE) =>
+            {
+                let errors = serde_json::from_value(json!([{
+                    "type": "UNPROCESSABLE", "message": "Pull request is in clean status",
+                    "path": [ENABLE_AUTO_MERGE],
+                }]));
+                let errors = errors.unwrap();
+                return Some(Err(GitHubError::GraphQl { errors }.into()));
+            }
             _ => return None,
         };
         if let Some(answer) = script.broken_answer(&read) {
@@ -453,9 +491,19 @@ fn serve_qa(
         }
         "qa.gate" => {
             let mut script = script.lock().unwrap();
-            script.step_clock(op);
+            script.answer_gate_call(op)?;
+            let withheld = {
+                let checks = &github.state().check_runs;
+                let mut newest_first = checks.iter().rev();
+                let latest = newest_first.find(|check| check["name"] == CLASSIFICATION);
+                latest.is_some_and(|check| {
+                    let text = check["output"]["text"].as_str().unwrap();
+                    text.contains(r#""classification":"unknown""#) && !text.contains(DELEGATION)
+                })
+            };
             let (conclusion, reason) = match script.gate_after_review {
                 Some(reason) => ("failure", reason),
+                None if withheld => ("action_required", "visual_classification_unknown"),
                 None => ("success", "delegated_acceptance_only"),
             };
             let head = params["head_sha"].as_str().unwrap();
@@ -464,6 +512,7 @@ fn serve_qa(
             Ok(json!({"gate_check_run_id": 9_000}))
         }
         "qa.revoke_non_ui_gate" => {
+            script.lock().unwrap().answer_gate_call(op)?;
             for check in &mut github.state().check_runs {
                 if check["app"]["id"] == QA_APP && check["head_sha"] == params["head_sha"] {
                     check["conclusion"] = json!("action_required");
@@ -791,13 +840,44 @@ fn a_retry_deadline_starts_nothing_for_a_closed_pull_or_another_head() {
 
 /// Lets `rig` delegate the acceptance of the pull request's first head, and returns its lane.
 async fn delegate_acceptance(rig: &Rig) -> String {
+    let action = AuthorityAction::AcceptanceChange;
+    let attempt = propose_acceptance(rig, action, LaneState::Running).await;
+    let grant = serde_json::from_value(acceptance_grant(action)).unwrap();
+    handle_authority_grant(rig.daemon.core(), grant)
+        .await
+        .unwrap();
+    attempt
+}
+
+fn acceptance_subject(action: AuthorityAction) -> u64 {
+    match action {
+        AuthorityAction::DesignApproval => PR,
+        _ => PR + 100,
+    }
+}
+
+fn acceptance_grant(action: AuthorityAction) -> Value {
+    json!({
+        "repo": REPO, "id": "acceptance", "allow": [action],
+        "expires": foreman_store::format_rfc3339_utc(GRANT_EXPIRES),
+        "subjects": [acceptance_subject(action)],
+    })
+}
+
+async fn propose_acceptance(rig: &Rig, action: AuthorityAction, lane: LaneState) -> String {
     let issue = PR + 100;
     let head = rig.heads[0].clone();
     let refreshed = foreman_store::format_rfc3339_utc(NOW);
     let mut item = make_issue(REPO, issue, "open");
     item.issue_type = Some("Task".into());
+    let design = if action == AuthorityAction::DesignApproval {
+        item.labels.push("spec: ready".into());
+        format!("design:\n  for: {PR}\n")
+    } else {
+        String::new()
+    };
     item.body = format!(
-        "## Goal\nShip\n\n## Done when\n- [ ] Passes\n\n## Out of scope\nNone\n\n## Choices made\nDirect\n\n## Foreman\n```yaml\nlane:\n  base: {}\n  refreshed_at: {refreshed}\n  touches: [src/a.rs]\n```\n",
+        "## Goal\nShip\n\n## Done when\n- [ ] Passes\n\n## Out of scope\nNone\n\n## Choices made\nDirect\n\n## Foreman\n```yaml\n{design}lane:\n  base: {}\n  refreshed_at: {refreshed}\n  touches: [src/a.rs]\n```\n",
         rig.base
     );
     let node = MockIssue::new(
@@ -816,33 +896,22 @@ async fn delegate_acceptance(rig: &Rig) -> String {
 
     let core = rig.daemon.core();
     core.store.upsert_issue(item).await.unwrap();
-    let grant = AuthorityGrantParams {
-        repo: REPO.into(),
-        id: "acceptance".into(),
-        allow: vec![AuthorityAction::AcceptanceChange],
-        expires: foreman_store::format_rfc3339_utc(NOW + 86_400),
-        actor: None,
-        subjects: vec![issue],
-        retry_allowance: None,
-        intake_org: None,
-        environment: None,
-        workload: None,
-        staging_reasons: vec![],
-        expect_revision: None,
-        dry_run: false,
-    };
-    handle_authority_grant(core, grant).await.unwrap();
-    let attempt = Uuid::new_v4().to_string();
-    let lane = LaneRecord {
-        state: LaneState::Running,
-        pr_number: Some(PR),
-        ..starting_lane(&attempt, REPO, issue, 1)
-    };
-    core.store.insert_lane(lane).await.unwrap();
+    let attempt = insert_lane(rig, 1, lane).await;
     let mut pull = make_pull(REPO, PR, &head, &rig.base);
     pull.branch = branch;
     pull.closing_issues = vec![issue];
     core.store.upsert_pull(pull).await.unwrap();
+    attempt
+}
+
+async fn insert_lane(rig: &Rig, number: u32, state: LaneState) -> String {
+    let attempt = Uuid::new_v4().to_string();
+    let lane = LaneRecord {
+        state,
+        pr_number: Some(PR),
+        ..starting_lane(&attempt, REPO, PR + 100, number)
+    };
+    rig.daemon.core().store.insert_lane(lane).await.unwrap();
     attempt
 }
 
@@ -1342,4 +1411,411 @@ fn the_search_for_a_merged_pull_stops_after_three_misses_until_a_merge_reopens_i
         assert_eq!(rig.assessment().await["head_sha"], commit);
         rig.daemon.shutdown().await.unwrap();
     });
+}
+
+const ACCEPTANCE_INPUTS: [&str; 2] = ["recipes/screen/checks.json", "generated.json"];
+const DESIGN_INPUTS: [&str; 1] = ["qa/designs/7-demo/header.json"];
+
+fn with_acceptance<F: Future<Output = ()>>(action: AuthorityAction, test: impl FnOnce(Rig) -> F) {
+    let changed = match action {
+        AuthorityAction::DesignApproval => DESIGN_INPUTS.to_vec(),
+        _ => ACCEPTANCE_INPUTS.to_vec(),
+    };
+    with_changes(changed, async |rig: Rig| {
+        {
+            let live = &mut rig.script.lock().unwrap().live;
+            let head = &rig.heads[0];
+            live.extend(ui_evidence(head));
+            let root = format!("{head}:");
+            live.insert(root.clone(), json!({"entries": []}));
+            add_file(live, &root, "generated.json", "{}");
+        }
+        test(rig).await;
+    });
+}
+
+impl Rig {
+    async fn run_founder_command_and_due_work(&self, op: &str, params: Value) {
+        rpc_ok(self.daemon.socket_path(), op, params).await;
+        self.daemon.trigger_watch_tick().await.unwrap();
+    }
+
+    fn gate_conclusion_and_delegation(&self) -> (Value, bool) {
+        let gate = self.checks("Visual QA").pop().unwrap();
+        let classification = self.checks(CLASSIFICATION).pop().unwrap();
+        let text = classification["output"]["text"].as_str().unwrap();
+        (gate["conclusion"].clone(), text.contains(DELEGATION))
+    }
+
+    async fn is_armed(&self) -> bool {
+        let store = &self.daemon.core().store;
+        store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge
+    }
+
+    fn mutations(&self, name: &str) -> usize {
+        let calls = self.github.calls();
+        let named = |call: &&RecordedCall| matches!(call, RecordedCall::GraphqlMutation { query, .. } if query.contains(name));
+        calls.iter().filter(named).count()
+    }
+
+    fn end_grant_after_answers_to(
+        &self,
+        lost: Lost,
+        ends: impl Fn(&RecordedCall) -> bool + Send + Sync + 'static,
+    ) {
+        let (core, clock) = (self.daemon.core().clone(), self.clock.clone());
+        self.github.delay_answers(move |call| {
+            let (core, clock) = (core.clone(), clock.clone());
+            ends(call).then(|| -> BoxFuture<'static, ()> {
+                Box::pin(async move { end_grant_without_a_wake(lost, &core, &clock).await })
+            })
+        });
+    }
+}
+
+#[test]
+fn each_authority_change_reruns_visual_qa_for_the_pulls_in_its_scope() {
+    use AuthorityAction::{AcceptanceChange, DesignApproval};
+
+    let revoke = json!({"repo": REPO, "id": "acceptance"});
+    let other_subject =
+        json!({"repo": REPO, "id": "acceptance", "expect_revision": 2, "subjects": [999]});
+    let role = |scope: &str| json!({"scope": scope, "role": "autonomous"});
+    let unscoped = |scope: &str| json!({"scope": scope});
+    let grant = "authority.grant";
+    let set = "authority.role.set";
+    let clear = "authority.role.clear";
+    for (action, (gives, given), (takes, taken)) in [
+        (
+            AcceptanceChange,
+            (grant, acceptance_grant(AcceptanceChange)),
+            ("authority.revoke", revoke.clone()),
+        ),
+        (
+            DesignApproval,
+            (grant, acceptance_grant(DesignApproval)),
+            ("authority.revoke", revoke),
+        ),
+        (
+            AcceptanceChange,
+            (grant, acceptance_grant(AcceptanceChange)),
+            ("authority.update", other_subject),
+        ),
+        (
+            AcceptanceChange,
+            (set, role("Acme/App")),
+            (clear, unscoped(REPO)),
+        ),
+        (
+            AcceptanceChange,
+            (set, role("ACME")),
+            (clear, unscoped("acme")),
+        ),
+    ] {
+        with_acceptance(action, async |rig: Rig| {
+            let case = format!("{action}: {gives} {given}, {takes} {taken}");
+            let attempt = propose_acceptance(&rig, action, LaneState::Running).await;
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, true);
+            let review = rig.github.state().check_runs[0].clone();
+            rig.deliver_review(review).await;
+            let refused = (json!("action_required"), false);
+            assert_eq!(rig.gate_conclusion_and_delegation(), refused, "{case}");
+
+            let mut preview = given.clone();
+            preview["dry_run"] = json!(true);
+            for (op, params) in [
+                (gives, preview),
+                (set, role("other")),
+                (clear, unscoped(REPO)),
+            ] {
+                rig.github.clear();
+                rig.run_founder_command_and_due_work(op, params).await;
+                assert_eq!(rig.github.calls().len(), 0, "{case}: {op}");
+            }
+            rig.run_founder_command_and_due_work(clear, unscoped("other"))
+                .await;
+            let revision = rig.daemon.core().store.authority_revision().await.unwrap();
+
+            rig.run_founder_command_and_due_work(gives, given).await;
+            assert_eq!(
+                rig.gate_conclusion_and_delegation(),
+                (json!("success"), true),
+                "{case}"
+            );
+            assert!(rig.is_armed().await, "{case}");
+            let store = &rig.daemon.core().store;
+            let lane = store.get_lane(&attempt).await.unwrap().unwrap();
+            assert_eq!(lane.state, LaneState::ParkedArmed, "{case}");
+
+            let mut taken = taken;
+            if taken["expect_revision"].is_number() {
+                taken["expect_revision"] = json!(revision + 1);
+            }
+            rig.run_founder_command_and_due_work(takes, taken).await;
+            assert_eq!(rig.gate_conclusion_and_delegation(), refused, "{case}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    Nothing,
+    Revoked,
+    Expired,
+}
+
+async fn end_grant_without_a_wake(lost: Lost, core: &DaemonCore, clock: &AtomicClock) {
+    match lost {
+        Lost::Nothing => {}
+        Lost::Revoked => {
+            let revoke = AuthorityRevokeParams {
+                repo: REPO.into(),
+                id: "acceptance".into(),
+                expect_revision: None,
+                dry_run: false,
+            };
+            handle_authority_revoke(core, revoke).await.unwrap();
+        }
+        Lost::Expired => clock.set(GRANT_EXPIRES),
+    }
+}
+
+fn writes_delegation(call: &RecordedCall) -> bool {
+    let RecordedCall::Rest {
+        body: Some(body), ..
+    } = call
+    else {
+        return false;
+    };
+    let text = body["output"]["text"].as_str();
+    text.is_some_and(|text| text.contains(DELEGATION))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Publishing {
+    ReadingEvidence,
+    WritingClassification,
+}
+
+#[test]
+fn authority_lost_before_the_gate_is_asked_leaves_no_delegated_pass() {
+    use AuthorityAction::{AcceptanceChange, DesignApproval};
+    use Lost::{Expired, Nothing, Revoked};
+    use Publishing::{ReadingEvidence, WritingClassification};
+
+    for (granted_first, step, cases) in [
+        (
+            true,
+            ReadingEvidence,
+            &[
+                (AcceptanceChange, Nothing),
+                (AcceptanceChange, Revoked),
+                (DesignApproval, Expired),
+            ][..],
+        ),
+        (
+            true,
+            WritingClassification,
+            &[(AcceptanceChange, Expired), (DesignApproval, Revoked)],
+        ),
+        (
+            false,
+            WritingClassification,
+            &[(AcceptanceChange, Revoked), (DesignApproval, Expired)],
+        ),
+    ] {
+        for &(action, lost) in cases {
+            with_acceptance(action, async |rig: Rig| {
+                let case = format!("{action} {lost:?} {step:?}, granted first: {granted_first}");
+                propose_acceptance(&rig, action, LaneState::Running).await;
+                let grant = async || {
+                    let grant = acceptance_grant(action);
+                    rig.run_founder_command_and_due_work("authority.grant", grant)
+                        .await;
+                };
+                if granted_first {
+                    grant().await;
+                }
+                let head = rig.heads[0].clone();
+                rig.publish_head(&head, true);
+                let review = rig.github.state().check_runs[0].clone();
+                if !granted_first {
+                    rig.deliver_review(review.clone()).await;
+                    let refused = (json!("action_required"), false);
+                    assert_eq!(rig.gate_conclusion_and_delegation(), refused, "{case}");
+                }
+                rig.end_grant_after_answers_to(lost, move |call| match (step, call) {
+                    (ReadingEvidence, RecordedCall::RestGet(path)) => path.contains("/git/blobs/"),
+                    (WritingClassification, call) => writes_delegation(call),
+                    _ => false,
+                });
+                if granted_first {
+                    rig.deliver_review(review).await;
+                } else {
+                    grant().await;
+                }
+
+                let kept = lost == Lost::Nothing;
+                let conclusion = if kept { "success" } else { "action_required" };
+                assert_eq!(
+                    (rig.gate_conclusion_and_delegation(), rig.is_armed().await),
+                    ((json!(conclusion), kept), kept),
+                    "{case}"
+                );
+                let gates = rig.checks("Visual QA");
+                let passed = gates.iter().any(|gate| gate["conclusion"] == "success");
+                assert_eq!(passed, kept, "{case}: {gates:?}");
+                rig.daemon.shutdown().await.unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn authority_lost_while_a_prior_pass_is_replaced_is_withdrawn_even_if_qa_stops() {
+    const REVOKE: &str = "qa.revoke_non_ui_gate";
+    let action = AuthorityAction::AcceptanceChange;
+    for (prior, expires_during, answered, delegations) in [
+        ("non_ui_classification", REVOKE, 1, 0),
+        ("non_ui_classification", CLASSIFICATION, 1, 1),
+        ("delegated_acceptance_only", CLASSIFICATION, 0, 1),
+    ] {
+        with_acceptance(action, async |rig: Rig| {
+            let case = format!("{prior}, expires during {expires_during}");
+            propose_acceptance(&rig, action, LaneState::Exited).await;
+            let grant = acceptance_grant(action);
+            rig.run_founder_command_and_due_work("authority.grant", grant)
+                .await;
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, true);
+            let review = rig.github.state().check_runs[0].clone();
+            if prior == "delegated_acceptance_only" {
+                rig.deliver_review(review.clone()).await;
+                let passed = (json!("success"), true);
+                assert_eq!(rig.gate_conclusion_and_delegation(), passed, "{case}");
+                let unrelated = json!({"scope": "other", "role": "autonomous"});
+                rig.run_founder_command_and_due_work("authority.role.set", unrelated)
+                    .await;
+            } else {
+                let gate = gate_check(8_000, &head, "success", prior);
+                rig.github.state().check_runs.push(gate);
+            }
+
+            rig.github.clear();
+            rig.script.lock().unwrap().gate_calls_until_qa_stops = Some(answered);
+            if expires_during == REVOKE {
+                rig.script.lock().unwrap().clock_step = Some(ClockStep {
+                    during: REVOKE,
+                    to: GRANT_EXPIRES,
+                });
+            } else {
+                rig.end_grant_after_answers_to(Lost::Expired, writes_delegation);
+            }
+            rig.deliver_review(review.clone()).await;
+            assert_eq!(rig.clock.get(), GRANT_EXPIRES, "{case}");
+            let calls = rig.github.calls();
+            let written = calls.iter().filter(|call| writes_delegation(call)).count();
+            assert_eq!(written, delegations, "{case}");
+            assert!(!rig.gate_conclusion_and_delegation().1, "{case}");
+
+            rig.script.lock().unwrap().gate_calls_until_qa_stops = None;
+            rig.deliver_review(review).await;
+            let withdrawn = (json!("action_required"), false);
+            assert_eq!(rig.gate_conclusion_and_delegation(), withdrawn, "{case}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arming {
+    Triggered,
+    Planning,
+    LookingUpPull,
+    RefusedAsClean,
+}
+
+#[test]
+fn a_delegated_pass_arms_or_merges_only_while_its_authority_lasts() {
+    use Arming::{LookingUpPull, Planning, RefusedAsClean, Triggered};
+    use AuthorityAction::{AcceptanceChange, DesignApproval};
+    use Lost::{Expired, Nothing, Revoked};
+
+    for (step, cases) in [
+        (
+            Triggered,
+            &[
+                (AcceptanceChange, Nothing),
+                (AcceptanceChange, Expired),
+                (DesignApproval, Revoked),
+            ][..],
+        ),
+        (
+            Planning,
+            &[(AcceptanceChange, Revoked), (DesignApproval, Expired)],
+        ),
+        (LookingUpPull, &[(AcceptanceChange, Revoked)]),
+        (
+            RefusedAsClean,
+            &[
+                (AcceptanceChange, Nothing),
+                (AcceptanceChange, Revoked),
+                (DesignApproval, Expired),
+            ],
+        ),
+    ] {
+        for &(action, lost) in cases {
+            with_acceptance(action, async |rig: Rig| {
+                let case = format!("{action} {lost:?} {step:?}");
+                propose_acceptance(&rig, action, LaneState::Exited).await;
+                let grant = acceptance_grant(action);
+                rig.run_founder_command_and_due_work("authority.grant", grant)
+                    .await;
+                let head = rig.heads[0].clone();
+                rig.publish_head(&head, true);
+                let review = rig.github.state().check_runs[0].clone();
+                rig.deliver_review(review.clone()).await;
+                let passed = (json!("success"), true);
+                assert_eq!(rig.gate_conclusion_and_delegation(), passed, "{case}");
+                assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 0, "{case}");
+
+                let attempt = insert_lane(&rig, 2, LaneState::Running).await;
+                rig.script.lock().unwrap().already_clean = step == RefusedAsClean;
+                let (core, clock) = (rig.daemon.core().clone(), rig.clock.clone());
+                match step {
+                    Triggered => end_grant_without_a_wake(lost, &core, &clock).await,
+                    Planning => {
+                        *rig.planner.0.lock().unwrap() = Some(Box::new(move || {
+                            Box::pin(
+                                async move { end_grant_without_a_wake(lost, &core, &clock).await },
+                            )
+                        }));
+                    }
+                    LookingUpPull => rig.end_grant_after_answers_to(lost, |call| {
+                        matches!(call, RecordedCall::GraphqlQuery(query, _) if query.contains("pullRequest(number: $number) { id }"))
+                    }),
+                    RefusedAsClean => rig.end_grant_after_answers_to(lost, |call| {
+                        matches!(call, RecordedCall::GraphqlMutation { query, .. } if query.contains(ENABLE_AUTO_MERGE))
+                    }),
+                }
+                rig.deliver_review(review).await;
+
+                let kept = lost == Lost::Nothing;
+                let enables = usize::from(kept || step == RefusedAsClean);
+                let merges = usize::from(kept && step == RefusedAsClean);
+                assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), enables, "{case}");
+                assert_eq!(rig.mutations("mergePullRequest"), merges, "{case}");
+                let armed = kept && step != RefusedAsClean;
+                assert_eq!(rig.is_armed().await, armed, "{case}");
+                let store = &rig.daemon.core().store;
+                let lane = store.get_lane(&attempt).await.unwrap().unwrap();
+                assert_eq!(lane.state == LaneState::ParkedArmed, kept, "{case}");
+                let owed = store.owed_follow_ups(REPO).await.unwrap();
+                assert!(owed.is_empty(), "{case}: {owed:?}");
+                rig.daemon.shutdown().await.unwrap();
+            });
+        }
+    }
 }

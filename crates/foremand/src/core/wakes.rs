@@ -30,7 +30,7 @@ impl RetryBackoff {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum WakeKey {
-    /// Reruns a pass that failed, for whatever revision is live by then.
+    /// Reruns a pass that failed or whose authority changed, for whatever revision is live by then.
     VisualQaPass { repo: String, pr: u64 },
     /// Retries a failed assessment of the same head, base and policy.
     VisualQaAttempt { repo: String, pr: u64 },
@@ -68,6 +68,9 @@ pub(crate) enum WakeCause {
     DeadlineStands,
     Boot,
     ThresholdAhead,
+    LaneChanged,
+    FounderCommand,
+    AuthorityChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -97,6 +97,8 @@ The control plane uses `crates/foreman-github` for GitHub API calls. `foremand` 
 - **Tailscale Funnel webhooks:** `foremand` binds a loopback-only HTTP receiver (`127.0.0.1:7432`, `POST /foreman/webhooks`, 1 MiB body limit), verifies `X-Hub-Signature-256` in constant time, deduplicates on `X-GitHub-Delivery`, updates SQLite state, and runs parallel `git merge-tree --write-tree` conflict detection on every default-branch push.
 - **Conditional `ETag` catch-up:** On boot, wake-from-sleep jumps, or webhook silence, `foremand` issues HTTP/2 conditional requests with persisted `If-None-Match` ETags (`etag_issues`, `etag_pulls`), taking zero rate-limit cost on `304 Not Modified` responses.
 
+Changes that `foremand` makes itself wait for neither channel. It works out readiness, refinement candidates and PR attention again as soon as a lane starts, parks, resumes or exits, a launch or resume fails, or a `verify` or a writing `tracker.*`, `refine.*` or `measure.*` command ends. That includes a command that fails part-way, but not a dry run. When GitHub's webhooks for those changes arrive, they add no second event.
+
 Rate-limit telemetry is tracked per bucket (`core`, `graphql`) and surfaced in `bootstrap` and `status` (`rate_limits`, `rate_limit_alert` watch events). `foreman-brokerd` mints scoped installation tokens in `mlock`-hardened memory. `foreman-relayd` handles allowlisted GraphQL and GitHub CLI requests and scrubs token values from responses to lanes.
 
 ### Output formats
@@ -503,6 +505,8 @@ The v2 envelope carries `seq`, `repo`, and `event`. The event payload supplies t
 - Verification events include `check_failed`, `checks_passed`, `review_changes_requested`, `pr_check_started`, `pr_check_held`, `visual_qa_started`, `visual_qa_result`, `visual_default_result`, `visual_qa_held`, and `acceptance_gate_held`.
 - Operational events include `notice_emitted`, `rate_limit_alert`, and `host_pressure_changed`.
 
+PR attention that starts after a set time, such as `disarmed` or `review-stalled`, and readiness that waits for a `not_before` date are on the daemon's wake schedule. Their events are sent when the time comes, without waiting for a webhook or catch-up sync.
+
 `lane_exited` includes the resolved `outcome` and the linked open or merged `pr` when available. It retains the process `exit` and `attempt_id`. For an attempt without a recorded PR, an open PR takes precedence over a merge, and a merged PR is eligible only when its update is at or after the attempt started.
 
 On a watched exit from a live generation or a parked generation that still owns the attempt, `foremand` reads `$FOREMAN_RESULT` before reclaiming the private temporary directory. It accepts regular UTF-8 files of up to 64 KiB.
@@ -707,6 +711,8 @@ foreman authority revoke <REPO> --id <ID> [--expect-revision <REV>] [--dry-run] 
 ```
 
 Manages founder-delegated authority roles (`routine`, `autonomous`) and fine-grained grants in `foremand`. `readiness` exits `0` when ready and `1` when uncovered; `check` exits `0` on `allow` and `1` on refusal. `role set`, `grant`, `update`, and `revoke` support `--dry-run` and optimistic concurrency via `--expect-revision`. See [setup step 13](setup.md#13-delegated-authority) for profiles, action classes, and founder terminal confirmation rules.
+
+A change to a role or grant takes effect on Visual QA at once. `foremand` runs Visual QA again for every open PR in the repository it covers, or in all of an organization's registered repositories. A new grant can pass the `Visual QA` check and arm the PR. A revoked or narrowed grant withdraws a delegated pass. `foremand` also checks authority again right before it publishes a delegated pass and right before it arms or merges a PR because of one, so a grant that was revoked or has expired does neither.
 
 #### foreman capacity
 

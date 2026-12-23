@@ -152,7 +152,8 @@ async fn seed_issue(
         .unwrap();
     if let Some(w) = writer {
         let title = format!("Issue #{number}");
-        let issue = MockIssue::new(&title, body, Some(issue_type), Some("v1"), lbls);
+        let mut issue = MockIssue::new(&title, body, Some(issue_type), Some("v1"), lbls);
+        issue.node["updatedAt"] = json!(format_rfc3339_utc(core.clock.now_unix()));
         w.seed_issue(repo, number, issue);
     }
 }

@@ -7,7 +7,10 @@ use serde_json::json;
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{CreatedIssue, GitHubGateway, NewIssue, store_created_issue};
+use crate::github_gateway::{
+    CreatedIssue, GitHubGateway, NewIssue, store_created_issue, store_issue,
+};
+use crate::tracker_ops::write_tx::{LabelWrite, write_label};
 use crate::tracker_ops::{foreman_block_json_for, record_relation};
 
 use super::is_trusted_design;
@@ -52,7 +55,7 @@ impl DesignWrite {
                 body,
             } => {
                 let number = issue.number;
-                adopt(core, &github, issue, body).await?;
+                adopt(core, &github, number, &body).await?;
                 if let Some(view) = res.design_issues.iter_mut().find(|d| d.number == number) {
                     view.trusted = true;
                 }
@@ -129,19 +132,18 @@ impl DesignWrite {
 async fn adopt(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
-    mut issue: IssueRecord,
-    body: String,
+    number: u64,
+    body: &str,
 ) -> ForemandResult<()> {
-    let number = issue.number;
-    github
+    let patched = github
         .patch_issue(number, json!({ "body": body, "type": "Task" }))
         .await?;
-    for label in displaced_specs(&issue.labels) {
-        github.remove_label(number, &label, &issue.labels).await?;
-        issue.labels.retain(|l| l != &label);
+    let mut adopted = store_issue(core, patched).await?;
+    for label in displaced_specs(&adopted.labels) {
+        adopted = write_label(core, github, &adopted, LabelWrite::Remove(&label)).await?;
     }
-    github.add_labels(number, &["spec: ready".into()]).await?;
-    let adopted = github.refresh_issue(core, number).await?;
+    let ready = ["spec: ready".to_owned()];
+    adopted = write_label(core, github, &adopted, LabelWrite::Add(&ready)).await?;
     if adopted.body != body
         || !is_trusted_design(adopted.issue_type.as_deref(), &adopted.labels)
         || !displaced_specs(&adopted.labels).is_empty()

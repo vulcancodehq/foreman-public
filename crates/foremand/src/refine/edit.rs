@@ -2,7 +2,7 @@ use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{GitHubGateway, body_conflict, github_step};
 use crate::tracker_body::body_revision;
-use crate::tracker_ops::verify_live_body;
+use crate::tracker_ops::{LabelWrite, verify_live_body, write_label};
 use foreman_protocol::{RefineAction, RefineChoiceChanges, RefineLabelChanges, RefineResult};
 use foreman_store::IssueRecord;
 use serde_json::json;
@@ -90,19 +90,16 @@ pub(super) async fn promote_labels(
     mut issue: IssueRecord,
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
-    let number = issue.number;
     let judged_body = issue.body.clone();
     for (label, wanted) in [("spec: ready", true), ("spec: draft", false)] {
-        let written = if wanted {
-            github.add_labels(number, &[label.to_owned()]).await
+        let added = [label.to_owned()];
+        let write = if wanted {
+            LabelWrite::Add(&added)
         } else {
-            github.remove_label(number, label, &issue.labels).await
+            LabelWrite::Remove(label)
         };
-        let refreshed = match written {
-            Ok(()) => github.refresh_issue(core, number).await,
-            Err(err) => Err(err),
-        };
-        let failure = match github_step(refreshed)? {
+        let written = write_label(core, github, &issue, write).await;
+        let failure = match github_step(written)? {
             Ok(current) => {
                 issue = current;
                 body_conflict(&issue, &judged_body).or_else(|| {

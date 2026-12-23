@@ -24,6 +24,7 @@ use foreman_store::{NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_st
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tracing::warn;
 
 use super::events::{handle_events_subscribe_conn, parse_subscribe_params};
 use super::slots::{handle_governor_unary, handle_slot_acquire_conn, handle_slot_unary};
@@ -32,6 +33,7 @@ use super::{
     wait_for_shutdown,
 };
 use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_authority_show};
+use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::core::{DaemonCore, LoadedRepoState};
 use crate::error::{
     ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
@@ -43,7 +45,7 @@ use crate::ops::dispatch_parity_unary;
 use crate::peer::{BoundUnixListener, FounderPeerPolicy, bind_founder_unix_listener};
 use crate::refine::dispatch_refine_unary;
 use crate::snapshot_builder::{ComputedRepoPlan, parse_goal_param};
-use crate::tracker_ops::dispatch_tracker_unary;
+use crate::tracker_ops::{dispatch_tracker_unary, norm_repo};
 
 struct FounderRpcHandler {
     shutdown: watch::Receiver<bool>,
@@ -243,7 +245,113 @@ fn require_lifecycle<'a>(
         .ok_or_else(|| RpcError::new(ERR_NOT_IMPLEMENTED, format!("lifecycle op {op} not wired")))
 }
 
+/// What a founder command may have changed by the time it returns, even with an error.
+enum Affected {
+    Nothing,
+    Repos(Vec<String>),
+    Authority {
+        scope: String,
+        revision: Option<i64>,
+    },
+}
+
+impl Affected {
+    async fn by(core: &DaemonCore, op: &str, params: &Value) -> Self {
+        let flag = |name: &str| params[name].as_bool().unwrap_or(false);
+        let text = |name: &str| params[name].as_str();
+        let reports = match op {
+            "measure.open_verification" | "measure.refresh" => !flag("publish"),
+            "tracker.design" => params["mode"]["mode"] == "report",
+            _ => false,
+        };
+        if reports || flag("dry_run") {
+            return Self::Nothing;
+        }
+        let scope = match op {
+            "authority.grant" | "authority.update" | "authority.revoke" => text("repo"),
+            "authority.role.set" | "authority.role.clear" => text("scope"),
+            "verify" | "refine.apply" | "refine.refresh" => return Self::repos([text("repo")]),
+            _ if op.starts_with("tracker.") || op.starts_with("measure.") => {
+                return Self::repos([text("repo"), text("destination")]);
+            }
+            _ => return Self::Nothing,
+        };
+        let Some(scope) = scope else {
+            return Self::Nothing;
+        };
+        Self::Authority {
+            scope: norm_repo(scope).unwrap_or_else(|_| scope.trim().to_ascii_lowercase()),
+            revision: core.store.authority_revision().await.ok(),
+        }
+    }
+
+    fn repos<const N: usize>(named: [Option<&str>; N]) -> Self {
+        let repos = named.into_iter().flatten();
+        Self::Repos(repos.filter_map(|repo| norm_repo(repo).ok()).collect())
+    }
+
+    async fn wake(self, core: &DaemonCore) {
+        match self {
+            Self::Nothing => {}
+            Self::Repos(repos) => wake_registered(core, &repos).await,
+            Self::Authority { scope, revision } => {
+                if core.store.authority_revision().await.ok() != revision
+                    && let Err(error) = wake_visual_qa_in(core, &scope).await
+                {
+                    warn!(%scope, %error, "could not schedule Visual QA after an authority change");
+                }
+            }
+        }
+    }
+}
+
+async fn wake_registered(core: &DaemonCore, repos: &[String]) {
+    for repo in repos {
+        if !matches!(core.store.get_repo(repo).await, Ok(None)) {
+            core.wake_watch(repo, WakeCause::FounderCommand);
+        }
+    }
+}
+
+/// Reruns Visual QA for the open pull requests of a repository, or of an organization's
+/// registered ones. A grant or role keeps its scope for life, so this covers its old one too.
+async fn wake_visual_qa_in(core: &DaemonCore, scope: &str) -> ForemandResult<()> {
+    if core.tracker_write().is_none() {
+        return Ok(());
+    }
+    let wake = Wake {
+        at: core.clock.now_unix(),
+        cause: WakeCause::AuthorityChanged,
+    };
+    for RepoRecord { repo, .. } in core.store.list_repos().await? {
+        let covered = repo == scope || repo.split('/').next() == Some(scope);
+        if !covered {
+            continue;
+        }
+        for pull in core.store.list_pulls(&repo, Some("open")).await? {
+            let key = WakeKey::VisualQaPass {
+                repo: repo.clone(),
+                pr: pull.number,
+            };
+            core.wakes.raise(&key, wake);
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_unary(
+    core: &Arc<DaemonCore>,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let affected = Affected::by(core, op, &params).await;
+    let result = dispatch_command(core, lifecycle, op, params).await;
+    affected.wake(core).await;
+    result
+}
+
+async fn dispatch_command(
     core: &Arc<DaemonCore>,
     lifecycle: Option<&Arc<LaneLifecycle>>,
     op: &str,
@@ -757,7 +865,7 @@ mod tests {
     use foreman_contract::schema::validate_command_result;
     use foreman_protocol::PressureLevel;
     use foreman_runtime::StaticPressureProbe;
-    use foreman_store::test_support::TempStore;
+    use foreman_store::test_support::{TempStore, make_pull, make_repo};
     use foreman_test_support::FixedClock;
 
     use super::*;
@@ -797,6 +905,37 @@ mod tests {
             assert_eq!(status.get("caches_dir"), expected.as_ref());
             validate_command_result("v2-status", &status).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn founder_commands_raise_no_wake_that_could_only_fail() {
+        let store = TempStore::open().unwrap();
+        let core = DaemonCore::new(
+            DaemonConfig::in_dir(store.path().parent().unwrap()),
+            store.store().clone(),
+            Arc::new(InMemoryBrokerClient::new()),
+            FixedClock::arc(1_700_000_000),
+            SidecarEndpoints::default(),
+        );
+        let core = Arc::new(core.unwrap());
+        assert!(core.tracker_write().is_none());
+        core.store.upsert_repo(make_repo("acme/app")).await.unwrap();
+        let pull = make_pull("acme/app", 7, &"b".repeat(40), &"a".repeat(40));
+        core.store.upsert_pull(pull).await.unwrap();
+
+        let role = json!({"scope": "acme", "role": "autonomous"});
+        let set = dispatch_unary(&core, None, "authority.role.set", role).await;
+        assert_eq!(set.unwrap()["status"], "role_set");
+        let intake = json!({
+            "repo": "acme/app", "subject": 1, "destination": "acme/unregistered", "key": "api",
+            "action": "organization-issue-intake", "target": {"mode": "existing", "existing": 2},
+        });
+        let refused = dispatch_unary(&core, None, "tracker.issue_intake", intake).await;
+        assert!(refused.is_err(), "{refused:?}");
+
+        let schedule = core.wakes.schedule();
+        let raised: Vec<_> = schedule.waiting().map(|(key, _)| key.to_string()).collect();
+        assert_eq!(raised, ["watch:acme/app"]);
     }
 
     #[test]

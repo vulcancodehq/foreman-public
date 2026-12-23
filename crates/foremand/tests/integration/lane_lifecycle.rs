@@ -6624,3 +6624,125 @@ async fn native_implementer_launcher_seatbelt_records_thread_id_and_limits_agy_h
     );
     sb_h.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn lane_changes_project_readiness_without_a_webhook_or_sync() {
+    let tmp = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let (h, _, rt) = start_env(tmp.path(), false, 52_600).await;
+    h.trigger_watch_tick().await.unwrap();
+    let sock = h.socket_path();
+    register_repo(sock, None, &base, CFG_YAML).await;
+    let store = &h.core().store;
+    let mut repo = store.get_repo("acme/app").await.unwrap().unwrap();
+    repo.last_sync_at = Some(T0);
+    store.upsert_repo(repo).await.unwrap();
+    for issue in 42..=45 {
+        put_issue(&h, ready_issue(issue, &base, &[&format!("src/{issue}.rs")])).await;
+    }
+    let parked = Uuid::new_v4().to_string();
+    let mut row = lane_row(&parked, 44, LaneState::ParkedArmed, Uuid::new_v4());
+    row.pr_number = Some(54);
+    store.insert_lane(row).await.unwrap();
+    let exited = Uuid::new_v4().to_string();
+    let row = lane_row(&exited, 45, LaneState::Exited, Uuid::new_v4());
+    store.insert_lane(row).await.unwrap();
+    rpc_ok(sock, "verify", json!({"repo": "acme/app"})).await;
+
+    let announced = async || {
+        h.trigger_watch_tick().await.unwrap();
+        let events = lane_watch_events(&h).await;
+        let ready = events.iter().filter_map(|event| match event {
+            WatchEvent::BecameReady { issue, .. } => Some(*issue).filter(|issue| *issue >= 100),
+            _ => None,
+        });
+        ready.collect::<Vec<_>>()
+    };
+    assert!(announced().await.is_empty());
+
+    let lane = json!({"repo": "acme/app", "issue": 42});
+    let launch = json!({"repo": "acme/app", "issues": [42]});
+    let failing =
+        json!({"repo": "acme/app", "issues": [43], "command": tmp.path().join("missing")});
+    let resume = |id: &str| json!({"attempt_id": id, "reason": "manual"});
+    let preview = |mut params: Value| {
+        params["dry_run"] = json!(true);
+        params
+    };
+    let mut expected = Vec::new();
+    for (unseen, (case, op, params, state)) in (100..).zip([
+        ("launch preview", "launch", preview(launch.clone()), None),
+        ("launch", "launch", launch, Some((42, LaneState::Running))),
+        (
+            "park",
+            "lane.park_armed",
+            json!({"repo": "acme/app", "issue": 42, "pr_number": 52}),
+            Some((42, LaneState::ParkedArmed)),
+        ),
+        (
+            "resume",
+            "resume",
+            json!({"repo": "acme/app", "issue": 42, "reason": "manual"}),
+            Some((42, LaneState::Running)),
+        ),
+        ("stop preview", "stop", preview(lane.clone()), None),
+        ("stop", "stop", lane, Some((42, LaneState::Exited))),
+        (
+            "failed launch",
+            "launch",
+            failing,
+            Some((43, LaneState::Retired)),
+        ),
+        (
+            "failed resume of a parked lane",
+            "resume",
+            resume(&parked),
+            Some((44, LaneState::ParkedArmed)),
+        ),
+        (
+            "failed resume of an exited lane",
+            "resume",
+            resume(&exited),
+            Some((45, LaneState::Exited)),
+        ),
+    ]) {
+        let fails = case.starts_with("failed resume");
+        if fails {
+            set_store_fault(&h, true, StartFault::PersistAfterSpawn).await;
+        }
+        let mut probe = ready_issue(unseen, &base, &[&format!("src/{unseen}.rs")]);
+        put_issue(&h, probe.clone()).await;
+        let reply = rpc(sock, op, params).await;
+        if fails {
+            set_store_fault(&h, false, StartFault::PersistAfterSpawn).await;
+        }
+        assert_eq!(
+            reply.error().is_some(),
+            case.starts_with("failed"),
+            "{case}: {reply:?}"
+        );
+        if let Some((issue, state)) = state {
+            let lanes = store.list_lanes_for_issue("acme/app", issue).await.unwrap();
+            assert_eq!(lanes.last().unwrap().state, state, "{case}");
+            expected.push(unseen);
+        }
+        assert_eq!(announced().await, expected, "{case}");
+        probe.state = "closed".into();
+        put_issue(&h, probe).await;
+    }
+
+    let release = rt.gate_next_exit();
+    launch_one(sock, 42).await;
+    assert_eq!(announced().await, expected);
+    put_issue(&h, ready_issue(200, &base, &["src/200.rs"])).await;
+    assert_eq!(announced().await, expected);
+    let mut events = h.core().subscribe_events();
+    release.send(true).unwrap();
+    wait_for_event(&mut events, |event| {
+        matches!(event, WatchEvent::LaneExited { issue: 42, .. })
+    })
+    .await;
+    expected.push(200);
+    assert_eq!(announced().await, expected);
+    h.shutdown().await.unwrap();
+}

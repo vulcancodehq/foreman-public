@@ -29,7 +29,9 @@ use foreman_store::{
     StoredMainHealthCommit,
 };
 use foreman_test_support::{AtomicClock, rpc_call as rpc, rpc_ok, wait_until_async};
-use foremand::test_support::{MockTrackerClient, RecordedCall, WhClient, test_daemon_config};
+use foremand::test_support::{
+    MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
+};
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, DaemonConfig, DeltaCheckRun, DeltaFetchOutcome,
     DeltaIssue, DeltaPull, ERR_INVALID_PARAMS, ERR_NOT_FOUND, ERR_NOT_IMPLEMENTED, ERR_UNKNOWN_OP,
@@ -3417,4 +3419,216 @@ fn foremand_binary_rejects_test_only_security_bypasses_in_config_yaml() {
             "{name} output={combined}"
         );
     }
+}
+
+#[tokio::test]
+async fn founder_commands_project_the_repositories_they_may_have_changed() {
+    const REPOS: [&str; 2] = ["acme/app", "acme/lib"];
+    let dir = TempDir::new().unwrap();
+    let daemon = ForemandBuilder::new(test_daemon_config(dir.path(), None))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(AtomicClock::arc(1_797_166_800))
+        .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+            PressureLevel::Normal,
+        )))
+        .with_sidecar_endpoints(no_sidecars(dir.path()))
+        .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
+        .start()
+        .await
+        .unwrap();
+    daemon.trigger_watch_tick().await.unwrap();
+    let store = &daemon.core().store;
+    let sock = daemon.socket_path();
+    for repo in REPOS {
+        let record = RepoRecord {
+            default_sha: Some("a".repeat(40)),
+            config_yaml: Some(CFG_YAML.into()),
+            last_sync_at: Some(1_797_166_800),
+            ..make_repo(repo)
+        };
+        store.upsert_repo(record).await.unwrap();
+        rpc_ok(sock, "verify", json!({"repo": repo})).await;
+    }
+    daemon.trigger_watch_tick().await.unwrap();
+
+    let founder = json!({"kind": "founder"});
+    let revision = "0".repeat(64);
+    let intake = json!({"subject": 1, "destination": "Acme/Lib", "key": "api",
+        "action": "organization-issue-intake", "target": {"mode": "existing", "existing": 2}});
+    let writes = [
+        ("verify", json!({})),
+        (
+            "tracker.issue_write",
+            json!({"op": {"mode": "edit", "issue": 1, "add_label": "needs: decision"}}),
+        ),
+        (
+            "tracker.decide",
+            json!({"issue": 1, "question": "Q1", "summary": "Yes", "body": "Yes",
+                "basis": founder, "expect_revision": revision}),
+        ),
+        (
+            "tracker.hold",
+            json!({"issue": 1, "until": 2, "reason": "Later"}),
+        ),
+        (
+            "tracker.design",
+            json!({"product": 1, "mode": {"mode": "file"}}),
+        ),
+        ("tracker.pr_close", json!({"pr": 1, "basis": founder})),
+        ("tracker.pr_ready", json!({"pr": 1})),
+        ("tracker.rearm", json!({})),
+        ("tracker.disarm", json!({})),
+        ("tracker.retire", json!({"issue": 1, "basis": founder})),
+        (
+            "refine.apply",
+            json!({"issue": 1, "draft_body": "## Foreman"}),
+        ),
+        ("refine.refresh", json!({"issue": 1})),
+        (
+            "measure.ticket",
+            json!({"issue": 1, "obligation": "query", "stage": "baseline"}),
+        ),
+        ("measure.claim", json!({"ticket_id": "ticket"})),
+        (
+            "measure.import",
+            json!({"ticket_id": "ticket", "observation_json": "{}"}),
+        ),
+        (
+            "measure.open_verification",
+            json!({"pr": 1, "publish": true}),
+        ),
+        ("measure.refresh", json!({"pr": 1, "publish": true})),
+    ];
+    let mut cases = vec![
+        ("tracker.issue_intake", intake.clone(), &REPOS[..]),
+        (
+            "tracker.design",
+            json!({"product": 1, "mode": {"mode": "report"}}),
+            &[],
+        ),
+        ("measure.open_verification", json!({"pr": 1}), &[]),
+        ("measure.refresh", json!({"pr": 1}), &[]),
+        ("refine.next", json!({}), &[]),
+        ("refine.brief", json!({"issue": 1}), &[]),
+        ("status", json!({}), &[]),
+        ("plan", json!({}), &[]),
+        ("reconcile", json!({}), &[]),
+        ("bootstrap", json!({}), &[]),
+        ("lint", json!({}), &[]),
+        ("authority.show", json!({}), &[]),
+        ("notify", json!({"kind": "info", "message": "Hello"}), &[]),
+    ];
+    for (op, params) in writes.into_iter().chain([("tracker.issue_intake", intake)]) {
+        let mut preview = params.clone();
+        preview["dry_run"] = json!(true);
+        cases.push((op, preview, &[]));
+        if op != "tracker.issue_intake" {
+            cases.push((op, params, &REPOS[..1]));
+        }
+    }
+
+    for (number, (op, mut params, projected)) in (100..).zip(cases) {
+        params["repo"] = json!("Acme/App");
+        let drift = async |state: &str| {
+            for repo in REPOS {
+                let touches = format!("src/{number}.rs");
+                let issue = IssueRecord {
+                    repo: repo.into(),
+                    state: state.into(),
+                    ..issue_rec(number, "Feature", true, Some(&touches))
+                };
+                store.upsert_issue(issue).await.unwrap();
+            }
+        };
+        drift("open").await;
+        let reply = rpc(sock, op, params.clone()).await;
+        let code = reply.error().map(|error| error.code.as_str());
+        let malformed = [Some(ERR_INVALID_PARAMS), Some(ERR_UNKNOWN_OP)].contains(&code);
+        assert!(!malformed, "{op}: {reply:?}");
+        daemon.trigger_watch_tick().await.unwrap();
+        let events = store.query_events_since(None, 0, 1_000).await.unwrap();
+        let mut announced: Vec<_> = events
+            .iter()
+            .filter(|row| {
+                matches!(
+                    serde_json::from_str(&row.payload_json).unwrap(),
+                    WatchEvent::BecameReady { issue, .. } if issue == number
+                )
+            })
+            .map(|row| row.repo.as_str())
+            .collect();
+        announced.sort_unstable();
+        assert_eq!(announced, projected, "{op} {params}: {reply:?}");
+        drift("closed").await;
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disarm_is_announced_once_before_and_after_its_webhook() {
+    const SECRET: &str = "disarm-echo";
+    const NOW: i64 = 1_797_166_800;
+    let dir = TempDir::new().unwrap();
+    let tracker = Arc::new(MockTrackerClient::new(1));
+    let daemon = ForemandBuilder::new(test_daemon_config(dir.path(), Some(SECRET)))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(AtomicClock::arc(NOW))
+        .with_sidecar_endpoints(no_sidecars(dir.path()))
+        .with_tracker_write(tracker.clone())
+        .start()
+        .await
+        .unwrap();
+    daemon.trigger_watch_tick().await.unwrap();
+    let store = &daemon.core().store;
+    let sock = daemon.socket_path();
+    let (head, base) = ("b".repeat(40), "a".repeat(40));
+    let record = RepoRecord {
+        default_sha: Some(base.clone()),
+        config_yaml: Some(CFG_YAML.into()),
+        last_sync_at: Some(NOW),
+        ..make_repo("acme/app")
+    };
+    store.upsert_repo(record).await.unwrap();
+    let mut gated = issue_rec(42, "Feature", true, Some("src/a.rs"));
+    gated.labels.push("needs: approval".into());
+    store.upsert_issue(gated).await.unwrap();
+    let pull = PullRecord {
+        branch: "feat/42-a".into(),
+        closing_issues: vec![42],
+        auto_merge: true,
+        updated_at: NOW,
+        ..make_pull("acme/app", 7, &head, &base)
+    };
+    store.upsert_pull(pull).await.unwrap();
+    let mut live = MockPull::open("feat/42-a", &head, vec![42]);
+    live.node["autoMergeRequest"] = json!({"mergeMethod": "SQUASH"});
+    tracker.seed_pull("acme/app", 7, live);
+    let written_at = foreman_store::format_rfc3339_utc(NOW + 1);
+    tracker.state().pull_write_time = Some(written_at.clone());
+    rpc_ok(sock, "verify", json!({"repo": "acme/app"})).await;
+    daemon.trigger_watch_tick().await.unwrap();
+
+    let announced = async || {
+        daemon.trigger_watch_tick().await.unwrap();
+        let events = store.query_events_since(None, 0, 100).await.unwrap();
+        let types = events.iter().map(|row| {
+            let event: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+            json!([event["type"], event["pr_number"], event["reason"]])
+        });
+        types.collect::<Vec<_>>()
+    };
+    assert!(announced().await.is_empty());
+    let result = rpc_ok(sock, "tracker.disarm", json!({"repo": "acme/app"})).await;
+    assert_eq!(result["results"][0]["action"], "disarmed", "{result}");
+    let expected = [json!(["pr_attention_changed", 7, "disarmed"])];
+    assert_eq!(announced().await, expected);
+
+    let client = WhClient::new(daemon.webhook_addr().unwrap(), Some(SECRET));
+    let body = json!({"action": "auto_merge_disabled", "repository": {"full_name": "acme/app"},
+        "pull_request": {"number": 7, "state": "open", "merged": false, "draft": false,
+            "body": "Closes #42", "auto_merge": null, "updated_at": written_at,
+            "head": {"sha": head, "ref": "feat/42-a"}, "base": {"sha": base, "ref": "main"}}});
+    client.ok("pull_request", "disarm-echo", body).await;
+    assert_eq!(announced().await, expected);
+    daemon.shutdown().await.unwrap();
 }

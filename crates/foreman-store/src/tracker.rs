@@ -329,6 +329,37 @@ impl Store {
         .await
     }
 
+    /// Stores GitHub's version of an issue together with the relations GitHub returned with it, or
+    /// neither if the row is newer or [undecided](IssueVersionWrite::Undecided).
+    ///
+    /// `tied` is the undecided row an earlier read left. This version replaces it if nothing wrote
+    /// the row since. Relations missing from `relations` are kept.
+    pub async fn store_issue_with_relations(
+        &self,
+        issue: IssueRecord,
+        relations: Vec<IssueRelation>,
+        tied: Option<IssueSnapshot>,
+    ) -> StoreResult<IssueVersionWrite> {
+        let changes = Arc::clone(self.issue_changes());
+        self.write_tx(move |tx| {
+            let current = Self::issue_snapshot_on(tx, &changes, &issue.repo, issue.number)?;
+            let write = match settle_issue(tx, &changes, current, issue.clone())? {
+                IssueVersionWrite::Undecided(current) if tied.as_ref() == Some(&current) => {
+                    write_issue(tx, &changes, &issue)?;
+                    IssueVersionWrite::Stored(issue.clone())
+                }
+                write => write,
+            };
+            if matches!(write, IssueVersionWrite::Stored(_)) {
+                for &relation in &relations {
+                    insert_issue_relation(tx, &issue.repo, relation)?;
+                }
+            }
+            Ok(write)
+        })
+        .await
+    }
+
     /// Fetches a single issue by `(repo, number)`.
     pub async fn get_issue(&self, repo: &str, number: u64) -> StoreResult<Option<IssueRecord>> {
         let repo = repo.to_owned();
@@ -455,25 +486,8 @@ impl Store {
         relation: IssueRelation,
     ) -> StoreResult<()> {
         let repo = repo.to_owned();
-        let parent = u64_to_sql(
-            relation.parent_or_blocked,
-            "issue_relations.parent_or_blocked",
-        )?;
-        let child = u64_to_sql(
-            relation.child_or_blocker,
-            "issue_relations.child_or_blocker",
-        )?;
-        let kind = relation.kind;
-        self.write_tx(move |tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO issue_relations (
-                     repo, parent_or_blocked, child_or_blocker, kind
-                 ) VALUES (?1, ?2, ?3, ?4)",
-                params![repo, parent, child, kind.as_str()],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write_tx(move |tx| insert_issue_relation(tx, &repo, relation))
+            .await
     }
 
     /// Atomically deletes a single issue relation edge. Returns `true` if a row was removed.
@@ -833,6 +847,31 @@ fn write_issue(
         issue.issue_type,
         issue.foreman_block_json,
         issue.updated_at,
+    ])?;
+    Ok(())
+}
+
+fn insert_issue_relation(
+    tx: &Transaction<'_>,
+    repo: &str,
+    relation: IssueRelation,
+) -> StoreResult<()> {
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO issue_relations (
+             repo, parent_or_blocked, child_or_blocker, kind
+         ) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        repo,
+        u64_to_sql(
+            relation.parent_or_blocked,
+            "issue_relations.parent_or_blocked"
+        )?,
+        u64_to_sql(
+            relation.child_or_blocker,
+            "issue_relations.child_or_blocker"
+        )?,
+        relation.kind.as_str(),
     ])?;
     Ok(())
 }

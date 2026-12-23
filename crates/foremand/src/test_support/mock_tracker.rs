@@ -54,7 +54,7 @@ impl MockIssue {
             "issueType": kind.map(|name| json!({ "name": name })),
             "milestone": milestone.map(|title| json!({ "title": title })),
             "labels": { "nodes": label_nodes(&labels) }, "blockedBy": { "nodes": [] },
-            "updatedAt": "1970-01-01T00:00:00Z"
+            "updatedAt": format_rfc3339_utc(LATER_THAN_SEEDED_ROWS)
         });
         Self {
             node,

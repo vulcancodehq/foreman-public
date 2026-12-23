@@ -24,11 +24,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::core::DaemonCore;
 use crate::core::wakes::{Wake, WakeCause, WakeKey, WakeRun};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{ChangedFile, CheckRun, GitHubGateway};
 use crate::refine::{visual_acceptance_matcher, visual_recipes_for_paths};
 
+pub(super) use self::acceptance::Acceptance;
 pub(super) use self::default_branch::{
     DefaultHead, reconcile_default_visual_qa, wake_default_visual_qa,
 };
@@ -409,6 +411,29 @@ struct Classification<'a> {
     files: &'a [ChangedFile],
 }
 
+/// Checks the changed inputs once Pair review has approved them, and not before.
+async fn review_acceptance(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: &GateInputs<'_>,
+    classification: &Classification<'_>,
+) -> ForemandResult<Option<acceptance::Outcome>> {
+    if !pair_review_approved(&inputs.runs, revision.head, &inputs.pins) {
+        return Ok(None);
+    }
+    let design = inputs.config.as_ref().and_then(|cfg| cfg.design.as_ref());
+    let validation = acceptance::Validation {
+        policy: classification.policy,
+        seed_export: design.and_then(|design| design.seed_export.as_deref()),
+        files: classification.files,
+    };
+    let previous = classification.previous;
+    acceptance::evaluate(&ctx.core, github, revision, validation, previous)
+        .await
+        .map(Some)
+}
+
 async fn reconcile_acceptance(
     ctx: &SyncContext,
     github: &GitHubGateway<'_>,
@@ -416,69 +441,21 @@ async fn reconcile_acceptance(
     inputs: &GateInputs<'_>,
     classification: Classification<'_>,
 ) -> ForemandResult<Pass> {
-    let repo = github.repo();
-    let Classification {
-        digest,
-        previous,
-        reasons,
-        policy,
-        files,
-    } = classification;
-    let mut payload = classification_payload(revision, digest, "unknown", &reasons);
-    let approved = pair_review_approved(&inputs.runs, revision.head, &inputs.pins);
-    let mut withheld = None;
-    if approved {
-        let seed_export = inputs
-            .config
-            .as_ref()
-            .and_then(|cfg| cfg.design.as_ref())
-            .and_then(|design| design.seed_export.as_deref());
-        let validation = acceptance::Validation {
-            policy,
-            seed_export,
-            files,
-        };
-        let outcome =
-            acceptance::evaluate(&ctx.core, github, revision, validation, previous).await?;
-        match outcome {
-            acceptance::Outcome::Delegated(delegation) => {
-                payload["delegation"] = delegation;
-                payload["reasons"] = json!([
-                    "acceptance_inputs_changed",
-                    "acceptance_only: reviewed inputs covered by delegated authority"
-                ]);
-            }
-            acceptance::Outcome::Withheld(reason) => {
-                payload["reasons"] = json!([
-                    "acceptance_inputs_changed",
-                    format!("acceptance_only: {reason}")
-                ]);
-                withheld = Some(reason);
-            }
-        }
-    }
-    if !revision.is_current(github).await? {
+    let published = publish_acceptance(ctx, github, revision, inputs, &classification).await?;
+    let Some(payload) = published else {
         return Ok(Pass::Settled);
-    }
-    let changed = previous != Some(&payload);
-    let delegated = payload.get("delegation").is_some();
-    let already_delegated = previous.is_some_and(|att| att.get("delegation").is_some());
-    if inputs.revocable_pass && (!delegated || !already_delegated || inputs.previous_pass) {
-        revoke_gate(inputs.pool, repo, revision, true).await?;
-    }
-    publish_classification(github, revision, previous, &payload).await?;
-    if changed && let Some(reason) = withheld {
-        warn_unclassified(repo, revision.pr, &reason);
-    }
+    };
+    let changed = classification.previous != Some(&payload);
+    let delegated = is_delegated(&payload);
     let (conclusion, reason) = if delegated {
         ("success", "delegated_acceptance_only")
     } else {
         ("action_required", "visual_classification_unknown")
     };
-    if approved
+    if pair_review_approved(&inputs.runs, revision.head, &inputs.pins)
         && (changed || !gate_has_outcome(&inputs.runs, revision, &inputs.pins, conclusion, reason))
     {
-        call_gate(inputs.pool, "qa.gate", repo, revision).await?;
+        call_gate(inputs.pool, "qa.gate", github.repo(), revision).await?;
         if delegated {
             return Ok(Pass::Arm {
                 head: revision.head.to_owned(),
@@ -488,12 +465,98 @@ async fn reconcile_acceptance(
     Ok(Pass::Settled)
 }
 
-pub(super) async fn acceptance_arming_blocked(
+/// Publishes the classification that authority allows and returns the one left on GitHub, or `None`
+/// if the pull request moved on. A delegation that ends while it is written is withdrawn from there
+/// before the gate is asked for anything.
+async fn publish_acceptance(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    revision: PullRevision<'_>,
+    inputs: &GateInputs<'_>,
+    classification: &Classification<'_>,
+) -> ForemandResult<Option<Value>> {
+    let outcome = review_acceptance(ctx, github, revision, inputs, classification).await?;
+    if !revision.is_current(github).await? {
+        return Ok(None);
+    }
+    let repo = github.repo();
+    let (digest, previous) = (classification.digest, classification.previous);
+    let verdict =
+        async || acceptance_verdict(&ctx.core, repo, revision, digest, outcome.as_ref()).await;
+    let (mut payload, mut withheld) = verdict().await?;
+    let keeps_pass =
+        is_delegated(&payload) && previous.is_some_and(is_delegated) && !inputs.previous_pass;
+    if inputs.revocable_pass && !keeps_pass {
+        revoke_gate(inputs.pool, repo, revision, true).await?;
+        (payload, withheld) = verdict().await?;
+    }
+    publish_classification(github, revision, previous, &payload).await?;
+    if is_delegated(&payload)
+        && let (withdrawn, reason @ Some(_)) = verdict().await?
+    {
+        publish_classification(github, revision, Some(&payload), &withdrawn).await?;
+        let standing_pass = inputs.revocable_pass && keeps_pass;
+        revoke_gate(inputs.pool, repo, revision, standing_pass).await?;
+        (payload, withheld) = (withdrawn, reason);
+    }
+    if previous != Some(&payload)
+        && let Some(reason) = withheld
+    {
+        warn_unclassified(repo, revision.pr, &reason);
+    }
+    Ok(Some(payload))
+}
+
+fn is_delegated(payload: &Value) -> bool {
+    payload.get("delegation").is_some()
+}
+
+/// Classifies an acceptance-only change by the authority that holds now, and says why if a reviewed
+/// one is not delegated.
+async fn acceptance_verdict(
+    core: &DaemonCore,
+    repo: &str,
+    revision: PullRevision<'_>,
+    digest: &str,
+    outcome: Option<&acceptance::Outcome>,
+) -> ForemandResult<(Value, Option<String>)> {
+    const CHANGED: &str = "acceptance_inputs_changed";
+    let classify = |reasons: &[&str]| classification_payload(revision, digest, "unknown", reasons);
+    let delegation = match outcome {
+        None => return Ok((classify(&[CHANGED]), None)),
+        Some(acceptance::Outcome::Withheld(reason)) => Err(reason.clone()),
+        Some(acceptance::Outcome::Delegated(acceptance)) => {
+            acceptance.delegation(core, repo).await?
+        }
+    };
+    Ok(match delegation {
+        Ok(delegation) => {
+            let covered = "acceptance_only: reviewed inputs covered by delegated authority";
+            let mut payload = classify(&[CHANGED, covered]);
+            payload["delegation"] = delegation;
+            (payload, None)
+        }
+        Err(reason) => (
+            classify(&[CHANGED, &format!("acceptance_only: {reason}")]),
+            Some(reason),
+        ),
+    })
+}
+
+/// Whether arming a pull request relies on a delegated acceptance, by what was true when it was
+/// asked.
+pub(super) enum ArmingAuthority {
+    NotNeeded,
+    Missing,
+    Covers(Acceptance),
+}
+
+pub(super) async fn arming_authority(
     ctx: &SyncContext,
     github: &GitHubGateway<'_>,
     request: &MergePlanRequest,
     config: &ForemanConfig,
-) -> ForemandResult<bool> {
+) -> ForemandResult<ArmingAuthority> {
     if request.base_ref_name != request.default_branch
         || config.visual_qa.is_none()
         || !config
@@ -502,7 +565,7 @@ pub(super) async fn acceptance_arming_blocked(
             .iter()
             .any(|name| name == GATE_CHECK)
     {
-        return Ok(false);
+        return Ok(ArmingAuthority::NotNeeded);
     }
     let revision = PullRevision {
         pr: request.pr,
@@ -516,27 +579,25 @@ pub(super) async fn acceptance_arming_blocked(
         .and_then(|text| parse_config(&text).ok())
         .and_then(|cfg| cfg.visual_qa)
     else {
-        return Ok(false);
+        return Ok(ArmingAuthority::NotNeeded);
     };
-    let Some(files) = github
-        .compare(revision.base, revision.head)
-        .await?
-        .complete_files()
+    let comparison = github.compare(revision.base, revision.head).await?;
+    let (Some(files), Some(paths)) = (comparison.changed_files()?, comparison.complete_files())
     else {
-        return Ok(false);
+        return Ok(ArmingAuthority::NotNeeded);
     };
-    let recipes = visual_recipes_for_paths(files.iter().map(String::as_str), &policy);
-    let files: Vec<_> = files.iter().map(String::as_str).collect();
-    if classification_reasons(&files, &policy, !recipes.is_empty()) != ["acceptance_inputs_changed"]
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let recipes = visual_recipes_for_paths(paths.iter().copied(), &policy);
+    if classification_reasons(&paths, &policy, !recipes.is_empty()) != ["acceptance_inputs_changed"]
     {
-        return Ok(false);
+        return Ok(ArmingAuthority::NotNeeded);
     }
     let (_, pins) = qa_peer(ctx).await?;
     let runs = github.all_commit_check_runs(revision.head).await?;
-    let digest = canonical_json_digest(&serde_json::to_value(policy)?);
+    let digest = canonical_json_digest(&serde_json::to_value(&policy)?);
     let delegated = current_attestation(&runs, pins.foreman_app_id, revision, &digest)
-        .is_some_and(|att| att["classification"] == "unknown" && att.get("delegation").is_some());
-    Ok(!(delegated
+        .is_some_and(|att| att["classification"] == "unknown" && is_delegated(&att));
+    if !(delegated
         && pair_review_approved(&runs, revision.head, &pins)
         && gate_has_outcome(
             &runs,
@@ -544,7 +605,30 @@ pub(super) async fn acceptance_arming_blocked(
             &pins,
             "success",
             "delegated_acceptance_only",
-        )))
+        ))
+    {
+        return Ok(ArmingAuthority::Missing);
+    }
+    let validation = acceptance::Validation {
+        policy: &policy,
+        seed_export: None,
+        files: &files,
+    };
+    let found = acceptance::find_acceptance(&ctx.core, github, revision, &validation).await?;
+    let covered = match found {
+        Ok(acceptance) => acceptance
+            .delegation(&ctx.core, github.repo())
+            .await?
+            .map(|_| acceptance),
+        Err(reason) => Err(reason),
+    };
+    Ok(match covered {
+        Ok(acceptance) => ArmingAuthority::Covers(acceptance),
+        Err(reason) => {
+            warn!(repo = github.repo(), pr = revision.pr, %reason, "delegated Visual QA pass no longer allows arming");
+            ArmingAuthority::Missing
+        }
+    })
 }
 
 async fn reconcile_non_ui(
@@ -627,7 +711,7 @@ async fn reconcile_owed(
     let ui = !evidence.screens.rows.is_empty();
     let mut payload = evidence_payload(revision, digest, &reasons, &evidence)?;
     if let Some(att) = previous.filter(|att| richer_attestation(att)) {
-        if !ui || att.get("delegation").is_some() {
+        if !ui || is_delegated(att) {
             return Ok(pass());
         }
         if att["obligations"] == payload["obligations"] {
@@ -745,7 +829,7 @@ fn current_ui(payload: &Value) -> bool {
 }
 
 fn richer_attestation(payload: &Value) -> bool {
-    payload["classification"] == "ui" || payload.get("delegation").is_some()
+    payload["classification"] == "ui" || is_delegated(payload)
 }
 
 fn classification_payload(

@@ -5,6 +5,7 @@ use foreman_contract::config::MergeMethod;
 use foreman_github::{GitHubError, GraphQlErrorItem};
 use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::{LaneExitOutcome, WatchEvent};
+use foreman_runtime::BoxFuture;
 use foreman_store::{EventRecord, PullRecord, format_rfc3339_utc};
 use thiserror::Error;
 use uuid::Uuid;
@@ -200,7 +201,7 @@ pub(crate) enum AutoMergeOutcome {
 /// Why GitHub did not change auto-merge.
 #[derive(Debug, Error)]
 pub(crate) enum AutoMergeFailure {
-    /// GitHub answered the change itself with a refusal.
+    /// GitHub answered the change itself with a refusal, or it was no longer allowed.
     #[error(transparent)]
     Refused(ForemandError),
     /// GitHub decided nothing, for example because the pull request could not be looked up.
@@ -248,9 +249,20 @@ pub(crate) async fn change_auto_merge(
     read_at: i64,
     change: AutoMerge,
 ) -> ForemandResult<Result<AutoMergeOutcome, AutoMergeFailure>> {
+    change_auto_merge_while(core, pull, read_at, change, || Box::pin(async { Ok(()) })).await
+}
+
+/// Like [`change_auto_merge`], but awaits `allowed` right before each request that arms or merges.
+pub(crate) async fn change_auto_merge_while<'a>(
+    core: &DaemonCore,
+    pull: &mut PullRecord,
+    read_at: i64,
+    change: AutoMerge,
+    allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
+) -> ForemandResult<Result<AutoMergeOutcome, AutoMergeFailure>> {
     let github = GitHubGateway::for_repo(core, &pull.repo)?;
     let result = match change {
-        AutoMerge::Enable(method) => enable_or_merge(&github, pull, method).await,
+        AutoMerge::Enable(method) => enable_or_merge(&github, pull, method, allowed).await,
         AutoMerge::Disable => github
             .disable_auto_merge(pull.number)
             .await
@@ -266,22 +278,27 @@ pub(crate) async fn change_auto_merge(
     Ok(Ok(outcome))
 }
 
-async fn enable_or_merge(
+async fn enable_or_merge<'a>(
     github: &GitHubGateway<'_>,
     pull: &PullRecord,
     method: MergeMethod,
+    allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
 ) -> Result<(AutoMergeOutcome, PullWrite), AutoMergeFailure> {
     let id = github
         .pull_id(pull.number)
         .await
         .map_err(AutoMergeFailure::Undecided)?;
+    allowed().await?;
     match github.enable_auto_merge(&id, &pull.head_sha, method).await {
         Ok(written) => Ok((AutoMergeOutcome::Armed, written)),
-        Err(error) if is_clean_status_error(&error) => github
-            .merge_pull(&id, &pull.head_sha, method)
-            .await
-            .map(|written| (AutoMergeOutcome::Merged, written))
-            .map_err(AutoMergeFailure::of_mutation),
+        Err(error) if is_clean_status_error(&error) => {
+            allowed().await?;
+            github
+                .merge_pull(&id, &pull.head_sha, method)
+                .await
+                .map(|written| (AutoMergeOutcome::Merged, written))
+                .map_err(AutoMergeFailure::of_mutation)
+        }
         Err(error) => Err(AutoMergeFailure::of_mutation(error)),
     }
 }

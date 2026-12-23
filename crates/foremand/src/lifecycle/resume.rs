@@ -21,6 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::{DaemonConfig, WakeHandlingMode, WorkspaceProvisioningMode};
+use crate::core::wakes::WakeCause;
 use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
@@ -1070,17 +1071,18 @@ impl LaneLifecycle {
             || (lane.state == LaneState::Resuming && lane.pr_number.is_some())
         {
             self.restore_parked_after_resume(lane).await;
-            return;
-        }
-        let cause = failure.cause(tag);
-        let cause = if matches!(failure, SpawnFailure::NotSpawned(_))
-            && had_no_login(lane.exit_cause.as_deref())
-        {
-            format!("{NOT_LOGGED_IN_CAUSE}: {cause}")
         } else {
-            cause
-        };
-        self.transition_exited(&lane.attempt_id, cause).await;
+            let cause = failure.cause(tag);
+            let cause = if matches!(failure, SpawnFailure::NotSpawned(_))
+                && had_no_login(lane.exit_cause.as_deref())
+            {
+                format!("{NOT_LOGGED_IN_CAUSE}: {cause}")
+            } else {
+                cause
+            };
+            self.transition_exited(&lane.attempt_id, cause).await;
+        }
+        self.core.wake_watch(&lane.repo, WakeCause::LaneChanged);
     }
 
     async fn restore_parked_after_resume(&self, lane: &LaneRecord) {

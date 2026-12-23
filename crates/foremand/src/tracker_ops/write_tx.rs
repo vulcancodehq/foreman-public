@@ -1,8 +1,9 @@
 use std::sync::OnceLock;
 
 use foreman_contract::body::{ForemanBlockRead, read_foreman_block};
-use foreman_protocol::MergeableLocal;
-use foreman_store::{IssueRecord, PullRecord};
+use foreman_protocol::{IssueRelationKind, MergeableLocal};
+use foreman_store::tracker::IssueVersionWrite;
+use foreman_store::{IssueRecord, IssueRelation, PullRecord};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
@@ -13,6 +14,8 @@ use crate::github_gateway::{
 };
 
 use super::{has_label, load_repo};
+
+const MAX_LIVE_READS: usize = 3;
 
 async fn load_issue(core: &DaemonCore, repo: &str, num: u64) -> ForemandResult<IssueRecord> {
     let _ = load_repo(core, repo).await?;
@@ -50,6 +53,9 @@ pub(crate) fn apply_live_pull(pull: &mut PullRecord, live: &LivePull) {
     pull.updated_at = pull.updated_at.max(live.updated_at);
 }
 
+/// Loads an issue for a change to it. What GitHub returned is also stored, so that the change is
+/// never projected from an older version than the one it was judged on. Refuses if GitHub keeps
+/// returning another version than foremand holds.
 pub(crate) async fn load_issue_for_write(
     core: &DaemonCore,
     repo: &str,
@@ -62,8 +68,49 @@ pub(crate) async fn load_issue_for_write(
         return Ok((rec, None));
     }
     let github = GitHubGateway::for_repo(core, repo)?;
-    let live = github.live_issue(num).await?;
-    Ok((live.clone().into_record(repo, num), Some(live)))
+    let mut tied = None;
+    for _ in 0..MAX_LIVE_READS {
+        let live = github.live_issue(num).await?;
+        let issue = live.clone().into_record(repo, num);
+        let write = core
+            .store
+            .store_issue_with_relations(
+                issue.clone(),
+                live_relations(repo, num, &live),
+                tied.clone(),
+            )
+            .await?;
+        match write {
+            IssueVersionWrite::Stored(_) => return Ok((issue, Some(live))),
+            IssueVersionWrite::Outdated(_) => {}
+            IssueVersionWrite::Undecided(snapshot) => tied = Some(snapshot),
+        }
+    }
+    Err(ForemandError::Conflict(format!(
+        "GitHub did not return the version of {repo}#{num} that foremand holds; try again"
+    )))
+}
+
+/// The blockers and sub-issues GitHub returned with an issue. Skips blockers in other repositories,
+/// which foremand cannot store.
+fn live_relations(repo: &str, num: u64, live: &LiveIssue) -> Vec<IssueRelation> {
+    let blockers = live
+        .blocked_by
+        .iter()
+        .filter(|(blocker_repo, _)| blocker_repo.eq_ignore_ascii_case(repo))
+        .map(|&(_, blocker)| (blocker, IssueRelationKind::BlockedBy));
+    let children = live
+        .sub_issues
+        .iter()
+        .map(|child| (child.number, IssueRelationKind::SubIssue));
+    blockers
+        .chain(children)
+        .map(|(related, kind)| IssueRelation {
+            parent_or_blocked: num,
+            child_or_blocker: related,
+            kind,
+        })
+        .collect()
 }
 
 pub(crate) async fn load_pull_for_write_detailed(
@@ -149,28 +196,35 @@ pub(crate) async fn load_pull_for_write(
         .map(|(pull, _)| pull))
 }
 
-/// Stores a body change GitHub confirmed in `written`, and returns the issue foremand then holds.
-/// Refuses if either GitHub's current issue or the stored one has another body.
+/// Stores a body change GitHub confirmed in `written`, or GitHub's current issue if that is newer,
+/// and returns the issue foremand then holds. Refuses if either GitHub's current issue or the
+/// stored one has another body.
 pub(crate) async fn verify_live_body(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
     written: IssueRecord,
     expected_body: &str,
 ) -> ForemandResult<Result<IssueRecord, String>> {
-    let live = github.current_issue(written.number).await?;
-    if let Some(conflict) = body_conflict(&live, expected_body) {
-        return Ok(Err(conflict));
-    }
+    let live = match github.current_issue(written.number).await {
+        Ok(live) => live,
+        Err(error) => {
+            store_issue(core, written).await?;
+            return Err(error);
+        }
+    };
+    let conflict = body_conflict(&live, expected_body);
     let newest = if live.updated_at < written.updated_at {
         written
     } else {
         live
     };
     let stored = store_issue(core, newest).await?;
-    Ok(match body_conflict(&stored, expected_body) {
-        Some(conflict) => Err(conflict),
-        None => Ok(stored),
-    })
+    Ok(
+        match conflict.or_else(|| body_conflict(&stored, expected_body)) {
+            Some(conflict) => Err(conflict),
+            None => Ok(stored),
+        },
+    )
 }
 
 pub(crate) fn foreman_block_json_for(body: &str) -> Option<String> {
@@ -230,11 +284,55 @@ impl<'a> IssuePatch<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum LabelWrite<'a> {
+pub(crate) enum LabelWrite<'a> {
     Add(&'a [String]),
     Remove(&'a str),
     /// Refused once the issue's body differs from the one that showed the gate can go.
     RemoveGate(&'a str),
+}
+
+impl LabelWrite<'_> {
+    fn apply_to(self, labels: &mut Vec<String>) {
+        match self {
+            Self::Add(added) => {
+                for label in added {
+                    if !has_label(labels, label) {
+                        labels.push(label.clone());
+                    }
+                }
+            }
+            Self::Remove(removed) | Self::RemoveGate(removed) => {
+                labels.retain(|label| !label.eq_ignore_ascii_case(removed));
+            }
+        }
+    }
+}
+
+/// Changes labels and returns the issue foremand then holds. GitHub's reply carries no time, so
+/// this reads the issue again. A change it cannot read back is stored before the error is returned,
+/// on top of foremand's copy, so `issue` must already be stored.
+pub(crate) async fn write_label(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    issue: &IssueRecord,
+    write: LabelWrite<'_>,
+) -> ForemandResult<IssueRecord> {
+    let number = issue.number;
+    let before = core.store.issue_snapshot(&issue.repo, number).await?;
+    match write {
+        LabelWrite::Add(labels) => github.add_labels(number, labels).await?,
+        LabelWrite::Remove(label) | LabelWrite::RemoveGate(label) => {
+            github.remove_label(number, label, &issue.labels).await?;
+        }
+    }
+    let refreshed = github.refresh_issue(core, number).await;
+    if refreshed.is_err()
+        && let Some(mut changed) = before.issue.clone()
+    {
+        write.apply_to(&mut changed.labels);
+        core.store.replace_issue(before, changed).await?;
+    }
+    refreshed
 }
 
 /// Persists each confirmed write to one issue before starting the next one.
@@ -301,18 +399,7 @@ impl<'a> IssueWriteTx<'a> {
         {
             return Ok(Err(conflict));
         }
-        let written = match write {
-            LabelWrite::Add(labels) => self.github.add_labels(issue.number, labels).await,
-            LabelWrite::Remove(label) | LabelWrite::RemoveGate(label) => {
-                self.github
-                    .remove_label(issue.number, label, &issue.labels)
-                    .await
-            }
-        };
-        let refreshed = match written {
-            Ok(()) => self.github.refresh_issue(self.core, issue.number).await,
-            Err(err) => Err(err),
-        };
+        let refreshed = write_label(self.core, &self.github, issue, write).await;
         *issue = match github_step(refreshed)? {
             Ok(current) => current,
             Err(err) => return Ok(Err(err.to_string())),

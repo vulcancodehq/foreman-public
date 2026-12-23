@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
@@ -22,7 +23,7 @@ use foreman_store::{
     IssueRecord, IssueRelation, MeasureTicketStatus, PullRecord, RepoRecord, SchemaProfile, Store,
     StoreConfig, format_rfc3339_utc, parse_rfc3339_to_unix,
 };
-use foreman_test_support::AtomicClock as TestClock;
+use foreman_test_support::{AtomicClock as TestClock, rpc_call};
 use foremand::admin::{handle_authority_check, handle_authority_grant, handle_authority_revoke};
 use foremand::measure::{
     handle_measure_claim, handle_measure_import, handle_measure_open_verification,
@@ -32,12 +33,12 @@ use foremand::refine::{
     handle_refine_apply, handle_refine_brief, handle_refine_next, handle_refine_refresh,
 };
 use foremand::test_support::{
-    MockIssue, MockPull, MockTrackerClient, RecordedCall, test_daemon_config,
+    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
 };
 use foremand::tracker_ops::handle_design;
 use foremand::{
-    Clock, DaemonCore, ForemandBuilder, InMemoryBrokerClient, RelationCompleteness,
-    SidecarEndpoints, WriteMethod,
+    Clock, DaemonCore, ForemandBuilder, ForemandDaemon, InMemoryBrokerClient, RelationCompleteness,
+    SidecarEndpoints, TrackerWriteClient, WriteMethod,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -115,6 +116,12 @@ async fn build_core_and_repo(
     .with_tracker_write(writer.clone());
     let core = Arc::new(core);
 
+    register_app(&core, &writer, main_sha).await;
+
+    (dir, core, clock, writer)
+}
+
+async fn register_app(core: &DaemonCore, writer: &MockTrackerClient, main_sha: &str) {
     core.store
         .upsert_repo(RepoRecord {
             repo: "acme/app".to_owned(),
@@ -126,22 +133,20 @@ async fn build_core_and_repo(
             release_source_json: None,
             etag_issues: None,
             etag_pulls: None,
-            last_sync_at: Some(now_unix),
+            last_sync_at: Some(core.clock.now_unix()),
         })
         .await
         .unwrap();
 
     core.set_relation_completeness("acme/app", RelationCompleteness::complete());
     seed_issue_both(
-        &core,
-        &writer,
+        core,
+        writer,
         (99, "Control Issue"),
         "## Goal\nControl.\n",
         (Some("Task"), &[]),
     )
     .await;
-
-    (dir, core, clock, writer)
 }
 
 async fn seed_issue_both(
@@ -167,7 +172,8 @@ async fn seed_issue_both(
         })
         .await
         .unwrap();
-    let issue = MockIssue::new(title, body, issue_type, Some("v1"), lbls);
+    let mut issue = MockIssue::new(title, body, issue_type, Some("v1"), lbls);
+    issue.node["updatedAt"] = json!(format_rfc3339_utc(core.clock.now_unix()));
     writer.seed_issue("acme/app", num, issue);
 }
 
@@ -3863,6 +3869,10 @@ lane:
 
     writer.state().issues.get_mut("I_acme/app#60").unwrap().node["issueType"] =
         json!({ "name": "Task" });
+    let mut task = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
+    assert_eq!(task.issue_type.as_deref(), Some("Bug"));
+    task.issue_type = Some("Task".to_owned());
+    core.store.upsert_issue(task).await.unwrap();
 
     let bad_narrow_draft = format!(
         "\
@@ -4499,5 +4509,575 @@ async fn failed_confirmation(
         observation_json: observation.to_string(),
         publish: true,
         dry_run: false,
+    }
+}
+
+const ECHO_SECRET: &str = "founder-command-echoes";
+
+fn lane_block(touches: &str) -> String {
+    format!(
+        "\n## Foreman\n```yaml\nlane:\n  base: {VISUAL_BASE}\n  refreshed_at: 2025-10-09T00:00:00Z\n  touches: [{touches}]\n```\n"
+    )
+}
+
+async fn start_with_founder_backlog(dir: &Path, writer: Arc<MockTrackerClient>) -> ForemandDaemon {
+    writer.state().config_yaml = Some(TEST_CONFIG_YAML.into());
+    let absent = dir.join("absent.sock");
+    let daemon = ForemandBuilder::new(test_daemon_config(dir, Some(ECHO_SECRET)))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_sidecar_endpoints(SidecarEndpoints {
+            broker: absent.clone(),
+            relay: absent.clone(),
+            reviewer: absent.clone(),
+            qa_lane: absent.clone(),
+            qa_founder: absent.clone(),
+            diag: absent,
+        })
+        .with_clock(TestClock::arc(1_760_000_000))
+        .with_tracker_write(writer.clone())
+        .start()
+        .await
+        .unwrap();
+    daemon.trigger_watch_tick().await.unwrap();
+    let core = daemon.core();
+    register_app(core, &writer, VISUAL_BASE).await;
+    let ready_body = format!("{VISUAL_ISSUE_BODY}{}", lane_block("src/core/62.rs"));
+    let design_body = format!(
+        "{VISUAL_ISSUE_BODY}{}",
+        "\n## Foreman\n```yaml\ndesign:\n  for: 66\n```\n"
+    );
+    let labels = |spec: &'static str| ["area: core", "priority: p1", spec];
+    for (number, body, spec) in [
+        (60, VISUAL_ISSUE_BODY, "spec: draft"),
+        (61, VISUAL_ISSUE_BODY, "spec: draft"),
+        (62, &ready_body, "spec: ready"),
+        (63, VISUAL_ISSUE_BODY, "needs: human"),
+        (64, VISUAL_ISSUE_BODY, "needs: human"),
+        (65, VISUAL_ISSUE_BODY, "spec: ready"),
+        (66, VISUAL_ISSUE_BODY, "needs: decision"),
+        (67, &design_body, "spec: ready"),
+        (68, &design_body, "spec: draft"),
+    ] {
+        let title = format!("Issue {number}");
+        let kind = if number >= 67 { "Feature" } else { "Task" };
+        let kind = (Some(kind), &labels(spec)[..]);
+        seed_issue_both(core, &writer, (number, &title), body, kind).await;
+    }
+    for (blocked, blocker) in [(62, 63), (66, 67), (66, 68)] {
+        let relation = IssueRelation {
+            parent_or_blocked: blocked,
+            child_or_blocker: blocker,
+            kind: IssueRelationKind::BlockedBy,
+        };
+        let stored = core.store.upsert_issue_relation("acme/app", relation);
+        stored.await.unwrap();
+    }
+    daemon
+}
+
+/// The repository's announced issue changes: each event's type and issues.
+async fn announced(daemon: &ForemandDaemon) -> Vec<(String, Vec<u64>)> {
+    daemon.trigger_watch_tick().await.unwrap();
+    let rows = daemon.core().store.query_events_since(None, 0, 100);
+    let payloads = rows.await.unwrap().into_iter();
+    payloads
+        .map(|row| {
+            let event: Value = serde_json::from_str(&row.payload_json).unwrap();
+            let numbers = match &event["issues"] {
+                Value::Null => json!([event["issue"]]),
+                issues => issues.clone(),
+            };
+            let kind = event["type"].as_str().unwrap().to_owned();
+            (kind, serde_json::from_value(numbers).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_is_projected_from_the_version_it_read_on_github() {
+    let gated = [
+        "area: core",
+        "priority: p1",
+        "spec: ready",
+        "needs: decision",
+    ];
+    let ungated = &gated[..3];
+    let human = [&gated[..], &["needs: human"]].concat();
+    let ready_human = [ungated, &["needs: human"]].concat();
+    let remove_gate = json!({"remove_label": "needs: decision"});
+    let unblock = json!({"remove_blocked_by": {"number": 63}});
+    let (ready, waiting) = (Some("became_ready"), None);
+    let blocked = Some(("addBlockedBy", "blockingIssueId"));
+    let parent = Some(("addSubIssue", "subIssueId"));
+    for (case, stored, live, linked, change, reads_fail, announces) in [
+        (
+            "GitHub also has needs: human",
+            Some(&gated[..]),
+            &human[..],
+            None,
+            &remove_gate,
+            true,
+            waiting,
+        ),
+        (
+            "not stored yet",
+            None,
+            &gated[..],
+            None,
+            &remove_gate,
+            true,
+            ready,
+        ),
+        (
+            "not stored yet, blocked by #63",
+            None,
+            &gated[..],
+            blocked,
+            &remove_gate,
+            true,
+            waiting,
+        ),
+        (
+            "not stored yet, #63 is an open sub-issue",
+            None,
+            &gated[..],
+            parent,
+            &remove_gate,
+            true,
+            waiting,
+        ),
+        (
+            "GitHub no longer has the gate",
+            Some(&gated[..]),
+            ungated,
+            None,
+            &unblock,
+            false,
+            ready,
+        ),
+        (
+            "GitHub has needs: human, unblocked",
+            Some(ungated),
+            &ready_human[..],
+            None,
+            &unblock,
+            false,
+            waiting,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(500));
+        let daemon = start_with_founder_backlog(dir.path(), writer.clone()).await;
+        let store = &daemon.core().store;
+        let body = format!("{VISUAL_ISSUE_BODY}{}", lane_block("src/core/69.rs"));
+        let labels = stored.unwrap_or_default();
+        let kind = (Some("Task"), labels);
+        if stored.is_some() {
+            seed_issue_both(daemon.core(), &writer, (69, "Issue 69"), &body, kind).await;
+        }
+        if change == &unblock {
+            let relation = IssueRelation {
+                parent_or_blocked: 69,
+                child_or_blocker: 63,
+                kind: IssueRelationKind::BlockedBy,
+            };
+            let related = store.upsert_issue_relation("acme/app", relation);
+            related.await.unwrap();
+        }
+        let live = live.iter().map(ToString::to_string).collect();
+        let mut issue = MockIssue::new("Issue 69", &body, Some("Task"), Some("v1"), live);
+        issue.node["updatedAt"] = json!(format_rfc3339_utc(1_760_000_060));
+        writer.seed_issue("acme/app", 69, issue);
+        if let Some((link, related)) = linked {
+            let query = format!("mutation {{ {link}(input: $input) }}");
+            let ids = json!({"issueId": "I_acme/app#69", (related): "I_acme/app#63"});
+            let linked = writer.graphql_mutation("acme/app", &query, ids);
+            linked.await.unwrap();
+        }
+        let sock = daemon.socket_path();
+        rpc_call(sock, "verify", json!({"repo": "acme/app"})).await;
+        assert_eq!(announced(&daemon).await, [], "{case}");
+
+        let changed = AtomicBool::new(false);
+        writer.fail_when(move |call| {
+            let fails = changed.load(Ordering::SeqCst) && call.reads_issue();
+            let writes = matches!(call, RecordedCall::Rest { .. });
+            changed.fetch_or(reads_fail && writes, Ordering::SeqCst);
+            fails
+        });
+        let mut op = json!({"mode": "edit", "issue": 69});
+        let change = change.as_object().unwrap().clone();
+        op.as_object_mut().unwrap().extend(change);
+        let request = json!({"repo": "acme/app", "op": op});
+        let reply = rpc_call(sock, "tracker.issue_write", request).await;
+        writer.clear_faults();
+        let action = if reads_fail { "failed" } else { "edited" };
+        assert_eq!(
+            reply.result().unwrap()["action"],
+            action,
+            "{case}: {reply:?}"
+        );
+        let projected = announced(&daemon).await;
+        let became_ready = projected.iter().find(|(kind, _)| kind == "became_ready");
+        assert_eq!(
+            became_ready.map(|(kind, _)| kind.as_str()),
+            announces,
+            "{case}: {projected:?}"
+        );
+
+        let shown = writer.state().issues["I_acme/app#69"].rest();
+        let client = WhClient::new(daemon.webhook_addr().unwrap(), Some(ECHO_SECRET));
+        let echo = json!({"action": "edited", "issue": shown,
+            "repository": {"full_name": "acme/app"}});
+        client.ok("issues", "echo", echo).await;
+        assert_eq!(announced(&daemon).await, projected, "{case}: webhook");
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_edit_is_judged_on_the_newest_version_foremand_or_github_has() {
+    let now = 1_760_000_000;
+    let cached = "## Goal\nCached.\n";
+    let first = "## Goal\nFirst.\n";
+    let newest = "## Goal\nNewest.\n";
+    let edited = "## Goal\nEdited.\n";
+    let (refused, applied) = ((None, 0, newest), (Some("edited"), 1, edited));
+    for (case, stored, newest_from_read, expected, outcome) in [
+        (
+            "GitHub moves on while a tie is settled",
+            (cached, now),
+            2,
+            first,
+            refused,
+        ),
+        (
+            "the settled tie is the body the edit expects",
+            (cached, now),
+            2,
+            newest,
+            applied,
+        ),
+        (
+            "GitHub only returns an older version",
+            (newest, now + 1),
+            usize::MAX,
+            first,
+            refused,
+        ),
+        (
+            "GitHub returns an older version once",
+            (newest, now + 1),
+            2,
+            newest,
+            applied,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(500));
+        let daemon = start_with_founder_backlog(dir.path(), writer.clone()).await;
+        let store = &daemon.core().store;
+        let mut issue = store.get_issue("acme/app", 61).await.unwrap().unwrap();
+        (issue.body, issue.updated_at) = (stored.0.to_owned(), stored.1);
+        store.upsert_issue(issue).await.unwrap();
+        let reads = Mutex::new(0);
+        writer.override_response(Arc::new(move |github, _, call| {
+            if call.reads_issue() {
+                let mut reads = reads.lock().unwrap();
+                *reads += 1;
+                let node = &mut github.issues.get_mut("I_acme/app#61").unwrap().node;
+                if *reads == 1 {
+                    node["body"] = json!(first);
+                    node["blockedBy"]["nodes"] = json!([{"number": 63}]);
+                } else if *reads == newest_from_read {
+                    node["body"] = json!(newest);
+                    node["blockedBy"]["nodes"] = json!([]);
+                    node["updatedAt"] = json!(format_rfc3339_utc(now + 1));
+                }
+            }
+            None
+        }));
+        let op = json!({"mode": "edit", "issue": 61, "body": edited,
+            "expect_revision": sha256_hex(expected.as_bytes())});
+        let request = json!({"repo": "acme/app", "op": op});
+        let reply = rpc_call(daemon.socket_path(), "tracker.issue_write", request).await;
+        let action = reply
+            .result()
+            .map(|result| result["action"].as_str().unwrap());
+        let code = reply.error().map(|error| error.code.as_str());
+        assert_eq!(code, action.is_none().then_some("conflict"), "{case}");
+        let held = store.get_issue("acme/app", 61).await.unwrap().unwrap();
+        let shown = (action, writer.write_count(), held.body.as_str());
+        assert_eq!(shown, outcome, "{case}: {reply:?}");
+        let links = store.list_issue_relations("acme/app", None).await.unwrap();
+        let linked = links.iter().any(|link| link.parent_or_blocked == 61);
+        assert!(!linked, "{case}: {links:?}");
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_version_that_settles_a_tie_brings_its_blockers() {
+    let now = 1_760_000_000;
+    let (blocked, unblocked) = (json!([{"number": 63}]), json!([]));
+    let gate_cleared = ("gate_cleared".to_owned(), vec![69]);
+    let became_ready = ("became_ready".to_owned(), vec![69]);
+    for (case, versions, row_changes, expected) in [
+        (
+            "only the discarded version is blocked",
+            vec![
+                ("Renamed", now, &blocked),
+                ("Issue 69", now + 1, &unblocked),
+            ],
+            false,
+            vec![gate_cleared.clone(), became_ready.clone()],
+        ),
+        (
+            "only the kept version is blocked",
+            vec![
+                ("Renamed", now, &unblocked),
+                ("Renamed twice", now, &blocked),
+            ],
+            false,
+            vec![gate_cleared.clone()],
+        ),
+        (
+            "foremand's copy changes during the read that would settle the tie",
+            vec![
+                ("Renamed", now, &unblocked),
+                ("Renamed twice", now, &blocked),
+                ("Issue 69", now + 1, &unblocked),
+            ],
+            true,
+            vec![gate_cleared, became_ready],
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(500));
+        let daemon = start_with_founder_backlog(dir.path(), writer.clone()).await;
+        let body = format!("{VISUAL_ISSUE_BODY}{}", lane_block("src/core/69.rs"));
+        let labels = [
+            "area: core",
+            "priority: p1",
+            "spec: ready",
+            "needs: decision",
+        ];
+        let kind = (Some("Task"), &labels[..]);
+        seed_issue_both(daemon.core(), &writer, (69, "Issue 69"), &body, kind).await;
+        let sock = daemon.socket_path();
+        rpc_call(sock, "verify", json!({"repo": "acme/app"})).await;
+        assert_eq!(announced(&daemon).await, [], "{case}");
+
+        let last_is_blocked = versions.last().unwrap().2 == &blocked;
+        let versions = versions.into_iter().rev().map(|(title, at, blockers)| {
+            json!({"title": title, "updatedAt": format_rfc3339_utc(at),
+                "blockedBy": {"nodes": blockers}})
+        });
+        let versions = Arc::new(Mutex::new(versions.collect::<Vec<_>>()));
+        writer.delay_answers({
+            let (store, versions) = (daemon.core().store.clone(), versions.clone());
+            move |call| {
+                let next_is_last = versions.lock().unwrap().len() == 1;
+                if !(row_changes && next_is_last && call.reads_issue()) {
+                    return None;
+                }
+                let store = store.clone();
+                Some(Box::pin(async move {
+                    let mut row = store.get_issue("acme/app", 69).await.unwrap().unwrap();
+                    row.title = "Renamed by a webhook".to_owned();
+                    store.upsert_issue(row).await.unwrap();
+                }))
+            }
+        });
+        writer.override_response(Arc::new(move |github, _, call| {
+            if call.reads_issue()
+                && let Some(Value::Object(version)) = versions.lock().unwrap().pop()
+            {
+                let issue = github.issues.get_mut("I_acme/app#69").unwrap();
+                issue.node.as_object_mut().unwrap().extend(version);
+            }
+            None
+        }));
+        let op = json!({"mode": "edit", "issue": 69, "remove_label": "needs: decision"});
+        let request = json!({"repo": "acme/app", "op": op});
+        let reply = rpc_call(sock, "tracker.issue_write", request).await;
+        let action = &reply.result().unwrap()["action"];
+        assert_eq!(action, "edited", "{case}: {reply:?}");
+        assert_eq!(announced(&daemon).await, expected, "{case}");
+        let links = daemon.core().store.list_issue_relations("acme/app", None);
+        let links = links.await.unwrap();
+        let linked = links.iter().any(|link| link.parent_or_blocked == 69);
+        assert_eq!(linked, last_is_blocked, "{case}: {links:?}");
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_body_write_leaves_the_newest_version_of_the_issue_stored() {
+    let overtaken = "Edited meanwhile";
+    for (case, read_body, read_at, keeps_write) in [
+        ("out-of-date read", VISUAL_ISSUE_BODY, 1_000, true),
+        ("concurrent edit", overtaken, 4_100_000_000, false),
+    ] {
+        let (_dir, core, _, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+        seed_visual_apply_issue(&core, &writer).await;
+        writer.change_issue_after_patch("acme/app", 60, move |node| {
+            node["body"] = json!(read_body);
+            node["updatedAt"] = json!(format_rfc3339_utc(read_at));
+        });
+        let request = visual_apply_request(false, "src/core/engine.rs", &[]);
+        let refused = handle_refine_apply(&core, request).await.unwrap();
+        assert_eq!(refused.action, RefineAction::Failed, "{case}: {refused:?}");
+        let stored = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
+        assert_eq!(stored.foreman_block_json.is_some(), keeps_write, "{case}");
+        assert_eq!(stored.body == overtaken, !keeps_write, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn each_founder_command_is_announced_once_even_when_it_fails_part_way() {
+    type Fault = fn(call: &RecordedCall, last_write: &str) -> bool;
+    type Announced = &'static [(&'static str, &'static [u64])];
+    let edit = |issue: u64, change: Value| {
+        let mut op = json!({"mode": "edit", "issue": issue});
+        op.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        json!({"repo": "acme/app", "op": op})
+    };
+    let whole_body = format!("{VISUAL_ISSUE_BODY}{}", lane_block("src/core/65.rs"));
+    let unblock = json!({"remove_blocked_by": {"number": 63}, "parent": 64});
+    let adopt = |design: u64| {
+        let mode = json!({"mode": "adopt", "adopt_issue": design, "basis": {"kind": "founder"}});
+        json!({"repo": "acme/app", "product": 66, "mode": mode})
+    };
+    let apply = |dry_run: bool| {
+        let request = visual_apply_request(dry_run, "src/core/engine.rs", &[]);
+        serde_json::to_value(request).unwrap()
+    };
+    let never: Fault = |_, _| false;
+    let cases: [(&str, Value, Fault, &str, Announced); 10] = [
+        (
+            "refine.apply",
+            apply(false),
+            never,
+            "applied",
+            &[("became_ready", &[60]), ("refinable_changed", &[61, 68])],
+        ),
+        ("refine.apply", apply(true), never, "applied", &[]),
+        (
+            "tracker.issue_write",
+            edit(62, unblock),
+            |call, _| matches!(call, RecordedCall::GraphqlMutation { query, .. } if query.contains("addSubIssue")),
+            "failed",
+            &[("became_ready", &[62])],
+        ),
+        (
+            "tracker.issue_write",
+            edit(65, json!({"body": whole_body})),
+            |call, written| written == "Patch" && call.reads_issue(),
+            "failed",
+            &[("became_ready", &[65])],
+        ),
+        (
+            "tracker.design",
+            adopt(67),
+            |call, _| matches!(call, RecordedCall::Rest { method: WriteMethod::Post, path, .. } if path.ends_with("/labels")),
+            "error",
+            &[("became_ready", &[67])],
+        ),
+        (
+            "tracker.design",
+            adopt(67),
+            |_, written| written == "Patch",
+            "error",
+            &[("became_ready", &[67])],
+        ),
+        (
+            "tracker.design",
+            adopt(68),
+            |call, written| written == "Post" && call.reads_issue(),
+            "error",
+            &[("became_ready", &[68]), ("refinable_changed", &[60, 61])],
+        ),
+        (
+            "refine.apply",
+            apply(false),
+            |call, written| written == "Post" && call.reads_issue(),
+            "partial",
+            &[("refinable_changed", &[61, 68])],
+        ),
+        (
+            "tracker.issue_write",
+            edit(61, json!({"add_label": "needs: decision"})),
+            |call, written| written == "Post" && call.reads_issue(),
+            "failed",
+            &[("refinable_changed", &[60, 68])],
+        ),
+        (
+            "tracker.issue_write",
+            edit(66, json!({"remove_label": "needs: decision"})),
+            |call, written| written == "Delete" && call.reads_issue(),
+            "failed",
+            &[("gate_cleared", &[66])],
+        ),
+    ];
+    for (op, params, fault, outcome, expected) in cases {
+        let case = format!("{op} {outcome} {expected:?}");
+        let dir = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(500));
+        let daemon = start_with_founder_backlog(dir.path(), writer.clone()).await;
+        let sock = daemon.socket_path();
+        rpc_call(sock, "verify", json!({"repo": "acme/app"})).await;
+        assert_eq!(announced(&daemon).await, [], "{case}");
+
+        let last_write = Mutex::new(String::new());
+        writer.fail_when(move |call| {
+            let mut last_write = last_write.lock().unwrap();
+            let fails = fault(call, &last_write);
+            if let RecordedCall::Rest { method, .. } = call {
+                *last_write = format!("{method:?}");
+            }
+            fails
+        });
+        let versions = Arc::new(Mutex::new(Vec::new()));
+        writer.delay_answers({
+            let (github, versions) = (Arc::downgrade(&writer), versions.clone());
+            move |call| {
+                if matches!(call, RecordedCall::Rest { .. }) {
+                    let github = github.upgrade().unwrap();
+                    let issues = &github.state().issues;
+                    let shown = issues.values().map(MockIssue::rest);
+                    versions.lock().unwrap().extend(shown);
+                }
+                None
+            }
+        });
+        let reply = rpc_call(sock, op, params).await;
+        writer.clear_faults();
+        let action = match reply.result() {
+            Some(result) => result["action"].as_str().unwrap().to_owned(),
+            None => "error".to_owned(),
+        };
+        assert_eq!(action, outcome, "{case}: {reply:?}");
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(kind, issues)| ((*kind).to_owned(), issues.to_vec()))
+            .collect();
+        assert_eq!(announced(&daemon).await, expected, "{case}");
+
+        let client = WhClient::new(daemon.webhook_addr().unwrap(), Some(ECHO_SECRET));
+        let mut known = HashMap::new();
+        let versions = std::mem::take(&mut *versions.lock().unwrap());
+        for (n, issue) in versions.into_iter().enumerate() {
+            let number = issue["number"].as_u64().unwrap();
+            if known.insert(number, issue.clone()).as_ref() != Some(&issue) {
+                let body = json!({"action": "edited", "issue": issue,
+                    "repository": {"full_name": "acme/app"}});
+                client.ok("issues", &format!("echo-{n}"), body).await;
+            }
+        }
+        assert_eq!(announced(&daemon).await, expected, "{case}: webhooks");
+        daemon.shutdown().await.unwrap();
     }
 }

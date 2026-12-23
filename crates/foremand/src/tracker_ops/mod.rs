@@ -41,12 +41,14 @@ pub(crate) use design::trusted_design_block;
 pub use hold::handle_hold;
 pub use intake::handle_issue_intake;
 pub use pr::{handle_pr_close, handle_pr_ready};
-pub(crate) use rearm_disarm::{ArmingGates, ArmingMode, AutoMerge, change_auto_merge};
+pub(crate) use rearm_disarm::{
+    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, change_auto_merge_while,
+};
 pub use rearm_disarm::{handle_disarm, handle_rearm};
 pub use retire::handle_retire;
 pub(crate) use write_tx::{
-    apply_live_pull, foreman_block_json_for, load_issue_for_write, load_pull_for_write,
-    load_pull_for_write_detailed, verify_live_body,
+    LabelWrite, apply_live_pull, foreman_block_json_for, load_issue_for_write, load_pull_for_write,
+    load_pull_for_write_detailed, verify_live_body, write_label,
 };
 
 const EDIT_GATES: [&str; 2] = ["needs: decision", "needs: human"];

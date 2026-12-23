@@ -1,6 +1,8 @@
+import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ReleaseTarget } from "../../scripts/packaging/homebrew.ts";
+import type { NativeBundleManifest } from "../../scripts/packaging/native-bundle.ts";
 import {
   NATIVE_BINARIES,
   type StageNativeBundleOptions,
@@ -81,13 +83,40 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.`,
   Apache: upstreamText("rust-1.100.1/backtrace-LICENSE-APACHE"),
 } as const;
 
+/** Names of binaries, crates, scripts and features that only tests may use. */
+export const TEST_ONLY_RE =
+  /foreman-(?:e2e|bench|test-support)|macos-e2e|test-support/;
+
+const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"];
+
+const TEST_BINARIES = ["foreman-e2e-foreman", "foreman-e2e-pair"];
+
+/** Accepts exactly the ten production programs and no test-only path. */
+export function assertProductionBundle(
+  manifest: NativeBundleManifest,
+  entries: readonly string[],
+): void {
+  const programs = Object.entries(manifest.files)
+    .filter(([, { mode }]) => (mode & 0o111) !== 0)
+    .map(([path]) => path);
+  assert.deepEqual(
+    programs.sort(),
+    [
+      ...NATIVE_BINARIES.map((name) => `bin/${name}`),
+      ...ROOT_HELPERS.map((name) => `share/foreman/libexec/${name}`),
+    ].sort(),
+  );
+  assert.equal(programs.length, 10);
+  const paths = [...Object.keys(manifest.files), ...entries];
+  assert.deepEqual(
+    paths.filter((path) => TEST_ONLY_RE.test(path)),
+    [],
+  );
+}
+
 export function createFakeBinaries(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  for (const name of [
-    ...NATIVE_BINARIES,
-    "foreman-roles-helper",
-    "foreman-rundir-helper",
-  ]) {
+  for (const name of [...NATIVE_BINARIES, ...ROOT_HELPERS, ...TEST_BINARIES]) {
     const filePath = join(dir, name);
     writeFileSync(filePath, `#!/bin/sh\necho "${name} 1.2.3"\n`, {
       mode: 0o755,

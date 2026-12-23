@@ -13,6 +13,12 @@ const noticesTests = [
   "test/notices-inventory.test.ts",
 ];
 
+const macosE2eTests = [
+  "test/macos-e2e.test.ts",
+  "test/macos-e2e-fence.test.ts",
+  "test/macos-e2e-upgrade.test.ts",
+];
+
 const inventoryTests = [
   {
     prefix: "skills/",
@@ -192,6 +198,7 @@ const inventoryTests = [
     tests: ["test/native-packaging.test.ts"],
   },
   { prefix: "scripts/mirror-ci", tests: [mirrorCiTest] },
+  { prefix: "scripts/macos-e2e/", tests: macosE2eTests },
 ];
 
 function relativeImports(text: string): string[] {

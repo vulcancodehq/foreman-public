@@ -2,9 +2,11 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { helperDigestProblems, updateHelperDigests } from "./helper-digests.ts";
+import { SHIPPED_CARGO_PACKAGES } from "./packaging/notices-document.ts";
 import {
   checkRustSourceBudget,
   isRustSourceBudget,
+  shippedGraphRules,
   type RustSourceBudget,
 } from "./rust-source-ratchets.ts";
 
@@ -419,6 +421,15 @@ const results = [
     ),
   ),
   checkTree(["--workspace", "--target=all"], banned),
+  checkTree(
+    [
+      "--target=all",
+      "--edges=normal,build",
+      "--format={p}|{f}",
+      ...SHIPPED_CARGO_PACKAGES.flatMap((name) => ["-p", name]),
+    ],
+    shippedGraphRules,
+  ),
   checkFeatureGates(),
   checkClippyAndSourceRatchets(update),
 ];

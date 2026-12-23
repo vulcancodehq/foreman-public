@@ -22,8 +22,14 @@ import {
   writeSha256Sums,
 } from "../scripts/packaging/native-release.ts";
 import { readTargetChecksums } from "../scripts/packaging/homebrew.ts";
-import { verifyBuildWorkflow } from "./support/native-build-workflows.ts";
-import { bundleOptions } from "./support/native-bundle.ts";
+import {
+  assertRefusesOtherBuilds,
+  verifyBuildWorkflow,
+} from "./support/native-build-workflows.ts";
+import {
+  assertProductionBundle,
+  bundleOptions,
+} from "./support/native-bundle.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const TEMPLATE_PATH = join(REPO_ROOT, "packaging/homebrew/foreman.rb.tmpl");
@@ -85,6 +91,7 @@ test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256
     assert.ok(entries.includes(`${result.bundleName}/NATIVE-MANIFEST.json`));
     assert.ok(entries.includes(`${result.bundleName}/bin/foreman`));
     assert.ok(entries.includes(`${result.bundleName}/bin/foreman-diagd`));
+    assertProductionBundle(result.manifest, entries);
     assert.equal(
       writeSha256Sums([result.tarballPath], join(options.outDir, "SHA256SUMS")),
       `${actualSha}  foreman-1.2.3-aarch64-apple-darwin.tar.gz\n`,
@@ -192,16 +199,17 @@ test("readTargetChecksums and native-release CLI reject traversal, symlinks and 
   }
 });
 
+test("build workflows refuse every Cargo invocation except the shipped build", () => {
+  for (const name of ["build-binaries.yml", "release-binaries.yml"] as const)
+    assertRefusesOtherBuilds(readFileSync(join(WORKFLOWS, name), "utf8"), name);
+});
+
 const lock = { group: "foreman-release-main", "cancel-in-progress": false };
 const fallbackInput = { type: "boolean", required: false, default: false };
 
 test("the public build workflow runs the hosted matrix with no secrets and pinned actions", () => {
   const yaml = readFileSync(join(WORKFLOWS, "build-binaries.yml"), "utf8");
-  const workflow = verifyBuildWorkflow(yaml, [
-    "macos-15",
-    "ubuntu-24.04",
-    "ubuntu-24.04-arm",
-  ]);
+  const workflow = verifyBuildWorkflow(yaml, "build-binaries.yml");
   assert.doesNotMatch(
     yaml,
     /environment:|secrets|create-github-app-token|rust-cache/,
@@ -232,11 +240,7 @@ test("the public build workflow runs the hosted matrix with no secrets and pinne
 
 test("private native publication accepts artifacts from exactly one build path", () => {
   const yaml = readFileSync(join(WORKFLOWS, "release-binaries.yml"), "utf8");
-  const workflow = verifyBuildWorkflow(yaml, [
-    "${{ fromJSON(vars.CI_MACOS_RUNS_ON || '\"macos-15\"') }}",
-    "${{ fromJSON(vars.CI_RUNS_ON || '\"ubuntu-24.04\"') }}",
-    "${{ fromJSON(vars.CI_LINUX_ARM_RUNS_ON || '\"ubuntu-24.04-arm\"') }}",
-  ]);
+  const workflow = verifyBuildWorkflow(yaml, "release-binaries.yml");
   assert.doesNotMatch(yaml, /^  (?:push|pull_request(?:_target)?|release):/m);
   assert.doesNotMatch(yaml, /RELEASE_SIGNING_KEY/);
   for (const job of ["mirror-build", "build", "publish"])

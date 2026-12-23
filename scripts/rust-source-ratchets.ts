@@ -1,6 +1,18 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+/** Rules for `cargo tree --format "{p}|{f}"` lines of the shipped packages. */
+export const shippedGraphRules: readonly [string, RegExp][] = [
+  [
+    "test-only crate in the shipped graph",
+    /^foreman-(?:e2e|bench|test-support)\s/,
+  ],
+  [
+    "test-support feature in the shipped graph",
+    /\|(?:[^|]*,)?test-support(?:,|\s|$)/,
+  ],
+];
+
 function allowLint(lint: string): RegExp {
   return new RegExp(
     String.raw`#!?\[[^\]]*\b(?:allow|expect)\([^)]*\bclippy::${lint}\b[^)]*\)[^\]]*\]`,

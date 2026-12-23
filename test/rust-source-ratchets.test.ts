@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkRustSourceBudget } from "../scripts/rust-source-ratchets.ts";
+import {
+  checkRustSourceBudget,
+  shippedGraphRules,
+} from "../scripts/rust-source-ratchets.ts";
 
 const source = String.raw`
 //! Track 5A and migration_tracker.md
@@ -85,4 +88,24 @@ test("Rust source ratchets distinguish comments, attributes and literals with LF
       );
     }
   }
+});
+
+test("the shipped graph rules find test crates and test features", () => {
+  const root = "(/workspace/crates/x)";
+  const cases = [
+    [`foreman-cli v1.2.3 ${root}|default`, []],
+    ["tokio v1.0.0|default,rt,test-util", []],
+    [`foreman-ipc v1.2.3 ${root}|async-server,default (*)`, []],
+    [`foreman-e2e v1.2.3 ${root}|`, [0]],
+    [`foreman-test-support v1.2.3 ${root}|default`, [0]],
+    [`foremand v1.2.3 ${root}|default,test-support`, [1]],
+    [`foreman-store v1.2.3 ${root}|test-support (*)`, [1]],
+    [`foreman-cli v1.2.3 ${root}|test-support,zeta`, [1]],
+  ] as const;
+  for (const [line, expected] of cases)
+    assert.deepEqual(
+      shippedGraphRules.flatMap(([, rule], i) => (rule.test(line) ? [i] : [])),
+      expected,
+      line,
+    );
 });

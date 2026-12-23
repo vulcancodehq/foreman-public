@@ -1,6 +1,6 @@
 {
   "name": "@vulcancodehq/foreman",
-  "version": "0.320.1",
+  "version": "0.321.0",
   "private": true,
   "description": "Issue-driven orchestrator for autonomous implementer lanes",
   "type": "module",

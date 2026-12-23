@@ -415,9 +415,13 @@ fn offline_context_routes_ci_profile_upgrade_state_and_config_e2e() {
         assert_eq!(after_install[0]["step"], "roles-helper");
         let manifest_steps = &after_install[1..skills];
         let manifest_steps = if cfg!(target_os = "macos") {
-            let (rundir, manifests) = manifest_steps.split_last().unwrap();
-            assert_eq!(rundir["step"], "rundir");
-            assert_eq!(rundir["status"], "planned");
+            let (manifests, rundir) = manifest_steps
+                .split_last_chunk::<2>()
+                .expect("rundir steps");
+            for (step, name) in rundir.iter().zip(["rundir-helper", "rundir"]) {
+                assert_eq!(step["step"], name);
+                assert_eq!(step["status"], "planned");
+            }
             manifests
         } else {
             manifest_steps

@@ -52,6 +52,7 @@ crates:
     - negative-security-isolation
     - visual-qa-and-pr-check
   foreman-roles-helper: [upgrade-doctor, negative-security-isolation]
+  foreman-rundir-helper: [upgrade-doctor, negative-security-isolation]
   foreman-reviewerd:
     - upgrade-doctor
     - negative-security-isolation

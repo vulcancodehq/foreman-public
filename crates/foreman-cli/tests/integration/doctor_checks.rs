@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use foreman_ipc::PeerCredentials;
+use foreman_ipc::privilege::rundir::{
+    Accounts, DirOwner, RundirLayout, RundirRequest, RundirRoots,
+};
+use foreman_ipc::{IpcError, PeerCredentials, current_egid};
 use foreman_protocol::SocketEndpoint;
 use serde_json::json;
 
@@ -15,23 +18,63 @@ use super::*;
 use crate::lane_pair::LaneRecord;
 use crate::upgrade::rundir::{Rundir, plist_path};
 
+struct FakeAccounts(fn(&str) -> Result<Option<DirOwner>, IpcError>);
+
+impl Accounts for FakeAccounts {
+    fn user_exists(&self, _uid: u32) -> Result<bool, IpcError> {
+        Ok(true)
+    }
+
+    fn service(&self, name: &str) -> Result<Option<DirOwner>, IpcError> {
+        (self.0)(name)
+    }
+}
+
+fn current_owner() -> DirOwner {
+    DirOwner {
+        uid: current_euid(),
+        gid: current_egid(),
+    }
+}
+
+fn rundir_tmp() -> tempfile::TempDir {
+    foreman_protocol::fs::trust_process_temp_dir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    chown(tmp.path(), None, Some(current_egid())).unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    tmp
+}
+
+const LEGACY_PLIST: &str = r#"<plist version="1.0"><dict>
+    <key>Label</key><string>com.vulcancodehq.foreman.rundir</string>
+    <key>ProgramArguments</key><array><string>/opt/homebrew/bin/foreman</string>
+    <string>__foreman-install-release</string><string>ensure-rundir</string>
+    <string>--run-dir</string><string>/var/run/foreman</string>
+    <string>--lane-dir</string><string>/var/run/foreman/lane</string>
+    <string>--uid</string><string>501</string><string>--gid</string><string>20</string></array>
+    <key>RunAtLoad</key><true/><key>ProcessType</key><string>Standard</string>
+    </dict></plist>"#;
+
 #[test]
 fn macos_foremand_checks_report_missing_and_drifted_boot_provisioning() {
-    let tmp = tempfile::tempdir().unwrap();
-    let prefix = tmp.path().join("prefix");
-    let run_dir = tmp.path().join("foreman");
+    let tmp = rundir_tmp();
+    let helper = tmp.path().join("rundir-helper");
+    let run_dir = tmp.path().join("run");
     let boot_plist = plist_path(tmp.path());
-    let owner = current_euid();
-    let uid = owner.max(1);
-    let gid = foreman_ipc::current_egid();
-    let rundir = Rundir::for_socket(
-        Path::new("/var/run/foreman/lane/foremand-lane.sock"),
-        &prefix,
+    let owner = current_owner();
+    let gid = owner.gid;
+    let uid = owner.uid.max(1);
+    let rundir = Rundir::new(
+        Ok(Some("/var/run/foreman/lane/foremand-lane.sock".into())),
+        DirOwner { uid, gid },
+        RundirRoots {
+            run_dir: run_dir.clone(),
+            log_dir: tmp.path().join("log"),
+            owner,
+        },
+        &helper,
         tmp.path(),
-        uid,
-        gid,
-    )
-    .unwrap();
+    );
     let opts = DoctorOptions {
         socket: Some(tmp.path().join("foremand.sock")),
         run_dir: run_dir.clone(),
@@ -39,9 +82,13 @@ fn macos_foremand_checks_report_missing_and_drifted_boot_provisioning() {
     };
     let (mut foremand, _) = probe_foremand_socket(&opts, uid);
     let mut lane = probe_foremand_lane_socket(&opts, None, uid);
-    report_rundir_findings(&mut foremand, &mut lane, &rundir, &run_dir, owner);
+    report_rundir_findings(&mut foremand, &mut lane, &rundir, owner);
     assert_eq!(foremand.status, CheckStatus::Fail);
-    assert!(foremand.detail.contains("/var/run/foreman/lane"));
+    assert!(
+        foremand
+            .detail
+            .contains(&format!("{} is missing", run_dir.display()))
+    );
     let repair = foremand.remediation.unwrap();
     assert!(repair.contains("`foreman upgrade`") && !repair.contains("--force"));
 
@@ -49,23 +96,36 @@ fn macos_foremand_checks_report_missing_and_drifted_boot_provisioning() {
         r#"<plist version="1.0"><dict>
         <key>Label</key><string>com.vulcancodehq.foreman.rundir</string>
         <key>ProgramArguments</key><array>
-        <string>{}/bin/foreman</string><string>__foreman-install-release</string>
-        <string>ensure-rundir</string>
+        <string>{}</string>
         <string>--run-dir</string><string>/var/run/foreman</string>
+        <string>--log-dir</string><string>/var/log/foreman</string>
         <string>--lane-dir</string><string>/var/run/foreman/lane</string>
         <string>--uid</string><string>{uid}</string><string>--gid</string><string>{gid}</string>
         </array>
         <key>RunAtLoad</key><true/>
         <key>ProcessType</key><string>Standard</string>
         </dict></plist>"#,
-        prefix.display(),
+        helper.display(),
     );
     let drifted = expected.replace("<string>Standard</string>", "<string>Background</string>");
-    let mismatched_owner = if owner == 0 { 1 } else { 0 };
+    let legacy = expected.replace(
+        &format!("<string>{}</string>", helper.display()),
+        "<string>/opt/homebrew/bin/foreman</string><string>__foreman-install-release</string>",
+    );
+    let mismatched_owner = DirOwner {
+        uid: owner.uid + 1,
+        ..owner
+    };
+    let mismatched_group = DirOwner {
+        gid: gid + 1,
+        ..owner
+    };
     for (contents, plist_owner, expected_status) in [
         (None, owner, CheckStatus::Warn),
         (Some(drifted.as_str()), owner, CheckStatus::Warn),
+        (Some(legacy.as_str()), owner, CheckStatus::Warn),
         (Some(expected.as_str()), mismatched_owner, CheckStatus::Warn),
+        (Some(expected.as_str()), mismatched_group, CheckStatus::Warn),
         (Some(expected.as_str()), owner, CheckStatus::Pass),
     ] {
         if let Some(contents) = contents {
@@ -86,7 +146,7 @@ fn macos_foremand_checks_report_missing_and_drifted_boot_provisioning() {
             "",
             None,
         );
-        report_rundir_findings(&mut foremand, &mut lane, &rundir, &run_dir, plist_owner);
+        report_rundir_findings(&mut foremand, &mut lane, &rundir, plist_owner);
         assert_eq!(foremand.status, CheckStatus::Pass);
         assert_eq!(lane.status, expected_status);
         assert_eq!(
@@ -103,6 +163,214 @@ fn macos_foremand_checks_report_missing_and_drifted_boot_provisioning() {
                 EXIT_FINDINGS
             },
         );
+    }
+}
+
+#[test]
+fn rundir_check_verifies_the_helper_and_directories_of_installed_accounts() {
+    let tmp = rundir_tmp();
+    let base = tmp.path().canonicalize().unwrap();
+    let owner = current_owner();
+    let founder = DirOwner {
+        uid: owner.uid.max(1),
+        ..owner
+    };
+    let roots = RundirRoots {
+        run_dir: base.join("run"),
+        log_dir: base.join("log"),
+        owner,
+    };
+    let libexec = base.join("libexec");
+    let helper = libexec.join("rundir-helper");
+    let launchd_dir = base.join("LaunchDaemons");
+    let boot_plist = plist_path(&launchd_dir);
+    let lane_dir = "/var/run/foreman/lane";
+    let rundir = Rundir::new(
+        Ok(Some(Path::new(lane_dir).join("foremand-lane.sock"))),
+        founder,
+        roots.clone(),
+        &helper,
+        &launchd_dir,
+    );
+    let accounts = FakeAccounts(|user| Ok((user != "vulcan-qa").then(current_owner)));
+    let request = RundirRequest::new(RUN_DIR, lane_dir, founder).unwrap();
+    let expect = |finding: Option<&Path>| {
+        let report = probe_rundir(&rundir, owner, &accounts);
+        match finding {
+            None => assert_eq!(report.status, CheckStatus::Pass, "{}", report.detail),
+            Some(path) => {
+                assert_eq!(report.status, CheckStatus::Warn, "{path:?}");
+                assert!(report.detail.contains(path.to_str().unwrap()));
+                assert!(
+                    report
+                        .remediation
+                        .as_ref()
+                        .unwrap()
+                        .contains("foreman upgrade")
+                );
+            }
+        }
+        let healthy = finding.is_none();
+        let exit = DoctorReport::from_checks(true, vec![report]).exit_code();
+        assert_eq!(exit == EXIT_OK, healthy);
+    };
+
+    expect(Some(&helper));
+    expect(Some(&boot_plist));
+    fs::create_dir(&libexec).unwrap();
+    fs::create_dir(&launchd_dir).unwrap();
+    fs::write(&helper, "helper").unwrap();
+    let args: String = std::iter::once(helper.display().to_string())
+        .chain(request.to_args())
+        .map(|arg| format!("<string>{arg}</string>"))
+        .collect();
+    fs::write(
+        &boot_plist,
+        format!(
+            r#"<plist version="1.0"><dict>
+            <key>Label</key><string>com.vulcancodehq.foreman.rundir</string>
+            <key>ProgramArguments</key><array>{args}</array>
+            <key>RunAtLoad</key><true/><key>ProcessType</key><string>Standard</string>
+            </dict></plist>"#
+        ),
+    )
+    .unwrap();
+    for (path, mode) in [
+        (&libexec, 0o755),
+        (&launchd_dir, 0o755),
+        (&helper, 0o755),
+        (&boot_plist, 0o644),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    RundirLayout::resolve(&roots, &request, &accounts)
+        .unwrap()
+        .provision()
+        .unwrap();
+    expect(None);
+
+    for (path, mode) in [
+        (helper.clone(), 0o775),
+        (libexec.clone(), 0o775),
+        (launchd_dir.clone(), 0o777),
+        (boot_plist.clone(), 0o664),
+        (roots.run_dir.join("lane"), 0o700),
+        (roots.run_dir.join("broker"), 0o775),
+        (roots.log_dir.join("brokerd"), 0o750),
+        (roots.log_dir.clone(), 0o700),
+    ] {
+        let healthy = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        expect(Some(&path));
+        fs::set_permissions(&path, healthy).unwrap();
+        expect(None);
+    }
+    #[cfg(target_os = "macos")]
+    for (path, entry) in [
+        (&helper, "everyone allow write"),
+        (&boot_plist, "everyone allow write"),
+        (&libexec, "everyone allow add_file,delete_child"),
+        (&launchd_dir, "everyone allow add_file,delete_child"),
+        (&roots.run_dir, "everyone allow add_file,delete_child"),
+        (&roots.run_dir.join("broker"), "everyone allow list"),
+    ] {
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status();
+            assert!(status.unwrap().success(), "{args:?}");
+        };
+        chmod(&["+a", entry]);
+        expect(Some(path));
+        chmod(&["-N"]);
+        expect(None);
+    }
+    for path in [
+        &helper,
+        &libexec,
+        &launchd_dir,
+        &roots.log_dir.join("diagd"),
+    ] {
+        let saved = base.join("saved");
+        fs::rename(path, &saved).unwrap();
+        expect(Some(path));
+        symlink(&saved, path).unwrap();
+        expect(Some(path));
+        fs::remove_file(path).unwrap();
+        fs::rename(&saved, path).unwrap();
+        expect(None);
+    }
+
+    let other_user = DirOwner {
+        uid: owner.uid + 1,
+        ..owner
+    };
+    let other_group = DirOwner {
+        gid: owner.gid + 1,
+        ..owner
+    };
+    for (stranger, untrusted) in [(other_user, &base), (other_group, &helper)] {
+        let report = probe_rundir(&rundir, stranger, &accounts);
+        assert_eq!(report.status, CheckStatus::Warn);
+        assert!(report.detail.contains(untrusted.to_str().unwrap()));
+    }
+    let failing = FakeAccounts(|user| {
+        Err(IpcError::UserLookup {
+            user: user.to_owned(),
+            source: nix::errno::Errno::EIO,
+        })
+    });
+    assert_eq!(
+        probe_rundir(&rundir, owner, &failing).status,
+        CheckStatus::Warn
+    );
+    let all = probe_rundir(&rundir, owner, &FakeAccounts(|_| Ok(Some(current_owner()))));
+    assert!(
+        all.detail
+            .contains(roots.log_dir.join("qad").to_str().unwrap())
+    );
+}
+
+#[test]
+fn rundir_check_flags_unneeded_legacy_boot_jobs_and_reserved_lane_directories() {
+    let tmp = rundir_tmp();
+    let owner = current_owner();
+    let boot_plist = plist_path(tmp.path());
+    let reserved = "/var/run/foreman/Broker/foremand-lane.sock";
+    for (socket, legacy, expected) in [
+        (Ok(Some("/elsewhere/lane.sock")), false, CheckStatus::Skip),
+        (Ok(Some("/elsewhere/lane.sock")), true, CheckStatus::Warn),
+        (Ok(None), true, CheckStatus::Warn),
+        (Err("unreadable".to_owned()), false, CheckStatus::Skip),
+        (Err("unreadable".to_owned()), true, CheckStatus::Warn),
+        (Ok(Some(reserved)), false, CheckStatus::Warn),
+        (Ok(Some(reserved)), true, CheckStatus::Warn),
+    ] {
+        if legacy {
+            fs::write(&boot_plist, LEGACY_PLIST).unwrap();
+            fs::set_permissions(&boot_plist, fs::Permissions::from_mode(0o644)).unwrap();
+        } else {
+            let _ = fs::remove_file(&boot_plist);
+        }
+        let is_reserved = socket == Ok(Some(reserved));
+        let rundir = Rundir::new(
+            socket.map(|path| path.map(Into::into)),
+            owner,
+            RundirRoots {
+                run_dir: tmp.path().join("run"),
+                log_dir: tmp.path().join("log"),
+                owner,
+            },
+            &tmp.path().join("rundir-helper"),
+            tmp.path(),
+        );
+        let report = probe_rundir(&rundir, owner, &FakeAccounts(|_| Ok(None)));
+        assert_eq!(report.status, expected, "{}", report.detail);
+        assert_eq!(report.detail.contains("reserved"), is_reserved);
+        assert_eq!(report.detail.contains(boot_plist.to_str().unwrap()), legacy);
+        let exit = DoctorReport::from_checks(true, vec![report]).exit_code();
+        assert_eq!(exit == EXIT_OK, expected == CheckStatus::Skip);
     }
 }
 

@@ -5,27 +5,26 @@ mod transaction;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::{Parser, Subcommand};
 use foreman_ipc::cli::{CliError, emit_cli_error};
-use foreman_ipc::{current_euid, open_dir_nofollow, open_subdir_nofollow, open_trusted_dir_chain};
-use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, RUN_DIR};
-use nix::errno::Errno;
-use nix::fcntl::{AtFlags, openat};
-use nix::sys::stat::{Mode, fchmod, fstat, fstatat, mkdirat};
-use nix::unistd::{Gid, Uid, fchown};
+use foreman_ipc::privilege::has_extended_acl;
+use foreman_ipc::privilege::rundir::{DirOwner, RundirLayout, RundirRequest, RundirRoots};
+use foreman_ipc::{IpcError, current_euid, open_dir_nofollow, open_trusted_dir_chain};
+use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR};
+use nix::fcntl::AtFlags;
+use nix::sys::stat::fstatat;
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::atomic_rename::{RenameMode, rename_at};
 
 use super::ops::interactive_stdout;
-use super::rundir::{PRIVATE_RUN_DIR, child_name};
 use super::validate_absolute_path;
-use dirs::{DIR_FLAGS, InstallDir};
+use dirs::InstallDir;
 pub(super) use source::{SharedAssets, SourceDir};
 pub(super) use transaction::InstallTransaction;
 
@@ -65,10 +64,7 @@ impl ElevatedOperation {
                 lane_dir,
                 uid,
                 gid,
-            } => {
-                let child = validate_rundir(&run_dir, &lane_dir, uid, gid)?;
-                ensure_rundir_at(Path::new(PRIVATE_RUN_DIR), child, uid, gid)
-            }
+            } => ensure_lane_rundir(&run_dir, &lane_dir, DirOwner { uid, gid }),
         }
     }
 
@@ -206,77 +202,69 @@ pub(super) fn install_native_writable(bundle: &Path, prefix: &Path) -> Result<()
     transaction.publish()
 }
 
-pub(super) fn validate_rundir<'a>(
-    run_dir: &Path,
-    lane_dir: &'a Path,
-    uid: u32,
-    gid: u32,
-) -> Result<&'a str, String> {
-    let Some(run_dir @ (RUN_DIR | PRIVATE_RUN_DIR)) = run_dir.to_str() else {
-        return Err(format!("--run-dir must be {RUN_DIR} or {PRIVATE_RUN_DIR}"));
-    };
-    if uid == 0 || uid == u32::MAX || gid == u32::MAX {
-        return Err("--uid must be a non-root UID and --gid must be a valid GID".to_owned());
-    }
-    lane_dir
-        .to_str()
-        .and_then(|path| child_name(run_dir, path))
-        .ok_or_else(|| {
-            format!("--lane-dir must be a direct child with a safe name under {run_dir}")
-        })
-}
-
-pub(super) fn ensure_rundir_at(
-    run_dir: &Path,
-    child: &str,
-    uid: u32,
-    gid: u32,
-) -> Result<(), String> {
-    let (parent, name) = parent_name(run_dir).map_err(|err| err.to_string())?;
-    let parts: Vec<_> = parent
-        .strip_prefix("/")
-        .ok()
-        .and_then(Path::to_str)
-        .ok_or_else(|| format!("invalid runtime directory {}", run_dir.display()))?
-        .split('/')
-        .collect();
-    let parent = open_subdir_nofollow(Path::new("/"), &parts).map_err(|err| err.to_string())?;
-    let run_fd = ensure_owned_directory(&parent, name, 0, 0)
-        .map_err(|err| format!("{}: {err}", run_dir.display()))?;
-    ensure_owned_directory(&run_fd, OsStr::new(child), uid, gid)
-        .map_err(|err| format!("{}: {err}", run_dir.join(child).display()))?;
-    Ok(())
-}
-
-fn ensure_owned_directory(
-    parent: &OwnedFd,
-    name: &OsStr,
-    uid: u32,
-    gid: u32,
-) -> io::Result<OwnedFd> {
-    let mode = Mode::from_bits_truncate(0o755);
-    match mkdirat(parent, name, mode) {
-        Ok(()) | Err(Errno::EEXIST) => {}
-        Err(err) => return Err(err.into()),
-    }
-    let fd = openat(parent, name, DIR_FLAGS, Mode::empty())?;
-    let stat = fstat(&fd)?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return Err(io::Error::other("expected a directory"));
-    }
-    if current_euid() == 0 && (stat.st_uid != uid || stat.st_gid != gid) {
-        fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
-    }
-    fchmod(&fd, mode)?;
-    Ok(fd)
+fn ensure_lane_rundir(run_dir: &Path, lane_dir: &Path, founder: DirOwner) -> Result<(), String> {
+    let request = RundirRequest::new(
+        &run_dir.to_string_lossy(),
+        &lane_dir.to_string_lossy(),
+        founder,
+    )?;
+    RundirLayout::lane_only(&RundirRoots::system(), &request)
+        .and_then(|layout| layout.provision())
+        .map_err(|err| err.to_string())
 }
 
 pub(super) fn open_asset(path: &Path) -> Result<Option<File>, String> {
-    match source::open_regular(path) {
+    optional_asset(path, source::open_regular(path))
+}
+
+pub(super) fn open_trusted_asset(path: &Path, owner: u32) -> Result<Option<File>, String> {
+    let (parent, name) = parent_name(path).map_err(|err| err.to_string())?;
+    match open_trusted_dir_chain(parent, Some(owner)) {
+        Ok(dir) => optional_asset(path, source::open_regular_at(&dir, name)),
+        Err(IpcError::IoPath { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn optional_asset(path: &Path, opened: io::Result<File>) -> Result<Option<File>, String> {
+    match opened {
         Ok(file) => Ok(Some(file)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("cannot open {}: {err}", path.display())),
     }
+}
+
+pub(super) fn open_system_file(path: &Path, owner: DirOwner, mode: u32) -> Result<File, String> {
+    let file = open_trusted_asset(path, owner.uid)?
+        .ok_or_else(|| format!("{} is missing", path.display()))?;
+    check_system_file(path, &file, owner, mode)?;
+    Ok(file)
+}
+
+pub(super) fn check_system_file(
+    path: &Path,
+    file: &File,
+    owner: DirOwner,
+    mode: u32,
+) -> Result<(), String> {
+    let error = |err: io::Error| format!("{}: {err}", path.display());
+    let metadata = file.metadata().map_err(error)?;
+    let actual = metadata.mode() & 0o7777;
+    let DirOwner { uid, gid } = owner;
+    if (metadata.uid(), metadata.gid(), actual) != (uid, gid, mode) {
+        return Err(format!(
+            "{} has owner {}:{} and mode {actual:04o}, expected {uid}:{gid} and {mode:04o}",
+            path.display(),
+            metadata.uid(),
+            metadata.gid()
+        ));
+    }
+    if has_extended_acl(file).map_err(error)? {
+        return Err(format!("{} must not have an extended ACL", path.display()));
+    }
+    Ok(())
 }
 
 pub(super) fn read_asset(path: &Path, mut file: File) -> Result<Vec<u8>, String> {
@@ -305,14 +293,17 @@ pub(super) enum SystemAsset {
 pub(super) fn replace_system_asset(
     staged: &Path,
     dest: &Path,
-    owner: u32,
+    owner: DirOwner,
     asset: SystemAsset,
     invoke: impl Fn(&str, &[&OsStr]) -> Result<(), String>,
 ) -> Result<(), String> {
     let (source_dir, name) = parent_name(staged).map_err(|err| err.to_string())?;
     let (dest_dir, _) = parent_name(dest).map_err(|err| err.to_string())?;
     open_trusted_dir_chain(source_dir, Some(current_euid())).map_err(|err| err.to_string())?;
-    open_trusted_dir_chain(dest_dir, Some(owner)).map_err(|err| err.to_string())?;
+    if matches!(asset, SystemAsset::CreateOrReplace(_)) {
+        create_missing_system_dirs(dest_dir, owner.uid, &invoke)?;
+    }
+    open_trusted_dir_chain(dest_dir, Some(owner.uid)).map_err(|err| err.to_string())?;
     let validate_destination = || match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_file() => Ok(()),
         Ok(_) => Err(format!("{} must be a non-symlink file", dest.display())),
@@ -331,19 +322,27 @@ pub(super) fn replace_system_asset(
         _ => return Err(format!("cannot use temporary path {}", temp.display())),
     }
     let (SystemAsset::Existing(mode) | SystemAsset::CreateOrReplace(mode)) = asset;
-    let mode = format!("{mode:04o}");
+    let octal = format!("{mode:04o}");
     let install = [
         OsStr::new("-o"),
         OsStr::new("0"),
         OsStr::new("-g"),
         OsStr::new("0"),
         OsStr::new("-m"),
-        OsStr::new(&mode),
+        OsStr::new(&octal),
         OsStr::new("--"),
         staged.as_os_str(),
         temp.as_os_str(),
     ];
     let replace = invoke("/usr/bin/install", &install).and_then(|()| {
+        // macOS install(1) copies the source ACL, and new files inherit the directory's.
+        let staged = open_trusted_asset(&temp, owner.uid)?
+            .ok_or_else(|| format!("{} is missing", temp.display()))?;
+        if has_extended_acl(&staged).map_err(|err| format!("{}: {err}", temp.display()))? {
+            // BSD chmod treats `--` after -N as a file name.
+            invoke("/bin/chmod", &[OsStr::new("-N"), temp.as_os_str()])?;
+        }
+        check_system_file(&temp, &staged, owner, mode)?;
         validate_destination()?;
         invoke(
             "/bin/mv",
@@ -373,6 +372,29 @@ pub(super) fn replace_system_asset(
             )),
         },
     }
+}
+
+fn create_missing_system_dirs(
+    dir: &Path,
+    owner: u32,
+    invoke: impl Fn(&str, &[&OsStr]) -> Result<(), String>,
+) -> Result<(), String> {
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|path| {
+            fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        })
+        .collect();
+    let (Some(first), true) = (missing.last(), dir.is_absolute()) else {
+        return Ok(());
+    };
+    let (existing, _) = parent_name(first).map_err(|err| err.to_string())?;
+    open_trusted_dir_chain(existing, Some(owner)).map_err(|err| err.to_string())?;
+    let mut args = ["-d", "-o", "0", "-g", "0", "-m", "0755", "--"]
+        .map(OsStr::new)
+        .to_vec();
+    args.extend(missing.iter().rev().map(|path| path.as_os_str()));
+    invoke("/usr/bin/install", &args)
 }
 
 pub(super) fn stage_in(dir: &Path) -> Result<TempDir, String> {
@@ -426,7 +448,7 @@ pub(super) fn replace_installed(
     Ok(staged)
 }
 
-fn parent_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
+pub(super) fn parent_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
     path.parent()
         .zip(path.file_name())
         .ok_or_else(|| io::Error::other(format!("invalid installation path {}", path.display())))

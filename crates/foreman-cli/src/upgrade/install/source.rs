@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, Permissions};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -277,7 +278,14 @@ pub(super) fn write_file(mut input: File, dir: &File, name: &OsStr, mode: u32) -
 }
 
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {
-    let file = File::from(open(path, INPUT_FLAGS, Mode::empty())?);
+    require_regular(open(path, INPUT_FLAGS, Mode::empty())?.into())
+}
+
+pub(super) fn open_regular_at(dir: &OwnedFd, name: &OsStr) -> io::Result<File> {
+    require_regular(openat(dir, name, INPUT_FLAGS, Mode::empty())?.into())
+}
+
+fn require_regular(file: File) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(Errno::EINVAL.into());
     }

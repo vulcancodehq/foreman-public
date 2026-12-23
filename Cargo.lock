@@ -986,6 +986,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "foreman-rundir-helper"
+version = "0.317.4"
+dependencies = [
+ "foreman-ipc",
+ "foreman-protocol",
+ "tempfile",
+]
+
+[[package]]
 name = "foreman-runtime"
 version = "0.317.4"
 dependencies = [

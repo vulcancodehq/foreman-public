@@ -19,6 +19,7 @@ members = [
     "crates/foremand",
     "crates/foreman-cli",
     "crates/foreman-roles-helper",
+    "crates/foreman-rundir-helper",
     "crates/pair-cli",
     "crates/foreman-e2e",
     "crates/foreman-bench",

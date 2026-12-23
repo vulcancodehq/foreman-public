@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use foreman_ipc::IpcError;
+use foreman_ipc::privilege::rundir::{Accounts, DirOwner, SystemAccounts};
 use foreman_protocol::StatusParams;
 use serde_json::Value;
 
@@ -60,7 +61,8 @@ pub(super) trait UpgradeOps {
     ) -> Result<CmdOutput, String>;
     fn run_host_command(&self, argv: &[String], path_env: &str) -> Result<CmdOutput, String>;
     fn lane_home(&self, user: &str) -> Result<Option<PathBuf>, String>;
-    fn system_asset_owner(&self) -> u32;
+    fn accounts(&self) -> &dyn Accounts;
+    fn system_asset_owner(&self) -> DirOwner;
     fn replace_system_asset(
         &self,
         staged: &Path,
@@ -252,8 +254,12 @@ impl UpgradeOps for RealUpgradeOps {
         run_captured(&mut cmd, program)
     }
 
-    fn system_asset_owner(&self) -> u32 {
-        0
+    fn accounts(&self) -> &dyn Accounts {
+        &SystemAccounts
+    }
+
+    fn system_asset_owner(&self) -> DirOwner {
+        DirOwner { uid: 0, gid: 0 }
     }
 
     fn replace_system_asset(

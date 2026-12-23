@@ -77,6 +77,7 @@ jobs:
           cargo build --locked --release --target "$TARGET" \
             -p foreman-cli \
             -p foreman-roles-helper \
+            -p foreman-rundir-helper \
             -p pair-cli \
             -p foremand \
             -p foreman-brokerd \

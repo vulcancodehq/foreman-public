@@ -1,10 +1,13 @@
 //! Descriptor-pinned directories, Unix sockets, and privilege dropping.
 
+mod acl;
 mod cred_drop;
 mod dir_tree;
 mod fs_trust;
+pub mod rundir;
 mod socket_bind;
 
+pub use acl::has_extended_acl;
 pub use cred_drop::{PrivilegeDropOutcome, TargetUser, drop_privileges_permanently};
 pub use dir_tree::{
     ensure_owned_dir_traversable, ensure_private_dir_tree, ensure_private_leaf_dir_tree,

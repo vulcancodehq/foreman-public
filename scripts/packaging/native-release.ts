@@ -45,7 +45,7 @@ export const NATIVE_BINARIES = [
   "foreman-diagd",
 ] as const;
 
-const ROLES_HELPER = "foreman-roles-helper";
+const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"] as const;
 
 const LAUNCHD_PLIST_RE = /^com\.vulcancodehq\.foreman\.[a-z]+\.plist$/;
 const QA_SHIMS = [
@@ -126,16 +126,16 @@ function stageExecutable(src: string, dest: string): void {
   copyFileWithMode(src, dest, 0o755);
 }
 
-// The roles helper is staged under share/ rather than bin/ so `foreman upgrade`, and a
-// rollback to an older bundle, which both require every binary in bin/, stay unchanged.
 function stageBinaries(targetDir: string, bundleDir: string): void {
   for (const binary of NATIVE_BINARIES) {
     stageExecutable(join(targetDir, binary), join(bundleDir, "bin", binary));
   }
-  stageExecutable(
-    join(targetDir, ROLES_HELPER),
-    join(bundleDir, "share", "foreman", "libexec", ROLES_HELPER),
-  );
+  for (const helper of ROOT_HELPERS) {
+    stageExecutable(
+      join(targetDir, helper),
+      join(bundleDir, "share", "foreman", "libexec", helper),
+    );
+  }
 }
 
 function stageShareAssets(repoRoot: string, bundleDir: string): void {

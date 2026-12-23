@@ -29,6 +29,7 @@ const tokioRx = /^tokio(?:[-_][a-z0-9_-]+)?\s+v\d/;
 const zeroTokio = [
   ["foreman-cli"],
   ["foreman-roles-helper"],
+  ["foreman-rundir-helper"],
   ["pair-cli"],
   ["foreman-contract"],
   ["foreman-host-config"],
@@ -55,6 +56,7 @@ const featureGateChecks: readonly (readonly string[])[] = [
   ["-p", "foreman-runtime", "--no-default-features"],
   ["-p", "foreman-cli"],
   ["-p", "foreman-roles-helper"],
+  ["-p", "foreman-rundir-helper"],
   ["-p", "pair-cli"],
   ["-p", "foreman-contract"],
 ];

@@ -4,6 +4,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use foreman_ipc::cli::JsonView;
+use foreman_ipc::privilege::rundir::{Accounts, DirOwner, RundirRoots};
 use foreman_ipc::{
     IpcError, SyncRpcConfig, SyncUnixRpcClient, is_trusted_ancestor_meta, open_trusted_dir_chain,
 };
@@ -12,8 +13,7 @@ use serde_json::{Value, json};
 use super::{CheckStatus, DoctorCheck, DoctorOptions, check, rpc_cfg};
 use crate::posix::quote_posix_arg;
 use crate::rpc_client::resolve_socket_path;
-use crate::upgrade::rundir::{PRIVATE_RUN_DIR, REPAIR, Rundir, discover_lane_socket};
-use crate::upgrade::{SYSTEM_LAUNCHDAEMONS_DIR, infer_default_prefix};
+use crate::upgrade::rundir::{HELPER_PATH, REPAIR, Rundir, discover_lane_socket};
 
 pub(super) fn validate_logical_ancestors(target: &Path, euid: u32) -> Result<(), (String, String)> {
     if !target.is_absolute() || target.components().any(|c| c == Component::ParentDir) {
@@ -192,47 +192,70 @@ pub(super) fn probe_foremand_lane_socket(
     }
 }
 
-pub(super) fn probe_boot_rundir(
-    foremand: &mut DoctorCheck,
-    lane: &mut DoctorCheck,
+pub(super) fn discover_boot_rundir(
     status: Option<&Value>,
     euid: u32,
-) {
-    if foremand.status != CheckStatus::Fail && lane.status != CheckStatus::Pass {
-        return;
-    }
+    system_launchd_dir: &Path,
+) -> Rundir {
     let home = std::env::home_dir();
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let Some(socket) = discover_lane_socket(status, home.as_deref(), xdg.as_deref(), euid) else {
-        return;
+    Rundir::new(
+        discover_lane_socket(status, home.as_deref(), xdg.as_deref(), euid),
+        DirOwner {
+            uid: euid,
+            gid: foreman_ipc::current_egid(),
+        },
+        RundirRoots::system(),
+        Path::new(HELPER_PATH),
+        system_launchd_dir,
+    )
+}
+
+pub(super) fn probe_rundir(
+    rundir: &Rundir,
+    owner: DirOwner,
+    accounts: &dyn Accounts,
+) -> DoctorCheck {
+    let findings = rundir.findings(owner, accounts);
+    let (status, detail, remediation) = if !findings.is_empty() {
+        (
+            CheckStatus::Warn,
+            findings.join(". "),
+            Some(format!(
+                "To repair the root-owned boot job and its directories, {REPAIR}."
+            )),
+        )
+    } else if let Some(reason) = rundir.unmanaged_reason() {
+        (CheckStatus::Skip, reason, None)
+    } else {
+        (
+            CheckStatus::Pass,
+            "the boot job, its root-owned helper and the provisioned directories are current"
+                .to_owned(),
+            None,
+        )
     };
-    let prefix = infer_default_prefix(std::env::current_exe().ok().as_deref());
-    if let Some(rundir) = Rundir::for_socket(
-        &socket,
-        &prefix,
-        Path::new(SYSTEM_LAUNCHDAEMONS_DIR),
-        euid,
-        foreman_ipc::current_egid(),
-    ) {
-        report_rundir_findings(foremand, lane, &rundir, Path::new(PRIVATE_RUN_DIR), 0);
-    }
+    check("sidecars", "rundir", status, detail, remediation)
 }
 
 pub(super) fn report_rundir_findings(
     foremand: &mut DoctorCheck,
     lane: &mut DoctorCheck,
     rundir: &Rundir,
-    system_run_dir: &Path,
-    plist_owner: u32,
+    plist_owner: DirOwner,
 ) {
-    if foremand.status == CheckStatus::Fail
-        && let Err(detail) = rundir.check_directory(system_run_dir)
-    {
-        foremand.detail.push_str(". ");
-        foremand.detail.push_str(&detail);
-        foremand.remediation = Some(format!(
-            "To restore the macOS lane directory after a reboot, {REPAIR}."
-        ));
+    if !rundir.is_managed() {
+        return;
+    }
+    if foremand.status == CheckStatus::Fail {
+        let differences = rundir.lane_differences();
+        if !differences.is_empty() {
+            foremand.detail.push_str(". ");
+            foremand.detail.push_str(&differences.join(". "));
+            foremand.remediation = Some(format!(
+                "To restore the macOS lane directory after a reboot, {REPAIR}."
+            ));
+        }
     }
     if lane.status == CheckStatus::Pass
         && let Err(detail) = rundir.check_boot_plist(plist_owner)

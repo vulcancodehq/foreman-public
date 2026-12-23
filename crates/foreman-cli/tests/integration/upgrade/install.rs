@@ -1,7 +1,5 @@
 use super::*;
-use crate::upgrade::install::{
-    replace_installed, stage_in, validate_elevated_installer, validate_rundir,
-};
+use crate::upgrade::install::{replace_installed, stage_in, validate_elevated_installer};
 
 #[test]
 fn staged_share_preserves_only_executable_status() {
@@ -28,86 +26,6 @@ fn staged_share_preserves_only_executable_status() {
             fs::metadata(path).unwrap().mode() & 0o7777,
             mode,
             "{path:?}"
-        );
-    }
-}
-
-#[test]
-fn rundir_provisions_and_repairs_directories_without_following_symlinks() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let run = root.join("foreman");
-    let lane = run.join("lane");
-    let uid = current_euid().max(1);
-    let gid = if current_euid() == 0 {
-        current_egid()
-    } else {
-        fs::metadata(&root).unwrap().gid()
-    };
-    let provision = || ensure_rundir_at(&run, "lane", uid, gid);
-
-    provision().unwrap();
-    let lane_meta = fs::symlink_metadata(&lane).unwrap();
-    assert_eq!((lane_meta.uid(), lane_meta.gid()), (uid, gid));
-    if current_euid() == 0 {
-        let run_meta = fs::symlink_metadata(&run).unwrap();
-        assert_eq!((run_meta.uid(), run_meta.gid()), (0, 0));
-    }
-    for path in [&run, &lane] {
-        assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o7777, 0o755);
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    provision().unwrap();
-    for path in [&run, &lane] {
-        assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o7777, 0o755);
-    }
-    assert_eq!(fs::symlink_metadata(&lane).unwrap().ino(), lane_meta.ino());
-
-    let target = root.join("untouched");
-    fs::create_dir(&target).unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
-    for path in [&lane, &run] {
-        fs::remove_dir(path).unwrap();
-        symlink(&target, path).unwrap();
-        assert!(provision().is_err());
-        assert_eq!(
-            fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
-            0o700
-        );
-        fs::remove_file(path).unwrap();
-        fs::write(path, b"regular file").unwrap();
-        assert!(provision().is_err());
-        fs::remove_file(path).unwrap();
-    }
-}
-
-#[test]
-fn elevated_rundir_rejects_paths_and_ids_outside_its_authority() {
-    for run_dir in [foreman_protocol::RUN_DIR, rundir::PRIVATE_RUN_DIR] {
-        let lane = Path::new(run_dir).join("lane_1-test");
-        assert_eq!(
-            validate_rundir(Path::new(run_dir), &lane, 501, 20).unwrap(),
-            "lane_1-test"
-        );
-    }
-    for (run, lane, uid, gid) in [
-        ("/tmp/foreman", "/tmp/foreman/lane", 501, 20),
-        ("/var/run/./foreman", "/var/run/foreman/lane", 501, 20),
-        ("/var/run/foreman\0", "/var/run/foreman/lane", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/.", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/..", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/a/../lane", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/a/lane", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/lane/", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/-lane", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/lane\0", 501, 20),
-        ("/var/run/foreman", "/private/var/run/foreman/lane", 501, 20),
-        ("/var/run/foreman", "/var/run/foreman/lane", 0, 20),
-        ("/var/run/foreman", "/var/run/foreman/lane", 501, u32::MAX),
-    ] {
-        assert!(
-            validate_rundir(Path::new(run), Path::new(lane), uid, gid).is_err(),
-            "{run:?} {lane:?} {uid}:{gid}"
         );
     }
 }

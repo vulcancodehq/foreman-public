@@ -1,9 +1,10 @@
 use foreman_protocol::HarnessKind;
 
 use super::archive::parse_release_tag;
+use super::manifests;
 use super::services::{self, user_service_manifest_path};
+use super::system_helper::SystemHelper;
 use super::{LaneAccounts, TargetRelease, UpgradeOutput, UpgradeRun, UpgradeStep, display_path};
-use super::{manifests, roles_helper};
 
 impl UpgradeRun<'_> {
     pub(super) fn inspect(&self, lanes: &LaneAccounts<'_>) -> UpgradeOutput {
@@ -72,10 +73,10 @@ impl UpgradeRun<'_> {
                 ("skipped", None)
             }
         };
-        steps.push(roles_helper::inspect(self));
+        steps.push(SystemHelper::roles(self.env).inspect(self));
         manifests::inspect(self, &mut steps);
         if let Some(rundir) = &self.rundir {
-            steps.push(rundir.inspect(self));
+            rundir.inspect(self, &mut steps);
         }
         lanes.report(
             self.releases.as_deref(),
@@ -102,10 +103,10 @@ impl UpgradeRun<'_> {
         let dist = &assets.distribution;
         let dist_root = releases.join(version).join(&dist.top);
         self.preview_binaries(target, needs_install, steps);
-        steps.push(roles_helper::preview(self));
+        steps.push(SystemHelper::roles(self.env).preview());
         manifests::preview(self, steps);
         if let Some(rundir) = &self.rundir {
-            steps.push(rundir.preview());
+            rundir.preview(self, steps);
         }
         let extract = if needs_install {
             format!("extract to {}", dist_root.display())

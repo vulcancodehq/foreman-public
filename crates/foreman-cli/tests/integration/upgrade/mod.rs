@@ -7,14 +7,15 @@ mod workflow;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::UnixListener;
 use std::process::Command;
 use std::time::Duration;
 
-use foreman_ipc::{read_frame_sync, write_frame_sync};
+use foreman_ipc::privilege::rundir::{Accounts, RundirLayout, RundirRequest};
+use foreman_ipc::{IpcError, read_frame_sync, write_frame_sync};
 use foreman_protocol::{
     EXIT_USAGE_OR_ERROR, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse,
 };
@@ -28,13 +29,15 @@ use super::archive::{
 };
 use super::distribution::extract_distribution_to_releases;
 use super::install::{
-    ElevatedOperation, SystemAsset, copy_dir_recursive, ensure_rundir_at, install_native_writable,
+    ElevatedOperation, SystemAsset, copy_dir_recursive, install_native_writable,
     resolve_elevated_installer,
 };
 use super::services::POST_RESTART_DOCTOR_RETRY_DELAY;
 use super::*;
 use crate::lane_pair::testing::{FakeLanes, create_dirs, write_file, write_release};
 use crate::posix::quote_posix_argv;
+
+const BUNDLED_RUNDIR_HELPER: &str = "share/foreman/libexec/foreman-rundir-helper";
 
 fn default_args() -> UpgradeArgs {
     UpgradeArgs {
@@ -84,7 +87,7 @@ struct FakeOps {
     node_plan_outs: BTreeMap<String, CmdOutput>,
     host_cmd_fail_on: Option<String>,
     service_fail_on: Option<String>,
-    rundir: Option<PathBuf>,
+    rundir: Option<RundirRoots>,
     doctor_out: CmdOutput,
     doctor_outs: RefCell<VecDeque<CmdOutput>>,
     doctor_lane_record: Option<(PathBuf, lane_pair::LaneRecord)>,
@@ -227,7 +230,10 @@ impl FakeOps {
             download_files: RefCell::new(files),
             tar_listings: RefCell::new(listings),
             tar_verbose: RefCell::new(verbose),
-            native_assets: BTreeMap::new(),
+            native_assets: BTreeMap::from([(
+                BUNDLED_RUNDIR_HELPER.to_owned(),
+                "rundir-helper".to_owned(),
+            )]),
             prefix_writable: true,
             sudo_install_ok: true,
             host_bins: HarnessKind::ALL
@@ -280,6 +286,17 @@ impl FakeOps {
             doctor_calls: RefCell::new(Vec::new()),
             sleep_calls: RefCell::new(Vec::new()),
         }
+    }
+}
+
+impl Accounts for FakeOps {
+    fn user_exists(&self, _uid: u32) -> Result<bool, IpcError> {
+        Ok(true)
+    }
+
+    fn service(&self, user: &str) -> Result<Option<DirOwner>, IpcError> {
+        let installed = self.rundir.as_ref().filter(|_| user != "vulcan-qa");
+        Ok(installed.map(|roots| roots.owner))
     }
 }
 
@@ -456,8 +473,15 @@ impl UpgradeOps for FakeOps {
         })
     }
 
-    fn system_asset_owner(&self) -> u32 {
-        current_euid()
+    fn accounts(&self) -> &dyn Accounts {
+        self
+    }
+
+    fn system_asset_owner(&self) -> DirOwner {
+        DirOwner {
+            uid: current_euid(),
+            gid: current_egid(),
+        }
     }
 
     fn replace_system_asset(
@@ -521,6 +545,13 @@ impl UpgradeOps for FakeOps {
             return Err(format!("failed restarting {fail_on}"));
         }
         let result = match program {
+            "/usr/bin/install" if args[0] == "-d" => {
+                assert_eq!(args[1..8], ["-o", "0", "-g", "0", "-m", "0755", "--"]);
+                args[8..].iter().try_for_each(|dir| {
+                    fs::create_dir(dir)?;
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+                })
+            }
             "/usr/bin/install" => {
                 let mode = u32::from_str_radix(&args[5], 8).unwrap();
                 fs::copy(&args[7], &args[8])
@@ -528,15 +559,17 @@ impl UpgradeOps for FakeOps {
             }
             "/bin/mv" => fs::rename(&args[2], &args[3]),
             "/bin/rm" => fs::remove_file(&args[2]),
-            _ if args.get(1).is_some_and(|arg| arg == "ensure-rundir") => {
-                let run_dir = self.rundir.as_deref().expect("rundir fixture");
-                let child = rundir::child_name(&args[3], &args[5]).expect("safe lane directory");
-                return ensure_rundir_at(
-                    run_dir,
-                    child,
-                    args[7].parse().unwrap(),
-                    args[9].parse().unwrap(),
-                );
+            "/bin/chmod" => {
+                let status = Command::new(program).args(&args).status().unwrap();
+                assert!(status.success(), "{args:?}");
+                Ok(())
+            }
+            _ if args.first().is_some_and(|arg| arg == "--run-dir") => {
+                let roots = self.rundir.as_ref().expect("rundir fixture");
+                let request = RundirRequest::from_args(args.iter().map(OsString::from))?;
+                return RundirLayout::resolve(roots, &request, self)
+                    .and_then(|layout| layout.provision())
+                    .map_err(|err| err.to_string());
             }
             "launchctl" if args[0] == "bootout" => {
                 let (_, label) = args[1].rsplit_once('/').unwrap();
@@ -598,6 +631,8 @@ impl UpgradeOps for FakeOps {
 }
 
 fn make_env(tmp: &TempDir, platform: Platform) -> UpgradeEnv {
+    foreman_protocol::fs::trust_process_temp_dir().unwrap();
+    chown(tmp.path(), None, Some(current_egid())).unwrap();
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let home = tmp.path().join("home");
     let temp_dir = tmp.path().join("tmp");
@@ -606,6 +641,7 @@ fn make_env(tmp: &TempDir, platform: Platform) -> UpgradeEnv {
     for dir in [&home, &temp_dir, &launchd, &systemd] {
         create_dirs(dir);
     }
+    let base = tmp.path().canonicalize().unwrap();
     let (host_os, host_arch) = match platform {
         Platform::MacOs => ("macos", "aarch64"),
         Platform::Linux => ("linux", "x86_64"),
@@ -625,8 +661,16 @@ fn make_env(tmp: &TempDir, platform: Platform) -> UpgradeEnv {
         path_env: "/usr/bin:/bin".to_owned(),
         temp_dir,
         roles_helper: tmp.path().join("roles-helper"),
+        rundir_helper: tmp.path().join("libexec/foreman/rundir-helper"),
+        rundir_roots: RundirRoots {
+            run_dir: base.join("run/foreman"),
+            log_dir: base.join("log/foreman"),
+            owner: DirOwner {
+                uid: current_euid(),
+                gid: current_egid(),
+            },
+        },
         system_launchd_dir: launchd,
-        system_run_dir: tmp.path().canonicalize().unwrap().join("run/foreman"),
         system_systemd_dir: systemd,
         lane_releases_dir: tmp.path().join("shared/releases"),
     }

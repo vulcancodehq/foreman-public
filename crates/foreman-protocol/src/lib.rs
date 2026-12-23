@@ -119,7 +119,8 @@ pub use scheduler::{
 };
 pub use sockets::{
     BROKER_SOCKET, DIAG_SOCKET, FOREMAND_LANE_SOCKET_PATH, FOREMAND_SOCKET_FILENAME,
-    QA_FOUNDER_SOCKET, QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET, RUN_DIR, SocketEndpoint,
+    QA_FOUNDER_SOCKET, QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET, RUN_DIR, SIDECAR_DIRS,
+    SidecarDirs, SocketEndpoint,
 };
 pub use tracker::{
     AppendQuestionTarget, AuthorityBasis, BlockerRef, BodyWriteStep, DecideBodyStep,

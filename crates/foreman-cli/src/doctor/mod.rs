@@ -14,18 +14,18 @@ use std::time::Duration;
 
 use foreman_host_config::pair_config::{SYSTEM_CONFIG_PATH, user_config_path};
 use foreman_host_config::roles::ROLES_FILE_PATH;
+use foreman_ipc::privilege::rundir::{DirOwner, RundirRoots, SystemAccounts};
 use foreman_ipc::{SyncRpcConfig, current_euid, default_foreman_state_dir};
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, MAX_CONTROL_FRAME_BYTES, RUN_DIR};
 use serde::Serialize;
 
 use crate::lane_pair;
-#[cfg(target_os = "macos")]
 use crate::upgrade::SYSTEM_LAUNCHDAEMONS_DIR;
 
 pub(crate) use command::{BoundedCmdOutput, run_command_bounded};
 use control::{
-    probe_boot_rundir, probe_foremand_lane_socket, probe_foremand_socket, probe_github_sync,
-    probe_recent_launch_failures,
+    discover_boot_rundir, probe_foremand_lane_socket, probe_foremand_socket, probe_github_sync,
+    probe_recent_launch_failures, probe_rundir, report_rundir_findings,
 };
 use lane_record::{probe_lane_record, read_lane_record};
 use sidecars::probe_run_dir;
@@ -142,7 +142,6 @@ pub struct DoctorHostPaths {
     pub roles_file_owner_uid: u32,
     pub pair_system_config_path: PathBuf,
     pub pair_system_config_owner_uid: u32,
-    #[cfg(target_os = "macos")]
     pub launchd_system_dir: PathBuf,
     #[cfg(all(feature = "test-support", target_os = "macos"))]
     launchd_fixture_owner_uid: Option<u32>,
@@ -155,11 +154,21 @@ impl Default for DoctorHostPaths {
             roles_file_owner_uid: 0,
             pair_system_config_path: PathBuf::from(SYSTEM_CONFIG_PATH),
             pair_system_config_owner_uid: 0,
-            #[cfg(target_os = "macos")]
             launchd_system_dir: PathBuf::from(SYSTEM_LAUNCHDAEMONS_DIR),
             #[cfg(all(feature = "test-support", target_os = "macos"))]
             launchd_fixture_owner_uid: None,
         }
+    }
+}
+
+impl DoctorHostPaths {
+    fn launchd_owner(&self) -> DirOwner {
+        #[cfg(all(feature = "test-support", target_os = "macos"))]
+        if let Some(uid) = self.launchd_fixture_owner_uid {
+            let gid = foreman_ipc::current_egid();
+            return DirOwner { uid, gid };
+        }
+        RundirRoots::system().owner
     }
 }
 
@@ -257,14 +266,13 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
 
     let (mut foremand_check, status_json) = probe_foremand_socket(opts, euid);
     let mut lane_check = probe_foremand_lane_socket(opts, status_json.as_ref(), euid);
-    if cfg!(target_os = "macos") {
-        probe_boot_rundir(
-            &mut foremand_check,
-            &mut lane_check,
-            status_json.as_ref(),
-            euid,
-        );
-    }
+    let rundir_check = cfg!(target_os = "macos").then(|| {
+        let launchd_dir = &opts.host_paths.launchd_system_dir;
+        let rundir = discover_boot_rundir(status_json.as_ref(), euid, launchd_dir);
+        let owner = opts.host_paths.launchd_owner();
+        report_rundir_findings(&mut foremand_check, &mut lane_check, &rundir, owner);
+        probe_rundir(&rundir, owner, &SystemAccounts)
+    });
     checks.push(foremand_check);
     checks.push(lane_check);
     checks.push(probe_github_sync(status_json.as_ref()));
@@ -273,6 +281,7 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     checks.push(launchd::probe_launchd_process_type(euid, &opts.host_paths));
 
     checks.push(probe_run_dir(&opts.run_dir, euid));
+    checks.extend(rundir_check);
     let sidecars: Vec<_> = sidecars::probe_sidecars(opts, euid).collect();
     let leftovers = roles::probe_leftover_role_keys(
         &opts.host_paths.pair_system_config_path,

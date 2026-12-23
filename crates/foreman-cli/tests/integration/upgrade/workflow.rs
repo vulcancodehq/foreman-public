@@ -255,6 +255,7 @@ fn configured_macos_lane_has_a_boot_provisioning_step() {
 
         let (out, code) = execute_upgrade(test_rpc(true), args, &env, &ops).unwrap();
         assert_eq!(code, EXIT_OK);
+        assert_eq!(step_status(&out, "rundir-helper"), expected);
         assert_eq!(step_status(&out, "rundir"), expected);
         assert!(ops.service_calls.borrow().is_empty());
     }

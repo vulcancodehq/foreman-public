@@ -40,6 +40,7 @@ fn same_version_repairs_a_homebrew_installation_from_its_cellar_assets() {
     let template = r#"<plist version="1.0"><dict><key>RunAtLoad</key><true/></dict></plist>"#;
     write_file(&cellar.join(BUNDLE_HELPER), "bundled", 0o755);
     write_file(&env.roles_helper, "drifted", 0o700);
+    write_file(&cellar.join(BUNDLED_RUNDIR_HELPER), "bundled", 0o755);
     for service in ["foremand", "brokerd"] {
         write_file(&cellar.join(plist_asset(service)), template, 0o644);
     }
@@ -61,7 +62,7 @@ fn same_version_repairs_a_homebrew_installation_from_its_cellar_assets() {
         "current",
     );
     let mut ops = FakeOps::new_happy(&env.current_version, "aarch64-apple-darwin");
-    ops.rundir = Some(env.system_run_dir.clone());
+    ops.rundir = Some(env.rundir_roots.clone());
     ops.status = lane_status(&["foreman-lane"]);
     ops.status_outs.borrow_mut().push_back(Ok(None));
     ops.lanes.account(
@@ -96,6 +97,7 @@ fn same_version_repairs_a_homebrew_installation_from_its_cellar_assets() {
         "roles-helper",
         "plist-brokerd",
         "foreman-skills",
+        "rundir-helper",
         "rundir",
         "service-foremand",
         "plugin-claude@foreman-lane",
@@ -103,13 +105,15 @@ fn same_version_repairs_a_homebrew_installation_from_its_cellar_assets() {
     ] {
         assert_eq!(step_status(&out, name), Some("ok"), "{name}");
     }
-    assert_eq!(fs::read_to_string(&env.roles_helper).unwrap(), "bundled");
+    for helper in [&env.roles_helper, &env.rundir_helper] {
+        assert_eq!(fs::read_to_string(helper).unwrap(), "bundled");
+    }
     assert!(
         home.join(crate::skills::host_dir(HarnessKind::Codex))
             .join("foreman/SKILL.md")
             .is_file()
     );
-    assert!(env.system_run_dir.join("lane").is_dir());
+    assert!(env.rundir_roots.run_dir.join("lane").is_dir());
     assert_eq!(
         fs::read_link(share.join("foreman")).unwrap(),
         Path::new(CELLAR_SHARE_LINK)
@@ -420,6 +424,32 @@ fn roles_helper_apply_refreshes_only_existing_helpers_and_reports_failures() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn roles_helper_is_optional_but_must_have_a_trusted_parent_once_installed() {
+    for (installed, status, exit) in [
+        (false, "skipped", EXIT_OK),
+        (true, "failed", EXIT_USAGE_OR_ERROR),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut env = make_env(&tmp, Platform::Linux);
+        env.roles_helper = tmp.path().join("shared/roles-helper");
+        let parent = env.roles_helper.parent().unwrap();
+        create_dirs(parent);
+        if installed {
+            write_file(&env.roles_helper, "new", 0o755);
+        }
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut ops = FakeOps::new_happy("0.266.6", "x86_64-unknown-linux-gnu");
+        ops.native_assets
+            .insert(BUNDLE_HELPER.to_owned(), "new".to_owned());
+
+        let (out, code) = execute_upgrade(test_rpc(true), default_args(), &env, &ops).unwrap();
+
+        assert_eq!(step(&out, "roles-helper").status, status);
+        assert_eq!(code, exit);
     }
 }
 

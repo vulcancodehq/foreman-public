@@ -142,6 +142,7 @@ test("the floor classifies local and workspace paths", () => {
   for (const [path, expected] of Object.entries({
     "crates/foreman-qa/src/lib.rs": qaSuites,
     "crates/foreman-roles-helper/src/main.rs": [upgrade, isolation],
+    "crates/foreman-rundir-helper/src/main.rs": [upgrade, isolation],
     "crates/foreman-protocol/src/lib.rs": suites,
     "scripts/launchd/foo.plist": [upgrade, isolation, visual, restart],
     "scripts/qa/capture-shim.mjs": [upgrade, visual],

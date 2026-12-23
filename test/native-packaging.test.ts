@@ -32,7 +32,11 @@ const execFileAsync = promisify(execFile);
 
 function createFakeBinaries(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  for (const name of [...NATIVE_BINARIES, "foreman-roles-helper"]) {
+  for (const name of [
+    ...NATIVE_BINARIES,
+    "foreman-roles-helper",
+    "foreman-rundir-helper",
+  ]) {
     const filePath = join(dir, name);
     writeFileSync(filePath, `#!/bin/sh\necho "${name} 1.2.3"\n`, {
       mode: 0o755,
@@ -56,6 +60,7 @@ const REQUIRED_SHARE_FILES = {
   "share/foreman/contract/examples/snapshot.json": 0o644,
   "share/foreman/skills/foreman-coordinator/SKILL.md": 0o644,
   "share/foreman/libexec/foreman-roles-helper": 0o755,
+  "share/foreman/libexec/foreman-rundir-helper": 0o755,
 } as const;
 
 test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256", async () => {
@@ -114,19 +119,21 @@ test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256
 test("stageNativeBundle fails closed on missing or non-executable binary", async () => {
   const work = mkdtempSync(join(tmpdir(), "foreman-native-fail-"));
   try {
-    const missingDir = join(work, "missing");
-    createFakeBinaries(missingDir);
-    rmSync(join(missingDir, "foreman-roles-helper"));
-    await assert.rejects(
-      stageNativeBundle({
-        repoRoot: REPO_ROOT,
-        targetDir: missingDir,
-        version: "1.2.3",
-        target: "aarch64-apple-darwin",
-        outDir: join(work, "out-missing"),
-      }),
-      /Missing required native binary/,
-    );
+    for (const helper of ["foreman-roles-helper", "foreman-rundir-helper"]) {
+      const missingDir = join(work, `missing-${helper}`);
+      createFakeBinaries(missingDir);
+      rmSync(join(missingDir, helper));
+      await assert.rejects(
+        stageNativeBundle({
+          repoRoot: REPO_ROOT,
+          targetDir: missingDir,
+          version: "1.2.3",
+          target: "aarch64-apple-darwin",
+          outDir: join(work, "out-missing"),
+        }),
+        /Missing required native binary/,
+      );
+    }
     const nonExecDir = join(work, "non-exec");
     createFakeBinaries(nonExecDir);
     chmodSync(join(nonExecDir, "pair"), 0o644);

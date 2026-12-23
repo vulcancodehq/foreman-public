@@ -38,6 +38,22 @@ pub(super) struct ServiceTarget {
 }
 
 impl ServiceTarget {
+    pub(super) fn system_launchd(step_name: String, label: String, manifest_path: PathBuf) -> Self {
+        Self {
+            step_name,
+            args: vec![
+                "kickstart".to_owned(),
+                "-k".to_owned(),
+                format!("system/{label}"),
+            ],
+            label,
+            manifest_path,
+            installed: true,
+            use_sudo: true,
+            program: "launchctl",
+        }
+    }
+
     pub(super) fn launchd_target(&self) -> Result<&str, String> {
         self.args
             .last()
@@ -107,13 +123,17 @@ impl ServiceTarget {
         }
     }
 
-    pub(super) fn reload_launchd(&self, run: &UpgradeRun<'_>) -> Result<(), String> {
+    pub(super) fn unload_launchd(&self, run: &UpgradeRun<'_>) -> Result<(), String> {
         let bootout_error = self.bootout(run).err();
         self.wait_for_unload(run, LAUNCHD_UNLOAD_POLLS)
             .map_err(|error| match bootout_error {
                 Some(bootout) => format!("{bootout}. {error}"),
                 None => error,
-            })?;
+            })
+    }
+
+    pub(super) fn reload_launchd(&self, run: &UpgradeRun<'_>) -> Result<(), String> {
+        self.unload_launchd(run)?;
         self.bootstrap(run)
     }
 
@@ -223,18 +243,10 @@ pub(super) fn discover_services(env: &UpgradeEnv) -> Vec<ServiceTarget> {
         Platform::MacOs => {
             for (name, label, manifest_path) in sidecar_launchd_manifests(&env.system_launchd_dir) {
                 let installed = manifest_path.is_file();
+                let step_name = format!("service-{name}");
                 services.push(ServiceTarget {
-                    step_name: format!("service-{name}"),
-                    label: label.clone(),
-                    manifest_path,
                     installed,
-                    use_sudo: true,
-                    program: "launchctl",
-                    args: vec![
-                        "kickstart".to_owned(),
-                        "-k".to_owned(),
-                        format!("system/{label}"),
-                    ],
+                    ..ServiceTarget::system_launchd(step_name, label, manifest_path)
                 });
             }
             if let Some(manifest_path) =

@@ -9,12 +9,13 @@ use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
 use nix::sys::stat::{FileStat, Mode, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{Gid, Uid, fchown};
 
+use super::acl::grants_write;
 use super::dir_tree::traversable_mode;
 use super::{TargetUser, io_path, syscall, unsafe_path};
 use crate::error::IpcError;
 use crate::peer::{current_egid, current_euid};
 
-const DIR_FLAGS: OFlag = OFlag::O_DIRECTORY
+pub(super) const DIR_FLAGS: OFlag = OFlag::O_DIRECTORY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 #[cfg(target_os = "linux")]
@@ -51,10 +52,28 @@ pub(super) fn st_mode(st: &FileStat) -> u32 {
     st.st_mode as _
 }
 
-fn validate_ancestor(path: &Path, st: &FileStat, uid: Option<u32>) -> Result<(), IpcError> {
-    if !is_trusted_test_dir(st.st_dev as _, st.st_ino as _)
-        && !is_trusted_ancestor_meta(st.st_uid, st.st_gid, st_mode(st), uid)
-    {
+pub(super) fn refuse_write_acl(
+    path: &Path,
+    dir: &OwnedFd,
+    uid: Option<u32>,
+) -> Result<(), IpcError> {
+    if grants_write(dir, &[0, uid.unwrap_or(0)]).map_err(|err| io_path(path, err))? {
+        return Err(unsafe_path(path, "extended ACL grants write access"));
+    }
+    Ok(())
+}
+
+fn validate_ancestor(
+    path: &Path,
+    dir: &OwnedFd,
+    st: &FileStat,
+    uid: Option<u32>,
+) -> Result<(), IpcError> {
+    if is_trusted_test_dir(st.st_dev as _, st.st_ino as _) {
+        return Ok(());
+    }
+    refuse_write_acl(path, dir, uid)?;
+    if !is_trusted_ancestor_meta(st.st_uid, st.st_gid, st_mode(st), uid) {
         return Err(unsafe_path(
             path,
             "untrusted ancestor ownership or permissions",
@@ -72,6 +91,7 @@ pub(crate) enum ConfigDirAccess {
 #[derive(Clone, Copy)]
 pub(super) enum LeafPolicy<'a> {
     Read(Option<u32>),
+    Ancestor(Option<u32>),
     UserConfig(ConfigDirAccess),
     Runtime {
         mode: u32,
@@ -91,7 +111,11 @@ impl LeafPolicy<'_> {
     fn allows_root(self) -> bool {
         matches!(
             self,
-            Self::Read(_) | Self::UserConfig(_) | Self::PrivateTree | Self::Traversable
+            Self::Read(_)
+                | Self::Ancestor(_)
+                | Self::UserConfig(_)
+                | Self::PrivateTree
+                | Self::Traversable
         )
     }
 
@@ -105,7 +129,9 @@ impl LeafPolicy<'_> {
 
     fn new_mode(self, is_leaf: bool) -> Option<u32> {
         match (self, is_leaf) {
-            (Self::Read(_) | Self::UserConfig(ConfigDirAccess::Read), _) => None,
+            (Self::Read(_) | Self::Ancestor(_) | Self::UserConfig(ConfigDirAccess::Read), _) => {
+                None
+            }
             (Self::UserConfig(ConfigDirAccess::Write), _) => Some(0o700),
             (Self::PrivateTree, _) | (Self::Private | Self::PrivateLeaf, true) => Some(0o700),
             (Self::Runtime { mode, .. }, true) => Some(mode),
@@ -124,7 +150,11 @@ impl LeafPolicy<'_> {
         let actual_mode = st_mode(st) & 0o7777;
         let mode = match self {
             Self::Read(uid) => {
-                validate_leaf(dir, st, uid)?;
+                validate_leaf(dir, fd, st, uid)?;
+                None
+            }
+            Self::Ancestor(uid) => {
+                validate_ancestor(dir, fd, st, uid)?;
                 None
             }
             Self::UserConfig(access) => {
@@ -137,7 +167,7 @@ impl LeafPolicy<'_> {
                 } else {
                     Some(euid)
                 };
-                validate_leaf(dir, st, allowed)?;
+                validate_leaf(dir, fd, st, allowed)?;
                 Some(mode)
             }
             Self::Private | Self::PrivateTree | Self::PrivateLeaf => {
@@ -186,7 +216,13 @@ impl LeafPolicy<'_> {
     }
 }
 
-fn validate_leaf(dir: &Path, st: &FileStat, uid: Option<u32>) -> Result<(), IpcError> {
+fn validate_leaf(
+    dir: &Path,
+    fd: &OwnedFd,
+    st: &FileStat,
+    uid: Option<u32>,
+) -> Result<(), IpcError> {
+    refuse_write_acl(dir, fd, uid)?;
     if (st.st_uid != 0 && uid != Some(st.st_uid)) || st_mode(st) & 0o022 != 0 {
         return Err(unsafe_path(
             dir,
@@ -250,7 +286,7 @@ fn open_system_alias(
         let private = openat(parent, "private", DIR_FLAGS, Mode::empty())
             .map_err(|e| io_path(Path::new("/private"), e))?;
         let st = fstat(&private).map_err(|e| io_path(Path::new("/private"), e))?;
-        validate_ancestor(Path::new("/private"), &st, ancestor_uid)?;
+        validate_ancestor(Path::new("/private"), &private, &st, ancestor_uid)?;
         *path = absolute;
         let fd = openat(&private, name, DIR_FLAGS, Mode::empty()).map_err(|e| io_path(path, e))?;
         return Ok((fd, Some(dir_identity(&st))));
@@ -313,7 +349,7 @@ impl OpenedStep {
             validate_config_dir(path, &st, access, false)?;
         } else {
             if !step.policy.shared_tree() {
-                validate_ancestor(path, &st, ancestor_uid)?;
+                validate_ancestor(path, &self.fd, &st, ancestor_uid)?;
             }
             if self.created
                 && let Some(mode) = step.create_mode
@@ -343,7 +379,8 @@ impl DirStep<'_> {
             Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => {
                 if st.st_uid != 0
                     || matches!(self.policy, LeafPolicy::UserConfig(_))
-                    || self.is_leaf && !matches!(self.policy, LeafPolicy::Read(_))
+                    || self.is_leaf
+                        && !matches!(self.policy, LeafPolicy::Read(_) | LeafPolicy::Ancestor(_))
                 {
                     return Err(unsafe_path(path, "untrusted symlink in directory chain"));
                 }
@@ -473,6 +510,19 @@ pub fn open_trusted_dir_chain(
     allowed_owner_uid: Option<u32>,
 ) -> Result<OwnedFd, IpcError> {
     open_unconfined(dir, allowed_owner_uid, LeafPolicy::Read(allowed_owner_uid)).map(|(fd, _)| fd)
+}
+
+// macOS ships /var/run as a root-owned, group-writable directory.
+pub(super) fn open_trusted_parent(
+    dir: &Path,
+    allowed_owner_uid: Option<u32>,
+) -> Result<OwnedFd, IpcError> {
+    open_unconfined(
+        dir,
+        allowed_owner_uid,
+        LeafPolicy::Ancestor(allowed_owner_uid),
+    )
+    .map(|(fd, _)| fd)
 }
 
 pub(crate) fn open_user_config_dir(

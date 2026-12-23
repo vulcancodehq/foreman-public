@@ -13,8 +13,9 @@ use super::distribution::{
 };
 use super::install::{ElevatedOperation, SharedAssets, install_native_writable};
 use super::services::{FOREMAND_STEP, ManifestChanges, ServiceMode};
+use super::system_helper::SystemHelper;
 use super::{TargetRelease, UpgradeRun, UpgradeStep, progress};
-use super::{lane_pair, manifests, plugins, roles_helper, services};
+use super::{lane_pair, manifests, plugins, services};
 
 pub(super) fn report_active_lanes(
     force: bool,
@@ -77,7 +78,6 @@ impl UpgradeRun<'_> {
 
         let changed =
             self.install_bundle(&target.assets.native, &archives.native, stage.path(), steps)?;
-        self.provision_rundir(stage.path(), steps);
         self.refresh_skills(&self.prefix.join(crate::skills::SHARE), steps)?;
         self.install_distribution(target, &archives.distribution, self.args.force, steps)?;
         self.finish_upgrade(target, status, &changed, steps)
@@ -101,10 +101,10 @@ impl UpgradeRun<'_> {
         let stage = staging_dir(&self.env.temp_dir)?;
         let manifests =
             manifests::prepare(self, &assets, stage.path(), None).map_err(CliError::runtime)?;
-        steps.push(roles_helper::apply(self, &assets, stage.path()));
+        steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage.path()));
         let changed = manifests::apply(self, &assets, stage.path(), manifests, steps)
             .map_err(CliError::runtime)?;
-        self.provision_rundir(stage.path(), steps);
+        self.provision_rundir(&assets, stage.path(), steps);
         match assets.path().map(|path| path.join("skills")) {
             Some(skills) if skills.is_dir() => self.refresh_skills(&skills, steps)?,
             source => steps.push(UpgradeStep::new(
@@ -135,9 +135,9 @@ impl UpgradeRun<'_> {
         self.finish_upgrade(target, status, &changed, steps)
     }
 
-    fn provision_rundir(&self, stage: &Path, steps: &mut Vec<UpgradeStep>) {
+    fn provision_rundir(&self, assets: &SharedAssets, stage: &Path, steps: &mut Vec<UpgradeStep>) {
         if let Some(rundir) = &self.rundir {
-            steps.push(rundir.apply(self, stage));
+            rundir.apply(self, assets, stage, steps);
         }
     }
 
@@ -230,8 +230,11 @@ impl UpgradeRun<'_> {
         let previous_manifests = manifests::prepare(self, &assets, stage, Some(&self.prefix))
             .map_err(CliError::runtime)?;
         self.install_native(&bundle, steps)?;
-        steps.push(roles_helper::apply(self, &assets, stage));
-        manifests::apply(self, &assets, stage, previous_manifests, steps).map_err(CliError::runtime)
+        steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage));
+        let changed = manifests::apply(self, &assets, stage, previous_manifests, steps)
+            .map_err(CliError::runtime)?;
+        self.provision_rundir(&assets, stage, steps);
+        Ok(changed)
     }
 
     fn install_native(&self, bundle: &Path, steps: &mut Vec<UpgradeStep>) -> Result<(), CliError> {

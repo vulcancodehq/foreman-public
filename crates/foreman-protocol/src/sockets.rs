@@ -31,6 +31,51 @@ pub const FOREMAND_SOCKET_FILENAME: &str = "foremand.sock";
 /// Default path for the capability-authenticated lane-facing `foremand` socket.
 pub const FOREMAND_LANE_SOCKET_PATH: &str = "/var/run/foreman/foremand-lane.sock";
 
+const BROKER_USER: &str = "foreman-broker";
+const RELAY_USER: &str = "foreman-relay";
+const REVIEWER_USER: &str = "foreman-reviewer";
+const QA_USER: &str = "vulcan-qa";
+const DIAG_USER: &str = "foreman-diagnostic";
+
+/// Directory names reserved for one sidecar service account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarDirs {
+    pub user: &'static str,
+    /// Child of [`RUN_DIR`] that holds the sidecar's sockets.
+    pub socket_dir: &'static str,
+    /// Child of the system log directory that holds the sidecar's private logs.
+    pub log_dir: &'static str,
+}
+
+/// Socket and log directories provisioned for each installed sidecar account.
+pub const SIDECAR_DIRS: [SidecarDirs; 5] = [
+    SidecarDirs {
+        user: BROKER_USER,
+        socket_dir: "broker",
+        log_dir: "brokerd",
+    },
+    SidecarDirs {
+        user: RELAY_USER,
+        socket_dir: "relay",
+        log_dir: "relayd",
+    },
+    SidecarDirs {
+        user: REVIEWER_USER,
+        socket_dir: "reviewer",
+        log_dir: "reviewerd",
+    },
+    SidecarDirs {
+        user: QA_USER,
+        socket_dir: "qa",
+        log_dir: "qad",
+    },
+    SidecarDirs {
+        user: DIAG_USER,
+        socket_dir: "diag",
+        log_dir: "diagd",
+    },
+];
+
 /// Canonical Unix socket endpoints exposed by Foreman daemons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,11 +121,11 @@ impl SocketEndpoint {
     /// or `None` for the per-founder `foremand.sock` endpoint.
     pub const fn service_user(self) -> Option<&'static str> {
         match self {
-            Self::Broker => Some("foreman-broker"),
-            Self::Relay => Some("foreman-relay"),
-            Self::Reviewer => Some("foreman-reviewer"),
-            Self::QaLane | Self::QaFounder => Some("vulcan-qa"),
-            Self::Diag => Some("foreman-diagnostic"),
+            Self::Broker => Some(BROKER_USER),
+            Self::Relay => Some(RELAY_USER),
+            Self::Reviewer => Some(REVIEWER_USER),
+            Self::QaLane | Self::QaFounder => Some(QA_USER),
+            Self::Diag => Some(DIAG_USER),
             Self::Foremand => None,
         }
     }

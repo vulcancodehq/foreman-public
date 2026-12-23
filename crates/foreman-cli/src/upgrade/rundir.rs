@@ -1,50 +1,33 @@
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use foreman_ipc::{TrustedFilePolicy, open_dir_nofollow, read_trusted_bytes};
+use foreman_ipc::privilege::rundir::{
+    Accounts, DirOwner, PRIVATE_RUN_DIR, RundirLayout, RundirRequest, RundirRoots, direct_child,
+    is_reserved_child,
+};
+use foreman_ipc::{IpcError, TrustedFilePolicy, read_trusted_bytes};
 use foreman_protocol::RUN_DIR;
-use nix::fcntl::AtFlags;
-use nix::sys::stat::fstatat;
 use plist::{Dictionary, Value as Plist};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::install::{
-    ELEVATED_COMMAND, ElevatedOperation, SystemAsset, open_asset, stage_asset, validate_rundir,
+    ELEVATED_COMMAND, SharedAssets, SystemAsset, check_system_file, open_system_file,
+    open_trusted_asset, stage_asset,
 };
 use super::paths::is_safe_env_base_dir;
-use super::services::foremand_launchagent;
+use super::services::{ServiceTarget, foremand_launchagent};
+use super::system_helper::{HELPER_MODE, SystemHelper};
 use super::{UpgradeRun, UpgradeStep};
 
-pub(crate) const PRIVATE_RUN_DIR: &str = "/private/var/run/foreman";
+pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/foreman/rundir-helper";
 pub(crate) const REPAIR: &str = "run `foreman upgrade`";
 const LABEL: &str = "com.vulcancodehq.foreman.rundir";
+const STEP: &str = "rundir";
 const PLIST_MODE: u32 = 0o644;
-const DIR_MODE: libc::mode_t = 0o755;
 
 pub(crate) fn plist_path(system_launchd_dir: &Path) -> PathBuf {
     system_launchd_dir.join(format!("{LABEL}.plist"))
-}
-
-pub(super) fn child_name<'a>(run_dir: &str, lane_dir: &'a str) -> Option<&'a str> {
-    let child = lane_dir.strip_prefix(run_dir)?.strip_prefix('/')?;
-    (!child.is_empty()
-        && !child.starts_with('-')
-        && child
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then_some(child)
-}
-
-fn lane_child(socket: &Path) -> Option<&str> {
-    let (parent, name) = socket.to_str()?.rsplit_once('/')?;
-    if matches!(name, "" | "." | "..") || name.contains('\0') {
-        return None;
-    }
-    [RUN_DIR, PRIVATE_RUN_DIR]
-        .into_iter()
-        .find_map(|run_dir| child_name(run_dir, parent))
 }
 
 #[derive(Deserialize)]
@@ -57,163 +40,338 @@ pub(crate) fn discover_lane_socket(
     home: Option<&Path>,
     xdg_config_home: Option<&Path>,
     uid: u32,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     if let Some(path) = status.and_then(|status| status.get("lane_socket_path")) {
-        return path
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
+        return match path {
+            Value::Null => Ok(None),
+            Value::String(path) if !path.is_empty() => Ok(Some(PathBuf::from(path))),
+            _ => Err("foremand reported an unusable lane_socket_path".to_owned()),
+        };
     }
     let policy = TrustedFilePolicy::system(uid)
         .allow_root_owner(true)
         .require_parent_owner(false)
         .max_bytes(1024 * 1024);
-    let config = foremand_launchagent(home)
-        .and_then(|path| launchagent_config(&path, &policy))
-        .or_else(|| {
-            let base = xdg_config_home
-                .filter(|path| is_safe_env_base_dir(path))
-                .map(Path::to_owned)
-                .or_else(|| {
-                    home.filter(|path| is_safe_env_base_dir(path))
-                        .map(|path| path.join(".config"))
-                })?;
-            Some(base.join("foreman/foremand.yaml"))
-        })?;
-    let yaml = read_trusted_bytes(&config, &policy).ok()??;
-    serde_yaml_ng::from_slice::<LaneConfig>(&yaml)
-        .ok()?
-        .lane_socket_path
+    let read = |path: &Path, optional| {
+        read_trusted_bytes(path, &policy.clone().optional(optional)).map_err(|err| err.to_string())
+    };
+    let agent = match foremand_launchagent(home) {
+        Some(path) => read(&path, true)?.map(|bytes| (path, bytes)),
+        None => None,
+    };
+    let (explicit, runs_foremand) = match &agent {
+        Some((path, bytes)) => {
+            let error = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
+            let plist =
+                Plist::from_reader(std::io::Cursor::new(bytes)).map_err(|err| error(&err))?;
+            let args = program_arguments(&plist).map_err(|err| error(&err))?;
+            let overridden = plist
+                .as_dictionary()
+                .is_some_and(|plist| plist.contains_key("Program"));
+            (
+                config_argument(&args).map_err(|err| error(&err))?,
+                !overridden && Path::new(args[0]).ends_with("foremand"),
+            )
+        }
+        None => (None, false),
+    };
+    let default = || {
+        xdg_config_home
+            .filter(|path| is_safe_env_base_dir(path))
+            .map(Path::to_owned)
+            .or_else(|| {
+                home.filter(|path| is_safe_env_base_dir(path))
+                    .map(|path| path.join(".config"))
+            })
+            .map(|base| base.join("foreman/foremand.yaml"))
+    };
+    let optional = explicit.is_none();
+    let config = explicit.or_else(default);
+    let yaml = match &config {
+        Some(path) => read(path, optional)?.map(|yaml| (path, yaml)),
+        None => None,
+    };
+    match yaml {
+        Some((path, yaml)) => match serde_yaml_ng::from_slice::<LaneConfig>(&yaml) {
+            Ok(LaneConfig {
+                lane_socket_path: Some(socket),
+            }) if socket.as_os_str().is_empty() => {
+                Err(format!("{}: lane_socket_path is empty", path.display()))
+            }
+            Ok(config) => Ok(config.lane_socket_path),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        },
+        None if runs_foremand => Ok(None),
+        None => Err(
+            "foremand did not report it, and no LaunchAgent or configuration names it".to_owned(),
+        ),
+    }
 }
 
-fn launchagent_config(plist: &Path, policy: &TrustedFilePolicy<'_>) -> Option<PathBuf> {
-    let bytes = read_trusted_bytes(plist, policy).ok()??;
-    let value = Plist::from_reader(std::io::Cursor::new(bytes)).ok()?;
-    let mut args = value
-        .as_dictionary()?
-        .get("ProgramArguments")?
-        .as_array()?
-        .iter()
-        .skip(1);
-    while let Some(arg) = args.next().and_then(Plist::as_string) {
-        if arg == "--config" {
-            return args.next()?.as_string().map(PathBuf::from);
+fn config_argument(args: &[&str]) -> Result<Option<PathBuf>, &'static str> {
+    let mut config = None;
+    let mut args = args.iter().skip(1);
+    while let Some(&arg) = args.next() {
+        let path = if arg == "--config" {
+            args.next().copied().unwrap_or_default()
+        } else if let Some(path) = arg.strip_prefix("--config=") {
+            path
+        } else {
+            continue;
+        };
+        if !Path::new(path).is_absolute() {
+            return Err("--config does not name an absolute path");
         }
-        if let Some(path) = arg.strip_prefix("--config=") {
-            return Some(PathBuf::from(path));
+        if config.replace(PathBuf::from(path)).is_some() {
+            return Err("--config appears more than once");
         }
     }
-    None
+    Ok(config)
+}
+
+fn program_arguments(plist: &Plist) -> Result<Vec<&str>, &'static str> {
+    plist
+        .as_dictionary()
+        .and_then(|plist| plist.get("ProgramArguments")?.as_array())
+        .and_then(|args| {
+            args.iter()
+                .map(Plist::as_string)
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|args| {
+            args.first()
+                .is_some_and(|program| !program.trim().is_empty() && !program.contains('\0'))
+        })
+        .ok_or("ProgramArguments is not a usable command")
+}
+
+enum Lane {
+    Child(String),
+    Reserved(String),
+    Unmanaged,
+    Unknown(String),
+}
+
+impl Lane {
+    fn from_socket(socket: Result<Option<PathBuf>, String>) -> Self {
+        let socket = match socket {
+            Ok(Some(socket)) => socket,
+            Ok(None) => return Self::Unmanaged,
+            Err(err) => return Self::Unknown(err),
+        };
+        let Some((dir, _)) = plain_path(&socket)
+            .and_then(|socket| socket.rsplit_once('/'))
+            .filter(|(_, name)| !name.is_empty())
+        else {
+            return Self::Unknown(format!(
+                "{} is not a plain absolute path to a socket",
+                socket.display()
+            ));
+        };
+        let child = [RUN_DIR, PRIVATE_RUN_DIR]
+            .into_iter()
+            .find_map(|run_dir| direct_child(run_dir, dir));
+        match child {
+            Some(child) if is_reserved_child(child) => Self::Reserved(child.to_owned()),
+            Some(child) => Self::Child(child.to_owned()),
+            None => Self::Unmanaged,
+        }
+    }
+}
+
+fn plain_path(path: &Path) -> Option<&str> {
+    let normalized: PathBuf = path
+        .components()
+        .filter(|part| !matches!(part, Component::ParentDir))
+        .collect();
+    let plain = path.is_absolute() && normalized.as_os_str() == path.as_os_str();
+    path.to_str().filter(|path| plain && !path.contains('\0'))
+}
+
+fn boot_plist(command: &[&str]) -> Plist {
+    let command = command
+        .iter()
+        .map(|arg| Plist::String((*arg).to_owned()))
+        .collect();
+    let mut plist = Dictionary::new();
+    plist.insert("Label".into(), Plist::String(LABEL.into()));
+    plist.insert("ProgramArguments".into(), Plist::Array(command));
+    plist.insert("RunAtLoad".into(), Plist::Boolean(true));
+    plist.insert("ProcessType".into(), Plist::String("Standard".into()));
+    Plist::Dictionary(plist)
+}
+
+fn is_legacy_command(command: &[&str]) -> bool {
+    let &[
+        foreman,
+        ELEVATED_COMMAND,
+        "ensure-rundir",
+        "--run-dir",
+        run_dir @ (RUN_DIR | PRIVATE_RUN_DIR),
+        "--lane-dir",
+        lane_dir,
+        "--uid",
+        uid,
+        "--gid",
+        gid,
+    ] = command
+    else {
+        return false;
+    };
+    let valid_id = |text: &str, reserved: &[u32]| {
+        text.parse::<u32>()
+            .is_ok_and(|id| id.to_string() == text && !reserved.contains(&id))
+    };
+    plain_path(Path::new(foreman)).is_some()
+        && Path::new(foreman).ends_with("bin/foreman")
+        && direct_child(run_dir, lane_dir).is_some()
+        && valid_id(uid, &[0, u32::MAX])
+        && valid_id(gid, &[u32::MAX])
+}
+
+enum BootJob {
+    Absent,
+    Helper,
+    Legacy,
+    Untrusted(String),
 }
 
 pub(crate) struct Rundir {
-    child: String,
-    executable: PathBuf,
+    lane: Lane,
+    founder: DirOwner,
+    roots: RundirRoots,
+    helper: PathBuf,
     manifest: PathBuf,
-    uid: u32,
-    gid: u32,
 }
 
 impl Rundir {
-    pub(crate) fn for_socket(
-        socket: &Path,
-        prefix: &Path,
+    pub(crate) fn new(
+        socket: Result<Option<PathBuf>, String>,
+        founder: DirOwner,
+        roots: RundirRoots,
+        helper: &Path,
         system_launchd_dir: &Path,
-        uid: u32,
-        gid: u32,
-    ) -> Option<Self> {
-        Some(Self {
-            child: lane_child(socket)?.to_owned(),
-            executable: prefix.join("bin/foreman"),
+    ) -> Self {
+        Self {
+            lane: Lane::from_socket(socket),
+            founder,
+            roots,
+            helper: helper.to_owned(),
             manifest: plist_path(system_launchd_dir),
-            uid,
-            gid,
-        })
-    }
-
-    fn lane_dir(&self) -> PathBuf {
-        Path::new(RUN_DIR).join(&self.child)
-    }
-
-    pub(crate) fn check_directory(&self, system_run_dir: &Path) -> Result<(), String> {
-        let lane = self.lane_dir();
-        let unavailable = |err: &dyn std::fmt::Display| {
-            format!("lane directory {} is unavailable ({err})", lane.display())
-        };
-        let run = open_dir_nofollow(system_run_dir).map_err(|err| unavailable(&err))?;
-        let stat = fstatat(&run, self.child.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-            .map_err(|err| unavailable(&err))?;
-        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(format!(
-                "{} must be a non-symlink directory",
-                lane.display()
-            ));
         }
-        let mode = stat.st_mode & 0o7777;
-        if stat.st_uid != self.uid || stat.st_gid != self.gid || mode != DIR_MODE {
-            return Err(format!(
-                "{} has owner {}:{} and mode {mode:04o}, expected {}:{} and {DIR_MODE:04o}",
-                lane.display(),
-                stat.st_uid,
-                stat.st_gid,
-                self.uid,
-                self.gid,
-            ));
-        }
-        Ok(())
     }
 
-    fn arguments(&self) -> Result<Vec<OsString>, String> {
-        let run_dir = PathBuf::from(RUN_DIR);
-        let lane_dir = self.lane_dir();
-        validate_rundir(&run_dir, &lane_dir, self.uid, self.gid)?;
-        let mut args = vec![ELEVATED_COMMAND.into()];
-        args.extend(
-            ElevatedOperation::EnsureRundir {
-                run_dir,
-                lane_dir,
-                uid: self.uid,
-                gid: self.gid,
+    pub(crate) fn is_managed(&self) -> bool {
+        matches!(self.lane, Lane::Child(_))
+    }
+
+    fn request(&self) -> Result<RundirRequest, String> {
+        match &self.lane {
+            Lane::Child(child) => {
+                RundirRequest::new(RUN_DIR, &format!("{RUN_DIR}/{child}"), self.founder)
             }
-            .args(),
-        );
-        Ok(args)
+            Lane::Reserved(child) => Err(format!(
+                "lane_socket_path uses {RUN_DIR}/{child}, a name reserved for a sidecar. First move it to another child such as {RUN_DIR}/lane"
+            )),
+            Lane::Unmanaged => Err(format!(
+                "lane_socket_path is not in a provisioned child of {RUN_DIR}"
+            )),
+            Lane::Unknown(err) => Err(format!("cannot determine lane_socket_path ({err})")),
+        }
     }
 
-    fn launchdaemon(&self, args: &[OsString]) -> Result<Plist, String> {
-        let command = std::iter::once(self.executable.as_os_str())
-            .chain(args.iter().map(OsString::as_os_str))
-            .map(|arg| arg.to_str().map(|arg| Plist::String(arg.to_owned())))
-            .collect::<Option<Vec<_>>>()
+    pub(crate) fn lane_differences(&self) -> Vec<String> {
+        self.layout_differences(|request| RundirLayout::lane_only(&self.roots, request))
+    }
+
+    fn directory_differences(&self, accounts: &dyn Accounts) -> Vec<String> {
+        self.layout_differences(|request| RundirLayout::resolve(&self.roots, request, accounts))
+    }
+
+    pub(crate) fn findings(&self, owner: DirOwner, accounts: &dyn Accounts) -> Vec<String> {
+        if self.is_managed() {
+            let mut findings = Vec::from_iter(self.check_helper(owner).err());
+            findings.extend(self.check_boot_plist(owner).err());
+            findings.extend(self.directory_differences(accounts));
+            return findings;
+        }
+        let job = match self.boot_job(owner) {
+            BootJob::Absent | BootJob::Helper => None,
+            BootJob::Legacy => Some(format!(
+                "{} runs the founder-writable foreman as root at boot",
+                self.manifest.display()
+            )),
+            BootJob::Untrusted(err) => Some(err),
+        };
+        let lane = match &self.lane {
+            Lane::Unknown(_) if job.is_none() => None,
+            Lane::Child(_) | Lane::Unmanaged => None,
+            Lane::Reserved(_) | Lane::Unknown(_) => self.request().err(),
+        };
+        lane.into_iter().chain(job).collect()
+    }
+
+    pub(crate) fn unmanaged_reason(&self) -> Option<String> {
+        self.request().err().filter(|_| !self.is_managed())
+    }
+
+    fn boot_job(&self, owner: DirOwner) -> BootJob {
+        let inspect = || -> Result<BootJob, String> {
+            let Some(file) = open_trusted_asset(&self.manifest, owner.uid)? else {
+                return Ok(BootJob::Absent);
+            };
+            check_system_file(&self.manifest, &file, owner, PLIST_MODE)?;
+            let path = self.manifest.display();
+            let plist = Plist::from_reader(&file).map_err(|err| format!("{path}: {err}"))?;
+            let args = program_arguments(&plist).map_err(|err| format!("{path}: {err}"))?;
+            if plist == boot_plist(&args) {
+                let helper_args = args[1..].iter().map(OsString::from);
+                if self.helper.to_str() == Some(args[0])
+                    && RundirRequest::from_args(helper_args).is_ok()
+                {
+                    self.check_helper(owner)?;
+                    return Ok(BootJob::Helper);
+                }
+                if is_legacy_command(&args) {
+                    return Ok(BootJob::Legacy);
+                }
+            }
+            Err(format!("{path} is not a boot job that Foreman installs"))
+        };
+        inspect().unwrap_or_else(BootJob::Untrusted)
+    }
+
+    fn layout_differences(
+        &self,
+        layout: impl FnOnce(&RundirRequest) -> Result<RundirLayout, IpcError>,
+    ) -> Vec<String> {
+        self.request()
+            .and_then(|request| layout(&request).map_err(|err| err.to_string()))
+            .map_or_else(|err| vec![err], |layout| layout.differences())
+    }
+
+    fn launchdaemon(&self, args: &[String]) -> Result<Plist, String> {
+        let helper = self
+            .helper
+            .to_str()
             .ok_or("the boot rundir LaunchDaemon requires a UTF-8 executable path")?;
-        let mut plist = Dictionary::new();
-        plist.insert("Label".into(), Plist::String(LABEL.into()));
-        plist.insert("ProgramArguments".into(), Plist::Array(command));
-        plist.insert("RunAtLoad".into(), Plist::Boolean(true));
-        plist.insert("ProcessType".into(), Plist::String("Standard".into()));
-        Ok(Plist::Dictionary(plist))
+        let command: Vec<_> = std::iter::once(helper)
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        Ok(boot_plist(&command))
     }
 
-    pub(crate) fn check_boot_plist(&self, owner: u32) -> Result<(), String> {
-        self.compare_plist(&self.launchdaemon(&self.arguments()?)?, owner)
+    pub(crate) fn check_helper(&self, owner: DirOwner) -> Result<(), String> {
+        open_system_file(&self.helper, owner, HELPER_MODE).map(drop)
     }
 
-    fn compare_plist(&self, expected: &Plist, owner: u32) -> Result<(), String> {
+    pub(crate) fn check_boot_plist(&self, owner: DirOwner) -> Result<(), String> {
+        self.compare_plist(&self.launchdaemon(&self.request()?.to_args())?, owner)
+    }
+
+    fn compare_plist(&self, expected: &Plist, owner: DirOwner) -> Result<(), String> {
         let path = self.manifest.display();
-        let file = open_asset(&self.manifest)?.ok_or_else(|| format!("{path} is missing"))?;
-        let metadata = file.metadata().map_err(|err| format!("{path}: {err}"))?;
-        if metadata.uid() != owner {
-            return Err(format!(
-                "{path} has owner uid {}, expected uid {owner}",
-                metadata.uid()
-            ));
-        }
-        let mode = metadata.mode() & 0o7777;
-        if mode != PLIST_MODE {
-            return Err(format!(
-                "{path} has mode {mode:04o}, expected {PLIST_MODE:04o}"
-            ));
-        }
+        let file = open_system_file(&self.manifest, owner, PLIST_MODE)?;
         let actual = Plist::from_reader(file).map_err(|err| format!("{path}: {err}"))?;
         if &actual != expected {
             return Err(format!("{path} differs from the expected boot plist"));
@@ -221,55 +379,127 @@ impl Rundir {
         Ok(())
     }
 
-    pub(super) fn inspect(&self, run: &UpgradeRun<'_>) -> UpgradeStep {
-        let differences = self
-            .check_directory(&run.env.system_run_dir)
-            .err()
-            .into_iter()
-            .chain(self.check_boot_plist(run.ops.system_asset_owner()).err())
-            .collect::<Vec<_>>();
-        if differences.is_empty() {
-            UpgradeStep::new("rundir", "current", self.location())
-        } else {
-            UpgradeStep::new(
-                "rundir",
-                "differs",
-                format!("{}. To repair, {REPAIR}.", differences.join(". ")),
-            )
+    pub(super) fn inspect(&self, run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
+        if self.is_managed() {
+            steps.push(SystemHelper::rundir(run.env).inspect(run));
+        }
+        let findings = self.findings(run.ops.system_asset_owner(), run.ops.accounts());
+        if !findings.is_empty() {
+            let detail = format!("{}. To repair, {REPAIR}.", findings.join(". "));
+            steps.push(UpgradeStep::new(STEP, "differs", detail));
+        } else if self.is_managed() {
+            steps.push(UpgradeStep::new(STEP, "current", self.location()));
         }
     }
 
-    pub(super) fn preview(&self) -> UpgradeStep {
-        UpgradeStep::new("rundir", "planned", self.location())
+    pub(super) fn preview(&self, run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
+        if self.is_managed() {
+            steps.push(SystemHelper::rundir(run.env).preview());
+            steps.push(UpgradeStep::new(STEP, "planned", self.location()));
+            return;
+        }
+        let findings = self.findings(run.ops.system_asset_owner(), run.ops.accounts());
+        if !findings.is_empty() {
+            let detail = if self.can_retire(run) {
+                format!(
+                    "remove {}. {}",
+                    self.manifest.display(),
+                    findings.join(". ")
+                )
+            } else {
+                findings.join(". ")
+            };
+            steps.push(UpgradeStep::new(STEP, "planned", detail));
+        }
     }
 
-    pub(super) fn apply(&self, run: &UpgradeRun<'_>, stage: &Path) -> UpgradeStep {
-        match self.repair(run, stage) {
-            Ok(action) => {
-                UpgradeStep::new("rundir", "ok", format!("{action}: {}", self.location()))
+    pub(super) fn apply(
+        &self,
+        run: &UpgradeRun<'_>,
+        assets: &SharedAssets,
+        stage: &Path,
+        steps: &mut Vec<UpgradeStep>,
+    ) {
+        let result = if self.is_managed() {
+            let helper = SystemHelper::rundir(run.env).apply(run, assets, stage);
+            let current = helper.status == "ok";
+            steps.push(helper);
+            if current {
+                self.repair(run, stage)
+                    .map(|action| Some(format!("{action}: {}", self.location())))
+            } else {
+                Err(format!(
+                    "{} does not match the release, so the boot plist and directories were not changed",
+                    self.helper.display()
+                ))
             }
-            Err(err) => UpgradeStep::new("rundir", "failed", err),
+        } else {
+            self.retire(run)
+        };
+        match result {
+            Ok(Some(detail)) => steps.push(UpgradeStep::new(STEP, "ok", detail)),
+            Ok(None) => {}
+            Err(err) => steps.push(UpgradeStep::new(STEP, "failed", err)),
         }
+    }
+
+    fn can_retire(&self, run: &UpgradeRun<'_>) -> bool {
+        !matches!(self.lane, Lane::Unknown(_))
+            && matches!(self.boot_job(run.ops.system_asset_owner()), BootJob::Legacy)
+    }
+
+    fn retire(&self, run: &UpgradeRun<'_>) -> Result<Option<String>, String> {
+        let removed = if self.can_retire(run) {
+            self.remove_boot_job(run)?;
+            Some(format!(
+                "removed {}, which ran the founder-writable foreman as root",
+                self.manifest.display()
+            ))
+        } else {
+            None
+        };
+        let findings = self.findings(run.ops.system_asset_owner(), run.ops.accounts());
+        if findings.is_empty() {
+            return Ok(removed);
+        }
+        Err(findings
+            .into_iter()
+            .chain(removed)
+            .collect::<Vec<_>>()
+            .join(". "))
+    }
+
+    fn remove_boot_job(&self, run: &UpgradeRun<'_>) -> Result<(), String> {
+        let args = [
+            OsStr::new("-f"),
+            OsStr::new("--"),
+            self.manifest.as_os_str(),
+        ];
+        run.ops
+            .run_service_command(true, "/bin/rm", &args, run.rpc.json)?;
+        let owner = run.ops.system_asset_owner();
+        if open_trusted_asset(&self.manifest, owner.uid)?.is_some() {
+            return Err(format!("{} was not removed", self.manifest.display()));
+        }
+        let job =
+            ServiceTarget::system_launchd(STEP.to_owned(), LABEL.to_owned(), self.manifest.clone());
+        let unload = || match run.ops.is_service_loaded(&job)? {
+            true => job.unload_launchd(run),
+            false => Ok(()),
+        };
+        unload().map_err(|err| format!("removed {}, but {err}", self.manifest.display()))
     }
 
     fn repair(&self, run: &UpgradeRun<'_>, stage: &Path) -> Result<&'static str, String> {
-        let args = self.arguments()?;
+        let owner = run.ops.system_asset_owner();
+        let args = self.request()?.to_args();
         let expected = self.launchdaemon(&args)?;
-        let repair_dir = self.check_directory(&run.env.system_run_dir).is_err();
-        let repair_plist = self
-            .compare_plist(&expected, run.ops.system_asset_owner())
-            .is_err();
-        if !repair_dir && !repair_plist {
+        self.check_helper(owner)?;
+        let accounts = run.ops.accounts();
+        let repair_dirs = !self.directory_differences(accounts).is_empty();
+        let repair_plist = self.compare_plist(&expected, owner).is_err();
+        if !repair_dirs && !repair_plist {
             return Ok("already current");
-        }
-        if repair_dir {
-            let program = self
-                .executable
-                .to_str()
-                .ok_or("foreman requires a UTF-8 executable path")?;
-            let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-            run.ops
-                .run_service_command(true, program, &args, run.rpc.json)?;
         }
         if repair_plist {
             let mut xml = Vec::new();
@@ -283,14 +513,29 @@ impl Rundir {
                 SystemAsset::CreateOrReplace(PLIST_MODE),
                 run.rpc.json,
             )?;
+            self.compare_plist(&expected, owner)?;
+        }
+        if repair_dirs {
+            let helper = self
+                .helper
+                .to_str()
+                .ok_or("the rundir helper requires a UTF-8 path")?;
+            let args = args.each_ref().map(OsStr::new);
+            run.ops
+                .run_service_command(true, helper, &args, run.rpc.json)?;
+            let differences = self.directory_differences(accounts);
+            if !differences.is_empty() {
+                return Err(differences.join(". "));
+            }
         }
         Ok("provisioned")
     }
 
     fn location(&self) -> String {
         format!(
-            "{} and {}",
-            self.lane_dir().display(),
+            "{}, {} and {}",
+            self.roots.run_dir.display(),
+            self.roots.log_dir.display(),
             self.manifest.display()
         )
     }

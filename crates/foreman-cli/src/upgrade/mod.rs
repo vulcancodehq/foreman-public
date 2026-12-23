@@ -9,9 +9,9 @@ mod ops;
 mod paths;
 mod plan;
 mod plugins;
-mod roles_helper;
 pub(crate) mod rundir;
 mod services;
+mod system_helper;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use clap::{ArgGroup, Args};
 use foreman_contract::vocab::CONTRACT_VERSION;
 use foreman_ipc::cli::{CliError, emit_json_or};
+use foreman_ipc::privilege::rundir::{DirOwner, RundirRoots};
 use foreman_ipc::{current_egid, current_euid, resolve_foreman_state_dir_from};
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK};
 use serde::Serialize;
@@ -151,8 +152,9 @@ struct UpgradeEnv {
     path_env: String,
     temp_dir: PathBuf,
     roles_helper: PathBuf,
+    rundir_helper: PathBuf,
+    rundir_roots: RundirRoots,
     system_launchd_dir: PathBuf,
-    system_run_dir: PathBuf,
     system_systemd_dir: PathBuf,
     lane_releases_dir: PathBuf,
 }
@@ -174,8 +176,9 @@ impl UpgradeEnv {
             path_env: std::env::var("PATH").unwrap_or_default(),
             temp_dir: std::env::temp_dir(),
             roles_helper: PathBuf::from(crate::roles::HELPER_PATH),
+            rundir_helper: PathBuf::from(rundir::HELPER_PATH),
+            rundir_roots: RundirRoots::system(),
             system_launchd_dir: PathBuf::from(SYSTEM_LAUNCHDAEMONS_DIR),
-            system_run_dir: PathBuf::from(rundir::PRIVATE_RUN_DIR),
             system_systemd_dir: PathBuf::from("/etc/systemd/system"),
             lane_releases_dir: PathBuf::from(lane_pair::LANE_RELEASES_DIR),
         }
@@ -401,14 +404,17 @@ impl<'a> UpgradeRun<'a> {
             self.env.home.as_deref(),
             self.env.xdg_config_home.as_deref(),
             self.env.uid,
-        )?;
-        Rundir::for_socket(
-            &socket,
-            &self.prefix,
+        );
+        Some(Rundir::new(
+            socket,
+            DirOwner {
+                uid: self.env.uid,
+                gid: self.env.gid,
+            },
+            self.env.rundir_roots.clone(),
+            &self.env.rundir_helper,
             &self.env.system_launchd_dir,
-            self.env.uid,
-            self.env.gid,
-        )
+        ))
     }
 }
 

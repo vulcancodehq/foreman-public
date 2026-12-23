@@ -69,7 +69,7 @@ Verify the installed CLI version and contract support any time with `foreman --v
 
 Tagged [GitHub Releases](https://github.com/vulcancodehq/foreman/releases) publish multi-architecture native bundles (`foreman-<ver>-aarch64-apple-darwin.tar.gz`, `foreman-<ver>-x86_64-unknown-linux-gnu.tar.gz`, `foreman-<ver>-aarch64-unknown-linux-gnu.tar.gz`), per-archive `.sha256` files, a combined `SHA256SUMS`, and a rendered Homebrew formula (`foreman.rb`).
 
-Each bundle installs all 8 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-diagd`) into `bin/` and share assets (`scripts/qa/*.mjs`, `launchd/*.plist`, `contract/`, `skills/`, and `libexec/foreman-roles-helper`) under `share/foreman/`. Install the roles helper as root during initial setup, as the [roles file](#roles-file) section describes. Subsequent upgrades refresh the installed copy.
+Each bundle installs all 8 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-diagd`) into `bin/` and share assets (`scripts/qa/*.mjs`, `launchd/*.plist`, `contract/`, `skills/`, `libexec/foreman-roles-helper`, and `libexec/foreman-rundir-helper`) under `share/foreman/`. Install the roles helper as root during initial setup, as the [roles file](#roles-file) section describes. Subsequent upgrades refresh the installed copy. On macOS, `foreman upgrade` installs the [rundir helper](#runtime-and-log-directories) itself.
 
 **Option A — Native tarball:**
 
@@ -160,15 +160,32 @@ foreman upgrade --dry-run     # resolve target release and preview every upgrade
 foreman upgrade               # install or repair the release, refresh lane plugins and gh wrappers, run doctor
 ```
 
-Run plain `foreman upgrade` to repair an installation already on the target version. It refreshes the roles helper, reconciles the founder LaunchAgent and macOS boot rundir, and repairs managed skill links. It reuses a verified local distribution or downloads just the distribution archive and checksum if it is missing or corrupt. Native binaries are reinstalled on the same version only with `--force`.
+Run plain `foreman upgrade` to repair an installation already on the target version. It refreshes the root helpers, reconciles the founder LaunchAgent and macOS boot rundir, and repairs managed skill links. It reuses a verified local distribution or downloads just the distribution archive and checksum if it is missing or corrupt. Native binaries are reinstalled on the same version only with `--force`.
 
 For a Homebrew formula installation, `foreman upgrade` uses the share assets and skills from the Cellar directory linked by `<prefix>/share/foreman`. The link must point directly to a trusted directory inside the installation prefix.
 
-When the macOS `lane_socket_path` is `/var/run/foreman/lane/foremand-lane.sock` or uses another direct child of `/var/run/foreman`, run the upgrade as the founder account. The `rundir` step creates the mode-`0755` directory with the founder's UID and GID and installs `/Library/LaunchDaemons/com.vulcancodehq.foreman.rundir.plist`. The one-shot LaunchDaemon recreates the directory at boot so `foremand` can start after macOS clears `/var/run`.
+When the macOS `lane_socket_path` is `/var/run/foreman/lane/foremand-lane.sock` or uses another direct child of `/var/run/foreman`, run the upgrade as the founder account. The `rundir-helper` step installs the root-owned `/usr/local/libexec/foreman/rundir-helper`. The `rundir` step runs it through `sudo` to provision the [runtime and log directories](#runtime-and-log-directories) and installs `/Library/LaunchDaemons/com.vulcancodehq.foreman.rundir.plist`. The one-shot LaunchDaemon runs the same helper at boot so `foremand` can start after macOS clears `/var/run`. An existing plist that runs `<prefix>/bin/foreman` as root is replaced automatically, or removed if the lane socket has moved elsewhere.
 
 The upgrade starts `foremand` if it is installed, unloaded and unreachable on macOS or Linux. It refreshes `foremand` status after a start or restart, checks each lane account's Pair plugins and `gh` wrapper, records the results in `lane-pair.json` and runs doctor last. Plugins use a verified copy under `/Users/Shared/vulcancode/releases/<version>/`. Keep that tree and `--releases-dir` owned by you or root and writable only by their owners. A failed lane update reports a `fix:` and exits `2` after checking the other accounts. See [`foreman upgrade`](commands.md#foreman-upgrade).
 
-`foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version. Foreman prompts for `sudo` when it needs root access to install into `--prefix`, replace the installed roles helper or sidecar plists, provision the boot rundir, or operate system services. Use `--skip-services` to skip plist refresh, boot rundir provisioning, and service starts or restarts, or `--skip-doctor` to skip the post-upgrade `foreman doctor --json` check. Pin a release with `--release <VERSION>` or override `--repo <OWNER/NAME>`, `--prefix <PATH>`, and `--releases-dir <PATH>` as needed.
+`foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version. Foreman prompts for `sudo` when it needs root access to install into `--prefix`, install or replace the root helpers or sidecar plists, provision the boot rundir, or operate system services. Use `--skip-services` to skip plist refresh, boot rundir provisioning, and service starts or restarts, or `--skip-doctor` to skip the post-upgrade `foreman doctor --json` check. Pin a release with `--release <VERSION>` or override `--repo <OWNER/NAME>`, `--prefix <PATH>`, and `--releases-dir <PATH>` as needed.
+
+#### Runtime and log directories
+
+`/usr/local/libexec/foreman/rundir-helper` creates and repairs these directories on macOS:
+
+| Directory                                               | Owner           | Mode   | Access                                              |
+| ------------------------------------------------------- | --------------- | ------ | --------------------------------------------------- |
+| `/var/run/foreman`, `/var/log/foreman`                  | `root:wheel`    | `0755` | Everyone can traverse                               |
+| `/var/run/foreman/<lane-child>`                         | founder         | `0755` | Holds the `foremand` lane socket                    |
+| `/var/run/foreman/{broker,relay,reviewer,qa,diag}`      | sidecar account | `0755` | Reserved for that sidecar's sockets                 |
+| `/var/log/foreman/{brokerd,relayd,reviewerd,qad,diagd}` | sidecar account | `0700` | Sidecar, plus read-only access for the founder only |
+
+The sidecar accounts are `foreman-broker`, `foreman-relay`, `foreman-reviewer`, `vulcan-qa` and `foreman-diagnostic`, each with its primary group. The helper skips an account that does not exist, and the next upgrade or boot provisions it once it does. Sidecars still bind their sockets directly in `/var/run/foreman` and log directly to `/var/log/foreman`.
+
+The founder reads the private log directories through an inherited macOS ACL, without `sudo`. New log files are readable but not executable. The lane accounts share the `staff` group with the sidecars, so the directories grant the group nothing. Inspect the ACL with `ls -lde /var/log/foreman/brokerd`.
+
+The helper refuses to run unless it is root and accepts only these system paths. It checks every existing directory before it changes any, and stops if one is a symlink, has an unexpected owner, or is writable by anyone else through its mode or an ACL. Fix the reported path, then run `foreman upgrade`. `sudo chmod -N <path>` removes an ACL.
 
 **Manual fallback path:**
 

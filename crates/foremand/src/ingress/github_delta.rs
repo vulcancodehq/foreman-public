@@ -25,7 +25,7 @@ use self::pagination::DeltaPages;
 use self::wire::*;
 use super::delta::{
     DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull, DeltaPullMergeState, DeltaReview,
-    HydratedRelations, TrackerDeltaClient,
+    HydratedRelations, RepoConfigRead, TrackerDeltaClient,
 };
 use super::{sync_sha, validate_sync_ref};
 
@@ -231,11 +231,13 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                     build_query_path(&base, &[("per_page", &ps), ("page", &p)])
                 })
                 .await?;
-            if truncated
-                || items.len() >= MAX_PR_FILES
-                || items.iter().any(WireFilename::incomplete)
-            {
+            if truncated || items.len() >= MAX_PR_FILES {
                 return Ok(None);
+            }
+            if items.iter().any(WireFilename::incomplete) {
+                return Err(ForemandError::InvalidParams(format!(
+                    "GitHub returned an incomplete file entry for PR #{pr_number}"
+                )));
             }
             let mut files: Vec<String> = items
                 .into_iter()
@@ -316,17 +318,10 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                         });
                     }
                 }
-                Err(ForemandError::GitHub(
-                    GitHubError::NotFound { .. } | GitHubError::Api { status: 404, .. },
-                )) => {}
-                Err(
-                    err @ (ForemandError::Broker(_)
-                    | ForemandError::BrokerUnavailable(_)
-                    | ForemandError::GitHub(GitHubError::Unauthorized { .. })),
-                ) => return Err(err),
-                Err(err) => {
-                    debug!(repo = %slug.as_str(), sha = %sha, error = %err, "commit status fetch skipped");
+                Err(ForemandError::GitHub(err)) if err.status_code() == Some(404) => {
+                    debug!(repo = %slug.as_str(), sha = %sha, error = %err, "commit has no readable statuses");
                 }
+                Err(err) => return Err(err),
             }
 
             Ok(Some(checks))
@@ -374,7 +369,7 @@ impl TrackerDeltaClient for GitHubDeltaClient {
         slug: &'a RepoSlug,
         default_branch: &'a str,
         current_config_sha: Option<&'a str>,
-    ) -> BoxFuture<'a, ForemandResult<Option<(String, String)>>> {
+    ) -> BoxFuture<'a, ForemandResult<RepoConfigRead>> {
         Box::pin(async move {
             validate_sync_ref(default_branch)?;
             let base = format!(
@@ -388,13 +383,13 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                 Err(ForemandError::GitHub(
                     GitHubError::NotFound { .. } | GitHubError::Api { status: 404, .. },
                 )) => {
-                    return Ok(None);
+                    return Ok(RepoConfigRead::Deleted);
                 }
                 Err(err) => return Err(err),
             };
             let sha = sync_sha(&file.sha, "repository config")?;
             if current_config_sha.is_some_and(|cur| cur.eq_ignore_ascii_case(&sha)) {
-                return Ok(None);
+                return Ok(RepoConfigRead::Unchanged);
             }
             if file
                 .size
@@ -413,9 +408,9 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                     ));
                 }
             }
-            let Some(raw) = file.content else {
-                return Ok(None);
-            };
+            let raw = file.content.ok_or_else(|| {
+                ForemandError::InvalidParams(".github/foreman.yml has no content".into())
+            })?;
             let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             if compact.len() > MAX_REPO_CONFIG_BYTES * 2 {
                 return Err(ForemandError::InvalidParams(
@@ -430,9 +425,9 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                     ".github/foreman.yml decoded size exceeds cap".to_owned(),
                 ));
             }
-            let decoded = String::from_utf8(bytes)
+            let yaml = String::from_utf8(bytes)
                 .map_err(|_| ForemandError::InvalidParams("non-UTF-8 config".into()))?;
-            Ok(Some((decoded, sha)))
+            Ok(RepoConfigRead::Updated { yaml, sha })
         })
     }
 }

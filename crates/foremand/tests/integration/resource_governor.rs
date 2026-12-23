@@ -266,7 +266,7 @@ async fn pressure_transitions_gate_launch_and_resume_and_emit_events() {
             ..
         }
     ));
-    assert!(daemon.core().governor.should_suppress_background_sync());
+    assert!(!daemon.core().governor.should_suppress_background_sync());
 
     let launch_err = rpc_err(sock, "launch", json!({ "repo": "acme/app", "issues": [2] })).await;
     assert_eq!(launch_err.code, ERR_CONCURRENCY_LIMIT);
@@ -304,6 +304,7 @@ async fn pressure_transitions_gate_launch_and_resume_and_emit_events() {
         )
     })
     .await;
+    assert!(daemon.core().governor.should_suppress_background_sync());
 
     let launch_err = rpc_err(sock, "launch", json!({ "repo": "acme/app", "issues": [2] })).await;
     assert_eq!(launch_err.code, ERR_CONCURRENCY_LIMIT);

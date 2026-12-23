@@ -208,9 +208,9 @@ impl ForemandBuilder {
                 .unwrap_or_else(|| Arc::new(SystemTimeSource::new())),
             core.config.webhook.catchup_silence_secs,
         ));
-        let boot_pending = boot_sync_pending(&core, delta_syncer.is_some()).await;
+        let boot_pending = catchup.queue_boot(boot_repos(&core, delta_syncer.is_some()).await);
         let (rpc, lane_rpc) =
-            self.build_rpc_servers(&core, lifecycle.as_ref(), bound, boot_pending.subscribe());
+            self.build_rpc_servers(&core, lifecycle.as_ref(), bound, boot_pending);
         let (shutdown_tx, stop) = watch::channel(false);
         if let Some(ctx) = &sync_ctx {
             ctx.bind_pr_check_shutdown(stop.clone());
@@ -237,7 +237,7 @@ impl ForemandBuilder {
             .as_ref()
             .zip(sync_ctx.as_ref())
             .map(|(syncer, ctx)| {
-                Arc::clone(&catchup).spawn(Arc::clone(syncer), Arc::clone(ctx), boot_pending, stop)
+                Arc::clone(&catchup).spawn(Arc::clone(syncer), Arc::clone(ctx), stop)
             });
 
         Ok(ForemandDaemon {
@@ -448,10 +448,7 @@ impl RpcListeners {
     }
 }
 
-async fn boot_sync_pending(
-    core: &DaemonCore,
-    sync_enabled: bool,
-) -> watch::Sender<BTreeSet<String>> {
+async fn boot_repos(core: &DaemonCore, sync_enabled: bool) -> BTreeSet<String> {
     let mut pending = BTreeSet::new();
     if sync_enabled {
         match core.store.list_repos().await {
@@ -461,5 +458,5 @@ async fn boot_sync_pending(
             Err(err) => warn!(error = %err, "failed to list repositories for startup delta sync"),
         }
     }
-    watch::Sender::new(pending)
+    pending
 }

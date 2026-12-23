@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foreman_git::{ConflictCandidate, ConflictCheck, ConflictOracle, RepoSlug};
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
 use foreman_runtime::BoxFuture;
+use foreman_store::RepoRecord;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tracing::{debug, warn};
@@ -21,6 +23,7 @@ use super::pr_check::PrCheckJobs;
 use super::visual_qa::{
     AssessmentJobs, JobKey, VisualQaTrigger, wake_default_visual_qa, wake_pull_visual_qa,
 };
+use super::wake::RecoveryLedger;
 use super::watch::{MergeCommits, WatchSource};
 use super::{DeltaSyncer, is_zero_sha, sync_sha, valid_candidate};
 
@@ -128,6 +131,7 @@ pub struct SyncContext {
     pub(super) diagnostic: Arc<super::diagnostic::DiagnosticSidecar>,
     pub(super) visual_qa_jobs: Arc<AssessmentJobs>,
     pub(super) pr_check_jobs: Arc<PrCheckJobs>,
+    pub(crate) recovery: RecoveryLedger,
 }
 
 pub(super) type PullBaseRefs = Mutex<HashMap<String, HashMap<u64, String>>>;
@@ -182,7 +186,29 @@ impl SyncContext {
             diagnostic,
             visual_qa_jobs,
             pr_check_jobs,
+            recovery: RecoveryLedger::default(),
         }
+    }
+
+    /// Requires a full sync of `repo` that starts after this call.
+    pub(crate) fn owe_recovery(&self, repo: &str) {
+        self.recovery.owe(repo, self.core.clock.now_unix());
+    }
+
+    /// For a step whose failure must not stop the work around it: logs the error and owes a
+    /// recovery.
+    pub(super) fn or_recover_later<T>(
+        &self,
+        repo: &str,
+        step: impl Display,
+        result: Result<T, impl Display>,
+    ) -> Option<T> {
+        result
+            .inspect_err(|error| {
+                warn!(repo, %error, "{step} failed; a recovery sync will repeat it");
+                self.owe_recovery(repo);
+            })
+            .ok()
     }
 
     pub(super) fn tracker(&self) -> TrackerStateEngine<'_> {
@@ -274,6 +300,7 @@ impl SyncContext {
     /// Fetches the authenticated bare mirror via [`LaneLifecycle::ensure_and_fetch_mirror`]
     /// and evaluates `candidates` in parallel, persisting verified results and returning ONLY
     /// those [`ConflictCheck`] entries that were actually applied (filtering stale results).
+    /// Owes a recovery if results went stale because the default branch moved meanwhile.
     pub async fn run_conflict_check_for_candidates(
         &self,
         repo: &str,
@@ -289,12 +316,13 @@ impl SyncContext {
             .into_iter()
             .filter_map(|c| valid_candidate(c.pr_number, &c.head_sha))
             .collect();
-        if valid.is_empty() {
-            return Ok(Vec::new());
-        }
         let Some(repo_rec) = self.core.store.get_repo(slug.as_str()).await? else {
             return Ok(Vec::new());
         };
+        let valid = self.targeting_default_branch(&repo_rec, valid).await?;
+        if valid.is_empty() {
+            return Ok(Vec::new());
+        }
         let Some(mirror_path) = self
             .lifecycle
             .ensure_and_fetch_mirror(&slug, repo_rec.checkout_path.as_deref())
@@ -302,13 +330,7 @@ impl SyncContext {
         else {
             return Ok(Vec::new());
         };
-        if !self
-            .lifecycle
-            .has_mirror_commit(&slug, &validated_base)
-            .await
-            .unwrap_or(false)
-        {
-            debug!(repo = %slug.as_str(), base_sha = %validated_base, "base commit absent in mirror");
+        if !self.mirror_holds(&slug, &validated_base).await {
             return Ok(Vec::new());
         }
 
@@ -330,10 +352,40 @@ impl SyncContext {
             .await?
             .into_iter()
             .collect();
+        if applied.len() < checks.len() {
+            let stored = self.core.store.get_repo(slug.as_str()).await?;
+            let current = stored.and_then(|repo| repo.default_sha);
+            if current.is_some_and(|sha| !sha.eq_ignore_ascii_case(&validated_base)) {
+                self.owe_recovery(slug.as_str());
+            }
+        }
         Ok(checks
             .into_iter()
             .filter(|c| applied.contains(&c.pr_number))
             .collect())
+    }
+
+    /// Reads stored base branches that this daemon has not observed since it started.
+    async fn targeting_default_branch(
+        &self,
+        repo: &RepoRecord,
+        mut candidates: Vec<ConflictCandidate>,
+    ) -> ForemandResult<Vec<ConflictCandidate>> {
+        let name = &repo.repo;
+        let known = || self.base_refs.lock().unwrap_or_else(|e| e.into_inner());
+        for pr in candidates.iter().map(|candidate| candidate.pr_number) {
+            if known().get(name).is_some_and(|refs| refs.contains_key(&pr)) {
+                continue;
+            }
+            if let Some(base_ref) = self.core.store.pull_base_ref(name, pr).await? {
+                let mut refs = known();
+                let refs = refs.entry(name.clone()).or_default();
+                refs.entry(pr).or_insert(base_ref);
+            }
+        }
+        let tracker = self.tracker();
+        candidates.retain(|candidate| tracker.targets_default_branch(repo, candidate.pr_number));
+        Ok(candidates)
     }
 
     async fn present_candidates(
@@ -343,22 +395,22 @@ impl SyncContext {
     ) -> Vec<ConflictCandidate> {
         let mut present = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            if self
-                .lifecycle
-                .has_mirror_commit(slug, &candidate.head_sha)
-                .await
-                .unwrap_or(false)
-            {
+            if self.mirror_holds(slug, &candidate.head_sha).await {
                 present.push(candidate);
-            } else {
-                debug!(
-                    repo = slug.as_str(),
-                    pr = candidate.pr_number,
-                    "PR head absent in mirror"
-                );
             }
         }
         present
+    }
+
+    /// Owes a recovery when the fetched mirror lacks `sha`, because its conflict check is skipped.
+    async fn mirror_holds(&self, slug: &RepoSlug, sha: &str) -> bool {
+        let found = self.lifecycle.has_mirror_commit(slug, sha).await;
+        if matches!(found, Ok(true)) {
+            return true;
+        }
+        debug!(repo = slug.as_str(), sha, error = ?found.err(), "commit absent in mirror");
+        self.owe_recovery(slug.as_str());
+        false
     }
 
     /// Publishes `ConflictCheck` results only when BOTH `repos.default_sha == base_sha` and

@@ -1,7 +1,6 @@
 use foreman_git::validate_commit_sha;
 use foreman_store::{RepoRecord, StoredCommitCheck};
 use serde_json::{Value, json};
-use tracing::warn;
 
 use crate::error::ForemandResult;
 use crate::snapshot_builder::{StoredReview, normalize_check_state};
@@ -100,15 +99,16 @@ pub(super) async fn handle_check_suite(
             resolve_check_pull_numbers(ctx, &repo_rec.repo, suite.pull_requests.0.as_deref(), sha)
                 .await?;
         for pr_num in prs {
-            match syncer
+            let refreshed = syncer
                 .refresh_pull_checks_for_pr(ctx, repo_rec, pr_num, sha)
-                .await
-            {
-                Ok(true) => refreshed_prs.push(pr_num),
-                Ok(false) => {}
-                Err(err) => {
-                    warn!(repo = %repo_rec.repo, pr_num, error = %err, "check_suite refresh failed");
-                }
+                .await;
+            let refreshed = ctx.or_recover_later(
+                &repo_rec.repo,
+                format_args!("reading the checks of PR #{pr_num}"),
+                refreshed,
+            );
+            if refreshed == Some(true) {
+                refreshed_prs.push(pr_num);
             }
         }
     }
@@ -251,12 +251,10 @@ async fn record_commit_check(
         state: check.normalized_state.to_owned(),
         issuer: check.issuer.map(ToOwned::to_owned),
     };
-    if let Err(err) = store
+    let recorded = store
         .upsert_main_health_commit_check(repo, check.head_sha, entry, is_head)
-        .await
-    {
-        warn!(repo, sha = check.head_sha, error = %err, "failed to record main commit check");
-    }
+        .await;
+    ctx.or_recover_later(repo, "recording a main commit check", recorded);
     Ok(())
 }
 

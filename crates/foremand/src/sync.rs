@@ -3,6 +3,7 @@ pub use crate::ingress::{
     DEFAULT_WALL_JUMP_THRESHOLD_SECS, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull,
     DeltaPullMergeState, DeltaReview, DeltaSyncReport, DeltaSyncer, GitHubDeltaClient,
     HydratedRelations, MergePlanDecision, MergePlanEvaluator, MergePlanIssue, MergePlanRequest,
-    SleepWakeDetector, SyncContext, SyncRepoFailure, SyncSweepReport, SystemTimeSource, TimeSource,
-    TrackerDeltaClient, UnixSidecarConflictCanceller, is_required_check, is_zero_sha,
+    RepoConfigRead, SleepWakeDetector, SyncContext, SyncRepoFailure, SyncSweepReport,
+    SystemTimeSource, TimeSource, TrackerDeltaClient, UnixSidecarConflictCanceller,
+    is_required_check, is_zero_sha,
 };

@@ -1,23 +1,24 @@
 mod pulls;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use foreman_git::RepoSlug;
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
-use foreman_store::{IssueRecord, PrFilesUpdate, PullRecord, RepoRecord};
-use tracing::warn;
+use foreman_store::{IssueRecord, IssueRelation, PrFilesUpdate, PullRecord, RepoRecord};
+use tracing::{info, warn};
 
-use crate::core::DaemonCore;
+use crate::core::{DaemonCore, WeakLockMap};
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::store_issue;
+use crate::github_gateway::{StoredIssue, store_issue_version};
 use crate::sidecar::{MAX_MAIN_HEALTH_COMMITS, main_commits_to_stored};
 use crate::snapshot_builder::RelationCompleteness;
 
 use super::visual_qa::{DefaultHead, reconcile_default_visual_qa};
 use super::watch::rate_limit::reconcile_rate_limits;
 use super::{
-    DeltaFetchOutcome, SyncContext, TrackerDeltaClient, is_zero_sha, sync_sha, valid_candidate,
+    DeltaFetchOutcome, RepoConfigRead, SyncContext, TrackerDeltaClient, is_zero_sha, sync_sha,
+    valid_candidate,
 };
 
 use self::pulls::SyncPullsOutcome;
@@ -54,6 +55,30 @@ pub struct DeltaSyncer {
     client: Arc<dyn TrackerDeltaClient>,
     last_relation_refresh: Mutex<HashMap<String, i64>>,
     completed_health: Mutex<HashSet<String>>,
+    config_locks: WeakLockMap<String>,
+}
+
+struct SyncPass<'a> {
+    ctx: &'a SyncContext,
+    slug: &'a RepoSlug,
+    /// Repeats lane settlement, conflict checks and reads even where GitHub shows no change.
+    recovering: bool,
+    found: SweepFindings,
+}
+
+/// What a sync learned that no webhook had stored, and the events that followed, by kind.
+#[derive(Default)]
+struct SweepFindings {
+    changes: BTreeMap<&'static str, usize>,
+    events: BTreeMap<&'static str, usize>,
+}
+
+impl SweepFindings {
+    fn add(&mut self, kind: &'static str, count: usize) {
+        if count > 0 {
+            *self.changes.entry(kind).or_default() += count;
+        }
+    }
 }
 
 pub(super) struct RefreshedPullFiles {
@@ -67,21 +92,54 @@ impl DeltaSyncer {
             client,
             last_relation_refresh: Mutex::default(),
             completed_health: Mutex::default(),
+            config_locks: WeakLockMap::new(128),
         }
     }
 
     /// Serializes catch-up per repository and rechecks mergeability against the current default head.
+    /// Settles an owed recovery only if every step finished and nothing has failed since it began.
     pub async fn sync_repo(
         &self,
         ctx: &SyncContext,
         repo: &str,
     ) -> ForemandResult<DeltaSyncReport> {
         let slug = RepoSlug::parse(repo)?.canonical();
-        let result = self.sync_repo_inner(ctx, &slug).await;
+        let name = slug.as_str();
+        let lock = ctx.core.repo_sync_lock(name);
+        let guard = lock.lock().await;
+        let attempt = ctx.recovery.begin(name, ctx.core.clock.now_unix());
+        let mut pass = SyncPass {
+            ctx,
+            slug: &slug,
+            recovering: attempt.owed,
+            found: SweepFindings::default(),
+        };
+        let result = self.run_pass(&mut pass).await;
+        drop(guard);
         self.report_rate_limits(&ctx.core).await;
-        let (report, open) = result?;
-        super::pr_check::sync_pr_checks(ctx, slug.as_str(), &open);
-        Ok(report)
+        if let Ok((_, open)) = &result {
+            super::pr_check::sync_pr_checks(ctx, name, open);
+        }
+        ctx.settle_follow_ups(name).await;
+        let SweepFindings { changes, events } = pass.found;
+        info!(
+            repo = name,
+            recovering = attempt.owed,
+            completed = result.is_ok(),
+            ?changes,
+            ?events,
+            "catch-up sync findings"
+        );
+        match result {
+            Ok((report, _)) => {
+                ctx.recovery.settle(name, attempt);
+                Ok(report)
+            }
+            Err(error) => {
+                ctx.owe_recovery(name);
+                Err(error)
+            }
+        }
     }
 
     pub(super) async fn report_rate_limits(&self, core: &DaemonCore) {
@@ -92,41 +150,37 @@ impl DeltaSyncer {
         }
     }
 
-    async fn sync_repo_inner(
+    async fn run_pass(
         &self,
-        ctx: &SyncContext,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
     ) -> ForemandResult<(DeltaSyncReport, Vec<PullRecord>)> {
-        let name = slug.as_str();
+        let (ctx, name) = (pass.ctx, pass.slug.as_str());
         let core = &ctx.core;
         let store = &core.store;
-        let lock = core.repo_sync_lock(name);
-        let _guard = lock.lock().await;
 
         let mut record = self.load_repo(ctx, name).await?;
         let sync_watermark = core.clock.now_unix().saturating_sub(1);
-        let issues = self.sync_issues(core, slug, &record).await?;
-        self.refresh_config(core, slug, &mut record).await?;
+        let issues = self.sync_issues(pass, &record).await?;
+        let branch = self
+            .client
+            .fetch_default_branch_sha(pass.slug, &record.default_branch)
+            .await;
+        self.sync_config(pass, &mut record, branch.is_ok()).await;
 
-        let pulls = self.sync_pulls(ctx, slug, &record).await?;
+        let pulls = self.sync_pulls(pass, &record).await?;
         let open = observe_open_pulls(core, name).await?;
-        if pulls.newly_merged_or_closed {
-            let _ = ctx.lifecycle.verify_ingested_pulls(name).await.inspect_err(|err| {
-                warn!(repo = name, error = %err, "post-merge/close verification during delta sync failed");
-            });
-        }
-
-        self.hydrate_open_pulls(ctx, &record, &open, pulls.not_modified)
+        settle_merged_lanes(pass, &pulls).await;
+        let refresh_files = !pulls.not_modified || pass.recovering;
+        self.hydrate_open_pulls(pass, &record, &open, refresh_files)
             .await?;
-        let (relations_hydrated, relation_completeness) = self
-            .sync_relations(core, slug, issues.not_modified, core.clock.now_unix())
+        let (relations_hydrated, relation_completeness) =
+            self.sync_relations(pass, issues.not_modified).await?;
+
+        self.reconcile_default_branch(pass, &record, branch?)
             .await?;
+        let checked = recheck_open_pulls(pass, &record, &open, &pulls).await?;
 
-        let (base_sha, default_changed) = self.reconcile_default_branch(ctx, slug, &record).await?;
-        let checked =
-            recheck_open_pulls(ctx, &record, &open, &pulls, (base_sha, default_changed)).await?;
-
-        self.reconcile_repo_watch(ctx, slug, &open).await?;
+        self.reconcile_repo_watch(pass, &open).await?;
         store
             .update_repo_etags(name, issues.etag, pulls.etag, sync_watermark)
             .await?;
@@ -164,77 +218,118 @@ impl DeltaSyncer {
 
     async fn reconcile_default_branch(
         &self,
-        ctx: &SyncContext,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
         record: &RepoRecord,
-    ) -> ForemandResult<(Option<String>, bool)> {
-        let current = self.refresh_default_branch(&ctx.core, slug, record).await?;
-        reconcile_default_visual_qa(ctx, record, current.0.as_deref().map(DefaultHead::Observed))
-            .await;
-        Ok(current)
-    }
-
-    async fn refresh_config(
-        &self,
-        core: &DaemonCore,
-        slug: &RepoSlug,
-        record: &mut RepoRecord,
+        observed: Option<String>,
     ) -> ForemandResult<()> {
-        match self
-            .client
-            .fetch_repo_config(slug, &record.default_branch, record.config_sha.as_deref())
-            .await
-        {
-            Ok(Some((yaml, sha))) => {
-                core.update_repo_config(slug.as_str(), &yaml, &sha).await?;
-                record.config_yaml = Some(yaml);
-                record.config_sha = Some(sha);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(repo = slug.as_str(), error = %err, "config hydration failed; continuing delta sync")
-            }
-        }
+        let current = self.refresh_default_branch(pass, record, observed).await?;
+        let head = current.as_deref().map(DefaultHead::Observed);
+        reconcile_default_visual_qa(pass.ctx, record, head).await;
         Ok(())
     }
 
-    async fn refresh_default_branch(
+    /// Stores what `.github/foreman.yml` on the default branch now holds, and returns the kind of
+    /// change. A missing file removes a configuration read from GitHub only if `branch_exists`.
+    /// Until a change is stored, `record` keeps the stored configuration.
+    async fn refresh_config(
         &self,
         core: &DaemonCore,
-        slug: &RepoSlug,
-        record: &RepoRecord,
-    ) -> ForemandResult<(Option<String>, bool)> {
-        let auth_default_sha = self
-            .client
-            .fetch_default_branch_sha(slug, &record.default_branch)
-            .await?;
-        self.refresh_main_health(core, slug, &record.default_branch)
-            .await?;
-        let Some(raw) = auth_default_sha else {
-            return Ok((record.default_sha.clone(), false));
-        };
-        let observed = sync_sha(&raw, "default branch")?;
-        if is_zero_sha(&observed) || record.default_sha.as_deref() == Some(observed.as_str()) {
-            return Ok((record.default_sha.clone(), false));
+        record: &mut RepoRecord,
+        branch_exists: bool,
+    ) -> ForemandResult<Option<&'static str>> {
+        let slug = RepoSlug::parse(&record.repo)?.canonical();
+        let name = slug.as_str();
+        let lock = self.config_locks.get(name.to_owned());
+        let _guard = lock.lock().await;
+        if let Some(stored) = core.store.get_repo(name).await? {
+            record.config_yaml = stored.config_yaml;
+            record.config_sha = stored.config_sha;
         }
-        let repo = slug.as_str();
-        let swapped = core
-            .update_repo_default_sha_if_expected(repo, record.default_sha.as_deref(), &observed)
+        let read = self
+            .client
+            .fetch_repo_config(&slug, &record.default_branch, record.config_sha.as_deref())
             .await?;
-        let current = if swapped {
-            Some(observed)
-        } else {
-            core.store.get_repo(repo).await?.and_then(|r| r.default_sha)
+        let (config, change) = match read {
+            RepoConfigRead::Unchanged => return Ok(None),
+            RepoConfigRead::Updated { yaml, sha } => {
+                core.update_repo_config(name, &yaml, &sha).await?;
+                let changed = record.config_yaml.as_ref() != Some(&yaml);
+                (Some((yaml, sha)), changed.then_some("config_updated"))
+            }
+            RepoConfigRead::Deleted => {
+                let Some(sha) = record.config_sha.as_deref().filter(|_| branch_exists) else {
+                    return Ok(None);
+                };
+                if !core.store.clear_repo_config(name, sha).await? {
+                    return Ok(None);
+                }
+                (None, Some("config_deleted"))
+            }
         };
-        Ok((current, true))
+        (record.config_yaml, record.config_sha) = config.unzip();
+        Ok(change)
+    }
+
+    async fn sync_config(
+        &self,
+        pass: &mut SyncPass<'_>,
+        record: &mut RepoRecord,
+        branch_exists: bool,
+    ) {
+        let change = self
+            .refresh_config(&pass.ctx.core, record, branch_exists)
+            .await;
+        let step = "reading .github/foreman.yml";
+        let change = pass
+            .ctx
+            .or_recover_later(pass.slug.as_str(), step, change)
+            .flatten();
+        if let Some(kind) = change {
+            pass.found.add(kind, 1);
+        }
+    }
+
+    /// Applies the configuration on the default branch after a push, which proves that the branch
+    /// exists.
+    pub(super) async fn refresh_pushed_config(&self, ctx: &SyncContext, record: &mut RepoRecord) {
+        let refreshed = self.refresh_config(&ctx.core, record, true).await;
+        let step = "reading a pushed .github/foreman.yml";
+        ctx.or_recover_later(&record.repo, step, refreshed);
+    }
+
+    /// Returns the stored head, which a push may have moved past `observed`.
+    async fn refresh_default_branch(
+        &self,
+        pass: &mut SyncPass<'_>,
+        record: &RepoRecord,
+        observed: Option<String>,
+    ) -> ForemandResult<Option<String>> {
+        let (core, slug) = (&pass.ctx.core, pass.slug);
+        self.refresh_main_health(pass.ctx, slug, &record.default_branch)
+            .await?;
+        let (repo, known) = (slug.as_str(), record.default_sha.as_deref());
+        if let Some(raw) = observed {
+            let observed = sync_sha(&raw, "default branch")?;
+            if !is_zero_sha(&observed)
+                && known != Some(observed.as_str())
+                && core
+                    .update_repo_default_sha_if_expected(repo, known, &observed)
+                    .await?
+            {
+                pass.found.add("default_branch_moved", 1);
+            }
+        }
+        let stored = core.store.get_repo(repo).await?;
+        Ok(stored.and_then(|repo| repo.default_sha))
     }
 
     async fn refresh_main_health(
         &self,
-        core: &DaemonCore,
+        ctx: &SyncContext,
         slug: &RepoSlug,
         default_branch: &str,
     ) -> ForemandResult<()> {
+        let core = &ctx.core;
         for _ in 0..MAX_MAIN_HEALTH_READS {
             let read = core.store.begin_main_health_read(slug.as_str());
             let Some(commits) = self
@@ -242,22 +337,23 @@ impl DeltaSyncer {
                 .fetch_default_branch_commits(slug, default_branch, MAX_MAIN_HEALTH_COMMITS)
                 .await?
             else {
-                break;
+                return Ok(());
             };
             let fetched = main_commits_to_stored(commits);
             if core.store.merge_main_health_read(read, fetched).await? {
-                break;
+                return Ok(());
             }
         }
+        ctx.owe_recovery(slug.as_str());
         Ok(())
     }
 
     async fn sync_issues(
         &self,
-        core: &DaemonCore,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
         repo: &RepoRecord,
     ) -> ForemandResult<SyncIssuesOutcome> {
+        let (core, slug) = (&pass.ctx.core, pass.slug);
         let DeltaFetchOutcome::Modified { items, etag } = self
             .client
             .fetch_issues_delta(slug, repo.last_sync_at, repo.etag_issues.as_deref())
@@ -285,9 +381,15 @@ impl DeltaSyncer {
             })
             .collect();
         let upserted = records.len();
-        for undecided in core.store.store_issue_versions(records).await? {
-            store_issue(core, undecided).await?;
+        let mut all_stored = Ok(());
+        for issue in records {
+            match store_fetched_issue(core, issue).await {
+                Ok(Some(kind)) => pass.found.add(kind, 1),
+                Ok(None) => {}
+                Err(error) => all_stored = all_stored.and(Err(error)),
+            }
         }
+        all_stored?;
         Ok(SyncIssuesOutcome {
             not_modified: false,
             upserted,
@@ -297,12 +399,12 @@ impl DeltaSyncer {
 
     async fn sync_relations(
         &self,
-        core: &DaemonCore,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
         issues_not_modified: bool,
-        now: i64,
     ) -> ForemandResult<(bool, RelationCompleteness)> {
+        let (core, slug) = (&pass.ctx.core, pass.slug);
         let name = slug.as_str();
+        let now = core.clock.now_unix();
         let completeness = core.relation_completeness(name);
         let refresh_due = self
             .last_relation_refresh
@@ -312,7 +414,8 @@ impl DeltaSyncer {
             .is_none_or(|&last| {
                 now < last || now.saturating_sub(last) >= RELATION_REFRESH_INTERVAL_SECS
             });
-        if issues_not_modified && completeness.is_fully_complete() && !refresh_due {
+        let complete = completeness.is_fully_complete();
+        if issues_not_modified && complete && !refresh_due && !pass.recovering {
             return Ok((false, completeness));
         }
         let open_nums: Vec<u64> = core
@@ -323,24 +426,29 @@ impl DeltaSyncer {
             .map(|i| i.number)
             .collect();
         let hydrated = self.client.fetch_issue_relations(slug, &open_nums).await?;
-        if hydrated.completeness.sub_issues_complete {
-            let subs = hydrated
-                .relations
-                .iter()
-                .filter(|r| r.kind == IssueRelationKind::SubIssue)
-                .cloned()
-                .collect();
-            core.replace_issue_relations_for_kind(name, IssueRelationKind::SubIssue, subs)
-                .await?;
-        }
-        if hydrated.completeness.blocked_by_complete {
-            let blks = hydrated
-                .relations
-                .iter()
-                .filter(|r| r.kind == IssueRelationKind::BlockedBy)
-                .cloned()
-                .collect();
-            core.replace_issue_relations_for_kind(name, IssueRelationKind::BlockedBy, blks)
+        for (complete, kind, change) in [
+            (
+                hydrated.completeness.sub_issues_complete,
+                IssueRelationKind::SubIssue,
+                "sub_issue_changed",
+            ),
+            (
+                hydrated.completeness.blocked_by_complete,
+                IssueRelationKind::BlockedBy,
+                "blocked_by_changed",
+            ),
+        ] {
+            if !complete {
+                continue;
+            }
+            let of_kind = |r: &&IssueRelation| r.kind == kind;
+            let fetched: HashSet<_> = hydrated.relations.iter().filter(of_kind).copied().collect();
+            let mut stored = core.store.list_issue_relations(name, Some(kind)).await?;
+            stored.retain(|r| open_nums.contains(&r.parent_or_blocked));
+            let stored = stored.into_iter().collect();
+            pass.found
+                .add(change, fetched.symmetric_difference(&stored).count());
+            core.replace_issue_relations_for_kind(name, kind, fetched.into_iter().collect())
                 .await?;
         }
         core.set_relation_completeness(name, hydrated.completeness);
@@ -349,6 +457,8 @@ impl DeltaSyncer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.to_owned(), now);
+        } else {
+            pass.ctx.owe_recovery(name);
         }
         Ok((true, hydrated.completeness))
     }
@@ -395,42 +505,50 @@ impl DeltaSyncer {
             files,
         }))
     }
-
-    pub async fn sync_repos(&self, ctx: &SyncContext, repos: &[String]) -> SyncSweepReport {
-        let mut report = SyncSweepReport::default();
-        for repo in repos {
-            match self.sync_repo(ctx, repo).await {
-                Ok(ok) => report.succeeded.push(ok),
-                Err(err) => report.failed.push(SyncRepoFailure {
-                    repo: repo.clone(),
-                    error: err.to_string(),
-                }),
-            }
-        }
-        report
-    }
-
-    pub async fn sync_all_repos(&self, ctx: &SyncContext) -> SyncSweepReport {
-        let repos = match ctx.core.store.list_repos().await {
-            Ok(list) => list.into_iter().map(|r| r.repo).collect::<Vec<_>>(),
-            Err(err) => {
-                return SyncSweepReport {
-                    succeeded: Vec::new(),
-                    failed: vec![SyncRepoFailure {
-                        repo: "_all".to_owned(),
-                        error: err.to_string(),
-                    }],
-                };
-            }
-        };
-        self.sync_repos(ctx, &repos).await
-    }
 }
 
 struct SyncIssuesOutcome {
     not_modified: bool,
     upserted: usize,
     etag: Option<String>,
+}
+
+/// Returns the kind of change, or `None` if the stored issue was newer or already said the same.
+async fn store_fetched_issue(
+    core: &DaemonCore,
+    issue: IssueRecord,
+) -> ForemandResult<Option<&'static str>> {
+    let (repo, number) = (issue.repo.clone(), issue.number);
+    let replaced = Arc::new(Mutex::new(None));
+    let compared = Arc::clone(&replaced);
+    let stored = store_issue_version(core, &repo, number, move |previous| {
+        *compared.lock().unwrap_or_else(|e| e.into_inner()) = previous.cloned();
+        issue
+    })
+    .await?;
+    let StoredIssue::Current(stored) = stored else {
+        return Ok(None);
+    };
+    let replaced = replaced.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok(match replaced {
+        None => Some("issue_new"),
+        Some(old) => issue_differs(&old, &stored).then_some("issue_changed"),
+    })
+}
+
+/// Ignores the order of labels, and the time, which GitHub also moves for changes that foremand
+/// does not store.
+fn issue_differs(stored: &IssueRecord, fetched: &IssueRecord) -> bool {
+    let content = |issue: &IssueRecord| {
+        let mut issue = issue.clone();
+        issue.labels.sort_unstable();
+        IssueRecord {
+            foreman_block_json: None,
+            updated_at: 0,
+            ..issue
+        }
+    };
+    content(stored) != content(fetched)
 }
 
 async fn observe_open_pulls(core: &DaemonCore, repo: &str) -> ForemandResult<Vec<PullRecord>> {
@@ -451,22 +569,31 @@ async fn observe_open_pulls(core: &DaemonCore, repo: &str) -> ForemandResult<Vec
     Ok(open)
 }
 
+async fn settle_merged_lanes(pass: &SyncPass<'_>, pulls: &SyncPullsOutcome) {
+    if pulls.newly_merged_or_closed || pass.recovering {
+        let (ctx, repo) = (pass.ctx, pass.slug.as_str());
+        let settled = ctx.lifecycle.verify_ingested_pulls(repo).await;
+        ctx.or_recover_later(repo, "settling lanes of merged and closed PRs", settled);
+    }
+}
+
 async fn recheck_open_pulls(
-    ctx: &SyncContext,
+    pass: &mut SyncPass<'_>,
     repo: &RepoRecord,
     open: &[PullRecord],
     pulls: &SyncPullsOutcome,
-    default: (Option<String>, bool),
 ) -> ForemandResult<Option<Vec<u64>>> {
-    let (Some(base_sha), default_changed) = default else {
+    let stored = pass.ctx.core.store.get_repo(&repo.repo).await?;
+    let Some(base_sha) = stored.and_then(|repo| repo.default_sha) else {
         return Ok(None);
     };
-    let tracker = ctx.tracker();
+    let recheck_all = pass.recovering || repo.default_sha.as_ref() != Some(&base_sha);
+    let tracker = pass.ctx.tracker();
     let candidates: Vec<_> = open
         .iter()
         .filter(|pr| tracker.targets_default_branch(repo, pr.number))
         .filter(|pr| {
-            default_changed
+            recheck_all
                 || pulls.changed_open.contains(&pr.number)
                 || pr.mergeable_local == MergeableLocal::Unknown
         })
@@ -475,7 +602,8 @@ async fn recheck_open_pulls(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let checks = ctx
+    let checks = pass
+        .ctx
         .run_conflict_check_for_candidates(&repo.repo, &base_sha, candidates)
         .await?;
     Ok(Some(

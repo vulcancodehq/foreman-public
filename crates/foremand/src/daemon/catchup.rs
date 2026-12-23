@@ -1,31 +1,44 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use foreman_store::RepoRecord;
-use tokio::sync::{Mutex, watch};
-use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, Id, JoinError, JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
-use super::runtime::{PeriodicTicks, report_maintenance_result, until_shutdown};
+use super::runtime::{PeriodicTicks, report_maintenance_result};
 use crate::error::{ForemandError, ForemandResult};
+use crate::ingress::RepoActivity;
 use crate::sync::{
-    CatchupReason, DeltaSyncReport, DeltaSyncer, SleepWakeDetector, SyncContext, SyncSweepReport,
-    TimeSource,
+    CatchupReason, DeltaSyncReport, DeltaSyncer, SleepWakeDetector, SyncContext, SyncRepoFailure,
+    SyncSweepReport, TimeSource,
 };
 
 const WEBHOOK_DELIVERY_RETENTION_SECS: i64 = 7 * 86_400;
 const WEBHOOK_DELIVERY_PRUNE_INTERVAL_SECS: i64 = 3_600;
-const BOOT_SYNC_CONCURRENCY: usize = 4;
+const MAX_RUNNING_SYNCS: usize = 4;
 
 struct CatchupState {
     detector: SleepWakeDetector,
-    last_sync_at_by_repo: HashMap<String, i64>,
+    syncs: HashMap<String, RepoSync>,
+    /// Due repositories in the order they start. A running one starts again once it ends.
+    queue: VecDeque<String>,
     last_delivery_prune_at: Option<i64>,
 }
 
-/// Coordinates per-repository silence tracking and sleep-wake catch-up sweeps.
+#[derive(Default)]
+struct RepoSync {
+    started_at: Option<i64>,
+    /// When the last sync ended, whatever its result. A failed one is retried on its backoff.
+    finished_at: Option<i64>,
+    /// Stays set after the sync's task ends, until its result has been handled.
+    running: bool,
+}
+
+/// Decides when repositories sync and runs the syncs, several at once but one per repository.
 pub struct CatchupCoordinator {
     state: Mutex<CatchupState>,
+    boot_pending: watch::Sender<BTreeSet<String>>,
 }
 
 impl CatchupCoordinator {
@@ -37,203 +50,244 @@ impl CatchupCoordinator {
         Self {
             state: Mutex::new(CatchupState {
                 detector,
-                last_sync_at_by_repo: HashMap::new(),
+                syncs: HashMap::new(),
+                queue: VecDeque::new(),
                 last_delivery_prune_at: None,
             }),
+            boot_pending: watch::Sender::new(BTreeSet::new()),
         }
     }
 
-    /// Runs an unconditional boot catch-up sweep across all registered repositories.
-    pub async fn sync_all_boot(&self, syncer: &DeltaSyncer, ctx: &SyncContext) -> SyncSweepReport {
-        let report = syncer.sync_all_repos(ctx).await;
-        self.record_successes(&report.succeeded).await;
-        report
+    fn state(&self) -> MutexGuard<'_, CatchupState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn record_successes(&self, succeeded: &[DeltaSyncReport]) {
-        if !succeeded.is_empty() {
-            let mut st = self.state.lock().await;
-            let finished_wall = st.detector.wall_unix();
-            for ok in succeeded {
-                st.last_sync_at_by_repo
-                    .insert(ok.repo.clone(), finished_wall);
-            }
-        }
+    /// Queues the startup sync of `repos`, which ignores host pressure because commands wait for
+    /// it. The receiver holds the repositories whose startup sync has not ended.
+    pub(super) fn queue_boot(&self, repos: BTreeSet<String>) -> watch::Receiver<BTreeSet<String>> {
+        self.state().queue.extend(repos.iter().cloned());
+        self.boot_pending.send_replace(repos);
+        self.boot_pending.subscribe()
     }
 
     pub(super) fn spawn(
         self: Arc<Self>,
         syncer: Arc<DeltaSyncer>,
         ctx: Arc<SyncContext>,
-        pending: watch::Sender<BTreeSet<String>>,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            self.sync_boot(&syncer, &ctx, pending, &mut stop).await;
-            let mut ticks = PeriodicTicks::new(ctx.core.config.sync_tick_interval, stop);
-            while ticks.next().await {
-                match ticks.run(Box::pin(self.tick(&syncer, &ctx))).await {
-                    Some(Ok(sweep)) => {
-                        for failure in sweep.failed {
-                            warn!(
-                                repo = %failure.repo,
-                                error = %failure.error,
-                                "background delta catch-up sync failed for repository"
-                            );
+            let interval = ctx.core.config.sync_tick_interval;
+            let mut ticks = PeriodicTicks::new(interval, stop.clone());
+            let mut syncs = RunningSyncs::new(&self, &ctx);
+            while !*stop.borrow() {
+                syncs.start_queued(&syncer);
+                tokio::select! {
+                    biased;
+                    Some(ended) = syncs.tasks.join_next_with_id() => {
+                        syncs.finish(ended);
+                    }
+                    running = ticks.next() => {
+                        if !running {
+                            break;
+                        }
+                        match ticks.run(self.queue_due(&ctx)).await {
+                            Some(Ok(())) => {}
+                            Some(Err(err)) => {
+                                warn!(error = %err, "background delta catch-up tick failed");
+                            }
+                            None => break,
                         }
                     }
-                    Some(Err(err)) => warn!(error = %err, "background delta catch-up tick failed"),
-                    None => break,
                 }
             }
+            syncs.tasks.shutdown().await;
         })
     }
 
-    async fn sync_boot(
+    /// Queues what is due now, then runs the queue and waits for the syncs it started.
+    pub async fn tick(
         &self,
         syncer: &Arc<DeltaSyncer>,
         ctx: &Arc<SyncContext>,
-        pending: watch::Sender<BTreeSet<String>>,
-        stop: &mut watch::Receiver<bool>,
-    ) {
-        let mut repos = pending.borrow().clone().into_iter();
-        let mut fetch = JoinSet::new();
-        let mut syncing = HashMap::new();
-        while !*stop.borrow() {
-            for repo in repos.by_ref().take(BOOT_SYNC_CONCURRENCY - fetch.len()) {
-                let syncer = Arc::clone(syncer);
-                let ctx = Arc::clone(ctx);
-                let name = repo.clone();
-                let task = fetch.spawn(async move {
-                    let report = syncer.sync_repo(&ctx, &name).await;
-                    ctx.settle_follow_ups(std::slice::from_ref(&name)).await;
-                    report
-                });
-                syncing.insert(task.id(), repo);
-            }
-            let Some(joined) = until_shutdown(stop, fetch.join_next_with_id())
-                .await
-                .flatten()
-            else {
-                break;
-            };
-            self.finish_boot_repo(joined, &mut syncing, &pending).await;
-        }
-        fetch.shutdown().await;
-    }
-
-    async fn finish_boot_repo(
-        &self,
-        joined: Result<(Id, ForemandResult<DeltaSyncReport>), JoinError>,
-        syncing: &mut HashMap<Id, String>,
-        pending: &watch::Sender<BTreeSet<String>>,
-    ) {
-        let (id, result) = match joined {
-            Ok(pair) => pair,
-            Err(err) => (
-                err.id(),
-                Err(ForemandError::TaskJoin(format!(
-                    "startup delta sync: {err}"
-                ))),
-            ),
-        };
-        let Some(repo) = syncing.remove(&id) else {
-            return;
-        };
-        match result {
-            Ok(report) => self.record_successes(&[report]).await,
-            Err(err) => warn!(
-                repo, error = %err, "initial startup delta sync failed for repository"
-            ),
-        }
-        pending.send_modify(|repos| {
-            repos.remove(&repo);
-        });
-    }
-
-    /// Syncs repositories due to host wake or individual webhook silence. Retains the
-    /// sleep-wake baseline while elevated host pressure suppresses syncing.
-    pub async fn tick(
-        &self,
-        syncer: &DeltaSyncer,
-        ctx: &SyncContext,
     ) -> ForemandResult<SyncSweepReport> {
-        let repos = ctx.core.store.list_repos().await?;
-        let webhooks = ctx.core.webhook_stats.last_delivery_by_repo();
-        let (prune_cutoff, due) = {
-            let mut state = self.state.lock().await;
-            let suppress_sync = ctx.core.governor.should_suppress_background_sync();
-            if suppress_sync {
-                debug!(
-                    level = %ctx.core.governor.pressure_level(),
-                    "skipping speculative delta catch-up sync under elevated memory pressure"
-                );
+        self.queue_due(ctx).await?;
+        let mut syncs = RunningSyncs::new(self, ctx);
+        let mut report = SyncSweepReport::default();
+        loop {
+            syncs.start_queued(syncer);
+            let Some(ended) = syncs.tasks.join_next_with_id().await else {
+                return Ok(report);
+            };
+            match syncs.finish(ended) {
+                Some(Ok(synced)) => report.succeeded.push(synced),
+                Some(Err(failure)) => report.failed.push(failure),
+                None => {}
             }
-            state.plan_tick(&repos, &webhooks, suppress_sync)
-        };
+        }
+    }
+
+    /// Queues repositories that are due. Under critical host pressure it queues none and keeps the
+    /// sleep-wake baseline, so a clock jump stays pending.
+    async fn queue_due(&self, ctx: &SyncContext) -> ForemandResult<()> {
+        let core = &ctx.core;
+        let repos = core.store.list_repos().await?;
+        let webhooks = core.webhook_stats.last_delivery_by_repo();
+        let retries = ctx.recovery.retry_times();
+        let suppressed = core.governor.should_suppress_background_sync();
+        if suppressed {
+            debug!("catch-up syncs wait for critical host pressure to fall");
+        }
+        let prune_cutoff = self
+            .state()
+            .queue_due(&repos, &webhooks, &retries, suppressed);
         if let Some(cutoff) = prune_cutoff {
             report_maintenance_result(
                 "prune_webhook_deliveries",
-                ctx.core.store.prune_webhook_deliveries(cutoff).await,
+                core.store.prune_webhook_deliveries(cutoff).await,
             );
         }
+        Ok(())
+    }
+}
 
-        if due.is_empty() {
-            return Ok(SyncSweepReport::default());
+/// The syncs one caller started. Dropping it aborts them and owes their repositories a recovery.
+struct RunningSyncs<'a> {
+    coordinator: &'a CatchupCoordinator,
+    ctx: &'a Arc<SyncContext>,
+    tasks: JoinSet<ForemandResult<DeltaSyncReport>>,
+    repos: HashMap<Id, String>,
+}
+
+impl<'a> RunningSyncs<'a> {
+    fn new(coordinator: &'a CatchupCoordinator, ctx: &'a Arc<SyncContext>) -> Self {
+        Self {
+            coordinator,
+            ctx,
+            tasks: JoinSet::new(),
+            repos: HashMap::new(),
         }
-
-        let due_repos: Vec<String> = due
-            .iter()
-            .map(|(repo, reason)| {
-                debug!(repo = %repo, ?reason, "triggering per-repo delta catch-up sync");
-                repo.clone()
-            })
-            .collect();
-        Ok(self.sync_due(syncer, ctx, &due_repos).await)
     }
 
-    async fn sync_due(
-        &self,
-        syncer: &DeltaSyncer,
-        ctx: &SyncContext,
-        repos: &[String],
-    ) -> SyncSweepReport {
-        let report = syncer.sync_repos(ctx, repos).await;
-        ctx.settle_follow_ups(repos).await;
-        self.record_successes(&report.succeeded).await;
-        report
+    fn start_queued(&mut self, syncer: &Arc<DeltaSyncer>) {
+        let boot_pending = &self.coordinator.boot_pending;
+        let suppressed = self.ctx.core.governor.should_suppress_background_sync();
+        let mut state = self.coordinator.state();
+        while let Some(repo) =
+            state.next_start(|repo| !suppressed || boot_pending.borrow().contains(repo))
+        {
+            let (syncer, ctx, name) = (Arc::clone(syncer), Arc::clone(self.ctx), repo.clone());
+            self.start(repo, async move { syncer.sync_repo(&ctx, &name).await });
+        }
+    }
+
+    fn start(
+        &mut self,
+        repo: String,
+        sync: impl Future<Output = ForemandResult<DeltaSyncReport>> + Send + 'static,
+    ) -> AbortHandle {
+        let task = self.tasks.spawn(sync);
+        self.repos.insert(task.id(), repo);
+        task
+    }
+
+    fn finish(
+        &mut self,
+        ended: Result<(Id, ForemandResult<DeltaSyncReport>), JoinError>,
+    ) -> Option<Result<DeltaSyncReport, SyncRepoFailure>> {
+        let cut_short = ended.is_err();
+        let (id, result) = ended.unwrap_or_else(|err| {
+            let error = ForemandError::TaskJoin(format!("catch-up sync: {err}"));
+            (err.id(), Err(error))
+        });
+        let repo = self.repos.remove(&id)?;
+        self.coordinator.state().finished(&repo);
+        if cut_short {
+            self.ctx.owe_recovery(&repo);
+        }
+        self.coordinator
+            .boot_pending
+            .send_if_modified(|pending| pending.remove(&repo));
+        Some(result.map_err(|error| {
+            warn!(repo, %error, "catch-up sync failed for repository");
+            let error = error.to_string();
+            SyncRepoFailure { repo, error }
+        }))
+    }
+}
+
+impl Drop for RunningSyncs<'_> {
+    fn drop(&mut self) {
+        for repo in self.repos.values() {
+            self.coordinator.state().finished(repo);
+            self.ctx.owe_recovery(repo);
+        }
     }
 }
 
 impl CatchupState {
-    fn plan_tick(
+    /// Returns the cutoff when old webhook deliveries are due for pruning.
+    fn queue_due(
         &mut self,
         repos: &[RepoRecord],
         webhooks: &HashMap<String, i64>,
-        suppress_sync: bool,
-    ) -> (Option<i64>, Vec<(String, CatchupReason)>) {
+        retries: &HashMap<String, i64>,
+        suppressed: bool,
+    ) -> Option<i64> {
         let registered: HashSet<_> = repos.iter().map(|repo| repo.repo.as_str()).collect();
-        self.last_sync_at_by_repo
-            .retain(|repo, _| registered.contains(repo.as_str()));
+        self.syncs
+            .retain(|repo, sync| sync.running || registered.contains(repo.as_str()));
 
         let sample = self.detector.sample();
         let prune_cutoff = self.prune_cutoff(sample.wall_unix);
-        if suppress_sync {
-            return (prune_cutoff, Vec::new());
+        if suppressed {
+            return prune_cutoff;
         }
-
-        let watermarks = repos.iter().map(|repo| {
-            let webhook = webhooks.get(&repo.repo).copied();
-            let sync = self
-                .last_sync_at_by_repo
-                .get(&repo.repo)
-                .copied()
-                .or(repo.last_sync_at);
-            (repo.repo.as_str(), webhook.max(sync))
-        });
-        let due = self.detector.preview_repos(sample, watermarks);
+        let idle = RepoSync::default();
+        for repo in repos {
+            let sync = self.syncs.get(&repo.repo).unwrap_or(&idle);
+            let activity = RepoActivity {
+                webhook: webhooks.get(&repo.repo).copied(),
+                sync_started: sync.started_at.or(repo.last_sync_at),
+                sync_finished: sync.finished_at.or(repo.last_sync_at),
+                retry_at: retries.get(&repo.repo).copied(),
+            };
+            let Some(reason) = self.detector.due(sample, activity) else {
+                continue;
+            };
+            let must_repeat = matches!(reason, CatchupReason::WallClockJump { .. });
+            if (sync.running && !must_repeat) || self.queue.contains(&repo.repo) {
+                continue;
+            }
+            debug!(repo = repo.repo, ?reason, "queued catch-up sync");
+            self.queue.push_back(repo.repo.clone());
+        }
         self.detector.advance(sample);
-        (prune_cutoff, due)
+        prune_cutoff
+    }
+
+    /// Takes the next queued repository that may start, if a slot is free, and marks it running.
+    fn next_start(&mut self, admitted: impl Fn(&str) -> bool) -> Option<String> {
+        if self.syncs.values().filter(|sync| sync.running).count() >= MAX_RUNNING_SYNCS {
+            return None;
+        }
+        let running = |repo| self.syncs.get(repo).is_some_and(|sync| sync.running);
+        let next = self
+            .queue
+            .iter()
+            .position(|repo| admitted(repo) && !running(repo))?;
+        let repo = self.queue.remove(next)?;
+        let started_at = Some(self.detector.wall_unix());
+        let sync = self.syncs.entry(repo.clone()).or_default();
+        (sync.started_at, sync.running) = (started_at, true);
+        Some(repo)
+    }
+
+    fn finished(&mut self, repo: &str) {
+        let finished_at = Some(self.detector.wall_unix());
+        if let Some(sync) = self.syncs.get_mut(repo) {
+            (sync.finished_at, sync.running) = (finished_at, false);
+        }
     }
 
     fn prune_cutoff(&mut self, wall_now: i64) -> Option<i64> {
@@ -252,26 +306,48 @@ mod tests {
     use foreman_test_support::AtomicClock;
 
     use super::*;
+    use crate::test_support::test_daemon_config;
+    use crate::{ForemandBuilder, InMemoryBrokerClient};
 
-    struct WakeTime(AtomicClock);
+    const START: i64 = 1_000;
 
-    impl TimeSource for WakeTime {
-        fn monotonic_secs(&self) -> u64 {
-            0
+    struct HostTime {
+        wall: AtomicClock,
+        slept: AtomicClock,
+    }
+
+    impl HostTime {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                wall: AtomicClock::new(START),
+                slept: AtomicClock::new(0),
+            })
         }
 
-        fn wall_unix(&self) -> i64 {
-            self.0.get()
+        fn sleep(&self, secs: i64) {
+            self.wall.advance(secs);
+            self.slept.advance(secs);
         }
     }
 
-    #[test]
-    fn preview_and_pressure_suppression_leave_wake_pending() {
-        let time = Arc::new(WakeTime(AtomicClock::new(1_000)));
+    impl TimeSource for HostTime {
+        fn monotonic_secs(&self) -> u64 {
+            u64::try_from(self.wall.get() - self.slept.get()).unwrap()
+        }
+
+        fn wall_unix(&self) -> i64 {
+            self.wall.get()
+        }
+    }
+
+    fn state(time: &Arc<HostTime>) -> CatchupState {
         let coordinator = CatchupCoordinator::new(time.clone(), 60);
-        let mut state = coordinator.state.into_inner();
-        let repos = [RepoRecord {
-            repo: "acme/app".to_owned(),
+        coordinator.state.into_inner().unwrap()
+    }
+
+    fn repo(name: &str) -> RepoRecord {
+        RepoRecord {
+            repo: name.to_owned(),
             checkout_path: None,
             default_branch: "main".to_owned(),
             default_sha: None,
@@ -280,25 +356,128 @@ mod tests {
             release_source_json: None,
             etag_issues: None,
             etag_pulls: None,
-            last_sync_at: Some(time.wall_unix()),
-        }];
-        time.0.advance(20);
-        let expected = [(
-            "acme/app".to_owned(),
-            CatchupReason::WallClockJump { drift_secs: 20 },
-        )];
-        let webhooks = HashMap::new();
-        for _ in 0..2 {
-            let sample = state.detector.sample();
-            assert_eq!(
-                state
-                    .detector
-                    .preview_repos(sample, [("acme/app", repos[0].last_sync_at)]),
-                expected
-            );
-            assert!(state.plan_tick(&repos, &webhooks, true).1.is_empty());
+            last_sync_at: Some(START),
         }
-        assert_eq!(state.plan_tick(&repos, &webhooks, false).1, expected);
-        assert!(state.plan_tick(&repos, &webhooks, false).1.is_empty());
+    }
+
+    #[test]
+    fn a_clock_jump_waits_for_critical_pressure_to_fall_and_repeats_a_running_sync() {
+        let time = HostTime::new();
+        let mut state = state(&time);
+        let repos = [repo("acme/app")];
+        time.sleep(20);
+        let none = HashMap::new();
+        for _ in 0..2 {
+            state.queue_due(&repos, &none, &none, true);
+            assert!(state.queue.is_empty());
+        }
+        state.queue_due(&repos, &none, &none, false);
+        assert_eq!(state.next_start(|_| false), None, "pressure rose again");
+        assert_eq!(state.next_start(|_| true).as_deref(), Some("acme/app"));
+        state.queue_due(&repos, &none, &none, false);
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn webhooks_postpone_a_sync_only_up_to_the_staleness_limit_and_never_a_retry() {
+        for (retry_at, expected) in [(None, 585), (Some(START + 100), 105)] {
+            let time = HostTime::new();
+            let mut state = state(&time);
+            let retries = HashMap::from_iter(retry_at.map(|at| ("acme/app".to_owned(), at)));
+            let started = (1..=60).map(|tick| tick * 15).find(|elapsed| {
+                time.wall.set(START + elapsed);
+                let last_webhook = START + elapsed / 50 * 50;
+                let webhooks = HashMap::from([("acme/app".to_owned(), last_webhook)]);
+                state.queue_due(&[repo("acme/app")], &webhooks, &retries, false);
+                state.next_start(|_| true).is_some()
+            });
+            assert_eq!(started, Some(expected));
+        }
+    }
+
+    #[test]
+    fn at_most_four_repositories_run_at_once_and_each_only_once() {
+        let time = HostTime::new();
+        let mut state = state(&time);
+        let repos: Vec<_> = ["a/1", "a/2", "a/3", "a/4", "a/5"].map(repo).into();
+        let none = HashMap::new();
+        for expected in [&["a/1", "a/2", "a/3", "a/4"][..], &[]] {
+            time.sleep(20);
+            state.queue_due(&repos, &none, &none, false);
+            let started: Vec<_> = std::iter::from_fn(|| state.next_start(|_| true)).collect();
+            assert_eq!(started, expected);
+        }
+        assert_eq!(state.queue, ["a/5", "a/1", "a/2", "a/3", "a/4"]);
+        state.finished("a/1");
+        assert_eq!(state.next_start(|_| true).as_deref(), Some("a/5"));
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_ended_keeps_its_repository_running_until_its_result_is_handled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .start()
+            .await
+            .unwrap();
+        let ctx = daemon.sync_context().unwrap();
+        for (name, panics, slept, registered, repeats) in [
+            ("acme/failed", false, 0, true, false),
+            ("acme/panicked", true, 0, true, false),
+            ("acme/woken", true, 20, true, true),
+            ("acme/removed", true, 0, false, false),
+        ] {
+            let time = HostTime::new();
+            let coordinator = CatchupCoordinator::new(time.clone(), 60);
+            let boot_pending = coordinator.queue_boot(BTreeSet::from([name.to_owned()]));
+            let next = || coordinator.state().next_start(|_| true);
+            let mut syncs = RunningSyncs::new(&coordinator, ctx);
+            let sync = syncs.start(next().unwrap(), async move {
+                assert!(!panics, "injected panic");
+                Err(ForemandError::Broker("injected".into()))
+            });
+            while !sync.is_finished() {
+                tokio::task::yield_now().await;
+            }
+
+            time.wall.advance(75);
+            time.sleep(slept);
+            let repos: Vec<_> = registered.then(|| repo(name)).into_iter().collect();
+            let none = HashMap::new();
+            coordinator.state().queue_due(&repos, &none, &none, false);
+            assert_eq!(next(), None, "{name} would run twice");
+            assert!(boot_pending.borrow().contains(name));
+
+            let ended = syncs.tasks.join_next_with_id().await.unwrap();
+            assert_eq!(syncs.finish(ended).unwrap().unwrap_err().repo, name);
+            assert!(boot_pending.borrow().is_empty(), "{name}");
+            let owed = ctx.recovery.retry_times().contains_key(name);
+            assert_eq!(owed, panics, "{name}");
+            assert_eq!(next().is_some(), repeats, "{name}");
+        }
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_syncs_free_their_repositories_and_owe_a_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .start()
+            .await
+            .unwrap();
+        let ctx = daemon.sync_context().unwrap();
+        let coordinator = CatchupCoordinator::new(HostTime::new(), 60);
+        let start = || {
+            coordinator.queue_boot(BTreeSet::from(["acme/app".to_owned()]));
+            coordinator.state().next_start(|_| true)
+        };
+        let mut syncs = RunningSyncs::new(&coordinator, ctx);
+        syncs.start(start().unwrap(), std::future::pending());
+        assert_eq!(start(), None);
+        drop(syncs);
+        assert!(ctx.recovery.retry_times().contains_key("acme/app"));
+        assert!(start().is_some());
+        daemon.shutdown().await.unwrap();
     }
 }

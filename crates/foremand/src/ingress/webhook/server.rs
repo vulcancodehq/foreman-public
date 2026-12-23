@@ -182,7 +182,8 @@ impl WebhookDeliveries {
         }
     }
 
-    /// Runs `work` in its own task. A refused `work` is never polled.
+    /// Runs `work` in its own task, and `failed` if it does not settle. A refused `work` is never
+    /// polled, and neither is its `failed` called.
     ///
     /// `work` must own its claim. The claim is then dropped as the task ends, however it ends, and
     /// never while the task can still succeed.
@@ -191,6 +192,7 @@ impl WebhookDeliveries {
         store: Store,
         delivery_id: String,
         work: impl Future<Output = DeliveryEnd> + Send + 'static,
+        failed: impl FnOnce() + Send + 'static,
     ) -> Admission {
         if *self.interrupted.borrow() {
             return Admission::Interrupted;
@@ -227,6 +229,7 @@ impl WebhookDeliveries {
                     interrupted_by_shutdown()
                 }
             };
+            failed();
             if let Err(error) = store.release_abandoned_webhook_deliveries().await {
                 warn!(delivery_id, %error, "failed to release webhook delivery");
             }
@@ -314,7 +317,7 @@ mod tests {
     use axum::http::StatusCode;
     use foreman_store::events::WebhookDeliveryClaim;
     use foreman_store::test_support::TempStore;
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, oneshot};
 
     use super::super::err_resp;
     use super::*;
@@ -387,8 +390,10 @@ mod tests {
                     }
                 }
             };
+            let (report, failed) = oneshot::channel();
+            let failure = move || report.send(()).unwrap();
             let Admission::Started(response) =
-                deliveries.start(temp.store().clone(), "d1".into(), work)
+                deliveries.start(temp.store().clone(), "d1".into(), work, failure)
             else {
                 unreachable!("the only slot is free");
             };
@@ -399,6 +404,8 @@ mod tests {
             deliveries.idle().await;
             temp.reopen().await.unwrap();
             assert_eq!(response.await.unwrap().status(), status, "{ending:?}");
+            let settled = matches!(ending, Ending::Settled);
+            assert_eq!(failed.await.is_err(), settled, "{ending:?}");
             assert_eq!(
                 record(&temp).await,
                 redelivery_is_new,

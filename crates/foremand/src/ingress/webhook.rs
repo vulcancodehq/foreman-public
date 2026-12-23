@@ -175,11 +175,16 @@ async fn handle_webhook(
 
     let delivery_id = delivery.claim.delivery_id().to_owned();
     let store = core.store.clone();
+    let recover = {
+        let (ctx, repo) = (Arc::clone(&ctx), repo.clone());
+        move || ctx.owe_recovery(&repo)
+    };
     let work = process_delivery(Arc::clone(&ctx), repo, delivery, payload, now);
-    match deliveries.start(store, delivery_id.clone(), work) {
+    match deliveries.start(store, delivery_id.clone(), work, recover.clone()) {
         Admission::Started(task) => task.await.unwrap_or_else(|_| processing_failed()),
         Admission::Full => {
             warn!(delivery_id, "webhook delivery refused; too many in flight");
+            recover();
             err_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too_many_deliveries_in_flight",
@@ -237,7 +242,7 @@ async fn process_delivery(
         Err(err) => {
             let delivery_id = delivery.claim.delivery_id();
             warn!(delivery_id, repo = %repo, error = %err, "repo lookup failed");
-            DeliveryEnd::Settled(err_resp(
+            DeliveryEnd::Failed(err_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "repository_lookup_failed",
             ))
@@ -483,6 +488,11 @@ async fn handle_push(
         return skip("deleted_branch_sha");
     }
 
+    let mut current = repo_rec.clone();
+    if let Some(syncer) = &ctx.delta_syncer {
+        syncer.refresh_pushed_config(ctx, &mut current).await;
+    }
+    let repo_rec = &current;
     let forced = ev.forced.0.unwrap_or(false);
     let cur_default_sha = ctx
         .core
@@ -505,14 +515,9 @@ async fn handle_push(
     }
 
     ctx.core.update_repo_default_sha(repo, &after_sha).await?;
-    if let Err(err) = ctx
-        .core
-        .store
-        .record_main_health_head_commit(repo, &after_sha)
-        .await
-    {
-        warn!(repo, sha = %after_sha, error = %err, "failed to record main head commit");
-    }
+    let store = &ctx.core.store;
+    let recorded = store.record_main_health_head_commit(repo, &after_sha).await;
+    ctx.or_recover_later(repo, "recording the main head commit", recorded);
     reconcile_default_visual_qa(ctx, repo_rec, Some(DefaultHead::Observed(&after_sha))).await;
     let checks = ctx.run_conflict_check_for_repo(repo, &after_sha).await?;
     let conflicting: Vec<u64> = checks
@@ -567,25 +572,28 @@ mod tests {
     #[tokio::test]
     async fn a_refused_delivery_gives_its_reason_and_is_not_recorded() {
         let secret = SecretString::from("refused-delivery-test");
-        let tmp = tempfile::tempdir().unwrap();
-        let config = test_daemon_config(tmp.path(), Some(secret.expose_secret()));
-        let daemon = ForemandBuilder::new(config)
-            .with_broker(Arc::new(InMemoryBrokerClient::new()))
-            .start()
-            .await
-            .unwrap();
-        let store = &daemon.core().store;
-        store.upsert_repo(make_repo("acme/app")).await.unwrap();
         let body = json!({ "repository": { "full_name": "acme/app" } }).to_string();
         let signature = compute_github_signature(&secret, body.as_bytes());
 
-        for reason in ["too_many_deliveries_in_flight", "webhook_interrupted"] {
+        for (reason, recovered) in [
+            ("too_many_deliveries_in_flight", true),
+            ("webhook_interrupted", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = test_daemon_config(tmp.path(), Some(secret.expose_secret()));
+            let daemon = ForemandBuilder::new(config)
+                .with_broker(Arc::new(InMemoryBrokerClient::new()))
+                .start()
+                .await
+                .unwrap();
+            let store = &daemon.core().store;
+            store.upsert_repo(make_repo("acme/app")).await.unwrap();
             let deliveries = Arc::new(WebhookDeliveries::new(1));
             if reason == "webhook_interrupted" {
                 deliveries.interrupt();
                 deliveries.idle().await;
             } else {
-                deliveries.start(store.clone(), "held".into(), pending());
+                deliveries.start(store.clone(), "held".into(), pending(), || {});
             }
             let headers = [
                 (HEADER_EVENT, "ping"),
@@ -606,8 +614,11 @@ mod tests {
             assert_eq!(reply, json!({ "error": reason }));
             let recorded = store.record_webhook_delivery(reason, Some("acme/app"), "ping", 1_000);
             assert!(recorded.await.unwrap(), "{reason}");
+            let recovery = &daemon.sync_context().unwrap().recovery;
+            let owed = recovery.retry_times().contains_key("acme/app");
+            assert_eq!(owed, recovered, "{reason}");
+            daemon.shutdown().await.unwrap();
         }
-        daemon.shutdown().await.unwrap();
     }
 
     #[test]

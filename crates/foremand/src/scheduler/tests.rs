@@ -99,7 +99,7 @@ async fn launch_admission_uses_the_worse_of_cpu_and_memory_pressure() {
         );
         assert_eq!(
             governor.should_suppress_background_sync(),
-            expected != Normal
+            expected == Critical
         );
         let decision = governor.check_launch_admission("acme/app", 1).await;
         if expected == Normal {

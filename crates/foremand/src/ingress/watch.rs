@@ -15,6 +15,7 @@ use foreman_protocol::WatchEvent;
 use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::core::LoadedRepoState;
@@ -138,12 +139,13 @@ impl SyncContext {
         self.core.commit_watch_state(repo, now, complete).await
     }
 
+    /// Returns the kinds of the events it committed.
     pub(super) async fn reconcile_repo_transitions(
         &self,
         repo: &str,
         merge_states: Vec<DeltaPullMergeState>,
         source: WatchSource,
-    ) -> ForemandResult<()> {
+    ) -> ForemandResult<Vec<&'static str>> {
         let store = &self.core.store;
         let lock = self.core.watch_reconcile_lock(repo);
         let guard = lock.lock().await;
@@ -160,7 +162,7 @@ impl SyncContext {
                 self.wait_for_sync_in_flight(repo).await;
                 let guard = lock.lock().await;
                 let Some(record) = store.get_repo(repo).await? else {
-                    return Ok(());
+                    return Ok(Vec::new());
                 };
                 (guard, record)
             } else {
@@ -174,7 +176,7 @@ impl SyncContext {
             WatchSource::Wake => record.last_sync_at.is_none(),
         };
         if held {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let readiness = match source {
             WatchSource::Webhook | WatchSource::Catchup => Readiness::Project,
@@ -258,7 +260,7 @@ impl SyncContext {
         merge_states: Vec<DeltaPullMergeState>,
         sidecars: SidecarObservations,
         readiness: Readiness,
-    ) -> ForemandResult<()> {
+    ) -> ForemandResult<Vec<&'static str>> {
         let core = &self.core;
         let repo = record.repo.as_str();
         let (rows, compared) = self.load_watch_rows(record, readiness).await?;
@@ -308,8 +310,13 @@ impl SyncContext {
             sidecars,
             default_qa,
         };
-        core.commit_watch_state(repo, now, |previous| observed.reconcile(previous))
-            .await?;
+        let (report, kinds) = oneshot::channel();
+        core.commit_watch_state(repo, now, |previous| {
+            let (state, events) = observed.reconcile(previous);
+            let _ = report.send(events.iter().map(WatchEvent::kind_str).collect());
+            (state, events)
+        })
+        .await?;
         self.clear_saved_merges(repo, &merge_commits);
         if let Some(change) = next_timed_change {
             let key = WakeKey::Watch {
@@ -326,7 +333,7 @@ impl SyncContext {
                 "readiness not projected: a lane base comparison is unavailable".to_owned(),
             ));
         }
-        Ok(())
+        Ok(kinds.await.unwrap_or_default())
     }
 
     fn visible_merge_commits(&self, repo: &str, pulls: &[PullRecord]) -> MergeCommits {

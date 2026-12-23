@@ -249,4 +249,18 @@ impl Store {
         })
         .await
     }
+
+    /// Removes the stored configuration, unless it is no longer the blob `config_sha`.
+    pub async fn clear_repo_config(&self, repo: &str, config_sha: &str) -> StoreResult<bool> {
+        let (repo, sha) = (repo.to_owned(), config_sha.to_owned());
+        self.write_tx(move |tx| {
+            let changed = tx.execute(
+                "UPDATE repos SET config_yaml = NULL, config_sha = NULL
+                 WHERE repo = ?1 AND config_sha = ?2",
+                params![repo, sha],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
 }

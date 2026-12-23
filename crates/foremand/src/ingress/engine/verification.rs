@@ -59,6 +59,8 @@ pub(in crate::ingress) enum VerificationResult {
         round: u32,
         woken: Vec<String>,
         checks_passed: bool,
+        checks_changed: bool,
+        reviews_changed: bool,
     },
 }
 
@@ -181,6 +183,7 @@ impl TrackerStateEngine<'_> {
         let reviews = reviewed
             .map(|review| review.json)
             .filter(|json| *json != pr.reviews_json);
+        let (checks_changed, reviews_changed) = (checks.is_some(), reviews.is_some());
         let mut owed = Vec::new();
         if checks.is_some() || reviews.is_some() || !follow_ups.is_empty() {
             pr.checks_json = checks.unwrap_or(pr.checks_json);
@@ -199,6 +202,8 @@ impl TrackerStateEngine<'_> {
             round,
             woken,
             checks_passed,
+            checks_changed,
+            reviews_changed,
         })
     }
 }

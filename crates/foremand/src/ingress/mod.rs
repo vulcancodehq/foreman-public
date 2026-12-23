@@ -11,6 +11,8 @@ mod wake;
 mod watch;
 pub(super) mod webhook;
 
+pub(crate) use self::wake::RepoActivity;
+
 use foreman_git::{ConflictCandidate, validate_commit_sha, validate_git_ref};
 
 use crate::error::{ForemandError, ForemandResult};
@@ -20,7 +22,7 @@ pub use self::context::{
 };
 pub use self::delta::{
     DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull, DeltaPullMergeState, DeltaReview,
-    HydratedRelations, TrackerDeltaClient,
+    HydratedRelations, RepoConfigRead, TrackerDeltaClient,
 };
 pub use self::engine::is_required_check;
 pub use self::github_delta::{DEFAULT_SYNC_PAGE_SIZE, GitHubDeltaClient};

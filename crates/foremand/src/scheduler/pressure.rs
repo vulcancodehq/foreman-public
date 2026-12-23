@@ -133,13 +133,9 @@ impl ResourceGovernor {
             .level
     }
 
-    /// Returns `true` when speculative background work (such as delta catch-up sweeps) should be
-    /// skipped to avoid adding host pressure.
+    /// Returns `true` when catch-up syncs must wait for host pressure to fall.
     pub fn should_suppress_background_sync(&self) -> bool {
-        matches!(
-            self.pressure_level(),
-            PressureLevel::Warn | PressureLevel::Critical
-        )
+        self.pressure_level() == PressureLevel::Critical
     }
 
     /// Samples host pressure via the configured probe (offloaded via `spawn_blocking`

@@ -23,12 +23,10 @@ pub(super) struct TrackerStateEngine<'a> {
 impl SyncContext {
     /// Settles what stored pull request changes still require, for example after a restart. What
     /// fails stays owed until the next call.
-    pub(crate) async fn settle_follow_ups(&self, repos: &[String]) {
-        for repo in repos {
-            match self.core.store.owed_follow_ups(repo).await {
-                Ok(owed) => drop(self.tracker().settle_all(repo, owed).await),
-                Err(error) => warn!(repo, %error, "could not read owed pull request follow-ups"),
-            }
+    pub(crate) async fn settle_follow_ups(&self, repo: &str) {
+        let owed = self.core.store.owed_follow_ups(repo).await;
+        if let Some(owed) = self.or_recover_later(repo, "reading owed follow-ups", owed) {
+            self.tracker().settle_all(repo, owed).await;
         }
     }
 }
@@ -46,7 +44,10 @@ impl<'a> TrackerStateEngine<'a> {
             let pr = follow_up.pr;
             match Box::pin(self.settle(repo, &follow_up)).await {
                 Ok(lanes) => woken.extend(lanes),
-                Err(error) => warn!(repo, pr, %error, "pull request follow-up is still owed"),
+                Err(error) => {
+                    warn!(repo, pr, %error, "pull request follow-up is still owed");
+                    self.ctx.owe_recovery(repo);
+                }
             }
         }
         woken

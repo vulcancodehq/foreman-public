@@ -65,6 +65,19 @@ impl HydratedRelations {
     }
 }
 
+/// GitHub's answer about `.github/foreman.yml`, compared with the blob already stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoConfigRead {
+    Updated {
+        yaml: String,
+        sha: String,
+    },
+    Unchanged,
+    /// GitHub found no file. It answers the same when the branch or repository is missing, so
+    /// confirm that the branch exists before discarding a stored configuration.
+    Deleted,
+}
+
 pub use crate::snapshot_builder::StoredReview as DeltaReview;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +178,7 @@ pub trait TrackerDeltaClient: Send + Sync {
         _slug: &'a RepoSlug,
         _default_branch: &'a str,
         _current_config_sha: Option<&'a str>,
-    ) -> BoxFuture<'a, ForemandResult<Option<(String, String)>>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFuture<'a, ForemandResult<RepoConfigRead>> {
+        Box::pin(async { Ok(RepoConfigRead::Unchanged) })
     }
 }

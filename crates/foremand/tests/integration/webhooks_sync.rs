@@ -9,7 +9,7 @@ use foreman_contract::schema::{
     validate_command_result, validate_watch_event, validate_watch_event_envelope,
 };
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
-use foreman_git::{GitHttpAuth, MirrorManager, RepoSlug};
+use foreman_git::{ConflictCandidate, GitHttpAuth, MirrorManager, RepoSlug};
 use foreman_github::{GitHubClient, GitHubError};
 use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::gates::{GateState, GateStatus, VerificationGate};
@@ -45,8 +45,8 @@ use foremand::{
     DeltaPullMergeState, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
     GitHubDeltaClient, HydratedRelations, InMemoryBrokerClient, MergePlanDecision,
     MergePlanEvaluator, MergePlanRequest, MirrorAuthProvider, RegisterRepoInput,
-    RelationCompleteness, SidecarEndpoints, SleepWakeDetector, TimeSource, TrackerDeltaClient,
-    TrackerWriteClient, WakeHandlingMode, WebhookServer, WriteMethod,
+    RelationCompleteness, RepoConfigRead, SidecarEndpoints, SleepWakeDetector, TimeSource,
+    TrackerDeltaClient, TrackerWriteClient, WakeHandlingMode, WebhookServer, WriteMethod,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -123,8 +123,13 @@ struct MockDeltaState {
     pull_checks: HashMap<String, Vec<DeltaCheckRun>>,
     main_commits: Option<Vec<MainCommit>>,
     merge_state_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pulls_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     sync_calls: Vec<String>,
     on_sync: Option<Arc<dyn Fn() + Send + Sync>>,
+    failing_read: Option<&'static str>,
+    main_head: Option<String>,
+    /// The file and its blob on GitHub, or `Some(None)` when GitHub has no such file.
+    config: Option<Option<(&'static str, String)>>,
 }
 struct MockDeltaClient(Mutex<MockDeltaState>);
 impl MockDeltaClient {
@@ -161,6 +166,17 @@ impl MockDeltaClient {
     fn take_calls(&self) -> Vec<String> {
         std::mem::take(&mut self.0.lock().unwrap().sync_calls)
     }
+    fn fail_read(&self, read: Option<&'static str>) {
+        self.0.lock().unwrap().failing_read = read;
+    }
+    fn check_read(&self, read: &str) -> ForemandResult<()> {
+        let failing = self.0.lock().unwrap().failing_read;
+        assert_ne!((failing, read), (Some("files panic"), "files"));
+        if failing == Some(read) {
+            return Err(ForemandError::BrokerUnavailable(format!("{read} refused")));
+        }
+        Ok(())
+    }
 }
 impl TrackerDeltaClient for MockDeltaClient {
     fn fetch_pull_merge_states<'a>(
@@ -173,6 +189,7 @@ impl TrackerDeltaClient for MockDeltaClient {
                 entered.send(()).unwrap();
                 release.await.unwrap();
             }
+            self.check_read("merge states")?;
             Ok(Vec::new())
         })
     }
@@ -210,6 +227,11 @@ impl TrackerDeltaClient for MockDeltaClient {
         _: Option<&'a str>,
     ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
         Box::pin(async {
+            let gate = self.0.lock().unwrap().pulls_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
             Ok(match self.0.lock().unwrap().pulls.take() {
                 Some(items) => DeltaFetchOutcome::Modified { items, etag: None },
                 None => DeltaFetchOutcome::NotModified,
@@ -221,7 +243,29 @@ impl TrackerDeltaClient for MockDeltaClient {
         _: &'a RepoSlug,
         _: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async {
+            self.check_read("default branch")?;
+            Ok(self.0.lock().unwrap().main_head.clone())
+        })
+    }
+    fn fetch_repo_config<'a>(
+        &'a self,
+        _: &'a RepoSlug,
+        _: &'a str,
+        stored: Option<&'a str>,
+    ) -> BoxFuture<'a, ForemandResult<RepoConfigRead>> {
+        Box::pin(async move {
+            self.check_read("config")?;
+            Ok(match self.0.lock().unwrap().config.clone() {
+                None => RepoConfigRead::Unchanged,
+                Some(None) => RepoConfigRead::Deleted,
+                Some(Some((_, sha))) if stored == Some(&sha) => RepoConfigRead::Unchanged,
+                Some(Some((yaml, sha))) => RepoConfigRead::Updated {
+                    yaml: yaml.into(),
+                    sha,
+                },
+            })
+        })
     }
     fn fetch_issue_relations<'a>(
         &'a self,
@@ -236,6 +280,7 @@ impl TrackerDeltaClient for MockDeltaClient {
         pr: u64,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<String>>>> {
         Box::pin(async move {
+            self.check_read("files")?;
             let k = (slug.canonical().as_str().to_owned(), pr);
             Ok(self.0.lock().unwrap().pull_files.get(&k).cloned())
         })
@@ -246,7 +291,10 @@ impl TrackerDeltaClient for MockDeltaClient {
         _: &'a RepoSlug,
         head: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaCheckRun>>>> {
-        Box::pin(async move { Ok(self.0.lock().unwrap().pull_checks.get(head).cloned()) })
+        Box::pin(async move {
+            self.check_read("checks")?;
+            Ok(self.0.lock().unwrap().pull_checks.get(head).cloned())
+        })
     }
 
     fn fetch_default_branch_commits<'a>(
@@ -4187,12 +4235,22 @@ async fn undated_pull_updates_never_replace_dated_state_or_store_the_local_clock
     rig.daemon.shutdown().await.unwrap();
 }
 
-#[derive(Clone, Default)]
-struct PullEventCapture(Arc<Mutex<Vec<HashMap<String, String>>>>);
+#[derive(Clone)]
+struct LogCapture {
+    message: &'static str,
+    events: Arc<Mutex<Vec<HashMap<String, String>>>>,
+}
 
-impl PullEventCapture {
+impl LogCapture {
+    fn of(message: &'static str) -> Self {
+        Self {
+            message,
+            events: Arc::default(),
+        }
+    }
+
     fn take(&self) -> HashMap<String, String> {
-        let mut events = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut events = std::mem::take(&mut *self.events.lock().unwrap());
         assert_eq!(events.len(), 1, "{events:?}");
         events.remove(0)
     }
@@ -4211,7 +4269,7 @@ impl tracing::field::Visit for EventFields {
     }
 }
 
-impl tracing::Subscriber for PullEventCapture {
+impl tracing::Subscriber for LogCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.is_event()
     }
@@ -4227,8 +4285,8 @@ impl tracing::Subscriber for PullEventCapture {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut fields = EventFields::default();
         event.record(&mut fields);
-        if fields.0.remove("message").as_deref() == Some("pull request event") {
-            self.0.lock().unwrap().push(fields.0);
+        if fields.0.remove("message").as_deref() == Some(self.message) {
+            self.events.lock().unwrap().push(fields.0);
         }
     }
 
@@ -4239,7 +4297,7 @@ impl tracing::Subscriber for PullEventCapture {
 
 #[tokio::test]
 async fn pull_request_events_log_their_arrival_final_outcome_and_times() {
-    let capture = PullEventCapture::default();
+    let capture = LogCapture::of("pull request event");
     // With a single dispatcher, tracing caches a callsite's interest from whichever thread hits
     // it first, so a parallel test without a subscriber would switch the event off.
     let _second_dispatcher = tracing::Dispatch::new(capture.clone());
@@ -4487,25 +4545,30 @@ impl IssueOrderingRig {
             }
             IssueSource::Sync => {
                 let (_started, answer) = self.delta.gate("acme/app");
-                let issue = issue.clone();
-                answer
-                    .send(Ok(vec![DeltaIssue {
-                        number: issue.number,
-                        state: issue.state,
-                        title: issue.title,
-                        body: issue.body,
-                        labels: issue.labels,
-                        milestone: issue.milestone,
-                        issue_type: issue.issue_type,
-                        updated_at: issue.updated_at,
-                    }]))
-                    .ok()
-                    .unwrap();
-                let context = self.daemon.sync_context().unwrap();
-                let syncer = self.daemon.delta_syncer().unwrap();
-                syncer.sync_repo(context, "acme/app").await.is_ok()
+                answer.send(Ok(vec![Self::fetched(issue)])).ok().unwrap();
+                self.sync().await
             }
         }
+    }
+
+    fn fetched(issue: &IssueRecord) -> DeltaIssue {
+        let issue = issue.clone();
+        DeltaIssue {
+            number: issue.number,
+            state: issue.state,
+            title: issue.title,
+            body: issue.body,
+            labels: issue.labels,
+            milestone: issue.milestone,
+            issue_type: issue.issue_type,
+            updated_at: issue.updated_at,
+        }
+    }
+
+    async fn sync(&self) -> bool {
+        let context = self.daemon.sync_context().unwrap();
+        let syncer = self.daemon.delta_syncer().unwrap();
+        syncer.sync_repo(context, "acme/app").await.is_ok()
     }
 }
 
@@ -4577,6 +4640,100 @@ async fn issue_versions_from_the_same_second_are_settled_by_reading_github() {
         assert!(rig.send(source, &same).await, "{source:?}");
         assert_eq!(rig.github_reads(), 0, "{source:?}: only the label order");
     }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sync_counts_only_the_issue_versions_it_stored() {
+    let capture = LogCapture::of("catch-up sync findings");
+    let _second_dispatcher = tracing::Dispatch::new(capture.clone());
+    let _scope = tracing::subscriber::set_default(capture.clone());
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    let version = |title: &str, updated_at| IssueRecord {
+        title: title.into(),
+        ..IssueOrderingRig::issue(1, "open", updated_at)
+    };
+    let relabelled = |mut issue: IssueRecord| {
+        issue.labels.reverse();
+        issue
+    };
+    let webhook = version("Webhook", at);
+    let sweep = version("Sweep", at);
+    let same_content = relabelled(version("Webhook", at + 1));
+    let later = version("Sweep", at + 1);
+    let unseen = IssueOrderingRig::issue(2, "open", at);
+    let changed = r#"{"issue_changed": 1}"#;
+    for (case, fetched, on_github, kept, found) in [
+        (
+            "older, with an unseen issue",
+            vec![version("Sweep", at - 1), unseen],
+            None,
+            &webhook,
+            r#"{"issue_new": 1}"#,
+        ),
+        ("the same", vec![webhook.clone()], None, &webhook, "{}"),
+        (
+            "later with the same content",
+            vec![same_content.clone()],
+            None,
+            &same_content,
+            "{}",
+        ),
+        ("later", vec![later.clone()], None, &later, changed),
+        (
+            "same second, webhook is current",
+            vec![sweep.clone()],
+            Some(&webhook),
+            &webhook,
+            "{}",
+        ),
+        (
+            "same second, sweep is current",
+            vec![sweep.clone()],
+            Some(&sweep),
+            &sweep,
+            changed,
+        ),
+    ] {
+        let store = &rig.daemon.core().store;
+        let before = version("Before", at - 5);
+        store.upsert_issue(before).await.unwrap();
+        if let Some(issue) = on_github {
+            rig.seed_github(issue);
+        }
+        let (started, answer) = rig.delta.gate("acme/app");
+        let mut sync = std::pin::pin!(rig.sync());
+        tokio::select! {
+            _ = &mut sync => panic!("{case}: the sync did not wait for GitHub"),
+            started = started => started.unwrap(),
+        }
+        assert!(rig.send(IssueSource::Issues, &webhook).await, "{case}");
+        let fetched = fetched.iter().map(IssueOrderingRig::fetched).collect();
+        answer.send(Ok(fetched)).ok().unwrap();
+        assert!(sync.await, "{case}");
+        assert_eq!(&rig.stored(1).await, kept, "{case}");
+        assert_eq!(capture.take()["changes"], found, "{case}");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sync_stores_the_other_issues_when_one_cannot_be_settled() {
+    let rig = IssueOrderingRig::start().await;
+    let at = BOOT_NOW + 10;
+    let stored = IssueOrderingRig::issue(1, "open", at);
+    assert!(rig.send(IssueSource::Issues, &stored).await);
+    rig.github
+        .fail_when(|call| matches!(call, RecordedCall::GraphqlQuery(..)));
+    let undecided = IssueOrderingRig::issue(1, "closed", at);
+    let other = IssueOrderingRig::issue(2, "open", at);
+    let (_started, answer) = rig.delta.gate("acme/app");
+    let fetched = [&undecided, &other].map(IssueOrderingRig::fetched);
+    answer.send(Ok(fetched.into())).ok().unwrap();
+    assert!(!rig.sync().await);
+    assert_eq!(rig.stored(1).await, stored);
+    assert_eq!(rig.stored(2).await, other);
     rig.daemon.shutdown().await.unwrap();
 }
 
@@ -6257,6 +6414,737 @@ async fn sleep_wake_detector_and_per_repo_catchup_silence_isolation() {
     daemon.shutdown().await.unwrap();
 }
 
+struct CatchupRig {
+    tmp: TempDir,
+    remote: TestGitRemote,
+    clock: Arc<AtomicClock>,
+    time: Arc<FakeTimeSource>,
+    probe: Arc<StaticPressureProbe>,
+    delta: Arc<MockDeltaClient>,
+    daemon: ForemandDaemon,
+    deliveries: AtomicUsize,
+}
+
+impl CatchupRig {
+    /// Registers `acme/app` and completes its first sync.
+    async fn start() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let clock = Arc::new(AtomicClock::new(BOOT_NOW));
+        let time = Arc::new(FakeTimeSource::new(1_000, BOOT_NOW));
+        let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));
+        let delta = Arc::new(MockDeltaClient::new());
+        let daemon = Self::boot(&tmp, &clock, &time, &probe, &delta).await;
+        let rig = Self {
+            tmp,
+            remote: TestGitRemote::create(),
+            clock,
+            time,
+            probe,
+            delta,
+            daemon,
+            deliveries: AtomicUsize::new(0),
+        };
+        let sha = &rig.remote.new_main_sha;
+        register_acme(&rig.daemon, &rig.remote, sha, Some(TEST_CFG_YAML)).await;
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        rig
+    }
+
+    async fn boot(
+        tmp: &TempDir,
+        clock: &Arc<AtomicClock>,
+        time: &Arc<FakeTimeSource>,
+        probe: &Arc<StaticPressureProbe>,
+        delta: &Arc<MockDeltaClient>,
+    ) -> ForemandDaemon {
+        let mut cfg = test_config(tmp.path(), Some("catchup-secret"));
+        cfg.wake_handling = WakeHandlingMode::QueueForResume;
+        ForemandBuilder::new(cfg)
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_runtime(test_runtime())
+            .with_sidecar_endpoints(test_sidecars(tmp))
+            .with_clock(clock.clone())
+            .with_time_source(time.clone())
+            .with_pressure_probe(probe.clone())
+            .with_delta_client(delta.clone())
+            .start()
+            .await
+            .unwrap()
+    }
+
+    async fn restart(self) -> Self {
+        self.daemon.shutdown().await.unwrap();
+        let daemon = Self::boot(&self.tmp, &self.clock, &self.time, &self.probe, &self.delta).await;
+        rpc_ok(
+            daemon.socket_path(),
+            "bootstrap",
+            json!({"repo": "acme/app"}),
+        )
+        .await;
+        Self { daemon, ..self }
+    }
+
+    fn advance(&self, secs: u32) {
+        self.clock.advance(secs.into());
+        self.time.advance(secs.into(), secs.into());
+    }
+
+    async fn set_pressure(&self, level: PressureLevel) {
+        self.probe.set_level(level);
+        let core = self.daemon.core();
+        core.governor.poll_pressure(core).await.unwrap();
+    }
+
+    /// Runs one catch-up tick and returns the repositories it synced, successfully or not.
+    async fn tick(&self) -> Vec<String> {
+        let sweep = self.daemon.trigger_catchup_tick().await.unwrap().unwrap();
+        let failed = sweep.failed.into_iter().map(|failure| failure.repo);
+        let succeeded = sweep.succeeded.into_iter().map(|report| report.repo);
+        succeeded.chain(failed).collect()
+    }
+
+    async fn deliver(&self, event: &str, body: &Value) -> (u16, Value) {
+        let id = self.deliveries.fetch_add(1, Ordering::Relaxed);
+        let wh = WhClient::new(self.daemon.webhook_addr().unwrap(), Some("catchup-secret"));
+        let body = serde_json::to_vec(body).unwrap();
+        wh.raw(Some(event), Some(&format!("d-{id}")), None, &body)
+            .await
+    }
+
+    async fn unrelated_webhook(&self) {
+        let body = json!({"repository": {"full_name": "acme/app"}});
+        assert_eq!(self.deliver("ping", &body).await.0, 200);
+    }
+
+    async fn push_default(&self, after: &str) -> Value {
+        let push = json!({
+            "repository": {"full_name": "acme/app"}, "ref": "refs/heads/main", "after": after
+        });
+        let (status, reply) = self.deliver("push", &push).await;
+        assert_eq!(status, 200, "{reply}");
+        reply["detail"].clone()
+    }
+
+    async fn execute(&self, sql: impl Into<String>) {
+        let sql = sql.into();
+        let store = &self.daemon.core().store;
+        let run = store.write_tx(move |tx| {
+            tx.execute(&sql, [])?;
+            Ok(())
+        });
+        run.await.unwrap();
+    }
+
+    async fn repo(&self) -> foreman_store::RepoRecord {
+        let repo = self.daemon.core().store.get_repo("acme/app").await;
+        repo.unwrap().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn webhooks_and_warn_pressure_delay_a_sync_by_at_most_ten_minutes_and_critical_pauses_it() {
+    let rig = CatchupRig::start().await;
+    rig.set_pressure(PressureLevel::Warn).await;
+    let mut synced_at = vec![0];
+    for elapsed in (15..=1_230_u32).step_by(15) {
+        rig.advance(15);
+        if elapsed / 50 != (elapsed - 15) / 50 {
+            rig.unrelated_webhook().await;
+        }
+        if !rig.tick().await.is_empty() {
+            synced_at.push(elapsed);
+        }
+    }
+    let gaps: Vec<_> = synced_at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps.len(), 2, "{synced_at:?}");
+    assert!(gaps.iter().all(|gap| *gap <= 600), "{synced_at:?}");
+
+    rig.set_pressure(PressureLevel::Critical).await;
+    rig.advance(900);
+    assert!(rig.tick().await.is_empty());
+    rig.set_pressure(PressureLevel::Warn).await;
+    assert_eq!(rig.tick().await, ["acme/app"]);
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_deliveries_and_syncs_are_recovered_on_a_backoff_while_webhooks_arrive() {
+    const LONG: &[u32] = &[15, 45, 105, 225, 810];
+    const SHORT: &[u32] = &[15, 600];
+    enum Fault {
+        Read(&'static str),
+        Store(&'static str, &'static str),
+    }
+    use Fault::{Read, Store};
+    let refuse_watch_state = "CREATE TRIGGER refuse BEFORE INSERT ON repo_watch_state
+         BEGIN SELECT RAISE(ABORT, 'injected'); END";
+    let refuse_claim = "CREATE TRIGGER refuse BEFORE INSERT ON webhook_deliveries
+         BEGIN SELECT RAISE(ABORT, 'injected'); END";
+    let allow = "DROP TRIGGER refuse";
+    for (event, fault, status, attempts) in [
+        ("pull_request", Read("files"), 200, LONG),
+        ("check_suite", Read("checks"), 200, LONG),
+        ("pull_request", Store(refuse_watch_state, allow), 500, SHORT),
+        ("pull_request", Store(refuse_claim, allow), 503, SHORT),
+        (
+            "pull_request",
+            Store(
+                "ALTER TABLE repos RENAME TO hidden_repos",
+                "ALTER TABLE hidden_repos RENAME TO repos",
+            ),
+            503,
+            SHORT,
+        ),
+        ("pull_request", Read("files panic"), 500, LONG),
+        ("sync", Read("merge states"), 200, LONG),
+        ("sync", Read("checks"), 200, LONG),
+    ] {
+        let rig = CatchupRig::start().await;
+        let (head, base) = (&rig.remote.clean_head, &rig.remote.base_sha);
+        seed_open_pull(&rig.daemon, 20, head, base, Some("clean.txt")).await;
+        let known_checks = r#"[{"name":"status","state":"SUCCESS"}]"#;
+        rig.execute(format!("UPDATE pulls SET checks_json = '{known_checks}'"))
+            .await;
+        match fault {
+            Read(read) => rig.delta.fail_read(Some(read)),
+            Store(refuse, _) => rig.execute(refuse).await,
+        }
+        let case = match fault {
+            Read(name) | Store(name, _) => format!("{event}: {name}"),
+        };
+        match event {
+            "sync" => {
+                rig.advance(60);
+                assert_eq!(rig.tick().await, ["acme/app"], "{case}");
+            }
+            "check_suite" => {
+                let suite = json!({
+                    "action": "completed", "repository": {"full_name": "acme/app"},
+                    "check_suite": {"head_sha": head, "pull_requests": [{"number": 20}]}
+                });
+                assert_eq!(rig.deliver(event, &suite).await.0, status, "{case}");
+            }
+            _ => {
+                let opened = pr_ev("opened", 21, (head, base), "pr-clean", false);
+                assert_eq!(rig.deliver(event, &opened).await.0, status, "{case}");
+            }
+        }
+        if let Store(_, allow) = fault {
+            rig.execute(allow).await;
+        }
+        let checks = get_pull(&rig.daemon, 20).await.checks_json;
+        assert_eq!(checks, known_checks, "{case}");
+        let mut synced_at = Vec::new();
+        for elapsed in (15..=810_u32).step_by(15) {
+            rig.advance(15);
+            rig.unrelated_webhook().await;
+            if synced_at.len() == 3 {
+                rig.delta.fail_read(None);
+            }
+            if !rig.tick().await.is_empty() {
+                synced_at.push(elapsed);
+            }
+        }
+        assert_eq!(synced_at, attempts, "{case}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_slow_sync_holds_up_no_other_repository_and_settles_no_later_failure() {
+    let rig = CatchupRig::start().await;
+    let (entered, release) = rig.delta.gate("acme/app");
+    let _ = rig.delta.take_calls();
+    rig.advance(60);
+    let mut slow = Box::pin(rig.tick());
+    tokio::select! {
+        _ = &mut slow => panic!("the sync did not wait for GitHub"),
+        started = entered => started.unwrap(),
+    }
+    let other = make_repo("acme/other");
+    rig.daemon.core().store.upsert_repo(other).await.unwrap();
+    rig.advance(60);
+    assert_eq!(rig.tick().await, ["acme/other"]);
+
+    rig.delta.fail_read(Some("files"));
+    let shas = (&*rig.remote.clean_head, &*rig.remote.base_sha);
+    let opened = pr_ev("opened", 20, shas, "pr-clean", false);
+    assert_eq!(rig.deliver("pull_request", &opened).await.0, 200);
+    rig.delta.fail_read(None);
+    release.send(Ok(Vec::new())).unwrap();
+    assert_eq!(slow.await, ["acme/app"]);
+    assert_eq!(rig.delta.take_calls(), ["acme/app", "acme/other"]);
+
+    for expected in [&["acme/app"][..], &[]] {
+        rig.advance(15);
+        rig.unrelated_webhook().await;
+        assert_eq!(rig.tick().await, expected);
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_and_restart_finish_cut_short_work_when_github_shows_no_change() {
+    for restart in [false, true] {
+        let mut rig = CatchupRig::start().await;
+        let (base, conflicting) = (&rig.remote.base_sha, &rig.remote.conflict_head);
+        seed_open_pull(&rig.daemon, 21, conflicting, base, Some("shared.txt")).await;
+        let (lane, _) = seed_parked_lane(&rig.daemon, "acme/app", 20, 20).await;
+        let store = &rig.daemon.core().store;
+        for pull in [
+            PullRecord {
+                state: "merged".into(),
+                ..make_pull("acme/app", 20, &rig.remote.clean_head, base)
+            },
+            PullRecord {
+                mergeable_local: MergeableLocal::Clean,
+                ..get_pull(&rig.daemon, 21).await
+            },
+        ] {
+            store.upsert_pull(pull).await.unwrap();
+        }
+
+        store
+            .upsert_issue(make_issue("acme/app", 1, "open"))
+            .await
+            .unwrap();
+        let relation = make_relation(1, 2, IssueRelationKind::SubIssue);
+        store
+            .upsert_issue_relation("acme/app", relation)
+            .await
+            .unwrap();
+        rig.delta
+            .set_files("acme/app", 21, &["shared.txt", "missed.txt"]);
+        let reread = async |daemon: &ForemandDaemon| {
+            let store = &daemon.core().store;
+            let files = store.list_pr_files_for_repo("acme/app").await.unwrap();
+            let relations = store.list_issue_relations("acme/app", None).await.unwrap();
+            (files[&21].files.len() == 2, relations.is_empty())
+        };
+        let shas = (&**conflicting, &**base);
+        let mut backport = pr_ev("opened", 22, shas, "pr-conflict", false);
+        backport["pull_request"]["base"]["ref"] = json!("release/1");
+        assert_eq!(rig.deliver("pull_request", &backport).await.0, 200);
+
+        rig.advance(60);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        assert_eq!(lane_state(&rig.daemon, &lane).await, LaneState::ParkedArmed);
+        let unchecked = get_pull(&rig.daemon, 21).await.mergeable_local;
+        assert_eq!(unchecked, MergeableLocal::Clean, "an ordinary sync");
+        assert_eq!(reread(&rig.daemon).await, (false, false));
+
+        if restart {
+            rig = rig.restart().await;
+        } else {
+            rig.delta.fail_read(Some("config"));
+            rig.push_default(&rig.remote.new_main_sha).await;
+            rig.delta.fail_read(None);
+            rig.advance(15);
+            assert_eq!(rig.tick().await, ["acme/app"]);
+        }
+        let state = lane_state(&rig.daemon, &lane).await;
+        assert_eq!(state, LaneState::Merged, "restart: {restart}");
+        assert_eq!(
+            reread(&rig.daemon).await,
+            (true, true),
+            "restart: {restart}"
+        );
+        let backport = get_pull(&rig.daemon, 22).await.mergeable_local;
+        assert_eq!(backport, MergeableLocal::Unknown, "restart: {restart}");
+        let checked = get_pull(&rig.daemon, 21).await.mergeable_local;
+        assert_eq!(checked, MergeableLocal::Conflicting, "restart: {restart}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_sync_that_cannot_settle_a_lane_is_repeated_on_the_backoff() {
+    for (refused, merges) in [("UPDATE ON lanes", true), ("INSERT ON notices", false)] {
+        let rig = CatchupRig::start().await;
+        let (base, conflicting) = (&rig.remote.base_sha, &rig.remote.conflict_head);
+        seed_open_pull(&rig.daemon, 20, conflicting, base, Some("shared.txt")).await;
+        let (lane, _) = seed_parked_lane(&rig.daemon, "acme/app", 20, 20).await;
+        let settled = async || {
+            let store = &rig.daemon.core().store;
+            let notices = store.list_notices(Some("acme/app"), false).await.unwrap();
+            let state = lane_state(&rig.daemon, &lane).await;
+            (state == LaneState::Merged, notices.len())
+        };
+        if merges {
+            let merged = watch_delta_pull(20, "merged", conflicting, vec![20]);
+            rig.delta.0.lock().unwrap().pulls = Some(vec![merged]);
+        }
+        let refuse = format!(
+            "CREATE TRIGGER refuse BEFORE {refused} BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        );
+        rig.execute(refuse).await;
+        rig.advance(60);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        assert_eq!(settled().await, (false, 0), "{refused}");
+
+        rig.execute("DROP TRIGGER refuse").await;
+        for expected in [&["acme/app"][..], &[]] {
+            rig.advance(15);
+            rig.unrelated_webhook().await;
+            assert_eq!(rig.tick().await, expected, "{refused}");
+        }
+        assert_eq!(settled().await, (merges, usize::from(!merges)), "{refused}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_checks_a_new_pull_against_a_push_that_landed_during_it() {
+    let rig = CatchupRig::start().await;
+    let known = &rig.remote.new_main_sha;
+    rig.delta.0.lock().unwrap().main_head = Some(known.clone());
+    rig.delta.fail_read(Some("config"));
+    rig.push_default(known).await;
+    rig.delta.fail_read(None);
+    rig.advance(15);
+
+    let (entered, started) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    rig.delta.0.lock().unwrap().pulls_gate = Some((entered, released));
+    let mut recovery = Box::pin(rig.tick());
+    tokio::select! {
+        _ = &mut recovery => panic!("the sync did not wait for GitHub"),
+        started = started => started.unwrap(),
+    }
+    let pushed = rig.remote.push_main("clean.txt", "conflicts with pr-clean");
+    assert_eq!(rig.push_default(&pushed).await["default_sha"], *pushed);
+    rig.delta.0.lock().unwrap().pulls = Some(vec![DeltaPull {
+        base_sha: known.clone(),
+        base_ref: "main".into(),
+        ..watch_delta_pull(20, "open", &rig.remote.clean_head, vec![])
+    }]);
+    release.send(()).unwrap();
+    assert_eq!(recovery.await, ["acme/app"]);
+
+    let checked = get_pull(&rig.daemon, 20).await.mergeable_local;
+    assert_eq!(checked, MergeableLocal::Conflicting);
+    rig.advance(15);
+    rig.unrelated_webhook().await;
+    assert!(rig.tick().await.is_empty(), "the recovery was settled");
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_conflict_check_owes_a_recovery_only_if_the_default_branch_moved_under_it() {
+    for (branch_moved, recovered, mergeable) in [
+        (true, &["acme/app"][..], MergeableLocal::Conflicting),
+        (false, &[], MergeableLocal::Unknown),
+    ] {
+        let rig = CatchupRig::start().await;
+        let (clean, conflicting) = (&rig.remote.clean_head, &rig.remote.conflict_head);
+        let base = &rig.remote.base_sha;
+        seed_open_pull(&rig.daemon, 20, conflicting, base, None).await;
+        let (head, current) = if branch_moved {
+            (conflicting, &rig.remote.new_main_sha)
+        } else {
+            (clean, base)
+        };
+        rig.daemon
+            .core()
+            .update_repo_default_sha("acme/app", current)
+            .await
+            .unwrap();
+        let context = rig.daemon.sync_context().unwrap();
+        let candidates = vec![ConflictCandidate::new(20, head.clone())];
+        let applied = context
+            .run_conflict_check_for_candidates("acme/app", base, candidates)
+            .await
+            .unwrap();
+        assert!(applied.is_empty(), "branch moved: {branch_moved}");
+
+        rig.advance(15);
+        rig.unrelated_webhook().await;
+        assert_eq!(rig.tick().await, recovered);
+        let stored = get_pull(&rig.daemon, 20).await.mergeable_local;
+        assert_eq!(stored, mergeable, "branch moved: {branch_moved}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_commit_missing_from_the_mirror_owes_a_recovery_but_a_missing_mirror_does_not() {
+    for (remote_url, recovered) in [(true, &["acme/app"][..]), (false, &[])] {
+        let rig = CatchupRig::start().await;
+        if !remote_url {
+            rig.execute("UPDATE repos SET checkout_path = NULL").await;
+        }
+        let absent = "d".repeat(40);
+        let shas = (&*absent, &*rig.remote.base_sha);
+        let opened = pr_ev("opened", 20, shas, "pr-absent", false);
+        assert_eq!(rig.deliver("pull_request", &opened).await.0, 200);
+        rig.advance(15);
+        rig.unrelated_webhook().await;
+        assert_eq!(rig.tick().await, recovered);
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_default_branch_push_applies_or_removes_the_configuration_at_once() {
+    const NEXT: &str = "contract: 2\nareas: [docs]\n";
+    let blob = |digit: &str| digit.repeat(40);
+    let rig = CatchupRig::start().await;
+    let head = rig.remote.new_main_sha.clone();
+    let on_github = |file| rig.delta.0.lock().unwrap().config = Some(file);
+    let stored = async || {
+        let repo = rig.repo().await;
+        repo.config_yaml.zip(repo.config_sha)
+    };
+
+    on_github(None);
+    rig.push_default(&head).await;
+    let registered = rig.repo().await;
+    assert_eq!(registered.config_yaml.as_deref(), Some(TEST_CFG_YAML));
+
+    on_github(Some((NEXT, blob("1"))));
+    assert_eq!(rig.push_default(&head).await["skipped"], "no_op_same_sha");
+    let first = Some((NEXT.to_owned(), blob("1")));
+    assert_eq!(stored().await, first);
+
+    on_github(Some((TEST_CFG_YAML, blob("2"))));
+    rig.delta.fail_read(Some("config"));
+    rig.push_default(&head).await;
+    assert_eq!(stored().await, first, "a failed read changes nothing");
+    rig.delta.fail_read(None);
+    rig.advance(15);
+    assert_eq!(rig.tick().await, ["acme/app"]);
+    let second = Some((TEST_CFG_YAML.to_owned(), blob("2")));
+    assert_eq!(stored().await, second);
+
+    on_github(None);
+    rig.push_default(&head).await;
+    let repo = rig.repo().await;
+    assert_eq!((repo.config_yaml, repo.config_sha), (None, None));
+
+    on_github(Some((NEXT, blob("1"))));
+    let moved = rig.remote.push_main("other.txt", "next");
+    assert_eq!(rig.push_default(&moved).await["default_sha"], *moved);
+    assert_eq!(stored().await, first);
+
+    on_github(None);
+    for (failing, expected) in [
+        (Some("config"), first.clone()),
+        (Some("default branch"), first),
+        (None, None),
+    ] {
+        rig.delta.fail_read(failing);
+        rig.advance(300);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        assert_eq!(
+            stored().await,
+            expected,
+            "a sweep that cannot read {failing:?}"
+        );
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+fn check_run(name: &str, state: &str) -> DeltaCheckRun {
+    DeltaCheckRun {
+        name: name.into(),
+        state: state.into(),
+        issuer: None,
+        id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_configuration_restored_during_a_sync_that_saw_it_deleted_stays() {
+    let rig = CatchupRig::start().await;
+    let file = (TEST_CFG_YAML, "1".repeat(40));
+    let on_github = |file| rig.delta.0.lock().unwrap().config = Some(file);
+    on_github(Some(file.clone()));
+    let head = rig.remote.new_main_sha.clone();
+    rig.push_default(&head).await;
+
+    on_github(None);
+    let (entered, started) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    rig.delta.0.lock().unwrap().pulls_gate = Some((entered, released));
+    rig.advance(60);
+    let mut sync = Box::pin(rig.tick());
+    tokio::select! {
+        _ = &mut sync => panic!("the sync did not wait for GitHub"),
+        started = started => started.unwrap(),
+    }
+    on_github(Some(file.clone()));
+    rig.push_default(&head).await;
+    release.send(()).unwrap();
+    assert_eq!(sync.await, ["acme/app"]);
+
+    let repo = rig.repo().await;
+    let stored = repo.config_yaml.as_deref().zip(repo.config_sha);
+    assert_eq!(stored, Some(file));
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_configuration_changes_no_required_check_until_the_branch_is_known_to_exist() {
+    let rig = CatchupRig::start().await;
+    let file = (TEST_CFG_YAML, "1".repeat(40));
+    let on_github = |file| rig.delta.0.lock().unwrap().config = Some(file);
+    on_github(Some(file.clone()));
+    rig.push_default(&rig.remote.new_main_sha).await;
+    let (head, base) = (&rig.remote.clean_head, &rig.remote.base_sha);
+    seed_open_pull(&rig.daemon, 20, head, base, Some("clean.txt")).await;
+    let checks = vec![
+        check_run("CI", "SUCCESS"),
+        check_run("optional-lint", "FAILURE"),
+    ];
+    rig.delta
+        .0
+        .lock()
+        .unwrap()
+        .pull_checks
+        .insert(head.clone(), checks);
+
+    on_github(None);
+    rig.delta.fail_read(Some("default branch"));
+    for branch_known in [false, true] {
+        rig.advance(60);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        let states = |gates: Vec<GateStatus>| gates.into_iter().map(|gate| gate.state).collect();
+        let events: Vec<(String, Vec<GateState>)> = ingress_events(&rig.daemon)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                WatchEvent::CheckFailed {
+                    check_name, gates, ..
+                } => Some((check_name, states(gates))),
+                WatchEvent::ChecksPassed { gates, .. } => Some(("passed".into(), states(gates))),
+                _ => None,
+            })
+            .collect();
+        let (passed, failed) = (GateState::Passed, GateState::Failed);
+        let optional = ("optional-lint".to_owned(), vec![passed, failed]);
+        let required = ("passed".to_owned(), vec![passed]);
+        assert_eq!(events, [optional, required], "branch known: {branch_known}");
+        on_github(Some(file.clone()));
+        rig.delta.fail_read(None);
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn each_sync_logs_what_no_webhook_had_reported_by_kind() {
+    const NEXT: &str = "contract: 2\nareas: [docs]\n";
+    let capture = LogCapture::of("catch-up sync findings");
+    let _second_dispatcher = tracing::Dispatch::new(capture.clone());
+    let _scope = tracing::subscriber::set_default(capture.clone());
+    let rig = CatchupRig::start().await;
+    let first = capture.take();
+    assert_eq!(first["recovering"], "true");
+
+    let head = &rig.remote.clean_head;
+    let pull = |number, state| DeltaPull {
+        base_sha: rig.remote.base_sha.clone(),
+        base_ref: "main".into(),
+        ..watch_delta_pull(number, state, head, vec![])
+    };
+    let mut opened = pr_ev(
+        "opened",
+        20,
+        (head, &rig.remote.base_sha),
+        "feat/20-synthetic",
+        false,
+    );
+    opened["pull_request"]["body"] = Value::Null;
+    let opened = dated(opened, BOOT_NOW);
+    assert_eq!(rig.deliver("pull_request", &opened).await.0, 200);
+    for (pulls, config, changes, events) in [
+        (vec![pull(20, "open")], None, "{}", "{}"),
+        (
+            vec![pull(20, "merged"), pull(21, "open")],
+            Some(Some((TEST_CFG_YAML, "1".repeat(40)))),
+            r#"{"checks_changed": 1, "pull_merged": 1, "pull_new": 1}"#,
+            r#"{"pr_merged": 1, "pr_opened": 1}"#,
+        ),
+        (
+            vec![],
+            Some(Some((NEXT, "2".repeat(40)))),
+            r#"{"config_updated": 1}"#,
+            "{}",
+        ),
+        (
+            vec![DeltaPull {
+                auto_merge: true,
+                updated_at: 1,
+                ..pull(20, "merged")
+            }],
+            Some(None),
+            r#"{"config_deleted": 1}"#,
+            "{}",
+        ),
+    ] {
+        {
+            let mut github = rig.delta.0.lock().unwrap();
+            github.pulls = Some(pulls);
+            if config.is_some() {
+                let checks = vec![check_run("CI", "PENDING")];
+                github.pull_checks.insert(head.clone(), checks);
+            }
+            github.config = config;
+        }
+        rig.advance(60);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        let logged = capture.take();
+        assert_eq!((&*logged["changes"], &*logged["events"]), (changes, events));
+        assert_eq!(logged["repo"], "acme/app");
+        assert_eq!(logged["completed"], "true");
+        assert_eq!(logged["recovering"], "false");
+    }
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn github_config_and_status_reads_tell_an_absent_file_from_a_failed_read() {
+    let gh = MockGh::start().await;
+    let http = GitHubClient::builder().api_base_url(gh.0.uri());
+    let client = GitHubDeltaClient::new(Arc::new(http.build().unwrap()), "ghp_test".into());
+    let slug = RepoSlug::parse("acme/app").unwrap();
+    let sha = "1".repeat(40);
+    let content = base64::engine::general_purpose::STANDARD.encode(TEST_CFG_YAML);
+    let file = json!({"sha": sha, "encoding": "base64", "content": content});
+    let updated = RepoConfigRead::Updated {
+        yaml: TEST_CFG_YAML.into(),
+        sha: sha.clone(),
+    };
+    for (status, body, stored, expected) in [
+        (200, file.clone(), None, Some(updated)),
+        (200, file, Some(&*sha), Some(RepoConfigRead::Unchanged)),
+        (200, json!({"sha": sha}), None, None),
+        (404, json!({}), Some(&*sha), Some(RepoConfigRead::Deleted)),
+        (403, json!({}), Some(&*sha), None),
+        (422, json!({}), Some(&*sha), None),
+    ] {
+        gh.0.reset().await;
+        Mock::given(path("/repos/acme/app/contents/.github/foreman.yml"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(&body))
+            .mount(&gh.0)
+            .await;
+        let read = client.fetch_repo_config(&slug, "main", stored).await;
+        assert_eq!(read.ok(), expected, "{status} {body}");
+    }
+
+    for (status, readable) in [(403, false), (404, true), (422, false)] {
+        gh.0.reset().await;
+        let commit = format!("/repos/acme/app/commits/{sha}");
+        gh.get(&format!("{commit}/check-runs"), json!({"check_runs": []}))
+            .await;
+        Mock::given(path(format!("{commit}/status")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+            .mount(&gh.0)
+            .await;
+        let checks = client.fetch_pull_checks(&slug, &sha).await;
+        assert_eq!(checks.is_ok(), readable, "{status}");
+    }
+}
+
 #[tokio::test]
 async fn webhook_server_rejects_non_loopback_bind_and_helpers_work() {
     let tmp = TempDir::new().unwrap();
@@ -7775,7 +8663,7 @@ fn pair_review_backfills_visual_qa_at_live_pull_base() {
 }
 
 #[tokio::test]
-async fn github_pull_files_include_rename_sources_and_refuse_incomplete_lists() {
+async fn github_pull_files_include_rename_sources_and_tell_a_capped_list_from_a_broken_one() {
     let gh = MockGh::start().await;
     let client = GitHubDeltaClient::new(
         Arc::new(
@@ -7812,13 +8700,8 @@ async fn github_pull_files_include_rename_sources_and_refuse_incomplete_lists() 
         client.fetch_pull_files(&repo, 1).await.unwrap(),
         Some(vec!["src/view.ts".to_owned(), "ui/view.ts".to_owned(),])
     );
-    for pr in [2, 3] {
-        assert_eq!(
-            client.fetch_pull_files(&repo, pr).await.unwrap(),
-            None,
-            "PR {pr}"
-        );
-    }
+    assert!(client.fetch_pull_files(&repo, 2).await.is_err());
+    assert_eq!(client.fetch_pull_files(&repo, 3).await.unwrap(), None);
 }
 
 #[tokio::test]

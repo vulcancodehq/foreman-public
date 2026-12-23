@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: 2457e3c6b244e26763f04f19c518dff8c31abe89
+sync_commit: 8af16588e2eed60c936a9a451ed5637fff67cff6
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -38,15 +38,15 @@ covered_files:
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
   crates/foreman-store/src/sidecar.rs: "3a7ff657d0d6926c56f05a5523996c786c97686c"
   crates/foremand/src/config/mod.rs: "43c1c47b32c7aec5ef4d80d5858869dd26b1a8c5"
-  crates/foremand/src/daemon/catchup.rs: "78fc490f451d081ba0d90a6d30522d1d390f6761"
+  crates/foremand/src/daemon/catchup.rs: "f314713a28bc90c41e9bcaeb541b284cb19db6e7"
   crates/foremand/src/lifecycle/mod.rs: "32ecb454bccc8375d9e5a0e7512a26123bfeffbd"
   crates/foremand/src/lifecycle/launch.rs: "9d7ea9045fcf316a6b4b8eb3da7ed8e14e82d1a7"
   crates/foremand/src/lifecycle/resume.rs: "a74fc94a6ae21d03af4277fbb72f87f5b2b00c72"
   crates/foremand/src/lifecycle/supervisor.rs: "2208c90ba82a7360c6733e2746497b9eb88a7a21"
   crates/foremand/src/lifecycle/verify.rs: "100058673216d3b061ed26e3cc7c4301806343f0"
   crates/foremand/src/github_gateway/pulls.rs: "75ff34cfdb4b06c41baff90800e8554d74f25ec9"
-  crates/foremand/src/ingress/engine.rs: "2483adad10bcb415fcefb910dd01410b4fd48d0b"
-  crates/foremand/src/ingress/engine/verification.rs: "07a6a68e22708df1c3ae868e85d7a70d0c24da12"
+  crates/foremand/src/ingress/engine.rs: "f2d33b3fa1fbb8e9e3758813677406dc82b45cca"
+  crates/foremand/src/ingress/engine/verification.rs: "4dc178647238ed1172b59067fee2324995b47e71"
   crates/foremand/src/ingress/engine/auto_arm.rs: "84e9507b90d2d1f4ccc06b91a7ba3bbd7cb18c62"
   crates/foremand/src/tracker_ops/rearm_disarm.rs: "eb6ec848dbfbb82ac2559baa794e06dd92fe9014"
   crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "afda1bec5e54269f57018ec06cf7a0382da4beda"

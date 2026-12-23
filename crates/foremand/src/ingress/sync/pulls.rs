@@ -2,18 +2,17 @@ use std::collections::HashSet;
 
 use foreman_git::RepoSlug;
 use foreman_store::{PullRecord, RepoRecord};
-use tracing::warn;
 
 use crate::error::ForemandResult;
 use crate::snapshot_builder::extract_closing_issues;
 
+use super::super::DeltaPull;
 use super::super::engine::{HeadObservation, PrHydrationUpdate, PullUpdate, VerificationResult};
 use super::super::pr_check::schedule_pr_check;
 use super::super::visual_qa::{VisualQaTrigger, cancel_closed_visual_qa, reconcile_pull_visual_qa};
 use super::super::watch::WatchSource;
-use super::super::{DeltaPull, DeltaPullMergeState};
 use super::super::{is_zero_sha, sync_sha};
-use super::{DeltaFetchOutcome, DeltaSyncer, SyncContext};
+use super::{DeltaFetchOutcome, DeltaSyncer, SyncContext, SyncPass};
 
 #[derive(Default)]
 pub(super) struct SyncPullsOutcome {
@@ -27,38 +26,32 @@ pub(super) struct SyncPullsOutcome {
 impl DeltaSyncer {
     pub(super) async fn reconcile_repo_watch(
         &self,
-        ctx: &SyncContext,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
         open: &[PullRecord],
     ) -> ForemandResult<()> {
-        let merge_states = self.observe_pull_merge_states(slug, open).await;
-        ctx.reconcile_repo_transitions(slug.as_str(), merge_states, WatchSource::Catchup)
-            .await
-    }
-
-    async fn observe_pull_merge_states(
-        &self,
-        slug: &RepoSlug,
-        open: &[PullRecord],
-    ) -> Vec<DeltaPullMergeState> {
-        if open.is_empty() {
-            return Vec::new();
+        let (ctx, repo) = (pass.ctx, pass.slug.as_str());
+        let merge_states = if open.is_empty() {
+            Vec::new()
+        } else {
+            let states = self.client.fetch_pull_merge_states(pass.slug).await;
+            ctx.or_recover_later(repo, "reading PR merge states", states)
+                .unwrap_or_default()
+        };
+        let events = ctx
+            .reconcile_repo_transitions(repo, merge_states, WatchSource::Catchup)
+            .await?;
+        for kind in events {
+            *pass.found.events.entry(kind).or_default() += 1;
         }
-        match self.client.fetch_pull_merge_states(slug).await {
-            Ok(states) => states,
-            Err(error) => {
-                warn!(repo = slug.as_str(), %error, "could not read GitHub PR merge states");
-                Vec::new()
-            }
-        }
+        Ok(())
     }
 
     pub(super) async fn sync_pulls(
         &self,
-        ctx: &SyncContext,
-        slug: &RepoSlug,
+        pass: &mut SyncPass<'_>,
         repo: &RepoRecord,
     ) -> ForemandResult<SyncPullsOutcome> {
+        let (ctx, slug) = (pass.ctx, pass.slug);
         let boot_open_only = repo.last_sync_at.is_none()
             && ctx
                 .core
@@ -91,6 +84,7 @@ impl DeltaSyncer {
         for item in items {
             let number = item.number;
             let terminal = matches!(item.state.as_str(), "closed" | "merged");
+            let mut change = None;
             if let Ok(transition) = tracker
                 .apply_pull(slug.as_str(), number, |previous, _| {
                     if previous.is_some_and(|p| p.state.eq_ignore_ascii_case("merged"))
@@ -98,10 +92,14 @@ impl DeltaSyncer {
                     {
                         return Err("stale_delta_for_merged_pr");
                     }
+                    change = pull_change(&item, previous);
                     Ok(delta_pull_update(item, previous))
                 })
                 .await?
             {
+                if let Some(kind) = change {
+                    pass.found.add(kind, 1);
+                }
                 if transition.needs_conflict_check {
                     report.changed_open.insert(number);
                 }
@@ -119,28 +117,31 @@ impl DeltaSyncer {
 
     pub(super) async fn hydrate_open_pulls(
         &self,
-        ctx: &SyncContext,
+        pass: &mut SyncPass<'_>,
         repo: &RepoRecord,
         pulls: &[PullRecord],
-        pulls_not_modified: bool,
+        refresh_files: bool,
     ) -> ForemandResult<()> {
-        let name = repo.repo.as_str();
-        let slug = RepoSlug::parse(name)?.canonical();
+        let (ctx, slug) = (pass.ctx, pass.slug);
+        let name = slug.as_str();
         let core = &ctx.core;
         let cached = core.store.list_pr_files_for_repo(name).await?;
         let tracker = ctx.tracker();
         for pr in pulls {
-            let visual_trigger = if !pulls_not_modified
+            let visual_trigger = if refresh_files
                 || cached
                     .get(&pr.number)
                     .is_none_or(|entry| !entry.head_sha.eq_ignore_ascii_case(&pr.head_sha))
             {
-                let files = self.refresh_pull_files(core, name, pr.number, &pr.head_sha)
-                    .await
-                    .inspect_err(|error| {
-                        warn!(repo = name, pr = pr.number, %error, "failed to refresh PR files during catch-up");
-                    })
-                    .ok()
+                let files = self
+                    .refresh_pull_files(core, name, pr.number, &pr.head_sha)
+                    .await;
+                let files = ctx
+                    .or_recover_later(
+                        name,
+                        format_args!("reading the files of PR #{}", pr.number),
+                        files,
+                    )
                     .flatten();
                 VisualQaTrigger::PullUpdated(files)
             } else {
@@ -149,11 +150,11 @@ impl DeltaSyncer {
             let checks = if pr.head_sha.is_empty() {
                 None
             } else {
-                self.client.fetch_pull_checks(&slug, &pr.head_sha).await?
+                self.client.fetch_pull_checks(slug, &pr.head_sha).await?
             };
-            let reviews = self.client.fetch_pull_reviews(&slug, pr.number).await?;
+            let reviews = self.client.fetch_pull_reviews(slug, pr.number).await?;
             if checks.is_some() || reviews.is_some() {
-                tracker
+                let applied = tracker
                     .apply_pr_checks_and_reviews(
                         repo,
                         pr.number,
@@ -164,6 +165,15 @@ impl DeltaSyncer {
                         },
                     )
                     .await?;
+                if let VerificationResult::Applied {
+                    checks_changed,
+                    reviews_changed,
+                    ..
+                } = applied
+                {
+                    pass.found.add("checks_changed", checks_changed.into());
+                    pass.found.add("reviews_changed", reviews_changed.into());
+                }
             }
             reconcile_pull_visual_qa(ctx, repo, pr.number, &pr.head_sha, visual_trigger).await;
         }
@@ -204,6 +214,28 @@ impl DeltaSyncer {
         }
         Ok(true)
     }
+}
+
+fn pull_change(fetched: &DeltaPull, stored: Option<&PullRecord>) -> Option<&'static str> {
+    let Some(stored) = stored else {
+        return Some("pull_new");
+    };
+    if !stored.state.eq_ignore_ascii_case(&fetched.state) {
+        return Some(match fetched.state.to_ascii_lowercase().as_str() {
+            "merged" => "pull_merged",
+            "closed" => "pull_closed",
+            _ => "pull_reopened",
+        });
+    }
+    if !stored.head_sha.eq_ignore_ascii_case(&fetched.head_sha) {
+        return Some("pull_head_moved");
+    }
+    let auto_merge_changed =
+        stored.auto_merge != fetched.auto_merge && fetched.updated_at >= stored.updated_at;
+    let edited = auto_merge_changed
+        || stored.draft != fetched.draft
+        || !stored.base_sha.eq_ignore_ascii_case(&fetched.base_sha);
+    edited.then_some("pull_edited")
 }
 
 fn delta_pull_update(pr: DeltaPull, previous: Option<&PullRecord>) -> PullUpdate {

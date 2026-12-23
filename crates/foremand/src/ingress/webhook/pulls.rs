@@ -1,7 +1,7 @@
 use foreman_git::{ConflictCandidate, validate_commit_sha, validate_git_ref};
 use foreman_store::{PullRecord, RepoRecord, format_rfc3339_utc};
 use serde_json::{Value, json};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::error::ForemandResult;
 use crate::snapshot_builder::extract_closing_issues;
@@ -406,11 +406,13 @@ async fn refresh_open_pull(
     if let Some(syncer) = &ctx.delta_syncer {
         let files = syncer
             .refresh_pull_files(core, repo, pr_number, head_sha)
-            .await
-            .inspect_err(
-                |error| warn!(repo, pr_number, %error, "failed to refresh PR files after webhook"),
+            .await;
+        let files = ctx
+            .or_recover_later(
+                repo,
+                format_args!("reading the files of PR #{pr_number}"),
+                files,
             )
-            .ok()
             .flatten();
         reconcile_pull_visual_qa(
             ctx,
@@ -460,12 +462,8 @@ async fn verify_merged_pull(
         .as_deref()
         .filter(|sha| targets_default && !is_zero_sha(sha))
     {
-        let _ = ctx
-            .run_conflict_check_for_repo(repo, base)
-            .await
-            .inspect_err(|err| {
-                warn!(repo, pr_number, error = %err, "post-merge ConflictOracle check failed");
-            });
+        let checked = ctx.run_conflict_check_for_repo(repo, base).await;
+        ctx.or_recover_later(repo, "checking conflicts after a merge", checked);
     }
     Ok(json!({"pr_number": pr_number, "merged": true, "verified_lanes": count}))
 }
@@ -482,10 +480,10 @@ async fn observe_merge_commit(
     {
         return Ok(());
     }
-    let _ = core.update_repo_default_sha(repo, merge_sha).await;
-    let _ = core
-        .store
-        .record_main_health_head_commit(repo, merge_sha)
-        .await;
+    let moved = core.update_repo_default_sha(repo, merge_sha).await;
+    ctx.or_recover_later(repo, "moving the default branch to a merge", moved);
+    let store = &core.store;
+    let recorded = store.record_main_health_head_commit(repo, merge_sha).await;
+    ctx.or_recover_later(repo, "recording the main head commit", recorded);
     Ok(())
 }

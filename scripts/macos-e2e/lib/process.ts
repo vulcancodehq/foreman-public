@@ -77,6 +77,16 @@ export async function orInterrupted<T>(work: Promise<T>): Promise<T> {
   }
 }
 
+/** Starts `work` unless commands are already interrupted, and aborts its signal once they are. */
+export async function abortable<T>(
+  work: (interrupted: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const { signal } = interruption;
+  if (signal.aborted) throw new PublicFailure("A request was interrupted");
+
+  return orInterrupted(work(signal));
+}
+
 function exitStatus(error: ExecFileException | null): ExitStatus {
   if (!error) return 0;
   if (typeof error.code === "number") return error.code;

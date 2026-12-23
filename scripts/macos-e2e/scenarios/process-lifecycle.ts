@@ -194,16 +194,17 @@ interface TrackedLane {
   groups: number[];
 }
 
-async function launchTracked(
+async function withTrackedLane(
   host: Host,
-  issue: number,
-  script: "hold" | "exit",
-): Promise<TrackedLane> {
+  { issue, script }: { issue: number; script: "hold" | "exit" },
+  work: (tracked: TrackedLane) => Promise<void>,
+): Promise<void> {
   const lane = await launchLane(host, issue, { account: "primary", script });
-  const marker = await readMarker(lane, "session");
-  const pids = [lane.pid, positiveInteger(marker, "pid")];
-
-  return { lane, pids, groups: await groupsOf(pids) };
+  await withLane(lane, async () => {
+    const marker = await readMarker(lane, "session");
+    const pids = [lane.pid, positiveInteger(marker, "pid")];
+    await work({ lane, pids, groups: await groupsOf(pids) });
+  });
 }
 
 async function killForemand(check: Check): Promise<void> {
@@ -263,10 +264,9 @@ async function checkRecoveredStop(
 }
 
 async function killDaemonAndReattach(host: Host, check: Check): Promise<void> {
-  const held = await launchTracked(host, 22, "hold");
-  await withLane(held.lane, async () => {
-    const ending = await launchTracked(host, 23, "exit");
-    await withLane(ending.lane, async () => {
+  await withTrackedLane(host, { issue: 22, script: "hold" }, async (held) => {
+    const second = { issue: 23, script: "exit" } as const;
+    await withTrackedLane(host, second, async (ending) => {
       await killForemand(check);
       await checkReattached(check, "recovered stop", held);
       await checkReattached(check, "recovered exit", ending);

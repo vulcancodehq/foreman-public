@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import {
+  CommandFailure,
+  PublicFailure,
+} from "../scripts/macos-e2e/lib/failure.ts";
+import { interruptCommands } from "../scripts/macos-e2e/lib/process.ts";
+import {
+  launchLane,
+  stopLane,
+  withLane,
+} from "../scripts/macos-e2e/lib/repository.ts";
+import { FakeForemand } from "./support/fake-foremand.ts";
+
+const HOST = { artifacts: { headSha: "a".repeat(40) } };
+const POLLING_MS = 45_000;
+
+const isPublicFailure = (error: unknown) =>
+  error instanceof PublicFailure && !(error instanceof CommandFailure);
+
+function stockLanes(t: TestContext) {
+  const foremand = new FakeForemand(t);
+  const { execute, clock } = foremand;
+  const options = { execute, clock };
+
+  return {
+    foremand,
+    launch: (issue: number) =>
+      launchLane(HOST, issue, {
+        account: "primary",
+        script: "hold",
+        ...options,
+      }),
+    during: <T>(issue: number, work: () => Promise<T>) =>
+      withLane({ issue }, work, options),
+    stop: (issue: number) => stopLane({ issue }, options),
+  };
+}
+
+test("a lane's issue closes in a later second than it opened, however fast the lane ends", async (t) => {
+  const { foremand, launch, during, stop } = stockLanes(t);
+  const second = Date.parse("2026-01-01T00:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: second });
+  for (const [issue, millisecond] of [
+    [1, 0],
+    [2, 999],
+  ] as const) {
+    t.mock.timers.setTime(second + millisecond);
+    foremand.events.length = 0;
+    await launch(issue);
+    await during(issue, () => stop(issue));
+    const [opened, closed, ...others] = foremand.events;
+    assert.deepEqual([opened?.action, closed?.action], ["opened", "closed"]);
+    assert.deepEqual(others, []);
+    assert.equal(opened?.issue.updated_at, "2026-01-01T00:00:00Z");
+    assert.deepEqual(closed?.issue, {
+      number: issue,
+      state: "closed",
+      updated_at: "2026-01-01T00:00:01Z",
+    });
+  }
+});
+
+test("the stock lanes fit two admission slots because each one closes its issue", async (t) => {
+  const { foremand, launch, during, stop } = stockLanes(t);
+  for (const issue of [11, 12, 21]) {
+    await launch(issue);
+    await during(issue, () => stop(issue));
+  }
+  await launch(22);
+  await during(22, async () => {
+    await launch(23);
+    await during(23, () => {
+      assert.deepEqual([...foremand.running], [22, 23]);
+
+      return stop(23);
+    });
+    await stop(22);
+  });
+  assert.deepEqual([foremand.open, foremand.running.size], [[], 0]);
+});
+
+test("two issues that stay open after their lanes starve a third", async (t) => {
+  const { foremand, launch, stop } = stockLanes(t);
+  for (const issue of [11, 12]) {
+    await launch(issue);
+    await stop(issue);
+  }
+  const before = foremand.clock.now();
+  await assert.rejects(launch(21), isPublicFailure);
+  assert.ok(foremand.clock.now() - before >= POLLING_MS);
+  assert.deepEqual([foremand.open, foremand.running.size], [[11, 12], 0]);
+});
+
+test("a failed lane is stopped and its issue closed, whatever else fails", async (t) => {
+  const failure = new Error("the scenario failed");
+  for (const [refused, open, running] of [
+    [[], [], []],
+    [["stop"], [], [21]],
+    [["closed"], [21], []],
+    [["stop", "closed"], [21], [21]],
+  ] as const) {
+    const { foremand, launch, during } = stockLanes(t);
+    await launch(21);
+    for (const name of refused) foremand.refused.add(name);
+    await assert.rejects(
+      during(21, () => Promise.reject(failure)),
+      (error) => error === failure,
+      refused.join(),
+    );
+    assert.deepEqual(
+      [foremand.open, [...foremand.running]],
+      [open, running],
+      refused.join(),
+    );
+  }
+});
+
+test("an issue whose lane does not launch is closed", async (t) => {
+  const { foremand, launch } = stockLanes(t);
+  foremand.refused.add("launch");
+  await assert.rejects(
+    launch(21),
+    (error) => error instanceof CommandFailure && error.status === 1,
+  );
+  assert.deepEqual([foremand.open, foremand.running.size], [[], 0]);
+});
+
+test("a finished lane fails its scenario if its issue stays open", async (t) => {
+  for (const [behaviour, polls] of [
+    ["refused", false],
+    ["ignored", true],
+  ] as const) {
+    const { foremand, launch, during, stop } = stockLanes(t);
+    await launch(21);
+    foremand[behaviour].add("closed");
+    const before = foremand.clock.now();
+    await assert.rejects(
+      during(21, () => stop(21)),
+      isPublicFailure,
+      behaviour,
+    );
+    const elapsed = foremand.clock.now() - before;
+    assert.ok(polls ? elapsed >= POLLING_MS : elapsed === 0, behaviour);
+    assert.deepEqual(
+      [foremand.open, foremand.running.size],
+      [[21], 0],
+      behaviour,
+    );
+  }
+});
+
+test("an interruption aborts the webhook in flight, and cleanup sends no other", async (t) => {
+  const { launch, during } = stockLanes(t);
+  const signals: AbortSignal[] = [];
+  const inFlight = Promise.withResolvers<null>();
+  t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => {
+    const { signal } = init;
+    assert.ok(signal);
+    signals.push(signal);
+    inFlight.resolve(null);
+    const { promise, reject } = Promise.withResolvers<Response>();
+    signal.addEventListener("abort", () => {
+      reject(new Error("aborted"));
+    });
+
+    return promise;
+  });
+  const launching = assert.rejects(launch(21), isPublicFailure);
+  await inFlight.promise;
+  interruptCommands();
+  await launching;
+  const failure = new Error("the scenario failed");
+  await assert.rejects(
+    during(21, () => Promise.reject(failure)),
+    (error) => error === failure,
+  );
+  assert.deepEqual(
+    signals.map(({ aborted }) => aborted),
+    [true],
+  );
+});

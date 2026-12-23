@@ -23,7 +23,9 @@ pub enum IpcError {
     },
     #[error("refusing to drop privileges to root (uid 0)")]
     RootTargetForbidden,
-    #[error("privilege drop requires root (euid {euid}, target uid {target_uid})")]
+    #[error(
+        "process must run as root or as the target user (euid {euid}, target uid {target_uid})"
+    )]
     NotRoot { euid: u32, target_uid: u32 },
     #[error(
         "privilege drop verification failed: expected {expected_uid}:{expected_gid}, got {actual:?}"

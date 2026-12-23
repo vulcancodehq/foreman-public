@@ -831,19 +831,21 @@ fn doctor_e2e_verifies_all_daemons_peercred_permissions_seatbelt_and_strict_mode
         .unwrap();
 
     let specs: [(&str, &str); 6] = [
-        ("broker.sock", "broker.ping"),
-        ("relay.sock", "relay.ping"),
-        ("reviewer.sock", "reviewer.ping"),
-        ("qa-lane.sock", "qa.ping"),
-        ("qa-founder.sock", "qa.ping"),
-        ("diag.sock", "diag.ping"),
+        ("broker/broker.sock", "broker.ping"),
+        ("relay/relay.sock", "relay.ping"),
+        ("reviewer/reviewer.sock", "reviewer.ping"),
+        ("qa/qa-lane.sock", "qa.ping"),
+        ("qa/qa-founder.sock", "qa.ping"),
+        ("diag/diag.sock", "diag.ping"),
     ];
     let mut servers: Vec<MockUnixRpcServer> = specs
         .iter()
         .map(|&(sock_name, expected_op)| {
             let expected = expected_op.to_owned();
             let mirror_root = run_dir.path().canonicalize().unwrap().join("git");
-            MockUnixRpcServer::start_at(run_dir.path().join(sock_name), move |op, _params| {
+            let socket = run_dir.path().join(sock_name);
+            fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            MockUnixRpcServer::start_at(socket, move |op, _params| {
                 if op != expected {
                     return Err(RpcError::new("unknown_op", format!("unexpected op {op}")));
                 }

@@ -1,10 +1,10 @@
 use foreman_protocol::HarnessKind;
 
 use super::archive::parse_release_tag;
-use super::manifests;
 use super::services::{self, user_service_manifest_path};
 use super::system_helper::SystemHelper;
 use super::{LaneAccounts, TargetRelease, UpgradeOutput, UpgradeRun, UpgradeStep, display_path};
+use super::{legacy_sockets, manifests};
 
 impl UpgradeRun<'_> {
     pub(super) fn inspect(&self, lanes: &LaneAccounts<'_>) -> UpgradeOutput {
@@ -74,10 +74,10 @@ impl UpgradeRun<'_> {
             }
         };
         steps.push(SystemHelper::roles(self.env).inspect(self));
-        manifests::inspect(self, &mut steps);
         if let Some(rundir) = &self.rundir {
             rundir.inspect(self, &mut steps);
         }
+        manifests::inspect(self, &mut steps);
         lanes.report(
             self.releases.as_deref(),
             &self.env.current_version,
@@ -104,10 +104,10 @@ impl UpgradeRun<'_> {
         let dist_root = releases.join(version).join(&dist.top);
         self.preview_binaries(target, needs_install, steps);
         steps.push(SystemHelper::roles(self.env).preview());
-        manifests::preview(self, steps);
         if let Some(rundir) = &self.rundir {
             rundir.preview(self, steps);
         }
+        manifests::preview(self, steps);
         let extract = if needs_install {
             format!("extract to {}", dist_root.display())
         } else {
@@ -144,6 +144,7 @@ impl UpgradeRun<'_> {
         ]);
         self.preview_founder_plugins(&dist_root, *previous, needs_install, steps);
         services::preview(self, needs_install, steps);
+        legacy_sockets::preview(self, steps);
         lanes.report(Some(releases), version, "planned", steps);
         if self.args.skip_doctor {
             steps.push(UpgradeStep::new("doctor", "skipped", "--skip-doctor set"));

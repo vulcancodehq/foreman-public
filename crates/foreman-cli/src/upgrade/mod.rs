@@ -4,6 +4,7 @@ mod distribution;
 mod install;
 mod lane_accounts;
 pub(crate) mod lane_pair;
+mod legacy_sockets;
 mod manifests;
 mod ops;
 mod paths;

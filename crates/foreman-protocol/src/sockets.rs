@@ -8,22 +8,22 @@ use serde::{Deserialize, Serialize};
 pub const RUN_DIR: &str = "/var/run/foreman";
 
 /// Default path for the GitHub token/capability broker daemon socket.
-pub const BROKER_SOCKET: &str = "/var/run/foreman/broker.sock";
+pub const BROKER_SOCKET: &str = "/var/run/foreman/broker/broker.sock";
 
 /// Default path for the GitHub API relay daemon socket.
-pub const RELAY_SOCKET: &str = "/var/run/foreman/relay.sock";
+pub const RELAY_SOCKET: &str = "/var/run/foreman/relay/relay.sock";
 
 /// Default path for the Pair reviewer daemon socket.
-pub const REVIEWER_SOCKET: &str = "/var/run/foreman/reviewer.sock";
+pub const REVIEWER_SOCKET: &str = "/var/run/foreman/reviewer/reviewer.sock";
 
 /// Default path for the lane-facing QA daemon socket.
-pub const QA_LANE_SOCKET: &str = "/var/run/foreman/qa-lane.sock";
+pub const QA_LANE_SOCKET: &str = "/var/run/foreman/qa/qa-lane.sock";
 
 /// Default path for the founder-facing QA daemon socket.
-pub const QA_FOUNDER_SOCKET: &str = "/var/run/foreman/qa-founder.sock";
+pub const QA_FOUNDER_SOCKET: &str = "/var/run/foreman/qa/qa-founder.sock";
 
 /// Default path for the diagnostic daemon socket.
-pub const DIAG_SOCKET: &str = "/var/run/foreman/diag.sock";
+pub const DIAG_SOCKET: &str = "/var/run/foreman/diag/diag.sock";
 
 /// Socket filename for the per-founder `foremand` control socket.
 pub const FOREMAND_SOCKET_FILENAME: &str = "foremand.sock";
@@ -90,6 +90,16 @@ pub enum SocketEndpoint {
 }
 
 impl SocketEndpoint {
+    /// Endpoints served by the isolated sidecars.
+    pub const SIDECARS: [Self; 6] = [
+        Self::Broker,
+        Self::Relay,
+        Self::Reviewer,
+        Self::QaLane,
+        Self::QaFounder,
+        Self::Diag,
+    ];
+
     /// Returns the socket filename (without directory prefix).
     pub const fn filename(self) -> &'static str {
         match self {
@@ -100,6 +110,19 @@ impl SocketEndpoint {
             Self::QaFounder => "qa-founder.sock",
             Self::Diag => "diag.sock",
             Self::Foremand => FOREMAND_SOCKET_FILENAME,
+        }
+    }
+
+    /// Returns the child of [`RUN_DIR`] that holds this sidecar's sockets, or `None` for the
+    /// per-founder `foremand.sock` endpoint.
+    pub const fn socket_subdir(self) -> Option<&'static str> {
+        match self {
+            Self::Broker => Some("broker"),
+            Self::Relay => Some("relay"),
+            Self::Reviewer => Some("reviewer"),
+            Self::QaLane | Self::QaFounder => Some("qa"),
+            Self::Diag => Some("diag"),
+            Self::Foremand => None,
         }
     }
 
@@ -130,9 +153,51 @@ impl SocketEndpoint {
         }
     }
 
-    /// Resolves this endpoint inside an explicit runtime directory (useful for tests
-    /// and per-founder state directories).
+    /// Resolves this endpoint under `run_dir`, inside its per-sidecar subdirectory if it has one.
+    pub fn sidecar_path_in(self, run_dir: &Path) -> PathBuf {
+        match self.socket_subdir() {
+            Some(subdir) => self.path_in(&run_dir.join(subdir)),
+            None => self.path_in(run_dir),
+        }
+    }
+
+    /// Resolves this endpoint directly inside `dir`, without a per-sidecar subdirectory.
     pub fn path_in(self, dir: &Path) -> PathBuf {
         dir.join(self.filename())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_defaults_live_in_the_directory_provisioned_for_their_account() {
+        use SocketEndpoint::{Broker, Diag, Foremand, QaFounder, QaLane, Relay, Reviewer};
+
+        for (endpoint, path) in [
+            (Broker, "/var/run/foreman/broker/broker.sock"),
+            (Relay, "/var/run/foreman/relay/relay.sock"),
+            (Reviewer, "/var/run/foreman/reviewer/reviewer.sock"),
+            (QaLane, "/var/run/foreman/qa/qa-lane.sock"),
+            (QaFounder, "/var/run/foreman/qa/qa-founder.sock"),
+            (Diag, "/var/run/foreman/diag/diag.sock"),
+        ] {
+            assert_eq!(endpoint.default_system_path(), Some(path));
+            assert_eq!(
+                endpoint.sidecar_path_in(Path::new(RUN_DIR)),
+                Path::new(path)
+            );
+            let dirs = SIDECAR_DIRS
+                .iter()
+                .find(|dirs| Some(dirs.user) == endpoint.service_user())
+                .unwrap();
+            assert_eq!(endpoint.socket_subdir(), Some(dirs.socket_dir));
+        }
+        assert_eq!(Foremand.socket_subdir(), None);
+        assert_eq!(
+            Foremand.sidecar_path_in(Path::new("/state/control")),
+            Path::new("/state/control/foremand.sock")
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Core `QadService` orchestration and dual-listener `QadServer` Unix-domain socket daemon.
 //!
-//! Binds BOTH `/var/run/foreman/qa-lane.sock` ([`QaChannel::Lane`]) and
-//! `/var/run/foreman/qa-founder.sock` ([`QaChannel::Founder`]) concurrently in one process,
+//! Binds BOTH `/var/run/foreman/qa/qa-lane.sock` ([`QaChannel::Lane`]) and
+//! `/var/run/foreman/qa/qa-founder.sock` ([`QaChannel::Founder`]) concurrently in one process,
 //! enforcing channel and peer-role separation exclusively via listener identity + kernel UID,
 //! with separate lane/founder connection pools so lane traffic can never starve founder traffic.
 

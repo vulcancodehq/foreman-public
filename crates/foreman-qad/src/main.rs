@@ -8,15 +8,17 @@ use std::time::Duration;
 use clap::Parser;
 use foreman_github::GitHubClient;
 use foreman_ipc::{
-    BoundUnixSocket, DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, DaemonCommonArgs, LaunchdProcessType,
-    LaunchdSession, LaunchdSpec, build_multi_thread_runtime, current_euid, effective_home_dir,
-    init_daemon_tracing, parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist,
-    set_private_umask, shutdown_signal_channel, verify_prebound_socket_path,
+    BoundUnixSocket, DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, DaemonCommonArgs, IpcError,
+    LaunchdProcessType, LaunchdSession, LaunchdSpec, PrebindOutcome, SIDECAR_THROTTLE_SECS,
+    build_multi_thread_runtime, current_euid, effective_home_dir, init_daemon_tracing,
+    parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist, set_private_umask,
+    shutdown_signal_channel,
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, QA_FOUNDER_SOCKET, QA_LANE_SOCKET};
 use foreman_qad::broker::{DEFAULT_BROKER_RPC_TIMEOUT, UnixQaBrokerClient};
 use foreman_qad::config::{
-    QadConfig, USER_CREDENTIALS_REL, load_private_credentials, normalize_socket_path,
+    QadConfig, QadConfigError, USER_CREDENTIALS_REL, load_private_credentials,
+    normalize_socket_path,
 };
 use foreman_qad::diag_client::{
     DEFAULT_DIAG_MAX_TIMEOUT, DEFAULT_DIAG_RPC_GRACE, UnixDiagCaptureExecutor,
@@ -33,6 +35,8 @@ const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
     label: "com.vulcancodehq.foreman.qad",
+    user_name: Some("vulcan-qa"),
+    throttle_interval: Some(SIDECAR_THROTTLE_SECS),
     program_args: &[
         "/usr/local/bin/foreman-qad",
         "--run-as",
@@ -40,19 +44,19 @@ const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
         "--config",
         "/etc/pair/qad.json",
         "--lane-socket",
-        "/var/run/foreman/qa-lane.sock",
+        "/var/run/foreman/qa/qa-lane.sock",
         "--founder-socket",
-        "/var/run/foreman/qa-founder.sock",
+        "/var/run/foreman/qa/qa-founder.sock",
         "--broker-socket",
-        "/var/run/foreman/broker.sock",
+        "/var/run/foreman/broker/broker.sock",
         "--diag-socket",
-        "/var/run/foreman/diag.sock",
+        "/var/run/foreman/diag/diag.sock",
     ],
     process_type: LaunchdProcessType::Standard,
     session: LaunchdSession::Inherit,
     env: &[("PATH", DEFAULT_LAUNCHD_PATH)],
-    stdout_path: "/var/log/foreman/qad.log",
-    stderr_path: "/var/log/foreman/qad.err.log",
+    stdout_path: "/var/log/foreman/qad/qad.log",
+    stderr_path: "/var/log/foreman/qad/qad.err.log",
 };
 
 #[derive(Debug, Parser)]
@@ -109,28 +113,31 @@ fn run_sync(cli: Cli) -> Result<(), Box<dyn Error>> {
         .founder_socket
         .clone()
         .unwrap_or_else(|| PathBuf::from(QA_FOUNDER_SOCKET));
-    if cli.common.run_as.is_some()
-        && current_euid() == 0
-        && normalize_socket_path(&lb_raw)? == normalize_socket_path(&fb_raw)?
-    {
+    if cli.common.run_as.is_some() && current_euid() == 0 && is_same_socket(&lb_raw, &fb_raw)? {
         return Err("--lane-socket and --founder-socket must be distinct".into());
     }
 
-    let pre = prebind_and_drop_privileges(
+    let mut pre = prebind_and_drop_privileges(
         cli.common.run_as.as_deref(),
-        &[lb_raw.clone(), fb_raw.clone()],
+        &[lb_raw, fb_raw],
         mode,
         Path::new(DEFAULT_LOG_DIR),
     )?;
-    let sockets: Result<[BoundUnixSocket; 2], _> = pre.bound.try_into();
-    let prebound = match sockets {
-        Ok([lane, founder]) => Some((lane, founder)),
-        Err(sockets) if sockets.is_empty() => None,
-        Err(_) => return Err("expected two pre-bound QA sockets".into()),
-    };
+    let home = effective_home_dir(None, pre.target_home(), "/var/lib/vulcan-qa");
+    let cfg = QadConfig::load_production(cli.common.config.as_deref(), &home)?;
+    let cfg = with_cli_paths(cfg, cli)?;
+    let (lane, founder) = listeners(&mut pre, &cfg, mode)?;
+    let creds_path = cfg.qa_home.join(USER_CREDENTIALS_REL);
+    let credential_env = load_private_credentials(&creds_path, current_euid())?;
+    let rt = build_multi_thread_runtime()?;
+    rt.block_on(serve(cfg, (lane, founder), credential_env))
+}
 
-    let home = effective_home_dir(None, pre.target_home, "/var/lib/vulcan-qa");
-    let mut cfg = QadConfig::load_production(cli.common.config.as_deref(), &home)?;
+fn is_same_socket(lane: &Path, founder: &Path) -> Result<bool, QadConfigError> {
+    Ok(normalize_socket_path(lane)? == normalize_socket_path(founder)?)
+}
+
+fn with_cli_paths(mut cfg: QadConfig, cli: Cli) -> Result<QadConfig, QadConfigError> {
     for (dst, src) in [
         (&mut cfg.lane_socket_path, cli.lane_socket),
         (&mut cfg.founder_socket_path, cli.founder_socket),
@@ -142,25 +149,19 @@ fn run_sync(cli: Cli) -> Result<(), Box<dyn Error>> {
             *dst = p;
         }
     }
-    let cfg = cfg.validate()?;
+    cfg.validate()
+}
 
-    if let Some((ref lane_bound, ref founder_bound)) = prebound {
-        verify_prebound_socket_path(&cfg.lane_socket_path, lane_bound)?;
-        verify_prebound_socket_path(&cfg.founder_socket_path, founder_bound)?;
+fn listeners(
+    pre: &mut PrebindOutcome,
+    cfg: &QadConfig,
+    mode: u32,
+) -> Result<(BoundUnixSocket, BoundUnixSocket), IpcError> {
+    let (lane, founder) = (&cfg.lane_socket_path, &cfg.founder_socket_path);
+    match (pre.listener(lane, mode)?, pre.listener(founder, mode)?) {
+        (Some(lane), Some(founder)) => Ok((lane, founder)),
+        _ => QadServer::bind_sockets(lane.clone(), founder.clone(), mode),
     }
-
-    let (lane, founder) = match prebound {
-        Some(bound) => bound,
-        None => QadServer::bind_sockets(
-            cfg.lane_socket_path.clone(),
-            cfg.founder_socket_path.clone(),
-            mode,
-        )?,
-    };
-    let creds_path = cfg.qa_home.join(USER_CREDENTIALS_REL);
-    let credential_env = load_private_credentials(&creds_path, current_euid())?;
-    let rt = build_multi_thread_runtime()?;
-    rt.block_on(serve(cfg, (lane, founder), credential_env))
 }
 
 async fn serve(
@@ -266,4 +267,84 @@ fn build_dependencies(
         assessor: QaAssessor::Harness(vis),
         clock: Arc::new(SystemClock),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use nix::unistd::{Gid, Uid, User};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn socket_comparison_uses_normalized_paths() {
+        for (lane, founder, same) in [
+            ("/run/qa/qa.sock", "/run/qa/./qa.sock", true),
+            ("/run/qa/qa-lane.sock", "/run/qa/qa-founder.sock", false),
+        ] {
+            assert_eq!(
+                is_same_socket(Path::new(lane), Path::new(founder)).unwrap(),
+                same,
+                "{lane} {founder}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonroot_startup_binds_the_resolved_socket_pair_in_directories_it_owns() {
+        foreman_protocol::fs::trust_process_temp_dir().unwrap();
+        let Ok(Some(user)) = User::from_uid(Uid::effective()) else {
+            return;
+        };
+        if user.uid.is_root() || user.gid != Gid::effective() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dir = |name: &str, mode| {
+            let path = base.join(name);
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let (owned, flags, shared) = (dir("cfg", 0o755), dir("cli", 0o755), dir("any", 0o777));
+        let start = |configured: [&Path; 2], flags: Option<[&Path; 2]>| {
+            let layer = serde_json::from_value(json!({
+                "lane_socket_path": configured[0], "founder_socket_path": configured[1],
+                "broker_socket_path": base.join("broker.sock"),
+                "diag_socket_path": base.join("diag.sock"), "evidence_repo": "acme/evidence",
+                "app_identities": {"qa_app_id": 1, "reviewer_app_id": 2, "foreman_app_id": 3}
+            }))
+            .unwrap();
+            let mut args = vec!["foreman-qad"];
+            if let Some([lane, founder]) = flags {
+                args.extend(["--lane-socket", lane.to_str().unwrap()]);
+                args.extend(["--founder-socket", founder.to_str().unwrap()]);
+            }
+            let cfg = QadConfig::from_layers(layer, None, &base).unwrap();
+            let cfg = with_cli_paths(cfg, Cli::try_parse_from(args).unwrap())?;
+            let defaults = [base.join("absent/a.sock"), base.join("absent/b.sock")];
+            let mut pre =
+                prebind_and_drop_privileges(Some(&user.name), &defaults, 0o666, &base.join("log"))?;
+            listeners(&mut pre, &cfg, 0o666).map_err(Box::<dyn Error>::from)
+        };
+        let pair = |dir: &Path| [dir.join("lane.sock"), dir.join("founder.sock")];
+        let (owned, flags, shared) = (pair(&owned), pair(&flags), pair(&shared));
+
+        for (flag, expected) in [(None, &owned), (Some(&flags), &flags)] {
+            let (lane, founder) = start(
+                [&owned[0], &owned[1]],
+                flag.map(|pair| [pair[0].as_path(), pair[1].as_path()]),
+            )
+            .unwrap();
+            assert_eq!([lane.path(), founder.path()], [&expected[0], &expected[1]]);
+        }
+        assert!(start([&owned[0], &shared[1]], None).is_err());
+        assert!(!shared[1].exists());
+        assert!(start([&owned[0], &owned[1]], Some([&flags[0], &flags[0]])).is_err());
+        assert!(!flags[0].exists());
+    }
 }

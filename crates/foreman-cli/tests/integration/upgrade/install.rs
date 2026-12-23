@@ -79,7 +79,7 @@ fn writable_install_rolls_back_all_binaries_if_share_swap_fails() {
 #[test]
 fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_and_doctor() {
     let tmp = TempDir::new().unwrap();
-    let env = make_env(&tmp, Platform::MacOs);
+    let env = super::rundir_checks::provisioned_env_without_launchagent(&tmp);
     let prefix = tmp.path().join("prefix");
     let releases = tmp.path().join("releases");
 
@@ -120,6 +120,11 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
         "share/foreman/THIRD_PARTY_NOTICES.md".to_owned(),
         "new notices".to_owned(),
     );
+    ops.rundir = Some(env.rundir_roots.clone());
+    ops.absent_account = None;
+    *ops.status.borrow_mut() = Ok(Some(
+        json!({"lane_socket_path": super::rundir_checks::SOCKET}),
+    ));
     ops.loaded_services = Some(
         [
             "com.vulcancodehq.foreman.brokerd".to_owned(),
@@ -139,7 +144,7 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
         explicit_timeout: Some(Duration::from_millis(12_345)),
     };
     let (out, code) = execute_upgrade(rpc, args, &env, &ops).unwrap();
-    assert_eq!(code, EXIT_OK);
+    assert_eq!(code, EXIT_OK, "{:#?}", out.steps);
     assert_eq!(out.status, "upgraded");
     assert!(!out.dry_run);
     assert_eq!(out.target_version.as_deref(), Some("0.266.12"));
@@ -217,9 +222,10 @@ fn full_writable_upgrade_installs_all_8_binaries_share_plugins_macos_services_an
             .iter()
             .any(|s| s.step == "service-qad" && s.status == "skipped")
     );
+    let gui = format!("gui/{}", env.uid);
     let expected_calls: Vec<_> = [
         (true, "system", "brokerd", &env.system_launchd_dir),
-        (false, "gui/501", "foremand", &agent_dir),
+        (false, &gui, "foremand", &agent_dir),
     ]
     .into_iter()
     .flat_map(|(sudo, domain, name, dir)| {

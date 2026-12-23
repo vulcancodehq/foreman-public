@@ -71,8 +71,8 @@ Foreman v2 runs natively as a compiled Rust workspace (`crates/`). See the [comm
 
 The core protocol, storage, credential boundary, Git, GitHub, runtime, contract, `foremand` control plane, and thin synchronous `foreman-cli` are implemented on `main`:
 
-- **`foreman-brokerd`** (`foreman-broker` UID, `/var/run/foreman/broker.sock`): holds GitHub App private keys, reviewer credentials, and an ephemeral per-boot 256-bit symmetric HMAC capability secret in `mlock`-hardened, zeroize-on-drop memory. Authenticates every Unix domain socket caller through kernel peer credentials (`LOCAL_PEERCRED` / `getpeereid` on macOS, `SO_PEERCRED` on Linux), enforces a fail-closed role-to-operation authorization matrix, and mints or revokes per-lane HMAC-SHA256 capability tokens (`FOREMAN_LANE_CAP`).
-- **`foreman-relayd`** (`foreman-relay` UID, `/var/run/foreman/relay.sock`) authenticates peers through kernel credentials. For `relay.graphql` from `foreman-lane` or `foreman-routed`, it verifies the `FOREMAN_LANE_CAP` signature, audience, repository, account, expiry, and revocation status. It obtains a transient installation token from `foreman-brokerd`, forwards the allowlisted GraphQL operation, and scrubs the response. Lane peers and the founder can call `relay.ping`.
+- **`foreman-brokerd`** (`foreman-broker` UID, `/var/run/foreman/broker/broker.sock`): holds GitHub App private keys, reviewer credentials, and an ephemeral per-boot 256-bit symmetric HMAC capability secret in `mlock`-hardened, zeroize-on-drop memory. Authenticates every Unix domain socket caller through kernel peer credentials (`LOCAL_PEERCRED` / `getpeereid` on macOS, `SO_PEERCRED` on Linux), enforces a fail-closed role-to-operation authorization matrix, and mints or revokes per-lane HMAC-SHA256 capability tokens (`FOREMAN_LANE_CAP`).
+- **`foreman-relayd`** (`foreman-relay` UID, `/var/run/foreman/relay/relay.sock`) authenticates peers through kernel credentials. For `relay.graphql` from `foreman-lane` or `foreman-routed`, it verifies the `FOREMAN_LANE_CAP` signature, audience, repository, account, expiry, and revocation status. It obtains a transient installation token from `foreman-brokerd`, forwards the allowlisted GraphQL operation, and scrubs the response. Lane peers and the founder can call `relay.ping`.
 - **Core Rust libraries and synchronous CLI:** `foreman-contract` (Contract v2 linter and slot planner), `foreman-store` (SQLite WAL state store and lane state transitions), `foreman-github` (HTTP/2 client and conditional `ETag` cache), `foreman-git` (bare Git mirrors, immutable read-only base trees, APFS `clonefile(2)` / `clonefileat(2)` CoW on macOS and `FICLONE` / descriptor-pinned copy fallback on Linux, O(1) `rename`-and-reap workspace garbage collection into a disjoint same-filesystem trash directory, and the parallel `git merge-tree --write-tree` conflict oracle with zero worktree checkout and zero index mutation), `foreman-runtime` (native kernel process exit supervision via `kqueue(2)` `EVFILT_PROC` on macOS and `pidfd_open(2)` + `waitid` on Linux), and `foreman-cli` (`--version`, offline `lint`/`plan`, and synchronous Unix-socket RPC subcommands `ping`, `register`, `bootstrap`, `status`, `plan <repo>`, `launch`, `park-armed`, `resume`, `stop`, `verify`, `reconcile`, `notify`, and `events`).
 - **`foremand` control plane:** persistent per-founder daemon wiring the crates above into one LaunchAgent:
   - **Founder-only Unix socket RPC:** binds `$XDG_STATE_HOME/foreman/control/foremand.sock` (default `~/.local/state/foreman/control/foremand.sock`, mode `0600` in a `0700` `control/` directory), accepts connections exclusively from the founder UID via kernel peer credentials, and owns `control/state.db`, bare mirrors (`<mirrors_root>/mirrors/<owner>/<repo>.git`), base trees (`<bases_root>/bases/<owner>/<repo>/<sha>`), CoW workspaces, O(1) reaping, and process supervision.
@@ -91,7 +91,7 @@ The core protocol, storage, credential boundary, Git, GitHub, runtime, contract,
     - `foremand` wakes a `parked_armed` lane into `resuming` (emitting `lane_resumed`) only on a local merge conflict (`mergeable_local = 'conflicting'`, reason `conflict`), a failed check (`check_run` / `check_suite` failure conclusion, reason `check_failed`), or requested review changes (`pull_request_review` `changes_requested`, reason `review_changes_requested`).
     - When a PR merges, `foremand` transitions matching lanes to `merged`, revokes any remaining capability, and reclaims workspaces in O(1) via `rename`-and-reap. Before the watch baseline exists, live `verify` can publish terminal PR events for the lanes it transitions.
 
-Additional frozen system endpoints under `/var/run/foreman/` isolate reviewer, QA, and diagnostic helpers (`reviewer.sock`, `qa-lane.sock`, `qa-founder.sock`, `diag.sock`).
+Additional frozen system endpoints under `/var/run/foreman/` isolate reviewer, QA, and diagnostic helpers (`reviewer/reviewer.sock`, `qa/qa-lane.sock`, `qa/qa-founder.sock`, `diag/diag.sock`). On macOS, `launchd` starts each sidecar directly as its service account through `UserName`, never as root. Each account owns its socket directory `/var/run/foreman/<service>/` and its private log directory `/var/log/foreman/<service>/`. [Daemon topology](isolation.md#foreman-v2-daemon-topology-and-port-isolation) lists both.
 
 ```mermaid
 flowchart LR
@@ -99,9 +99,9 @@ flowchart LR
     GitHub <-->|"Conditional ETag 304 delta catch-up"| Foremand
     CLI["foreman v2 CLI (synchronous offline + daemon RPC)"] <-->|"LOCAL_PEERCRED + framed JSON-RPC"| Foremand
     Foremand <--> Store["SQLite WAL + bare mirrors + APFS CoW + O(1) reaper"]
-    Foremand -->|"Mint / revoke FOREMAN_LANE_CAP"| Broker["foreman-brokerd (/var/run/foreman/broker.sock, mlock/zeroize)"]
+    Foremand -->|"Mint / revoke FOREMAN_LANE_CAP"| Broker["foreman-brokerd (/var/run/foreman/broker/broker.sock, mlock/zeroize)"]
     Foremand -->|"kqueue / pidfd + parked_armed lifecycle"| Lane["Implementer Lane (foreman-lane / foreman-routed)"]
-    Lane -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP"| Relay["foreman-relayd (/var/run/foreman/relay.sock)"]
+    Lane -->|"LOCAL_PEERCRED + FOREMAN_LANE_CAP"| Relay["foreman-relayd (/var/run/foreman/relay/relay.sock)"]
     Relay <-->|"Transient installation tokens"| Broker
     Relay <-->|"Allowlisted GraphQL"| GitHub
 ```

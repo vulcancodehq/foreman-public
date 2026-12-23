@@ -351,7 +351,7 @@ pub(super) fn probe_sidecars(
         };
         probe_sidecar_socket(
             spec,
-            &opts.run_dir.join(endpoint.filename()),
+            &endpoint.sidecar_path_in(&opts.run_dir),
             euid,
             opts.timeout,
         )

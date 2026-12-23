@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.vulcancodehq.foreman.brokerd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/foreman-brokerd</string>
+        <string>--run-as</string>
+        <string>foreman-broker</string>
+        <string>--socket</string>
+        <string>/var/run/foreman/broker.sock</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/foreman/brokerd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/foreman/brokerd.err.log</string>
+</dict>
+</plist>

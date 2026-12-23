@@ -2,11 +2,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use foreman_ipc::privilege::rundir::{
-    Accounts, DirOwner, PRIVATE_RUN_DIR, RundirLayout, RundirRequest, RundirRoots, direct_child,
-    is_reserved_child,
+    Accounts, DirOwner, FlatSocketRequest, PRIVATE_RUN_DIR, RundirLayout, RundirRequest,
+    RundirRoots, direct_child, is_reserved_child,
 };
 use foreman_ipc::{IpcError, TrustedFilePolicy, read_trusted_bytes};
-use foreman_protocol::RUN_DIR;
+use foreman_protocol::{RUN_DIR, SidecarDirs};
 use plist::{Dictionary, Value as Plist};
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,7 +16,7 @@ use super::install::{
     open_trusted_asset, stage_asset,
 };
 use super::paths::is_safe_env_base_dir;
-use super::services::{ServiceTarget, foremand_launchagent};
+use super::services::{ServiceTarget, foremand_launchagent, sidecar_launchd_manifests};
 use super::system_helper::{HELPER_MODE, SystemHelper};
 use super::{UpgradeRun, UpgradeStep};
 
@@ -28,6 +28,16 @@ const PLIST_MODE: u32 = 0o644;
 
 pub(crate) fn plist_path(system_launchd_dir: &Path) -> PathBuf {
     system_launchd_dir.join(format!("{LABEL}.plist"))
+}
+
+pub(crate) fn read_system_plist(path: &Path, owner: DirOwner) -> Result<Option<Plist>, String> {
+    let Some(file) = open_trusted_asset(path, owner.uid)? else {
+        return Ok(None);
+    };
+    check_system_file(path, &file, owner, PLIST_MODE)?;
+    Plist::from_reader(file)
+        .map(Some)
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 #[derive(Deserialize)]
@@ -238,6 +248,7 @@ enum BootJob {
 
 pub(crate) struct Rundir {
     lane: Lane,
+    has_sidecars: bool,
     founder: DirOwner,
     roots: RundirRoots,
     helper: PathBuf,
@@ -254,6 +265,8 @@ impl Rundir {
     ) -> Self {
         Self {
             lane: Lane::from_socket(socket),
+            has_sidecars: sidecar_launchd_manifests(system_launchd_dir)
+                .any(|(_, _, manifest)| manifest.is_file()),
             founder,
             roots,
             helper: helper.to_owned(),
@@ -261,8 +274,12 @@ impl Rundir {
         }
     }
 
-    pub(crate) fn is_managed(&self) -> bool {
+    pub(crate) fn manages_lane(&self) -> bool {
         matches!(self.lane, Lane::Child(_))
+    }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.manages_lane() || (self.has_sidecars && matches!(self.lane, Lane::Unmanaged))
     }
 
     fn request(&self) -> Result<RundirRequest, String> {
@@ -273,6 +290,7 @@ impl Rundir {
             Lane::Reserved(child) => Err(format!(
                 "lane_socket_path uses {RUN_DIR}/{child}, a name reserved for a sidecar. First move it to another child such as {RUN_DIR}/lane"
             )),
+            Lane::Unmanaged if self.has_sidecars => RundirRequest::without_lane(self.founder),
             Lane::Unmanaged => Err(format!(
                 "lane_socket_path is not in a provisioned child of {RUN_DIR}"
             )),
@@ -304,7 +322,7 @@ impl Rundir {
             BootJob::Untrusted(err) => Some(err),
         };
         let lane = match &self.lane {
-            Lane::Unknown(_) if job.is_none() => None,
+            Lane::Unknown(_) if !self.has_sidecars && job.is_none() => None,
             Lane::Child(_) | Lane::Unmanaged => None,
             Lane::Reserved(_) | Lane::Unknown(_) => self.request().err(),
         };
@@ -317,12 +335,10 @@ impl Rundir {
 
     fn boot_job(&self, owner: DirOwner) -> BootJob {
         let inspect = || -> Result<BootJob, String> {
-            let Some(file) = open_trusted_asset(&self.manifest, owner.uid)? else {
+            let Some(plist) = read_system_plist(&self.manifest, owner)? else {
                 return Ok(BootJob::Absent);
             };
-            check_system_file(&self.manifest, &file, owner, PLIST_MODE)?;
             let path = self.manifest.display();
-            let plist = Plist::from_reader(&file).map_err(|err| format!("{path}: {err}"))?;
             let args = program_arguments(&plist).map_err(|err| format!("{path}: {err}"))?;
             if plist == boot_plist(&args) {
                 let helper_args = args[1..].iter().map(OsString::from);
@@ -371,8 +387,8 @@ impl Rundir {
 
     fn compare_plist(&self, expected: &Plist, owner: DirOwner) -> Result<(), String> {
         let path = self.manifest.display();
-        let file = open_system_file(&self.manifest, owner, PLIST_MODE)?;
-        let actual = Plist::from_reader(file).map_err(|err| format!("{path}: {err}"))?;
+        let actual = read_system_plist(&self.manifest, owner)?
+            .ok_or_else(|| format!("{path} is missing"))?;
         if &actual != expected {
             return Err(format!("{path} differs from the expected boot plist"));
         }
@@ -419,7 +435,7 @@ impl Rundir {
         assets: &SharedAssets,
         stage: &Path,
         steps: &mut Vec<UpgradeStep>,
-    ) {
+    ) -> Result<(), String> {
         let result = if self.is_managed() {
             let helper = SystemHelper::rundir(run.env).apply(run, assets, stage);
             let current = helper.status == "ok";
@@ -439,8 +455,12 @@ impl Rundir {
         match result {
             Ok(Some(detail)) => steps.push(UpgradeStep::new(STEP, "ok", detail)),
             Ok(None) => {}
-            Err(err) => steps.push(UpgradeStep::new(STEP, "failed", err)),
+            Err(err) => {
+                steps.push(UpgradeStep::new(STEP, "failed", err.clone()));
+                return Err(err);
+            }
         }
+        self.request().map(drop)
     }
 
     fn can_retire(&self, run: &UpgradeRun<'_>) -> bool {
@@ -516,19 +536,32 @@ impl Rundir {
             self.compare_plist(&expected, owner)?;
         }
         if repair_dirs {
-            let helper = self
-                .helper
-                .to_str()
-                .ok_or("the rundir helper requires a UTF-8 path")?;
-            let args = args.each_ref().map(OsStr::new);
-            run.ops
-                .run_service_command(true, helper, &args, run.rpc.json)?;
+            self.run_helper(run, &args)?;
             let differences = self.directory_differences(accounts);
             if !differences.is_empty() {
                 return Err(differences.join(". "));
             }
         }
         Ok("provisioned")
+    }
+
+    fn run_helper(&self, run: &UpgradeRun<'_>, args: &[String]) -> Result<(), String> {
+        self.check_helper(run.ops.system_asset_owner())?;
+        let helper = self
+            .helper
+            .to_str()
+            .ok_or("the rundir helper requires a UTF-8 path")?;
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        run.ops
+            .run_service_command(true, helper, &args, run.rpc.json)
+    }
+
+    pub(super) fn remove_flat_sockets(
+        &self,
+        run: &UpgradeRun<'_>,
+        sidecars: Vec<SidecarDirs>,
+    ) -> Result<(), String> {
+        self.run_helper(run, &FlatSocketRequest::new(sidecars).to_args())
     }
 
     fn location(&self) -> String {

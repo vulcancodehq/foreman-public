@@ -141,7 +141,10 @@ fn upgrade_starts_an_unloaded_foremand_only_when_unreachable() {
         (Platform::Linux, true, false),
     ] {
         let tmp = TempDir::new().unwrap();
-        let env = make_env(&tmp, platform);
+        let env = match platform {
+            Platform::MacOs => super::rundir_checks::provisioned_env(&tmp),
+            Platform::Linux => make_env(&tmp, platform),
+        };
         let manifest = user_service_manifest_path(platform, env.home.as_deref()).unwrap();
         let (sidecar, program, command) = match platform {
             Platform::MacOs => (
@@ -163,7 +166,9 @@ fn upgrade_starts_an_unloaded_foremand_only_when_unreachable() {
             ),
         };
         write_file(&sidecar, "", 0o644);
-        write_file(&manifest, "", 0o644);
+        if platform == Platform::Linux {
+            write_file(&manifest, "", 0o644);
+        }
         let target = detect_target_from(&env.host_os, &env.host_arch).unwrap();
         let version = if same_version {
             &env.current_version
@@ -172,6 +177,7 @@ fn upgrade_starts_an_unloaded_foremand_only_when_unreachable() {
         };
         let mut ops = FakeOps::new_happy(version, target);
         ops.loaded_services = Some(HashSet::new());
+        ops.rundir = Some(env.rundir_roots.clone());
         let releases = tmp.path().join("releases");
         write_release(&lane_pair::release_root(&releases, version), "current");
         if !running {
@@ -472,14 +478,7 @@ fn link_skills_doctor_and_plugin_plan_error_paths_propagate_exit_codes() {
 #[test]
 fn post_restart_doctor_retries_transient_daemon_socket_failures_only_when_services_restarted() {
     let tmp = TempDir::new().unwrap();
-    let env = make_env(&tmp, Platform::MacOs);
-    let foremand_plist = env
-        .home
-        .as_ref()
-        .unwrap()
-        .join("Library/LaunchAgents/com.vulcancodehq.foreman.foremand.plist");
-    fs::create_dir_all(foremand_plist.parent().unwrap()).unwrap();
-    fs::write(&foremand_plist, "<plist/>").unwrap();
+    let env = super::rundir_checks::provisioned_env(&tmp);
     let brokerd_plist = env
         .system_launchd_dir
         .join("com.vulcancodehq.foreman.brokerd.plist");
@@ -551,7 +550,8 @@ fn post_restart_doctor_retries_transient_daemon_socket_failures_only_when_servic
         stderr: String::new(),
     };
 
-    let ops = FakeOps::new_happy("0.267.1", "aarch64-apple-darwin");
+    let mut ops = FakeOps::new_happy("0.267.1", "aarch64-apple-darwin");
+    ops.rundir = Some(env.rundir_roots.clone());
     *ops.status.borrow_mut() = Ok(Some(json!({})));
     ops.doctor_outs.borrow_mut().extend(
         std::iter::repeat_n(transient_foremand_fail.clone(), 2)
@@ -578,6 +578,7 @@ fn post_restart_doctor_retries_transient_daemon_socket_failures_only_when_servic
         .enumerate()
     {
         let mut ops_no_retry = FakeOps::new_happy("0.267.1", "aarch64-apple-darwin");
+        ops_no_retry.rundir = Some(env.rundir_roots.clone());
         *ops_no_retry.status.borrow_mut() = Ok(Some(json!({})));
         ops_no_retry.doctor_out = doctor_out;
         let mut args_no_retry = default_args();
@@ -609,7 +610,8 @@ fn post_restart_doctor_retries_transient_daemon_socket_failures_only_when_servic
         1
     );
 
-    let ops4 = FakeOps::new_happy("0.267.1", "aarch64-apple-darwin");
+    let mut ops4 = FakeOps::new_happy("0.267.1", "aarch64-apple-darwin");
+    ops4.rundir = Some(env.rundir_roots.clone());
     *ops4.status.borrow_mut() = Ok(Some(json!({})));
     ops4.doctor_outs
         .borrow_mut()

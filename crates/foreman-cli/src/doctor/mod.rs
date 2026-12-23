@@ -282,6 +282,13 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
 
     checks.push(probe_run_dir(&opts.run_dir, euid));
     checks.extend(rundir_check);
+    #[cfg(target_os = "macos")]
+    checks.push(launchd::probe_sidecar_launchd(
+        &opts.host_paths.launchd_system_dir,
+        opts.host_paths.launchd_owner(),
+        &RundirRoots::system().log_dir,
+        &SystemAccounts,
+    ));
     let sidecars: Vec<_> = sidecars::probe_sidecars(opts, euid).collect();
     let leftovers = roles::probe_leftover_role_keys(
         &opts.host_paths.pair_system_config_path,

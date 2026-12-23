@@ -34,8 +34,8 @@ pub use config::{
 pub use config::{HttpUrlError, parse_http_url, read_trusted_json_zeroized};
 pub use daemon::{
     DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, LaunchdProcessType, LaunchdSession, LaunchdSpec,
-    PrebindOutcome, effective_home_dir, parse_octal_mode, prebind_and_drop_privileges,
-    render_launchd_plist, set_private_umask, verify_prebound_socket_path, xml_escape,
+    PrebindOutcome, SIDECAR_THROTTLE_SECS, effective_home_dir, parse_octal_mode,
+    prebind_and_drop_privileges, render_launchd_plist, set_private_umask, xml_escape,
 };
 #[cfg(feature = "async-server")]
 pub use daemon::{

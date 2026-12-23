@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use foreman_ipc::cli::CliError;
-use foreman_protocol::{EXIT_FINDINGS, EXIT_OK};
+use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, SIDECAR_DIRS, SidecarDirs};
 use serde_json::Value;
 
 use super::ops::{CmdOutput, first_non_empty};
@@ -18,6 +18,7 @@ const LAUNCHD_UNLOAD_POLLS: u32 = 60;
 const LAUNCHD_ROLLBACK_UNLOAD_POLLS: u32 = 4;
 const LAUNCHD_UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FOREMAND_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.foremand";
+const BROKERD_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.brokerd";
 pub(super) const FOREMAND_STEP: &str = "service-foremand";
 
 pub(crate) const SYSTEM_LAUNCHDAEMONS_DIR: &str = "/Library/LaunchDaemons";
@@ -52,6 +53,11 @@ impl ServiceTarget {
             use_sudo: true,
             program: "launchctl",
         }
+    }
+
+    pub(super) fn sidecar(&self) -> Option<SidecarDirs> {
+        let name = self.step_name.strip_prefix("service-")?;
+        SIDECAR_DIRS.into_iter().find(|dirs| dirs.log_dir == name)
     }
 
     pub(super) fn launchd_target(&self) -> Result<&str, String> {
@@ -180,7 +186,19 @@ impl ServiceTarget {
 #[derive(Default)]
 pub(super) struct ManifestChanges {
     pub(super) foremand: bool,
+    pub(super) current_sidecars: BTreeSet<String>,
+    pub(super) blocked_sidecars: BTreeMap<String, String>,
     pub(super) sidecars: BTreeMap<String, SidecarRefresh>,
+}
+
+impl ManifestChanges {
+    pub(super) fn kept_previous_broker(&self) -> bool {
+        self.blocked_sidecars.contains_key(BROKERD_LAUNCHD_LABEL)
+            || matches!(
+                self.sidecars.get(BROKERD_LAUNCHD_LABEL),
+                Some(SidecarRefresh::Failed)
+            )
+    }
 }
 
 pub(super) enum SidecarRefresh {
@@ -388,7 +406,7 @@ pub(super) fn preview(run: &UpgradeRun<'_>, reinstall: bool, steps: &mut Vec<Upg
                     svc.label
                 ),
                 (false, false) => format!(
-                    "start {} if unloaded and unreachable, or restart a loaded service if unreachable or its manifest changes",
+                    "start {} if unloaded and unreachable, or restart a loaded service if it is unreachable, it does not report the installed version or a launchd manifest changes",
                     svc.label
                 ),
             };
@@ -433,6 +451,14 @@ pub(super) fn restart(
                 &svc.step_name,
                 "skipped",
                 format!("not installed: {}", svc.manifest_path.display()),
+            ));
+            continue;
+        }
+        if let Some(reason) = changed.blocked_sidecars.get(&svc.label) {
+            steps.push(UpgradeStep::new(
+                &svc.step_name,
+                "failed",
+                format!("left {} as it is because {reason}", svc.label),
             ));
             continue;
         }

@@ -1,4 +1,7 @@
+mod root_launched;
+
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -43,9 +46,15 @@ impl Template {
     }
 }
 
+struct SidecarUpdate<'a> {
+    service: &'a ServiceTarget,
+    previous: Vec<Dictionary>,
+}
+
 #[derive(Default)]
 pub(super) struct ManifestUpdate<'a> {
-    sidecars: Vec<(&'a ServiceTarget, Option<Dictionary>)>,
+    sidecars: Vec<SidecarUpdate<'a>>,
+    pub(super) blocked_sidecars: BTreeMap<String, String>,
     agent: Option<(&'a ServiceTarget, NamedTempFile)>,
 }
 
@@ -72,9 +81,16 @@ pub(super) fn prepare<'a>(
             None => Ok(None),
         };
         if svc.use_sudo {
-            update
-                .sidecars
-                .push((svc, previous.ok().flatten().map(|t| t.value)));
+            update.sidecars.push(SidecarUpdate {
+                service: svc,
+                previous: previous
+                    .ok()
+                    .flatten()
+                    .map(|template| template.value)
+                    .into_iter()
+                    .chain(root_launched::template(svc, &run.prefix)?)
+                    .collect(),
+            });
         } else {
             update.agent =
                 prepare_agent(run, assets, stage, svc, previous)?.map(|file| (svc, file));
@@ -91,8 +107,10 @@ pub(super) fn apply(
     steps: &mut Vec<UpgradeStep>,
 ) -> Result<ManifestChanges, String> {
     let mut changes = ManifestChanges::default();
-    for (service, previous) in saved.sidecars {
-        let result = refresh_sidecar(run, assets, stage, service, previous.as_ref());
+    for sidecar in &saved.sidecars {
+        let service = sidecar.service;
+        let blocked = saved.blocked_sidecars.get(&service.label);
+        let result = refresh_sidecar(run, assets, stage, sidecar, blocked);
         let (step, refresh) = match result {
             Ok(result) => result,
             Err(error) => (
@@ -103,8 +121,12 @@ pub(super) fn apply(
         if let Some(refresh) = refresh {
             changes.sidecars.insert(service.label.clone(), refresh);
         }
+        if step.status == "ok" && blocked.is_none() {
+            changes.current_sidecars.insert(service.label.clone());
+        }
         steps.push(step);
     }
+    changes.blocked_sidecars = saved.blocked_sidecars;
     if let Some((service, staged)) = saved.agent {
         changes.foremand = replace_installed(
             staged.path(),
@@ -113,6 +135,11 @@ pub(super) fn apply(
             foreman_ipc::current_euid(),
         )?;
     }
+    changes.foremand |= !changes.kept_previous_broker()
+        && changes
+            .sidecars
+            .values()
+            .any(|refresh| !matches!(refresh, SidecarRefresh::Failed));
     Ok(changes)
 }
 
@@ -144,17 +171,13 @@ enum PlistDecision {
     Differs,
 }
 
-fn decide(
-    installed: &[u8],
-    previous: Option<&Dictionary>,
-    latest: Option<&Dictionary>,
-) -> PlistDecision {
+fn decide(installed: &[u8], previous: &[Dictionary], latest: Option<&Dictionary>) -> PlistDecision {
     let Some(latest) = latest else {
         return PlistDecision::Missing;
     };
     match parse_plist(installed) {
         Ok(value) if &value == latest => PlistDecision::Current,
-        Ok(value) if Some(&value) == previous => PlistDecision::Replace,
+        Ok(value) if previous.contains(&value) => PlistDecision::Replace,
         _ => PlistDecision::Differs,
     }
 }
@@ -163,9 +186,10 @@ fn refresh_sidecar(
     run: &UpgradeRun<'_>,
     assets: &SharedAssets,
     stage: &Path,
-    svc: &ServiceTarget,
-    previous: Option<&Dictionary>,
+    sidecar: &SidecarUpdate<'_>,
+    blocked: Option<&String>,
 ) -> Result<(UpgradeStep, Option<SidecarRefresh>), String> {
+    let svc = sidecar.service;
     let next = Template::read(assets, &svc.label, &run.prefix)?;
     let installed = if next.is_some() {
         installed_bytes(svc)?
@@ -173,7 +197,11 @@ fn refresh_sidecar(
         Vec::new()
     };
     let name = step_name(svc);
-    match decide(&installed, previous, next.as_ref().map(|t| &t.value)) {
+    match decide(
+        &installed,
+        &sidecar.previous,
+        next.as_ref().map(|t| &t.value),
+    ) {
         PlistDecision::Missing => Ok((
             UpgradeStep::new(name, "skipped", "the release has no template"),
             None,
@@ -191,6 +219,11 @@ fn refresh_sidecar(
             None,
         )),
         PlistDecision::Replace => {
+            if let Some(reason) = blocked {
+                return Err(format!(
+                    "Kept the previous plist and left the service alone because {reason}. Correct this and run `foreman upgrade` again."
+                ));
+            }
             let next = next.ok_or("missing release template")?;
             let refresh = replace_sidecar(run, stage, svc, &installed, &next.render(&run.prefix)?)?;
             let action = match refresh {
@@ -292,10 +325,22 @@ fn inspect_sidecar(prefix: &Path, svc: &ServiceTarget) -> UpgradeStep {
         let assets = SharedAssets::open(prefix)?;
         let template = Template::read(&assets, &svc.label, prefix)?
             .ok_or_else(|| format!("no installed release template at {}", path.display()))?;
-        Ok(decide(&installed_bytes(svc)?, None, Some(&template.value)))
+        let previous = Vec::from_iter(root_launched::template(svc, prefix)?);
+        Ok(decide(
+            &installed_bytes(svc)?,
+            &previous,
+            Some(&template.value),
+        ))
     };
     let (status, detail) = match comparison() {
         Ok(PlistDecision::Current) => ("current", svc.manifest_path.display().to_string()),
+        Ok(PlistDecision::Replace) => (
+            "differs",
+            format!(
+                "{} still starts the sidecar as root. Run `foreman upgrade` to replace it.",
+                svc.manifest_path.display()
+            ),
+        ),
         Ok(_) => ("differs", manual_update(prefix, svc)),
         Err(error) => ("unknown", error),
     };

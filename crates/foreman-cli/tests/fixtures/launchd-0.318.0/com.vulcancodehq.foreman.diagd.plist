@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.vulcancodehq.foreman.diagd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/foreman-diagd</string>
+        <string>--run-as</string>
+        <string>foreman-diagnostic</string>
+        <string>--socket</string>
+        <string>/var/run/foreman/diag.sock</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>SessionCreate</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/foreman/diagd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/foreman/diagd.err.log</string>
+</dict>
+</plist>

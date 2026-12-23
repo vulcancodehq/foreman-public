@@ -375,6 +375,49 @@ fn rundir_check_flags_unneeded_legacy_boot_jobs_and_reserved_lane_directories() 
 }
 
 #[test]
+fn rundir_check_covers_installed_sidecars_without_a_managed_lane_directory() {
+    let tmp = rundir_tmp();
+    let base = tmp.path().canonicalize().unwrap();
+    let owner = current_owner();
+    let sidecar = base.join("com.vulcancodehq.foreman.brokerd.plist");
+    fs::write(&sidecar, "<plist/>").unwrap();
+    let discovered = |socket| {
+        Rundir::new(
+            socket,
+            DirOwner {
+                uid: owner.uid.max(1),
+                ..owner
+            },
+            RundirRoots {
+                run_dir: base.join("run"),
+                log_dir: base.join("log"),
+                owner,
+            },
+            &base.join("rundir-helper"),
+            &base,
+        )
+    };
+    let accounts = FakeAccounts(|_| Ok(Some(current_owner())));
+    let unknown = discovered(Err("unreadable configuration".to_owned()));
+    let report = probe_rundir(&unknown, owner, &accounts);
+    assert_eq!(report.status, CheckStatus::Warn);
+    assert!(report.detail.contains("unreadable configuration"));
+
+    let rundir = discovered(Ok(Some("/var/run/foreman/foremand-lane.sock".into())));
+    let report = probe_rundir(&rundir, owner, &accounts);
+    assert_eq!(report.status, CheckStatus::Warn);
+    for missing in ["rundir-helper", "run", "log"] {
+        assert!(report.detail.contains(base.join(missing).to_str().unwrap()));
+    }
+
+    let passing = |name| check("control_plane", name, CheckStatus::Pass, "", None);
+    let mut foremand = passing("foremand_socket");
+    let mut lane = passing("foremand_lane_socket");
+    report_rundir_findings(&mut foremand, &mut lane, &rundir, owner);
+    assert_eq!(lane.status, CheckStatus::Pass);
+}
+
+#[test]
 fn github_sync_reports_configuration_and_tolerates_older_daemons() {
     for (status, expected) in [
         (
@@ -938,7 +981,7 @@ fn funnel_probe_warns_and_suggests_the_reported_bind_target() {
 fn sidecar_probe_enforces_service_peer_uid_and_warns_on_root_owned_socket() {
     use std::os::unix::net::UnixListener;
 
-    let sys = Path::new("/var/run/foreman/broker.sock");
+    let sys = Path::new("/var/run/foreman/broker/broker.sock");
     let spec = Sidecar {
         name: "sidecar_broker",
         endpoint: SocketEndpoint::Broker,

@@ -60,6 +60,8 @@ pub fn render_launchagent_plist_with_config(
     }
     Ok(render_launchd_plist(&LaunchdSpec {
         label: "com.vulcancodehq.foreman.foremand",
+        user_name: None,
+        throttle_interval: None,
         program_args: &program_args,
         process_type: LaunchdProcessType::Interactive,
         session: LaunchdSession::Inherit,

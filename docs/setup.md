@@ -108,12 +108,14 @@ Execute the printed host plugin install commands to register Pair for each host 
 
 ### Provision `/var/run/foreman`, launchd daemons, `foremand`, and Tailscale Funnel
 
-1. **Create the root-owned runtime socket directory:**
+1. **Create the service OS accounts and sidecar configs** ([step 12](#12-lane-identity) and [step 14](#14-diagnostic-identity)) — specifically `brokerd.json`, `relayd.json`, `/etc/pair/reviewerd.json`, `/etc/pair/qad.json` (if using Visual QA), and `/etc/foreman/diagd.json` — **before** bootstrapping the LaunchDaemons below.
+2. **Create the [runtime and log directories](#runtime-and-log-directories).** The sidecars run without root and cannot create them. Install the root-owned helper from the share assets (`<prefix>` is `/usr/local` or `/opt/homebrew`) and run it from the founder account. Add `--lane-dir /var/run/foreman/lane` before `--uid` if `lane_socket_path` uses that directory:
    ```sh
-   sudo install -d -o root -g wheel -m 0755 /var/run/foreman
-   sudo install -d -o root -g wheel -m 0755 /var/log/foreman
+   sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/foreman
+   sudo install -o root -g wheel -m 0755 <prefix>/share/foreman/libexec/foreman-rundir-helper /usr/local/libexec/foreman/rundir-helper
+   sudo /usr/local/libexec/foreman/rundir-helper --run-dir /var/run/foreman --log-dir /var/log/foreman --uid "$(id -u)" --gid "$(id -g)"
    ```
-2. **Create service OS accounts and sidecar configs** ([step 12](#12-lane-identity) and [step 14](#14-diagnostic-identity)) — specifically `brokerd.json`, `relayd.json`, `/etc/pair/reviewerd.json`, `/etc/pair/qad.json` (if using Visual QA), and `/etc/foreman/diagd.json` — **before** bootstrapping the LaunchDaemons below, then install the five isolated security LaunchDaemons from `share/foreman/launchd/` into `/Library/LaunchDaemons/`:
+3. **Install the sidecar LaunchDaemons.** Install the five isolated security LaunchDaemons from `share/foreman/launchd/` into `/Library/LaunchDaemons/`:
    - `/Library/LaunchDaemons/com.vulcancodehq.foreman.brokerd.plist`
    - `/Library/LaunchDaemons/com.vulcancodehq.foreman.relayd.plist`
    - `/Library/LaunchDaemons/com.vulcancodehq.foreman.reviewerd.plist`
@@ -128,9 +130,9 @@ Execute the printed host plugin install commands to register Pair for each host 
    done
    ```
 
-   Upgrades refresh unedited sidecar plists automatically and report manual update commands for locally edited plists.
+   Each plist sets `UserName` to the sidecar's service account and `ThrottleInterval` to `2` seconds. It keeps the sidecar's sockets in `/var/run/foreman/<service>/` and its logs in `/var/log/foreman/<service>/`. Upgrades refresh unedited sidecar plists automatically and report manual update commands for locally edited plists.
 
-3. **Render and load the founder `foremand` LaunchAgent.** Use absolute paths because launchd does not expand `~`. `foremand` only binds the webhook listener if it receives a secret at startup. Set `webhook.secret` in the private file `$HOME/.config/foreman/foremand.yml` before running the commands below. Alternatively, supply `FOREMAN_WEBHOOK_SECRET` in the LaunchAgent's environment and omit `--config` if you have no config file.
+4. **Render and load the founder `foremand` LaunchAgent.** Use absolute paths because launchd does not expand `~`. `foremand` only binds the webhook listener if it receives a secret at startup. Set `webhook.secret` in the private file `$HOME/.config/foreman/foremand.yml` before running the commands below. Alternatively, supply `FOREMAN_WEBHOOK_SECRET` in the LaunchAgent's environment and omit `--config` if you have no config file.
 
    The rendered plist sets only `PATH`. Keep it free of secrets. Configure the [control-plane GitHub App](#4-create-and-install-the-github-app-identity) in the broker and start the broker before loading the LaunchAgent. Leave `FOREMAN_GITHUB_TOKEN` unset to use the App. If the broker is unreachable at startup or has no control-plane App and there is no override, `foremand` still accepts signed webhooks with a configured secret. GitHub sync and tracker writes stay disabled and `foreman doctor` fails `github_sync`. Reload the LaunchAgent once the broker is ready.
 
@@ -141,16 +143,19 @@ Execute the printed host plugin install commands to register Pair for each host 
    launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.vulcancodehq.foreman.foremand.plist"
    ```
 
-4. **Expose the loopback webhook listener via Tailscale Funnel.** If you added the secret after startup, re-render the plist, unload the existing LaunchAgent with `launchctl bootout "gui/$(id -u)/com.vulcancodehq.foreman.foremand"` and repeat the `launchctl bootstrap` command above. Tailscale strips the mount path before forwarding, so include `/foreman/webhooks` in the proxy target too. Once the App exists, [configure the Foreman App webhook](#configure-the-foreman-app-webhook).
+5. **Expose the loopback webhook listener via Tailscale Funnel.** If you added the secret after startup, re-render the plist, unload the existing LaunchAgent with `launchctl bootout "gui/$(id -u)/com.vulcancodehq.foreman.foremand"` and repeat the `launchctl bootstrap` command above. Tailscale strips the mount path before forwarding, so include `/foreman/webhooks` in the proxy target too. Once the App exists, [configure the Foreman App webhook](#configure-the-foreman-app-webhook).
    ```sh
    tailscale funnel --bg --set-path /foreman/webhooks http://127.0.0.1:7432/foreman/webhooks
    ```
-5. **Verify the complete stack:**
+6. **Install the boot job.** macOS clears `/var/run` on reboot. Run `foreman upgrade` once `foremand` is loaded. Its `rundir` step installs the LaunchDaemon that recreates the directories at boot.
+7. **Verify the complete stack:**
    ```sh
    foreman doctor --strict
    ```
 
 ### Upgrading and rolling back
+
+On macOS with release 0.318.0 or earlier, follow [Moving the sidecars out of root](#moving-the-sidecars-out-of-root) instead of running a plain `foreman upgrade`.
 
 Upgrade an already-installed host in one command:
 
@@ -164,11 +169,32 @@ Run plain `foreman upgrade` to repair an installation already on the target vers
 
 For a Homebrew formula installation, `foreman upgrade` uses the share assets and skills from the Cellar directory linked by `<prefix>/share/foreman`. The link must point directly to a trusted directory inside the installation prefix.
 
-When the macOS `lane_socket_path` is `/var/run/foreman/lane/foremand-lane.sock` or uses another direct child of `/var/run/foreman`, run the upgrade as the founder account. The `rundir-helper` step installs the root-owned `/usr/local/libexec/foreman/rundir-helper`. The `rundir` step runs it through `sudo` to provision the [runtime and log directories](#runtime-and-log-directories) and installs `/Library/LaunchDaemons/com.vulcancodehq.foreman.rundir.plist`. The one-shot LaunchDaemon runs the same helper at boot so `foremand` can start after macOS clears `/var/run`. An existing plist that runs `<prefix>/bin/foreman` as root is replaced automatically, or removed if the lane socket has moved elsewhere.
+On macOS, run the upgrade as the founder account if a sidecar LaunchDaemon is installed or `lane_socket_path` uses a direct child of `/var/run/foreman`, such as `/var/run/foreman/lane/foremand-lane.sock`. The `rundir-helper` step installs the root-owned `/usr/local/libexec/foreman/rundir-helper`. The `rundir` step runs it through `sudo` to provision the [runtime and log directories](#runtime-and-log-directories) and installs `/Library/LaunchDaemons/com.vulcancodehq.foreman.rundir.plist`. The one-shot LaunchDaemon runs the same helper at boot so `foremand` and the sidecars can start after macOS clears `/var/run`. An existing plist that runs `<prefix>/bin/foreman` as root is replaced automatically, or removed if the lane socket has moved elsewhere.
 
 The upgrade starts `foremand` if it is installed, unloaded and unreachable on macOS or Linux. It refreshes `foremand` status after a start or restart, checks each lane account's Pair plugins and `gh` wrapper, records the results in `lane-pair.json` and runs doctor last. Plugins use a verified copy under `/Users/Shared/vulcancode/releases/<version>/`. Keep that tree and `--releases-dir` owned by you or root and writable only by their owners. A failed lane update reports a `fix:` and exits `2` after checking the other accounts. See [`foreman upgrade`](commands.md#foreman-upgrade).
 
 `foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version. Foreman prompts for `sudo` when it needs root access to install into `--prefix`, install or replace the root helpers or sidecar plists, provision the boot rundir, or operate system services. Use `--skip-services` to skip plist refresh, boot rundir provisioning, and service starts or restarts, or `--skip-doctor` to skip the post-upgrade `foreman doctor --json` check. Pin a release with `--release <VERSION>` or override `--repo <OWNER/NAME>`, `--prefix <PATH>`, and `--releases-dir <PATH>` as needed.
+
+#### Moving the sidecars out of root
+
+Releases up to 0.318.0 start the sidecars as root, with sockets directly in `/var/run/foreman` and logs directly in `/var/log/foreman`. Move such a host in two steps, one straight after the other:
+
+1. Run `foreman upgrade --skip-services`. The installed binary installs the new release and leaves the running sidecars and their plists alone. It ends with `doctor` findings about the sidecars, which the next step resolves.
+2. Run `foreman upgrade`. The new binary creates the per-sidecar directories and the boot job first. It then replaces each unedited plist with one that runs as the service account, reloads it, reloads `foremand` so that it uses the new sockets, and removes the unused old ones. If this step stops partway, run it again.
+
+Do not start with a plain `foreman upgrade`. A binary up to 0.318.0 replaces and reloads the plists before the directories exist. If that has happened, run `foreman upgrade` again. If a sidecar still stays down, restart it with `sudo launchctl kickstart -k system/com.vulcancodehq.foreman.<service>`.
+
+Between the two steps the sidecars keep serving on the old sockets, but the new `foreman` and `pair` commands already look for the new ones.
+
+- The second step recognizes the exact 0.318.0 plists. A plist with local edits or from an older release reports `differs`. Once `rundir` succeeds, run the commands that its step prints.
+- Update any config that still names an old socket path, such as `broker_socket_path` in `foremand.yml`. The bundled plists override the paths in the sidecars' own configs.
+- Verify with `foreman doctor --strict`. `sidecar_launchd` warns about a plist that still runs as root or logs outside the private directory.
+
+The old logs stay readable to lane accounts until you remove them:
+
+```sh
+sudo rm -f -- /var/log/foreman/{brokerd,relayd,reviewerd,qad,diagd}{,.err}.log
+```
 
 #### Runtime and log directories
 
@@ -178,10 +204,12 @@ The upgrade starts `foremand` if it is installed, unloaded and unreachable on ma
 | ------------------------------------------------------- | --------------- | ------ | --------------------------------------------------- |
 | `/var/run/foreman`, `/var/log/foreman`                  | `root:wheel`    | `0755` | Everyone can traverse                               |
 | `/var/run/foreman/<lane-child>`                         | founder         | `0755` | Holds the `foremand` lane socket                    |
-| `/var/run/foreman/{broker,relay,reviewer,qa,diag}`      | sidecar account | `0755` | Reserved for that sidecar's sockets                 |
+| `/var/run/foreman/{broker,relay,reviewer,qa,diag}`      | sidecar account | `0755` | Holds that sidecar's sockets                        |
 | `/var/log/foreman/{brokerd,relayd,reviewerd,qad,diagd}` | sidecar account | `0700` | Sidecar, plus read-only access for the founder only |
 
-The sidecar accounts are `foreman-broker`, `foreman-relay`, `foreman-reviewer`, `vulcan-qa` and `foreman-diagnostic`, each with its primary group. The helper skips an account that does not exist, and the next upgrade or boot provisions it once it does. Sidecars still bind their sockets directly in `/var/run/foreman` and log directly to `/var/log/foreman`.
+The sidecar accounts are `foreman-broker`, `foreman-relay`, `foreman-reviewer`, `vulcan-qa` and `foreman-diagnostic`, each with its primary group. The helper skips an account that does not exist, and the next upgrade or boot provisions it once it does. It creates the lane directory only when `lane_socket_path` uses one.
+
+To run a sidecar by hand, start it as its account, for example `sudo -u foreman-broker /usr/local/bin/foreman-brokerd --run-as foreman-broker`. Started as root, it refuses these directories because the account owns them.
 
 The founder reads the private log directories through an inherited macOS ACL, without `sudo`. New log files are readable but not executable. The lane accounts share the `staff` group with the sidecars, so the directories grant the group nothing. Inspect the ACL with `ls -lde /var/log/foreman/brokerd`.
 
@@ -449,10 +477,10 @@ Create standard non-administrator macOS accounts with private mode-`0700` homes 
 
 - `foreman-lane` (`/Users/foreman-lane`): primary-route implementer lanes.
 - `foreman-routed` (`/Users/foreman-routed`, optional): provider-route implementer lanes.
-- `foreman-broker` (`/Users/foreman-broker`): runs `foreman-brokerd` (`/var/run/foreman/broker.sock`).
-- `foreman-relay` (`/Users/foreman-relay`): runs `foreman-relayd` (`/var/run/foreman/relay.sock`).
-- `foreman-reviewer` (`/Users/foreman-reviewer`): runs `foreman-reviewerd` (`/var/run/foreman/reviewer.sock`).
-- `vulcan-qa` (`/Users/vulcan-qa`, optional): runs `foreman-qad` (`/var/run/foreman/qa-lane.sock` and `qa-founder.sock`).
+- `foreman-broker` (`/Users/foreman-broker`): runs `foreman-brokerd` (`/var/run/foreman/broker/broker.sock`).
+- `foreman-relay` (`/Users/foreman-relay`): runs `foreman-relayd` (`/var/run/foreman/relay/relay.sock`).
+- `foreman-reviewer` (`/Users/foreman-reviewer`): runs `foreman-reviewerd` (`/var/run/foreman/reviewer/reviewer.sock`).
+- `vulcan-qa` (`/Users/vulcan-qa`, optional): runs `foreman-qad` (`qa-lane.sock` and `qa-founder.sock` in `/var/run/foreman/qa`).
 
 Give only the founder account a non-interactive privilege-drop rule for launching and signaling lane process groups (substitute the founder short name):
 
@@ -497,7 +525,7 @@ For each lane user, `foreman doctor`'s `lane_root_access` check verifies that th
 
 A lane temporary directory is a direct child of its account root with a nine-byte name. The canonical `TMPDIR` uses the length of the canonical `workspaces_root`, plus the account directory length, plus 11 bytes for two separators and the name. The documented shared root gives 50 bytes for `primary` and 49 for `routed`. macOS permits a total Unix socket path of 103 bytes, including any extra separators and names below `TMPDIR`.
 
-In Foreman v2, broker, relay, reviewer, QA, and diagnostic calls travel directly over `/var/run/foreman/*.sock` authenticated by kernel peer credentials (`LOCAL_PEERCRED` / `SO_PEERCRED`) and short-lived HMAC capability tokens (`FOREMAN_LANE_CAP`, forwarded via `sudo --preserve-env` rather than `ps`-visible argv), requiring **zero per-call `sudo` rules** between lanes and sidecars.
+In Foreman v2, broker, relay, reviewer, QA, and diagnostic calls travel directly over the sockets under `/var/run/foreman`, authenticated by kernel peer credentials (`LOCAL_PEERCRED` / `SO_PEERCRED`) and short-lived HMAC capability tokens (`FOREMAN_LANE_CAP`, forwarded via `sudo --preserve-env` rather than `ps`-visible argv), requiring **zero per-call `sudo` rules** between lanes and sidecars.
 
 Install the required skills in each implementer account (`foreman-lane`, `foreman-routed`) using `install.mjs`, run [`foreman upgrade`](#upgrading-and-rolling-back) to install their Pair plugins, and log `foreman-lane` into Codex, Antigravity (`env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=1 agy login --no-browser`, keeping file-backed OAuth tokens inside `<lane-home>/.gemini/antigravity-cli` without macOS Keychain popups), or store its Claude setup-token (`claude setup-token`) as `CLAUDE_CODE_OAUTH_TOKEN` in the mode-`0600` JSON file `/Users/foreman-lane/.config/foreman-lanes/model-env.json`. At each launch and resume, `foremand` checks that file as the lane user. When the lane starts, it reads the file again as itself and adds only the credentials its own model needs, so the values never pass through `foremand`. A file that is a symlink, has another owner or has a mode other than `0600` refuses the launch. A missing file leaves the account's stored logins in use. Each lane works in an isolated APFS CoW workspace cloned by `foremand` from read-only base trees — never sharing the founder checkout's `.git/` or `.worktrees/`.
 
@@ -518,7 +546,7 @@ Both commands must fail with permission denied.
 
 ##### Credential broker
 
-`foreman-brokerd` runs continuously as `foreman-broker` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.brokerd.plist`, listening on `/var/run/foreman/broker.sock`. Configure it at `/Users/foreman-broker/.config/foreman-broker/brokerd.json` (owned by `foreman-broker`, mode `0600`, private mode-`0700` parent directories; all referenced PEM and credential files must also be mode `0600`):
+`foreman-brokerd` runs continuously as `foreman-broker` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.brokerd.plist`, listening on `/var/run/foreman/broker/broker.sock`. Configure it at `/Users/foreman-broker/.config/foreman-broker/brokerd.json` (owned by `foreman-broker`, mode `0600`, private mode-`0700` parent directories; all referenced PEM and credential files must also be mode `0600`):
 
 - Required peer usernames: `founder_user`, `lane_user`, `relay_user`, `reviewer_user` (plus optional `routed_user`, `qa_user`, `diagnostic_user`, `broker_user`).
 - `repositories`: explicit `owner/repo` allowlist for minted tokens.
@@ -539,7 +567,7 @@ Verify `broker.sock` reachability and peer credentials with `foreman doctor --st
 
 ##### Lane credential relay
 
-`foreman-relayd` runs continuously as `foreman-relay` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.relayd.plist`, listening on `/var/run/foreman/relay.sock`. Configure it at `/Users/foreman-relay/.config/foreman-relay/relayd.json` (owned by `foreman-relay`, mode `0600` or `0400`), setting `lane_user` (plus optional `routed_user`, `founder_user`, `broker_user`, `socket_path`, `broker_socket_path`, `protected_branches`, `verify_revocation_with_broker`, and `gh_bin`). Set `gh_bin` to an absolute path for a custom GitHub CLI installation. The default lookup checks `/opt/homebrew/bin/gh`, `/usr/local/bin/gh`, `/usr/bin/gh`, and the service's `PATH`.
+`foreman-relayd` runs continuously as `foreman-relay` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.relayd.plist`, listening on `/var/run/foreman/relay/relay.sock`. Configure it at `/Users/foreman-relay/.config/foreman-relay/relayd.json` (owned by `foreman-relay`, mode `0600` or `0400`), setting `lane_user` (plus optional `routed_user`, `founder_user`, `broker_user`, `socket_path`, `broker_socket_path`, `protected_branches`, `verify_revocation_with_broker`, and `gh_bin`). Set `gh_bin` to an absolute path for a custom GitHub CLI installation. The default lookup checks `/opt/homebrew/bin/gh`, `/usr/local/bin/gh`, `/usr/bin/gh`, and the service's `PATH`.
 
 `foreman-relayd` accepts `relay.graphql` and `relay.gh` from `foreman-lane` and `foreman-routed`. For each request it verifies the `FOREMAN_LANE_CAP` signature, account, expiry, and revocation status, and scopes the operation to the signed repository. It obtains a transient installation token from `broker.sock` and scrubs credentials from the response. Both lane accounts and the configured founder can call `relay.ping`.
 
@@ -549,7 +577,7 @@ Run `foreman upgrade` to provision `~/.local/bin/gh` for each installed lane acc
 
 ##### Reviewer isolation
 
-`foreman-reviewerd` runs as `foreman-reviewer` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.reviewerd.plist` and listens on `/var/run/foreman/reviewer.sock`. Its mandatory, root-owned `/etc/pair/reviewerd.json` (mode `0644`) sets peer users, sockets, state, `performance_app_id`, and `review_mode` with `split_min_lines`. The optional reviewer-owned `/Users/foreman-reviewer/.config/pair/config.json` can override concurrency, round limits, and backend timeout. See [review mode](../packages/pair/hosts/claude/README.md#review-mode).
+`foreman-reviewerd` runs as `foreman-reviewer` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.reviewerd.plist` and listens on `/var/run/foreman/reviewer/reviewer.sock`. Its mandatory, root-owned `/etc/pair/reviewerd.json` (mode `0644`) sets peer users, sockets, state, `performance_app_id`, and `review_mode` with `split_min_lines`. The optional reviewer-owned `/Users/foreman-reviewer/.config/pair/config.json` can override concurrency, round limits, and backend timeout. See [review mode](../packages/pair/hosts/claude/README.md#review-mode).
 
 The [roles file](#roles-file) supplies the primary model and effort. The model determines the backend. A missing, untrusted or invalid file or an unset or invalid `reviewer` entry refuses new reviews and discussions with a `roles_file` error naming the path. Admitted jobs keep their selected reviewer through any session waits.
 
@@ -573,8 +601,8 @@ Configure repository branch rulesets so `Pair review` is pinned to the Reviewer 
 
 Optional visual QA isolation runs `foreman-qad` as `vulcan-qa` via `/Library/LaunchDaemons/com.vulcancodehq.foreman.qad.plist`, exposing two distinct Unix sockets:
 
-- `/var/run/foreman/qa-lane.sock` serves `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status` for lane and founder peers.
-- `/var/run/foreman/qa-founder.sock` serves the same four operations plus `qa.assess` and `qa.cancel` for the founder peer only.
+- `/var/run/foreman/qa/qa-lane.sock` serves `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status` for lane and founder peers.
+- `/var/run/foreman/qa/qa-founder.sock` serves the same four operations plus `qa.assess` and `qa.cancel` for the founder peer only.
 
 Configure `foreman-qad` through these layers and its private credential file.
 
@@ -636,7 +664,7 @@ Flags:
 Checks performed:
 
 1. **Control plane (`control_plane`):** verifies `<state>/control` (`0700`, fail-closed logical ancestors), `foremand.sock` (`0600`, founder UID `LOCAL_PEERCRED`/`SO_PEERCRED`), `ping`/`status`, and `foremand-lane.sock` when present. The `github_sync` check fails if `foremand` has no GitHub sync client. See [step 4](#4-create-and-install-the-github-app-identity).
-2. **Security sidecar daemons (`sidecars`):** audits `--run-dir` ownership/mode and probes all 5 security daemons across their 6 sockets (`broker.sock`, `relay.sock`, `reviewer.sock`, `qa-lane.sock`, `qa-founder.sock`, `diag.sock`).
+2. **Security sidecar daemons (`sidecars`):** audits `--run-dir` ownership/mode and probes all 5 security daemons across their 6 sockets (`broker/broker.sock`, `relay/relay.sock`, `reviewer/reviewer.sock`, `qa/qa-lane.sock`, `qa/qa-founder.sock`, `diag/diag.sock`). On macOS, `sidecar_launchd` checks that each installed sidecar plist runs as its service account and logs to its private directory.
 3. **Host VM pressure & resource governor (`pressure`):** zero-subprocess VM pressure sampling cross-checked against `foremand` governor caps and route exhaustions.
 4. The **Tailscale Funnel webhook check (`webhooks`)** reads `foremand` webhook stats and checks `tailscale funnel status --json` for a public `/foreman/webhooks` handler that proxies to `http://<bind>/foreman/webhooks`. To repair the default route, run `tailscale funnel --bg --set-path /foreman/webhooks http://127.0.0.1:7432/foreman/webhooks`.
 5. **APFS CoW base trees & mirrors (`filesystem`):** checks `mirrors_dir` and `bases_dir` permissions and `statfs(2)` filesystem type (`apfs` on macOS). The `lane_root_access` check verifies each existing lane user’s path access in-process and runs one `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l` readiness probe per account. See [shared roots](#shared-roots).
@@ -719,7 +747,7 @@ See [foreman alert](commands.md#foreman-alert) for all options and `--list`.
 
 Create a standard non-administrator macOS account `foreman-diagnostic` with private mode-`0700` home `/Users/foreman-diagnostic`, no GitHub/Git credentials, empty keychain, and no SSH keys.
 
-In Foreman v2, isolated PR-check execution, diagnostic runs, and Visual QA replay run inside the persistent `foreman-diagd` LaunchDaemon (`/Library/LaunchDaemons/com.vulcancodehq.foreman.diagd.plist`), listening on `/var/run/foreman/diag.sock` and configured by root-owned `/etc/foreman/diagd.json` (mode `0644`):
+In Foreman v2, isolated PR-check execution, diagnostic runs, and Visual QA replay run inside the persistent `foreman-diagd` LaunchDaemon (`/Library/LaunchDaemons/com.vulcancodehq.foreman.diagd.plist`), listening on `/var/run/foreman/diag/diag.sock` and configured by root-owned `/etc/foreman/diagd.json` (mode `0644`):
 
 - `foreman-diagd` allows connections exclusively from the founder UID and `vulcan-qa` UID via kernel peer credentials.
 - It executes commands in credential-free temporary clones pinned to the exact requested 40-character commit SHA.

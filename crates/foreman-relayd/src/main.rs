@@ -5,9 +5,9 @@ use std::sync::Arc;
 use clap::Parser;
 use foreman_ipc::{
     DEFAULT_LOG_DIR, DaemonCommonArgs, LaunchdProcessType, LaunchdSession, LaunchdSpec,
-    build_multi_thread_runtime, effective_home_dir, init_daemon_tracing, parse_octal_mode,
-    prebind_and_drop_privileges, render_launchd_plist, set_private_umask, shutdown_signal_channel,
-    verify_prebound_socket_path,
+    SIDECAR_THROTTLE_SECS, build_multi_thread_runtime, effective_home_dir, init_daemon_tracing,
+    parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist, set_private_umask,
+    shutdown_signal_channel,
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, RELAY_SOCKET};
 use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient};
@@ -16,20 +16,22 @@ use foreman_relayd::server::{RelayServer, RelayService};
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
     label: "com.vulcancodehq.foreman.relayd",
+    user_name: Some("foreman-relay"),
+    throttle_interval: Some(SIDECAR_THROTTLE_SECS),
     program_args: &[
         "/usr/local/bin/foreman-relayd",
         "--run-as",
         "foreman-relay",
         "--socket",
-        "/var/run/foreman/relay.sock",
+        "/var/run/foreman/relay/relay.sock",
         "--broker-socket",
-        "/var/run/foreman/broker.sock",
+        "/var/run/foreman/broker/broker.sock",
     ],
     process_type: LaunchdProcessType::Standard,
     session: LaunchdSession::Inherit,
     env: &[],
-    stdout_path: "/var/log/foreman/relayd.log",
-    stderr_path: "/var/log/foreman/relayd.err.log",
+    stdout_path: "/var/log/foreman/relayd/relayd.log",
+    stderr_path: "/var/log/foreman/relayd/relayd.err.log",
 };
 
 #[derive(Debug, Parser)]
@@ -85,9 +87,8 @@ fn run_sync(cli: Cli) -> Result<(), String> {
         Path::new(DEFAULT_LOG_DIR),
     )
     .map_err(|e| e.to_string())?;
-    let prebound = pre.bound.pop();
 
-    let effective_home = effective_home_dir(None, pre.target_home, "/var/lib/foreman-relay");
+    let effective_home = effective_home_dir(None, pre.target_home(), "/var/lib/foreman-relay");
     let config_path = cli
         .common
         .config
@@ -98,9 +99,9 @@ fn run_sync(cli: Cli) -> Result<(), String> {
     config.apply_cli_overrides(cli.socket, cli.broker_socket);
     let broker_uid = config.resolve_broker_uid().map_err(|e| e.to_string())?;
 
-    if let Some(ref bound) = prebound {
-        verify_prebound_socket_path(&config.socket_path, bound).map_err(|e| e.to_string())?;
-    }
+    let listener = pre
+        .listener(&config.socket_path, mode)
+        .map_err(|e| e.to_string())?;
 
     let rt = build_multi_thread_runtime()
         .map_err(|e| format!("failed to initialize Tokio runtime: {e}"))?;
@@ -121,7 +122,7 @@ fn run_sync(cli: Cli) -> Result<(), String> {
             format!("failed to sync initial capability secret from foreman-brokerd: {e}")
         })?;
 
-        let server = match prebound {
+        let server = match listener {
             Some(bound) => RelayServer::from_bound_os(bound, service)
                 .map_err(|e| format!("failed to adopt pre-bound relay socket: {e}"))?,
             None => {

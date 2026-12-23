@@ -1,8 +1,14 @@
 mod xml;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use foreman_ipc::{TrustedFilePolicy, read_trusted_bytes};
+use foreman_ipc::privilege::rundir::{Accounts, DirOwner, PRIVATE_LOG_DIR};
+use foreman_ipc::{DEFAULT_LOG_DIR, TrustedFilePolicy, open_trusted_dir_chain, read_trusted_bytes};
+use foreman_protocol::{SIDECAR_DIRS, SidecarDirs};
+use nix::errno::Errno;
+use nix::fcntl::AtFlags;
+use nix::sys::stat::fstatat;
+use plist::Value as Plist;
 
 use super::{CheckStatus, DoctorCheck, DoctorHostPaths, check};
 use crate::posix::quote_posix_arg;
@@ -114,6 +120,143 @@ fn launchd_plist_finding(path: &Path, job: Job) -> Option<(String, String)> {
             format!("Verify ownership and permissions on {}.", path.display()),
         )),
     }
+}
+
+pub(super) fn probe_sidecar_launchd(
+    system_launchd_dir: &Path,
+    owner: DirOwner,
+    log_root: &Path,
+    accounts: &dyn Accounts,
+) -> DoctorCheck {
+    let mut installed = 0;
+    let mut findings = Vec::new();
+    for (name, _, path) in sidecar_launchd_manifests(system_launchd_dir) {
+        let dirs = SIDECAR_DIRS.iter().find(|dirs| dirs.log_dir == name);
+        match (rundir::read_system_plist(&path, owner), dirs) {
+            (Ok(None), _) => continue,
+            (Ok(Some(plist)), Some(dirs)) => findings.extend(
+                sidecar_job_findings(&plist, dirs, log_root, accounts)
+                    .into_iter()
+                    .map(|finding| format!("{} {finding}", path.display())),
+            ),
+            (Ok(Some(_)), None) => {
+                findings.push(format!("{} has no known service account", path.display()));
+            }
+            (Err(err), _) => findings.push(err),
+        }
+        installed += 1;
+    }
+    findings.dedup();
+    let (status, detail, remediation) = match installed {
+        _ if !findings.is_empty() => (
+            CheckStatus::Warn,
+            findings.join(". "),
+            Some(format!(
+                "To move sidecars to their service accounts, {}. If a plist has local edits, run the commands that `foreman upgrade --check` prints in its `plist-<service>` step. Replace a log path that is a link or not a regular file.",
+                rundir::REPAIR
+            )),
+        ),
+        0 => (
+            CheckStatus::Skip,
+            "no sidecar LaunchDaemon is installed".to_owned(),
+            None,
+        ),
+        1 => (
+            CheckStatus::Pass,
+            "1 installed sidecar LaunchDaemon runs as its service account with private logs"
+                .to_owned(),
+            None,
+        ),
+        _ => (
+            CheckStatus::Pass,
+            format!(
+                "{installed} installed sidecar LaunchDaemons run as their service accounts with private logs"
+            ),
+            None,
+        ),
+    };
+    check("sidecars", "sidecar_launchd", status, detail, remediation)
+}
+
+fn sidecar_job_findings(
+    plist: &Plist,
+    dirs: &SidecarDirs,
+    log_root: &Path,
+    accounts: &dyn Accounts,
+) -> Vec<String> {
+    let text = |key| plist.as_dictionary()?.get(key)?.as_string();
+    let mut findings = Vec::new();
+    match text("UserName") {
+        Some(user) if user == dirs.user => {}
+        Some(user) => findings.push(format!("sets UserName to {user}, expected {}", dirs.user)),
+        None => findings.push(format!("has no UserName, expected {}", dirs.user)),
+    }
+    let account = match accounts.service(dirs.user) {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            findings.push(format!("needs the missing account {}", dirs.user));
+            return findings;
+        }
+        Err(err) => {
+            findings.push(format!("cannot resolve its account: {err}"));
+            return findings;
+        }
+    };
+    let private = log_root.join(dirs.log_dir);
+    for key in ["StandardOutPath", "StandardErrorPath"] {
+        let result = match text(key).map(|log| (log, private_log_name(log, dirs))) {
+            None => Err("is not set".to_owned()),
+            Some((log, None)) => Err(format!(
+                "is {log}, outside the private {DEFAULT_LOG_DIR}/{}",
+                dirs.log_dir
+            )),
+            Some((_, Some(name))) => check_private_log(&private, name, account.uid),
+        };
+        findings.extend(result.err().map(|err| format!("{key} {err}")));
+    }
+    findings
+}
+
+fn private_log_name<'a>(log: &'a str, dirs: &SidecarDirs) -> Option<&'a Path> {
+    [DEFAULT_LOG_DIR, PRIVATE_LOG_DIR]
+        .into_iter()
+        .find_map(|root| {
+            Path::new(log)
+                .strip_prefix(Path::new(root).join(dirs.log_dir))
+                .ok()
+        })
+        .filter(|name| {
+            name.file_name().is_some()
+                && name
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        })
+}
+
+fn check_private_log(private: &Path, name: &Path, uid: u32) -> Result<(), String> {
+    let open = |dir: &Path| open_trusted_dir_chain(dir, Some(uid)).map_err(|err| err.to_string());
+    let mut path = private.to_owned();
+    let mut dir = open(&path)?;
+    let mut parts = name.iter().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if parts.peek().is_some() {
+            dir = open(&path)?;
+            continue;
+        }
+        match fstatat(&dir, part, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(Errno::ENOENT) => {}
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1 => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a regular file with a single link",
+                    path.display()
+                ));
+            }
+            Err(err) => return Err(format!("cannot inspect {}: {err}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

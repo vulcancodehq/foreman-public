@@ -4,25 +4,29 @@
 <dict>
     <key>Label</key>
     <string>com.vulcancodehq.foreman.brokerd</string>
+    <key>UserName</key>
+    <string>foreman-broker</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/foreman-brokerd</string>
         <string>--run-as</string>
         <string>foreman-broker</string>
         <string>--socket</string>
-        <string>/var/run/foreman/broker.sock</string>
+        <string>/var/run/foreman/broker/broker.sock</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>ProcessType</key>
     <string>Standard</string>
     <key>StandardOutPath</key>
-    <string>/var/log/foreman/brokerd.log</string>
+    <string>/var/log/foreman/brokerd/brokerd.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/log/foreman/brokerd.err.log</string>
+    <string>/var/log/foreman/brokerd/brokerd.err.log</string>
 </dict>
 </plist>

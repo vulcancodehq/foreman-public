@@ -1,6 +1,8 @@
 //! Boot-time socket and log directories shared by the root rundir helper, `foreman upgrade`
 //! and `foreman doctor`.
 
+mod flat_sockets;
+
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -20,10 +22,41 @@ use crate::error::IpcError;
 
 /// Canonical macOS path of [`RUN_DIR`].
 pub const PRIVATE_RUN_DIR: &str = "/private/var/run/foreman";
-const PRIVATE_LOG_DIR: &str = "/private/var/log/foreman";
+/// Canonical macOS path of [`DEFAULT_LOG_DIR`].
+pub const PRIVATE_LOG_DIR: &str = "/private/var/log/foreman";
 const PUBLIC_MODE: u32 = 0o755;
 const PRIVATE_MODE: u32 = 0o700;
 const NAME_MAX: usize = 255;
+const USAGE: &str = "expected --run-dir PATH --log-dir PATH [--lane-dir PATH] --uid UID --gid GID";
+
+pub use flat_sockets::FlatSocketRequest;
+
+/// Operations that the root helper accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperRequest {
+    Provision(RundirRequest),
+    RemoveFlatSockets(FlatSocketRequest),
+}
+
+impl HelperRequest {
+    pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let args: Vec<_> = args.into_iter().collect();
+        if args.first().is_some_and(|arg| arg == flat_sockets::FLAG) {
+            FlatSocketRequest::from_args(args).map(Self::RemoveFlatSockets)
+        } else {
+            RundirRequest::from_args(args).map(Self::Provision)
+        }
+    }
+
+    pub fn run(&self, roots: &RundirRoots, accounts: &dyn Accounts) -> Result<(), IpcError> {
+        match self {
+            Self::Provision(request) => {
+                RundirLayout::resolve(roots, request, accounts)?.provision()
+            }
+            Self::RemoveFlatSockets(request) => request.remove(roots),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirOwner {
@@ -84,20 +117,42 @@ pub fn direct_child<'a>(run_dir: &str, dir: &'a str) -> Option<&'a str> {
     .then_some(child)
 }
 
+fn utf8_args(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<_, _>>()
+        .map_err(|_| "arguments must be UTF-8".to_owned())
+}
+
+fn require_system_dir(flag: &str, dir: &str, allowed: [&str; 2]) -> Result<(), String> {
+    if allowed.contains(&dir) {
+        return Ok(());
+    }
+    let [public, private] = allowed;
+    Err(format!("{flag} must be {public} or {private}"))
+}
+
+/// Directories to provision for `founder`, with or without a lane directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RundirRequest {
-    child: String,
+    child: Option<String>,
     founder: DirOwner,
 }
 
 impl RundirRequest {
-    pub fn new(run_dir: &str, lane_dir: &str, founder: DirOwner) -> Result<Self, String> {
-        if ![RUN_DIR, PRIVATE_RUN_DIR].contains(&run_dir) {
-            return Err(format!("--run-dir must be {RUN_DIR} or {PRIVATE_RUN_DIR}"));
-        }
+    /// Covers the shared and sidecar directories but no lane directory.
+    pub fn without_lane(founder: DirOwner) -> Result<Self, String> {
         if [0, u32::MAX].contains(&founder.uid) || founder.gid == u32::MAX {
             return Err("--uid must be a non-root UID and --gid must be a valid GID".to_owned());
         }
+        Ok(Self {
+            child: None,
+            founder,
+        })
+    }
+
+    pub fn new(run_dir: &str, lane_dir: &str, founder: DirOwner) -> Result<Self, String> {
+        require_system_dir("--run-dir", run_dir, [RUN_DIR, PRIVATE_RUN_DIR])?;
         let child = direct_child(run_dir, lane_dir).filter(|child| !is_reserved_child(child));
         let child = child.ok_or_else(|| {
             format!(
@@ -105,42 +160,25 @@ impl RundirRequest {
             )
         })?;
         Ok(Self {
-            child: child.to_owned(),
-            founder,
+            child: Some(child.to_owned()),
+            ..Self::without_lane(founder)?
         })
     }
 
     /// Parses exactly the arguments that [`Self::to_args`] produces.
     pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let args = args
-            .into_iter()
-            .map(OsString::into_string)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "arguments must be UTF-8".to_owned())?;
+        let args = utf8_args(args)?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let [
-            "--run-dir",
-            run_dir,
-            "--log-dir",
-            log_dir,
-            "--lane-dir",
-            lane_dir,
-            "--uid",
-            uid,
-            "--gid",
-            gid,
-        ] = args[..]
-        else {
-            return Err(
-                "expected --run-dir PATH --log-dir PATH --lane-dir PATH --uid UID --gid GID"
-                    .to_owned(),
-            );
+        let ["--run-dir", run_dir, "--log-dir", log_dir, ref rest @ ..] = args[..] else {
+            return Err(USAGE.to_owned());
         };
-        if ![DEFAULT_LOG_DIR, PRIVATE_LOG_DIR].contains(&log_dir) {
-            return Err(format!(
-                "--log-dir must be {DEFAULT_LOG_DIR} or {PRIVATE_LOG_DIR}"
-            ));
-        }
+        let (lane_dir, uid, gid) = match *rest {
+            ["--lane-dir", lane_dir, "--uid", uid, "--gid", gid] => (Some(lane_dir), uid, gid),
+            ["--uid", uid, "--gid", gid] => (None, uid, gid),
+            _ => return Err(USAGE.to_owned()),
+        };
+        require_system_dir("--run-dir", run_dir, [RUN_DIR, PRIVATE_RUN_DIR])?;
+        require_system_dir("--log-dir", log_dir, [DEFAULT_LOG_DIR, PRIVATE_LOG_DIR])?;
         let id = |flag: &str, value: &str| {
             value
                 .parse::<u32>()
@@ -150,22 +188,36 @@ impl RundirRequest {
             uid: id("--uid", uid)?,
             gid: id("--gid", gid)?,
         };
-        Self::new(run_dir, lane_dir, founder)
+        match lane_dir {
+            Some(lane_dir) => Self::new(run_dir, lane_dir, founder),
+            None => Self::without_lane(founder),
+        }
     }
 
-    pub fn to_args(&self) -> [String; 10] {
-        [
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = vec![
             "--run-dir".to_owned(),
             RUN_DIR.to_owned(),
             "--log-dir".to_owned(),
             DEFAULT_LOG_DIR.to_owned(),
-            "--lane-dir".to_owned(),
-            format!("{RUN_DIR}/{}", self.child),
+        ];
+        if let Some(child) = &self.child {
+            args.extend(["--lane-dir".to_owned(), format!("{RUN_DIR}/{child}")]);
+        }
+        args.extend([
             "--uid".to_owned(),
             self.founder.uid.to_string(),
             "--gid".to_owned(),
             self.founder.gid.to_string(),
-        ]
+        ]);
+        args
+    }
+
+    fn lane(&self, acl: &Rc<ExpectedAcl>) -> Vec<Directory> {
+        self.child
+            .iter()
+            .map(|child| Directory::public(child, self.founder, acl))
+            .collect()
     }
 }
 
@@ -204,7 +256,7 @@ impl RundirLayout {
         }
         let no_acl = Rc::new(ExpectedAcl::none()?);
         let founder_read = Rc::new(ExpectedAcl::read_by(founder.uid)?);
-        let mut sockets = vec![Directory::public(&request.child, founder, &no_acl)];
+        let mut sockets = request.lane(&no_acl);
         let mut logs = Vec::new();
         for dirs in SIDECAR_DIRS {
             let Some(owner) = accounts.service(dirs.user)? else {
@@ -226,12 +278,12 @@ impl RundirLayout {
         })
     }
 
-    /// Limits the layout to the runtime directory and the founder's lane directory.
+    /// Limits the layout to the runtime directory and the founder's lane directory, if any.
     pub fn lane_only(roots: &RundirRoots, request: &RundirRequest) -> Result<Self, IpcError> {
         let no_acl = Rc::new(ExpectedAcl::none()?);
-        let lane = Directory::public(&request.child, request.founder, &no_acl);
+        let lane = request.lane(&no_acl);
         Ok(Self {
-            trees: vec![Tree::new(&roots.run_dir, roots.owner, vec![lane], &no_acl)?],
+            trees: vec![Tree::new(&roots.run_dir, roots.owner, lane, &no_acl)?],
         })
     }
 

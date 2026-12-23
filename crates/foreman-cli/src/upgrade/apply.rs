@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -15,7 +16,7 @@ use super::install::{ElevatedOperation, SharedAssets, install_native_writable};
 use super::services::{FOREMAND_STEP, ManifestChanges, ServiceMode};
 use super::system_helper::SystemHelper;
 use super::{TargetRelease, UpgradeRun, UpgradeStep, progress};
-use super::{lane_pair, manifests, plugins, services};
+use super::{lane_pair, legacy_sockets, manifests, plugins, services};
 
 pub(super) fn report_active_lanes(
     force: bool,
@@ -80,7 +81,7 @@ impl UpgradeRun<'_> {
             self.install_bundle(&target.assets.native, &archives.native, stage.path(), steps)?;
         self.refresh_skills(&self.prefix.join(crate::skills::SHARE), steps)?;
         self.install_distribution(target, &archives.distribution, self.args.force, steps)?;
-        self.finish_upgrade(target, status, &changed, steps)
+        self.finish_upgrade(target, status, changed, steps)
     }
 
     pub(super) fn converge(
@@ -99,12 +100,12 @@ impl UpgradeRun<'_> {
             format!("already on version {}; reconciling local setup (pass --force to reinstall binaries)", target.version),
         ));
         let stage = staging_dir(&self.env.temp_dir)?;
-        let manifests =
+        let mut manifests =
             manifests::prepare(self, &assets, stage.path(), None).map_err(CliError::runtime)?;
         steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage.path()));
+        manifests.blocked_sidecars = self.prepare_sidecars(&assets, stage.path(), steps);
         let changed = manifests::apply(self, &assets, stage.path(), manifests, steps)
             .map_err(CliError::runtime)?;
-        self.provision_rundir(&assets, stage.path(), steps);
         match assets.path().map(|path| path.join("skills")) {
             Some(skills) if skills.is_dir() => self.refresh_skills(&skills, steps)?,
             source => steps.push(UpgradeStep::new(
@@ -132,13 +133,35 @@ impl UpgradeRun<'_> {
                 .fetch_distribution(self, stage.path(), steps)?;
             self.install_distribution(target, &archive, true, steps)?;
         }
-        self.finish_upgrade(target, status, &changed, steps)
+        self.finish_upgrade(target, status, changed, steps)
     }
 
-    fn provision_rundir(&self, assets: &SharedAssets, stage: &Path, steps: &mut Vec<UpgradeStep>) {
-        if let Some(rundir) = &self.rundir {
-            rundir.apply(self, assets, stage, steps);
-        }
+    fn prepare_sidecars(
+        &self,
+        assets: &SharedAssets,
+        stage: &Path,
+        steps: &mut Vec<UpgradeStep>,
+    ) -> BTreeMap<String, String> {
+        let Some(rundir) = &self.rundir else {
+            return BTreeMap::new();
+        };
+        let directories = rundir.apply(self, assets, stage, steps);
+        let blocked = |user: &str| match &directories {
+            Err(err) => Some(format!("the sidecar directories are not ready ({err})")),
+            Ok(()) => match self.ops.accounts().service(user) {
+                Ok(Some(_)) => None,
+                Ok(None) => Some(format!("its service account {user} does not exist")),
+                Err(err) => Some(err.to_string()),
+            },
+        };
+        self.services
+            .iter()
+            .filter(|service| service.installed)
+            .filter_map(|service| {
+                let reason = blocked(service.sidecar()?.user)?;
+                Some((service.label.clone(), reason))
+            })
+            .collect()
     }
 
     fn install_distribution(
@@ -179,7 +202,7 @@ impl UpgradeRun<'_> {
         &self,
         target: &TargetRelease<'_>,
         initial_status: &Result<Option<Value>, String>,
-        changed: &ManifestChanges,
+        mut changed: ManifestChanges,
         steps: &mut Vec<UpgradeStep>,
     ) -> Result<(&'static str, i32), CliError> {
         let mode = if self.needs_native_install(target.version) {
@@ -188,7 +211,13 @@ impl UpgradeRun<'_> {
             ServiceMode::Converge
         };
         let foremand_running = matches!(initial_status, Ok(Some(_)));
-        let restarted = services::restart(self, changed, mode, foremand_running, steps)?;
+        changed.foremand |= mode == ServiceMode::Converge
+            && foremand_running
+            && !self.args.skip_services
+            && !changed.kept_previous_broker()
+            && self.ops.foremand_version(&self.rpc).as_ref() != Ok(&self.env.current_version);
+        let restarted = services::restart(self, &changed, mode, foremand_running, steps)?;
+        legacy_sockets::remove(self, &changed.current_sidecars, steps);
         let refreshed = restarted
             .contains(FOREMAND_STEP)
             .then(|| services::query_restarted_foremand(self));
@@ -227,14 +256,12 @@ impl UpgradeRun<'_> {
         let bundle = native_dir.join(&asset.top);
         verify_extracted_native_bundle(&bundle).map_err(CliError::runtime)?;
         let assets = SharedAssets::open(&bundle).map_err(CliError::runtime)?;
-        let previous_manifests = manifests::prepare(self, &assets, stage, Some(&self.prefix))
+        let mut manifests = manifests::prepare(self, &assets, stage, Some(&self.prefix))
             .map_err(CliError::runtime)?;
         self.install_native(&bundle, steps)?;
         steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage));
-        let changed = manifests::apply(self, &assets, stage, previous_manifests, steps)
-            .map_err(CliError::runtime)?;
-        self.provision_rundir(&assets, stage, steps);
-        Ok(changed)
+        manifests.blocked_sidecars = self.prepare_sidecars(&assets, stage, steps);
+        manifests::apply(self, &assets, stage, manifests, steps).map_err(CliError::runtime)
     }
 
     fn install_native(&self, bundle: &Path, steps: &mut Vec<UpgradeStep>) -> Result<(), CliError> {

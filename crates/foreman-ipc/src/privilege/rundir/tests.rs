@@ -1,9 +1,13 @@
+use std::any::Any;
+use std::cell::{Cell, OnceCell};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 
 use tempfile::TempDir;
 
 use super::*;
+use crate::bind_unix_socket;
 use crate::peer::{current_egid, current_euid};
 
 const LANE: &str = "/var/run/foreman/lane";
@@ -147,6 +151,21 @@ fn provision_creates_repairs_and_then_leaves_directories_alone() {
     layout_only.provision().unwrap();
     assert_eq!(layout_only.differences(), [""; 0]);
     assert!(!lane_only.roots.log_dir.exists());
+
+    let no_lane = Fixture::new();
+    let request = RundirRequest::without_lane(no_lane.founder).unwrap();
+    let accounts = FakeAccounts {
+        founder_exists: true,
+        service: |_: &str| Ok(Some(no_lane.founder)),
+    };
+    let sidecars = RundirLayout::resolve(&no_lane.roots, &request, &accounts).unwrap();
+    sidecars.provision().unwrap();
+    assert_eq!(sidecars.differences(), [""; 0]);
+    assert!(!no_lane.roots.run_dir.join("lane").exists());
+    for dirs in SIDECAR_DIRS {
+        assert!(no_lane.roots.run_dir.join(dirs.socket_dir).is_dir());
+        assert!(no_lane.roots.log_dir.join(dirs.log_dir).is_dir());
+    }
 
     let provisioned = fixture.snapshot();
     layout.provision().unwrap();
@@ -312,7 +331,7 @@ fn requests_accept_only_system_paths_safe_names_and_non_root_founders() {
         let request = parse(&args).unwrap();
         assert_eq!(request, RundirRequest::new(run, &lane, founder).unwrap());
         assert_eq!(
-            RundirRequest::from_args(request.to_args().map(OsString::from)),
+            RundirRequest::from_args(request.to_args().into_iter().map(OsString::from)),
             Ok(request)
         );
 
@@ -333,6 +352,32 @@ fn requests_accept_only_system_paths_safe_names_and_non_root_founders() {
             (0, "--log-dir"),
         ] {
             let mut invalid = args;
+            invalid[index] = value;
+            assert!(parse(&invalid).is_err(), "{index} {value}");
+        }
+        let without_lane = [&args[..4], &args[6..]].concat();
+        let request = parse(&without_lane).unwrap();
+        assert_eq!(request, RundirRequest::without_lane(founder).unwrap());
+        assert_eq!(
+            request.to_args(),
+            [
+                "--run-dir",
+                RUN_DIR,
+                "--log-dir",
+                DEFAULT_LOG_DIR,
+                "--uid",
+                "501",
+                "--gid",
+                "20"
+            ]
+        );
+        for (index, value) in [
+            (1, "/tmp/foreman"),
+            (3, "/tmp/log"),
+            (5, "0"),
+            (7, "4294967295"),
+        ] {
+            let mut invalid = without_lane.clone();
             invalid[index] = value;
             assert!(parse(&invalid).is_err(), "{index} {value}");
         }
@@ -460,4 +505,173 @@ fn entries(path: &Path) -> Vec<String> {
         .skip(1)
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn flat_socket_requests_name_only_known_sidecars_in_the_system_directory() {
+    let parse = |args: &[&str]| HelperRequest::from_args(args.iter().map(OsString::from));
+    let request = FlatSocketRequest::new(SIDECAR_DIRS.to_vec());
+    assert_eq!(
+        HelperRequest::from_args(request.to_args().into_iter().map(OsString::from)),
+        Ok(HelperRequest::RemoveFlatSockets(request))
+    );
+    let flag = "--remove-flat-sockets";
+    assert!(parse(&[flag, "--run-dir", PRIVATE_RUN_DIR, "brokerd"]).is_ok());
+    for args in [
+        &[flag][..],
+        &[flag, "--run-dir", RUN_DIR],
+        &[flag, "--run-dir", "/tmp/foreman", "brokerd"],
+        &[flag, "--run-dir", RUN_DIR, "foremand"],
+        &[flag, "--run-dir", RUN_DIR, "../broker"],
+        &[flag, "--run-dir", RUN_DIR, "/etc/passwd"],
+        &[flag, "brokerd"],
+        &["--run-dir", RUN_DIR, flag, "brokerd"],
+    ] {
+        assert!(parse(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn flat_socket_removal_respects_locks_live_listeners_and_file_types() {
+    use nix::fcntl::{Flock, FlockArg};
+
+    let fixture = Fixture::new();
+    let roots = &fixture.roots;
+    fixture.layout().provision().unwrap();
+    let path = |name: &str| roots.run_dir.join(name);
+    let bind = |name: &str| UnixListener::bind(path(name)).unwrap();
+    let remove = |service: &str| {
+        let dirs = SIDECAR_DIRS
+            .into_iter()
+            .find(|dirs| dirs.log_dir == service);
+        FlatSocketRequest::new(vec![dirs.unwrap()])
+            .remove(roots)
+            .unwrap();
+    };
+    let (socket, lock) = (path("broker.sock"), path("broker.sock.lock"));
+
+    for with_socket in [false, true] {
+        let held = fs::File::create(&lock).unwrap();
+        let held = Flock::lock(held, FlockArg::LockExclusiveNonblock).unwrap();
+        if with_socket {
+            drop(bind("broker.sock"));
+        }
+        remove("brokerd");
+        assert!(lock.exists());
+        assert_eq!(socket.exists(), with_socket);
+        drop(held);
+        remove("relayd");
+        assert!(lock.exists());
+        remove("brokerd");
+        assert!(!lock.exists() && !socket.exists());
+    }
+
+    let live = bind("broker.sock");
+    fs::write(&lock, "").unwrap();
+    remove("brokerd");
+    assert!(socket.exists() && lock.exists());
+    drop(live);
+    let outside = fixture.tmp.path().join("outside");
+    fs::hard_link(&lock, &outside).unwrap();
+    remove("brokerd");
+    assert!(socket.exists() && lock.exists());
+    fs::remove_file(&lock).unwrap();
+    symlink(&outside, &lock).unwrap();
+    remove("brokerd");
+    assert!(socket.exists() && outside.exists());
+    fs::remove_file(&lock).unwrap();
+    remove("brokerd");
+    assert!(!socket.exists() && !lock.exists());
+
+    let live = bind("broker.sock");
+    remove("brokerd");
+    assert!(socket.exists() && !lock.exists());
+    UnixStream::connect(&socket).unwrap();
+    drop(live);
+    remove("brokerd");
+    assert!(!socket.exists() && !lock.exists());
+
+    fs::write(&socket, "keep").unwrap();
+    remove("brokerd");
+    assert!(socket.exists() && !lock.exists());
+    fs::write(&lock, "").unwrap();
+    remove("brokerd");
+    assert!(socket.exists() && lock.exists());
+    fs::remove_file(&socket).unwrap();
+    drop(UnixListener::bind(fixture.tmp.path().join("victim.sock")).unwrap());
+    symlink(fixture.tmp.path().join("victim.sock"), &socket).unwrap();
+    remove("brokerd");
+    assert!(fs::symlink_metadata(&socket).is_ok() && lock.exists());
+
+    fs::set_permissions(&roots.run_dir, Permissions::from_mode(0o777)).unwrap();
+    let request = FlatSocketRequest::new(SIDECAR_DIRS.to_vec());
+    assert!(request.remove(roots).is_err());
+}
+
+#[test]
+fn flat_socket_removal_holds_the_lock_during_its_final_check() {
+    let fixture = Fixture::new();
+    fixture.layout().provision().unwrap();
+    let (dir, socket, lock) = flat_broker_socket(&fixture);
+    drop(UnixListener::bind(&socket).unwrap());
+    let excludes_a_binder = Cell::new(false);
+
+    flat_sockets::remove_unused(&dir, &socket, |path| {
+        excludes_a_binder.set(
+            lock.exists()
+                && matches!(
+                    bind_unix_socket(path, 0o600, None, None),
+                    Err(IpcError::SocketInUse { .. })
+                ),
+        );
+        flat_sockets::refuses_connections(path)
+    })
+    .unwrap();
+
+    assert!(excludes_a_binder.get());
+    assert!(!socket.exists() && !lock.exists());
+}
+
+#[test]
+fn flat_socket_removal_keeps_a_socket_bound_after_its_first_check() {
+    type Bind = fn(&Path) -> Box<dyn Any>;
+    let binders: [(Bind, bool); 2] = [
+        (
+            |path| Box::new(bind_unix_socket(path, 0o600, None, None).unwrap()),
+            true,
+        ),
+        (
+            |path| {
+                fs::remove_file(path).unwrap();
+                Box::new(UnixListener::bind(path).unwrap())
+            },
+            false,
+        ),
+    ];
+    for (bind, locks) in binders {
+        let fixture = Fixture::new();
+        fixture.layout().provision().unwrap();
+        let (dir, socket, lock) = flat_broker_socket(&fixture);
+        drop(UnixListener::bind(&socket).unwrap());
+        let replacement = OnceCell::new();
+
+        flat_sockets::remove_unused(&dir, &socket, |path| {
+            let refused = flat_sockets::refuses_connections(path);
+            replacement.get_or_init(|| bind(path));
+            refused
+        })
+        .unwrap();
+
+        assert!(replacement.get().is_some());
+        UnixStream::connect(&socket).unwrap();
+        assert_eq!(lock.exists(), locks);
+    }
+}
+
+fn flat_broker_socket(fixture: &Fixture) -> (OwnedFd, PathBuf, PathBuf) {
+    let run_dir = &fixture.roots.run_dir;
+    let dir = fs::File::open(run_dir).unwrap().into();
+    let socket = run_dir.join("broker.sock");
+    let lock = run_dir.join("broker.sock.lock");
+    (dir, socket, lock)
 }

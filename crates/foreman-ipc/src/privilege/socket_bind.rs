@@ -310,6 +310,36 @@ fn remove_stale_socket(dir_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> Result<()
     Ok(())
 }
 
+fn open_socket_dir(
+    dir: &Path,
+    owner: Option<&TargetUser>,
+    create_mode: Option<u32>,
+) -> Result<OwnedFd, IpcError> {
+    let euid = current_euid();
+    let target = owner.filter(|_| euid != 0);
+    if let Some(target) = target
+        && euid != target.uid
+    {
+        return Err(IpcError::NotRoot {
+            euid,
+            target_uid: target.uid,
+        });
+    }
+    let dir_fd = match create_mode {
+        Some(mode) => ensure_trusted_runtime_dir(dir, mode, None)?,
+        None => open_trusted_dir_chain(dir, (euid != 0).then_some(euid))?,
+    };
+    if let Some(target) = target
+        && fstat(&dir_fd).map_err(|e| io_path(dir, e))?.st_uid != target.uid
+    {
+        return Err(unsafe_path(
+            dir,
+            "socket directory is not owned by the service account",
+        ));
+    }
+    Ok(dir_fd)
+}
+
 /// Validates `path`, pins its parent dir, acquires an exclusive `flock`, removes any stale socket,
 /// binds a Unix stream socket without calling `listen(2)`, and applies pinned permission and
 /// ownership hardening.
@@ -320,6 +350,9 @@ fn remove_stale_socket(dir_fd: &OwnedFd, leaf: &OsStr, path: &Path) -> Result<()
 /// restored before `bind(2)` into the root-owned runtime directory, and the caller must invoke
 /// [`PreboundUnixSocket::listen`] after [`super::drop_privileges_permanently`] so both macOS and Linux
 /// cache `target` as the listening socket's peer credentials.
+///
+/// When called without root and with `owner: Some(target)`, the process must already run as
+/// `target`, and `target` must own the parent directory.
 ///
 /// Daemons running as root should set `umask(0o077)` before calling this function so the socket
 /// is never briefly group- or world-accessible between `bind(2)` and `chmod`.
@@ -357,10 +390,7 @@ pub fn bind_unix_socket_unlistening(
         return Err(IpcError::RootTargetForbidden);
     }
     let is_root = current_euid() == 0;
-    let dir_fd = match create_parent_mode {
-        Some(pm) => ensure_trusted_runtime_dir(parent, pm, None)?,
-        None => open_trusted_dir_chain(parent, (!is_root).then(current_euid))?,
-    };
+    let dir_fd = open_socket_dir(parent, owner, create_parent_mode)?;
     let lock_allowed_uid = if is_root {
         owner.map(|u| u.uid)
     } else {

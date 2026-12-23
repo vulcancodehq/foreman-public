@@ -4,6 +4,8 @@
 <dict>
     <key>Label</key>
     <string>com.vulcancodehq.foreman.qad</string>
+    <key>UserName</key>
+    <string>vulcan-qa</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/foreman-qad</string>
@@ -12,18 +14,20 @@
         <string>--config</string>
         <string>/etc/pair/qad.json</string>
         <string>--lane-socket</string>
-        <string>/var/run/foreman/qa-lane.sock</string>
+        <string>/var/run/foreman/qa/qa-lane.sock</string>
         <string>--founder-socket</string>
-        <string>/var/run/foreman/qa-founder.sock</string>
+        <string>/var/run/foreman/qa/qa-founder.sock</string>
         <string>--broker-socket</string>
-        <string>/var/run/foreman/broker.sock</string>
+        <string>/var/run/foreman/broker/broker.sock</string>
         <string>--diag-socket</string>
-        <string>/var/run/foreman/diag.sock</string>
+        <string>/var/run/foreman/diag/diag.sock</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>ProcessType</key>
@@ -34,8 +38,8 @@
         <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>/var/log/foreman/qad.log</string>
+    <string>/var/log/foreman/qad/qad.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/log/foreman/qad.err.log</string>
+    <string>/var/log/foreman/qad/qad.err.log</string>
 </dict>
 </plist>

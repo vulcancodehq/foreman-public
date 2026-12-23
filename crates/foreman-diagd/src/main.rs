@@ -9,26 +9,28 @@ use foreman_diagd::peer::OsPeerAuthenticator;
 use foreman_diagd::service::{DiagServer, DiagService};
 use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, DaemonCommonArgs, LaunchdProcessType, LaunchdSession,
-    LaunchdSpec, build_multi_thread_runtime, effective_home_dir, init_daemon_tracing,
-    parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist, set_private_umask,
-    shutdown_signal_channel, verify_prebound_socket_path,
+    LaunchdSpec, SIDECAR_THROTTLE_SECS, build_multi_thread_runtime, effective_home_dir,
+    init_daemon_tracing, parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist,
+    set_private_umask, shutdown_signal_channel,
 };
 use foreman_protocol::{DIAG_SOCKET, EXIT_OK, EXIT_USAGE_OR_ERROR};
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
     label: "com.vulcancodehq.foreman.diagd",
+    user_name: Some("foreman-diagnostic"),
+    throttle_interval: Some(SIDECAR_THROTTLE_SECS),
     program_args: &[
         "/usr/local/bin/foreman-diagd",
         "--run-as",
         "foreman-diagnostic",
         "--socket",
-        "/var/run/foreman/diag.sock",
+        "/var/run/foreman/diag/diag.sock",
     ],
     process_type: LaunchdProcessType::Standard,
     session: LaunchdSession::Create,
     env: &[("PATH", DEFAULT_LAUNCHD_PATH)],
-    stdout_path: "/var/log/foreman/diagd.log",
-    stderr_path: "/var/log/foreman/diagd.err.log",
+    stdout_path: "/var/log/foreman/diagd/diagd.log",
+    stderr_path: "/var/log/foreman/diagd/diagd.err.log",
 };
 
 #[derive(Debug, Parser)]
@@ -77,9 +79,8 @@ fn run_sync(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         mode,
         Path::new(DEFAULT_LOG_DIR),
     )?;
-    let prebound = pre.bound.pop();
 
-    let home = effective_home_dir(None, pre.target_home, DEFAULT_STATE_ROOT);
+    let home = effective_home_dir(None, pre.target_home(), DEFAULT_STATE_ROOT);
     let mut cfg = DiagConfig::load_production(cli.common.config.as_deref(), &home)?;
     if let Some(s) = cli.socket {
         cfg.socket_path = s;
@@ -89,16 +90,14 @@ fn run_sync(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         cfg = cfg.validate()?;
     }
     let sock = cfg.socket_path.clone();
-    if let Some(ref bound) = prebound {
-        verify_prebound_socket_path(&sock, bound)?;
-    }
+    let listener = pre.listener(&sock, mode)?;
 
     let rt = build_multi_thread_runtime()?;
     rt.block_on(async move {
         let driver = Arc::new(OsPlaywrightShimDriver::from_config(&cfg));
         let svc = Arc::new(DiagService::with_system_defaults(cfg, driver)?);
         let auth = Arc::new(OsPeerAuthenticator);
-        let server = match prebound {
+        let server = match listener {
             Some(bound) => DiagServer::from_bound(bound, svc, auth)?,
             None => DiagServer::bind(&sock, svc, auth, mode)?,
         };

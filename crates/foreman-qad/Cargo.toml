@@ -38,6 +38,7 @@ foreman-qa = { path = "../foreman-qa", features = ["test-support"] }
 foreman-test-support.workspace = true
 foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
 foreman-diagd = { path = "../foreman-diagd", features = ["test-support"] }
+foreman-protocol = { workspace = true, features = ["test-support"] }
 nix.workspace = true
 tracing-subscriber.workspace = true
 wiremock.workspace = true

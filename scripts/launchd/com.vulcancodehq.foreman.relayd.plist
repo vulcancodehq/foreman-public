@@ -4,27 +4,31 @@
 <dict>
     <key>Label</key>
     <string>com.vulcancodehq.foreman.relayd</string>
+    <key>UserName</key>
+    <string>foreman-relay</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/foreman-relayd</string>
         <string>--run-as</string>
         <string>foreman-relay</string>
         <string>--socket</string>
-        <string>/var/run/foreman/relay.sock</string>
+        <string>/var/run/foreman/relay/relay.sock</string>
         <string>--broker-socket</string>
-        <string>/var/run/foreman/broker.sock</string>
+        <string>/var/run/foreman/broker/broker.sock</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>ProcessType</key>
     <string>Standard</string>
     <key>StandardOutPath</key>
-    <string>/var/log/foreman/relayd.log</string>
+    <string>/var/log/foreman/relayd/relayd.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/log/foreman/relayd.err.log</string>
+    <string>/var/log/foreman/relayd/relayd.err.log</string>
 </dict>
 </plist>

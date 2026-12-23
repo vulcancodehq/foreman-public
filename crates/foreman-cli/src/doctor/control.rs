@@ -244,7 +244,7 @@ pub(super) fn report_rundir_findings(
     rundir: &Rundir,
     plist_owner: DirOwner,
 ) {
-    if !rundir.is_managed() {
+    if !rundir.manages_lane() {
         return;
     }
     if foremand.status == CheckStatus::Fail {

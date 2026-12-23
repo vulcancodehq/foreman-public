@@ -4,18 +4,22 @@
 <dict>
     <key>Label</key>
     <string>com.vulcancodehq.foreman.diagd</string>
+    <key>UserName</key>
+    <string>foreman-diagnostic</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/foreman-diagd</string>
         <string>--run-as</string>
         <string>foreman-diagnostic</string>
         <string>--socket</string>
-        <string>/var/run/foreman/diag.sock</string>
+        <string>/var/run/foreman/diag/diag.sock</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>ProcessType</key>
@@ -28,8 +32,8 @@
         <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>/var/log/foreman/diagd.log</string>
+    <string>/var/log/foreman/diagd/diagd.log</string>
     <key>StandardErrorPath</key>
-    <string>/var/log/foreman/diagd.err.log</string>
+    <string>/var/log/foreman/diagd/diagd.err.log</string>
 </dict>
 </plist>

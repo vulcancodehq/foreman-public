@@ -35,6 +35,7 @@ tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 foreman-brokerd = { path = ".", features = ["test-support"] }
+foreman-protocol = { workspace = true, features = ["test-support"] }
 foreman-test-support.workspace = true
 nix.workspace = true
 tempfile.workspace = true

@@ -30,6 +30,7 @@ pub(crate) struct CmdOutput {
 pub(super) trait UpgradeOps {
     /// `foremand` status, or `None` when it is not running.
     fn query_status(&self, rpc: &RpcOptions<'_>) -> Result<Option<Value>, String>;
+    fn foremand_version(&self, rpc: &RpcOptions<'_>) -> Result<String, String>;
     fn resolve_release(
         &self,
         repo: &str,
@@ -112,6 +113,16 @@ impl UpgradeOps for RealUpgradeOps {
             }
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    fn foremand_version(&self, rpc: &RpcOptions<'_>) -> Result<String, String> {
+        let ping = rpc
+            .call_unary_raw("ping", &serde_json::json!({}))
+            .map_err(|err| err.to_string())?;
+        ping["version"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "foremand did not report its version".to_owned())
     }
 
     fn resolve_release(

@@ -23,33 +23,48 @@ fn sidecar_comparison_uses_parsed_values_and_the_previous_template() {
     for (installed, previous, next, expected) in [
         (
             reordered.as_bytes(),
-            Some(&old),
+            vec![old.clone()],
             Some(&new),
             PlistDecision::Current,
         ),
-        (binary.as_slice(), None, Some(&new), PlistDecision::Current),
+        (
+            binary.as_slice(),
+            vec![],
+            Some(&new),
+            PlistDecision::Current,
+        ),
         (
             old_xml.as_bytes(),
-            Some(&old),
+            vec![new.clone(), old.clone()],
             Some(&new),
             PlistDecision::Replace,
         ),
-        (old_xml.as_bytes(), None, Some(&new), PlistDecision::Differs),
+        (
+            old_xml.as_bytes(),
+            vec![],
+            Some(&new),
+            PlistDecision::Differs,
+        ),
         (
             edited.as_bytes(),
-            Some(&old),
+            vec![old.clone()],
             Some(&new),
             PlistDecision::Differs,
         ),
         (
             b"unparseable",
-            Some(&old),
+            vec![old.clone()],
             Some(&new),
             PlistDecision::Differs,
         ),
-        (old_xml.as_bytes(), Some(&old), None, PlistDecision::Missing),
+        (
+            old_xml.as_bytes(),
+            vec![old.clone()],
+            None,
+            PlistDecision::Missing,
+        ),
     ] {
-        assert_eq!(decide(installed, previous, next), expected);
+        assert_eq!(decide(installed, &previous, next), expected);
     }
 }
 

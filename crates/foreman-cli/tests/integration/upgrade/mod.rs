@@ -3,6 +3,7 @@ mod assets;
 mod install;
 mod lane;
 mod rundir_checks;
+mod sidecar_migration;
 mod workflow;
 
 use std::cell::{Cell, RefCell};
@@ -14,7 +15,7 @@ use std::os::unix::net::UnixListener;
 use std::process::Command;
 use std::time::Duration;
 
-use foreman_ipc::privilege::rundir::{Accounts, RundirLayout, RundirRequest};
+use foreman_ipc::privilege::rundir::{Accounts, HelperRequest};
 use foreman_ipc::{IpcError, read_frame_sync, write_frame_sync};
 use foreman_protocol::{
     EXIT_USAGE_OR_ERROR, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse,
@@ -88,6 +89,8 @@ struct FakeOps {
     host_cmd_fail_on: Option<String>,
     service_fail_on: Option<String>,
     rundir: Option<RundirRoots>,
+    absent_account: Option<&'static str>,
+    foremand_version: String,
     doctor_out: CmdOutput,
     doctor_outs: RefCell<VecDeque<CmdOutput>>,
     doctor_lane_record: Option<(PathBuf, lane_pair::LaneRecord)>,
@@ -260,6 +263,8 @@ impl FakeOps {
             host_cmd_fail_on: None,
             service_fail_on: None,
             rundir: None,
+            absent_account: Some("vulcan-qa"),
+            foremand_version: ver.to_owned(),
             doctor_out: CmdOutput {
                 exit_code: 0,
                 stdout: json!({
@@ -295,7 +300,10 @@ impl Accounts for FakeOps {
     }
 
     fn service(&self, user: &str) -> Result<Option<DirOwner>, IpcError> {
-        let installed = self.rundir.as_ref().filter(|_| user != "vulcan-qa");
+        let installed = self
+            .rundir
+            .as_ref()
+            .filter(|_| self.absent_account != Some(user));
         Ok(installed.map(|roots| roots.owner))
     }
 }
@@ -308,6 +316,10 @@ impl UpgradeOps for FakeOps {
             .borrow_mut()
             .pop_front()
             .unwrap_or_else(|| self.status.borrow().clone())
+    }
+
+    fn foremand_version(&self, _rpc: &RpcOptions<'_>) -> Result<String, String> {
+        Ok(self.foremand_version.clone())
     }
 
     fn resolve_release(
@@ -564,11 +576,13 @@ impl UpgradeOps for FakeOps {
                 assert!(status.success(), "{args:?}");
                 Ok(())
             }
-            _ if args.first().is_some_and(|arg| arg == "--run-dir") => {
+            _ if args.first().is_some_and(|arg| {
+                ["--run-dir", "--remove-flat-sockets"].contains(&arg.as_str())
+            }) =>
+            {
                 let roots = self.rundir.as_ref().expect("rundir fixture");
-                let request = RundirRequest::from_args(args.iter().map(OsString::from))?;
-                return RundirLayout::resolve(roots, &request, self)
-                    .and_then(|layout| layout.provision())
+                return HelperRequest::from_args(args.iter().map(OsString::from))?
+                    .run(roots, self)
                     .map_err(|err| err.to_string());
             }
             "launchctl" if args[0] == "bootout" => {

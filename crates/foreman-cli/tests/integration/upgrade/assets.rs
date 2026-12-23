@@ -4,11 +4,11 @@ const BUNDLE_HELPER: &str = "share/foreman/libexec/foreman-roles-helper";
 const CELLAR_RELEASE: &str = "Cellar/foreman/0.266.6";
 const CELLAR_SHARE_LINK: &str = "../Cellar/foreman/0.266.6/share/foreman";
 
-fn plist_name(service: &str) -> String {
+pub(super) fn plist_name(service: &str) -> String {
     format!("com.vulcancodehq.foreman.{service}.plist")
 }
 
-fn plist_asset(service: &str) -> String {
+pub(super) fn plist_asset(service: &str) -> String {
     format!("share/foreman/launchd/{}", plist_name(service))
 }
 
@@ -456,7 +456,7 @@ fn roles_helper_is_optional_but_must_have_a_trusted_parent_once_installed() {
 #[test]
 fn check_and_dry_run_report_only_existing_manifest_and_helper_work() {
     let tmp = TempDir::new().unwrap();
-    let mut env = make_env(&tmp, Platform::MacOs);
+    let mut env = super::rundir_checks::provisioned_env_without_launchagent(&tmp);
     let prefix = tmp.path().join("Foreman's prefix");
     let agent = user_service_manifest_path(Platform::MacOs, env.home.as_deref()).unwrap();
     let broker = env.system_launchd_dir.join(plist_name("brokerd"));
@@ -478,7 +478,9 @@ fn check_and_dry_run_report_only_existing_manifest_and_helper_work() {
         &plist("relayd", Path::new("/usr/local"), ""),
         0o644,
     );
-    let ops = FakeOps::new_happy("0.266.6", "aarch64-apple-darwin");
+    write_file(&prefix.join(BUNDLED_RUNDIR_HELPER), "rundir-helper", 0o755);
+    let mut ops = FakeOps::new_happy("0.266.6", "aarch64-apple-darwin");
+    ops.rundir = Some(env.rundir_roots.clone());
 
     for (check, skip_services, helper, helper_status) in [
         (true, false, None, "absent"),
@@ -578,7 +580,9 @@ fn check_and_dry_run_report_only_existing_manifest_and_helper_work() {
     assert_eq!(fs::read_to_string(&relay).unwrap(), "unparseable");
 
     env.current_version = "0.266.6".to_owned();
-    *ops.status.borrow_mut() = Ok(Some(json!({})));
+    *ops.status.borrow_mut() = Ok(Some(
+        json!({"lane_socket_path": super::rundir_checks::SOCKET}),
+    ));
     let releases = tmp.path().join("releases");
     write_release(
         &lane_pair::release_root(&releases, &env.current_version),
@@ -630,7 +634,7 @@ fn sidecar_apply_reloads_or_restores_the_installed_definition() {
         UnloadedDuringRollback,
     ] {
         let tmp = TempDir::new().unwrap();
-        let env = make_env(&tmp, Platform::MacOs);
+        let env = super::rundir_checks::provisioned_env_without_launchagent(&tmp);
         let prefix = tmp.path().join("prefix");
         let broker = env.system_launchd_dir.join(plist_name("brokerd"));
         let before = "<key>KeepAlive</key><false/>";
@@ -652,6 +656,10 @@ fn sidecar_apply_reloads_or_restores_the_installed_definition() {
             0o644,
         );
         let mut ops = FakeOps::new_happy("0.266.6", "aarch64-apple-darwin");
+        ops.rundir = Some(env.rundir_roots.clone());
+        *ops.status.borrow_mut() = Ok(Some(
+            json!({"lane_socket_path": super::rundir_checks::SOCKET}),
+        ));
         if case != Skipped {
             ops.native_assets.insert(
                 plist_asset("brokerd"),
@@ -729,13 +737,11 @@ fn sidecar_apply_reloads_or_restores_the_installed_definition() {
             },
             "{case:?}"
         );
+        let first = step_index(&out, "roles-helper");
         assert_eq!(
-            step_index(&out, "roles-helper") + 1,
-            step_index(&out, "plist-brokerd")
-        );
-        assert_eq!(
-            step_index(&out, "plist-brokerd") + 1,
-            step_index(&out, "foreman-skills")
+            ["rundir-helper", "rundir", "plist-brokerd", "foreman-skills"]
+                .map(|name| step_index(&out, name)),
+            [1, 2, 3, 4].map(|offset| first + offset)
         );
         assert_eq!(step(&out, "doctor").status, "ok");
         let calls = ops.service_calls.borrow();

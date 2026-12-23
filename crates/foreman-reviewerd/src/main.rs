@@ -6,9 +6,9 @@ use std::time::Duration;
 use clap::Parser;
 use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, DaemonCommonArgs, LaunchdProcessType, LaunchdSession,
-    LaunchdSpec, bind_unix_socket, build_multi_thread_runtime, effective_home_dir,
-    init_daemon_tracing, parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist,
-    set_private_umask, shutdown_signal_channel, verify_prebound_socket_path,
+    LaunchdSpec, SIDECAR_THROTTLE_SECS, bind_unix_socket, build_multi_thread_runtime,
+    effective_home_dir, init_daemon_tracing, parse_octal_mode, prebind_and_drop_privileges,
+    render_launchd_plist, set_private_umask, shutdown_signal_channel,
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, REVIEWER_SOCKET};
 use foreman_reviewerd::backend::OsReviewBackend;
@@ -20,6 +20,8 @@ const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
     label: "com.vulcancodehq.foreman.reviewerd",
+    user_name: Some("foreman-reviewer"),
+    throttle_interval: Some(SIDECAR_THROTTLE_SECS),
     program_args: &[
         "/usr/local/bin/foreman-reviewerd",
         "--config",
@@ -27,15 +29,15 @@ const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
         "--run-as",
         "foreman-reviewer",
         "--socket",
-        "/var/run/foreman/reviewer.sock",
+        "/var/run/foreman/reviewer/reviewer.sock",
         "--broker-socket",
-        "/var/run/foreman/broker.sock",
+        "/var/run/foreman/broker/broker.sock",
     ],
     process_type: LaunchdProcessType::Standard,
     session: LaunchdSession::Inherit,
     env: &[("PATH", DEFAULT_LAUNCHD_PATH)],
-    stdout_path: "/var/log/foreman/reviewerd.log",
-    stderr_path: "/var/log/foreman/reviewerd.err.log",
+    stdout_path: "/var/log/foreman/reviewerd/reviewerd.log",
+    stderr_path: "/var/log/foreman/reviewerd/reviewerd.err.log",
 };
 
 #[derive(Debug, Parser)]
@@ -91,19 +93,17 @@ fn run_sync(cli: Cli) -> Result<(), String> {
         Path::new(DEFAULT_LOG_DIR),
     )
     .map_err(|e| e.to_string())?;
-    let prebound = pre.bound.pop();
 
-    let effective_home = effective_home_dir(None, pre.target_home, "/var/lib/foreman-reviewer");
+    let effective_home = effective_home_dir(None, pre.target_home(), "/var/lib/foreman-reviewer");
     let mut config = ReviewerConfig::load_production(cli.common.config.as_deref(), &effective_home)
         .map_err(|e| e.to_string())?;
     config.apply_cli_overrides(cli.socket, cli.broker_socket, cli.state_dir);
     let broker_uid = config.resolve_broker_uid().map_err(|e| e.to_string())?;
 
-    if let Some(ref bound) = prebound {
-        verify_prebound_socket_path(&config.socket_path, bound).map_err(|e| e.to_string())?;
-    }
-
-    let bound = match prebound {
+    let listener = pre
+        .listener(&config.socket_path, mode)
+        .map_err(|e| e.to_string())?;
+    let bound = match listener {
         Some(bound) => bound,
         None => bind_unix_socket(&config.socket_path, mode, None, Some(0o755))
             .map_err(|error| error.to_string())?,

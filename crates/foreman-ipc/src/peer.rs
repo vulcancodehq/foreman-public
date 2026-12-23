@@ -478,25 +478,31 @@ mod tests {
             _ => Ok(None),
         };
         for (ep, path, env_uid, want) in [
-            (Broker, "/var/run/foreman/broker.sock", None, Some(600)),
+            (
+                Broker,
+                "/var/run/foreman/broker/broker.sock",
+                None,
+                Some(600),
+            ),
             (
                 Reviewer,
-                "/var/run/foreman/sub/../reviewer.sock",
+                "/var/run/foreman/sub/../reviewer/reviewer.sock",
                 None,
                 Some(601),
             ),
-            (QaLane, "/var/run/foreman/qa-lane.sock", None, Some(602)),
+            (QaLane, "/var/run/foreman/qa/qa-lane.sock", None, Some(602)),
             (
                 QaFounder,
-                "/private/var/run/foreman/qa-founder.sock",
+                "/private/var/run/foreman/qa/qa-founder.sock",
                 None,
                 Some(602),
             ),
-            (Relay, "/run/foreman/relay.sock", None, Some(603)),
-            (Diag, "/var/run/foreman/diag.sock", None, Some(604)),
+            (Relay, "/run/foreman/relay/relay.sock", None, Some(603)),
+            (Broker, "/var/run/foreman/broker.sock", None, Some(600)),
+            (Diag, "/var/run/foreman/diag/diag.sock", None, Some(604)),
             (
                 Reviewer,
-                "/var/run/foreman/reviewer.sock",
+                "/var/run/foreman/reviewer/reviewer.sock",
                 Some(777),
                 Some(777),
             ),
@@ -520,7 +526,7 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let sym_sock = tmp.path().join("alias.sock");
-        symlink("/var/run/foreman/broker.sock", &sym_sock).unwrap();
+        symlink("/var/run/foreman/broker/broker.sock", &sym_sock).unwrap();
         let sym_hop = tmp.path().join("hop.sock");
         symlink(&sym_sock, &sym_hop).unwrap();
         let sym_run = tmp.path().join("run_link");
@@ -530,8 +536,8 @@ mod tests {
         for p in [
             sym_sock,
             sym_hop,
-            sym_run.join("sub/broker.sock"),
-            sym_sub.join("../broker.sock"),
+            sym_run.join("broker/broker.sock"),
+            sym_sub.join("../broker/broker.sock"),
         ] {
             assert!(is_system_run_path(&p).unwrap(), "{}", p.display());
             assert_eq!(

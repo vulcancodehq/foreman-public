@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.vulcancodehq.foreman.qad</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/foreman-qad</string>
+        <string>--run-as</string>
+        <string>vulcan-qa</string>
+        <string>--config</string>
+        <string>/etc/pair/qad.json</string>
+        <string>--lane-socket</string>
+        <string>/var/run/foreman/qa-lane.sock</string>
+        <string>--founder-socket</string>
+        <string>/var/run/foreman/qa-founder.sock</string>
+        <string>--broker-socket</string>
+        <string>/var/run/foreman/broker.sock</string>
+        <string>--diag-socket</string>
+        <string>/var/run/foreman/diag.sock</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/foreman/qad.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/foreman/qad.err.log</string>
+</dict>
+</plist>

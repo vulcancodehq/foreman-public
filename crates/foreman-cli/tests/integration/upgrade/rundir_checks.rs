@@ -2,7 +2,7 @@ use super::*;
 use crate::upgrade::install::parse_elevated;
 use crate::upgrade::rundir::{Rundir, discover_lane_socket, plist_path};
 
-const SOCKET: &str = "/var/run/foreman/lane/foremand-lane.sock";
+pub(super) const SOCKET: &str = "/var/run/foreman/lane/foremand-lane.sock";
 const PRIVATE_SOCKET: &str = "/private/var/run/foreman/lane/foremand-lane.sock";
 
 #[test]
@@ -121,6 +121,23 @@ fn rundir_discovery_uses_the_running_daemon_then_its_launchagent_or_config_home(
 
 #[test]
 fn rundir_only_matches_plain_children_of_either_macos_run_dir_alias() {
+    let tmp = TempDir::new().unwrap();
+    let sidecars = tmp.path().join("LaunchDaemons");
+    write_file(
+        &sidecars.join("com.vulcancodehq.foreman.relayd.plist"),
+        "<plist/>",
+        0o644,
+    );
+    let managed = |socket: &str, launchd_dir: &Path| {
+        let rundir = Rundir::new(
+            Ok(Some(socket.into())),
+            DirOwner { uid: 501, gid: 20 },
+            RundirRoots::system(),
+            Path::new(rundir::HELPER_PATH),
+            launchd_dir,
+        );
+        (rundir.is_managed(), rundir.manages_lane())
+    };
     for (socket, matches) in [
         (SOCKET, true),
         (PRIVATE_SOCKET, true),
@@ -136,18 +153,16 @@ fn rundir_only_matches_plain_children_of_either_macos_run_dir_alias() {
         ("/var/run/foreman/broker/foremand-lane.sock", false),
         ("/private/var/run/foreman/QA/foremand-lane.sock", false),
     ] {
-        assert_eq!(
-            Rundir::new(
-                Ok(Some(socket.into())),
-                DirOwner { uid: 501, gid: 20 },
-                RundirRoots::system(),
-                Path::new(rundir::HELPER_PATH),
-                Path::new("/Library/LaunchDaemons"),
-            )
-            .is_managed(),
-            matches,
-            "{socket}"
-        );
+        assert_eq!(managed(socket, tmp.path()), (matches, matches), "{socket}");
+    }
+    for (socket, expected) in [
+        (SOCKET, (true, true)),
+        ("/var/run/foreman/foremand-lane.sock", (true, false)),
+        ("/tmp/foreman/lane/foremand-lane.sock", (true, false)),
+        ("/var/run/foreman/broker/foremand-lane.sock", (false, false)),
+        ("/var/run/foreman/lane/..", (false, false)),
+    ] {
+        assert_eq!(managed(socket, &sidecars), expected, "{socket}");
     }
 }
 
@@ -1122,6 +1137,22 @@ fn upgrade_recovers_the_lane_record_after_foremand_restarts() {
     }
 }
 
+pub(super) fn provisioned_env_without_launchagent(tmp: &TempDir) -> UpgradeEnv {
+    let env = provisioned_env(tmp);
+    fs::remove_file(services::foremand_launchagent(env.home.as_deref()).unwrap()).unwrap();
+    env
+}
+
+pub(super) fn provisioned_env(tmp: &TempDir) -> UpgradeEnv {
+    let env = rundir_env(tmp);
+    let mut ops = FakeOps::new_happy("0.266.6", "aarch64-apple-darwin");
+    ops.rundir = Some(env.rundir_roots.clone());
+    ops.absent_account = None;
+    let (out, code) = execute_upgrade(test_rpc(true), default_args(), &env, &ops).unwrap();
+    assert_eq!(code, EXIT_OK, "{:#?}", out.steps);
+    env
+}
+
 pub(super) fn rundir_env(tmp: &TempDir) -> UpgradeEnv {
     let mut env = make_env(tmp, Platform::MacOs);
     env.uid = current_euid().max(1);
@@ -1143,7 +1174,7 @@ pub(super) fn rundir_env(tmp: &TempDir) -> UpgradeEnv {
     env
 }
 
-fn write_launchagent(path: &Path, args: Vec<&str>) {
+pub(super) fn write_launchagent(path: &Path, args: Vec<&str>) {
     create_dirs(path.parent().unwrap());
     let mut manifest = plist::Dictionary::new();
     manifest.insert(

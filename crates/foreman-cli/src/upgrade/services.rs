@@ -9,7 +9,10 @@ use serde_json::Value;
 
 use super::ops::{CmdOutput, first_non_empty};
 use super::paths::is_safe_env_base_dir;
-use super::{Platform, UpgradeEnv, UpgradeOps, UpgradeRun, UpgradeStep, progress};
+use super::sidecars::{RestartRoute, Sidecar};
+use super::{
+    Platform, Preview, UpgradeEnv, UpgradeOps, UpgradeRun, UpgradeStep, manifests, progress,
+};
 use crate::{RpcOptions, posix::quote_posix_arg};
 
 const LAUNCHD_BOOTSTRAP_ATTEMPTS: usize = 4;
@@ -18,8 +21,10 @@ const LAUNCHD_UNLOAD_POLLS: u32 = 60;
 const LAUNCHD_ROLLBACK_UNLOAD_POLLS: u32 = 4;
 const LAUNCHD_UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FOREMAND_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.foremand";
-const BROKERD_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.brokerd";
+pub(super) const BROKERD_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.brokerd";
 pub(super) const FOREMAND_STEP: &str = "service-foremand";
+pub(super) const BROKER_NOT_RESTARTED: &str =
+    "com.vulcancodehq.foreman.brokerd did not restart. Once it does, run `foreman upgrade --force`";
 
 pub(crate) const SYSTEM_LAUNCHDAEMONS_DIR: &str = "/Library/LaunchDaemons";
 pub(super) const POST_RESTART_DOCTOR_MAX_RETRIES: usize = 6;
@@ -185,6 +190,7 @@ impl ServiceTarget {
 
 #[derive(Default)]
 pub(super) struct ManifestChanges {
+    pub(super) mode: ServiceMode,
     pub(super) foremand: bool,
     pub(super) current_sidecars: BTreeSet<String>,
     pub(super) blocked_sidecars: BTreeMap<String, String>,
@@ -199,25 +205,51 @@ impl ManifestChanges {
                 Some(SidecarRefresh::Failed)
             )
     }
+
+    fn broker_is_down(&self) -> bool {
+        let unconfirmed = matches!(
+            self.sidecars.get(BROKERD_LAUNCHD_LABEL),
+            Some(SidecarRefresh::Restarted(step)) if step.status == "failed"
+        );
+        unconfirmed || (self.mode == ServiceMode::Upgrade && self.kept_previous_broker())
+    }
+
+    /// Restarts a loaded broker that an upgrade has not restarted yet. Returns whether the
+    /// sidecars that depend on it may follow.
+    pub(super) fn restart_broker_first(&mut self, run: &UpgradeRun<'_>) -> Result<bool, String> {
+        let pending = self.mode == ServiceMode::Upgrade
+            && !self.kept_previous_broker()
+            && !self.sidecars.contains_key(BROKERD_LAUNCHD_LABEL);
+        let broker = run
+            .services
+            .iter()
+            .find(|svc| pending && svc.installed && svc.label == BROKERD_LAUNCHD_LABEL);
+        if let Some(broker) = broker
+            && run.ops.is_service_loaded(broker)?
+            && let Some(sidecar) = Sidecar::of(run, broker)
+        {
+            let refresh = SidecarRefresh::Restarted(sidecar.restart(run));
+            self.sidecars.insert(broker.label.clone(), refresh);
+        }
+        Ok(!self.broker_is_down())
+    }
 }
 
 pub(super) enum SidecarRefresh {
-    Reloaded,
+    /// The service step of a sidecar that already restarted, or failed to.
+    Restarted(UpgradeStep),
     Inactive,
     Failed,
 }
 
 impl SidecarRefresh {
     fn service_step(&self, service: &ServiceTarget) -> UpgradeStep {
-        let (status, detail) = match self {
-            Self::Reloaded => ("ok", format!("reloaded {}", service.label)),
-            Self::Inactive => ("skipped", format!("not loaded/active: {}", service.label)),
-            Self::Failed => (
-                "skipped",
-                format!("plist refresh failed for {}", service.label),
-            ),
+        let detail = match self {
+            Self::Restarted(step) => return step.clone(),
+            Self::Inactive => format!("not loaded/active: {}", service.label),
+            Self::Failed => format!("plist refresh failed for {}", service.label),
         };
-        UpgradeStep::new(&service.step_name, status, detail)
+        UpgradeStep::new(&service.step_name, "skipped", detail)
     }
 }
 
@@ -372,16 +404,50 @@ fn doctor_has_transient_daemon_failure(
     })
 }
 
-pub(super) fn preview(run: &UpgradeRun<'_>, reinstall: bool, steps: &mut Vec<UpgradeStep>) {
+fn preview_sidecar_restart(run: &UpgradeRun<'_>, svc: &ServiceTarget, out: &mut Preview) {
+    let (name, label) = (&svc.step_name, &svc.label);
+    match run.ops.is_service_loaded(svc) {
+        Ok(true) => {}
+        Ok(false) => return out.step(name, "skipped", format!("not loaded/active: {label}")),
+        Err(err) => return out.step(name, "failed", err),
+    }
+    let Some(sidecar) = Sidecar::of(run, svc) else {
+        let command = format!("sudo {} {}", svc.program, svc.args.join(" "));
+        out.step(name, "planned", command);
+        return out.sudo(name, format!("{label} is a system service"));
+    };
+    if manifests::starts_as_root(run, svc) {
+        return out.step(name, "planned", "reloaded with its new plist");
+    }
+    match sidecar.route(run) {
+        RestartRoute::Rpc => out.step(
+            name,
+            "planned",
+            format!("restart {label} over its socket, or reload it if its plist template changes"),
+        ),
+        RestartRoute::Refused(err) => {
+            out.step(name, "failed", format!("cannot restart {label}: {err}"));
+        }
+        RestartRoute::Launchctl(reason) => {
+            match svc.preview_launchd_reload() {
+                Ok(detail) => out.step(name, "planned", detail),
+                Err(err) => out.step(name, "failed", err),
+            }
+            out.sudo(name, reason);
+        }
+    }
+}
+
+pub(super) fn preview(run: &UpgradeRun<'_>, reinstall: bool, out: &mut Preview) {
     if run.args.skip_services {
-        steps.push(UpgradeStep::new(
-            "services",
-            "skipped",
-            "--skip-services set",
-        ));
+        out.step("services", "skipped", "--skip-services set");
         return;
     }
     for svc in &run.services {
+        if svc.installed && svc.use_sudo && reinstall {
+            preview_sidecar_restart(run, svc, out);
+            continue;
+        }
         let step = if !svc.installed {
             UpgradeStep::new(
                 &svc.step_name,
@@ -394,38 +460,35 @@ pub(super) fn preview(run: &UpgradeRun<'_>, reinstall: bool, steps: &mut Vec<Upg
                 Err(error) => UpgradeStep::new(&svc.step_name, "failed", error),
             }
         } else {
-            let detail = match (svc.use_sudo, reinstall) {
-                (true, true) => format!(
-                    "sudo {} {} (if loaded/active)",
-                    svc.program,
-                    svc.args.join(" ")
-                ),
-                (true, false) => format!("check whether {} is loaded/active", svc.label),
-                (false, true) => format!(
+            let detail = if svc.use_sudo {
+                format!("check whether {} is loaded/active", svc.label)
+            } else if reinstall {
+                format!(
                     "start {} if unloaded and unreachable, or restart it if loaded",
                     svc.label
-                ),
-                (false, false) => format!(
+                )
+            } else {
+                format!(
                     "start {} if unloaded and unreachable, or restart a loaded service if it is unreachable, it does not report the installed version or a launchd manifest changes",
                     svc.label
-                ),
+                )
             };
             UpgradeStep::new(&svc.step_name, "planned", detail)
         };
-        steps.push(step);
+        out.steps.push(step);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ServiceMode {
     Upgrade,
+    #[default]
     Converge,
 }
 
 pub(super) fn restart(
     run: &UpgradeRun<'_>,
     changed: &ManifestChanges,
-    mode: ServiceMode,
     foremand_running: bool,
     steps: &mut Vec<UpgradeStep>,
 ) -> Result<BTreeSet<String>, CliError> {
@@ -438,12 +501,15 @@ pub(super) fn restart(
         ));
         return Ok(restarted);
     }
+    let mode = changed.mode;
+    let mut broker_is_down = changed.broker_is_down();
     for svc in &run.services {
         if let Some(refresh) = changed.sidecars.get(&svc.label) {
-            if matches!(refresh, SidecarRefresh::Reloaded) {
+            let step = refresh.service_step(svc);
+            if step.status == "ok" {
                 restarted.insert(svc.step_name.clone());
             }
-            steps.push(refresh.service_step(svc));
+            steps.push(step);
             continue;
         }
         if !svc.installed {
@@ -459,6 +525,14 @@ pub(super) fn restart(
                 &svc.step_name,
                 "failed",
                 format!("left {} as it is because {reason}", svc.label),
+            ));
+            continue;
+        }
+        if broker_is_down {
+            steps.push(UpgradeStep::new(
+                &svc.step_name,
+                "skipped",
+                format!("left {} as it is because {BROKER_NOT_RESTARTED}", svc.label),
             ));
             continue;
         }
@@ -483,10 +557,14 @@ pub(super) fn restart(
             continue;
         }
         let reload = mode == ServiceMode::Upgrade || (changed.foremand && !svc.use_sudo);
-        let step = svc.start_or_restart(run, loaded, reload);
+        let step = match Sidecar::of(run, svc) {
+            Some(sidecar) => sidecar.restart(run),
+            None => svc.start_or_restart(run, loaded, reload),
+        };
         if step.status == "ok" {
             restarted.insert(svc.step_name.clone());
         }
+        broker_is_down |= svc.label == BROKERD_LAUNCHD_LABEL && step.status == "failed";
         steps.push(step);
     }
     Ok(restarted)

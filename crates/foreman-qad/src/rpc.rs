@@ -41,6 +41,7 @@ const MAX_PNG_B64_BYTES: usize = MAX_ENCODED_PNG_BYTES.div_ceil(3) * 4;
 #[strum(prefix = "qa.", serialize_all = "snake_case")]
 pub enum QaOp {
     Ping,
+    Restart,
     Assess,
     Cancel,
     Publish,
@@ -63,8 +64,8 @@ impl QaOp {
 }
 
 /// Lane-channel calls allow `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status` for lane and
-/// founder peers. Assessment, cancellation, watch observations and automatic gate revocation
-/// require the founder channel.
+/// founder peers. Restart, assessment, cancellation, watch observations and automatic gate
+/// revocation require the founder channel.
 pub const fn is_op_allowed_on_channel(ch: QaChannel, role: Option<PeerRole>, op: QaOp) -> bool {
     if !is_peer_allowed_on_channel(ch, role) {
         return false;

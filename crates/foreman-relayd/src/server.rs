@@ -1,7 +1,7 @@
 //! Unix-domain socket server and capability-enforced RPC dispatcher for `foreman-relayd`.
 //!
 //! Lane peers may invoke allowlisted GraphQL and GitHub CLI operations with valid capabilities.
-//! The founder peer may invoke only `relay.ping`.
+//! The founder peer may invoke only `relay.ping` and `relay.restart`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -23,8 +23,8 @@ use foreman_protocol::relay::{
 };
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilityError, CapabilitySecret, ExpectedBinding, LaneAccount,
-    MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RepoSlug, RpcError, RpcRequest,
-    RpcResponse, verify_capability,
+    MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RepoSlug, RestartAck, RpcError,
+    RpcRequest, RpcResponse, verify_capability,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -42,6 +42,8 @@ use crate::peer::{Clock, SystemClock, is_connection_allowed, lane_account_for_ro
 use crate::proxy::{GraphqlCall, ProxyError, ScrubbedResponse, UpstreamProxy, scrub_bytes};
 
 pub use foreman_protocol::{ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_INVALID_PARAMS, ERR_UNKNOWN_OP};
+
+const RESTART_OP: &str = "relay.restart";
 
 /// Fallback lifetime for revocations synced without an explicit expiry.
 pub use foreman_protocol::MAX_CAPABILITY_TTL_SECS as DEFAULT_REVOKED_CAP_TTL_SECS;
@@ -359,6 +361,12 @@ impl RelayService {
         if op_name == "relay.ping" {
             return self.handle_ping(req.id, role);
         }
+        if op_name == RESTART_OP {
+            return match RestartAck::authorize(Some(role), RESTART_OP, req.params) {
+                Ok(ack) => RpcResponse::ok(req.id, json!(ack)),
+                Err(err) => RpcResponse::err(req.id, err),
+            };
+        }
 
         let Some(account) = lane_account_for_role(Some(role)) else {
             return RpcResponse::err(
@@ -398,6 +406,8 @@ impl RelayService {
             "role": role.as_str(),
             "capability_secret_loaded": loaded,
             "broker_generation": generation,
+            "pid": std::process::id(),
+            "restart_supported": true,
         });
         if let Some(account) = lane_account_for_role(Some(role))
             && let Some(obj) = body.as_object_mut()
@@ -923,7 +933,10 @@ impl RpcHandler for RelayRpcHandler {
         _conn: &'a mut RpcConnection,
     ) -> IpcBoxFuture<'a, RpcAction> {
         let role = self.service.config().uid_map.resolve(peer.uid);
-        Box::pin(async move { RpcAction::Respond(self.service.handle_request(role, req).await) })
+        let restart = req.op() == Some(RESTART_OP);
+        Box::pin(async move {
+            RpcAction::respond_to(restart, self.service.handle_request(role, req).await)
+        })
     }
 }
 

@@ -100,8 +100,8 @@ impl UpgradeRun<'_> {
             format!("already on version {}; reconciling local setup (pass --force to reinstall binaries)", target.version),
         ));
         let stage = staging_dir(&self.env.temp_dir)?;
-        let mut manifests =
-            manifests::prepare(self, &assets, stage.path(), None).map_err(CliError::runtime)?;
+        let mut manifests = manifests::prepare(self, &assets, stage.path(), ServiceMode::Converge)
+            .map_err(CliError::runtime)?;
         steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage.path()));
         manifests.blocked_sidecars = self.prepare_sidecars(&assets, stage.path(), steps);
         let changed = manifests::apply(self, &assets, stage.path(), manifests, steps)
@@ -205,18 +205,14 @@ impl UpgradeRun<'_> {
         mut changed: ManifestChanges,
         steps: &mut Vec<UpgradeStep>,
     ) -> Result<(&'static str, i32), CliError> {
-        let mode = if self.needs_native_install(target.version) {
-            ServiceMode::Upgrade
-        } else {
-            ServiceMode::Converge
-        };
+        let mode = changed.mode;
         let foremand_running = matches!(initial_status, Ok(Some(_)));
         changed.foremand |= mode == ServiceMode::Converge
             && foremand_running
             && !self.args.skip_services
             && !changed.kept_previous_broker()
             && self.ops.foremand_version(&self.rpc).as_ref() != Ok(&self.env.current_version);
-        let restarted = services::restart(self, &changed, mode, foremand_running, steps)?;
+        let restarted = services::restart(self, &changed, foremand_running, steps)?;
         legacy_sockets::remove(self, &changed.current_sidecars, steps);
         let refreshed = restarted
             .contains(FOREMAND_STEP)
@@ -256,7 +252,7 @@ impl UpgradeRun<'_> {
         let bundle = native_dir.join(&asset.top);
         verify_extracted_native_bundle(&bundle).map_err(CliError::runtime)?;
         let assets = SharedAssets::open(&bundle).map_err(CliError::runtime)?;
-        let mut manifests = manifests::prepare(self, &assets, stage, Some(&self.prefix))
+        let mut manifests = manifests::prepare(self, &assets, stage, ServiceMode::Upgrade)
             .map_err(CliError::runtime)?;
         self.install_native(&bundle, steps)?;
         steps.push(SystemHelper::roles(self.env).apply(self, &assets, stage));

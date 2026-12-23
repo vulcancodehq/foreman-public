@@ -2,8 +2,10 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::rpc::RpcError;
+use crate::types::PeerRole;
 
 pub const ERR_FORBIDDEN: &str = "forbidden";
 pub const ERR_UNKNOWN_OP: &str = "unknown_op";
@@ -23,6 +25,33 @@ pub const ERR_OUTSIDE_GOAL: &str = "outside_goal";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyParams {}
+
+/// Acknowledgement that a sidecar sends before it drains and exits for a `*.restart` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartAck {
+    pub ok: bool,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<Uuid>,
+}
+
+impl RestartAck {
+    /// Accepts a parameterless `op` from the founder peer and refuses every other peer.
+    pub fn authorize(role: Option<PeerRole>, op: &str, params: Value) -> Result<Self, RpcError> {
+        if role != Some(PeerRole::Founder) {
+            return Err(RpcError::new(
+                ERR_FORBIDDEN,
+                format!("{op} requires the founder peer"),
+            ));
+        }
+        parse_empty_params(params, op)?;
+        Ok(Self {
+            ok: true,
+            pid: std::process::id(),
+            generation: None,
+        })
+    }
+}
 
 /// Strict parameter object carrying a single `job_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

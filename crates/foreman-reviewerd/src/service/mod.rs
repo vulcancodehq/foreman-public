@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use foreman_git::ConflictOracle;
 use foreman_github::GitHubClient;
-use foreman_protocol::{PeerRole, RpcError, RpcRequest, RpcResponse};
+use foreman_protocol::{PeerRole, RestartAck, RpcError, RpcRequest, RpcResponse};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
@@ -260,6 +260,10 @@ impl ReviewerService {
         };
         match op {
             ReviewerOp::Ping => self.handle_ping(req.id, role, req.params),
+            ReviewerOp::Restart => match RestartAck::authorize(Some(role), &op_name, req.params) {
+                Ok(ack) => RpcResponse::ok(req.id, json!(ack)),
+                Err(err) => RpcResponse::err(req.id, err),
+            },
             ReviewerOp::Review => self.handle_review(req.id, req.params).await,
             ReviewerOp::Discuss => self.handle_discuss(req.id, req.params).await,
             ReviewerOp::Respond => self.handle_respond(req.id, req.params).await,
@@ -285,6 +289,8 @@ impl ReviewerService {
             json!({
                 "status": "ok",
                 "role": role.as_str(),
+                "pid": std::process::id(),
+                "restart_supported": true,
                 "backend": profile.as_ref().map(|profile| profile.backend.as_str()),
                 "model": profile.as_ref().map(|profile| &profile.model),
                 "effort": profile.as_ref().map(|profile| profile.effort.as_str()),

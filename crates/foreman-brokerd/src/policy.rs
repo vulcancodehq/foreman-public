@@ -25,6 +25,7 @@ impl PermissionLevel {
 #[strum(prefix = "broker.", serialize_all = "snake_case")]
 pub enum BrokerOp {
     Ping,
+    Restart,
     ControlPlaneToken,
     LaneToken,
     ReviewerToken,
@@ -104,6 +105,7 @@ pub const fn is_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
         PeerRole::Founder => matches!(
             op,
             BrokerOp::Ping
+                | BrokerOp::Restart
                 | BrokerOp::ControlPlaneToken
                 | BrokerOp::CapabilityMint
                 | BrokerOp::CapabilityRevoke

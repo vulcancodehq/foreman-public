@@ -786,14 +786,51 @@ async fn unix_socket_peer_auth_strict_ping_override_and_visual_qa_rejection() {
             .insert(field.into(), json!("x"));
         bad_cases.push(("reviewer.review", body, ERR_FORBIDDEN_OVERRIDE));
     }
+    bad_cases.push((
+        "reviewer.restart",
+        json!({}),
+        foreman_reviewerd::rpc::ERR_FORBIDDEN,
+    ));
     for (op, params, expected_code) in bad_cases {
         assert_eq!(
             rpc_call(&sock, op, params).await.error().unwrap().code,
             expected_code
         );
     }
-    let _ = stop_tx.send(true);
+    for (uid, params, expected_code) in [
+        (
+            UID_LANE_ROUTED,
+            json!({}),
+            foreman_reviewerd::rpc::ERR_FORBIDDEN,
+        ),
+        (UID_FOUNDER, json!({ "force": true }), ERR_INVALID_PARAMS),
+    ] {
+        let response = rpc_call_as(&auth, uid, &sock, "reviewer.restart", params).await;
+        assert_eq!(response.error().unwrap().code, expected_code);
+        let ping = rpc_call(&sock, "reviewer.ping", Value::Null).await;
+        let ping = ping.result().unwrap();
+        assert_eq!(ping["pid"], std::process::id());
+        assert_eq!(ping["restart_supported"], true);
+    }
+    let ack = rpc_call(&sock, "reviewer.restart", Value::Null).await;
+    assert_eq!(
+        ack.result().unwrap(),
+        &json!({"ok": true, "pid": std::process::id()})
+    );
     srv_task.await.unwrap().unwrap();
+    assert!(!sock.exists());
+    let review = json!({
+        "repo": "acme/app", "pr": 1, "head_sha": "a".repeat(40), "base_sha": "b".repeat(40),
+        "base_ref_name": "main"
+    });
+    let late = svc
+        .handle_request(
+            Some(PeerRole::Founder),
+            RpcRequest::new("reviewer.review", review),
+        )
+        .await;
+    assert_eq!(late.error().unwrap().code, "shutting_down");
+    drop(stop_tx);
     svc.store().shutdown().await.unwrap();
 }
 

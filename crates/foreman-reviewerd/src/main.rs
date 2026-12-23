@@ -8,7 +8,7 @@ use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, DEFAULT_LOG_DIR, DaemonCommonArgs, LaunchdProcessType, LaunchdSession,
     LaunchdSpec, SIDECAR_THROTTLE_SECS, bind_unix_socket, build_multi_thread_runtime,
     effective_home_dir, init_daemon_tracing, parse_octal_mode, prebind_and_drop_privileges,
-    render_launchd_plist, set_private_umask, shutdown_signal_channel,
+    render_launchd_plist, set_private_umask, shutdown_signal_pair,
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, REVIEWER_SOCKET};
 use foreman_reviewerd::backend::OsReviewBackend;
@@ -141,13 +141,16 @@ fn run_sync(cli: Cli) -> Result<(), String> {
             "foreman-reviewerd listening"
         );
 
-        let shutdown_rx = shutdown_signal_channel();
+        let (shutdown_tx, shutdown_rx) = shutdown_signal_pair();
         let checkpoint_task = svc
             .store()
             .spawn_wal_checkpoint_task(WAL_CHECKPOINT_INTERVAL, shutdown_rx.clone());
 
         svc.resume_pending_replies().await;
-        let serve_res = server.serve(shutdown_rx).await.map_err(|e| e.to_string());
+        let serve_res = server
+            .serve((shutdown_tx, shutdown_rx))
+            .await
+            .map_err(|e| e.to_string());
         checkpoint_task.abort();
         let _ = checkpoint_task.await;
         svc.shutdown().await;

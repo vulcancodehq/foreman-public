@@ -40,7 +40,7 @@ pub use daemon::{
 #[cfg(feature = "async-server")]
 pub use daemon::{
     DaemonCommonArgs, build_multi_thread_runtime, init_daemon_tracing, shutdown_signal_channel,
-    wait_for_shutdown_signal,
+    shutdown_signal_pair, wait_for_shutdown_signal,
 };
 pub use error::IpcError;
 #[cfg(feature = "async-server")]
@@ -65,7 +65,8 @@ pub use privilege::{
 #[cfg(feature = "async-server")]
 pub use server::{
     BoxFuture, CancelTarget, ERR_PAYLOAD_TOO_LARGE, RpcAction, RpcConnection, RpcHandler,
-    UnixRpcDaemonServer, UnixRpcServerConfig, serve_unix_rpc, serve_unix_rpc_with_authenticator,
+    ServerShutdown, UnixRpcDaemonServer, UnixRpcServerConfig, serve_unix_rpc,
+    serve_unix_rpc_with_authenticator,
 };
 pub use sync_client::{
     SyncRpcConfig, SyncUnixRpcClient, read_frame_sync, read_json_frame_sync, write_frame_sync,

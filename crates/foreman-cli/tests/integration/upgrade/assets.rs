@@ -711,7 +711,7 @@ fn sidecar_apply_reloads_or_restores_the_installed_definition() {
             Reloaded | BootoutInProgress => ("ok", vec!["bootout", "bootstrap"], 1),
             Inactive => ("ok", vec![], 1),
             Current => ("ok", vec!["bootout", "bootstrap"], 0),
-            Edited => ("differs", vec!["bootout", "bootstrap"], 0),
+            Edited => ("differs", vec![], 0),
             Skipped => ("skipped", vec!["bootout", "bootstrap"], 0),
             BootstrapFailed => (
                 "failed",

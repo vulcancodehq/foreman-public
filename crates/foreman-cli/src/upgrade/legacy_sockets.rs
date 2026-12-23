@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use foreman_protocol::{SidecarDirs, SocketEndpoint};
 
 use super::services::ServiceTarget;
-use super::{UpgradeRun, UpgradeStep};
+use super::{Preview, UpgradeRun, UpgradeStep, manifests};
 
 const STEP: &str = "legacy-sockets";
 
@@ -39,14 +39,21 @@ fn list(paths: &[PathBuf]) -> String {
     paths.join(", ")
 }
 
-pub(super) fn preview(run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
+pub(super) fn preview(run: &UpgradeRun<'_>, out: &mut Preview) {
     if run.args.skip_services {
         return;
     }
-    let found = existing_paths(run, &sidecars(run, |service| service.installed));
+    let managed = sidecars(run, |service| {
+        service.installed && !manifests::keeps_edited_plist(run, service)
+    });
+    let found = existing_paths(run, &managed);
     if !found.is_empty() {
-        let detail = format!("remove once unused: {}", list(&found));
-        steps.push(UpgradeStep::new(STEP, "planned", detail));
+        out.step(
+            STEP,
+            "planned",
+            format!("remove once unused: {}", list(&found)),
+        );
+        out.sudo(STEP, "sockets from an earlier release remain");
     }
 }
 

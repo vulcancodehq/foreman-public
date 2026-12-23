@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { helperDigestProblems, updateHelperDigests } from "./helper-digests.ts";
 import {
   checkRustSourceBudget,
   isRustSourceBudget,
@@ -387,16 +388,30 @@ function checkClippyAndSourceRatchets(update: boolean): boolean {
   return enforceBudget(update, raw, diags);
 }
 
+function checkHelperDigests(): boolean {
+  const problems = helperDigestProblems(root);
+  for (const problem of problems) console.error(problem);
+
+  return problems.length === 0;
+}
+
 const cliArgs = process.argv.slice(2);
-const unknownArgs = cliArgs.filter((arg) => arg !== "--update-budget");
+const unknownArgs = cliArgs.filter(
+  (arg) => arg !== "--update-budget" && arg !== "--update-helper-digests",
+);
 if (unknownArgs.length > 0) {
   console.error(
-    `usage: node scripts/check-rust-invariants.ts [--update-budget] (unknown: ${unknownArgs.join(", ")})`,
+    `usage: node scripts/check-rust-invariants.ts [--update-budget | --update-helper-digests] (unknown: ${unknownArgs.join(", ")})`,
   );
   process.exit(2);
 }
+if (cliArgs.includes("--update-helper-digests")) {
+  updateHelperDigests(root);
+  process.exit(checkHelperDigests() ? 0 : 1);
+}
 const update = cliArgs.includes("--update-budget");
 const results = [
+  checkHelperDigests(),
   ...zeroTokio.map((t) =>
     checkTree(
       ["-e", "normal", "-p", ...t],

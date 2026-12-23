@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foreman_protocol::{
-    FrameReader, MAX_CONTROL_FRAME_BYTES, ProtocolError, RpcError, RpcRequest, RpcResponse,
-    write_json_frame,
+    FrameReader, MAX_CONTROL_FRAME_BYTES, ProtocolError, RpcError, RpcPayload, RpcRequest,
+    RpcResponse, write_json_frame,
 };
 use nix::sys::socket::{MsgFlags, recv};
 use serde_json::Value;
@@ -77,6 +77,42 @@ pub enum CancelTarget {
     RepoPr { repo: String, pr_number: u64 },
 }
 
+/// Shutdown watch of a server, with the trigger that [`RpcAction::RespondAndShutdown`] fires.
+///
+/// Built from a sender and its receiver, the trigger also stops every other holder of the watch.
+/// Built from a receiver alone, it stops only the servers that share clones of this value.
+#[derive(Debug, Clone)]
+pub struct ServerShutdown {
+    trigger: watch::Sender<bool>,
+    requested: watch::Receiver<bool>,
+}
+
+impl ServerShutdown {
+    pub fn trigger(&self) {
+        self.trigger.send_replace(true);
+    }
+
+    async fn wait(mut self) {
+        let mut triggered = self.trigger.subscribe();
+        tokio::select! {
+            _ = self.requested.wait_for(|requested| *requested) => {}
+            _ = triggered.wait_for(|requested| *requested) => {}
+        }
+    }
+}
+
+impl From<watch::Receiver<bool>> for ServerShutdown {
+    fn from(requested: watch::Receiver<bool>) -> Self {
+        Self::from((watch::Sender::new(false), requested))
+    }
+}
+
+impl From<(watch::Sender<bool>, watch::Receiver<bool>)> for ServerShutdown {
+    fn from((trigger, requested): (watch::Sender<bool>, watch::Receiver<bool>)) -> Self {
+        Self { trigger, requested }
+    }
+}
+
 /// Owns the listener and its socket cleanup guard through active connection drain.
 #[derive(Debug)]
 pub struct UnixRpcDaemonServer {
@@ -115,7 +151,7 @@ impl UnixRpcDaemonServer {
     pub async fn serve(
         self,
         handler: Arc<dyn RpcHandler>,
-        shutdown: watch::Receiver<bool>,
+        shutdown: impl Into<ServerShutdown>,
     ) -> Result<(), IpcError> {
         self.serve_with_authenticator(handler, Arc::new(OsPeerAuthenticator), shutdown)
             .await
@@ -125,7 +161,7 @@ impl UnixRpcDaemonServer {
         self,
         handler: Arc<dyn RpcHandler>,
         authenticator: Arc<dyn PeerAuthenticator>,
-        shutdown: watch::Receiver<bool>,
+        shutdown: impl Into<ServerShutdown>,
     ) -> Result<(), IpcError> {
         self.serve_with_post_drain(handler, authenticator, shutdown, async {})
             .await
@@ -136,20 +172,18 @@ impl UnixRpcDaemonServer {
         self,
         handler: Arc<dyn RpcHandler>,
         authenticator: Arc<dyn PeerAuthenticator>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: impl Into<ServerShutdown>,
         post_drain: impl Future<Output = ()>,
     ) -> Result<(), IpcError> {
+        let shutdown = shutdown.into();
         let (listener, _cleanup) = self.socket.into_tokio_listener()?;
-        let result = serve_unix_rpc_with_authenticator(
-            listener,
+        let server = ConnectionServer::new(
             self.config,
             handler,
             authenticator,
-            async move {
-                let _ = shutdown.wait_for(|requested| *requested).await;
-            },
-        )
-        .await;
+            shutdown.trigger.clone(),
+        );
+        let result = server.serve(listener, shutdown.wait()).await;
         post_drain.await;
         result
     }
@@ -159,8 +193,21 @@ impl UnixRpcDaemonServer {
 #[derive(Debug)]
 pub enum RpcAction {
     Respond(RpcResponse),
+    /// Writes the response, then stops every server that shares the [`ServerShutdown`] trigger.
+    RespondAndShutdown(RpcResponse),
     Streamed,
     Close,
+}
+
+impl RpcAction {
+    /// Responds, and shuts down afterwards if `restart` was requested and the response accepts it.
+    pub fn respond_to(restart: bool, response: RpcResponse) -> Self {
+        if restart && matches!(response.payload, RpcPayload::Ok { .. }) {
+            Self::RespondAndShutdown(response)
+        } else {
+            Self::Respond(response)
+        }
+    }
 }
 
 /// Framed connection handle passed to [`RpcHandler::handle_request`].
@@ -408,39 +455,16 @@ pub async fn serve_unix_rpc_with_authenticator(
     authenticator: Arc<dyn PeerAuthenticator>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), IpcError> {
-    let server = Arc::new(ConnectionServer {
-        config,
-        handler,
-        authenticator,
-        global_sem: Arc::new(Semaphore::new(config.max_connections.max(1))),
-        uid_limiter: Arc::new(PerUidLimiter(Mutex::new(HashMap::new()))),
-    });
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    tokio::pin!(shutdown);
-    let result = accept_connections(
-        &listener,
-        &server,
-        shutdown.as_mut(),
-        &shutdown_rx,
-        &mut tasks,
-    )
-    .await;
-
-    let _ = shutdown_tx.send(true);
-    server.handler.on_shutdown();
-    drop(listener);
-    if !tasks.is_empty() {
-        let drain = async { while tasks.join_next().await.is_some() {} };
-        if tokio::time::timeout(config.shutdown_grace, drain)
-            .await
-            .is_err()
-        {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-        }
-    }
-    result.map_err(IpcError::Io)
+    let trigger = watch::Sender::new(false);
+    let mut triggered = trigger.subscribe();
+    ConnectionServer::new(config, handler, authenticator, trigger)
+        .serve(listener, async move {
+            tokio::select! {
+                () = shutdown => {}
+                _ = triggered.wait_for(|requested| *requested) => {}
+            }
+        })
+        .await
 }
 
 async fn accept_connections(
@@ -486,9 +510,59 @@ struct ConnectionServer {
     authenticator: Arc<dyn PeerAuthenticator>,
     global_sem: Arc<Semaphore>,
     uid_limiter: Arc<PerUidLimiter>,
+    trigger: watch::Sender<bool>,
 }
 
 impl ConnectionServer {
+    fn new(
+        config: UnixRpcServerConfig,
+        handler: Arc<dyn RpcHandler>,
+        authenticator: Arc<dyn PeerAuthenticator>,
+        trigger: watch::Sender<bool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            handler,
+            authenticator,
+            global_sem: Arc::new(Semaphore::new(config.max_connections.max(1))),
+            uid_limiter: Arc::new(PerUidLimiter(Mutex::new(HashMap::new()))),
+            trigger,
+        })
+    }
+
+    async fn serve(
+        self: Arc<Self>,
+        listener: UnixListener,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), IpcError> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        tokio::pin!(shutdown);
+        let result = accept_connections(
+            &listener,
+            &self,
+            shutdown.as_mut(),
+            &shutdown_rx,
+            &mut tasks,
+        )
+        .await;
+
+        let _ = shutdown_tx.send(true);
+        self.handler.on_shutdown();
+        drop(listener);
+        if !tasks.is_empty() {
+            let drain = async { while tasks.join_next().await.is_some() {} };
+            if tokio::time::timeout(self.config.shutdown_grace, drain)
+                .await
+                .is_err()
+            {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+            }
+        }
+        result.map_err(IpcError::Io)
+    }
+
     fn spawn(
         self: &Arc<Self>,
         stream: UnixStream,
@@ -566,14 +640,23 @@ impl ConnectionServer {
                 Ok(_) => self.handler.handle_request(peer, req, conn).await,
                 Err(err) => RpcAction::Respond(RpcResponse::err(req.id, err)),
             };
-            let keep_open = match action {
-                RpcAction::Respond(resp) => conn.send_response(&resp).await.is_ok(),
-                RpcAction::Streamed => !conn.broken,
-                RpcAction::Close => false,
-            };
-            if !keep_open {
+            if !self.finish(conn, action).await {
                 break;
             }
+        }
+    }
+
+    /// Completes `action` and returns whether the connection stays open.
+    async fn finish(&self, conn: &mut RpcConnection, action: RpcAction) -> bool {
+        match action {
+            RpcAction::Respond(resp) => conn.send_response(&resp).await.is_ok(),
+            RpcAction::RespondAndShutdown(resp) => {
+                let _ = conn.send_response(&resp).await;
+                self.trigger.send_replace(true);
+                false
+            }
+            RpcAction::Streamed => !conn.broken,
+            RpcAction::Close => false,
         }
     }
 }
@@ -616,7 +699,107 @@ async fn read_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Restartable {
+        entered: Notify,
+        release: Notify,
+        shutdowns: AtomicUsize,
+    }
+
+    impl RpcHandler for Restartable {
+        fn on_shutdown(&self) {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn handle_request<'a>(
+            &'a self,
+            _peer: PeerCredentials,
+            req: RpcRequest,
+            _conn: &'a mut RpcConnection,
+        ) -> BoxFuture<'a, RpcAction> {
+            Box::pin(async move {
+                let response = match req.op() {
+                    Some("refused") => RpcResponse::err(req.id, RpcError::new("forbidden", "no")),
+                    _ => RpcResponse::ok(req.id, Value::Null),
+                };
+                if req.op() == Some("slow") {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                RpcAction::respond_to(req.op() != Some("slow"), response)
+            })
+        }
+    }
+
+    async fn send(stream: &mut UnixStream, op: &str) {
+        let request = RpcRequest::new(op, Value::Null);
+        write_json_frame(stream, &request, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+    }
+
+    async fn receive(stream: &mut UnixStream) -> Option<RpcResponse> {
+        FrameReader::new()
+            .read_json_frame(stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_accepted_restart_is_acknowledged_then_drains_every_server_on_the_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["restarted.sock", "sibling.sock"].map(|name| dir.path().join(name));
+        let handler = Arc::new(Restartable::default());
+        let (trigger, mut requested) = watch::channel(false);
+        let servers = paths.each_ref().map(|path| {
+            let server =
+                UnixRpcDaemonServer::bind(path, 0o600, None, UnixRpcServerConfig::default());
+            let shutdown = (trigger.clone(), requested.clone());
+            tokio::spawn(server.unwrap().serve(handler.clone(), shutdown))
+        });
+
+        let mut slow = UnixStream::connect(&paths[1]).await.unwrap();
+        send(&mut slow, "slow").await;
+        handler.entered.notified().await;
+        let mut idle = UnixStream::connect(&paths[1]).await.unwrap();
+        let mut refused = UnixStream::connect(&paths[0]).await.unwrap();
+        send(&mut refused, "refused").await;
+        assert!(!receive(&mut refused).await.unwrap().is_ok());
+        assert!(!*requested.borrow());
+
+        let mut caller = UnixStream::connect(&paths[0]).await.unwrap();
+        send(&mut caller, "restart").await;
+        assert!(receive(&mut caller).await.unwrap().is_ok());
+        assert!(receive(&mut caller).await.is_none());
+        requested.wait_for(|requested| *requested).await.unwrap();
+        assert!(receive(&mut idle).await.is_none());
+
+        handler.release.notify_one();
+        assert!(receive(&mut slow).await.unwrap().is_ok());
+        for server in servers {
+            server.await.unwrap().unwrap();
+        }
+        assert_eq!(handler.shutdowns.load(Ordering::SeqCst), 2);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[tokio::test]
+    async fn a_restart_stops_a_server_without_a_shared_trigger_even_if_its_caller_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let server = UnixRpcDaemonServer::bind(&path, 0o600, None, UnixRpcServerConfig::default());
+        let (_stop, requested) = watch::channel(false);
+        let handler = Arc::new(Restartable::default());
+        let server = tokio::spawn(server.unwrap().serve(handler, requested));
+        let mut caller = UnixStream::connect(&path).await.unwrap();
+        send(&mut caller, "restart").await;
+        drop(caller);
+        server.await.unwrap().unwrap();
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn daemon_keeps_the_socket_locked_during_post_drain_cleanup() {

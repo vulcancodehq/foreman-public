@@ -309,8 +309,11 @@ async fn refuses_every_non_lane_peer_uid_and_allows_primary_and_routed_only() {
         .call_as(UID_FOUNDER, "relay.ping", Value::Null)
         .await;
     assert!(founder_ping.is_ok(), "Founder relay.ping must succeed");
-    assert_eq!(founder_ping.result().unwrap()["role"], json!("founder"));
-    assert!(founder_ping.result().unwrap().get("account").is_none());
+    let founder_ping = founder_ping.result().unwrap();
+    assert_eq!(founder_ping["pid"], std::process::id());
+    assert_eq!(founder_ping["restart_supported"], true);
+    assert_eq!(founder_ping["role"], json!("founder"));
+    assert!(founder_ping.get("account").is_none());
 
     for (op, params) in [
         (
@@ -336,17 +339,45 @@ async fn refuses_every_non_lane_peer_uid_and_allows_primary_and_routed_only() {
     ] {
         harness.expect_connection_refused_as(uid).await;
 
-        let direct = harness
-            .service
-            .handle_request(role_opt, RpcRequest::new("relay.ping", Value::Null))
-            .await;
-        assert_eq!(
-            direct.error().expect("non-lane role must fail").code,
-            ERR_FORBIDDEN
-        );
+        for op in ["relay.ping", "relay.restart"] {
+            let direct = harness
+                .service
+                .handle_request(role_opt, RpcRequest::new(op, Value::Null))
+                .await;
+            assert_eq!(
+                direct.error().expect("non-lane role must fail").code,
+                ERR_FORBIDDEN
+            );
+        }
     }
 
     harness.stop().await;
+}
+
+#[tokio::test]
+async fn only_a_parameterless_founder_restart_stops_the_relay() {
+    let harness = TestRelayHarness::start().await;
+    for (uid, params, code) in [
+        (UID_LANE_PRIMARY, json!({}), ERR_FORBIDDEN),
+        (UID_LANE_ROUTED, json!({}), ERR_FORBIDDEN),
+        (UID_FOUNDER, json!({"force": true}), ERR_INVALID_PARAMS),
+    ] {
+        let response = harness.call_as(uid, "relay.restart", params).await;
+        assert_eq!(response.error().unwrap().code, code, "{uid}");
+        let ping = harness.call_as(uid, "relay.ping", Value::Null).await;
+        assert!(ping.is_ok(), "{uid}");
+    }
+
+    let ack = harness
+        .call_as(UID_FOUNDER, "relay.restart", Value::Null)
+        .await;
+
+    assert_eq!(
+        ack.result().unwrap(),
+        &json!({"ok": true, "pid": std::process::id()})
+    );
+    harness.server_task.await.unwrap().unwrap();
+    assert!(!harness.socket_path.exists());
 }
 
 #[tokio::test]

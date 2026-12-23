@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod source_digest;
+
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -18,6 +21,10 @@ use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR};
 const MAX_REQUEST_BYTES: u64 = 4096;
 
 fn main() {
+    if asks_for_source_digest(std::env::args_os().skip(1)) {
+        println!("{}", source_digest::SOURCE_DIGEST);
+        process::exit(EXIT_OK);
+    }
     let result = if current_euid() != 0 {
         Err("the roles helper must run as root".to_owned())
     } else if std::env::args_os().nth(1).is_some() {
@@ -34,6 +41,10 @@ fn main() {
         let _ = writeln!(stdout);
     }
     process::exit(code);
+}
+
+fn asks_for_source_digest(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().eq(["--source-digest"])
 }
 
 fn read_request() -> Result<Vec<u8>, String> {

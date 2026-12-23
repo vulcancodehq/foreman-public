@@ -11,7 +11,7 @@ use std::sync::Arc;
 use foreman_git::RepoSlug;
 use foreman_ipc::{CancelTarget, PeerCredentials};
 use foreman_protocol::diag::SyncMirrorParams;
-use foreman_protocol::{PeerRole, RpcError, RpcRequest, RpcResponse};
+use foreman_protocol::{PeerRole, RestartAck, RpcError, RpcRequest, RpcResponse};
 use foreman_runtime::{DirectPipeTransport, SessionTransport};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -25,6 +25,8 @@ use crate::workspace::DiagWorkspaceManager;
 use jobs::{Cancellation, JobRegistry};
 pub use server::DiagServer;
 use watch_events::{DiagnosticChange, DiagnosticWatch};
+
+const RESTART_OP: &str = "diag.restart";
 
 fn err(code: &'static str, msg: impl Display) -> RpcError {
     RpcError::new(code, msg.to_string())
@@ -204,8 +206,10 @@ impl DiagService {
                         as u64,
                     warm_browser: self.browser.is_warm(),
                     mirror_root: self.workspaces.mirrors().root().to_owned(),
+                    restart_supported: true,
                 })
             }
+            RESTART_OP => to_json(RestartAck::authorize(Some(role), op, params)?),
             "diag.sync_mirror" => {
                 if role != PeerRole::Founder {
                     return Err(err(ERR_FORBIDDEN, "mirror sync requires the founder peer"));

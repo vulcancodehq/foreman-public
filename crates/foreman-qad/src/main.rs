@@ -12,7 +12,7 @@ use foreman_ipc::{
     LaunchdProcessType, LaunchdSession, LaunchdSpec, PrebindOutcome, SIDECAR_THROTTLE_SECS,
     build_multi_thread_runtime, current_euid, effective_home_dir, init_daemon_tracing,
     parse_octal_mode, prebind_and_drop_privileges, render_launchd_plist, set_private_umask,
-    shutdown_signal_channel,
+    shutdown_signal_pair,
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, QA_FOUNDER_SOCKET, QA_LANE_SOCKET};
 use foreman_qad::broker::{DEFAULT_BROKER_RPC_TIMEOUT, UnixQaBrokerClient};
@@ -192,12 +192,12 @@ async fn serve(
         "foreman-qad listening"
     );
 
-    let sd_rx = shutdown_signal_channel();
+    let (sd_tx, sd_rx) = shutdown_signal_pair();
     let cp_task = svc
         .store()
         .spawn_wal_checkpoint_task(WAL_CHECKPOINT_INTERVAL, sd_rx.clone());
 
-    let res = server.serve(sd_rx).await;
+    let res = server.serve((sd_tx, sd_rx)).await;
     cp_task.abort();
     let _ = cp_task.await;
     let _ = svc.store().shutdown().await;

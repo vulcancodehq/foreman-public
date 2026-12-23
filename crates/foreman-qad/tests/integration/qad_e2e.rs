@@ -250,8 +250,8 @@ fn spawn_qad_with_backends(
         broker,
         cap,
         vis,
-        tx,
-        task: tokio::spawn(srv.serve(rx)),
+        tx: tx.clone(),
+        task: tokio::spawn(srv.serve((tx, rx))),
     }
 }
 
@@ -407,7 +407,7 @@ async fn dual_socket_channel_peer_isolation_and_lane_saturation_cannot_starve_fo
         (UID_LANE_PRIMARY, limits),
     );
     let lane_ops = [QaOp::Ping, QaOp::Publish, QaOp::Gate, QaOp::Status];
-    let fnd_only = [QaOp::Assess, QaOp::Cancel];
+    let fnd_only = [QaOp::Assess, QaOp::Cancel, QaOp::Restart];
 
     for role in ALL_ROLES.iter().copied().map(Some).chain([None]) {
         let lp = matches!(
@@ -500,6 +500,54 @@ async fn dual_socket_channel_peer_isolation_and_lane_saturation_cannot_starve_fo
 
     let _ = rig.tx.send(true);
     rig.task.await.unwrap().unwrap();
+    rig.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_on_the_founder_socket_alone_stops_both_listeners() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("qad.db")).unwrap();
+    let rig = spawn_qad(
+        dir.path(),
+        "http://127.0.0.1:1".into(),
+        store,
+        (BTreeMap::new(), ""),
+        (UID_FOUNDER, Default::default()),
+    );
+    let (lane, founder) = (&rig.cfg.lane_socket_path, &rig.cfg.founder_socket_path);
+    for (socket, params, code, supported) in [
+        (lane, json!({}), ERR_FORBIDDEN, false),
+        (founder, json!({"force": true}), ERR_INVALID_PARAMS, true),
+    ] {
+        let response = rpc_raw(socket, "qa.restart", params).await;
+        assert_eq!(response.error().unwrap().code, code);
+        let ping = rpc_ok(socket, "qa.ping", json!({})).await;
+        assert_eq!(ping["restart_supported"], supported);
+    }
+    assert!(!*rig.tx.borrow());
+    let mut open_lane = UnixStream::connect(lane).await.unwrap();
+    let mut lane_reader = FrameReader::new();
+    let ping = RpcRequest::new("qa.ping", Value::Null);
+    write_json_frame(&mut open_lane, &ping, MAX_F)
+        .await
+        .unwrap();
+    let pong: Option<RpcResponse> = lane_reader
+        .read_json_frame(&mut open_lane, MAX_F)
+        .await
+        .unwrap();
+    assert!(pong.unwrap().is_ok());
+
+    let ack = rpc_ok(founder, "qa.restart", Value::Null).await;
+
+    assert_eq!(ack, json!({"ok": true, "pid": std::process::id()}));
+    let closed: Option<RpcResponse> = lane_reader
+        .read_json_frame(&mut open_lane, MAX_F)
+        .await
+        .unwrap();
+    assert!(closed.is_none());
+    rig.task.await.unwrap().unwrap();
+    assert!(*rig.tx.borrow());
+    assert!(!lane.exists() && !founder.exists());
     rig.svc.store().shutdown().await.unwrap();
 }
 

@@ -5,20 +5,24 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use foreman_ipc::IpcError;
+use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::privilege::rundir::{Accounts, DirOwner, SystemAccounts};
-use foreman_protocol::StatusParams;
-use serde_json::Value;
+use foreman_ipc::{IpcError, SyncRpcConfig, SyncUnixRpcClient};
+use foreman_protocol::{ERR_UNKNOWN_OP, SocketEndpoint, StatusParams};
+use serde_json::{Value, json};
 
 use super::archive::GhReleaseInfo;
 use super::install::{ElevatedOperation, SystemAsset, elevated_install};
 use super::lane_pair;
 use super::services::ServiceTarget;
+use super::sidecars::{SidecarCallError, SidecarReply};
 use crate::RpcOptions;
 use crate::doctor::run_command_bounded;
 use crate::rpc_client::RpcClientError;
+
+const SOURCE_DIGEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CmdOutput {
@@ -71,6 +75,16 @@ pub(super) trait UpgradeOps {
         asset: SystemAsset,
         json_mode: bool,
     ) -> Result<(), String>;
+    /// Runs `helper --source-digest`. The caller must have checked that it trusts the file.
+    fn helper_source_digest(&self, helper: &Path) -> Result<CmdOutput, String>;
+    /// Calls a parameterless `op` on a sidecar socket after checking the peer UID.
+    fn call_sidecar(
+        &self,
+        endpoint: SocketEndpoint,
+        socket: &Path,
+        op: &str,
+        timeout: Duration,
+    ) -> Result<SidecarReply, SidecarCallError>;
     fn run_as_lane(&self, user: &str, args: &[String]) -> Result<CmdOutput, String>;
     fn is_service_loaded(&self, svc: &ServiceTarget) -> Result<bool, String>;
     fn run_service_command(
@@ -87,6 +101,7 @@ pub(super) trait UpgradeOps {
         timeout_ms: Option<u64>,
     ) -> Result<CmdOutput, String>;
     fn sleep(&self, dur: Duration);
+    fn now(&self) -> Instant;
 }
 
 pub(super) struct RealUpgradeOps;
@@ -117,7 +132,7 @@ impl UpgradeOps for RealUpgradeOps {
 
     fn foremand_version(&self, rpc: &RpcOptions<'_>) -> Result<String, String> {
         let ping = rpc
-            .call_unary_raw("ping", &serde_json::json!({}))
+            .call_unary_raw("ping", &json!({}))
             .map_err(|err| err.to_string())?;
         ping["version"]
             .as_str()
@@ -293,6 +308,43 @@ impl UpgradeOps for RealUpgradeOps {
         lane_pair::lane_home(user)
     }
 
+    fn helper_source_digest(&self, helper: &Path) -> Result<CmdOutput, String> {
+        let program = helper
+            .to_str()
+            .ok_or_else(|| format!("{} is not a UTF-8 path", helper.display()))?;
+        run_command_bounded(program, &["--source-digest"], SOURCE_DIGEST_TIMEOUT)
+            .map(|out| CmdOutput {
+                exit_code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+            .map_err(|err| format!("cannot run {program}: {err}"))
+    }
+
+    fn call_sidecar(
+        &self,
+        endpoint: SocketEndpoint,
+        socket: &Path,
+        op: &str,
+        timeout: Duration,
+    ) -> Result<SidecarReply, SidecarCallError> {
+        let uid = resolve_sidecar_expected_peer_uid(socket, endpoint, None)
+            .map_err(|err| SidecarCallError::Failed(err.to_string()))?;
+        let config = SyncRpcConfig {
+            read_timeout: Some(timeout),
+            write_timeout: Some(timeout),
+            expected_peer_uid: Some(uid),
+            ..SyncRpcConfig::default()
+        };
+        let mut client = SyncUnixRpcClient::connect(socket, config).map_err(sidecar_error)?;
+        let peer_pid = client
+            .peer_credentials()
+            .ok()
+            .and_then(|peer| u32::try_from(peer.pid?).ok());
+        let result = client.call(op, json!({})).map_err(sidecar_error)?;
+        Ok(SidecarReply { peer_pid, result })
+    }
+
     fn run_as_lane(&self, user: &str, args: &[String]) -> Result<CmdOutput, String> {
         let mut argv = lane_pair::sudo_env(user).to_vec();
         argv.extend(args.iter().map(String::as_str));
@@ -395,6 +447,25 @@ impl UpgradeOps for RealUpgradeOps {
 
     fn sleep(&self, dur: Duration) {
         std::thread::sleep(dur);
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+fn sidecar_error(err: IpcError) -> SidecarCallError {
+    match &err {
+        IpcError::Connect { source, .. }
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            SidecarCallError::Unreachable(err.to_string())
+        }
+        IpcError::Remote { code, .. } if code == ERR_UNKNOWN_OP => SidecarCallError::UnknownOp,
+        _ => SidecarCallError::Failed(err.to_string()),
     }
 }
 

@@ -4,12 +4,11 @@ use std::time::Duration;
 
 use foreman_ipc::{
     BoundUnixSocket, BoxFuture, IpcError, PeerCredentials, RpcAction, RpcConnection, RpcHandler,
-    UnixRpcDaemonServer, UnixRpcServerConfig,
+    ServerShutdown, UnixRpcDaemonServer, UnixRpcServerConfig,
 };
 use foreman_protocol::{MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, RpcError, RpcRequest};
-use tokio::sync::watch;
 
-use super::{DiagService, err};
+use super::{DiagService, RESTART_OP, err};
 use crate::peer::{PeerAuthenticator, is_peer_role_allowed};
 use crate::rpc::ERR_FORBIDDEN;
 
@@ -45,11 +44,12 @@ impl RpcHandler for DiagService {
         req: RpcRequest,
         conn: &'a mut RpcConnection,
     ) -> BoxFuture<'a, RpcAction> {
+        let restart = req.op() == Some(RESTART_OP);
         Box::pin(async move {
-            RpcAction::Respond(
-                self.handle_connected_request(peer, req, conn.wait_closed())
-                    .await,
-            )
+            let response = self
+                .handle_connected_request(peer, req, conn.wait_closed())
+                .await;
+            RpcAction::respond_to(restart, response)
         })
     }
 }
@@ -93,7 +93,7 @@ impl DiagServer {
         self.service.sweep_orphaned_dirs().await
     }
 
-    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), IpcError> {
+    pub async fn serve(self, shutdown: impl Into<ServerShutdown>) -> Result<(), IpcError> {
         let handler: Arc<dyn RpcHandler> = self.service.clone();
         let result = self
             .server

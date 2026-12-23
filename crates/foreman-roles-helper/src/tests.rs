@@ -255,3 +255,20 @@ fn concurrent_sets_never_lose_an_update() {
         assert_eq!(choice.model, model, "{role} {harness}");
     }
 }
+
+#[test]
+fn only_the_lone_flag_asks_for_the_embedded_source_digest() {
+    for (args, expected) in [
+        (&["--source-digest"][..], true),
+        (&[], false),
+        (&["--source-digest", "extra"], false),
+        (&["extra", "--source-digest"], false),
+        (&["--source-digest="], false),
+    ] {
+        let args = args.iter().map(OsString::from);
+        assert_eq!(asks_for_source_digest(args.clone()), expected, "{args:?}");
+    }
+    assert!(foreman_protocol::is_sha256_hex(
+        source_digest::SOURCE_DIGEST
+    ));
+}

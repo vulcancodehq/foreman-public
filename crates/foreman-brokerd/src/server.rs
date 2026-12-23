@@ -13,7 +13,7 @@ use foreman_ipc::server::{
     UnixRpcServerConfig,
 };
 use foreman_ipc::{IpcError, OsPeerAuthenticator, PeerAuthenticator, PeerCredentials};
-use foreman_protocol::{PeerRole, RpcError, RpcRequest, RpcResponse};
+use foreman_protocol::{PeerRole, RestartAck, RpcError, RpcRequest, RpcResponse};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -198,6 +198,7 @@ impl BrokerService {
 
         match op {
             BrokerOp::Ping => self.handle_ping(req.id, role),
+            BrokerOp::Restart => self.handle_restart(req.id, role, req.params),
             BrokerOp::ControlPlaneToken => {
                 self.handle_token_request(req.id, req.params, TokenKind::ControlPlane)
                     .await
@@ -234,6 +235,19 @@ impl BrokerService {
         }
     }
 
+    fn handle_restart(&self, id: Uuid, role: PeerRole, params: Value) -> RpcResponse {
+        match RestartAck::authorize(Some(role), BrokerOp::Restart.as_str(), params) {
+            Ok(ack) => serialize_result(
+                id,
+                RestartAck {
+                    generation: Some(self.generation),
+                    ..ack
+                },
+            ),
+            Err(err) => RpcResponse::err(id, err),
+        }
+    }
+
     fn handle_ping(&self, id: Uuid, role: PeerRole) -> RpcResponse {
         if !matches!(
             role,
@@ -253,31 +267,33 @@ impl BrokerService {
             .control_plane_app
             .as_ref()
             .filter(|_| self.secrets.pem_for(TokenKind::ControlPlane).is_some());
-        RpcResponse::ok(
-            id,
-            json!({
-                "status": "ok",
-                "generation": self.generation,
-                "role": role.as_str(),
-                "control_plane_app_configured": control_plane_app.is_some(),
-                "control_plane_app_id": control_plane_app.map(|app| app.app_id),
-                "repositories": self.config.repositories,
-                "permissions": {
-                    "lane": self.config.lanes_app.permissions,
-                    "reviewer": reviewer_permissions(),
-                    "qa": self.config.qa_app.as_ref().map(|_| qa_permissions()),
-                    "evidence": self.config.evidence_app.as_ref().map(|_| qa_evidence_write_permissions()),
-                },
-                "secrets_loaded": {
-                    "lanes_key": self.secrets.lanes_app_pem.is_some(),
-                    "reviewer_key": self.secrets.reviewer_app_pem.is_some(),
-                    "qa_key": self.secrets.qa_app_pem.is_some(),
-                    "evidence_key": self.secrets.evidence_app_pem.is_some(),
-                    "reviewer_credential": !self.secrets.reviewer_credential_env.is_empty(),
-                    "capability_secret_mlocked": self.secrets.capability_secret.is_mlocked(),
-                }
-            }),
-        )
+        let mut status = json!({
+            "status": "ok",
+            "generation": self.generation,
+            "role": role.as_str(),
+            "control_plane_app_configured": control_plane_app.is_some(),
+            "control_plane_app_id": control_plane_app.map(|app| app.app_id),
+            "repositories": self.config.repositories,
+            "permissions": {
+                "lane": self.config.lanes_app.permissions,
+                "reviewer": reviewer_permissions(),
+                "qa": self.config.qa_app.as_ref().map(|_| qa_permissions()),
+                "evidence": self.config.evidence_app.as_ref().map(|_| qa_evidence_write_permissions()),
+            },
+            "secrets_loaded": {
+                "lanes_key": self.secrets.lanes_app_pem.is_some(),
+                "reviewer_key": self.secrets.reviewer_app_pem.is_some(),
+                "qa_key": self.secrets.qa_app_pem.is_some(),
+                "evidence_key": self.secrets.evidence_app_pem.is_some(),
+                "reviewer_credential": !self.secrets.reviewer_credential_env.is_empty(),
+                "capability_secret_mlocked": self.secrets.capability_secret.is_mlocked(),
+            }
+        });
+        if role == PeerRole::Founder {
+            status["pid"] = json!(std::process::id());
+            status["restart_supported"] = json!(true);
+        }
+        RpcResponse::ok(id, status)
     }
 
     async fn handle_token_request(&self, id: Uuid, params: Value, kind: TokenKind) -> RpcResponse {
@@ -636,7 +652,10 @@ impl RpcHandler for BrokerRpcHandler {
         _conn: &'a mut RpcConnection,
     ) -> IpcBoxFuture<'a, RpcAction> {
         let role = self.service.config().uid_map.resolve(peer.uid);
-        Box::pin(async move { RpcAction::Respond(self.service.handle_request(role, req).await) })
+        let restart = req.op() == Some(BrokerOp::Restart.as_str());
+        Box::pin(async move {
+            RpcAction::respond_to(restart, self.service.handle_request(role, req).await)
+        })
     }
 }
 

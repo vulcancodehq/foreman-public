@@ -2,36 +2,38 @@ use super::assets::{plist_asset, plist_name};
 use super::rundir_checks::{SOCKET, rundir_env, write_launchagent};
 use super::*;
 
-const VERSION: &str = "0.266.6";
+pub(super) const VERSION: &str = "0.266.6";
 const FLAT_SOCKET: &str = "/var/run/foreman/foremand-lane.sock";
-const SERVICES: [&str; 5] = ["brokerd", "relayd", "reviewerd", "qad", "diagd"];
+pub(super) const SERVICES: [&str; 5] = ["brokerd", "relayd", "reviewerd", "qad", "diagd"];
 
 fn template(dir: &str, service: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     fs::read_to_string(root.join(dir).join(plist_name(service))).unwrap()
 }
 
-fn root_launched(service: &str) -> String {
+pub(super) fn root_launched(service: &str) -> String {
     template("tests/fixtures/launchd-0.318.0", service)
 }
 
-fn bundled(service: &str) -> String {
+pub(super) fn bundled(service: &str) -> String {
     template("../../scripts/launchd", service)
 }
 
-fn edited(plist: String) -> String {
+pub(super) fn edited(plist: String) -> String {
     plist.replace("<string>Standard</string>", "<string>Adaptive</string>")
 }
 
-struct Host {
-    env: UpgradeEnv,
-    ops: FakeOps,
-    prefix: PathBuf,
+pub(super) struct Host {
+    pub(super) env: UpgradeEnv,
+    pub(super) ops: FakeOps,
+    pub(super) prefix: PathBuf,
+    pub(super) skip_doctor: bool,
+    pub(super) force: bool,
     releases: PathBuf,
 }
 
 impl Host {
-    fn upgrading_from_root_sidecars(tmp: &TempDir, lane_socket: Option<&str>) -> Self {
+    pub(super) fn upgrading_from_root_sidecars(tmp: &TempDir, lane_socket: Option<&str>) -> Self {
         let env = rundir_env(tmp);
         fs::remove_file(services::foremand_launchagent(env.home.as_deref()).unwrap()).unwrap();
         fs::remove_dir_all(env.home.as_deref().unwrap().join(".config")).unwrap();
@@ -44,13 +46,15 @@ impl Host {
         let host = Self {
             env,
             prefix: tmp.path().join("prefix"),
+            skip_doctor: false,
+            force: false,
             releases: tmp.path().join("releases"),
             ops,
         };
         host.with_share(root_launched)
     }
 
-    fn with_binaries_already_installed(mut self) -> Self {
+    pub(super) fn with_binaries_already_installed(mut self) -> Self {
         self.env.current_version = VERSION.to_owned();
         write_release(&lane_pair::release_root(&self.releases, VERSION), "current");
         write_file(
@@ -61,7 +65,7 @@ impl Host {
         self.with_share(bundled)
     }
 
-    fn with_share(mut self, plist: fn(&str) -> String) -> Self {
+    pub(super) fn with_share(mut self, plist: fn(&str) -> String) -> Self {
         for service in SERVICES {
             let asset = plist_asset(service);
             write_file(&self.prefix.join(&asset), &plist(service), 0o644);
@@ -70,11 +74,11 @@ impl Host {
         self
     }
 
-    fn manifest(&self, service: &str) -> PathBuf {
+    pub(super) fn manifest(&self, service: &str) -> PathBuf {
         self.env.system_launchd_dir.join(plist_name(service))
     }
 
-    fn install(&self, service: &str, plist: &str) {
+    pub(super) fn install(&self, service: &str, plist: &str) {
         let bin = format!("{}/bin/", self.prefix.display());
         let plist = plist.replace("/usr/local/bin/foreman-", &format!("{bin}foreman-"));
         write_file(&self.manifest(service), &plist, 0o644);
@@ -90,18 +94,22 @@ impl Host {
         self.env.rundir_roots.run_dir.join(name)
     }
 
-    fn leave_dead_flat_socket(&self, name: &str) {
+    pub(super) fn leave_dead_flat_socket(&self, name: &str) {
         create_dirs(&self.env.rundir_roots.run_dir);
         drop(UnixListener::bind(self.flat(name)).unwrap());
         write_file(&self.flat(&format!("{name}.lock")), "", 0o600);
     }
 
-    fn load_foremand(&self) {
+    pub(super) fn load_foremand(&self) {
         let agent = services::foremand_launchagent(self.env.home.as_deref()).unwrap();
         write_launchagent(&agent, vec!["/prefix/bin/foremand"]);
     }
 
-    fn upgrade(&self, mode: UpgradeModeFlags) -> (UpgradeOutput, i32) {
+    pub(super) fn release_plist(&mut self, service: &str, plist: String) {
+        self.ops.native_assets.insert(plist_asset(service), plist);
+    }
+
+    pub(super) fn upgrade(&self, mode: UpgradeModeFlags) -> (UpgradeOutput, i32) {
         self.try_upgrade(mode).unwrap()
     }
 
@@ -109,12 +117,14 @@ impl Host {
         let args = UpgradeArgs {
             mode,
             releases_dir: Some(self.releases.clone()),
+            skip_doctor: self.skip_doctor,
+            force: self.force,
             ..default_args()
         };
         execute_upgrade(test_rpc(true), args, &self.env, &self.ops)
     }
 
-    fn launchctl_calls(&self, service: &str) -> Vec<String> {
+    pub(super) fn launchctl_calls(&self, service: &str) -> Vec<String> {
         let label = format!("com.vulcancodehq.foreman.{service}");
         self.ops
             .service_calls
@@ -132,11 +142,11 @@ const CHECK: UpgradeModeFlags = UpgradeModeFlags {
     check: true,
     dry_run: false,
 };
-const DRY_RUN: UpgradeModeFlags = UpgradeModeFlags {
+pub(super) const DRY_RUN: UpgradeModeFlags = UpgradeModeFlags {
     check: false,
     dry_run: true,
 };
-const APPLY: UpgradeModeFlags = UpgradeModeFlags {
+pub(super) const APPLY: UpgradeModeFlags = UpgradeModeFlags {
     check: false,
     dry_run: false,
 };

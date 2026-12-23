@@ -175,6 +175,7 @@ pub struct PingResponse {
     pub uptime_secs: u64,
     pub warm_browser: bool,
     pub mirror_root: PathBuf,
+    pub restart_supported: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

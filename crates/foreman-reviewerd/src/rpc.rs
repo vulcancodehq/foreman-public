@@ -65,6 +65,7 @@ const FORBIDDEN_PATH_KEYS: &[&str] = &[
 #[strum(prefix = "reviewer.", serialize_all = "snake_case")]
 pub enum ReviewerOp {
     Ping,
+    Restart,
     Review,
     Discuss,
     Respond,
@@ -80,7 +81,11 @@ impl ReviewerOp {
         <Self as strum::VariantArray>::VARIANTS
             .iter()
             .copied()
-            .find(|v| <&str>::from(v) == op)
+            .find(|v| v.as_str() == op)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 

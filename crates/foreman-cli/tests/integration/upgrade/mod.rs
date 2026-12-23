@@ -4,6 +4,8 @@ mod install;
 mod lane;
 mod rundir_checks;
 mod sidecar_migration;
+mod sidecar_restart;
+mod system_helpers;
 mod workflow;
 
 use std::cell::{Cell, RefCell};
@@ -13,12 +15,13 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::os::unix::net::UnixListener;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foreman_ipc::privilege::rundir::{Accounts, HelperRequest};
 use foreman_ipc::{IpcError, read_frame_sync, write_frame_sync};
 use foreman_protocol::{
     EXIT_USAGE_OR_ERROR, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse,
+    SocketEndpoint,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -34,6 +37,7 @@ use super::install::{
     resolve_elevated_installer,
 };
 use super::services::POST_RESTART_DOCTOR_RETRY_DELAY;
+use super::sidecars::{SidecarCallError, SidecarReply};
 use super::*;
 use crate::lane_pair::testing::{FakeLanes, create_dirs, write_file, write_release};
 use crate::posix::quote_posix_argv;
@@ -68,6 +72,93 @@ struct DoctorCall {
     timeout_ms: Option<u64>,
 }
 
+type SidecarResult = Result<SidecarReply, SidecarCallError>;
+
+/// Sidecar processes whose identity changes whenever they restart.
+#[derive(Default)]
+struct FakeSidecars {
+    legacy: bool,
+    unreachable: bool,
+    call_time: Duration,
+    sockets: RefCell<BTreeMap<String, Vec<PathBuf>>>,
+    boots: RefCell<BTreeMap<String, u32>>,
+    scripted: RefCell<BTreeMap<&'static str, VecDeque<SidecarResult>>>,
+}
+
+impl FakeSidecars {
+    fn boot(&self, sidecar: &str) {
+        *self
+            .boots
+            .borrow_mut()
+            .entry(sidecar.to_owned())
+            .or_default() += 1;
+    }
+
+    fn bootstrap(&self, sidecar: &str, plist: &Path) {
+        let plist = plist::Value::from_file(plist).ok();
+        let args = plist
+            .as_ref()
+            .and_then(|plist| plist.as_dictionary()?.get("ProgramArguments")?.as_array());
+        let sockets = args.into_iter().flatten().filter_map(|arg| {
+            let socket = Path::new(arg.as_string()?);
+            socket.strip_prefix("/var/run/foreman").ok()
+        });
+        let sockets = sockets.map(Path::to_owned).collect();
+        self.sockets
+            .borrow_mut()
+            .insert(sidecar.to_owned(), sockets);
+        self.boot(sidecar);
+    }
+
+    fn serves(&self, sidecar: &str, socket: &Path) -> bool {
+        let sockets = self.sockets.borrow();
+        sockets
+            .get(sidecar)
+            .is_none_or(|named| named.is_empty() || named.iter().any(|name| name == socket))
+    }
+
+    fn call(&self, op: &str) -> SidecarResult {
+        if let Some(reply) = self
+            .scripted
+            .borrow_mut()
+            .get_mut(op)
+            .and_then(VecDeque::pop_front)
+        {
+            return reply;
+        }
+        let (sidecar, verb) = op.split_once('.').unwrap();
+        let boots = self.boots.borrow().get(sidecar).copied().unwrap_or(0);
+        if self.unreachable && boots == 0 {
+            return Err(SidecarCallError::Unreachable(
+                "connection refused".to_owned(),
+            ));
+        }
+        let mut reply = sidecar_reply(100 + boots, &format!("generation-{boots}"));
+        match (verb, self.legacy && boots == 0) {
+            ("ping", false) => {}
+            ("ping", true) => {
+                reply.result = json!({"status": "ok", "generation": "generation-0"});
+            }
+            ("restart", false) => self.boot(sidecar),
+            ("restart", true) if sidecar == "relay" => {
+                return Err(SidecarCallError::Failed("forbidden".to_owned()));
+            }
+            ("restart", true) => return Err(SidecarCallError::UnknownOp),
+            _ => panic!("unexpected sidecar operation {op}"),
+        }
+        Ok(reply)
+    }
+}
+
+fn sidecar_reply(pid: u32, generation: &str) -> SidecarReply {
+    SidecarReply {
+        peer_pid: Some(pid),
+        result: json!({
+            "ok": true, "pid": pid, "generation": generation, "restart_supported": true
+        }),
+    }
+}
+
 struct FakeOps {
     status: RefCell<Result<Option<Value>, String>>,
     status_outs: RefCell<VecDeque<Result<Option<Value>, String>>>,
@@ -90,7 +181,9 @@ struct FakeOps {
     service_fail_on: Option<String>,
     rundir: Option<RundirRoots>,
     absent_account: Option<&'static str>,
+    system_uid: u32,
     foremand_version: String,
+    sidecars: FakeSidecars,
     doctor_out: CmdOutput,
     doctor_outs: RefCell<VecDeque<CmdOutput>>,
     doctor_lane_record: Option<(PathBuf, lane_pair::LaneRecord)>,
@@ -102,11 +195,15 @@ struct FakeOps {
     elevated_exe_contents: RefCell<Vec<Option<String>>>,
     bootstrap_failures: Cell<usize>,
     service_calls: RefCell<Vec<(bool, String, Vec<String>)>>,
+    restart_log: RefCell<Vec<String>>,
+    sidecar_timeouts: RefCell<Vec<(String, Duration)>>,
+    digest_queries: RefCell<Vec<(PathBuf, String)>>,
     host_calls: RefCell<Vec<(Vec<String>, String)>>,
     node_calls: RefCell<Vec<(Vec<String>, String)>>,
     status_timeouts: RefCell<Vec<Option<Duration>>>,
     doctor_calls: RefCell<Vec<DoctorCall>>,
     sleep_calls: RefCell<Vec<Duration>>,
+    clock: Cell<Instant>,
 }
 
 impl FakeOps {
@@ -264,7 +361,9 @@ impl FakeOps {
             service_fail_on: None,
             rundir: None,
             absent_account: Some("vulcan-qa"),
+            system_uid: current_euid(),
             foremand_version: ver.to_owned(),
+            sidecars: FakeSidecars::default(),
             doctor_out: CmdOutput {
                 exit_code: 0,
                 stdout: json!({
@@ -285,12 +384,22 @@ impl FakeOps {
             elevated_exe_contents: RefCell::new(Vec::new()),
             bootstrap_failures: Cell::new(0),
             service_calls: RefCell::new(Vec::new()),
+            restart_log: RefCell::default(),
+            sidecar_timeouts: RefCell::default(),
+            digest_queries: RefCell::default(),
             host_calls: RefCell::new(Vec::new()),
             node_calls: RefCell::new(Vec::new()),
             status_timeouts: RefCell::default(),
             doctor_calls: RefCell::new(Vec::new()),
             sleep_calls: RefCell::new(Vec::new()),
+            clock: Cell::new(Instant::now()),
         }
+    }
+}
+
+impl FakeOps {
+    fn advance(&self, elapsed: Duration) {
+        self.clock.set(self.clock.get() + elapsed);
     }
 }
 
@@ -491,7 +600,7 @@ impl UpgradeOps for FakeOps {
 
     fn system_asset_owner(&self) -> DirOwner {
         DirOwner {
-            uid: current_euid(),
+            uid: self.system_uid,
             gid: current_egid(),
         }
     }
@@ -514,6 +623,48 @@ impl UpgradeOps for FakeOps {
 
     fn lane_home(&self, user: &str) -> Result<Option<PathBuf>, String> {
         Ok(self.lanes.homes.get(user).cloned())
+    }
+
+    fn helper_source_digest(&self, helper: &Path) -> Result<CmdOutput, String> {
+        let contents = fs::read_to_string(helper).map_err(|err| err.to_string())?;
+        self.digest_queries
+            .borrow_mut()
+            .push((helper.to_owned(), contents.clone()));
+        let (exit_code, stdout) = match contents.split_once(' ') {
+            Some((kind @ ("digest" | "failing"), rest)) => (
+                i32::from(kind == "failing"),
+                format!("{}\n", rest.lines().next().unwrap()),
+            ),
+            Some(("legacy", _)) => (2, String::new()),
+            _ => (0, format!("{}\n", sha256_hex(contents.as_bytes()))),
+        };
+        Ok(CmdOutput {
+            exit_code,
+            stdout,
+            stderr: String::new(),
+        })
+    }
+
+    fn call_sidecar(
+        &self,
+        endpoint: SocketEndpoint,
+        socket: &Path,
+        op: &str,
+        timeout: Duration,
+    ) -> Result<SidecarReply, SidecarCallError> {
+        assert_eq!(socket.file_name().unwrap(), endpoint.filename());
+        self.restart_log.borrow_mut().push(op.to_owned());
+        self.sidecar_timeouts
+            .borrow_mut()
+            .push((op.to_owned(), timeout));
+        self.advance(self.sidecars.call_time.min(timeout));
+        let (sidecar, _) = op.split_once('.').unwrap();
+        let known = self.rundir.as_ref();
+        let relative = known.and_then(|roots| socket.strip_prefix(&roots.run_dir).ok());
+        if relative.is_some_and(|socket| !self.sidecars.serves(sidecar, socket)) {
+            return Err(SidecarCallError::Unreachable("no such socket".to_owned()));
+        }
+        self.sidecars.call(op)
     }
 
     fn run_as_lane(&self, user: &str, args: &[String]) -> Result<CmdOutput, String> {
@@ -546,6 +697,9 @@ impl UpgradeOps for FakeOps {
         self.service_calls
             .borrow_mut()
             .push((use_sudo, program.to_owned(), args.clone()));
+        if program == "launchctl" {
+            self.restart_log.borrow_mut().push(args[..2].join(" "));
+        }
         let remaining = self.bootstrap_failures.get();
         if remaining > 0 && args.first().is_some_and(|arg| arg == "bootstrap") {
             self.bootstrap_failures.set(remaining - 1);
@@ -602,6 +756,9 @@ impl UpgradeOps for FakeOps {
                     return Err("launchd is still tearing down the previous service".to_owned());
                 }
                 pending.remove(label);
+                let name = label.rsplit('.').next().unwrap();
+                self.sidecars
+                    .bootstrap(name.strip_suffix('d').unwrap(), Path::new(&args[2]));
                 Ok(())
             }
             _ => Ok(()),
@@ -641,6 +798,11 @@ impl UpgradeOps for FakeOps {
 
     fn sleep(&self, dur: Duration) {
         self.sleep_calls.borrow_mut().push(dur);
+        self.advance(dur);
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.get()
     }
 }
 

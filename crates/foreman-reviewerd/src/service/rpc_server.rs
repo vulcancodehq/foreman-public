@@ -2,16 +2,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use foreman_ipc::{
-    BoundUnixSocket, BoxFuture as IpcBoxFuture, IpcError, PeerCredentials, RpcAction,
-    RpcConnection, RpcHandler, UnixRpcDaemonServer, UnixRpcServerConfig, bind_unix_socket,
-};
-use foreman_protocol::{MAX_CONTROL_FRAME_BYTES, RpcError, RpcRequest};
-use tokio::sync::watch;
-
 use super::ReviewerService;
 use crate::peer::{OsPeerAuthenticator, PeerAuthenticator, is_peer_role_allowed};
-use crate::rpc::ERR_FORBIDDEN;
+use crate::rpc::{ERR_FORBIDDEN, ReviewerOp};
+use foreman_ipc::{
+    BoundUnixSocket, BoxFuture as IpcBoxFuture, IpcError, PeerCredentials, RpcAction,
+    RpcConnection, RpcHandler, ServerShutdown, UnixRpcDaemonServer, UnixRpcServerConfig,
+    bind_unix_socket,
+};
+use foreman_protocol::{MAX_CONTROL_FRAME_BYTES, RpcError, RpcRequest};
 
 pub const DEFAULT_REVIEWER_MAX_CONNECTIONS: usize = 64;
 pub const DEFAULT_REVIEWER_MAX_CONNECTIONS_PER_UID: usize = 32;
@@ -82,8 +81,12 @@ impl RpcHandler for ReviewerRpcHandler {
     ) -> IpcBoxFuture<'a, RpcAction> {
         let role = self.service.config().uid_map.resolve(peer.uid);
         let mut shutdown = conn.shutdown_rx();
+        let restart = req.op() == Some(ReviewerOp::Restart.as_str());
         Box::pin(async move {
             let fut = self.service.handle_request(role, req);
+            if restart {
+                return RpcAction::respond_to(restart, fut.await);
+            }
             tokio::pin!(fut);
             loop {
                 tokio::select! {
@@ -155,7 +158,7 @@ impl ReviewerServer {
         &self.service
     }
 
-    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), IpcError> {
+    pub async fn serve(self, shutdown: impl Into<ServerShutdown>) -> Result<(), IpcError> {
         let service = self.service;
         self.server
             .serve_with_post_drain(

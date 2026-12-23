@@ -180,6 +180,7 @@ impl IsolationBroker {
 fn valid_params_for(op: BrokerOp) -> Value {
     match op {
         BrokerOp::Ping
+        | BrokerOp::Restart
         | BrokerOp::ReviewerCredential
         | BrokerOp::CapabilitySyncSecret
         | BrokerOp::CapabilityRevocations
@@ -221,6 +222,10 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
 
     for (uid, role) in allowed_connection_roles {
         for &op in BrokerOp::ALL {
+            if (role, op) == (PeerRole::Founder, BrokerOp::Restart) {
+                assert!(is_op_allowed(role, op));
+                continue;
+            }
             let resp = harness
                 .call_as(uid, op.as_str(), valid_params_for(op))
                 .await;
@@ -1450,7 +1455,51 @@ async fn broker_ping_redacts_internal_telemetry_for_untrusted_lane_roles() {
                 && obj.contains_key("secrets_loaded")
                 && obj.contains_key("control_plane_app_configured")
         );
+        let founder = role == "founder";
+        assert_eq!(
+            (obj.get("pid"), obj.get("restart_supported")),
+            (
+                founder.then_some(&json!(std::process::id())),
+                founder.then_some(&json!(true))
+            ),
+            "{role}"
+        );
     }
 
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn only_a_parameterless_founder_restart_stops_the_broker() {
+    let harness = IsolationBroker::start();
+    let generation = harness.broker.service().generation();
+    for (uid, params, code) in [
+        (UID_LANE_PRIMARY, Value::Null, ERR_FORBIDDEN),
+        (UID_LANE_ROUTED, Value::Null, ERR_FORBIDDEN),
+        (UID_RELAY, Value::Null, ERR_FORBIDDEN),
+        (UID_REVIEWER, Value::Null, ERR_FORBIDDEN),
+        (UID_QA, Value::Null, ERR_FORBIDDEN),
+        (UID_FOUNDER, json!({"force": true}), "invalid_params"),
+    ] {
+        let resp = harness.call_as(uid, "broker.restart", params).await;
+        assert_eq!(resp.error().unwrap().code, code, "{uid}");
+        let ping = harness.call_as(uid, "broker.ping", Value::Null).await;
+        assert!(ping.is_ok(), "{uid}");
+    }
+
+    let resp = harness
+        .call_as(UID_FOUNDER, "broker.restart", json!({}))
+        .await;
+
+    assert_eq!(
+        resp.result().unwrap(),
+        &json!({"ok": true, "pid": std::process::id(), "generation": generation})
+    );
+    let socket = harness.broker.socket_path().to_owned();
+    wait_until_async(Duration::from_secs(5), || async {
+        (!socket.exists()).then_some(())
+    })
+    .await
+    .expect("the broker must exit without another signal");
     harness.stop().await;
 }

@@ -33,11 +33,13 @@ async fn peer_auth_matrix_allows_only_founder_and_qa_fail_closed() {
         env.auth.set_uid(u);
         let p: PingResponse = rpc_ok(&env.sock, "diag.ping", json!({})).await;
         assert_eq!((p.status.as_str(), p.warm_browser), ("ok", false));
+        assert!(p.restart_supported);
         assert_eq!(p.mirror_root, env.tmp.path().canonicalize().unwrap());
     }
     for (op, params) in [
         ("diag.watch_events", json!({})),
         ("diag.sync_mirror", json!("malformed")),
+        ("diag.restart", json!({})),
     ] {
         assert_eq!(
             err_code(rpc(&env.sock, op, params).await).as_deref(),
@@ -83,6 +85,7 @@ async fn peer_auth_matrix_allows_only_founder_and_qa_fail_closed() {
             ERR_FORBIDDEN_OVERRIDE,
         ),
         ("diag.status", json!({"job_id": "unknown"}), ERR_UNKNOWN_OP),
+        ("diag.restart", json!({"force": true}), ERR_INVALID_PARAMS),
     ] {
         assert_eq!(
             err_code(rpc(&env.sock, op, params).await).as_deref(),
@@ -103,6 +106,17 @@ async fn peer_auth_matrix_allows_only_founder_and_qa_fail_closed() {
         assert_dropped(&env.sock).await;
     }
     env.stop().await;
+}
+
+#[tokio::test]
+async fn a_founder_restart_acknowledges_drains_and_exits() {
+    let browser = Arc::new(MockBrowser::default());
+    let env = TestEnv::start(browser.clone(), UID_FOUNDER, 4, 2);
+    let ack: Value = rpc_ok(&env.sock, "diag.restart", Value::Null).await;
+    assert_eq!(ack, json!({"ok": true, "pid": std::process::id()}));
+    env.handle.await.unwrap().unwrap();
+    assert!(!env.sock.exists());
+    assert!(browser.st.lock().unwrap().shut_down);
 }
 
 #[tokio::test]

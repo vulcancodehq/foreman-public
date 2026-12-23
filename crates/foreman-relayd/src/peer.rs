@@ -2,8 +2,8 @@
 //!
 //! `PeerRole::LanePrimary` (`foreman-lane`) and `PeerRole::LaneRouted` (`foreman-routed`) may
 //! invoke allowlisted relay operations with valid capabilities. `PeerRole::Founder` is permitted
-//! strictly for `relay.ping` health checks and is hard-refused for all other operations. Every
-//! other UID is hard-refused at connection accept.
+//! strictly for `relay.ping` health checks and `relay.restart`, and is hard-refused for all other
+//! operations. Every other UID is hard-refused at connection accept.
 
 pub use foreman_ipc::peer::{
     Clock, OsPeerAuthenticator, PeerAuthenticator, PeerCredentials, PeerMapError, SystemClock,
@@ -13,7 +13,7 @@ use foreman_protocol::{LaneAccount, PeerRole};
 
 /// Returns `true` for peer roles permitted to connect to `foreman-relayd`.
 ///
-/// `PeerRole::Founder` is permitted solely for `relay.ping` health checks; all other ops
+/// `PeerRole::Founder` is permitted solely for `relay.ping` and `relay.restart`; all other ops
 /// require [`lane_account_for_role`] (`LanePrimary` or `LaneRouted`).
 pub const fn is_connection_allowed(role: Option<PeerRole>) -> bool {
     matches!(
@@ -24,7 +24,7 @@ pub const fn is_connection_allowed(role: Option<PeerRole>) -> bool {
 
 /// Derives the required [`LaneAccount`] strictly from the kernel-authenticated [`PeerRole`].
 ///
-/// Only [`PeerRole::LanePrimary`] and [`PeerRole::LaneRouted`] may invoke non-ping relay
+/// Only [`PeerRole::LanePrimary`] and [`PeerRole::LaneRouted`] may invoke capability-bound relay
 /// operations. Every other role (including `Founder`, `Reviewer`, `Qa`, `Relay`, `Broker`,
 /// `Diagnostic`, or unmapped `None`) returns `None` and is hard-refused.
 pub const fn lane_account_for_role(role: Option<PeerRole>) -> Option<LaneAccount> {

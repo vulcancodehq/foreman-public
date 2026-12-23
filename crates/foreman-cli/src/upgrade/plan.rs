@@ -3,7 +3,9 @@ use foreman_protocol::HarnessKind;
 use super::archive::parse_release_tag;
 use super::services::{self, user_service_manifest_path};
 use super::system_helper::SystemHelper;
-use super::{LaneAccounts, TargetRelease, UpgradeOutput, UpgradeRun, UpgradeStep, display_path};
+use super::{
+    LaneAccounts, Preview, TargetRelease, UpgradeOutput, UpgradeRun, UpgradeStep, display_path,
+};
 use super::{legacy_sockets, manifests};
 
 impl UpgradeRun<'_> {
@@ -91,7 +93,7 @@ impl UpgradeRun<'_> {
         &self,
         target: &TargetRelease<'_>,
         lanes: &LaneAccounts<'_>,
-        steps: &mut Vec<UpgradeStep>,
+        out: &mut Preview,
     ) {
         let TargetRelease {
             version,
@@ -102,12 +104,12 @@ impl UpgradeRun<'_> {
         let needs_install = self.needs_native_install(version);
         let dist = &assets.distribution;
         let dist_root = releases.join(version).join(&dist.top);
-        self.preview_binaries(target, needs_install, steps);
-        steps.push(SystemHelper::roles(self.env).preview());
+        self.preview_binaries(target, needs_install, out);
+        SystemHelper::roles(self.env).preview(self, !needs_install, out);
         if let Some(rundir) = &self.rundir {
-            rundir.preview(self, steps);
+            rundir.preview(self, !needs_install, out);
         }
-        manifests::preview(self, steps);
+        manifests::preview(self, out);
         let extract = if needs_install {
             format!("extract to {}", dist_root.display())
         } else {
@@ -118,7 +120,7 @@ impl UpgradeRun<'_> {
                 dist_root.display()
             )
         };
-        steps.extend([
+        out.steps.extend([
             UpgradeStep::new(
                 "foreman-skills",
                 "planned",
@@ -142,44 +144,45 @@ impl UpgradeRun<'_> {
                 ),
             ),
         ]);
-        self.preview_founder_plugins(&dist_root, *previous, needs_install, steps);
-        services::preview(self, needs_install, steps);
-        legacy_sockets::preview(self, steps);
-        lanes.report(Some(releases), version, "planned", steps);
+        self.preview_founder_plugins(&dist_root, *previous, needs_install, &mut out.steps);
+        services::preview(self, needs_install, out);
+        legacy_sockets::preview(self, out);
+        lanes.report(Some(releases), version, "planned", &mut out.steps);
         if self.args.skip_doctor {
-            steps.push(UpgradeStep::new("doctor", "skipped", "--skip-doctor set"));
+            out.step("doctor", "skipped", "--skip-doctor set");
         } else {
-            steps.push(UpgradeStep::new(
+            out.step(
                 "doctor",
                 "planned",
                 format!(
                     "{} doctor --json",
                     self.prefix.join("bin/foreman").display()
                 ),
-            ));
+            );
         }
     }
 
-    fn preview_binaries(
-        &self,
-        target: &TargetRelease<'_>,
-        needs_install: bool,
-        steps: &mut Vec<UpgradeStep>,
-    ) {
+    fn preview_binaries(&self, target: &TargetRelease<'_>, needs_install: bool, out: &mut Preview) {
         let version = target.version;
         if !needs_install {
-            steps.push(UpgradeStep::new(
+            out.step(
                 "version-check",
                 "up-to-date",
                 format!(
                     "already on version {version}; apply reconciles local setup, and --force reinstalls binaries"
                 ),
-            ));
+            );
             return;
+        }
+        if !self.ops.is_prefix_writable(&self.prefix) {
+            out.sudo(
+                "install-binaries",
+                format!("{} is not writable", self.prefix.display()),
+            );
         }
         let native = &target.assets.native;
         let dist = &target.assets.distribution;
-        steps.extend([
+        out.steps.extend([
             UpgradeStep::new("download", "planned", format!("gh release download v{version} --repo {} ({}, {}, {}, {})",
                 self.repo, native.tarball, native.checksum, dist.tarball, dist.checksum)),
             UpgradeStep::new("verify-checksums", "planned", format!("verify streaming SHA-256 of {} and {}", native.tarball, dist.tarball)),

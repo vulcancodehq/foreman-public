@@ -573,17 +573,11 @@ fn a_changed_launchd_manifest_retries_bootstrap_without_repeating_bootout() {
         let run = UpgradeRun::prepare(test_rpc(true), args, &env, &ops).unwrap();
         let mut steps = Vec::new();
         let changed = super::super::services::ManifestChanges {
+            mode: services::ServiceMode::Upgrade,
             foremand: true,
             ..Default::default()
         };
-        let restarted = services::restart(
-            &run,
-            &changed,
-            services::ServiceMode::Upgrade,
-            true,
-            &mut steps,
-        )
-        .unwrap();
+        let restarted = services::restart(&run, &changed, true, &mut steps).unwrap();
         assert_eq!(
             steps.last().unwrap().status,
             if failed_bootstraps == 4 {

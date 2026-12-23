@@ -349,6 +349,8 @@ fn offline_context_routes_ci_profile_upgrade_state_and_config_e2e() {
         assert_eq!(up["mode"], "check");
         assert_eq!(up["status"], "skipped");
         assert_eq!(up["target_version"], Value::Null);
+        assert!(up.get("sudo_prompts").is_none());
+        assert!(up.get("target_assets_inspected").is_none());
         #[cfg(target_os = "macos")]
         assert!(
             up["service_manifest"]
@@ -402,6 +404,10 @@ fn offline_context_routes_ci_profile_upgrade_state_and_config_e2e() {
         assert_eq!(up["dry_run"], true);
         assert_eq!(up["status"], "planned");
         assert_eq!(up["target_version"], "9.9.9");
+        assert_eq!(up["target_assets_inspected"], false);
+        for prompt in up["sudo_prompts"].as_array().unwrap() {
+            assert!(prompt["step"].is_string() && prompt["reason"].is_string());
+        }
         let steps = up["steps"].as_array().unwrap();
         let install = steps
             .iter()

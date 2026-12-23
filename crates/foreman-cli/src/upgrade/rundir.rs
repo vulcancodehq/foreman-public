@@ -18,7 +18,7 @@ use super::install::{
 use super::paths::is_safe_env_base_dir;
 use super::services::{ServiceTarget, foremand_launchagent, sidecar_launchd_manifests};
 use super::system_helper::{HELPER_MODE, SystemHelper};
-use super::{UpgradeRun, UpgradeStep};
+use super::{Preview, UpgradeRun, UpgradeStep};
 
 pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/foreman/rundir-helper";
 pub(crate) const REPAIR: &str = "run `foreman upgrade`";
@@ -408,15 +408,22 @@ impl Rundir {
         }
     }
 
-    pub(super) fn preview(&self, run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
+    pub(super) fn preview(&self, run: &UpgradeRun<'_>, inspect_target: bool, out: &mut Preview) {
+        let owner = run.ops.system_asset_owner();
         if self.is_managed() {
-            steps.push(SystemHelper::rundir(run.env).preview());
-            steps.push(UpgradeStep::new(STEP, "planned", self.location()));
+            SystemHelper::rundir(run.env).preview(run, inspect_target, out);
+            out.step(STEP, "planned", self.location());
+            let mut drift = Vec::from_iter(self.check_boot_plist(owner).err());
+            drift.extend(self.directory_differences(run.ops.accounts()));
+            if self.request().is_ok() && !drift.is_empty() {
+                out.sudo(STEP, drift.join(". "));
+            }
             return;
         }
-        let findings = self.findings(run.ops.system_asset_owner(), run.ops.accounts());
+        let findings = self.findings(owner, run.ops.accounts());
         if !findings.is_empty() {
             let detail = if self.can_retire(run) {
+                out.sudo(STEP, findings.join(". "));
                 format!(
                     "remove {}. {}",
                     self.manifest.display(),
@@ -425,7 +432,7 @@ impl Rundir {
             } else {
                 findings.join(". ")
             };
-            steps.push(UpgradeStep::new(STEP, "planned", detail));
+            out.step(STEP, "planned", detail);
         }
     }
 

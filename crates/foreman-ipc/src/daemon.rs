@@ -316,15 +316,25 @@ pub async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Creates a shutdown watch that turns `true` on `SIGINT`, on `SIGTERM` or through its sender.
+#[cfg(feature = "async-server")]
+pub fn shutdown_signal_pair() -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let signal = tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        signal.send_replace(true);
+    });
+    (tx, rx)
+}
+
 /// Spawns a background task that flips a `watch::Receiver<bool>` to `true` on `SIGINT` or `SIGTERM`.
 #[cfg(feature = "async-server")]
 pub fn shutdown_signal_channel() -> tokio::sync::watch::Receiver<bool> {
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        let _ = tx.send(true);
-    });
-    rx
+    shutdown_signal_pair().1
 }
 
 /// Builds a standard multi-threaded Tokio runtime with all drivers enabled.

@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use foreman_ipc::privilege::rundir::PRIVATE_RUN_DIR;
+use foreman_ipc::{TrustedFilePolicy, read_trusted_json};
+use foreman_protocol::{RUN_DIR, SocketEndpoint};
 use plist::{Dictionary, Value};
 use tempfile::NamedTempFile;
 
@@ -12,14 +15,19 @@ use super::distribution::is_regular_non_symlink_file;
 use super::install::{
     SharedAssets, SystemAsset, open_asset, read_asset, replace_installed, stage_asset,
 };
-use super::services::{ManifestChanges, ServiceTarget, SidecarRefresh};
-use super::{UpgradeRun, UpgradeStep};
+use super::services::{
+    BROKER_NOT_RESTARTED, BROKERD_LAUNCHD_LABEL, ManifestChanges, ServiceMode, ServiceTarget,
+    SidecarRefresh,
+};
+use super::sidecars::Sidecar;
+use super::{Preview, UpgradeRun, UpgradeStep};
 use crate::posix::quote_posix_argv;
 
 const BUNDLED_LAUNCHD: &str = "share/foreman/launchd";
 const DEFAULT_PREFIX: &str = "/usr/local";
 const DEFAULT_BIN: &str = "/usr/local/bin/";
 const PLIST_MODE: u32 = 0o644;
+const DEFERRED_PLIST: &str = "If its template changed in this release, the next run reports `differs` and prints the commands that update it by hand";
 
 struct Template {
     value: Dictionary,
@@ -53,6 +61,7 @@ struct SidecarUpdate<'a> {
 
 #[derive(Default)]
 pub(super) struct ManifestUpdate<'a> {
+    mode: ServiceMode,
     sidecars: Vec<SidecarUpdate<'a>>,
     pub(super) blocked_sidecars: BTreeMap<String, String>,
     agent: Option<(&'a ServiceTarget, NamedTempFile)>,
@@ -62,9 +71,12 @@ pub(super) fn prepare<'a>(
     run: &'a UpgradeRun<'_>,
     assets: &SharedAssets,
     stage: &Path,
-    previous_prefix: Option<&Path>,
+    mode: ServiceMode,
 ) -> Result<ManifestUpdate<'a>, String> {
-    let mut update = ManifestUpdate::default();
+    let mut update = ManifestUpdate {
+        mode,
+        ..ManifestUpdate::default()
+    };
     let mut services = run
         .services
         .iter()
@@ -73,7 +85,7 @@ pub(super) fn prepare<'a>(
     if run.args.skip_services || services.peek().is_none() {
         return Ok(update);
     }
-    let previous_assets = previous_prefix.map(SharedAssets::open);
+    let previous_assets = (mode == ServiceMode::Upgrade).then(|| SharedAssets::open(&run.prefix));
     for svc in services {
         let previous = match &previous_assets {
             Some(Ok(assets)) => Template::read(assets, &svc.label, &run.prefix),
@@ -106,11 +118,14 @@ pub(super) fn apply(
     saved: ManifestUpdate<'_>,
     steps: &mut Vec<UpgradeStep>,
 ) -> Result<ManifestChanges, String> {
-    let mut changes = ManifestChanges::default();
+    let mut changes = ManifestChanges {
+        mode: saved.mode,
+        blocked_sidecars: saved.blocked_sidecars,
+        ..ManifestChanges::default()
+    };
     for sidecar in &saved.sidecars {
         let service = sidecar.service;
-        let blocked = saved.blocked_sidecars.get(&service.label);
-        let result = refresh_sidecar(run, assets, stage, sidecar, blocked);
+        let result = refresh_sidecar(run, assets, stage, sidecar, &mut changes);
         let (step, refresh) = match result {
             Ok(result) => result,
             Err(error) => (
@@ -121,12 +136,11 @@ pub(super) fn apply(
         if let Some(refresh) = refresh {
             changes.sidecars.insert(service.label.clone(), refresh);
         }
-        if step.status == "ok" && blocked.is_none() {
+        if step.status == "ok" && !changes.blocked_sidecars.contains_key(&service.label) {
             changes.current_sidecars.insert(service.label.clone());
         }
         steps.push(step);
     }
-    changes.blocked_sidecars = saved.blocked_sidecars;
     if let Some((service, staged)) = saved.agent {
         changes.foremand = replace_installed(
             staged.path(),
@@ -187,7 +201,7 @@ fn refresh_sidecar(
     assets: &SharedAssets,
     stage: &Path,
     sidecar: &SidecarUpdate<'_>,
-    blocked: Option<&String>,
+    changes: &mut ManifestChanges,
 ) -> Result<(UpgradeStep, Option<SidecarRefresh>), String> {
     let svc = sidecar.service;
     let next = Template::read(assets, &svc.label, &run.prefix)?;
@@ -219,15 +233,21 @@ fn refresh_sidecar(
             None,
         )),
         PlistDecision::Replace => {
-            if let Some(reason) = blocked {
+            if let Some(reason) = changes.blocked_sidecars.get(&svc.label) {
                 return Err(format!(
-                    "Kept the previous plist and left the service alone because {reason}. Correct this and run `foreman upgrade` again."
+                    "Kept the previous plist and left the service alone because {reason}. Correct this and run `foreman upgrade` again. {DEFERRED_PLIST}."
                 ));
+            }
+            if svc.label != BROKERD_LAUNCHD_LABEL && !changes.restart_broker_first(run)? {
+                let detail = format!(
+                    "kept the previous plist because {BROKER_NOT_RESTARTED}. {DEFERRED_PLIST}"
+                );
+                return Ok((UpgradeStep::new(name, "skipped", detail), None));
             }
             let next = next.ok_or("missing release template")?;
             let refresh = replace_sidecar(run, stage, svc, &installed, &next.render(&run.prefix)?)?;
             let action = match refresh {
-                SidecarRefresh::Reloaded => "refreshed and reloaded",
+                SidecarRefresh::Restarted(_) => "refreshed and reloaded",
                 _ => "refreshed",
             };
             Ok((
@@ -260,12 +280,16 @@ fn replace_sidecar(
     let next = stage_asset(stage, next)?;
     let loaded = run.ops.is_service_loaded(svc)?;
     let backup = loaded.then(|| stage_asset(stage, previous)).transpose()?;
+    let running = Sidecar::of(run, svc)
+        .filter(|_| loaded)
+        .and_then(|sidecar| sidecar.running(run));
     publish(next.path())?;
     let Some(backup) = backup else {
         return Ok(SidecarRefresh::Inactive);
     };
     let Err(error) = svc.reload_launchd(run) else {
-        return Ok(SidecarRefresh::Reloaded);
+        let step = Sidecar::confirm_reload(run, svc, running.as_ref());
+        return Ok(SidecarRefresh::Restarted(step));
     };
     if let Err(err) = publish(backup.path()) {
         return Err(format!(
@@ -275,7 +299,7 @@ fn replace_sidecar(
     }
     Err(match svc.bootstrap_restored_sidecar(run) {
         Ok(()) => format!(
-            "{error}. Rollback succeeded. Restored the previous plist and bootstrapped the service."
+            "{error}. Rollback succeeded. Restored the previous plist and bootstrapped the service. {DEFERRED_PLIST}."
         ),
         Err(err) => format!(
             "{error}. Rollback incomplete. Restored the previous plist. {err}.\n{}",
@@ -284,7 +308,115 @@ fn replace_sidecar(
     })
 }
 
-pub(super) fn preview(run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
+/// The default socket that the installed plist serves, relative to the run directory, or `None` if
+/// its flags or a `--config` file that the sidecar accepts name another one.
+pub(super) fn default_socket(
+    run: &UpgradeRun<'_>,
+    service: &ServiceTarget,
+    endpoint: SocketEndpoint,
+) -> Option<PathBuf> {
+    let default = endpoint.sidecar_path_in(Path::new(""));
+    let plist = installed_bytes(service).and_then(|bytes| parse_plist(&bytes));
+    let named = plist
+        .ok()
+        .and_then(|plist| named_socket(run, service, &plist, endpoint));
+    let Some(named) = named else {
+        return Some(default);
+    };
+    let named = [RUN_DIR, PRIVATE_RUN_DIR]
+        .iter()
+        .find_map(|run_dir| named.strip_prefix(run_dir).ok())?;
+    let earlier = endpoint.path_in(Path::new(""));
+    [default, earlier].into_iter().find(|path| path == named)
+}
+
+fn named_socket(
+    run: &UpgradeRun<'_>,
+    service: &ServiceTarget,
+    plist: &Dictionary,
+    endpoint: SocketEndpoint,
+) -> Option<PathBuf> {
+    let (flag, key) = match endpoint {
+        SocketEndpoint::QaFounder => ("--founder-socket", "founder_socket_path"),
+        _ => ("--socket", "socket_path"),
+    };
+    let configured = || {
+        let path = Path::new(argument(plist, "--config")?);
+        let policy = config_policy(run, service, plist, endpoint)?;
+        let config: serde_json::Value = read_trusted_json(path, &policy).ok()??;
+        let socket = config[key].as_str().filter(|path| !path.is_empty())?;
+        Some(PathBuf::from(socket))
+    };
+    argument(plist, flag).map(PathBuf::from).or_else(configured)
+}
+
+/// The policy that the sidecar itself applies to its `--config` file.
+fn config_policy(
+    run: &UpgradeRun<'_>,
+    service: &ServiceTarget,
+    plist: &Dictionary,
+    endpoint: SocketEndpoint,
+) -> Option<TrustedFilePolicy<'static>> {
+    let account_uid = || {
+        let user = match plist.get("UserName") {
+            Some(user) => user.as_string()?,
+            None => service.sidecar()?.user,
+        };
+        let account = run.ops.accounts().service(user).ok()??;
+        Some(account.uid)
+    };
+    Some(match endpoint {
+        SocketEndpoint::Broker => TrustedFilePolicy::private_secret(account_uid()?),
+        SocketEndpoint::Relay => TrustedFilePolicy::private_user(account_uid()?)
+            .allow_root_owner(true)
+            .max_bytes(1024 * 1024),
+        _ => TrustedFilePolicy::system(run.ops.system_asset_owner().uid),
+    })
+}
+
+fn argument<'a>(plist: &'a Dictionary, flag: &str) -> Option<&'a str> {
+    let args = plist.get("ProgramArguments")?.as_array()?;
+    let mut args = args.iter().filter_map(Value::as_string);
+    while let Some(arg) = args.next() {
+        match arg.strip_prefix(flag) {
+            Some("") => return args.next(),
+            Some(value) if value.starts_with('=') => return Some(&value[1..]),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the installed plist names an account other than root for `launchd` to use.
+pub(super) fn runs_as_service_user(service: &ServiceTarget) -> bool {
+    installed_bytes(service)
+        .and_then(|bytes| parse_plist(&bytes))
+        .is_ok_and(|plist| {
+            plist
+                .get("UserName")
+                .and_then(Value::as_string)
+                .is_some_and(|user| !matches!(user, "" | "root"))
+        })
+}
+
+pub(super) fn starts_as_root(run: &UpgradeRun<'_>, service: &ServiceTarget) -> bool {
+    let matches_root_template = || -> Result<bool, String> {
+        let installed = parse_plist(&installed_bytes(service)?)?;
+        Ok(root_launched::template(service, &run.prefix)?.as_ref() == Some(&installed))
+    };
+    matches_root_template().unwrap_or(false)
+}
+
+/// Whether the plist differs from every template that the upgrade replaces.
+pub(super) fn keeps_edited_plist(run: &UpgradeRun<'_>, service: &ServiceTarget) -> bool {
+    !starts_as_root(run, service)
+        && matches!(
+            compare_installed(&run.prefix, service),
+            Ok(PlistDecision::Differs)
+        )
+}
+
+pub(super) fn preview(run: &UpgradeRun<'_>, out: &mut Preview) {
     if run.args.skip_services {
         return;
     }
@@ -294,14 +426,25 @@ pub(super) fn preview(run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
         } else {
             format!("refresh-{}", svc.step_name)
         };
-        steps.push(UpgradeStep::new(
+        let path = svc.manifest_path.display();
+        if svc.use_sudo && starts_as_root(run, svc) {
+            out.sudo(
+                &name,
+                format!(
+                    "{path} starts the sidecar as root, so the upgrade replaces and reloads it"
+                ),
+            );
+        }
+        let edited = if svc.use_sudo && keeps_edited_plist(run, svc) {
+            ". It has local edits, so unless it matches that template, the upgrade leaves it in place and prints the commands that update it"
+        } else {
+            ""
+        };
+        out.step(
             name,
             "planned",
-            format!(
-                "compare {} with the verified release template",
-                svc.manifest_path.display()
-            ),
-        ));
+            format!("compare {path} with the verified release template{edited}"),
+        );
     }
 }
 
@@ -319,20 +462,21 @@ pub(super) fn inspect(run: &UpgradeRun<'_>, steps: &mut Vec<UpgradeStep>) {
     }
 }
 
-fn inspect_sidecar(prefix: &Path, svc: &ServiceTarget) -> UpgradeStep {
+fn compare_installed(prefix: &Path, svc: &ServiceTarget) -> Result<PlistDecision, String> {
     let path = template_path(prefix, svc);
-    let comparison = || {
-        let assets = SharedAssets::open(prefix)?;
-        let template = Template::read(&assets, &svc.label, prefix)?
-            .ok_or_else(|| format!("no installed release template at {}", path.display()))?;
-        let previous = Vec::from_iter(root_launched::template(svc, prefix)?);
-        Ok(decide(
-            &installed_bytes(svc)?,
-            &previous,
-            Some(&template.value),
-        ))
-    };
-    let (status, detail) = match comparison() {
+    let assets = SharedAssets::open(prefix)?;
+    let template = Template::read(&assets, &svc.label, prefix)?
+        .ok_or_else(|| format!("no installed release template at {}", path.display()))?;
+    let previous = Vec::from_iter(root_launched::template(svc, prefix)?);
+    Ok(decide(
+        &installed_bytes(svc)?,
+        &previous,
+        Some(&template.value),
+    ))
+}
+
+fn inspect_sidecar(prefix: &Path, svc: &ServiceTarget) -> UpgradeStep {
+    let (status, detail) = match compare_installed(prefix, svc) {
         Ok(PlistDecision::Current) => ("current", svc.manifest_path.display().to_string()),
         Ok(PlistDecision::Replace) => (
             "differs",

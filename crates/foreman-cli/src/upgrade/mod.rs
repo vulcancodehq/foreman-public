@@ -10,8 +10,10 @@ mod ops;
 mod paths;
 mod plan;
 mod plugins;
+mod preview;
 pub(crate) mod rundir;
 mod services;
+mod sidecars;
 mod system_helper;
 
 use std::io::{self, Write};
@@ -37,6 +39,7 @@ use paths::{
     validate_repo,
 };
 pub(crate) use paths::{infer_default_prefix, validate_absolute_path};
+use preview::{Preview, SudoPrompt, format_sudo_prompts};
 use rundir::Rundir;
 pub(crate) use services::SYSTEM_LAUNCHDAEMONS_DIR;
 use services::{ServiceTarget, discover_services, user_service_manifest_path};
@@ -135,6 +138,10 @@ struct UpgradeOutput {
     service_manifest_exists: bool,
     installed_services: Vec<String>,
     steps: Vec<UpgradeStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sudo_prompts: Option<Vec<SudoPrompt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_assets_inspected: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +233,9 @@ fn format_human_summary(output: &UpgradeOutput) -> String {
             "  {}: [{}] {}",
             step.step, step.status, step.detail
         ));
+    }
+    if let Some(prompts) = &output.sudo_prompts {
+        lines.extend(format_sudo_prompts(prompts, output.target_assets_inspected));
     }
     lines.join("\n")
 }
@@ -364,6 +374,8 @@ impl<'a> UpgradeRun<'a> {
                 .map(|s| display_path(&s.manifest_path))
                 .collect(),
             steps,
+            sudo_prompts: None,
+            target_assets_inspected: None,
         }
     }
 
@@ -466,8 +478,17 @@ fn execute_upgrade(
         assets: ReleaseAssets::new(&release, &version, run.target),
     };
     if run.mode == UpgradeMode::Preview {
-        run.preview(&target, &run.lane_accounts(&status), &mut steps);
-        return Ok((run.output("planned", Some(version), steps), EXIT_OK));
+        let mut preview = Preview {
+            steps,
+            ..Preview::default()
+        };
+        run.preview(&target, &run.lane_accounts(&status), &mut preview);
+        let output = UpgradeOutput {
+            sudo_prompts: Some(preview.sudo_prompts),
+            target_assets_inspected: Some(!run.needs_native_install(&version)),
+            ..run.output("planned", Some(version), preview.steps)
+        };
+        return Ok((output, EXIT_OK));
     }
     let (outcome, code) = if run.needs_native_install(&version) {
         run.apply(&target, &status, &mut steps)?

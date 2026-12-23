@@ -161,7 +161,7 @@ Upgrade an already-installed host in one command:
 
 ```sh
 foreman upgrade --check       # read-only version, path, service, and release check
-foreman upgrade --dry-run     # resolve target release and preview every upgrade step
+foreman upgrade --dry-run     # resolve target release, preview every step and list sudo prompts
 foreman upgrade               # install or repair the release, refresh lane plugins and gh wrappers, run doctor
 ```
 
@@ -173,7 +173,13 @@ On macOS, run the upgrade as the founder account if a sidecar LaunchDaemon is in
 
 The upgrade starts `foremand` if it is installed, unloaded and unreachable on macOS or Linux. It refreshes `foremand` status after a start or restart, checks each lane account's Pair plugins and `gh` wrapper, records the results in `lane-pair.json` and runs doctor last. Plugins use a verified copy under `/Users/Shared/vulcancode/releases/<version>/`. Keep that tree and `--releases-dir` owned by you or root and writable only by their owners. A failed lane update reports a `fix:` and exits `2` after checking the other accounts. See [`foreman upgrade`](commands.md#foreman-upgrade).
 
-`foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version. Foreman prompts for `sudo` when it needs root access to install into `--prefix`, install or replace the root helpers or sidecar plists, provision the boot rundir, or operate system services. Use `--skip-services` to skip plist refresh, boot rundir provisioning, and service starts or restarts, or `--skip-doctor` to skip the post-upgrade `foreman doctor --json` check. Pin a release with `--release <VERSION>` or override `--repo <OWNER/NAME>`, `--prefix <PATH>`, and `--releases-dir <PATH>` as needed.
+`foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version.
+
+A routine upgrade on macOS asks for no `sudo` password. The sidecars run as their own accounts, so the upgrade asks each one over its founder socket to finish its work and exit, and `launchd` starts the new binary. `foreman-brokerd` goes first and must return with a new PID and `generation`. Otherwise the upgrade leaves the other sidecars and `foremand` alone. The root helpers stay in place while their covered sources are unchanged. Foreman still prompts for `sudo` when it must install into a protected `--prefix`, replace a root helper or sidecar plist, repair the boot rundir, or restart a sidecar that cannot restart itself, such as one from release 0.319.0 or earlier. `foreman upgrade --dry-run` lists these steps with their reasons.
+
+If a `service-<service>` step reports that a sidecar did not come back, read its log in `/var/log/foreman/<service>/`, fix the cause and run `foreman upgrade --force`. To restart it yourself, use `sudo launchctl kickstart -k system/com.vulcancodehq.foreman.<service>`.
+
+Use `--skip-services` to skip plist refresh, boot rundir provisioning, and service starts or restarts, or `--skip-doctor` to skip the post-upgrade `foreman doctor --json` check. Pin a release with `--release <VERSION>` or override `--repo <OWNER/NAME>`, `--prefix <PATH>`, and `--releases-dir <PATH>` as needed.
 
 #### Moving the sidecars out of root
 
@@ -425,7 +431,7 @@ visudo -cf foreman-roles.sudoers
 sudo install -o 0 -g 0 -m 0440 foreman-roles.sudoers /etc/sudoers.d/foreman-roles
 ```
 
-`foreman upgrade` refreshes the installed helper automatically, including on the installed version. Run `foreman upgrade --check` to compare the installed helper with the current release.
+`foreman upgrade` refreshes the installed helper when its covered sources change or it fails a trust check, including on the installed version. Run `foreman upgrade --check` to compare the installed helper with the current release.
 
 `foreman roles set` runs `sudo -n /usr/local/libexec/foreman/roles-helper` and sends one JSON request on stdin: `{"role", "model", "effort"}`, at most 4 KiB, with no other fields. The helper refuses to run unless it is root, never takes a path, an argument or an environment value, and validates the request again. It holds an exclusive lock on `/etc/foreman` while it reads the file, writes a temporary file, and renames it over `roles.json` (owner root, mode `0644`) with the revision incremented. A refused, failed or interrupted write leaves the previous file unchanged. The helper does not create `/etc/foreman`.
 

@@ -17,12 +17,13 @@ use foreman_github::{GitHubClient, GitHubError, RequestOptions, SecretString};
 use foreman_host_config::roles::RolesError;
 use foreman_ipc::{
     BoundUnixSocket, BoxFuture as IpcBoxFuture, IpcError, PeerCredentials, RpcAction,
-    RpcConnection, RpcHandler, UnixRpcDaemonServer, UnixRpcServerConfig, bind_unix_socket,
+    RpcConnection, RpcHandler, ServerShutdown, UnixRpcDaemonServer, UnixRpcServerConfig,
+    bind_unix_socket,
 };
 use foreman_protocol::sidecar_watch::SidecarChange;
 use foreman_protocol::{
-    ERR_CONCURRENCY_LIMIT, MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RpcError,
-    RpcRequest, RpcResponse, parse_empty_params,
+    ERR_CONCURRENCY_LIMIT, MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RestartAck,
+    RpcError, RpcRequest, RpcResponse, parse_empty_params,
 };
 use foreman_qa::pipeline::PinnedScreen;
 use foreman_qa::{
@@ -273,6 +274,7 @@ impl QadService {
         }
         match op {
             QaOp::Ping => self.ping(ch, req.params).await,
+            QaOp::Restart => Ok(json!(RestartAck::authorize(role, op.as_str(), req.params)?)),
             QaOp::Assess => self.handle_assess(req.params).await,
             QaOp::Cancel => self.handle_cancel(req.params),
             QaOp::Publish => self.handle_publish(ch, role, req.params).await,
@@ -305,6 +307,7 @@ impl QadService {
         let mut status = json!({
             "status": "ok", "channel": channel.as_str(), "user": user,
             "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "uptime_secs": uptime,
+            "restart_supported": channel == QaChannel::Founder,
             "backend": selection.as_ref().map(|selection| selection.backend),
             "model": selection.as_ref().map(|selection| &selection.model),
             "effort": selection.and_then(|selection| selection.effort),
@@ -1236,8 +1239,10 @@ impl RpcHandler for QadChannelHandler {
         _conn: &'a mut RpcConnection,
     ) -> IpcBoxFuture<'a, RpcAction> {
         let role = self.service.config.uid_map.resolve(peer.uid);
+        let restart = req.op() == Some(QaOp::Restart.as_str());
         Box::pin(async move {
-            RpcAction::Respond(self.service.handle_request(self.channel, role, req).await)
+            let response = self.service.handle_request(self.channel, role, req).await;
+            RpcAction::respond_to(restart, response)
         })
     }
 }
@@ -1314,34 +1319,27 @@ impl QadServer {
         }
     }
 
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), IpcError> {
-        let (stop, listen) = watch::channel(false);
+    pub async fn serve(self, shutdown: impl Into<ServerShutdown>) -> Result<(), IpcError> {
+        let shutdown = shutdown.into();
         let serve = |server: UnixRpcDaemonServer, channel| {
             let handler = Arc::new(QadChannelHandler {
                 channel,
                 service: Arc::clone(&self.service),
             });
             let auth = Arc::clone(&self.authenticator);
-            let listen = listen.clone();
-            let stop = &stop;
+            let shutdown = shutdown.clone();
             async move {
-                let result = server.serve_with_authenticator(handler, auth, listen).await;
-                stop.send_replace(true);
+                let result = server
+                    .serve_with_authenticator(handler, auth, shutdown.clone())
+                    .await;
+                shutdown.trigger();
                 result
             }
         };
-        let mut stopped = listen.clone();
-        let forward = async {
-            tokio::select! {
-                _ = shutdown.wait_for(|requested| *requested) => { stop.send_replace(true); }
-                _ = stopped.wait_for(|requested| *requested) => {}
-            }
-        };
 
-        let (lane, founder, ()) = tokio::join!(
+        let (lane, founder) = tokio::join!(
             serve(self.lane, QaChannel::Lane),
             serve(self.founder, QaChannel::Founder),
-            forward,
         );
         lane.and(founder)
     }

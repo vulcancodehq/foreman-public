@@ -124,8 +124,14 @@ const scoped = ({ milestone }: Pick<FiledIssue, "milestone">) => [
 export const planOf = (
   stage: Stage,
   goal: Pick<FiledIssue, "milestone">,
+  timeoutMs: number,
 ): Promise<Fields | null> =>
-  stage.foreman(scoped(goal), { allowFailure: true }).catch(() => null);
+  stage
+    .foreman(scoped(goal), {
+      allowFailure: true,
+      timeoutMs,
+    })
+    .catch(() => null);
 
 const listed = (plan: Fields | null, key: string) =>
   plan?.[key] === undefined ? [] : rows(plan, key);
@@ -136,13 +142,17 @@ export async function waitForReady(
 ): Promise<void> {
   let last: Fields | null = null;
   try {
-    await until(`issue #${String(issue.number)} to be ready`, async () => {
-      last = await planOf(stage, issue);
+    await until(
+      `issue #${String(issue.number)} to be ready`,
+      async (timeoutMs) => {
+        last = await planOf(stage, issue, timeoutMs);
 
-      return listed(last, "ready").some(
-        ({ number, admitted }) => number === issue.number && admitted === true,
-      );
-    });
+        return listed(last, "ready").some(
+          ({ number, admitted }) =>
+            number === issue.number && admitted === true,
+        );
+      },
+    );
   } catch (error) {
     recordDiagnostic("plan", last);
     throw error;

@@ -19,11 +19,15 @@ type Codes<T extends Cases> = Record<keyof T, string>;
 
 const DENIED = ["EACCES", "EPERM"] as const;
 const FORBIDDEN = ["forbidden"] as const;
-/** `qa-founder.sock` and `diag.sock` may drop a lane peer before they read its request. */
+/**
+ * `qa-founder.sock` and `diag.sock` may drop a lane peer before they read its request.
+ * A write that races the drop fails on macOS with EPIPE or ENOTCONN.
+ */
 const FORBIDDEN_OR_CLOSED = [
   ...FORBIDDEN,
   ...DENIED,
   "ECONNRESET",
+  "ENOTCONN",
   "EPIPE",
   "peer-closed",
 ] as const;

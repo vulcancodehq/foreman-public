@@ -179,13 +179,16 @@ mod darwin_proc {
 
     /// Darwin `SZOMB` state from `<sys/proc.h>`.
     pub const DARWIN_SZOMB: libc::c_char = 5;
+    /// Darwin `P_WEXIT` flag from `<sys/proc.h>`, set while a process exits.
+    const DARWIN_P_WEXIT: libc::c_int = 0x2000;
 
     /// ABI-compatible layout of 64-bit Darwin `struct kinfo_proc` (648 bytes).
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct KinfoProcRaw {
         pub p_starttime: libc::timeval, // offset 0..16
-        _pad1: [u8; 20],                // offset 16..36
+        _pad1: [u8; 16],                // offset 16..32
+        pub p_flag: libc::c_int,        // offset 32..36
         pub p_stat: libc::c_char,       // offset 36
         _pad2: [u8; 3],                 // offset 37..40
         pub p_pid: libc::pid_t,         // offset 40..44
@@ -197,13 +200,18 @@ mod darwin_proc {
     }
 
     impl KinfoProcRaw {
+        pub fn is_exiting(&self) -> bool {
+            self.p_stat == DARWIN_SZOMB || self.p_flag & DARWIN_P_WEXIT != 0
+        }
+
         fn zeroed() -> Self {
             Self {
                 p_starttime: libc::timeval {
                     tv_sec: 0,
                     tv_usec: 0,
                 },
-                _pad1: [0; 20],
+                _pad1: [0; 16],
+                p_flag: 0,
                 p_stat: 0,
                 _pad2: [0; 3],
                 p_pid: 0,
@@ -219,6 +227,7 @@ mod darwin_proc {
     const _: () = {
         assert!(std::mem::size_of::<KinfoProcRaw>() == 648);
         assert!(std::mem::offset_of!(KinfoProcRaw, p_starttime) == 0);
+        assert!(std::mem::offset_of!(KinfoProcRaw, p_flag) == 32);
         assert!(std::mem::offset_of!(KinfoProcRaw, p_stat) == 36);
         assert!(std::mem::offset_of!(KinfoProcRaw, p_pid) == 40);
         assert!(std::mem::offset_of!(KinfoProcRaw, e_uid) == 420);
@@ -594,7 +603,10 @@ fn validate_signal_pid(pid: u32, label: &str) -> Result<(), RuntimeError> {
 pub fn signal_process_group(identity: ProcessIdentity, signal: i32) -> Result<(), RuntimeError> {
     validate_signal_pid(identity.pid, "pid")?;
     verify_process_identity(identity)?;
+    signal_verified_group(identity, signal)
+}
 
+fn signal_verified_group(identity: ProcessIdentity, signal: i32) -> Result<(), RuntimeError> {
     if identity.pgid > 1
         && identity.pgid != own_pgid()
         && let Ok(pgid_i32) = i32::try_from(identity.pgid)
@@ -602,11 +614,28 @@ pub fn signal_process_group(identity: ProcessIdentity, signal: i32) -> Result<()
         match posix_signal(signal).and_then(|sig| killpg(Pid::from_raw(pgid_i32), sig)) {
             Ok(()) => return Ok(()),
             Err(Errno::ESRCH) => {}
+            Err(err) if is_exited_group_denial(err, identity.pgid) => {
+                return Err(RuntimeError::ProcessNotFound { pid: identity.pid });
+            }
             Err(err) => return Err(signal_failed(identity, signal, err)),
         }
     }
 
     signal_direct_pid_only(identity, signal)
+}
+
+/// macOS `killpg(2)` returns `EPERM`, not `ESRCH`, once every member of the group is a zombie or
+/// is still exiting (`P_WEXIT`).
+#[cfg(target_os = "macos")]
+fn is_exited_group_denial(err: Errno, pgid: u32) -> bool {
+    err == Errno::EPERM
+        && darwin_proc::query_pgrp(pgid)
+            .is_ok_and(|members| members.iter().all(darwin_proc::KinfoProcRaw::is_exiting))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_exited_group_denial(_: Errno, _: u32) -> bool {
+    false
 }
 
 /// Verifies `identity` and signals only `identity.pid` directly via `kill(2)`.
@@ -1210,6 +1239,46 @@ mod tests {
         };
         assert!(!process_group_members_are_idle(42, &[leader, live]));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_group_denial_means_exited_only_when_no_live_member_remains() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = Command::new("/bin/cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let identity = ProcessIdentity {
+            pid,
+            pgid: pid,
+            start_time_ns: process_start_time_ns(pid).unwrap(),
+        };
+        assert!(!is_exited_group_denial(Errno::EPERM, pid));
+        signal_verified_group(identity, 0).unwrap();
+
+        let group = Pid::from_raw(pid as i32);
+        let assert_exited = || {
+            assert_eq!(killpg(group, None), Err(Errno::EPERM));
+            assert!(matches!(
+                signal_verified_group(identity, libc::SIGKILL),
+                Err(RuntimeError::ProcessNotFound { pid: gone }) if gone == pid
+            ));
+        };
+        drop(child.stdin.take());
+        while killpg(group, None).is_ok() {}
+        assert_exited();
+        while !child_exited_unreaped(group).unwrap() {
+            std::thread::yield_now();
+        }
+        assert_exited();
+        assert!(!is_exited_group_denial(Errno::EINVAL, pid));
+        child.wait().unwrap();
+    }
+
     #[test]
     fn parse_linux_proc_stat_parses_state_pgrp_starttime_and_tricky_comm() {
         let running = "4321 (my (weird) proc) R 1 4320 4320 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 12345 100";

@@ -252,8 +252,7 @@ const hostStage = (github: FakeGithub, headSha: string): Stage => ({
   github,
   headSha,
   mirror: join(MIRRORS, "mirrors", `${FIXTURE_REPO}.git`),
-  foreman: (args, options) =>
-    foremanJson(args, { allowFailure: options?.allowFailure }),
+  foreman: foremanJson,
   pair: (args, options) => cliJson(PAIR, args, options?.allowFailure),
   events: watchEvents,
   laneEnvironment: (account) => [

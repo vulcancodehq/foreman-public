@@ -206,23 +206,33 @@ interface WaitOptions {
   clock?: Clock;
 }
 
-/** Polls a live service until `probe` returns something other than false or undefined. */
+const POLL_INTERVAL_MS = 250;
+const MAX_ATTEMPT_MS = 15_000;
+
+/**
+ * Polls a live service until `probe` returns something other than false or undefined. A probe starts
+ * only while time is left. It must give `attemptMs` to a command whose failure it hides, so that a
+ * hung command leaves time for another attempt.
+ */
 export async function until<T>(
   description: string,
-  probe: () => Promise<T | false | undefined>,
+  probe: (attemptMs: number) => Promise<T | false | undefined>,
   options: WaitOptions = {},
 ): Promise<T> {
   const { timeoutMs = 45_000, uninterruptible, clock = systemClock } = options;
   const deadline = clock.now() + timeoutMs;
-  for (;;) {
+  let remainingMs = timeoutMs;
+  while (remainingMs > 0) {
     if (interruption.signal.aborted && uninterruptible !== true)
       throw new PublicFailure(`Interrupted while waiting for ${description}`);
-    const result = await probe();
+    const result = await probe(Math.min(MAX_ATTEMPT_MS, remainingMs));
     if (result !== undefined && result !== false) return result;
-    if (clock.now() > deadline)
-      throw new PublicFailure(`Timed out waiting for ${description}`);
-    await clock.pause(250);
+    remainingMs = deadline - clock.now();
+    if (remainingMs <= 0) break;
+    await clock.pause(Math.min(POLL_INTERVAL_MS, remainingMs));
+    remainingMs = deadline - clock.now();
   }
+  throw new PublicFailure(`Timed out waiting for ${description}`);
 }
 
 export function sudo(

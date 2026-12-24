@@ -2,7 +2,14 @@ import type { Fields } from "../../packaging/json-fields.ts";
 import { jsonRecord } from "../../distribution/json.ts";
 import { unixRpc } from "../drivers/unix-rpc.ts";
 import { FOREMAN } from "./layout.ts";
-import { orInterrupted, run, until, type CommandOptions } from "./process.ts";
+import {
+  orInterrupted,
+  run,
+  until,
+  type Clock,
+  type CommandOptions,
+  type Executor,
+} from "./process.ts";
 import { fenced } from "./seatbelt.ts";
 
 export const founderRpc = (path: string, op: string, params: unknown) =>
@@ -36,12 +43,20 @@ export async function privilegedForeman(
   return { code: result.code, output: jsonRecord(JSON.parse(result.stdout)) };
 }
 
-export const status = () => foremanJson(["status"]);
+export const status = (options?: CommandOptions) =>
+  foremanJson(["status"], options);
 
-export function waitForForemand(syncConfigured: boolean): Promise<Fields> {
-  return until("foremand to serve its control socket", async () => {
-    const current = await status().catch(() => null);
+export function waitForForemand(
+  syncConfigured: boolean,
+  { execute, clock }: { execute?: Executor; clock?: Clock } = {},
+): Promise<Fields> {
+  return until(
+    "foremand to serve its control socket",
+    async (timeoutMs) => {
+      const current = await status({ execute, timeoutMs }).catch(() => null);
 
-    return current?.github_sync_configured === syncConfigured && current;
-  });
+      return current?.github_sync_configured === syncConfigured && current;
+    },
+    { clock },
+  );
 }

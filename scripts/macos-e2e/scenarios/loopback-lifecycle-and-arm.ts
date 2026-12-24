@@ -248,12 +248,16 @@ async function mergeRouted(stage: Stage, check: Check): Promise<void> {
 }
 
 async function checkGoalClosed(stage: Stage, check: Check): Promise<void> {
-  const plan = await until("the milestone goal to complete", async () => {
-    const current = await planOf(stage, { milestone: MILESTONE });
-    const goal = current?.goal;
+  const plan = await until(
+    "the milestone goal to complete",
+    async (timeoutMs) => {
+      const goalScope = { milestone: MILESTONE };
+      const current = await planOf(stage, goalScope, timeoutMs);
+      const goal = current?.goal;
 
-    return isRecord(goal) && goal.outcome === "completed" && current;
-  }).catch(() => null);
+      return isRecord(goal) && goal.outcome === "completed" && current;
+    },
+  ).catch(() => null);
   check(
     "goal: the plan of the closed milestone has no ready or running work",
     plan !== null &&

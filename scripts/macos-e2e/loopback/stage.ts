@@ -6,6 +6,7 @@ import type { FakeGithub } from "./fake-github.ts";
 export interface CliOptions {
   /** Returns the JSON output of a command that exits with findings. */
   allowFailure?: boolean;
+  timeoutMs?: number;
 }
 
 export interface LaneFiles {

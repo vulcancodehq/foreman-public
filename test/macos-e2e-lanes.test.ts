@@ -4,19 +4,198 @@ import {
   CommandFailure,
   PublicFailure,
 } from "../scripts/macos-e2e/lib/failure.ts";
-import { interruptCommands } from "../scripts/macos-e2e/lib/process.ts";
+import { checkDoctor } from "../scripts/macos-e2e/lib/inspect.ts";
+import {
+  interruptCommands,
+  type Clock,
+  type CommandOptions,
+  type Execution,
+  type Executor,
+} from "../scripts/macos-e2e/lib/process.ts";
 import {
   launchLane,
   stopLane,
   withLane,
 } from "../scripts/macos-e2e/lib/repository.ts";
+import { recordScenario } from "../scripts/macos-e2e/lib/summary.ts";
 import { FakeForemand } from "./support/fake-foremand.ts";
+import { FakeServices, commandExit } from "./support/macos-e2e.ts";
 
-const HOST = { artifacts: { headSha: "a".repeat(40) } };
 const POLLING_MS = 45_000;
 
 const isPublicFailure = (error: unknown) =>
   error instanceof PublicFailure && !(error instanceof CommandFailure);
+
+const REQUIRED = [
+  "github_sync",
+  "spotlight_indexing",
+  "lane_pair",
+  "lane_gh_wrapper",
+  "lane_root_access",
+  "macos_seatbelt",
+];
+
+/** One `foreman doctor --strict` run in which every required check passes, except as given. */
+function doctorRun(
+  statuses: Record<string, string> = {},
+  report: Record<string, unknown> = {},
+): Execution {
+  const checks = Object.entries({
+    ...Object.fromEntries(REQUIRED.map((name) => [name, "pass"])),
+    ...statuses,
+  }).map(([name, status]) => ({ name, status, detail: "private /path 7.0" }));
+  const ok = checks.every(({ status }) => ["pass", "skip"].includes(status));
+  const output = { ok, strict: true, checks, ...report };
+
+  return commandExit(output.ok ? 0 : 1, JSON.stringify(output));
+}
+
+/** A command that needs `takesMs`, and that its caller stops at a shorter timeout. */
+type TimedRun = Execution & { takesMs?: number };
+
+const HANGS: TimedRun = { ...commandExit(0), takesMs: Infinity };
+
+async function runFor(
+  { takesMs = 0, ...run }: TimedRun,
+  { timeoutMs = 30_000 }: CommandOptions,
+  clock: Clock,
+): Promise<Execution> {
+  await clock.pause(Math.min(takesMs, timeoutMs));
+
+  return takesMs > timeoutMs ? { ...run, status: "timeout" } : run;
+}
+
+/** Answers each poll with the next run, then repeats the last one. */
+async function pollDoctor(runs: readonly TimedRun[]) {
+  const { clock } = new FakeServices();
+  const messages: string[] = [];
+  const startedAt: number[] = [];
+
+  const execute: Executor = (_program, _args, options) => {
+    const run = runs[Math.min(startedAt.length, runs.length - 1)];
+    assert.ok(run);
+    startedAt.push(clock.now());
+
+    return runFor(run, options, clock);
+  };
+
+  const { status, assertions } = await recordScenario(
+    "synthetic",
+    (check) => checkDoctor(check, "phase", { execute, clock }),
+    (message) => messages.push(message),
+  );
+
+  return {
+    status,
+    assertions,
+    startedAt,
+    message: messages.join(""),
+    elapsedMs: clock.now(),
+  };
+}
+
+const STRICT = "phase: foreman doctor --strict passes";
+const EVERY = "phase: the doctor ran every macOS check";
+
+test("the doctor poll outlasts a transient failure of any kind", async () => {
+  for (const [name, transient] of Object.entries({
+    hang: HANGS,
+    "malformed JSON": commandExit(1, "not json"),
+    "no checks": commandExit(2, "{}"),
+    finding: doctorRun({ host_pressure_and_governor: "warn" }),
+    "skipped required check": doctorRun({ spotlight_indexing: "skip" }),
+  })) {
+    const { elapsedMs, startedAt, ...result } = await pollDoctor([
+      transient,
+      transient,
+      doctorRun(),
+    ]);
+    assert.ok(elapsedMs < POLLING_MS, name);
+    assert.equal(startedAt.length, 3, name);
+    assert.deepEqual(
+      result,
+      {
+        status: "passed",
+        message: "",
+        assertions: [
+          { id: STRICT, ok: true },
+          { id: EVERY, ok: true },
+        ],
+      },
+      name,
+    );
+  }
+});
+
+test("a slow doctor passes on its first attempt", async () => {
+  const slow = { ...doctorRun(), takesMs: 14_000 };
+  const { status, startedAt } = await pollDoctor([slow]);
+  assert.deepEqual([status, startedAt], ["passed", [0]]);
+});
+
+test("an attempt without a report hides no earlier finding, however late it starts", async () => {
+  const finding: TimedRun = doctorRun({ host_pressure_and_governor: "warn" });
+
+  const findings = (count: number) =>
+    Array.from({ length: count }, () => finding);
+
+  for (const last of [HANGS, commandExit(1, "not json")])
+    for (const [leftMs, early] of [
+      [15_000, findings(120)],
+      [12_500, findings(130)],
+      [0.5, [...findings(178), { ...finding, takesMs: 249.5 }]],
+    ] as const) {
+      const { message, startedAt, elapsedMs } = await pollDoctor([
+        ...early,
+        last,
+      ]);
+      const name = `${last.stdout} ${String(leftMs)}`;
+      assert.equal(startedAt[early.length], POLLING_MS - leftMs, name);
+      assert.ok(message.includes("(host_pressure_and_governor=warn)"), name);
+      assert.equal(elapsedMs, POLLING_MS, name);
+    }
+});
+
+test("a doctor that never passes fails with public names and statuses only", async () => {
+  for (const [run, id, reason] of [
+    [
+      doctorRun({ host_pressure_and_governor: "warn", lane_pair: "fail" }),
+      STRICT,
+      "lane_pair=fail, host_pressure_and_governor=warn",
+    ],
+    [doctorRun({ ghp_name: "ghp_status" }), STRICT, "unknown=unknown"],
+    [commandExit(1, "ghp_output"), STRICT, "doctor-command-failed"],
+    [HANGS, STRICT, "doctor-command-failed"],
+    [doctorRun({}, { strict: false }), STRICT, undefined],
+    [{ ...doctorRun(), status: 1 }, STRICT, undefined],
+    [
+      doctorRun({ spotlight_indexing: "skip" }),
+      EVERY,
+      "spotlight_indexing=skip",
+    ],
+    [
+      doctorRun({}, { checks: [] }),
+      EVERY,
+      REQUIRED.map((name) => `${name}=unknown`).join(", "),
+    ],
+  ] as const) {
+    const { status, assertions, startedAt, message, elapsedMs } =
+      await pollDoctor([run]);
+    assert.equal(status, "failed");
+    assert.equal(elapsedMs, POLLING_MS);
+    assert.deepEqual(assertions.at(-1), { id, ok: false });
+    assert.ok(startedAt.length > 1);
+    assert.ok(
+      message.startsWith(
+        `synthetic failed: ${id}${reason === undefined ? "" : ` (${reason})`}`,
+      ),
+      message,
+    );
+    assert.doesNotMatch(message, /ghp|private|7\.0/);
+  }
+});
+
+const HOST = { artifacts: { headSha: "a".repeat(40) } };
 
 function stockLanes(t: TestContext) {
   const foremand = new FakeForemand(t);

@@ -12,6 +12,7 @@ import {
 } from "./accounts.ts";
 import { SYSTEM_PATH } from "./environment.ts";
 import { privilegedForeman, foremanJson } from "./foreman.ts";
+import { PublicFailure } from "./failure.ts";
 import type { Host } from "./host.ts";
 import {
   HELPERS,
@@ -22,7 +23,15 @@ import {
   daemonPlist,
   founderPaths,
 } from "./layout.ts";
-import { asUser, run, runJson, sudo, until } from "./process.ts";
+import {
+  asUser,
+  run,
+  runJson,
+  sudo,
+  until,
+  type Clock,
+  type Executor,
+} from "./process.ts";
 import { changedPrograms } from "./programs.ts";
 import {
   foremandLeaks,
@@ -183,32 +192,139 @@ const DOCTOR_CHECKS = [
   "macos_seatbelt",
 ];
 
-export async function checkDoctor(check: Check, phase: string): Promise<void> {
-  let last: Fields[] = [];
-  const passed = await until("the strict doctor to pass", async () => {
-    const { code, output } = await privilegedForeman([
-      "doctor",
-      "--strict",
-      "--skip-tailscale",
-    ]);
-    last = rows(output, "checks");
+/** Every check that `foreman doctor` can report. Public output names no other. */
+const PUBLIC_CHECKS: readonly unknown[] = [
+  ...DOCTOR_CHECKS,
+  "cow_storage",
+  "foremand_lane_socket",
+  "foremand_socket",
+  "host_pressure_and_governor",
+  "lane_caches",
+  "launchd_process_type",
+  "leftover_role_keys",
+  "recent_launch_failures",
+  "roles_file",
+  "run_dir",
+  "rundir",
+  "sidecar_broker",
+  "sidecar_diag",
+  "sidecar_launchd",
+  "sidecar_qa_founder",
+  "sidecar_qa_lane",
+  "sidecar_relay",
+  "sidecar_reviewer",
+  "tailscale_funnel",
+];
+const PUBLIC_STATUSES: readonly unknown[] = ["pass", "warn", "fail", "skip"];
 
-    return code === 0 && output.ok === true && output.strict === true;
-  }).catch(() => false);
-  check(
-    `${phase}: foreman doctor --strict passes`,
-    passed,
-    last.filter(({ status }) => status !== "pass" && status !== "skip"),
+const publicToken = (known: readonly unknown[], value: unknown) =>
+  known.includes(value) ? String(value) : "unknown";
+
+const describeChecks = (checks: readonly Fields[]) =>
+  checks
+    .map(
+      ({ name, status }) =>
+        `${publicToken(PUBLIC_CHECKS, name)}=${publicToken(PUBLIC_STATUSES, status)}`,
+    )
+    .join(", ");
+
+interface DoctorReport {
+  passed: boolean;
+  checks: Fields[];
+  findings: Fields[];
+  /** Public. Names what kept the strict mode from passing. */
+  reason: string;
+}
+
+async function runDoctor(
+  timeoutMs: number,
+  execute?: Executor,
+): Promise<DoctorReport> {
+  const { code, output } = await privilegedForeman(
+    ["doctor", "--strict", "--skip-tailscale"],
+    { execute, timeoutMs },
   );
-  const missing = DOCTOR_CHECKS.filter(
+
+  const checks = rows(output, "checks");
+  const findings = checks.filter(
+    ({ status }) => status !== "pass" && status !== "skip",
+  );
+
+  return {
+    passed: code === 0 && output.ok === true && output.strict === true,
+    checks,
+    findings,
+    reason: describeChecks(findings),
+  };
+}
+
+const unmetChecks = ({ checks }: DoctorReport) =>
+  DOCTOR_CHECKS.filter(
     (name) =>
-      !last.some((entry) => entry.name === name && entry.status === "pass"),
+      !checks.some((entry) => entry.name === name && entry.status === "pass"),
   );
-  check(
-    `${phase}: the doctor ran every macOS check`,
-    missing.length === 0,
-    missing,
+
+/** Adds `reason` to the public message of a failed check, but not to its assertion ID. */
+function checkWithReason(
+  check: Check,
+  id: string,
+  { ok, detail, reason }: { ok: boolean; detail: unknown; reason: string },
+): void {
+  try {
+    check(id, ok, detail);
+  } catch (error) {
+    if (!(error instanceof PublicFailure) || reason === "") throw error;
+    throw new PublicFailure(`${error.message} (${reason})`, { cause: error });
+  }
+}
+
+export async function checkDoctor(
+  check: Check,
+  phase: string,
+  { execute, clock }: { execute?: Executor; clock?: Clock } = {},
+): Promise<void> {
+  let report: DoctorReport = {
+    passed: false,
+    checks: [],
+    findings: [],
+    reason: "doctor-command-failed",
+  };
+  let error: string | undefined;
+  let ended: string | undefined;
+
+  const attempt = async (timeoutMs: number) => {
+    try {
+      report = await runDoctor(timeoutMs, execute);
+    } catch (failure) {
+      error = String(failure);
+
+      return false;
+    }
+
+    return report.passed && unmetChecks(report).length === 0;
+  };
+
+  await until("the strict doctor to pass", attempt, { clock }).catch(
+    (failure: unknown) => {
+      ended = String(failure);
+    },
   );
+  const { passed, checks, findings, reason } = report;
+  checkWithReason(check, `${phase}: foreman doctor --strict passes`, {
+    ok: passed,
+    detail: { ended, error, findings },
+    reason,
+  });
+  const unmet = unmetChecks(report);
+  checkWithReason(check, `${phase}: the doctor ran every macOS check`, {
+    ok: unmet.length === 0,
+    detail: { ended, error, unmet },
+    reason: describeChecks(
+      unmet.map(
+        (name) => checks.find((entry) => entry.name === name) ?? { name },
+      ),
+    ),
+  });
 }
 
 export async function checkLaneTools(

@@ -67,6 +67,11 @@ export function unixRpc(
     const id = randomUUID();
     const socket = createConnection({ path, timeout: 60_000 });
     let received = Buffer.alloc(0);
+
+    const drop = (code: string) => {
+      resolve(refused(received.length > 0 ? "truncated-reply" : code));
+    };
+
     socket.on("connect", () => {
       socket.write(encode({ v: 1, id, op, params }));
     });
@@ -75,11 +80,12 @@ export function unixRpc(
       reject(new Error(`${op} timed out`));
     });
     socket.on("error", (error) => {
-      resolve(refused("code" in error ? String(error.code) : "socket-error"));
+      drop("code" in error ? String(error.code) : "socket-error");
     });
-    socket.on("end", () => {
-      resolve(refused("peer-closed"));
-    });
+    for (const event of ["end", "close"])
+      socket.on(event, () => {
+        drop("peer-closed");
+      });
     socket.on("data", (chunk) => {
       received = Buffer.concat([received, Buffer.from(chunk)]);
       if (received.length < HEADER_BYTES) return;

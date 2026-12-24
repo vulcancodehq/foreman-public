@@ -248,8 +248,9 @@ async function handBack(
   check: Check,
   { lane, original, cursor }: Race,
 ): Promise<void> {
-  await until("foremand to link the lane's pull request", async () => {
-    const running = (await planOf(stage, { milestone: MILESTONE }))?.running;
+  await until("foremand to link the lane's pull request", async (timeoutMs) => {
+    const goal = { milestone: MILESTONE };
+    const running = (await planOf(stage, goal, timeoutMs))?.running;
 
     return (
       Array.isArray(running) &&

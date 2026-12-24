@@ -120,9 +120,12 @@ async function fileDesign(stage: Stage, check: Check) {
     designFor: product.number,
   });
   const target = ["design", FIXTURE_REPO, String(product.number)];
-  await until("foremand to match the design issue", async () => {
+  await until("foremand to match the design issue", async (timeoutMs) => {
     const report = await stage
-      .foreman(target, { allowFailure: true })
+      .foreman(target, {
+        allowFailure: true,
+        timeoutMs,
+      })
       .catch(() => null);
 
     return (

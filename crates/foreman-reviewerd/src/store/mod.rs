@@ -2,12 +2,15 @@ mod admission;
 mod discussions;
 mod history;
 mod pending_replies;
+mod telemetry;
 
 use std::path::Path;
 use std::time::Duration;
 
+use foreman_protocol::observability::CaptureStatus;
 use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt, query_vec};
 use foreman_store::{Migration, SchemaProfile, Store, StoreConfig, StoreResult, u64_to_sql};
+use rusqlite::params;
 use tokio::{sync::watch, task::JoinHandle};
 
 pub use crate::model::*;
@@ -18,6 +21,7 @@ pub use admission::{
 pub use discussions::RoundPublication;
 pub(crate) use history::ReviewedJob;
 pub use pending_replies::JobWithPendingReplies;
+pub use telemetry::{JobFilter, JobPosition};
 
 pub const REVIEWERD_MIGRATION_VERSION: i64 = 100;
 pub(crate) const DAEMON_RESTARTED: &str = "daemon_restarted";
@@ -41,6 +45,12 @@ const JOB_ORIGIN: Migration = Migration::from_static(
     include_str!("../../migrations/0102_job_origin_ownership.sql"),
 );
 
+const JOB_OBSERVABILITY: Migration = Migration::from_static(
+    103,
+    "reviewerd_job_observability",
+    include_str!("../../migrations/0103_review_job_observability.sql"),
+);
+
 #[derive(Debug, Clone)]
 pub struct ReviewerStore {
     store: Store,
@@ -56,7 +66,7 @@ pub(crate) struct OrphanedCheck {
 impl ReviewerStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let cfg = StoreConfig {
-            extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS, JOB_ORIGIN],
+            extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS, JOB_ORIGIN, JOB_OBSERVABILITY],
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };
         Ok(Self {
@@ -78,6 +88,7 @@ impl ReviewerStore {
 
     /// Transitions any persisted `queued` or `running` jobs left behind by a prior daemon
     /// crash/restart to `failed` (`daemon_restarted`), returning how many rows were recovered.
+    /// Transcripts that were still open, even of settled jobs, become `interrupted`.
     pub async fn recover_orphaned_jobs(&self, now_unix: i64) -> StoreResult<usize> {
         self.recover_orphaned_jobs_returning_checks(now_unix)
             .await
@@ -94,7 +105,7 @@ impl ReviewerStore {
                     tx,
                     "UPDATE review_jobs
                      SET state = ?1, error_code = ?2, error_message = ?3,
-                         updated_at = ?4, completed_at = ?4
+                         updated_at = ?4, completed_at = ?4, completed_at_ms = ?4 * 1000
                      WHERE state IN ('queued', 'running')
                      RETURNING repo, job_id, round, check_run_id",
                     (
@@ -115,6 +126,13 @@ impl ReviewerStore {
                             })
                             .transpose()
                     },
+                )?;
+                tx.execute(
+                    "UPDATE review_jobs SET capture_status = ?1 WHERE capture_status = ?2",
+                    (
+                        CaptureStatus::Interrupted.as_str(),
+                        CaptureStatus::Active.as_str(),
+                    ),
                 )?;
                 Ok((recovered.len(), recovered.into_iter().flatten().collect()))
             })
@@ -205,6 +223,12 @@ impl ReviewerStore {
     /// the payload, review URL and check run ID that the job recorded earlier when the update has none.
     pub async fn complete_job(&self, u: JobCompletionUpdate) -> StoreResult<bool> {
         let check_run = opt_u64_to_sql(u.check_run_id, "check_run_id")?;
+        let duration_ms = opt_u64_to_sql(u.timing.duration_ms, "duration_ms")?;
+        let phases_json = u
+            .timing
+            .phases
+            .map(|phases| serde_json::to_string(&phases))
+            .transpose()?;
         self.store
             .write_tx(move |tx| {
                 let changed = tx.execute(
@@ -212,9 +236,11 @@ impl ReviewerStore {
                      SET state = ?1, verdict = ?2, summary = ?3,
                          review_url = COALESCE(?4, review_url),
                          check_run_id = COALESCE(?5, check_run_id), error_code = ?6, error_message = ?7,
-                         payload_json = COALESCE(?8, payload_json), updated_at = ?9, completed_at = ?10
+                         payload_json = COALESCE(?8, payload_json), updated_at = ?9, completed_at = ?10,
+                         completed_at_ms = ?12, duration_ms = ?13, phases_json = ?14,
+                         current_phase = CASE WHEN ?1 = 'completed' THEN NULL ELSE current_phase END
                      WHERE job_id = ?11 AND state IN ('queued', 'running')",
-                    (
+                    params![
                         u.state.as_str(),
                         u.verdict.map(ReviewVerdict::as_str),
                         &u.summary,
@@ -226,7 +252,10 @@ impl ReviewerStore {
                         u.updated_at,
                         u.completed_at,
                         &u.job_id,
-                    ),
+                        u.timing.completed_at_ms,
+                        duration_ms,
+                        &phases_json,
+                    ],
                 )?;
                 Ok(changed > 0)
             })
@@ -457,6 +486,7 @@ mod tests {
             max_rounds: 3,
             now: 2,
             origin: None,
+            facts: AdmissionFacts::default(),
         };
         let outcome = store
             .admit_review_job(request(primary, None))
@@ -489,6 +519,204 @@ mod tests {
             store.get_job("legacy-job").await.unwrap().unwrap().state,
             JobState::Running
         );
+        store.shutdown().await.unwrap();
+    }
+
+    async fn open_before_telemetry(db: &Path, rows: &'static str) {
+        let old = Store::open_with_config(
+            db,
+            StoreConfig {
+                extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS, JOB_ORIGIN],
+                ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
+            },
+        )
+        .unwrap();
+        old.write_tx(move |tx| Ok(tx.execute_batch(rows)?))
+            .await
+            .unwrap();
+        old.shutdown().await.unwrap();
+    }
+
+    const LEGACY_JOBS: &str = "\
+        INSERT INTO review_loops (loop_id, repo, pr_number, base_ref_name, created_at, updated_at)
+        VALUES ('l', 'acme/test', 1, 'main', 1, 1);
+        INSERT INTO review_jobs (
+            job_id, loop_id, repo, pr_number, kind, scope, round, state, head_sha, base_sha,
+            base_ref_name, merge_base_sha, created_at, updated_at, payload_json, origin_issue,
+            origin_attempt_id, origin_account
+        ) VALUES
+            ('legacy-a', 'l', 'acme/test', 1, 'review', 'full', 1, 'completed', 'h', 'b', 'main',
+             'b', 5, 5, '[{\"id\":\"1.1\",\"severity\":\"blocking\",\"path\":null,\"line\":null,
+             \"title\":\"t\",\"body\":\"b\"}]', 7, '00000000-0000-0000-0000-000000000007', 'primary'),
+            ('legacy-b', 'l', 'acme/test', 1, 'review', 'full', 2, 'running', 'h', 'b', 'main',
+             'b', 5, 5, NULL, NULL, NULL, NULL);";
+
+    fn admission(repo: &'static str, admitted_at_ms: i64) -> ReviewAdmission<'static> {
+        ReviewAdmission {
+            track: ReviewTrackKey::primary(repo, 1),
+            scope: ReviewScope::Full,
+            loop_id: None,
+            head_sha: "head",
+            base_sha: "base",
+            base_ref_name: "main",
+            max_rounds: 3,
+            now: admitted_at_ms / 1000,
+            origin: None,
+            facts: AdmissionFacts {
+                admitted_at_ms: Some(admitted_at_ms),
+                ..AdmissionFacts::default()
+            },
+        }
+    }
+
+    async fn admit(store: &ReviewerStore, repo: &'static str, admitted_at_ms: i64) -> String {
+        let admitted = store.admit_review_job(admission(repo, admitted_at_ms));
+        match admitted.await.unwrap() {
+            AdmitOutcome::Admitted(job) => job.job_id,
+            refused => panic!("{refused:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_jobs_keep_unknown_values_and_their_place_in_the_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("reviewer.db");
+        open_before_telemetry(&db, LEGACY_JOBS).await;
+        let store = ReviewerStore::open(&db).unwrap();
+        let newer = admit(&store, "acme/newer", 5_001).await;
+        let older = admit(&store, "acme/older", 4_999).await;
+
+        let mut listed = Vec::new();
+        let mut after = None;
+        loop {
+            let filter = JobFilter::default();
+            let page = store.list_jobs(filter, 9_000, after, 1).await.unwrap();
+            let Some(job) = page.into_iter().next() else {
+                break;
+            };
+            after = Some(JobPosition {
+                order_ts_ms: job.order_ts_ms,
+                job_id: job.job_id.clone(),
+            });
+            listed.push(job);
+        }
+        let ids: Vec<_> = listed.iter().map(|job| job.job_id.as_str()).collect();
+        assert_eq!(ids, [&newer, "legacy-b", "legacy-a", &older]);
+        let legacy = &listed[2];
+        assert_eq!(legacy.order_ts_ms, 5_000);
+        assert_eq!(legacy.capture_status, CaptureStatus::Unavailable);
+        assert_eq!(legacy.origin_issue, Some(7));
+        assert_eq!(legacy.findings_by_severity.unwrap().high, 1);
+        assert_eq!(
+            (legacy.admitted_at_ms, legacy.duration_ms, legacy.phases_ms),
+            (None, None, None)
+        );
+        assert_eq!(
+            (
+                legacy.harness,
+                legacy.transcript_bytes,
+                legacy.bytes_dropped
+            ),
+            (None, None, None)
+        );
+        assert_eq!(listed[1].findings_by_severity, None);
+        let of_issue = JobFilter {
+            issue: Some(7),
+            ..JobFilter::default()
+        };
+        let found = store.list_jobs(of_issue, 9_000, None, 9).await.unwrap();
+        assert_eq!(found.len(), 1);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_interrupts_open_transcripts_and_leaves_settled_jobs_as_they_were() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("reviewer.db");
+        open_before_telemetry(&db, LEGACY_JOBS).await;
+        let store = ReviewerStore::open(&db).unwrap();
+        let queued = admit(&store, "acme/queued", 6_000).await;
+        let running = admit(&store, "acme/running", 6_000).await;
+        let shas = ("head", "base", "base");
+        store.mark_job_running(&running, shas, 6).await.unwrap();
+        store.record_check_run_id(&running, 77, 6).await.unwrap();
+        let settled = admit(&store, "acme/settled", 6_000).await;
+        let update = JobCompletionUpdate {
+            job_id: settled.clone(),
+            state: JobState::Completed,
+            verdict: Some(ReviewVerdict::Approve),
+            summary: None,
+            review_url: None,
+            check_run_id: None,
+            error_code: None,
+            error_message: None,
+            payload_json: None,
+            updated_at: 7,
+            completed_at: Some(7),
+            timing: JobTiming {
+                duration_ms: Some(900),
+                ..JobTiming::default()
+            },
+        };
+        store.complete_job(update).await.unwrap();
+
+        let recovered = store.recover_orphaned_jobs_returning_checks(8);
+        let (count, checks) = recovered.await.unwrap();
+        assert_eq!(count, 3);
+        let checks: Vec<_> = checks.iter().map(|c| (&c.job_id, c.check_run_id)).collect();
+        assert_eq!(checks, [(&running, 77)]);
+        let jobs = store.list_jobs(JobFilter::default(), 9_000, None, 9).await;
+        let jobs = jobs.unwrap();
+        let job = |id: &str| jobs.iter().find(|job| job.job_id == id).unwrap();
+        for (id, state, error, capture, duration) in [
+            (
+                queued.as_str(),
+                "failed",
+                Some(DAEMON_RESTARTED),
+                CaptureStatus::Interrupted,
+                None,
+            ),
+            (
+                &running,
+                "failed",
+                Some(DAEMON_RESTARTED),
+                CaptureStatus::Interrupted,
+                None,
+            ),
+            (
+                "legacy-b",
+                "failed",
+                Some(DAEMON_RESTARTED),
+                CaptureStatus::Unavailable,
+                None,
+            ),
+            (
+                &settled,
+                "completed",
+                None,
+                CaptureStatus::Interrupted,
+                Some(900),
+            ),
+            (
+                "legacy-a",
+                "completed",
+                None,
+                CaptureStatus::Unavailable,
+                None,
+            ),
+        ] {
+            let job = job(id);
+            assert_eq!(
+                (job.state.as_str(), job.error_code.as_deref()),
+                (state, error)
+            );
+            assert_eq!(
+                (job.capture_status, job.duration_ms),
+                (capture, duration),
+                "{id}"
+            );
+        }
+        assert_eq!(job(&settled).verdict.as_deref(), Some("approve"));
         store.shutdown().await.unwrap();
     }
 }

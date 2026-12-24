@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
+use foreman_protocol::observability::ReviewPhase;
 use foreman_protocol::{RpcError, RpcResponse};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use super::job_lifecycle::{
 };
 use super::lane_auth::{Caller, PullTarget};
 use super::review_track::{ReviewTrack, workspace_failed};
+use super::telemetry::JobTelemetry;
 use crate::backend::ReviewerAnswer;
 use crate::comparison::{ComparisonOutcome, JobComparisonAnchor};
 use crate::decision::{NextStep, after_discussion};
@@ -38,6 +40,7 @@ struct Discussion<'a> {
     slug: &'a RepoSlug,
     admitted: &'a AdmittedDiscussJob,
     track: ReviewTrack<'a>,
+    telemetry: &'a JobTelemetry,
 }
 
 struct DiscussionWorkspace {
@@ -68,6 +71,9 @@ impl ReviewerService {
             pr: parsed.pr,
             head: None,
         };
+        if let Err(err) = caller.check_hint(parsed.corr_issue, parsed.corr_attempt_id) {
+            return RpcResponse::err(id, err);
+        }
         let origin = match self.authorize_pull(caller, pull).await {
             Ok(origin) => origin,
             Err(err) => return RpcResponse::err(id, err),
@@ -78,6 +84,7 @@ impl ReviewerService {
                 Ok(selection) => selection,
                 Err(err) => return RpcResponse::err(id, err),
             };
+        let facts = self.admission_facts(&profile, (parsed.corr_issue, parsed.corr_attempt_id));
         let permits = match self.try_acquire_job_permits(&parsed.repo) {
             Ok(p) => p,
             Err(err) => return RpcResponse::err(id, err),
@@ -94,7 +101,7 @@ impl ReviewerService {
                 target,
                 origin.as_ref(),
                 self.config.max_exchanges,
-                self.clock.now_unix(),
+                (self.clock.now_unix(), facts),
             )
             .await
         {
@@ -114,6 +121,7 @@ impl ReviewerService {
                 slug: &slug,
                 admitted: &admitted,
                 track: ReviewTrack::new(&profile, &parsed.repo, parsed.pr),
+                telemetry: &run.telemetry,
             };
             svc.execute_discussion(&discussion, &run).await
         })
@@ -133,16 +141,19 @@ impl ReviewerService {
             base_ref_name: round.base_ref_name.clone(),
             merge_base_sha: round.merge_base_sha.clone(),
         };
+        discussion.telemetry.enter(ReviewPhase::ContextFetch).await;
         let token = self
             .broker
             .reviewer_token(&params.repo)
             .await
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .token;
+        discussion.telemetry.protect(&token);
         let pre_pr = self
             .fetch_pr_comparison(&token, &params.repo, params.pr)
             .await?;
         ensure_pr_matches(&pre_pr, &anchor.head_sha, &anchor.base_ref_name)?;
+        discussion.telemetry.enter(ReviewPhase::WorkspacePrep).await;
         let workspace = run_cancellable(
             &mut run.cancel_rx.clone(),
             self.workspaces.prepare_job_workspace(
@@ -179,6 +190,7 @@ impl ReviewerService {
         check_not_cancelled(cancel_rx)?;
         let ready = self.prepare_discussion(discussion, run).await?;
         let out = self.ask_discussion(discussion, &ready, run).await?;
+        discussion.telemetry.enter(ReviewPhase::Publish).await;
         let ReviewerAnswer::Discussion { disposition, reply } = out.answer else {
             return Err(wrong_answer());
         };
@@ -261,6 +273,7 @@ impl ReviewerService {
             .reviewer_token(&params.repo)
             .await
             .map_err(|e| JobFailure::failed(ERR_BROKER_ERROR, e.to_string()))?;
+        discussion.telemetry.protect(&fresh_token.token);
         let post_pr = self
             .confirm_current_comparison(
                 &fresh_token.token,

@@ -1,3 +1,5 @@
+mod observability;
+
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -1499,6 +1501,7 @@ async fn vision_assessor_argv_env_isolation_and_execution() {
         review_id: hex_n('a', 64),
         viewport_key: "1280x800".into(),
         payload,
+        transcript: Default::default(),
     };
     let claude_reply = |field: &str, value: Value| {
         let envelope = json!({
@@ -1863,6 +1866,13 @@ async fn already_assessed_pull_refreshes_its_gate_without_replaying() {
     )
     .await;
     assert_eq!(result["already_assessed"], true);
+    let founder = &rig.cfg.founder_socket_path;
+    let history = rpc_ok(founder, "qa.list_assessments", json!({})).await;
+    let assessment = &history["assessments"][0];
+    assert_eq!(assessment["status"], "already_assessed");
+    let id = json!({"assessment_id": assessment["assessment_id"]});
+    let detail = rpc_ok(founder, "qa.assessment_detail", id).await;
+    assert_eq!(detail["screens"][0]["status"], "already_assessed");
     assert_eq!(rig.cap.total_calls.load(Ordering::SeqCst), 0);
     let writes: Vec<Value> = gh
         .received_requests()

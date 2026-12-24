@@ -12,6 +12,7 @@ pub mod error;
 pub mod peer;
 pub mod privilege;
 pub mod sync_client;
+pub mod transcript;
 
 #[cfg(feature = "async-server")]
 pub mod broker_client;

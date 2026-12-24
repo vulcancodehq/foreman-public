@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use foreman_protocol::observability::ReviewPhase;
 use secrecy::SecretString;
 use tokio::sync::watch;
 
@@ -10,7 +11,6 @@ use crate::context::ReviewContext;
 use crate::prompt::{Blocks, build_discuss_prompt};
 use crate::rpc::{ERR_BROKER_ERROR, ERR_GITHUB_ERROR};
 use crate::service::job_lifecycle::{JobFailure, JobRun, map_backend_failure, run_cancellable};
-use crate::service::review_track::ReviewTrack;
 use crate::store::AdmittedDiscussJob;
 use crate::workspace::{DEFAULT_GIT_DIFF_TIMEOUT, DEFAULT_MAX_DIFF_BYTES};
 
@@ -23,10 +23,10 @@ impl ReviewerService {
     ) -> Result<ReviewBackendOutput, JobFailure> {
         let params = discussion.params;
         let AdmittedDiscussJob {
-            job_id,
             round_record,
             finding,
             existing_turns,
+            ..
         } = discussion.admitted;
         let mut cancel = run.cancel_rx.clone();
         let credential_env = self
@@ -35,6 +35,8 @@ impl ReviewerService {
             .await
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .env;
+        discussion.telemetry.protect_all(&credential_env);
+        discussion.telemetry.enter(ReviewPhase::Backend).await;
         if let Some(session) = &round_record.session_id
             && let Some(out) = self
                 .resume_discussion(
@@ -48,12 +50,14 @@ impl ReviewerService {
             return Ok(out);
         }
 
+        discussion.telemetry.enter(ReviewPhase::ContextFetch).await;
         let context = run_cancellable(
             &mut cancel,
             ReviewContext::fetch(&self.github, &ready.token, &params.repo, params.pr),
             |error| JobFailure::failed(ERR_GITHUB_ERROR, error.to_string()),
         )
         .await?;
+        discussion.telemetry.enter(ReviewPhase::WorkspacePrep).await;
         let diff = run_cancellable(
             &mut cancel,
             self.workspaces.compute_diff_summary(
@@ -76,8 +80,9 @@ impl ReviewerService {
             Some((&context, &diff)),
         )
         .with_tracked_files(tracked_files.as_ref());
+        discussion.telemetry.enter(ReviewPhase::Backend).await;
         self.run_discussion(
-            (discussion.track, job_id),
+            discussion,
             &ready.workspace.path,
             (prompt, None),
             (&credential_env, &cancel),
@@ -106,7 +111,7 @@ impl ReviewerService {
         let prompt = build_discuss_prompt(params, round_record, finding, existing_turns, None);
         let reason = match self
             .run_discussion(
-                (discussion.track, job_id),
+                discussion,
                 workspace,
                 (prompt, Some(session.to_owned())),
                 (credential_env, cancel),
@@ -129,7 +134,7 @@ impl ReviewerService {
 
     async fn run_discussion(
         &self,
-        (track, job_id): (ReviewTrack<'_>, &str),
+        discussion: &Discussion<'_>,
         workspace_dir: &Path,
         (prompt, session): (Blocks<'_>, Option<String>),
         (credentials, cancel): (
@@ -138,10 +143,17 @@ impl ReviewerService {
         ),
     ) -> Result<ReviewBackendOutput, BackendError> {
         let request = self.backend_request(
-            (track, job_id.to_owned(), Question::Discussion),
+            (
+                discussion.track,
+                discussion.admitted.job_id.clone(),
+                Question::Discussion,
+            ),
             workspace_dir,
             (prompt, session),
-            credentials.clone(),
+            (
+                credentials.clone(),
+                discussion.telemetry.invocation("discussion"),
+            ),
         );
         self.execute_backend(request, cancel).await
     }

@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::ActiveJobHandle;
 use super::ReviewerService;
+use super::telemetry::JobTelemetry;
 use crate::backend::BackendError;
 use crate::comparison::JobComparisonAnchor;
 use crate::rpc::{
@@ -15,8 +16,8 @@ use crate::rpc::{
     ERR_JOB_CONFLICT, ERR_NOT_FOUND, ERR_SHUTTING_DOWN, ERR_STALE_PR, ERR_TIMEOUT,
 };
 use crate::store::{
-    AdmitOutcome, AdmittedReviewJob, JobCompletionUpdate, JobPayload, JobState, ReviewTrackKey,
-    ReviewVerdict,
+    AdmitOutcome, AdmittedReviewJob, JobCompletionUpdate, JobPayload, JobState, JobTiming,
+    ReviewTrackKey, ReviewVerdict,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(60);
@@ -28,6 +29,7 @@ pub(super) struct JobRun {
     pub state_tx: watch::Sender<JobState>,
     pub cancel_rx: watch::Receiver<Option<String>>,
     pub check_run_id: Arc<OnceLock<u64>>,
+    pub telemetry: Arc<JobTelemetry>,
 }
 
 /// RAII guard guaranteeing that even if a spawned job task panics, its `active_jobs` entry is
@@ -125,12 +127,6 @@ impl ReviewerService {
         (state_tx, cancel_rx)
     }
 
-    async fn finalize_job(&self, update: JobCompletionUpdate) {
-        let (job_id, state) = (update.job_id.clone(), update.state);
-        self.store_outcome(update).await;
-        self.announce_outcome(&job_id, state);
-    }
-
     async fn store_outcome(&self, update: JobCompletionUpdate) {
         let job_id = update.job_id.clone();
         let final_state = update.state;
@@ -192,8 +188,11 @@ impl ReviewerService {
         if *self.shutting_down.borrow() {
             drop(tasks);
             let failure = JobFailure::cancelled(Some("reviewer daemon shutting down".to_owned()));
-            self.finalize_job(failure.into_update(job_id, self.clock.now_unix()))
-                .await;
+            let telemetry = self.job_telemetry(&job_id);
+            let mut update = failure.into_update(job_id, self.clock.now_unix());
+            telemetry.end(&mut update);
+            self.store_outcome(update).await;
+            telemetry.close().await;
             return RpcResponse::err(
                 id,
                 RpcError::new(ERR_SHUTTING_DOWN, "reviewer daemon is shutting down"),
@@ -214,15 +213,17 @@ impl ReviewerService {
             let mut panic_guard = ActiveJobPanicGuard::new(Arc::clone(&svc), job_id.clone());
             let round = admitted.round;
             let check_run_id = Arc::new(OnceLock::new());
+            let telemetry = Arc::new(svc.job_telemetry(&job_id));
             let run = JobRun {
                 admitted,
                 state_tx,
                 cancel_rx,
                 check_run_id: Arc::clone(&check_run_id),
+                telemetry: Arc::clone(&telemetry),
             };
             let result = Box::pin(work(Arc::clone(&svc), run)).await;
             let now = svc.clock.now_unix();
-            let (update, incomplete_check) = match result {
+            let (mut update, incomplete_check) = match result {
                 Ok(done) => (done.into_update(job_id.clone(), now), None),
                 Err(fail) => {
                     let id = check_run_id.get().copied();
@@ -233,7 +234,9 @@ impl ReviewerService {
                 }
             };
             let state = update.state;
+            telemetry.end(&mut update);
             svc.store_outcome(update).await;
+            telemetry.close().await;
             drop(permits);
             if let Some((id, code, message)) = incomplete_check {
                 svc.finalize_incomplete_check(
@@ -282,6 +285,7 @@ impl JobSuccess {
             payload_json: serde_json::to_string(&self.payload).ok(),
             updated_at: now,
             completed_at: Some(now),
+            timing: JobTiming::default(),
         }
     }
 }
@@ -339,6 +343,7 @@ impl JobFailure {
             payload_json: None,
             updated_at: now,
             completed_at: Some(now),
+            timing: JobTiming::default(),
         }
     }
 }

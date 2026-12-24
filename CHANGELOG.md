@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.323.1 — 2026-12-24
+
+- fix(webhook): keep distinct pending arm heads in UnrecordedArms (#2030) ([66a6e43](https://github.com/vulcancodehq/foreman/commit/66a6e438e684cd9861c404a3db9aa19ef0c0d33b)).
+
 ## 0.323.0 — 2026-12-24
 
 ### feat(observability): persist scrubbed lane JSONL logs, durable generations, and foreman logs lane

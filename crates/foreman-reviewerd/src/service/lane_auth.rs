@@ -11,6 +11,7 @@ use foreman_protocol::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::ReviewerService;
 use crate::rpc::{
@@ -61,6 +62,23 @@ impl Caller {
                 "caller not authorized for foreman-reviewerd",
             )),
         }
+    }
+}
+
+impl Caller {
+    /// Refuses a lane that names the lane of a job, because its capability already does.
+    pub(super) fn check_hint(
+        &self,
+        issue: Option<u64>,
+        attempt_id: Option<Uuid>,
+    ) -> Result<(), RpcError> {
+        if matches!(self, Self::Lane { .. }) && (issue.is_some() || attempt_id.is_some()) {
+            return Err(RpcError::new(
+                ERR_FORBIDDEN,
+                "`corr_issue` and `corr_attempt_id` are founder-only",
+            ));
+        }
+        Ok(())
     }
 }
 

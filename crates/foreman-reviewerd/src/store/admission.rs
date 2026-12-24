@@ -1,12 +1,14 @@
+use foreman_protocol::HarnessKind;
+use foreman_protocol::observability::CaptureStatus;
 use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt};
 use foreman_store::{StoreError, StoreResult, u64_to_sql};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params};
 use uuid::Uuid;
 
 use super::history::{latest_reviewed_job, reviewed_loop, round_record, spent_reviews};
 use super::{
-    DiscussionActor, DiscussionTurnRecord, JobKind, JobOrigin, ReviewFinding, ReviewRoundRecord,
-    ReviewScope, ReviewerStore, is_closed_by,
+    AdmissionFacts, DiscussionActor, DiscussionTurnRecord, JobKind, JobOrigin, ReviewFinding,
+    ReviewRoundRecord, ReviewScope, ReviewerStore, is_closed_by,
 };
 
 pub const PRIMARY_REVIEWER: &str = "primary";
@@ -123,14 +125,19 @@ impl TrackInDb {
         let job_id = Uuid::new_v4().to_string();
         let origin = job.origin;
         let origin_issue = opt_u64_to_sql(origin.map(|origin| origin.issue), "origin_issue")?;
+        let facts = job.facts;
+        let (corr_issue, corr_attempt_id, corr_source) =
+            super::telemetry::correlation(origin, facts.hint)?;
         conn.execute(
             "INSERT INTO review_jobs (
                  job_id, loop_id, repo, pr_number, reviewer_id, kind, scope, round, state,
                  head_sha, base_sha, base_ref_name, merge_base_sha, created_at, updated_at,
-                 origin_issue, origin_attempt_id, origin_account
+                 origin_issue, origin_attempt_id, origin_account,
+                 corr_issue, corr_attempt_id, corr_source, harness, model, effort,
+                 admitted_at_ms, capture_status
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10, ?11, ?12, ?13, ?13,
-                 ?14, ?15, ?16)",
-            (
+                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            params![
                 &job_id,
                 job.loop_id,
                 &self.repo,
@@ -147,7 +154,17 @@ impl TrackInDb {
                 origin_issue,
                 origin.map(|origin| origin.attempt_id.to_string()),
                 origin.map(|origin| origin.account.as_str()),
-            ),
+                corr_issue,
+                corr_attempt_id,
+                corr_source,
+                facts.harness.map(HarnessKind::as_str),
+                facts.model,
+                facts.effort,
+                facts
+                    .admitted_at_ms
+                    .unwrap_or_else(|| job.now.saturating_mul(1000)),
+                CaptureStatus::Active.as_str(),
+            ],
         )?;
         conn.execute(
             "UPDATE review_loops SET updated_at = ?1 WHERE loop_id = ?2",
@@ -168,6 +185,7 @@ struct QueuedJob<'a> {
     merge_base: &'a str,
     now: i64,
     origin: Option<&'a JobOrigin>,
+    facts: &'a AdmissionFacts,
 }
 
 pub(super) fn origin_from_row(row: &Row<'_>, first: usize) -> StoreResult<Option<JobOrigin>> {
@@ -195,6 +213,7 @@ pub struct ReviewAdmission<'a> {
     pub max_rounds: u32,
     pub now: i64,
     pub origin: Option<&'a JobOrigin>,
+    pub facts: AdmissionFacts,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +256,7 @@ impl ReviewerStore {
             scope,
             max_rounds,
             now,
+            facts,
             ..
         } = input;
         self.store
@@ -284,6 +304,7 @@ impl ReviewerStore {
                         merge_base: "",
                         now,
                         origin: origin.as_ref(),
+                        facts: &facts,
                     },
                 )?;
                 Ok(AdmitOutcome::Admitted(AdmittedReviewJob {
@@ -301,7 +322,7 @@ impl ReviewerStore {
         target: FindingTarget<'_>,
         origin: Option<&JobOrigin>,
         max_exchanges: u32,
-        now: i64,
+        (now, facts): (i64, AdmissionFacts),
     ) -> StoreResult<AdmitOutcome<AdmittedDiscussJob>> {
         let track = target.track.db()?;
         let origin = origin.cloned();
@@ -356,6 +377,7 @@ impl ReviewerStore {
                         merge_base: &round_record.merge_base_sha,
                         now,
                         origin: origin.as_ref(),
+                        facts: &facts,
                     },
                 )?;
                 Ok(AdmitOutcome::Admitted(AdmittedDiscussJob {

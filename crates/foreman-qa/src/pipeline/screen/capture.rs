@@ -1,3 +1,4 @@
+use foreman_protocol::observability::ScreenPhase;
 use foreman_store::QaBaselineRecord;
 
 use std::fmt::Write as _;
@@ -9,6 +10,9 @@ use crate::error::{QaError, QaResult};
 use crate::pipeline::SanitizedDetail;
 use crate::pipeline::baseline_files::BaselineFile;
 use crate::pr_check::{CaptureOutput, CaptureRequest, CaptureWorkKind};
+
+/// Longest summary that `foreman-diagd` returns. It cuts off longer ones.
+const MAX_DIAGD_SUMMARY_BYTES: usize = 32 * 1024;
 
 pub(super) struct BaselineCapture {
     pub(super) hit: bool,
@@ -31,9 +35,9 @@ impl ScreenRun {
         screen: &ScreenSpec,
         kind: CaptureWorkKind,
     ) -> QaResult<(Vec<u8>, CaptureOutput)> {
-        let (label, sha) = match kind {
-            CaptureWorkKind::ScreenBase => ("base", &self.base_sha),
-            _ => ("head", &self.head_sha),
+        let (label, sha, phase) = match kind {
+            CaptureWorkKind::ScreenBase => ("base", &self.base_sha, ScreenPhase::CaptureBase),
+            _ => ("head", &self.head_sha, ScreenPhase::CaptureHead),
         };
         let request = CaptureRequest {
             repo: self.repo.clone(),
@@ -60,7 +64,13 @@ impl ScreenRun {
                 .acquire()
                 .await
                 .map_err(|_| QaError::Capture("capture semaphore closed".into()))?;
-            self.executor.execute_capture(&request).await?
+            if phase == ScreenPhase::CaptureHead {
+                self.recorder.start().await;
+            }
+            let _time = self.recorder.enter(phase);
+            let result = self.executor.execute_capture(&request).await;
+            self.transcribe(screen, phase, &result);
+            result?
         };
         if output.timed_out || output.exit_code != 0 {
             return Err(self.capture_failure(
@@ -85,6 +95,28 @@ impl ScreenRun {
         Ok((png, output))
     }
 
+    fn sanitized(&self, screen: &ScreenSpec, summary: &str, max_bytes: usize) -> SanitizedDetail {
+        let known = self
+            .capture_secrets
+            .iter()
+            .chain(screen.private_contents.values());
+        SanitizedDetail::with_limit(summary, known, max_bytes)
+    }
+
+    fn transcribe(
+        &self,
+        screen: &ScreenSpec,
+        phase: ScreenPhase,
+        result: &QaResult<CaptureOutput>,
+    ) {
+        let summary = result
+            .as_ref()
+            .map_or("", |output| output.stdout_summary.as_str());
+        let clipped = summary.len() + char::MAX_LEN_UTF8 > MAX_DIAGD_SUMMARY_BYTES;
+        let summary = self.sanitized(screen, summary, usize::MAX).to_string();
+        self.recorder.captured(phase, result, (&summary, clipped));
+    }
+
     fn capture_failure(
         &self,
         screen: &ScreenSpec,
@@ -92,13 +124,7 @@ impl ScreenRun {
         mut message: String,
     ) -> QaError {
         if !output.stdout_summary.trim().is_empty() {
-            let summary = SanitizedDetail::with_limit(
-                &output.stdout_summary,
-                self.capture_secrets
-                    .iter()
-                    .chain(screen.private_contents.values()),
-                1024,
-            );
+            let summary = self.sanitized(screen, &output.stdout_summary, 1024);
             let _ = write!(message, "\n{summary}");
         }
         QaError::Capture(message)
@@ -108,6 +134,7 @@ impl ScreenRun {
         &self,
         screen: &mut ScreenSpec,
     ) -> QaResult<BaselineCapture> {
+        let lookup = self.recorder.enter(ScreenPhase::Baseline);
         let key = self.baseline_key(screen);
         let baselines = BaselineStore::new(self.store.clone());
         let cached = baselines
@@ -140,9 +167,11 @@ impl ScreenRun {
                 "cached baseline PNG missing or corrupted on disk; recapturing base_sha"
             );
         }
+        drop(lookup);
         let (png, output) = self
             .capture_png(screen, CaptureWorkKind::ScreenBase)
             .await?;
+        let _time = self.recorder.enter(ScreenPhase::Baseline);
         let screenshot_sha256 = sha256_hex(&png);
         let (png, artifacts_dir) = if let Some(root) = &self.config.baselines_dir {
             let file = BaselineFile::new(root, &key).ok_or_else(|| QaError::InvalidInput {

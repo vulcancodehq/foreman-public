@@ -34,9 +34,10 @@ pub use github_evidence::{
     verify_persisted_evidence_readback_with,
 };
 pub use pipeline::{
-    AssessmentCompleteness, DefaultAssessment, DefaultFailure, DefaultOutcome, PipelineConfig,
-    PipelineSummary, QaPipeline, RawVisionFinding, SanitizedDetail, ScreenRunSummary, ScreenSpec,
-    VisionAssessmentOutput, VisionAssessmentRequest, VisionAssessor,
+    AssessmentCompleteness, AssessmentConclusion, AssessmentRecorder, DefaultAssessment,
+    DefaultFailure, DefaultOutcome, PipelineConfig, PipelineSummary, QaPipeline, RawVisionFinding,
+    SanitizedDetail, ScreenRunSummary, ScreenSpec, VisionAssessmentOutput, VisionAssessmentRequest,
+    VisionAssessor,
 };
 pub use pr_check::{
     BoxFuture, CaptureExecutor, CaptureOutput, CaptureRequest, CaptureWorkKind, PrCheckOutcome,

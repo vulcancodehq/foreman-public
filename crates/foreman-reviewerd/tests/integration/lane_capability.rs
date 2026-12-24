@@ -132,6 +132,7 @@ impl Lanes {
                 max_rounds: 5,
                 now: NOW,
                 origin: origin.as_ref(),
+                facts: Default::default(),
             })
             .await
             .unwrap();
@@ -151,6 +152,7 @@ impl Lanes {
                 payload_json: None,
                 updated_at: NOW,
                 completed_at: Some(NOW),
+                timing: Default::default(),
             })
             .await
             .unwrap();
@@ -398,6 +400,38 @@ async fn every_operation_refuses_an_unproven_lane_before_it_reads_or_changes_any
 
     assert_eq!(lanes.stored_rows(), stored);
     assert_eq!(lanes.github_calls().await, 0);
+    lanes.stop().await;
+}
+
+#[tokio::test]
+async fn a_lane_job_is_linked_to_the_verified_lane_and_never_to_a_hint() {
+    let lanes = Lanes::start().await;
+    let own = lane(ISSUE);
+    let review = lanes.review(REPO, OWN_PR, &lanes.head);
+    let stored = lanes.stored_rows();
+    for (hint, value) in [
+        ("corr_issue", json!(ISSUE)),
+        ("corr_attempt_id", json!(own.attempt_id)),
+    ] {
+        let mut params = review.clone();
+        params[hint] = value;
+        let code = lanes.lane_error_code(&own, "reviewer.review", params).await;
+        assert_eq!(code.as_deref(), Some(ERR_FORBIDDEN), "{hint}");
+    }
+    assert_eq!(lanes.stored_rows(), stored);
+
+    let code = lanes.lane_error_code(&own, "reviewer.review", review).await;
+    assert_eq!(code, None);
+    let issue = json!({ "issue": ISSUE, "attempt_id": own.attempt_id });
+    let listed = lanes
+        .call(PeerRole::Founder, "reviewer.list_jobs", issue)
+        .await;
+    let job = &listed.result().unwrap()["jobs"][0];
+    for field in ["origin", "corr"] {
+        assert_eq!(job[format!("{field}_issue")], ISSUE);
+        assert_eq!(job[format!("{field}_attempt_id")], json!(own.attempt_id));
+    }
+    assert_eq!(job["corr_source"], "cap_claims");
     lanes.stop().await;
 }
 

@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use foreman_protocol::observability::ReviewPhase;
 use foreman_protocol::{RpcError, RpcResponse};
 use foreman_store::StoreResult;
-use serde_json::Value;
+use secrecy::SecretString;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -13,7 +16,7 @@ use super::job_lifecycle::{
     run_cancellable, store_failed, wrong_answer,
 };
 use super::lane_auth::{Caller, PullTarget};
-use super::review_track::{ReviewMaterials, ReviewRun, ReviewTrack};
+use super::review_track::{PreparedReview, ReviewMaterials, ReviewRun, ReviewTrack};
 use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
 use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
@@ -72,6 +75,9 @@ impl ReviewerService {
             pr: parsed.pr,
             head: Some(&parsed.head_sha),
         };
+        if let Err(err) = caller.check_hint(parsed.corr_issue, parsed.corr_attempt_id) {
+            return RpcResponse::err(id, err);
+        }
         let origin = match self.authorize_pull(caller, target).await {
             Ok(origin) => origin,
             Err(err) => return RpcResponse::err(id, err),
@@ -82,6 +88,7 @@ impl ReviewerService {
                 Ok(selection) => selection,
                 Err(err) => return RpcResponse::err(id, err),
             };
+        let facts = self.admission_facts(&profile, (parsed.corr_issue, parsed.corr_attempt_id));
         let permits = match self.try_acquire_job_permits(&parsed.repo) {
             Ok(p) => p,
             Err(err) => return RpcResponse::err(id, err),
@@ -98,6 +105,7 @@ impl ReviewerService {
                 max_rounds: self.config.max_rounds,
                 now: self.clock.now_unix(),
                 origin: origin.as_ref(),
+                facts,
             })
             .await
         {
@@ -112,6 +120,7 @@ impl ReviewerService {
                 params: &parsed,
                 slug: &slug,
                 track: ReviewTrack::new(&profile, &parsed.repo, parsed.pr),
+                telemetry: &run.telemetry,
             }
             .execute(&run)
             .await
@@ -191,9 +200,7 @@ pub(super) struct PanelResult {
 
 impl ReviewRun<'_> {
     async fn execute(&self, run: &JobRun) -> Result<JobSuccess, JobFailure> {
-        let ReviewRun {
-            svc, params, job, ..
-        } = *self;
+        let (svc, job) = (self.svc, self.job);
         let mut cancel = run.cancel_rx.clone();
         check_not_cancelled(&cancel)?;
         let prepared = self.prepare(run).await?;
@@ -209,8 +216,39 @@ impl ReviewRun<'_> {
                 .await
                 .map_err(store_failed)?;
         }
+        let (context, credentials) = self.fetch_inputs(&prepared, &mut cancel).await?;
+        self.telemetry.enter(ReviewPhase::WorkspacePrep).await;
+        let inputs = ReviewMaterials {
+            prepared: &prepared,
+            context: &context,
+            task: &task,
+            tracked_files: svc
+                .review_tracked_files(self.track, &prepared.workspace, &mut cancel)
+                .await?,
+            credentials,
+        };
+        self.telemetry.enter(ReviewPhase::Backend).await;
+        let (out, verification) = match &task {
+            ReviewTask::Whole { diff, mode, .. } if mode.mode == ReviewStrategy::Split => {
+                self.split(&inputs, diff, &cancel).await?
+            }
+            _ => (self.review(&inputs, None, &cancel).await?, Vec::new()),
+        };
+
+        self.telemetry.enter(ReviewPhase::Publish).await;
+        let result = self.settle(&inputs, &open, (out, verification))?;
+        self.publish(&inputs, result, &cancel).await
+    }
+
+    async fn fetch_inputs(
+        &self,
+        prepared: &PreparedReview,
+        cancel: &mut watch::Receiver<Option<String>>,
+    ) -> Result<(ReviewContext, HashMap<String, SecretString>), JobFailure> {
+        let (svc, params) = (self.svc, self.params);
+        self.telemetry.enter(ReviewPhase::ContextFetch).await;
         let context = run_cancellable(
-            &mut cancel,
+            cancel,
             ReviewContext::fetch(&svc.github, &prepared.token, &params.repo, params.pr),
             |error| JobFailure::failed(ERR_GITHUB_ERROR, error.to_string()),
         )
@@ -221,24 +259,8 @@ impl ReviewRun<'_> {
             .await
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .env;
-        let inputs = ReviewMaterials {
-            prepared: &prepared,
-            context: &context,
-            task: &task,
-            tracked_files: svc
-                .review_tracked_files(self.track, &prepared.workspace, &mut cancel)
-                .await?,
-            credentials,
-        };
-        let (out, verification) = match &task {
-            ReviewTask::Whole { diff, mode, .. } if mode.mode == ReviewStrategy::Split => {
-                self.split(&inputs, diff, &cancel).await?
-            }
-            _ => (self.review(&inputs, None, &cancel).await?, Vec::new()),
-        };
-
-        let result = self.settle(&inputs, &open, (out, verification))?;
-        self.publish(&inputs, result, &cancel).await
+        self.telemetry.protect_all(&credentials);
+        Ok((context, credentials))
     }
 
     fn settle(
@@ -307,12 +329,16 @@ impl ReviewRun<'_> {
             failures,
         } = SplitResponses::aggregate(&self.job.job_id, results)?;
         let (mut summary, findings, verification, session_id) = if candidates.is_empty() {
+            self.telemetry
+                .job_scope()
+                .event("verifier_skipped", json!({"reason": "no_candidates"}));
             let summary = format!(
                 "No split reviewer reported a candidate finding, so no verifier ran.\n\n{}",
                 summaries.join("\n\n")
             );
             (summary, Vec::new(), Vec::new(), None)
         } else {
+            self.telemetry.enter(ReviewPhase::SplitVerify).await;
             let out = self.verify(inputs, diff, &candidates, cancel).await?;
             let ReviewerAnswer::Verification {
                 summary,
@@ -364,7 +390,10 @@ impl ReviewRun<'_> {
             (self.track, id, Question::Verification),
             &setup.workspace.path,
             (prompt, None),
-            inputs.credentials.clone(),
+            (
+                inputs.credentials.clone(),
+                self.telemetry.invocation("verifier"),
+            ),
         );
         match svc.execute_backend(request, cancel).await {
             Ok(out) => Ok(out),

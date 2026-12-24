@@ -17,6 +17,7 @@ use foreman_reviewerd::config::ReviewerConfig;
 use foreman_reviewerd::service::{ReviewerServer, ReviewerService};
 
 const WAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
     label: "com.vulcancodehq.foreman.reviewerd",
@@ -145,14 +146,17 @@ fn run_sync(cli: Cli) -> Result<(), String> {
         let checkpoint_task = svc
             .store()
             .spawn_wal_checkpoint_task(WAL_CHECKPOINT_INTERVAL, shutdown_rx.clone());
+        let prune_task = svc.spawn_observability_pruning(PRUNE_INTERVAL, shutdown_rx.clone());
 
         svc.resume_pending_replies().await;
         let serve_res = server
             .serve((shutdown_tx, shutdown_rx))
             .await
             .map_err(|e| e.to_string());
-        checkpoint_task.abort();
-        let _ = checkpoint_task.await;
+        for task in [checkpoint_task, prune_task] {
+            task.abort();
+            let _ = task.await;
+        }
         svc.shutdown().await;
         serve_res
     })

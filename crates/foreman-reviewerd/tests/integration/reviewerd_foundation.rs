@@ -538,6 +538,7 @@ async fn backend_claude_isolation_codex_resume_env_allowlist_and_os_subprocess()
         resume_session_id: sid.map(ToOwned::to_owned),
         credential_env: HashMap::new(),
         timeout: Duration::from_secs(10),
+        transcript: Default::default(),
     };
 
     let schema_file = Path::new("/state/output-schema.json");
@@ -1069,6 +1070,7 @@ async fn backend_agy_isolation_policy_schema_stdin_framing_and_os_subprocess() {
         resume_session_id: sid.map(ToOwned::to_owned),
         credential_env: creds,
         timeout: Duration::from_secs(10),
+        transcript: Default::default(),
     };
 
     let schema_file = Path::new("/unused-by-agy");
@@ -1551,6 +1553,7 @@ async fn admit_pr(store: &ReviewerStore, pr: u64, now: i64) -> AdmitOutcome<Admi
             max_rounds: 2,
             now,
             origin: None,
+            facts: Default::default(),
         })
         .await
         .unwrap()
@@ -1569,6 +1572,7 @@ fn completed_update(job_id: &str, verdict: ReviewVerdict, now: i64) -> JobComple
         payload_json: None,
         updated_at: now,
         completed_at: Some(now),
+        timing: Default::default(),
     }
 }
 
@@ -1652,7 +1656,7 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
             FindingTarget::primary("acme/app", 21, &first.loop_id, 1, "F1"),
             None,
             1,
-            1012,
+            (1012, Default::default()),
         )
         .await
         .unwrap()
@@ -1692,7 +1696,7 @@ async fn store_atomic_admission_discuss_lifecycle_and_orphan_recovery() {
             FindingTarget::primary("acme/app", 21, &first.loop_id, 1, "F1"),
             None,
             1,
-            1014,
+            (1014, Default::default()),
         )
         .await
         .unwrap();
@@ -1810,6 +1814,7 @@ async fn a_review_after_an_approval_has_its_own_limit_and_spends_a_round_only_fo
                 max_rounds: 2,
                 now: 1000,
                 origin: None,
+                facts: Default::default(),
             });
             match admitted.await.unwrap() {
                 AdmitOutcome::Admitted(job) => Some(job),
@@ -1867,6 +1872,7 @@ async fn a_review_after_an_approval_has_its_own_limit_and_spends_a_round_only_fo
                 max_rounds: 1,
                 now: 1000,
                 origin: None,
+                facts: Default::default(),
             });
             match admitted.await.unwrap() {
                 AdmitOutcome::Admitted(job) => Some(job),
@@ -1968,6 +1974,7 @@ async fn an_older_loop_cannot_be_continued_past_a_newer_one() {
             max_rounds: 5,
             now,
             origin: None,
+            facts: Default::default(),
         });
         admitted.await.unwrap()
     };
@@ -2008,7 +2015,7 @@ async fn an_older_loop_cannot_be_continued_past_a_newer_one() {
         FindingTarget::primary("acme/app", 5, &old.loop_id, 1, "F1"),
         None,
         3,
-        1003,
+        (1003, Default::default()),
     );
     let refused = refused.await.unwrap();
     assert!(matches!(refused, AdmitOutcome::LoopSuperseded));
@@ -2046,6 +2053,7 @@ async fn a_closing_approval_counts_only_once_its_job_completes() {
                 max_rounds: 2,
                 now: 1000,
                 origin: None,
+                facts: Default::default(),
             });
             admitted.await.unwrap()
         };
@@ -2065,7 +2073,7 @@ async fn a_closing_approval_counts_only_once_its_job_completes() {
             FindingTarget::primary("acme/app", pr, &review.loop_id, 1, "F1"),
             None,
             3,
-            1001,
+            (1001, Default::default()),
         );
         let AdmitOutcome::Admitted(discussion) = discussion.await.unwrap() else {
             panic!("expected a discussion");

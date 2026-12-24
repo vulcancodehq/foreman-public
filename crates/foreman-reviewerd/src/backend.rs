@@ -17,6 +17,9 @@ use std::time::Duration;
 use foreman_git::redact_url_credentials;
 use foreman_harness::{CapturedOutput, FromObject, ReadonlyRequest, ReadonlyTools, driver_for};
 use foreman_ipc::read_regular_file_bounded_nofollow;
+use foreman_ipc::transcript::{
+    CapturedOutput as Captured, CapturedStream, OutputEnd, TranscriptScope,
+};
 use foreman_protocol::{HarnessKind, is_sensitive_key, redact_secrets};
 use foreman_runtime::session::{
     DirectPipeTransport, SessionDescriptor, SessionProcess, SessionRequest, SessionRole,
@@ -31,6 +34,7 @@ use foreman_runtime::subprocess::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -139,6 +143,8 @@ pub struct ReviewBackendRequest {
     pub resume_session_id: Option<String>,
     pub credential_env: HashMap<String, SecretString>,
     pub timeout: Duration,
+    /// Receives the output of the backend process, whether or not it holds an answer.
+    pub transcript: TranscriptScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +176,16 @@ pub enum ReviewerAnswer {
 }
 
 impl ReviewerAnswer {
+    /// `None` for an answer that cannot have findings.
+    pub(crate) fn finding_count(&self) -> Option<usize> {
+        match self {
+            Self::Review { findings, .. } | Self::Verification { findings, .. } => {
+                Some(findings.len())
+            }
+            Self::Discussion { .. } => None,
+        }
+    }
+
     /// The size of its texts in JSON, where one control character takes six bytes.
     fn encoded_bytes(&self) -> usize {
         let texts: Vec<&str> = match self {
@@ -392,6 +408,26 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    /// Describes the failure for a transcript. Details that can quote the output of the process are
+    /// left out, because the scrubber may have discarded them.
+    pub(crate) fn record(&self) -> Value {
+        let outcome = match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout(_) => "timed_out",
+            Self::InvalidParameter(_) => "invalid_parameter",
+            Self::Io(_) => "io_error",
+            Self::NonZeroExit { .. } => "nonzero_exit",
+            Self::InvalidOutput { .. } => "invalid_output",
+        };
+        let mut record = json!({"outcome": outcome});
+        match self {
+            Self::NonZeroExit { status, .. } => record["exit_code"] = json!(status),
+            Self::InvalidParameter(_) | Self::Io(_) => record["reason"] = json!(self.to_string()),
+            Self::Cancelled | Self::Timeout(_) | Self::InvalidOutput { .. } => {}
+        }
+        record
+    }
+
     pub(crate) fn redacted(mut self, known: &[&str]) -> Self {
         if let Self::NonZeroExit { stderr: detail, .. } | Self::InvalidOutput { detail } = &mut self
         {
@@ -606,15 +642,12 @@ impl ReviewBackend for OsReviewBackend {
                 cmd,
                 opts,
                 Some(&mut cancel_rx),
-                &known,
+                (&known, &request.transcript),
             )
             .await?;
             let result = result_path
-                .map(|path| read_regular_file_bounded_nofollow(path, MAX_BACKEND_OUTPUT_BYTES))
-                .transpose()
-                .map_err(|error| BackendError::InvalidOutput {
-                    detail: error.to_string(),
-                })?;
+                .map(|path| read_result(path, &request.transcript))
+                .transpose()?;
             parse_backend_output(
                 request.backend,
                 request.kind,
@@ -628,12 +661,23 @@ impl ReviewBackend for OsReviewBackend {
     }
 }
 
+fn read_result(path: &Path, transcript: &TranscriptScope) -> Result<Vec<u8>, BackendError> {
+    let result =
+        read_regular_file_bounded_nofollow(path, MAX_BACKEND_OUTPUT_BYTES).map_err(|error| {
+            BackendError::InvalidOutput {
+                detail: error.to_string(),
+            }
+        })?;
+    transcript.event("structured_result", json!({"bytes": result.len()}));
+    Ok(result)
+}
+
 async fn capture_review_stdout(
     (transport, descriptor): (&dyn SessionTransport, SessionDescriptor),
     cmd: Command,
     mut options: IsolatedSubprocessOptions,
     cancel: Option<&mut watch::Receiver<Option<String>>>,
-    known: &[&str],
+    (known, transcript): (&[&str], &TranscriptScope),
 ) -> Result<Vec<u8>, BackendError> {
     let timeout = options.timeout;
     let has_result_file = descriptor.harness == Some(HarnessKind::Codex);
@@ -657,7 +701,13 @@ async fn capture_review_stdout(
         return Err(std::io::Error::other("expected a reviewer subprocess session").into());
     };
     tracing::info!(session = ?handle.descriptor, "executing reviewer session");
-    match process.await? {
+    let outcome = transcribe(
+        transcript.clone(),
+        process.await?,
+        (stdout_limit, stderr_limit),
+    )
+    .await?;
+    match outcome {
         SubprocessOutcome::Cancelled(_) => Err(BackendError::Cancelled),
         SubprocessOutcome::TimedOut { stdout, stderr } => {
             warn_review_timeout(
@@ -692,6 +742,35 @@ async fn capture_review_stdout(
             Ok(stdout)
         }
     }
+}
+
+/// Writes what was kept of the process output before it is parsed or dropped.
+async fn transcribe(
+    transcript: TranscriptScope,
+    outcome: SubprocessOutcome,
+    (stdout_limit, stderr_limit): (usize, usize),
+) -> std::io::Result<SubprocessOutcome> {
+    fn stream(bytes: &[u8], limit: usize) -> CapturedStream<'_> {
+        CapturedStream {
+            bytes: &bytes[..bytes.len().min(limit)],
+            truncated: bytes.len() > limit,
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let (stdout, stderr, end) = match &outcome {
+            SubprocessOutcome::Exited { stdout, stderr, .. } => (stdout, stderr, OutputEnd::Exited),
+            SubprocessOutcome::TimedOut { stdout, stderr } => (stdout, stderr, OutputEnd::Stopped),
+            SubprocessOutcome::Cancelled(_) => return outcome,
+        };
+        transcript.output(Captured {
+            stdout: stream(stdout, stdout_limit),
+            stderr: stream(stderr, stderr_limit),
+            end,
+        });
+        outcome
+    })
+    .await
+    .map_err(std::io::Error::other)
 }
 
 fn warn_review_timeout(
@@ -969,6 +1048,10 @@ mod tests {
 
     use foreman_runtime::{SessionExecution, SessionHandle};
 
+    use foreman_ipc::transcript::{Transcript, TranscriptDir};
+    use foreman_protocol::observability::CaptureStatus;
+    use foreman_protocol::redact::SecretScrubber;
+
     use super::*;
 
     #[test]
@@ -996,6 +1079,7 @@ mod tests {
                 resume_session_id: None,
                 credential_env: HashMap::new(),
                 timeout: Duration::from_secs(5),
+                transcript: Default::default(),
             };
             let stdin = build_backend_stdin(&request);
             if accepted {
@@ -1065,6 +1149,7 @@ mod tests {
             resume_session_id: None,
             credential_env: HashMap::new(),
             timeout: Duration::from_secs(5),
+            transcript: Default::default(),
         };
         let transport = Arc::new(CodexResultTransport::default());
         let backend = OsReviewBackend::default().with_session_transport(transport.clone());
@@ -1169,6 +1254,7 @@ mod tests {
             resume_session_id: None,
             credential_env: HashMap::from([("OPENAI_API_KEY".into(), SecretString::from(KEY))]),
             timeout: Duration::from_secs(5),
+            transcript: Default::default(),
         };
         let timeout = request.timeout;
         let transport = Arc::new(TimedOutTransport {
@@ -1380,6 +1466,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_backend_rejects_stdout_only_above_the_limit() {
+        let transcript = TranscriptScope::default();
         let run = |extra: usize| {
             let mut command = Command::new("/usr/bin/head");
             command.args([
@@ -1409,7 +1496,7 @@ mod tests {
                 command,
                 options,
                 None,
-                &[],
+                (&[], &transcript),
             )
         };
         let (at_limit, over_limit) = tokio::join!(run(0), run(1));
@@ -1418,5 +1505,89 @@ mod tests {
             over_limit,
             Err(BackendError::InvalidOutput { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn backend_output_is_transcribed_however_the_process_ends() {
+        const KEY: &str = "synthetic-review-credential";
+        let exited = |code: i32, stdout: &str, stderr: &str| SubprocessOutcome::Exited {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let clipped = format!("{}\nclipped", "x".repeat(10));
+        for (outcome, limit, stdout, stderr, status) in [
+            (
+                exited(0, &format!("{KEY}\n{{\"a\":1}}"), ""),
+                4096,
+                vec!["[REDACTED]", "{\"a\":1}"],
+                vec![],
+                CaptureStatus::Complete,
+            ),
+            (
+                exited(3, "out\n", "failed\n"),
+                4096,
+                vec!["out"],
+                vec!["failed"],
+                CaptureStatus::Complete,
+            ),
+            (
+                exited(0, &clipped, "e\n"),
+                12,
+                vec!["xxxxxxxxxx"],
+                vec!["e"],
+                CaptureStatus::Partial,
+            ),
+            (
+                SubprocessOutcome::TimedOut {
+                    stdout: b"kept\n{\"cut\":1}".to_vec(),
+                    stderr: Vec::new(),
+                },
+                4096,
+                vec!["kept"],
+                vec![],
+                CaptureStatus::Partial,
+            ),
+            (
+                SubprocessOutcome::TimedOut {
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+                4096,
+                vec![],
+                vec![],
+                CaptureStatus::Unavailable,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = TranscriptDir::new(temp.path().join("transcripts"));
+            let transcript = Transcript::open(&dir, uuid::Uuid::nil(), 1 << 20, || 0);
+            let scope = TranscriptScope::new(
+                transcript.clone(),
+                json!({}),
+                Arc::new(SecretScrubber::new([KEY])),
+            );
+            transcribe(scope, outcome, (limit, limit)).await.unwrap();
+            assert_eq!(transcript.close().status, status);
+            let path = temp
+                .path()
+                .join("transcripts")
+                .join(format!("{}.jsonl", uuid::Uuid::nil()));
+            let stored = fs::read_to_string(path).unwrap();
+            let records: Vec<serde_json::Value> = stored
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let texts = |stream: &str| -> Vec<&str> {
+                records
+                    .iter()
+                    .filter(|record| record["stream"] == stream)
+                    .map(|record| record["text"].as_str().unwrap())
+                    .collect()
+            };
+            assert_eq!((texts("stdout"), texts("stderr")), (stdout, stderr));
+        }
     }
 }

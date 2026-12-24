@@ -17,6 +17,7 @@ use foreman_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::comparison::{PerformanceGateOutcome, PerformanceIssueDeclaration};
 use crate::decision::LoopDecision;
@@ -75,6 +76,8 @@ pub enum ReviewerOp {
     Wait,
     Cancel,
     MergePlan,
+    ListJobs,
+    Transcript,
 }
 
 impl ReviewerOp {
@@ -91,7 +94,12 @@ impl ReviewerOp {
 
     /// Whether a lane has to authorize the operation with a `capability` parameter.
     pub const fn accepts_capability(self) -> bool {
-        !matches!(self, Self::Ping | Self::Restart)
+        !matches!(self, Self::Ping | Self::Restart) && !self.is_founder_read()
+    }
+
+    /// Whether only the founder may call the operation, because it reads the jobs of every lane.
+    pub const fn is_founder_read(self) -> bool {
+        matches!(self, Self::ListJobs | Self::Transcript)
     }
 }
 
@@ -119,6 +127,11 @@ pub struct ReviewParams {
     pub failed_check: Option<String>,
     #[serde(default)]
     pub context_text: Option<String>,
+    /// The lane that the review is about. Only the founder may name it.
+    #[serde(default)]
+    pub corr_issue: Option<u64>,
+    #[serde(default)]
+    pub corr_attempt_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +147,11 @@ pub struct DiscussParams {
     pub message: String,
     #[serde(default)]
     pub context_text: Option<String>,
+    /// The lane that the discussion is about. Only the founder may name it.
+    #[serde(default)]
+    pub corr_issue: Option<u64>,
+    #[serde(default)]
+    pub corr_attempt_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -390,8 +408,19 @@ pub fn parse_review_params(params: Value) -> Result<(ReviewParams, RepoSlug), Rp
             "a `ci_fix` review needs `failed_check` and the failure's log in `context_text`",
         ));
     }
+    validate_corr_issue(p.corr_issue)?;
     p.repo = slug.canonical().as_str().to_owned();
     Ok((p, slug))
+}
+
+fn validate_corr_issue(issue: Option<u64>) -> Result<(), RpcError> {
+    if issue == Some(0) {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            "`corr_issue` must be > 0",
+        ));
+    }
+    Ok(())
 }
 
 pub fn parse_discuss_params(params: Value) -> Result<(DiscussParams, RepoSlug), RpcError> {
@@ -410,6 +439,7 @@ pub fn parse_discuss_params(params: Value) -> Result<(DiscussParams, RepoSlug), 
     if let Some(ref ctx) = p.context_text {
         validate_inline_text("context_text", ctx)?;
     }
+    validate_corr_issue(p.corr_issue)?;
     p.repo = slug.canonical().as_str().to_owned();
     Ok((p, slug))
 }
@@ -526,6 +556,10 @@ fn validate_failed_check(value: &str) -> Result<(), RpcError> {
         };
         RpcError::new(ERR_INVALID_PARAMS, msg)
     })
+}
+
+pub(crate) fn canonical_repo(repo: &str) -> Result<String, RpcError> {
+    parse_repo(repo).map(|slug| slug.canonical().as_str().to_owned())
 }
 
 fn parse_repo(repo: &str) -> Result<RepoSlug, RpcError> {

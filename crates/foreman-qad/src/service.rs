@@ -6,6 +6,7 @@
 //! with separate lane/founder connection pools so lane traffic can never starve founder traffic.
 
 mod lane_auth;
+mod observability;
 mod watch_events;
 
 use std::collections::{BTreeSet, HashMap};
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use foreman_github::{GitHubClient, GitHubError, RequestOptions, SecretString};
 use foreman_host_config::roles::RolesError;
+use foreman_ipc::transcript::TranscriptDir;
 use foreman_ipc::{
     BoundUnixSocket, BoxFuture as IpcBoxFuture, CapabilityVerifier, IpcError, PeerCredentials,
     RevocationPolicy, RpcAction, RpcConnection, RpcHandler, ServerShutdown, UnixRpcDaemonServer,
@@ -28,17 +30,20 @@ use foreman_protocol::{
 };
 use foreman_qa::pipeline::PinnedScreen;
 use foreman_qa::{
-    CaptureExecutor, CodeRoleJobState, DefaultFailure, DefaultOutcome, EvidenceVerification,
-    GateChecksRequest, GateConclusion, GateEvaluationInput, PersistedEvidenceRequest,
-    PipelineConfig, PublishEvidenceRequest, PublishReviewRequest, QaError, QaFinding, QaPipeline,
-    QaReviewAuthorPin, QaReviewSummary, QaStatusInput, QaStatusProjection, QaVerdict,
-    SanitizedDetail, VisionAssessor, blocking_findings_to_review_entries, evaluate_qa_gate,
-    evaluate_qa_status, fetch_gate_checks_with, list_pr_reviews_paginated, map_verdict_to_store,
-    plan_evidence_images, publish_evidence_images_with, publish_pr_review, publish_qa_gate_check,
-    sha256_hex, verify_persisted_evidence_readback_with,
+    AssessmentRecorder, CaptureExecutor, CodeRoleJobState, DefaultFailure, DefaultOutcome,
+    EvidenceVerification, GateChecksRequest, GateConclusion, GateEvaluationInput,
+    PersistedEvidenceRequest, PipelineConfig, PublishEvidenceRequest, PublishReviewRequest,
+    QaError, QaFinding, QaPipeline, QaReviewAuthorPin, QaReviewSummary, QaStatusInput,
+    QaStatusProjection, QaVerdict, SanitizedDetail, VisionAssessor,
+    blocking_findings_to_review_entries, evaluate_qa_gate, evaluate_qa_status,
+    fetch_gate_checks_with, list_pr_reviews_paginated, map_verdict_to_store, plan_evidence_images,
+    publish_evidence_images_with, publish_pr_review, publish_qa_gate_check, sha256_hex,
+    verify_persisted_evidence_readback_with,
 };
 use foreman_runtime::WeakLockMap;
-use foreman_store::{QaClassification, QaRunRecord, QaRunStage, Store, StoreResult};
+use foreman_store::{
+    QaClassification, QaRunRecord, QaRunStage, Store, StoreResult, interrupt_qa_assessments_on,
+};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -56,6 +61,7 @@ use crate::rpc::{
 };
 use crate::vision_backend::{VisionBackend, VisionSelection, sweep_orphaned_vision_dirs_in};
 use lane_auth::{Caller, PullTarget, VerifiedPulls};
+use observability::conclusion;
 use watch_events::{QaSubject, QaWatch, assessment_change, gate_change};
 
 const DEFAULT_MAX_LANE_CONNS: usize = 48;
@@ -86,6 +92,7 @@ impl Default for QadServerLimits {
 pub struct QadStartupRecovery {
     pub recovered_pr_checks: usize,
     pub recovered_qa_runs: usize,
+    pub interrupted_assessments: usize,
     pub swept_vision_dirs: usize,
 }
 
@@ -169,6 +176,7 @@ pub struct QadService {
     started_at: i64,
     active_tasks: Mutex<HashMap<String, ActiveQaTask>>,
     gate_locks: WeakLockMap<(String, String)>,
+    transcripts: Arc<TranscriptDir>,
     watch_events: QaWatch,
     shutting_down: AtomicBool,
 }
@@ -181,7 +189,9 @@ impl QadService {
             Arc::clone(&deps.clock),
             RevocationPolicy::AskBroker,
         );
+        let transcripts = config.state_db_path.with_file_name("transcripts");
         Self {
+            transcripts: Arc::new(TranscriptDir::new(transcripts)),
             config: Arc::new(config),
             limits: QadServerLimits::default(),
             store,
@@ -213,10 +223,11 @@ impl QadService {
     /// - Transitions `pr_checks` rows stuck in `state = 'running'` to `interrupted`/`failure`
     ///   so subsequent `claim_pr_check` calls can proceed instead of returning `AlreadyRunning`.
     /// - Marks non-terminal `qa_runs` rows as `failed`/`inconclusive` with `ended_at = now`.
+    /// - Ends running assessments and their unfinished screens as `interrupted`.
     /// - Sweeps orphaned `foreman-qa-vision-*` temporary directories owned by this user.
     pub async fn recover_on_startup(&self) -> StoreResult<QadStartupRecovery> {
         let now = self.clock.now_unix();
-        let (recovered_pr_checks, recovered_qa_runs) = self
+        let (recovered_pr_checks, recovered_qa_runs, interrupted_assessments) = self
             .store
             .write_tx(move |tx| {
                 let pr_checks = tx.execute(
@@ -232,7 +243,7 @@ impl QadService {
                      WHERE stage NOT IN ('done', 'failed', 'blocked')",
                     [now],
                 )?;
-                Ok((pr_checks, qa_runs))
+                Ok((pr_checks, qa_runs, interrupt_qa_assessments_on(tx)?))
             })
             .await?;
         let swept_vision_dirs =
@@ -240,6 +251,7 @@ impl QadService {
         Ok(QadStartupRecovery {
             recovered_pr_checks,
             recovered_qa_runs,
+            interrupted_assessments,
             swept_vision_dirs,
         })
     }
@@ -295,6 +307,9 @@ impl QadService {
             QaOp::WatchEvents => {
                 parse_empty_params(req.params, op.as_str())?;
                 self.watch_events.snapshot()
+            }
+            QaOp::ListAssessments | QaOp::AssessmentDetail | QaOp::Transcript => {
+                self.read_history(op, req.params).await
             }
         }
     }
@@ -364,15 +379,19 @@ impl QadService {
             run_id: input.run_id.clone(),
         };
         let _active_guard =
-            self.register_assessment(task_id, &subject, &input.base_sha, cancel_tx)?;
+            self.register_assessment(task_id.clone(), &subject, &input.base_sha, cancel_tx)?;
+        let started_at_ms = self.now_ms();
+        let resolution = self.resolve_vision().await?;
+        let recorder = self
+            .begin_assessment(&input, task_id, (resolution.as_ref().ok(), started_at_ms))
+            .await?;
 
         let cancel = cancel_rx.clone();
         let assess = async {
-            let resolution = self
-                .resolve_vision()
-                .await?
-                .map_err(|error| rpc_err(ERR_QA_ERROR, error.to_string()))?;
-            self.assess(input, &subject, cancel, resolution).await
+            let resolution =
+                resolution.map_err(|error| rpc_err(ERR_QA_ERROR, error.to_string()))?;
+            self.assess(input, &subject, cancel, (resolution, &recorder))
+                .await
         };
         let result = tokio::select! {
             biased;
@@ -382,6 +401,7 @@ impl QadService {
             }
             result = Box::pin(assess) => result,
         };
+        recorder.finish(conclusion(&result)).await;
         let change = assessment_change(&result);
         let (response, default) = match result {
             Ok((response, AssessmentOutcome::Default(outcome))) => (Ok(response), Some(outcome)),
@@ -443,13 +463,14 @@ impl QadService {
         input: AssessParams<PinnedScreen>,
         subject: &QaSubject,
         cancel: watch::Receiver<Option<String>>,
-        resolution: VisionSelection,
+        (resolution, recorder): (VisionSelection, &Arc<AssessmentRecorder>),
     ) -> Result<(Value, AssessmentOutcome), RpcError> {
         let qa = self
             .broker
             .qa_token(&input.repo)
             .await
             .map_err(map_broker)?;
+        recorder.protect([&qa.token]);
         if input.target == AssessmentTarget::DefaultBranch || input.run_id.is_some() {
             self.verify_assessment_revision(&input, &qa.token).await?;
         }
@@ -476,7 +497,8 @@ impl QadService {
             Arc::clone(&self.executor),
             self.assessor
                 .for_pull((&input.repo, input.pr), resolution, cancel),
-        );
+        )
+        .with_recorder(Arc::clone(recorder));
         let config = self.pipeline_config(&input, &qa);
         self.watch_events.record(
             subject,
@@ -499,6 +521,7 @@ impl QadService {
             .qa_evidence_token(&config.evidence_repo)
             .await
             .map_err(map_broker)?;
+        recorder.protect([&ev.token]);
         let published = pipe
             .run_pinned(&config, &qa.token, &ev.token, input.screens)
             .await;

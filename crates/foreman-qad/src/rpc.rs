@@ -22,6 +22,7 @@ use foreman_qa::{
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::config::validate_repo_slug;
 use crate::peer::{QaChannel, is_peer_allowed_on_channel};
@@ -49,6 +50,9 @@ pub enum QaOp {
     RevokeNonUiGate,
     Status,
     WatchEvents,
+    ListAssessments,
+    AssessmentDetail,
+    Transcript,
 }
 
 impl QaOp {
@@ -64,8 +68,8 @@ impl QaOp {
 }
 
 /// Lane-channel calls allow `qa.ping`, `qa.publish`, `qa.gate`, and `qa.status` for lane and
-/// founder peers. Restart, assessment, cancellation, watch observations and automatic gate
-/// revocation require the founder channel.
+/// founder peers. Restart, assessment, cancellation, watch observations, automatic gate revocation
+/// and the assessment history require the founder channel.
 pub const fn is_op_allowed_on_channel(ch: QaChannel, role: Option<PeerRole>, op: QaOp) -> bool {
     if !is_peer_allowed_on_channel(ch, role) {
         return false;
@@ -91,6 +95,11 @@ pub struct AssessParams<S = ScreenSpec> {
     pub target: AssessmentTarget,
     #[serde(default)]
     pub run_id: Option<String>,
+    /// The only lane of the pull request, if the caller knows it. It never grants access.
+    #[serde(default)]
+    pub corr_issue: Option<u64>,
+    #[serde(default)]
+    pub corr_attempt_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -285,6 +294,9 @@ pub fn parse_assess_params(params: Value) -> Result<AssessParams<PinnedScreen>, 
     if let Some(run_id) = &p.run_id {
         validate_id("run_id", run_id)?;
     }
+    if p.corr_issue == Some(0) {
+        return Err(bad("`corr_issue` must be > 0"));
+    }
     let missing_meta = [&p.dep_manifest_hash, &p.recipe_revision, &p.policy_digest]
         .iter()
         .any(|s| s.trim().is_empty());
@@ -312,6 +324,8 @@ pub fn parse_assess_params(params: Value) -> Result<AssessParams<PinnedScreen>, 
         screens,
         target: p.target,
         run_id: p.run_id,
+        corr_issue: p.corr_issue,
+        corr_attempt_id: p.corr_attempt_id,
     })
 }
 

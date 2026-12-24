@@ -4,18 +4,21 @@ mod job_lifecycle;
 mod job_status;
 mod lane_auth;
 mod merge_plan;
+mod observability;
 mod publication;
 #[path = "../replies.rs"]
 mod replies;
 mod review_panel;
 mod review_track;
 mod rpc_server;
+mod telemetry;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use foreman_git::ConflictOracle;
 use foreman_github::GitHubClient;
+use foreman_ipc::transcript::{TranscriptDir, TranscriptScope};
 use foreman_ipc::{CapabilityVerifier, RevocationPolicy};
 use foreman_protocol::{PeerRole, RestartAck, RpcError, RpcRequest, RpcResponse};
 use secrecy::ExposeSecret;
@@ -26,6 +29,7 @@ use uuid::Uuid;
 
 use self::job_lifecycle::JobFailure;
 use self::lane_auth::{Caller, VerifiedPulls};
+use self::observability::founder_only;
 use crate::backend::{
     BackendError, ReviewBackend, ReviewBackendOutput, ReviewBackendRequest,
     sensitive_credential_values,
@@ -66,6 +70,7 @@ pub struct ReviewerService {
     config: ReviewerConfig,
     limits: ReviewerServerLimits,
     store: ReviewerStore,
+    transcripts: Arc<TranscriptDir>,
     broker: Arc<dyn ReviewerBrokerClient>,
     capabilities: CapabilityVerifier,
     verified_pulls: Mutex<VerifiedPulls>,
@@ -84,6 +89,25 @@ pub struct ReviewerService {
     shutting_down: watch::Sender<bool>,
 }
 
+fn transcribe_end(
+    transcript: &TranscriptScope,
+    result: &Result<ReviewBackendOutput, BackendError>,
+) {
+    transcript.event(
+        "invocation_end",
+        match result {
+            Ok(output) => json!({"outcome": "answered", "findings": output.answer.finding_count()}),
+            Err(error) => error.record(),
+        },
+    );
+    if matches!(
+        result,
+        Err(BackendError::Cancelled | BackendError::Timeout(_))
+    ) {
+        transcript.lose_output();
+    }
+}
+
 impl ReviewerService {
     pub fn new(
         config: ReviewerConfig,
@@ -98,10 +122,12 @@ impl ReviewerService {
             Arc::clone(&deps.clock),
             RevocationPolicy::AskBroker,
         );
+        let transcripts = Arc::new(TranscriptDir::new(config.state_dir.join("transcripts")));
         Self {
             config,
             limits,
             store,
+            transcripts,
             broker: deps.broker,
             capabilities,
             verified_pulls: Mutex::default(),
@@ -168,13 +194,26 @@ impl ReviewerService {
         let known: Vec<_> = sensitive_credential_values(&request.credential_env)
             .cloned()
             .collect();
-        self.backend
+        let transcript = request.transcript.clone();
+        transcript.event(
+            "invocation_start",
+            json!({
+                "harness": request.backend.as_str(),
+                "model": request.model,
+                "effort": request.effort.as_str(),
+                "resumed_session": request.resume_session_id.is_some(),
+            }),
+        );
+        let result = self
+            .backend
             .execute(request, cancel)
             .await
             .map_err(|error| {
                 let known: Vec<_> = known.iter().map(ExposeSecret::expose_secret).collect();
                 error.redacted(&known)
-            })
+            });
+        transcribe_end(&transcript, &result);
+        result
     }
 
     pub fn config(&self) -> &ReviewerConfig {
@@ -272,6 +311,13 @@ impl ReviewerService {
             );
         };
         let (id, mut params) = (req.id, req.params);
+        if op.is_founder_read() {
+            return if role == PeerRole::Founder {
+                self.handle_founder_read(id, op, params).await
+            } else {
+                RpcResponse::err(id, founder_only(op))
+            };
+        }
         let caller = match Caller::from_request(role, op, &mut params) {
             Ok(caller) => caller,
             Err(err) => return RpcResponse::err(id, err),
@@ -291,6 +337,7 @@ impl ReviewerService {
             ReviewerOp::Wait => self.handle_wait(id, caller, params).await,
             ReviewerOp::Cancel => self.handle_cancel(id, caller, params).await,
             ReviewerOp::MergePlan => self.handle_merge_plan(id, caller, params).await,
+            ReviewerOp::ListJobs | ReviewerOp::Transcript => RpcResponse::err(id, founder_only(op)),
         }
     }
 

@@ -1,3 +1,4 @@
+use foreman_protocol::observability::ScreenPhase;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use super::{ScreenRun, ScreenSpec};
@@ -101,6 +102,7 @@ impl ScreenRun {
             .acquire()
             .await
             .map_err(|_| QaError::Vision("vision semaphore closed".into()))?;
+        let _time = self.recorder.enter(ScreenPhase::Vision);
         let (images, prepared) = tokio::task::spawn_blocking(move || {
             let prepared = prepare(&scenario, &images, baseline, can_short_circuit)?;
             Ok::<_, QaError>((images, prepared))
@@ -135,6 +137,7 @@ impl ScreenRun {
                 review_id: screen.review_id.clone(),
                 viewport_key: screen.viewport_key.clone(),
                 payload,
+                transcript: self.recorder.invoke_vision(),
             })
             .await?;
         let findings = output

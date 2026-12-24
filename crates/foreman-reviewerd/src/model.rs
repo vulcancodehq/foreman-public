@@ -1,4 +1,5 @@
-use foreman_protocol::{CapClaims, LaneAccount, ParseEnumError, wire_enum};
+use foreman_protocol::observability::ReviewPhases;
+use foreman_protocol::{CapClaims, HarnessKind, LaneAccount, ParseEnumError, wire_enum};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -416,6 +417,32 @@ impl From<&CapClaims> for JobOrigin {
     }
 }
 
+/// The lane that a founder call says a job is about. It never grants access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FounderHint {
+    pub issue: Option<u64>,
+    pub attempt_id: Option<Uuid>,
+}
+
+/// What admission records about a job for later inspection.
+#[derive(Debug, Clone, Default)]
+pub struct AdmissionFacts {
+    /// Taken from the admission second when unset.
+    pub admitted_at_ms: Option<i64>,
+    pub harness: Option<HarnessKind>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub hint: Option<FounderHint>,
+}
+
+/// Measured times of a finished job. Unmeasured ones stay `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobTiming {
+    pub completed_at_ms: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub phases: Option<ReviewPhases>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewJobRecord {
     pub job_id: String,
@@ -460,6 +487,7 @@ pub struct JobCompletionUpdate {
     pub payload_json: Option<String>,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    pub timing: JobTiming,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

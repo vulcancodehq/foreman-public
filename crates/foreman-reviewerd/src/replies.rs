@@ -436,6 +436,7 @@ mod tests {
                 max_rounds: 3,
                 now: sent_at,
                 origin: None,
+                facts: Default::default(),
             })
             .await
             .unwrap();
@@ -473,6 +474,7 @@ mod tests {
                 payload_json: Some(serde_json::to_string(&payload).unwrap()),
                 updated_at: sent_at,
                 completed_at: Some(sent_at),
+                timing: Default::default(),
             })
             .await
             .unwrap();

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use memchr::memmem;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
@@ -29,6 +28,8 @@ const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_DASHES: &str = "-----";
 const MAX_ESCAPE_LAYERS: usize = 4;
+/// A shorter line of a secret is part of many ordinary words and numbers.
+const MIN_EMBEDDED_LINE_BYTES: usize = 4;
 
 /// Identifies credential fields after normalizing ASCII case and hyphens.
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -165,7 +166,9 @@ pub fn redact_secrets(text: &str, known: &[&str]) -> String {
             text = Cow::Owned(text.replace(secret, REDACTED));
         }
     }
-    let (without_pem, _) = replace_pem_blocks(&text, REDACTED, redact_words);
+    let (without_pem, _) = replace_pem_blocks(&text, REDACTED, |around, out| {
+        redact_words(&text[around], out)
+    });
     without_pem
 }
 
@@ -264,60 +267,115 @@ fn unsafe_control(c: char) -> bool {
 
 /// Matches known secrets in their literal and common encoded forms, and credentials by shape.
 pub struct SecretScrubber {
-    needles: Vec<Zeroizing<Vec<u8>>>,
+    /// Sorted by their bytes, without duplicates.
+    needles: Vec<Needle>,
+    by_first_byte: [Range<usize>; 256],
+}
+
+struct Needle {
+    bytes: Zeroizing<Vec<u8>>,
+    /// Ignores occurrences inside a longer word.
+    standalone: bool,
+}
+
+impl Needle {
+    fn matches_at(&self, text: &[u8], start: usize) -> bool {
+        let end = start + self.bytes.len();
+        !self.standalone
+            || !(inside_word(&text[..start], &self.bytes) || inside_word(&self.bytes, &text[end..]))
+    }
+}
+
+/// Whether a word continues from `left` into `right`. Bytes that are not UTF-8 end a word.
+fn inside_word(left: &[u8], right: &[u8]) -> bool {
+    let last = left[left.len().saturating_sub(char::MAX_LEN_UTF8)..]
+        .utf8_chunks()
+        .last()
+        .filter(|chunk| chunk.invalid().is_empty())
+        .and_then(|chunk| chunk.valid().chars().next_back());
+    let first = right[..right.len().min(char::MAX_LEN_UTF8)]
+        .utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next());
+    [last, first]
+        .into_iter()
+        .all(|c| c.is_some_and(char::is_alphanumeric))
+}
+
+/// The lines of a secret that spans several, because output is scrubbed line by line. Leaves out
+/// lines that ordinary JSON output shares.
+fn secret_lines(secret: &str) -> impl Iterator<Item = &str> {
+    let lines = secret.contains('\n').then(|| secret.lines().map(str::trim));
+    lines.into_iter().flatten().filter(|line| {
+        let only_delimiters = line.chars().all(|c| "{}[](),;:\"' ".contains(c));
+        !only_delimiters && !matches!(line.trim_end_matches(','), "true" | "false" | "null")
+    })
 }
 
 impl SecretScrubber {
-    /// Blank secrets are ignored.
+    /// Blank secrets are ignored. Each line of a secret that spans several is matched too.
     pub fn new<'a>(known: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut scrubber = Self {
-            needles: Vec::new(),
-        };
+        let mut needles = Vec::new();
         for secret in known.into_iter().filter(|s| !s.trim().is_empty()) {
-            let basic = Zeroizing::new(format!("x-access-token:{secret}"));
-            scrubber.add_with_percent_forms(secret);
-            for raw in [secret, basic.as_str()] {
-                for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-                    scrubber.add_with_percent_forms(&Zeroizing::new(engine.encode(raw)));
-                }
+            add_secret(&mut needles, secret, false);
+            for line in secret_lines(secret) {
+                add_secret(&mut needles, line, line.len() < MIN_EMBEDDED_LINE_BYTES);
             }
         }
-        scrubber.needles.sort_by_key(|n| Reverse(n.len()));
-        scrubber
-    }
-
-    fn add_with_percent_forms(&mut self, value: &str) {
-        let upper = Zeroizing::new(percent_encode_rfc3986(value));
-        let lower = lowercase_percent_escapes(&upper);
-        for form in [value.as_bytes(), upper.as_bytes(), lower.as_slice()] {
-            if !self.needles.iter().any(|known| known.as_slice() == form) {
-                self.needles.push(Zeroizing::new(form.to_vec()));
-            }
+        needles.sort_unstable_by(|a, b| (&*a.bytes, a.standalone).cmp(&(&*b.bytes, b.standalone)));
+        needles.dedup_by(|later, kept| later.bytes == kept.bytes);
+        let by_first_byte = std::array::from_fn(|first| {
+            let start = needles.partition_point(|n| usize::from(n.bytes[0]) < first);
+            start..needles.partition_point(|n| usize::from(n.bytes[0]) <= first)
+        });
+        Self {
+            needles,
+            by_first_byte,
         }
     }
 
     /// Replaces known secrets only, and leaves all other bytes intact.
     pub fn redact_known_bytes<'a>(&self, input: &'a [u8]) -> Cow<'a, [u8]> {
-        let mut owned: Option<Zeroizing<Vec<u8>>> = None;
-        for needle in &self.needles {
-            let src = owned.as_deref().map_or(input, Vec::as_slice);
-            let mut matches = memmem::find_iter(src, needle.as_slice()).peekable();
-            if matches.peek().is_none() {
+        replace_ranges(input, 0..input.len(), &self.find_known(input))
+    }
+
+    /// Where `text` shows known secrets, in order. Overlapping ones count as one.
+    fn find_known(&self, text: &[u8]) -> Vec<Range<usize>> {
+        let mut found: Vec<Range<usize>> = Vec::new();
+        for (start, &first) in text.iter().enumerate() {
+            let Some(end) = self.longest_match(text, start, first) else {
+                continue;
+            };
+            match found.last_mut().filter(|last| start < last.end) {
+                Some(last) => last.end = last.end.max(end),
+                None => found.push(start..end),
+            }
+        }
+        found
+    }
+
+    /// Narrows the sorted needles byte by byte to those that `text` shows at `start`.
+    fn longest_match(&self, text: &[u8], start: usize, first: u8) -> Option<usize> {
+        let mut candidates = &self.needles[self.by_first_byte[usize::from(first)].clone()];
+        let mut end = None;
+        let mut length = 1;
+        while let Some(shortest) = candidates.first() {
+            if shortest.bytes.len() == length {
+                if shortest.matches_at(text, start) {
+                    end = Some(start + length);
+                }
+                candidates = &candidates[1..];
                 continue;
             }
-            let mut out = Zeroizing::new(Vec::with_capacity(src.len()));
-            let mut last = 0;
-            for pos in matches {
-                out.extend_from_slice(&src[last..pos]);
-                out.extend_from_slice(REDACTED.as_bytes());
-                last = pos + needle.len();
-            }
-            out.extend_from_slice(&src[last..]);
-            owned = Some(out);
+            let Some(&next) = text.get(start + length) else {
+                break;
+            };
+            let from = candidates.partition_point(|needle| needle.bytes[length] < next);
+            let to = candidates.partition_point(|needle| needle.bytes[length] <= next);
+            candidates = &candidates[from..to];
+            length += 1;
         }
-        owned.map_or(Cow::Borrowed(input), |mut out| {
-            Cow::Owned(std::mem::take(&mut *out))
-        })
+        end
     }
 
     /// Scrubs one line of output. JSON objects and arrays are scrubbed by value and key.
@@ -331,10 +389,27 @@ impl SecretScrubber {
         match parse_container(line) {
             Some(mut value) => match self.scrub_value(&mut value, 0) {
                 PemState::InsideBlock => (REDACTED_PEM_BLOCK.to_owned(), PemState::InsideBlock),
-                pem => (value.to_string(), pem),
+                pem => {
+                    let shown = self.show_json(line, &value);
+                    (shown.unwrap_or_else(|| REDACTED.to_owned()), pem)
+                }
             },
             None => self.scrub_text(line, 0),
         }
+    }
+
+    /// Renders the scrubbed `value` of the JSON `text`. Returns `None` when a known secret covers
+    /// more than the inside of one string, such as a number, an array or several fields, or still
+    /// shows in the result.
+    fn show_json(&self, text: &str, value: &Value) -> Option<String> {
+        let shown = value.to_string();
+        let strings = count_strings(value);
+        let inside_strings = match self.redact_known_bytes(text.as_bytes()) {
+            Cow::Borrowed(_) => true,
+            Cow::Owned(rest) => serde_json::from_slice::<Value>(&rest)
+                .is_ok_and(|rest| count_strings(&rest) == strings),
+        };
+        (inside_strings && self.find_known(shown.as_bytes()).is_empty()).then_some(shown)
     }
 
     /// Returns `InsideBlock` when a string opens a PEM block that it does not close.
@@ -373,8 +448,10 @@ impl SecretScrubber {
         {
             let mut nested = original.clone();
             let pem = self.scrub_value(&mut nested, depth + 1);
-            if nested != original {
-                return (nested.to_string(), pem);
+            match self.show_json(text, &nested) {
+                None => return (REDACTED.to_owned(), pem),
+                Some(shown) if nested != original => return (shown, pem),
+                Some(_) => {}
             }
         }
         let (mut shown, mut pem) = self.scrub_layer(text);
@@ -394,14 +471,81 @@ impl SecretScrubber {
         (neutralize_controls(&shown).into_owned(), pem)
     }
 
+    /// Finds known secrets and PEM blocks independently, because either can contain a part of the
+    /// other.
     fn scrub_layer(&self, text: &str) -> (String, PemState) {
-        let known = self.redact_known_bytes(text.as_bytes());
-        let known = String::from_utf8_lossy(&known);
-        replace_pem_blocks(&known, REDACTED_PEM_BLOCK, |text, out| {
-            let mut words = String::with_capacity(text.len());
-            redact_words(&redact_url_credentials(text), &mut words);
+        let known = self.find_known(text.as_bytes());
+        replace_pem_blocks(text, REDACTED_PEM_BLOCK, |around, out| {
+            let shown = replace_ranges(text.as_bytes(), around, &known);
+            let shown = String::from_utf8_lossy(&shown);
+            let mut words = String::with_capacity(shown.len());
+            redact_words(&redact_url_credentials(&shown), &mut words);
             redact_assignments(&words, out);
         })
+    }
+}
+
+/// Returns the part `within` of `text`, without what `hidden` covers of it.
+fn replace_ranges<'a>(
+    text: &'a [u8],
+    within: Range<usize>,
+    hidden: &[Range<usize>],
+) -> Cow<'a, [u8]> {
+    let mut hidden = hidden
+        .iter()
+        .filter(|range| range.start < within.end && range.end > within.start)
+        .peekable();
+    if hidden.peek().is_none() {
+        return Cow::Borrowed(&text[within]);
+    }
+    let mut shown = Vec::with_capacity(within.len());
+    let mut rest = within.start;
+    for range in hidden {
+        shown.extend_from_slice(&text[rest..range.start.max(rest)]);
+        shown.extend_from_slice(REDACTED.as_bytes());
+        rest = range.end.min(within.end);
+    }
+    shown.extend_from_slice(&text[rest..within.end]);
+    Cow::Owned(shown)
+}
+
+/// Counts the keys and string values of `value`.
+fn count_strings(value: &Value) -> usize {
+    match value {
+        Value::String(_) => 1,
+        Value::Array(items) => items.iter().map(count_strings).sum(),
+        Value::Object(fields) => fields.values().map(|field| 1 + count_strings(field)).sum(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+/// Adds the forms in which output can show `secret`. JSON is also added as [`SecretScrubber`]
+/// renders it.
+fn add_secret(needles: &mut Vec<Needle>, secret: &str, standalone: bool) {
+    let rendered = parse_container(secret).map(|json| Zeroizing::new(json.to_string()));
+    for secret in [Some(secret), rendered.as_ref().map(|json| json.as_str())]
+        .into_iter()
+        .flatten()
+    {
+        let basic = Zeroizing::new(format!("x-access-token:{secret}"));
+        add_with_percent_forms(needles, secret, standalone);
+        for raw in [secret, basic.as_str()] {
+            for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+                let encoded = Zeroizing::new(engine.encode(raw));
+                add_with_percent_forms(needles, &encoded, standalone);
+            }
+        }
+    }
+}
+
+fn add_with_percent_forms(needles: &mut Vec<Needle>, value: &str, standalone: bool) {
+    let upper = Zeroizing::new(percent_encode_rfc3986(value));
+    let lower = lowercase_percent_escapes(&upper);
+    for form in [value.as_bytes(), upper.as_bytes(), lower.as_slice()] {
+        needles.push(Needle {
+            bytes: Zeroizing::new(form.to_vec()),
+            standalone,
+        });
     }
 }
 
@@ -587,24 +731,25 @@ fn skip_past_pem_end(text: &str) -> Option<&str> {
     label.split_once(PEM_DASHES).map(|(_, after)| after)
 }
 
-/// Replaces each PEM block, up to the end of `text` if it does not close, and passes the text
+/// Replaces each PEM block, up to the end of `text` if it does not close, and passes the ranges
 /// around the blocks to `scrub`.
 fn replace_pem_blocks(
     text: &str,
     placeholder: &str,
-    scrub: impl Fn(&str, &mut String),
+    scrub: impl Fn(Range<usize>, &mut String),
 ) -> (String, PemState) {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((before, block)) = rest.split_once(PEM_BEGIN) {
-        scrub(before, &mut out);
+        let start = text.len() - rest.len();
+        scrub(start..start + before.len(), &mut out);
         out.push_str(placeholder);
         let Some(after) = skip_past_pem_end(block) else {
             return (out, PemState::InsideBlock);
         };
         rest = after;
     }
-    scrub(rest, &mut out);
+    scrub(text.len() - rest.len()..text.len(), &mut out);
     (out, PemState::Clear)
 }
 
@@ -968,6 +1113,134 @@ mod tests {
         }
         let harmless = r"C:\new\table and \u0041";
         assert_eq!(scrubber().scrub_line(harmless), harmless);
+    }
+
+    #[test]
+    fn known_secrets_and_their_lines_are_hidden_in_any_json_and_other_text_stays() {
+        const OTHER_KEY: &str =
+            r"-----BEGIN PRIVATE KEY-----\nb3RoZXI\n-----END PRIVATE KEY----- x";
+        const SERVICE_ACCOUNT: &str = r#"{"id":"x9y8","key":"-----BEGIN PRIVATE KEY-----\na2V5\n-----END PRIVATE KEY-----","mail":"m@h"}"#;
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\na2V5\n-----END PRIVATE KEY-----";
+        for (known, line, expected) in [
+            ("[1234]\n[5678]", "[1234]", REDACTED),
+            ("[123456]\n[789012]", "[789012]", REDACTED),
+            ("[1234]\n[5678]", r#"[12345,{"a":1}]"#, r#"[12345,{"a":1}]"#),
+            (
+                "[1234]\n[5678]",
+                r#"{"out":"[1234]"}"#,
+                r#"{"out":"[REDACTED]"}"#,
+            ),
+            ("[123456]\nabcd", r#"{"a":[ 123456 ],"b":2}"#, REDACTED),
+            ("[true]\n[false]\n[null]", "[true]", REDACTED),
+            ("[true]\n[false]\n[null]", "[ false ]", REDACTED),
+            ("[true]\n[false]\n[null]", r#"{"a":[null]}"#, REDACTED),
+            ("{\"a\":true}\nabcd", r#"{"a": true}"#, REDACTED),
+            (
+                "[true]\n[false]\n[null]",
+                r#"{"n":null,"ok":true}"#,
+                r#"{"n":null,"ok":true}"#,
+            ),
+            ("[1, 2]\n[3, 4]", "[1, 2]", REDACTED),
+            ("[1, 2]\n[3, 4]", "[1,2 ]", REDACTED),
+            ("[\n  1,\n  [8]\n]", "[1,[8]]", REDACTED),
+            ("{\"pin\": 1234}\nabcd", r#"{"pin": 1234}"#, REDACTED),
+            ("{\"b\":1,\"a\":2}\nabcd", r#"{"b":1,"a":2}"#, REDACTED),
+            ("123456", r#"{"pin":123456}"#, REDACTED),
+            ("4321\n98.5", r#"{"n":4321}"#, REDACTED),
+            ("4321\n98.5", "98.5", REDACTED),
+            ("4321\n98.5", r#"[98.5,"ok"]"#, REDACTED),
+            (
+                "4321\nabcd",
+                r#"{"out":"{\"p\":4321,\"q\":\"abcd\"}"}"#,
+                r#"{"out":"[REDACTED]"}"#,
+            ),
+            (
+                "4321\nabcd",
+                r#"{"a":"abcd","n":5}"#,
+                r#"{"a":"[REDACTED]","n":5}"#,
+            ),
+            (
+                "\"id\": \"x9y8\",\nabcd",
+                r#"{"id": "x9y8", "n": 5}"#,
+                REDACTED,
+            ),
+            (
+                "{\ntrue,\nnull\n7\n}",
+                r#"{"n":70,"ok":true}"#,
+                r#"{"n":70,"ok":true}"#,
+            ),
+            ("{\ntrue,\nnull\n7\n}", r#"{"n":7}"#, REDACTED),
+            (
+                "k9\nq\"\n7",
+                r#"{"a":"k9, q\""}"#,
+                r#"{"a":"[REDACTED], [REDACTED]"}"#,
+            ),
+            (
+                "k9\nq\"\n7",
+                "7 of 70 in ok9 and ék9",
+                "[REDACTED] of 70 in ok9 and ék9",
+            ),
+            ("k9\nabcd", "k9é “k9”", "k9é “[REDACTED]”"),
+            ("é9\nabcd", "xé9 “é9”", "xé9 “[REDACTED]”"),
+            (
+                "719\n432",
+                "“719” and “432”, not 7190",
+                "“[REDACTED]” and “[REDACTED]”, not 7190",
+            ),
+            (
+                "719\n432",
+                r#"{"a":"“719”","b":"\u201c432\u201d"}"#,
+                r#"{"a":"“[REDACTED]”","b":"“[REDACTED]”"}"#,
+            ),
+            (r#"ab\"cd"#, r#"{"a":"hello ab\"cd world"}"#, REDACTED),
+            (r#"ab\"cd"#, r#"{"a":"hello ab\u0022cd world"}"#, REDACTED),
+            (r#"ab\"cd"#, r#"{"ab\"cd":1}"#, REDACTED),
+            (r#"ab\"cd"#, r#"{"a":"ab\"ce"}"#, r#"{"a":"ab\"ce"}"#),
+            (r"pass\\word", r#"{"a":"pass\\word"}"#, REDACTED),
+            (r"pass\\word", r"pass\\word", REDACTED),
+            (
+                r#"ab\"cd"#,
+                r#"{"out":"{\"a\":\"ab\\\"cd\"}"}"#,
+                r#"{"out":"[REDACTED]"}"#,
+            ),
+            ("ED\nabcd", "ED abcd", "[REDACTED] [REDACTED]"),
+            ("k9\nabcd\nk9", "k9", REDACTED),
+            ("-----\nabcd", OTHER_KEY, "[REDACTED_PEM_BLOCK] x"),
+            ("-\nabcd", OTHER_KEY, "[REDACTED_PEM_BLOCK] x"),
+            (KEY, OTHER_KEY, "[REDACTED_PEM_BLOCK] x"),
+            (KEY, "a2V5", REDACTED),
+            ("BEGIN\nabcd", OTHER_KEY, "[REDACTED_PEM_BLOCK] x"),
+            (
+                SERVICE_ACCOUNT,
+                &format!("loaded {SERVICE_ACCOUNT} ok"),
+                "loaded [REDACTED][REDACTED_PEM_BLOCK][REDACTED] ok",
+            ),
+            (SERVICE_ACCOUNT, SERVICE_ACCOUNT, REDACTED),
+            ("foo\", \"bar\nabcd", r#"["foo", "bar"]"#, REDACTED),
+            ("foo\",\"bar\nabcd", r#"["foo", "bar"]"#, REDACTED),
+            ("abcdef\ndefghi", "abcdefghi", REDACTED),
+            ("abcd\nabcdefgh", "xabcdefg", "x[REDACTED]efg"),
+            (
+                "abcd\nabcdefgh",
+                "abcdefgh abcdabcd",
+                "[REDACTED] [REDACTED][REDACTED]",
+            ),
+        ] {
+            let scrubbed = SecretScrubber::new([known]).scrub_line(line);
+            assert_eq!(scrubbed, expected, "{known:?} in {line}");
+        }
+        let both = SecretScrubber::new(["x\nk9", "k9"]);
+        assert_eq!(both.scrub_line("ok9"), "o[REDACTED]");
+        let short = SecretScrubber::new(["719\n432"]);
+        for (bytes, expected) in [
+            (&b"\xff719\xff"[..], &b"\xff[REDACTED]\xff"[..]),
+            (b"a\xa9719", b"a\xa9[REDACTED]"),
+            (b"432\xe2\x80", b"[REDACTED]\xe2\x80"),
+            (b"\xff\xc3\xa9719", b"\xff\xc3\xa9719"),
+            (b"432\xc3\xa9\xff", b"432\xc3\xa9\xff"),
+        ] {
+            assert_eq!(*short.redact_known_bytes(bytes), *expected);
+        }
     }
 
     #[test]

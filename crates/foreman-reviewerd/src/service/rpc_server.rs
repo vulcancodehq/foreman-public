@@ -42,7 +42,7 @@ impl Default for ReviewerServerLimits {
 }
 
 impl ReviewerServerLimits {
-    fn frame_bytes(self) -> usize {
+    pub(super) fn frame_bytes(self) -> usize {
         self.max_frame_bytes.min(MAX_CONTROL_FRAME_BYTES)
     }
 

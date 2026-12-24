@@ -7,7 +7,8 @@ use foreman_github::SecretString;
 use foreman_store::{PassReuseQuery, QaRunRecord, QaRunStage, Store};
 use tokio::sync::Semaphore;
 
-use super::{PipelineConfig, ScreenRunSummary, ScreenSpec, VisionAssessor};
+use super::recorder::ScreenRecorder;
+use super::{AssessmentRecorder, PipelineConfig, ScreenRunSummary, ScreenSpec, VisionAssessor};
 use crate::diff::sha256_hex;
 use crate::error::QaResult;
 use crate::github_evidence::{blocking_findings_to_review_entries, map_verdict_to_store};
@@ -21,6 +22,8 @@ pub(super) struct ScreenRun {
     pub(super) store: Store,
     pub(super) executor: Arc<dyn CaptureExecutor>,
     pub(super) assessor: Arc<dyn VisionAssessor>,
+    pub(super) assessment: Option<Arc<AssessmentRecorder>>,
+    pub(super) recorder: ScreenRecorder,
     pub(super) capture_secrets: Arc<[SecretString]>,
     pub(super) capture: Arc<Semaphore>,
     pub(super) vision: Arc<Semaphore>,
@@ -288,6 +291,8 @@ mod tests {
             store: store.clone(),
             executor: Arc::new(MockCapture::new([("header".into(), png.clone())].into())),
             assessor: Arc::new(IncompleteVision),
+            assessment: None,
+            recorder: ScreenRecorder::default(),
             capture_secrets: Arc::new([]),
             capture: Arc::new(Semaphore::new(config.capture_concurrency)),
             vision: Arc::new(Semaphore::new(config.vision_concurrency)),

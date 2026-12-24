@@ -10,6 +10,7 @@ pub mod lane_generations;
 pub mod lanes;
 pub mod migrations;
 pub mod qa;
+pub mod qa_assessments;
 pub mod repos;
 pub mod scheduler;
 pub mod sidecar;
@@ -51,6 +52,11 @@ pub use qa::{
     PrCheckClaimRequest, PrCheckConclusion, PrCheckPubStatus, PrCheckRecord, PrCheckState,
     QaBaselineQuery, QaBaselineRecord, QaClassification, QaDefaultRunRecord, QaObligationRecord,
     QaObligationStatus, QaRunRecord, QaRunStage, QaRunVerdict,
+};
+pub use qa_assessments::{
+    AssessmentOutcome, NewQaAssessment, NewQaAssessmentScreen, QaAssessmentEnd, QaAssessmentFilter,
+    QaAssessmentPosition, QaTranscriptUse, ScreenResult, UnfinishedScreen,
+    interrupt_qa_assessments_on,
 };
 pub use repos::{RepoRecord, RepoRegistration};
 #[cfg(any(test, feature = "test-support"))]

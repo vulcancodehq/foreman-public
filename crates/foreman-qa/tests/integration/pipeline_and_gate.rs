@@ -1,6 +1,7 @@
 mod baseline_files;
 mod evidence;
 mod gate;
+mod history;
 mod pr_check;
 mod review;
 mod screens;

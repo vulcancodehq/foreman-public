@@ -134,14 +134,14 @@ impl ReviewRun<'_> {
             slug,
             ..
         } = *self;
-        let setup = inputs.prepared;
-        let anchor = &setup.anchor;
+        let (setup, anchor) = (inputs.prepared, &inputs.prepared.anchor);
         let token = svc
             .broker
             .reviewer_token(&params.repo)
             .await
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .token;
+        self.telemetry.protect(&token);
         let commentable = if result
             .settled
             .findings

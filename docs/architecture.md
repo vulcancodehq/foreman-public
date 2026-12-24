@@ -117,3 +117,18 @@ flowchart LR
     Relay <-->|"Transient installation tokens"| Broker
     Relay <-->|"Allowlisted GraphQL"| GitHub
 ```
+
+#### Sidecar history
+
+`foreman-reviewerd` and `foreman-qad` keep a record of their own work, which the founder reads over the sidecar's socket without `sudo`.
+
+| Sidecar             | Facts                                                                                         | Transcript limit | Founder operations                                             |
+| ------------------- | --------------------------------------------------------------------------------------------- | ---------------- | -------------------------------------------------------------- |
+| `foreman-reviewerd` | Model, phase times and result of each review and discussion job, in `review_jobs`             | 16 MiB per job   | `reviewer.list_jobs`, `reviewer.transcript`                    |
+| `foreman-qad`       | Each `qa.assess` call in `qa_assessments`, and each of its screens in `qa_assessment_screens` | 4 MiB per call   | `qa.list_assessments`, `qa.assessment_detail`, `qa.transcript` |
+
+- **Transcripts** are JSONL files in `<state dir>/transcripts/` (`0600` in a `0700` directory). They hold the output of the model processes, which arrives when a process ends, not while it runs. `foreman-qad` adds the summaries of its captures. Known secrets and anything shaped like a credential are replaced first. Records about the work itself name outcomes, error codes and exit statuses, and never quote a process. A transcript can still hold private text from the repository.
+- **`capture_status`** tells how much of the output a transcript holds. `partial` means that some is missing, and `unavailable` that all of it is, for example because the job was cancelled. Neither means that a model wrote nothing.
+- **Assessments** are recorded before the first capture, and every screen as soon as its worker ends. A retry is a new assessment, so it does not overwrite how the last one failed. After a restart, unfinished assessments and open transcripts are `interrupted`.
+- **Pages** hold at most `max_response_bytes`, with the envelope and cursor. If not even one item fits, the call fails with `page_too_small`. A listing leaves out what was added after its first page. A transcript cursor returns `stale_cursor` if the file was replaced.
+- **Retention** runs once a minute. It removes transcripts 14 days after their job ended, and the oldest ones while a directory holds more than 1 GiB. After 90 days it deletes assessments, and the phase times of review jobs. Review jobs themselves stay, because later rounds need them.

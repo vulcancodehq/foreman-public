@@ -1,3 +1,4 @@
+use foreman_ipc::transcript::TranscriptScope;
 use serde::Deserialize;
 
 use crate::diff::PixelBox;
@@ -54,6 +55,8 @@ pub struct VisionAssessmentRequest {
     pub review_id: String,
     pub viewport_key: String,
     pub payload: VisionPayload,
+    /// Receives the output of the model's process, whether or not it holds an assessment.
+    pub transcript: TranscriptScope,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

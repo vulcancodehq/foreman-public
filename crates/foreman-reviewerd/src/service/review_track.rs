@@ -3,6 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use foreman_git::{ConflictCandidate, RepoSlug};
+use foreman_ipc::transcript::TranscriptScope;
+use foreman_protocol::observability::ReviewPhase;
 use foreman_protocol::{HarnessKind, MergeableLocal};
 use secrecy::SecretString;
 use tokio::sync::watch;
@@ -12,6 +14,7 @@ use super::github_ops::ensure_pr_matches;
 use super::job_lifecycle::{
     JobFailure, JobRun, map_backend_failure, run_cancellable, store_failed,
 };
+use super::telemetry::JobTelemetry;
 use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest};
 use crate::comparison::JobComparisonAnchor;
 use crate::config::ReviewerProfile;
@@ -78,6 +81,7 @@ pub(super) struct ReviewRun<'a> {
     pub params: &'a ReviewParams,
     pub slug: &'a RepoSlug,
     pub track: ReviewTrack<'a>,
+    pub telemetry: &'a JobTelemetry,
 }
 
 pub(super) struct PreparedReview {
@@ -100,6 +104,7 @@ pub(super) struct ReviewMaterials<'a> {
 impl ReviewRun<'_> {
     pub(super) async fn prepare(&self, run: &JobRun) -> Result<PreparedReview, JobFailure> {
         let params = self.params;
+        self.telemetry.enter(ReviewPhase::ContextFetch).await;
         let token = self
             .svc
             .broker
@@ -107,9 +112,11 @@ impl ReviewRun<'_> {
             .await
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .token;
+        self.telemetry.protect(&token);
         let (initial, labels) = self.svc.fetch_pull(&token, &params.repo, params.pr).await?;
         ensure_pr_matches(&initial, &params.head_sha, &params.base_ref_name)?;
 
+        self.telemetry.enter(ReviewPhase::WorkspacePrep).await;
         let workspace = run_cancellable(
             &mut run.cancel_rx.clone(),
             self.svc.workspaces.prepare_job_workspace(
@@ -450,6 +457,7 @@ impl ReviewRun<'_> {
             }
             None => (self.job.job_id.clone(), None),
         };
+        let subtask = concern.map_or_else(|| "review".to_owned(), |concern| concern.to_string());
         let workspace = isolated.as_ref().unwrap_or(&setup.workspace);
         let prompt = build_review_prompt(
             (self.params, self.job.round),
@@ -463,7 +471,10 @@ impl ReviewRun<'_> {
             (self.track, id, Question::Review),
             &workspace.path,
             (prompt, None),
-            inputs.credentials.clone(),
+            (
+                inputs.credentials.clone(),
+                self.telemetry.invocation(&subtask),
+            ),
         );
         self.svc
             .execute_backend(request, cancel)
@@ -504,7 +515,7 @@ impl ReviewerService {
         (track, job_id, kind): (ReviewTrack<'_>, String, Question),
         workspace_dir: &Path,
         (blocks, resume_session_id): (Blocks<'_>, Option<String>),
-        credential_env: HashMap<String, SecretString>,
+        (credential_env, transcript): (HashMap<String, SecretString>, TranscriptScope),
     ) -> ReviewBackendRequest {
         ReviewBackendRequest {
             repo: track.key.repo.to_owned(),
@@ -528,6 +539,7 @@ impl ReviewerService {
             resume_session_id,
             credential_env,
             timeout: Duration::from_secs(self.config.backend_timeout_secs),
+            transcript,
         }
     }
 }

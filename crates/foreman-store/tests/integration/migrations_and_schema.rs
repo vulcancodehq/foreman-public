@@ -574,7 +574,7 @@ async fn migration_0019_keeps_existing_lanes_without_inventing_generations() {
 
 #[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 16), (SchemaProfile::Full, 15, 19)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 20)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1450,7 +1450,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
         ]
     );
 

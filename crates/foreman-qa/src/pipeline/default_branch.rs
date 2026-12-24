@@ -141,6 +141,7 @@ impl QaPipeline {
         config: &PipelineConfig,
         outcome: &DefaultOutcome,
     ) -> QaResult<()> {
+        let publishing = self.recorder.as_ref().map(|recorder| recorder.publishing());
         let (repo, head) = validate_pr_head(&config.repo, config.pr, &config.head_sha)?;
         let verdict = outcome.verdict();
         let (scenario, detail, scenarios) = match outcome {
@@ -187,6 +188,10 @@ impl QaPipeline {
                 RequestOptions::default(),
             )
             .await?;
+        drop(publishing);
+        if let Some(recorder) = &self.recorder {
+            recorder.published();
+        }
         Ok(())
     }
 }

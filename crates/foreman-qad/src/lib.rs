@@ -7,7 +7,8 @@
 //!   For lane peers, every operation except `qa.ping` needs the lane's `FOREMAN_LANE_CAP` and a
 //!   pull request of its issue.
 //! - `/var/run/foreman/qa/qa-founder.sock` ([`peer::QaChannel::Founder`]): the founder may call
-//!   all lane-channel operations plus `qa.assess` and `qa.cancel`.
+//!   all lane-channel operations plus `qa.assess`, `qa.cancel` and the reads of the assessment
+//!   history: `qa.list_assessments`, `qa.assessment_detail` and `qa.transcript`.
 
 pub use foreman_github;
 pub use foreman_qa;

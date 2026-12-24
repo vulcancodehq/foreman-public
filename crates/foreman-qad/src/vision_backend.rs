@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use foreman_harness::{CapturedOutput, FromObject, ReadonlyRequest, ReadonlyTools, driver_for};
+use foreman_ipc::transcript::{
+    CapturedOutput as Captured, CapturedStream, OutputEnd, TranscriptScope,
+};
 use foreman_ipc::{TrustedFileError, current_euid, read_regular_file_bounded_nofollow};
 use foreman_protocol::{HarnessKind, is_sensitive_key};
 use foreman_qa::{
@@ -28,6 +31,7 @@ use foreman_runtime::subprocess::{
     IsolatedSubprocessOptions, OutputDrainPolicy, SubprocessOutcome, apply_secret_env,
 };
 use secrecy::SecretString;
+use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -78,6 +82,54 @@ const VISION_ASSESSMENT_OUTPUT_JSON_SCHEMA: &str = r##"{
 
 fn verr(msg: impl Into<String>) -> QaError {
     QaError::Vision(msg.into())
+}
+
+/// Why a model gave no answer. The error for the caller can quote what the process wrote. The
+/// transcript must not, because the scrubber may have discarded that text.
+#[derive(Debug)]
+enum VisionFailure {
+    TimedOut(Duration),
+    Cancelled(String),
+    NonzeroExit { code: Option<i32>, stderr: String },
+    InvalidOutput(QaError),
+    NotRun(QaError),
+}
+
+impl VisionFailure {
+    fn record(&self) -> Value {
+        let mut record = json!({"answered": false, "outcome": match self {
+            Self::TimedOut(_) => "timed_out",
+            Self::Cancelled(_) => "cancelled",
+            Self::NonzeroExit { .. } => "nonzero_exit",
+            Self::InvalidOutput(_) => "invalid_output",
+            Self::NotRun(_) => "not_run",
+        }});
+        match self {
+            Self::Cancelled(reason) => record["reason"] = json!(reason),
+            Self::NonzeroExit { code, .. } => record["exit_code"] = json!(code),
+            _ => {}
+        }
+        record
+    }
+}
+
+impl From<QaError> for VisionFailure {
+    fn from(error: QaError) -> Self {
+        Self::NotRun(error)
+    }
+}
+
+impl From<VisionFailure> for QaError {
+    fn from(failure: VisionFailure) -> Self {
+        match failure {
+            VisionFailure::TimedOut(timeout) => verr(format!("vision timed out after {timeout:?}")),
+            VisionFailure::Cancelled(reason) => verr(format!("vision cancelled: {reason}")),
+            VisionFailure::NonzeroExit { code, stderr } => {
+                verr(format!("vision exited {code:?}: {stderr}"))
+            }
+            VisionFailure::InvalidOutput(error) | VisionFailure::NotRun(error) => error,
+        }
+    }
 }
 
 fn build_vision_prompt(
@@ -376,20 +428,50 @@ impl VisionAssessor for OsVisionAssessor {
             })
             .await
             .map_err(|e| verr(format!("vision temp staging task failed: {e}")))??;
-            let stdout = self.run_vision_session(req, workdir.path()).await?;
-            tokio::task::spawn_blocking(move || parse_captured_vision(backend, &workdir, &stdout))
-                .await
-                .map_err(|e| verr(format!("vision output task failed: {e}")))?
+            req.transcript.event(
+                "invocation_start",
+                json!({
+                    "harness": backend.as_str(),
+                    "model": self.selection.model,
+                    "effort": self.selection.effort,
+                }),
+            );
+            let result = self.answer(req, workdir).await;
+            req.transcript.event(
+                "invocation_end",
+                match &result {
+                    Ok(_) => json!({"answered": true, "outcome": "answered"}),
+                    Err(failure) => failure.record(),
+                },
+            );
+            Ok(result?)
         })
     }
 }
 
 impl OsVisionAssessor {
+    async fn answer(
+        &self,
+        req: &VisionAssessmentRequest,
+        workdir: AsyncTempDir,
+    ) -> Result<VisionAssessmentOutput, VisionFailure> {
+        let backend = self.selection.backend;
+        let stdout = self.run_vision_session(req, workdir.path()).await?;
+        let transcript = req.transcript.clone();
+        tokio::task::spawn_blocking(move || {
+            parse_captured_vision(backend, &workdir, &stdout, &transcript)
+        })
+        .await
+        .map_err(|e| verr(format!("vision output task failed: {e}")))
+        .flatten()
+        .map_err(VisionFailure::InvalidOutput)
+    }
+
     async fn run_vision_session(
         &self,
         req: &VisionAssessmentRequest,
         workdir: &Path,
-    ) -> QaResult<Vec<u8>> {
+    ) -> Result<Vec<u8>, VisionFailure> {
         let backend = self.selection.backend;
         let names: Vec<_> = req
             .payload
@@ -457,37 +539,78 @@ impl OsVisionAssessor {
             .await
             .map_err(|error| verr(format!("spawn/wait failed: {error}")))?;
         let SessionProcess::Subprocess(process) = process else {
-            return Err(verr("expected a QA vision subprocess session"));
+            return Err(verr("expected a QA vision subprocess session").into());
         };
         tracing::info!(session = ?handle.descriptor, "executing QA vision session");
         let outcome = process
             .await
             .map_err(|error| verr(format!("spawn/wait failed: {error}")))?;
+        let outcome = transcribe(req.transcript.clone(), outcome).await?;
         vision_stdout(outcome, backend, eff_timeout)
     }
+}
+
+/// Writes what was kept of the process output before it is parsed or dropped.
+async fn transcribe(
+    transcript: TranscriptScope,
+    outcome: SubprocessOutcome,
+) -> QaResult<SubprocessOutcome> {
+    tokio::task::spawn_blocking(move || {
+        write_output(&transcript, &outcome);
+        outcome
+    })
+    .await
+    .map_err(|error| verr(format!("vision transcript task failed: {error}")))
+}
+
+fn write_output(transcript: &TranscriptScope, outcome: &SubprocessOutcome) {
+    let (stdout, stderr, end) = match outcome {
+        SubprocessOutcome::Exited {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            ..
+        } => (
+            (stdout, *stdout_truncated),
+            (stderr, *stderr_truncated),
+            OutputEnd::Exited,
+        ),
+        SubprocessOutcome::TimedOut { stdout, stderr } => {
+            ((stdout, false), (stderr, false), OutputEnd::Stopped)
+        }
+        SubprocessOutcome::Cancelled(_) => return transcript.lose_output(),
+    };
+    fn stream((bytes, truncated): (&Vec<u8>, bool)) -> CapturedStream<'_> {
+        CapturedStream { bytes, truncated }
+    }
+    transcript.output(Captured {
+        stdout: stream(stdout),
+        stderr: stream(stderr),
+        end,
+    });
 }
 
 fn vision_stdout(
     outcome: SubprocessOutcome,
     backend: HarnessKind,
     timeout: Duration,
-) -> QaResult<Vec<u8>> {
+) -> Result<Vec<u8>, VisionFailure> {
     match outcome {
-        SubprocessOutcome::TimedOut { .. } => {
-            Err(verr(format!("vision timed out after {timeout:?}")))
-        }
-        SubprocessOutcome::Cancelled(reason) => Err(verr(format!("vision cancelled: {reason}"))),
+        SubprocessOutcome::TimedOut { .. } => Err(VisionFailure::TimedOut(timeout)),
+        SubprocessOutcome::Cancelled(reason) => Err(VisionFailure::Cancelled(reason)),
         SubprocessOutcome::Exited { status, stderr, .. } if !status.success() => {
-            Err(verr(format!(
-                "vision exited {:?}: {}",
-                status.code(),
-                String::from_utf8_lossy(&stderr).trim()
-            )))
+            Err(VisionFailure::NonzeroExit {
+                code: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+            })
         }
         SubprocessOutcome::Exited {
             stdout_truncated: true,
             ..
-        } if backend == HarnessKind::Claude => Err(verr("vision stdout exceeded its byte limit")),
+        } if backend == HarnessKind::Claude => Err(VisionFailure::InvalidOutput(verr(
+            "vision stdout exceeded its byte limit",
+        ))),
         SubprocessOutcome::Exited { stdout, .. } => Ok(stdout),
     }
 }
@@ -496,9 +619,12 @@ fn parse_captured_vision(
     backend: HarnessKind,
     workdir: &AsyncTempDir,
     stdout: &[u8],
+    transcript: &TranscriptScope,
 ) -> QaResult<VisionAssessmentOutput> {
     let result = if backend == HarnessKind::Codex {
-        Some(read_vision_result(&workdir.path().join(RESULT_FILE))?)
+        let result = read_vision_result(&workdir.path().join(RESULT_FILE))?;
+        transcript.event("structured_result", json!({"bytes": result.len()}));
+        Some(result)
     } else {
         None
     };
@@ -532,6 +658,10 @@ pub fn parse_vision_output(bytes: &[u8]) -> QaResult<VisionAssessmentOutput> {
 mod tests {
     use std::os::unix::fs::symlink;
 
+    use foreman_ipc::transcript::{Transcript, TranscriptDir};
+    use foreman_protocol::observability::CaptureStatus;
+    use foreman_protocol::redact::SecretScrubber;
+
     use super::*;
 
     const IMAGE_NAMES: &[&str] = &[
@@ -559,6 +689,7 @@ mod tests {
                 total_bytes: input_json.len(),
                 redacted_content_digests: BTreeMap::new(),
             },
+            transcript: Default::default(),
         }
     }
 
@@ -668,5 +799,77 @@ mod tests {
             AsyncTempDir::create_in(&link).is_err(),
             "symlink vision tmp parent must be rejected"
         );
+    }
+
+    #[test]
+    fn model_output_is_transcribed_however_the_process_ends() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exited = |code: i32, stdout: &str, stdout_truncated| SubprocessOutcome::Exited {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: b"note\n".to_vec(),
+            stdout_truncated,
+            stderr_truncated: false,
+        };
+        let timed_out = SubprocessOutcome::TimedOut {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let timeout = Duration::from_secs(5);
+        for (outcome, texts, status, end) in [
+            (
+                exited(0, "{\"answered\":true}", false),
+                vec!["{\"answered\":true}", "note"],
+                CaptureStatus::Complete,
+                None,
+            ),
+            (
+                exited(1, "refused\n", false),
+                vec!["refused", "note"],
+                CaptureStatus::Complete,
+                Some(json!({"answered": false, "outcome": "nonzero_exit", "exit_code": 1})),
+            ),
+            (
+                exited(0, "{\"answered\":true}", true),
+                vec!["note"],
+                CaptureStatus::Partial,
+                Some(json!({"answered": false, "outcome": "invalid_output"})),
+            ),
+            (
+                timed_out,
+                vec![],
+                CaptureStatus::Unavailable,
+                Some(json!({"answered": false, "outcome": "timed_out"})),
+            ),
+            (
+                SubprocessOutcome::Cancelled("stop".into()),
+                vec![],
+                CaptureStatus::Unavailable,
+                Some(json!({"answered": false, "outcome": "cancelled", "reason": "stop"})),
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("transcripts");
+            let id = uuid::Uuid::nil();
+            let transcript = Transcript::open(&TranscriptDir::new(root.clone()), id, 1 << 20, || 0);
+            let scope = TranscriptScope::new(
+                transcript.clone(),
+                json!({}),
+                Arc::new(SecretScrubber::new([])),
+            );
+            write_output(&scope, &outcome);
+            assert_eq!(transcript.close().status, status);
+            let stored = fs::read_to_string(root.join(format!("{id}.jsonl"))).unwrap();
+            let records = stored
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+            let found: Vec<_> = records
+                .filter_map(|record| record["text"].as_str().map(ToOwned::to_owned))
+                .collect();
+            assert_eq!(found, texts);
+            let answer = vision_stdout(outcome, HarnessKind::Claude, timeout);
+            assert_eq!(answer.err().map(|failure| failure.record()), end);
+        }
     }
 }

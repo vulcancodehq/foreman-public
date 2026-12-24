@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -82,7 +81,7 @@ async fn busy_backend_slots_wait_and_wake_for_cancellation_or_capacity() {
             (track, id.to_owned(), Question::Review),
             temp.path(),
             (Blocks::new(String::new()), None),
-            HashMap::new(),
+            Default::default(),
         )
     };
     let (_keep_open, active_cancel) = watch::channel(None);

@@ -8,6 +8,7 @@ use foreman_ipc::{Clock, IpcError, UnixRpcPool};
 use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, ERR_INVALID_PARAMS, ERR_RATE_LIMITED, ERR_SHUTTING_DOWN,
 };
+use foreman_store::{LaneRecord, PullRecord, Store, StoreError};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -22,6 +23,7 @@ use crate::core::{Wakes, quota_reset};
 use crate::error::{ForemandError, ForemandResult};
 use crate::ingress::SyncContext;
 use crate::ingress::diagnostic::handoff_mirror;
+use crate::tracker_body::branch_issue;
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ASSESSMENT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -357,17 +359,23 @@ impl AssessmentJobs {
                 commits.push(sha.into());
             }
         }
+        let pr = assessment.revision.pr;
+        let target = key.1.clone();
         self.spawn(pool, key, assessment, async move {
             let record = store
                 .get_repo(&repo)
                 .await?
                 .ok_or(ForemandError::NotFound {
                     entity: "repository",
-                    key: repo,
+                    key: repo.clone(),
                 })?;
             let pool = diagnostic.pool().await?;
             let refs: Vec<_> = commits.iter().map(String::as_str).collect();
-            handoff_mirror(&lifecycle, &record, &refs, pool).await
+            handoff_mirror(&lifecycle, &record, &refs, pool).await?;
+            Ok(match target {
+                Target::Pull(_) => only_lane_of_pull(&store, &repo, pr).await,
+                Target::DefaultBranch(_) => None,
+            })
         })
     }
 
@@ -376,7 +384,7 @@ impl AssessmentJobs {
         pool: &UnixRpcPool,
         key: JobKey,
         assessment: Assessment<'_>,
-        prepare: impl Future<Output = ForemandResult<()>> + Send + 'static,
+        prepare: impl Future<Output = ForemandResult<Option<LaneHint>>> + Send + 'static,
     ) -> Option<i64> {
         let fingerprint = Fingerprint::new(assessment.revision, assessment.policy);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,6 +513,52 @@ impl Drop for AssessmentJobs {
     }
 }
 
+/// Names a lane in the assessment history. It grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaneHint {
+    issue: u64,
+    attempt_id: Uuid,
+}
+
+/// Returns the lane of the pull request if nothing suggests that another one worked on it.
+fn only_lane(lanes: &[LaneRecord], pull: &PullRecord) -> Option<LaneHint> {
+    let mut bound = lanes
+        .iter()
+        .filter(|lane| lane.pr_number == Some(pull.number));
+    let (lane, None) = (bound.next()?, bound.next()) else {
+        return None;
+    };
+    let mut linked = pull
+        .closing_issues
+        .iter()
+        .copied()
+        .chain(branch_issue(&pull.branch));
+    let succeeded = lanes.iter().any(|other| {
+        other.issue == lane.issue && other.pr_number.is_none() && other.state.is_live()
+    });
+    if succeeded || linked.any(|issue| issue != lane.issue) {
+        return None;
+    }
+    Some(LaneHint {
+        issue: lane.issue,
+        attempt_id: Uuid::try_parse(&lane.attempt_id).ok()?,
+    })
+}
+
+async fn only_lane_of_pull(store: &Store, repo: &str, pr: u64) -> Option<LaneHint> {
+    let found = async {
+        let Some(pull) = store.get_pull(repo, pr).await? else {
+            return Ok(None);
+        };
+        let lanes = store.list_lanes_for_repo(repo).await?;
+        Ok::<_, StoreError>(only_lane(&lanes, &pull))
+    };
+    found.await.unwrap_or_else(|error| {
+        warn!(%repo, pr, %error, "could not look up the lane of a Visual QA assessment");
+        None
+    })
+}
+
 struct QueuedAssessment {
     key: JobKey,
     id: String,
@@ -514,7 +568,7 @@ struct QueuedAssessment {
 }
 
 impl QueuedAssessment {
-    fn params(&self) -> Value {
+    fn params(&self, lane: Option<LaneHint>) -> Value {
         let target = match self.key.1 {
             Target::Pull(_) => "pull",
             Target::DefaultBranch(_) => "default_branch",
@@ -526,11 +580,16 @@ impl QueuedAssessment {
             .iter()
             .map(|screen| screen.params(head))
             .collect();
-        json!({
+        let mut params = json!({
             "repo": self.key.0, "pr": self.pr, "run_id": self.id, "target": target,
             "head_sha": head, "base_sha": base, "policy_digest": policy,
             "dep_manifest_hash": base, "recipe_revision": base, "screens": screens,
-        })
+        });
+        if let Some(LaneHint { issue, attempt_id }) = lane {
+            params["corr_issue"] = json!(issue);
+            params["corr_attempt_id"] = json!(attempt_id);
+        }
+        params
     }
 }
 
@@ -571,7 +630,7 @@ async fn run_assessment(
     slots: Arc<Semaphore>,
     pool: UnixRpcPool,
     request: QueuedAssessment,
-    prepare: impl Future<Output = ForemandResult<()>>,
+    prepare: impl Future<Output = ForemandResult<Option<LaneHint>>>,
 ) {
     let mut assessment = RunningAssessment {
         jobs,
@@ -583,16 +642,21 @@ async fn run_assessment(
     let prepared = timeout(PREPARE_TIMEOUT, prepare)
         .await
         .unwrap_or_else(|elapsed| Err(io::Error::from(elapsed).into()));
-    if let Err(error) = prepared {
-        assessment.finish(Err(IpcError::Io(io::Error::other(error))));
-        return;
-    }
+    let lane = match prepared {
+        Ok(lane) => lane,
+        Err(error) => {
+            assessment.finish(Err(IpcError::Io(io::Error::other(error))));
+            return;
+        }
+    };
     let Some(request) = assessment.mark_sent() else {
         return;
     };
-    let response = pool
-        .call_with_timeout("qa.assess", request.params(), ASSESSMENT_TIMEOUT)
-        .await;
+    let send = |lane| pool.call_with_timeout("qa.assess", request.params(lane), ASSESSMENT_TIMEOUT);
+    let mut response = send(lane).await;
+    if lane.is_some() && matches!(&response, Err(error) if refuses_lane_hint(error)) {
+        response = send(None).await;
+    }
     if matches!(response, Err(IpcError::Timeout(_))) {
         let _ = cancel(&pool, &request.id, "assessment deadline expired").await;
     }
@@ -647,9 +711,7 @@ impl Outcome {
     fn failure(repo: &str, head: &str, error: &IpcError, previous: Option<Self>, now: i64) -> Self {
         let attempts = previous.map_or(1, Self::next_attempt);
         let (recorded_attempts, retry_at, message) = match error {
-            IpcError::Remote { code, .. } if code == ERR_INVALID_PARAMS => {
-                (MAX_ATTEMPTS, now, "Visual QA assessment refused")
-            }
+            error if refuses_params(error) => (MAX_ATTEMPTS, now, "Visual QA assessment refused"),
             _ => (
                 attempts,
                 now.saturating_add(backoff_secs(attempts)),
@@ -734,6 +796,22 @@ fn backoff_secs(attempts: u8) -> i64 {
     (1_i64 << (attempts - 1)).min(30) * 60
 }
 
+fn refuses_params(error: &IpcError) -> bool {
+    matches!(error, IpcError::Remote { code, .. } if code == ERR_INVALID_PARAMS)
+}
+
+/// A `foreman-qad` release that does not know the lane hint refuses the whole request while it
+/// parses it. Only then is the request worth repeating without the hint: any other refusal can
+/// come from an assessment that already ran.
+fn refuses_lane_hint(error: &IpcError) -> bool {
+    let IpcError::Remote { code, message, .. } = error else {
+        return false;
+    };
+    let unknown = message.strip_prefix("invalid assess params: unknown field `");
+    let field = unknown.and_then(|rest| rest.split('`').next());
+    code == ERR_INVALID_PARAMS && matches!(field, Some("corr_issue" | "corr_attempt_id"))
+}
+
 fn uncharged(error: &IpcError) -> bool {
     match error {
         IpcError::Connect { .. } => true,
@@ -799,7 +877,11 @@ mod tests {
     use std::future::{pending, ready};
     use std::path::PathBuf;
 
-    use foreman_protocol::RpcError;
+    use foreman_protocol::{
+        FrameReader, LaneState, MAX_CONTROL_FRAME_BYTES, RpcError, RpcRequest, RpcResponse,
+        write_json_frame,
+    };
+    use foreman_store::test_support::{make_pull, starting_lane};
     use foreman_test_support::AtomicClock;
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixListener;
@@ -851,7 +933,7 @@ mod tests {
             pool,
             ("acme/app".into(), Target::Pull(assessment.revision.pr)),
             assessment,
-            ready(Ok(())),
+            ready(Ok(None)),
         );
     }
 
@@ -860,7 +942,7 @@ mod tests {
             pool,
             default_key("acme/app", assessment.revision.head),
             assessment,
-            ready(Ok(())),
+            ready(Ok(None)),
         );
     }
 
@@ -926,7 +1008,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_assessment_task_that_panics_or_stalls_schedules_the_next_attempt() {
-        type Prepare = fn() -> foreman_runtime::BoxFuture<'static, ForemandResult<()>>;
+        type Prepare =
+            fn() -> foreman_runtime::BoxFuture<'static, ForemandResult<Option<LaneHint>>>;
         let cases: [(&str, Prepare); 2] = [
             ("panic", || Box::pin(async { panic!("mirror handoff") })),
             ("stall", || Box::pin(pending())),
@@ -1325,5 +1408,203 @@ mod tests {
                 assert_eq!(next["head_sha"], next_revision.head);
                 release_next.send(()).unwrap();
             });
+    }
+
+    #[test]
+    fn an_assessment_names_a_lane_only_if_no_other_one_can_own_the_pull() {
+        const FIRST: Uuid = Uuid::from_u128(1);
+        let lane = |id: u128, issue, pr_number, state| LaneRecord {
+            pr_number,
+            state,
+            ..starting_lane(&Uuid::from_u128(id).to_string(), "acme/app", issue, 1)
+        };
+        let own = || lane(1, 12, Some(7), LaneState::ParkedArmed);
+        let pull = |branch: &str, closing_issues: &[u64]| PullRecord {
+            branch: branch.into(),
+            closing_issues: closing_issues.into(),
+            ..make_pull("acme/app", 7, "head", "base")
+        };
+        let hint = Some(LaneHint {
+            issue: 12,
+            attempt_id: FIRST,
+        });
+        for (name, lanes, pull, expected) in [
+            ("only lane", vec![own()], pull("feat/12-a", &[12]), hint),
+            ("unlinked pull", vec![own()], pull("topic", &[]), hint),
+            (
+                "earlier attempt without a pull",
+                vec![lane(2, 12, None, LaneState::Exited), own()],
+                pull("feat/12-a", &[12]),
+                hint,
+            ),
+            (
+                "lane of another issue",
+                vec![own(), lane(2, 13, None, LaneState::Running)],
+                pull("feat/12-a", &[12]),
+                hint,
+            ),
+            ("no lane", vec![], pull("feat/12-a", &[12]), None),
+            (
+                "two lanes",
+                vec![own(), lane(2, 12, Some(7), LaneState::Exited)],
+                pull("feat/12-a", &[12]),
+                None,
+            ),
+            (
+                "live successor",
+                vec![own(), lane(2, 12, None, LaneState::Running)],
+                pull("feat/12-a", &[12]),
+                None,
+            ),
+            (
+                "two issues",
+                vec![own()],
+                pull("feat/12-a", &[12, 13]),
+                None,
+            ),
+            ("other branch", vec![own()], pull("feat/13-b", &[]), None),
+        ] {
+            assert_eq!(only_lane(&lanes, &pull), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_the_lane_hint_only_when_there_is_one() {
+        let (_, jobs) = jobs_at(1_000);
+        let _slots = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+        let pool = UnixRpcPool::new(PathBuf::from("unused-qa.sock"), Default::default());
+        spawn_pull(&jobs, &pool);
+        let request = pending_pull(&jobs);
+        let hint = LaneHint {
+            issue: 12,
+            attempt_id: Uuid::nil(),
+        };
+        let params = request.params(Some(hint));
+        assert_eq!(params["corr_issue"], 12);
+        assert_eq!(params["corr_attempt_id"], json!(Uuid::nil()));
+        let params = request.params(None);
+        let sent = params.as_object().unwrap();
+        assert!(!sent.contains_key("corr_issue") && !sent.contains_key("corr_attempt_id"));
+    }
+
+    #[tokio::test]
+    async fn only_a_daemon_that_does_not_know_the_lane_hint_is_asked_again_without_it() {
+        const HINT: LaneHint = LaneHint {
+            issue: 12,
+            attempt_id: Uuid::nil(),
+        };
+        let unknown = |field: &str| {
+            format!(
+                "invalid assess params: unknown field `{field}`, expected one of `repo`, `corr_issue`"
+            )
+        };
+        let params = |message: String| Some((ERR_INVALID_PARAMS, message));
+        let duplicate = "invalid input (screens): duplicate (review_id, run_name) pair";
+        let quoting = format!(
+            "invalid input (screen.run_name): screen '{}' has",
+            unknown("corr_issue")
+        );
+        for (hint, refusal, calls, settled) in [
+            (None, None, 1, Availability::Completed),
+            (Some(HINT), None, 1, Availability::Completed),
+            (
+                Some(HINT),
+                params(unknown("corr_issue")),
+                2,
+                Availability::Completed,
+            ),
+            (
+                Some(HINT),
+                params(unknown("corr_attempt_id")),
+                2,
+                Availability::Completed,
+            ),
+            (
+                Some(HINT),
+                params(unknown("screens2")),
+                1,
+                Availability::Exhausted,
+            ),
+            (
+                Some(HINT),
+                params("`corr_issue` must be > 0".into()),
+                1,
+                Availability::Exhausted,
+            ),
+            (
+                Some(HINT),
+                params(duplicate.into()),
+                1,
+                Availability::Exhausted,
+            ),
+            (Some(HINT), params(quoting), 1, Availability::Exhausted),
+            (
+                None,
+                params(unknown("corr_issue")),
+                1,
+                Availability::Exhausted,
+            ),
+            (
+                Some(HINT),
+                Some(("qa_error", unknown("corr_issue"))),
+                1,
+                Availability::Deferred(1_060),
+            ),
+        ] {
+            let (_, jobs) = jobs_at(1_000);
+            let tmp = tempfile::tempdir().unwrap();
+            let socket = tmp.path().join("qa.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let pool = UnixRpcPool::new(socket, Default::default());
+            let reserved = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+            spawn_pull(&jobs, &pool);
+            let request = pending_pull(&jobs);
+            drop(reserved);
+            let hints = std::sync::Mutex::new(Vec::new());
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut reader, mut writer) = stream.into_split();
+                let mut frames = FrameReader::new();
+                while let Some(request) = frames
+                    .read_json_frame::<RpcRequest, _>(&mut reader, MAX_CONTROL_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                {
+                    let first = {
+                        let mut hints = hints.lock().unwrap();
+                        hints.push(request.params.get("corr_issue").is_some());
+                        hints.len() == 1
+                    };
+                    let response = match &refusal {
+                        Some((code, message)) if first => {
+                            RpcResponse::err(request.id, RpcError::new(*code, message.clone()))
+                        }
+                        _ => RpcResponse::ok(request.id, json!({})),
+                    };
+                    write_json_frame(&mut writer, &response, MAX_CONTROL_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                }
+                pending::<()>().await;
+            };
+            let run = run_assessment(
+                Arc::downgrade(&jobs),
+                jobs.slots.clone(),
+                pool,
+                request,
+                ready(Ok(hint)),
+            );
+            tokio::select! {
+                () = run => {}
+                () = serve => {}
+            }
+            let expected: Vec<_> = [hint.is_some(), false].into_iter().take(calls).collect();
+            assert_eq!(*hints.lock().unwrap(), expected, "{refusal:?}");
+            let Assessment {
+                revision, policy, ..
+            } = assessment();
+            let availability = jobs.availability("acme/app", revision, policy);
+            assert_eq!(availability, settled, "{refusal:?}");
+        }
     }
 }

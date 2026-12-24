@@ -1,4 +1,21 @@
-//! Lane generation telemetry, lane log files and the founder-only observability RPCs.
+//! Execution telemetry, lane log files, sidecar transcripts and the founder-only observability RPCs.
+
+mod budget;
+mod qa;
+mod review;
+mod transcript;
+
+pub use budget::{ListRequest, ResponseBudget, decode_cursor, encode_cursor};
+pub use qa::{
+    AssessmentDetailParams, AssessmentDetailResult, AssessmentScreen, AssessmentStatus,
+    AssessmentSummary, AssessmentTargetKind, ListAssessmentsParams, ListAssessmentsResult, QaPhase,
+    QaPhases, QaTranscriptParams, ScreenPhase, ScreenStatus,
+};
+pub use review::{
+    DispositionCounts, ListJobsParams, ListJobsResult, ReviewJobSummary, ReviewPhase, ReviewPhases,
+    ReviewTranscriptParams, SeverityCounts, VerifierCounts,
+};
+pub use transcript::{TranscriptMode, TranscriptPage, TranscriptRange, TranscriptStatus};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,6 +32,12 @@ pub const MIN_OBSERVABILITY_RESPONSE_BYTES: usize = 128;
 
 /// Largest `limit` of `observability.list_generations`.
 pub const MAX_GENERATIONS_PAGE: u32 = 200;
+
+/// Largest `limit` of `reviewer.list_jobs` and `qa.list_assessments`.
+pub const MAX_SIDECAR_PAGE: u32 = 200;
+
+/// `limit` of `reviewer.list_jobs` and `qa.list_assessments` when the caller names none.
+pub const DEFAULT_SIDECAR_PAGE: u32 = 50;
 
 /// Lane log directory below the founder's home.
 pub const LANE_LOG_DIR: &str = "Library/Logs/foreman/lanes";
@@ -102,6 +125,16 @@ telemetry_enum! {
         WriteFailed,
         Pruned,
         Unavailable,
+    }
+}
+
+telemetry_enum! {
+    /// Who linked an execution to a lane. A link is a hint and never grants access.
+    CorrelationSource {
+        /// The verified capability of the lane that started the execution.
+        CapClaims,
+        /// The founder's caller, which found exactly one lane for the pull request.
+        FounderHint,
     }
 }
 

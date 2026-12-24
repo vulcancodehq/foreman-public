@@ -1,3 +1,5 @@
+mod observability;
+
 use foreman_reviewerd::ReviewerDependencies;
 use foreman_reviewerd::store::{FindingTarget, ReviewAdmission, ReviewTrackKey};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -319,6 +321,7 @@ async fn seed_approved_round(
             max_rounds: 5,
             now,
             origin: None,
+            facts: Default::default(),
         })
         .await
         .unwrap()
@@ -338,6 +341,7 @@ async fn seed_approved_round(
             payload_json: None,
             updated_at: now,
             completed_at: Some(now),
+            timing: Default::default(),
         })
         .await
         .unwrap();
@@ -660,6 +664,7 @@ async fn per_job_cow_isolation_concurrent_prs_and_same_pr_serialization() {
             max_rounds: 5,
             now: 100,
             origin: None,
+            facts: Default::default(),
         })
         .await
         .unwrap()
@@ -1867,6 +1872,7 @@ struct LoopHarness {
     roles: Arc<Mutex<HashMap<&'static str, Result<ReviewBackendOutput, BackendError>>>>,
     labels: Arc<Mutex<Vec<&'static str>>>,
     calls: Arc<Mutex<Vec<BackendCall>>>,
+    clock: Arc<AtomicClock>,
     _tmp: TempDir,
 }
 
@@ -1963,6 +1969,7 @@ impl LoopHarness {
             repo.git_base_url.clone(),
         );
         configure(&mut cfg);
+        let clock = Arc::new(AtomicClock::new(1_700_000_000));
         let svc = build_service_with_config(
             cfg,
             Arc::new(StubBroker::with_openai()),
@@ -1986,7 +1993,7 @@ impl LoopHarness {
                     answer
                 })
             }))),
-            Arc::new(AtomicClock::new(1_700_000_000)),
+            clock.clone(),
         );
         Self {
             repo,
@@ -1999,6 +2006,7 @@ impl LoopHarness {
             roles,
             labels,
             calls,
+            clock,
             _tmp: tmp,
         }
     }
@@ -3123,6 +3131,7 @@ async fn a_review_that_left_no_round_makes_the_next_one_whole() {
         max_rounds: 5,
         now: 1_700_000_000,
         origin: None,
+        facts: Default::default(),
     });
     let foreman_reviewerd::AdmitOutcome::Admitted(lost) = lost.await.unwrap() else {
         panic!("expected admission");
@@ -3140,6 +3149,7 @@ async fn a_review_that_left_no_round_makes_the_next_one_whole() {
         payload_json: None,
         updated_at: 1_700_000_000,
         completed_at: Some(1_700_000_000),
+        timing: Default::default(),
     };
     store.complete_job(failed).await.unwrap();
 
@@ -4230,7 +4240,7 @@ async fn a_restart_posts_the_replies_that_were_recorded_once() {
         FindingTarget::primary("acme/loop", 5, loop_id, 1, "1.1"),
         None,
         3,
-        1_700_000_000,
+        (1_700_000_000, Default::default()),
     );
     let foreman_reviewerd::AdmitOutcome::Admitted(job) = admitted.await.unwrap() else {
         panic!("expected admission");

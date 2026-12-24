@@ -1,6 +1,7 @@
 mod assessor;
 mod baseline_files;
 mod default_branch;
+mod recorder;
 mod screen;
 
 pub use assessor::{
@@ -8,6 +9,7 @@ pub use assessor::{
     VisionAssessor,
 };
 pub use default_branch::{DefaultAssessment, DefaultFailure, DefaultOutcome, SanitizedDetail};
+pub use recorder::{AssessmentConclusion, AssessmentRecorder};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,7 @@ use crate::publish::{
 };
 use crate::vision::{QaVerdict, fold_verdicts};
 use baseline_files::BaselineFile;
+use recorder::ScreenRecorder;
 use screen::{ScreenArtifacts, ScreenRun};
 
 /// Per-screen declaration passed into [`QaPipeline::run`].
@@ -138,6 +141,7 @@ pub struct QaPipeline {
     github: Arc<GitHubClient>,
     executor: Arc<dyn CaptureExecutor>,
     assessor: Arc<dyn VisionAssessor>,
+    recorder: Option<Arc<AssessmentRecorder>>,
 }
 
 impl QaPipeline {
@@ -152,7 +156,14 @@ impl QaPipeline {
             github,
             executor,
             assessor,
+            recorder: None,
         }
+    }
+
+    /// Records the history of the one assessment that this pipeline runs.
+    pub fn with_recorder(mut self, recorder: Arc<AssessmentRecorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     pub async fn run(
@@ -206,6 +217,8 @@ impl QaPipeline {
             store: self.store.clone(),
             executor: Arc::clone(&self.executor),
             assessor: Arc::clone(&self.assessor),
+            assessment: self.recorder.clone(),
+            recorder: ScreenRecorder::default(),
             capture_secrets,
             capture: Arc::new(Semaphore::new(config.capture_concurrency.max(1))),
             vision: Arc::new(Semaphore::new(config.vision_concurrency.max(1))),
@@ -229,12 +242,17 @@ impl QaPipeline {
             head_sha,
             ..
         } = context;
+        let publishing = self.recorder.as_ref().map(|recorder| recorder.publishing());
         let (upload, published_review) = self
             .publish_review(context, qa_token, evidence_token, &mut completed)
             .await?;
         let (gate, evaluation) = self.publish_gate(context, qa_token, &upload).await?;
         let gate_check_run_id = gate.id;
         let screens = self.record_completed(context, completed, gate).await?;
+        drop(publishing);
+        if let Some(recorder) = &self.recorder {
+            recorder.published();
+        }
 
         let summary = PipelineSummary {
             repo: repo.clone(),
@@ -339,8 +357,11 @@ impl QaPipeline {
             head_sha,
             ..
         } = context;
-        for item in &*completed {
+        for (index, item) in completed.iter().enumerate() {
             self.store.upsert_qa_run(item.run_record.clone()).await?;
+            if let Some(recorder) = &self.recorder {
+                recorder.link_run(index, &item.run_record.run_id).await;
+            }
         }
         let planned = plan_owned_evidence_images(
             completed
@@ -460,11 +481,12 @@ async fn capture_screens(
         if let Some(revision) = recipe_revision {
             context.config.recipe_revision = revision;
         }
+        context.recorder = ScreenRecorder::new(context.assessment.as_ref(), index);
         let scenario = spec.scenario_id.clone();
         tasks.spawn(async move {
-            context
-                .run(spec, compare_base)
-                .await
+            let result = context.run(spec, compare_base).await;
+            context.recorder.settle(&result).await;
+            result
                 .map(|result| (index, result))
                 .map_err(|error| DefaultFailure {
                     scenario: Some(scenario),
@@ -473,9 +495,16 @@ async fn capture_screens(
         });
     }
     while let Some(result) = tasks.join_next().await {
-        indexed.push(
-            result.map_err(|err| QaError::Capture(format!("screen worker failed: {err}")))??,
-        );
+        let result = result
+            .map_err(|err| QaError::Capture(format!("screen worker failed: {err}")).into())
+            .flatten();
+        match result {
+            Ok(artifacts) => indexed.push(artifacts),
+            Err(failure) => {
+                tasks.shutdown().await;
+                return Err(failure);
+            }
+        }
     }
     indexed.sort_by_key(|(index, _)| *index);
     Ok(indexed

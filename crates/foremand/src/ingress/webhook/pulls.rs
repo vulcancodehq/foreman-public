@@ -7,8 +7,8 @@ use crate::error::ForemandResult;
 use crate::snapshot_builder::extract_closing_issues;
 
 use super::super::DeltaPullMergeState;
-use super::super::engine::{HeadObservation, PullUpdate};
-use super::super::visual_qa::{VisualQaTrigger, reconcile_pull_visual_qa};
+use super::super::engine::{HeadObservation, PullTransition, PullUpdate, VisualQaInputs};
+use super::super::visual_qa::{PullPass, VisualQaTrigger, reconcile_pull_visual_qa};
 use super::wire::{FieldPatch, WhChanges, WhGitRef, WhPayload, WhPullRequest, parse_rfc3339_opt};
 use super::{ObservedPull, SyncContext, WebhookOutcome, is_stale_default_sha, is_zero_sha, skip};
 
@@ -87,21 +87,10 @@ pub(super) async fn handle_pull_request(
             });
         }
     };
+    let targets_default = transition.targets(&repo_rec.default_branch);
+    let conflict_checked = refresh_open_pull(ctx, repo_rec, pr_number, action, &transition).await?;
     let head_sha = transition.head_sha;
     let state = transition.state;
-    let targets_default = transition
-        .base_ref
-        .as_deref()
-        .is_none_or(|name| name == repo_rec.default_branch);
-    let mut conflict_checked = false;
-    if transition.needs_conflict_check
-        || (state.eq_ignore_ascii_case("open")
-            && (transition.base_sha_changed
-                || matches!(action, "opened" | "synchronize" | "reopened")))
-    {
-        conflict_checked =
-            refresh_open_pull(ctx, repo_rec, pr_number, &head_sha, targets_default).await?;
-    }
 
     let detail = if action == "closed" {
         if merged {
@@ -398,42 +387,77 @@ async fn refresh_open_pull(
     ctx: &SyncContext,
     record: &RepoRecord,
     pr_number: u64,
-    head_sha: &str,
-    targets_default: bool,
+    action: &str,
+    transition: &PullTransition,
 ) -> ForemandResult<bool> {
-    let core = &ctx.core;
+    let head_sha = &transition.head_sha;
+    let open = transition.state.eq_ignore_ascii_case("open");
+    let head_event = open && matches!(action, "synchronize" | "reopened");
+    let check_conflicts = transition.needs_conflict_check
+        || head_event
+        || (open && (transition.base_sha_changed || action == "opened"));
+    let start_visual_qa = head_event
+        || match transition.visual_qa_inputs {
+            VisualQaInputs::Unchanged => false,
+            VisualQaInputs::Unlinked => action == "edited",
+            VisualQaInputs::Changed => true,
+        };
+    let conflicts = async {
+        if check_conflicts && transition.targets(&record.default_branch) {
+            check_pull_conflicts(ctx, &record.repo, pr_number, head_sha).await
+        } else {
+            Ok(false)
+        }
+    };
+    let visual_qa = async {
+        if start_visual_qa {
+            refresh_visual_qa(ctx, record, pr_number, head_sha).await;
+        }
+    };
+    tokio::join!(conflicts, visual_qa).0
+}
+
+async fn refresh_visual_qa(ctx: &SyncContext, record: &RepoRecord, pr_number: u64, head_sha: &str) {
+    let Some(syncer) = &ctx.delta_syncer else {
+        return;
+    };
     let repo = &record.repo;
-    if let Some(syncer) = &ctx.delta_syncer {
-        let files = syncer
-            .refresh_pull_files(core, repo, pr_number, head_sha)
-            .await;
-        let files = ctx
-            .or_recover_later(
-                repo,
-                format_args!("reading the files of PR #{pr_number}"),
-                files,
-            )
-            .flatten();
-        reconcile_pull_visual_qa(
-            ctx,
-            record,
-            pr_number,
-            head_sha,
-            VisualQaTrigger::PullUpdated(files),
-        )
+    let files = syncer
+        .refresh_pull_files(&ctx.core, repo, pr_number, head_sha)
         .await;
+    let files = ctx
+        .or_recover_later(
+            repo,
+            format_args!("reading the files of PR #{pr_number}"),
+            files,
+        )
+        .flatten();
+    let pass = PullPass {
+        pr: pr_number,
+        head: head_sha,
+        trigger: VisualQaTrigger::PullUpdated(files),
+    };
+    reconcile_pull_visual_qa(ctx, record, pass).await;
+}
+
+async fn check_pull_conflicts(
+    ctx: &SyncContext,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> ForemandResult<bool> {
+    if head_sha.is_empty() {
+        return Ok(false);
     }
-    if targets_default
-        && !head_sha.is_empty()
-        && let Some(base_sha) = core.store.get_repo(repo).await?.and_then(|r| r.default_sha)
-    {
-        let candidates = vec![ConflictCandidate::new(pr_number, head_sha.to_owned())];
-        let checked = ctx
-            .run_conflict_check_for_candidates(repo, &base_sha, candidates)
-            .await?;
-        return Ok(!checked.is_empty());
-    }
-    Ok(false)
+    let record = ctx.core.store.get_repo(repo).await?;
+    let Some(base_sha) = record.and_then(|record| record.default_sha) else {
+        return Ok(false);
+    };
+    let candidates = vec![ConflictCandidate::new(pr_number, head_sha.to_owned())];
+    let checked = ctx
+        .run_conflict_check_for_candidates(repo, &base_sha, candidates)
+        .await?;
+    Ok(!checked.is_empty())
 }
 
 async fn verify_merged_pull(

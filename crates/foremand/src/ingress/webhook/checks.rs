@@ -7,7 +7,7 @@ use crate::snapshot_builder::{StoredReview, normalize_check_state};
 
 use super::super::engine::{CheckUpdate, VerificationResult, is_required_check};
 use super::super::visual_qa::{
-    CLASSIFICATION_CHECK, GATE_CHECK, VisualQaTrigger, reconcile_pull_visual_qa,
+    CLASSIFICATION_CHECK, GATE_CHECK, PullPass, VisualQaTrigger, settle_with_visual_qa,
 };
 use super::wire::{Lenient, WhCheckObj, WhNumber, WhPayload, non_empty_str, parse_rfc3339_opt};
 use super::{SyncContext, is_zero_sha, skip};
@@ -203,30 +203,30 @@ async fn process_check_update(
     let mut skipped_stale = Vec::new();
     let mut woken_total = Vec::new();
     for &pr_num in pr_numbers {
-        match tracker.apply_check(repo, pr_num, check).await? {
-            VerificationResult::Applied {
-                woken,
-                checks_passed,
-                ..
-            } => {
-                woken_total.extend(woken);
-                if check.is_completed
-                    && check.normalized_state == "SUCCESS"
-                    && !matches!(check.check_name, GATE_CHECK | CLASSIFICATION_CHECK)
-                    && (checks_passed || check.check_name == "Pair review")
-                {
-                    reconcile_pull_visual_qa(
-                        ctx,
-                        repo,
-                        pr_num,
-                        check.head_sha,
-                        VisualQaTrigger::Backfill,
-                    )
-                    .await;
-                }
-            }
-            _ => skipped_stale.push(pr_num),
-        }
+        let VerificationResult::Applied {
+            owed,
+            checks_passed,
+            ..
+        } = tracker.apply_check(repo, pr_num, check).await?
+        else {
+            skipped_stale.push(pr_num);
+            continue;
+        };
+        let visual_qa_due = check.is_completed
+            && check.normalized_state == "SUCCESS"
+            && !matches!(check.check_name, GATE_CHECK | CLASSIFICATION_CHECK)
+            && (checks_passed || check.check_name == "Pair review");
+        let woken = if visual_qa_due {
+            let pass = PullPass {
+                pr: pr_num,
+                head: check.head_sha,
+                trigger: VisualQaTrigger::Backfill,
+            };
+            settle_with_visual_qa(ctx, repo, pass, &owed).await
+        } else {
+            tracker.settle_all(name, &owed).await.woken
+        };
+        woken_total.extend(woken);
     }
     Ok(json!({
         "check_name": check.check_name, "state": check.normalized_state,
@@ -288,14 +288,17 @@ pub(super) async fn handle_pull_request_review(
         submitted_at: parse_rfc3339_opt(review.submitted_at.0.as_deref()),
     };
     let notify_changes = action == "submitted" && state == "changes_requested";
-    match ctx
-        .tracker()
+    let tracker = ctx.tracker();
+    match tracker
         .apply_review(repo, pr_number, observed, notify_changes)
         .await?
     {
-        VerificationResult::Applied { round, woken, .. } => Ok(json!({
-            "pr_number": pr_number, "action": action, "review_state": state, "round": round, "woken_lanes": woken
-        })),
+        VerificationResult::Applied { round, owed, .. } => {
+            let woken = tracker.settle_all(&repo.repo, &owed).await.woken;
+            Ok(json!({
+                "pr_number": pr_number, "action": action, "review_state": state, "round": round, "woken_lanes": woken
+            }))
+        }
         VerificationResult::Closed => skip("pr_not_open"),
         VerificationResult::Unknown | VerificationResult::StaleHead => skip("unknown_pr"),
     }

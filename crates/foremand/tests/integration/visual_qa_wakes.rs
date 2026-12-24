@@ -6,28 +6,29 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use foreman_contract::sha256::sha256_hex;
-use foreman_git::RepoSlug;
+use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_github::{GitHubError, Priority, RateLimitBucket, RateLimitReason};
 use foreman_protocol::{
     AuthorityAction, AuthorityRevokeParams, ERR_CONCURRENCY_LIMIT, ERR_SHUTTING_DOWN, LaneState,
-    PressureLevel, RpcError,
+    MergeableLocal, PressureLevel, RpcError,
 };
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
-use foreman_store::LaneRecord;
+use foreman_store::sidecar::{OwedFollowUp, PullFollowUp};
 use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
+use foreman_store::{LaneRecord, Store};
 use foreman_test_support::{AtomicClock, HANG_GUARD, MockUnixRpcServer, TestGitRepo, rpc_ok};
 use foremand::admin::{handle_authority_grant, handle_authority_revoke};
 use foremand::test_support::{
     MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
 };
 use foremand::{
-    DaemonCore, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon,
-    ForemandResult, HydratedRelations, InMemoryBrokerClient, MergePlanDecision, MergePlanEvaluator,
-    MergePlanRequest, SidecarEndpoints, TrackerDeltaClient,
+    DaemonCore, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder,
+    ForemandDaemon, ForemandResult, HydratedRelations, InMemoryBrokerClient, MergePlanDecision,
+    MergePlanEvaluator, MergePlanRequest, MirrorAuthProvider, SidecarEndpoints, TrackerDeltaClient,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Barrier, Semaphore, mpsc};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Metadata, Subscriber, span};
 use uuid::Uuid;
@@ -43,6 +44,11 @@ const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  requir
 const CLASSIFICATION: &str = "Visual QA classification";
 const DELEGATION: &str = "\"delegation\"";
 const ENABLE_AUTO_MERGE: &str = "enablePullRequestAutoMerge";
+const DIRECT_MERGE: &str = "mergePullRequest";
+const ARMING_READ: &str = "armingEvents:";
+const LIVE_PULL_READ: &str = "closingIssuesReferences";
+const GATED: &str = "[Pair review, Visual QA]";
+const UNGATED: &str = "[Pair review]";
 const GRANT_EXPIRES: i64 = NOW + 86_400;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
 
@@ -129,7 +135,14 @@ impl TrackerDeltaClient for ChangedFiles {
         _: &'a RepoSlug,
         _: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
-        Box::pin(async { Ok(HydratedRelations::complete(Vec::new())) })
+        Box::pin(async {
+            let held = self.1.lock().unwrap().held_catch_up.take();
+            if let Some([hydrated, resumed]) = held {
+                hydrated.open();
+                resumed.opened().await;
+            }
+            Ok(HydratedRelations::complete(Vec::new()))
+        })
     }
 
     fn fetch_pull_files<'a>(
@@ -138,10 +151,40 @@ impl TrackerDeltaClient for ChangedFiles {
         _: u64,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<String>>>> {
         Box::pin(async {
+            let together = self.1.lock().unwrap().rendezvous(FILE_LISTING);
+            if let Some(all_asked) = together {
+                all_asked.wait().await;
+            }
             match self.1.lock().unwrap().broken_answer(FILE_LISTING) {
                 Some(answer) => answer.map(|_| None),
                 None => Ok(Some(self.0.iter().map(ToString::to_string).collect())),
             }
+        })
+    }
+
+    fn fetch_pull_checks<'a>(
+        &'a self,
+        _: &'a RepoSlug,
+        _: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaCheckRun>>>> {
+        Box::pin(async { Ok(self.1.lock().unwrap().pull_checks.clone()) })
+    }
+}
+
+struct ScriptedMirrorAuth(Arc<Mutex<Script>>);
+
+impl MirrorAuthProvider for ScriptedMirrorAuth {
+    fn http_auth_for(
+        &self,
+        _: &RepoSlug,
+        _: &str,
+    ) -> BoxFuture<'_, ForemandResult<Option<GitHttpAuth>>> {
+        Box::pin(async {
+            let together = self.0.lock().unwrap().rendezvous(MIRROR_FETCH);
+            if let Some(all_asked) = together {
+                all_asked.wait().await;
+            }
+            Ok(None)
         })
     }
 }
@@ -175,6 +218,7 @@ impl MergePlanEvaluator for ApproveMergePlan {
 type Outage = Box<dyn Fn() -> GitHubError + Send>;
 
 const FILE_LISTING: &str = "pull request file listing";
+const MIRROR_FETCH: &str = "mirror fetch";
 
 /// Every read that names `target` gets `answer`, or an HTTP 503 without one.
 struct BrokenRead {
@@ -183,9 +227,48 @@ struct BrokenRead {
     served: bool,
 }
 
+#[derive(Clone)]
+struct Latch(Arc<Semaphore>);
+
+impl Latch {
+    fn closed() -> Self {
+        Self(Arc::new(Semaphore::new(0)))
+    }
+
+    fn open(&self) {
+        self.0.close();
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    async fn opened(&self) {
+        assert!(self.0.acquire().await.is_err());
+    }
+
+    fn wait(&self) -> Option<BoxFuture<'static, ()>> {
+        let latch = self.clone();
+        Some(Box::pin(async move { latch.opened().await }))
+    }
+}
+
+struct Rendezvous {
+    after: Option<&'static str>,
+    reads: Vec<&'static str>,
+    all_asked: Arc<Barrier>,
+}
+
 struct ClockStep {
     during: &'static str,
     to: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    Enable,
+    MergeOfCleanPull,
+    EnableThenOutage,
 }
 
 struct Script {
@@ -195,8 +278,13 @@ struct Script {
     qa_refuses: Option<RpcError>,
     gate_calls_until_qa_stops: Option<usize>,
     already_clean: bool,
+    arming_refusal: Option<Refusal>,
+    pull_checks: Option<Vec<DeltaCheckRun>>,
     github_outage: Option<Outage>,
     broken_read: Option<BrokenRead>,
+    rendezvous: Option<Rendezvous>,
+    held_catch_up: Option<[Latch; 2]>,
+    gate_answered: Option<Latch>,
     assessments: VecDeque<&'static str>,
     live: HashMap<String, Value>,
 }
@@ -210,8 +298,13 @@ impl Script {
             qa_refuses: None,
             gate_calls_until_qa_stops: None,
             already_clean: false,
+            arming_refusal: None,
+            pull_checks: None,
             github_outage: None,
             broken_read: None,
+            rendezvous: None,
+            held_catch_up: None,
+            gate_answered: None,
             assessments: VecDeque::new(),
             live,
         }
@@ -231,6 +324,44 @@ impl Script {
         }
         self.step_clock(op);
         Ok(())
+    }
+
+    fn rendezvous(&mut self, read: &str) -> Option<Arc<Barrier>> {
+        let rendezvous = self.rendezvous.as_mut()?;
+        if let Some(earlier) = rendezvous.after {
+            rendezvous.after = Some(earlier).filter(|earlier| !read.contains(earlier));
+            return None;
+        }
+        let mut reads = rendezvous.reads.iter();
+        let asked = reads.position(|target| read.contains(target))?;
+        rendezvous.reads.swap_remove(asked);
+        Some(rendezvous.all_asked.clone())
+    }
+
+    fn refusal_of(&mut self, mutation: &str) -> Option<GitHubError> {
+        let enables = mutation.contains(ENABLE_AUTO_MERGE);
+        let clean = self.already_clean || self.arming_refusal == Some(Refusal::MergeOfCleanPull);
+        let (kind, message) = if enables && clean {
+            ("UNPROCESSABLE", "Pull request is in clean status")
+        } else {
+            self.arming_refusal?;
+            ("FORBIDDEN", "Resource not accessible by integration")
+        };
+        if self.arming_refusal == Some(Refusal::EnableThenOutage) {
+            self.broken_read = Some(BrokenRead {
+                target: LIVE_PULL_READ,
+                answer: None,
+                served: false,
+            });
+        }
+        let path = if enables {
+            ENABLE_AUTO_MERGE
+        } else {
+            DIRECT_MERGE
+        };
+        let errors = json!([{"type": kind, "message": message, "path": [path]}]);
+        let errors = serde_json::from_value(errors).unwrap();
+        Some(GitHubError::GraphQl { errors })
     }
 
     fn broken_answer(&mut self, read: &str) -> Option<ForemandResult<Value>> {
@@ -314,6 +445,7 @@ fn with_changes<F: Future<Output = ()>>(
             changed_files.clone(),
             script.clone(),
         )))
+        .with_mirror_auth(Arc::new(ScriptedMirrorAuth(script.clone())))
         .with_tracker_write(github.clone())
         .with_merge_planner(Arc::new(planner.clone()));
     tracing::subscriber::with_default(ScheduledWakes(log), || {
@@ -394,6 +526,14 @@ fn add_file(live: &mut HashMap<String, Value>, directory: &str, name: &str, text
     live.insert(format!("/repos/{REPO}/git/blobs/{oid}"), blob);
 }
 
+fn read_text(call: &RecordedCall) -> Option<String> {
+    match call {
+        RecordedCall::RestGet(path) => Some(path.clone()),
+        RecordedCall::GraphqlQuery(query, vars) => Some(format!("{query} {vars}")),
+        _ => None,
+    }
+}
+
 fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &str) {
     let recipe = json!({"environment": "isolated", "launch": {"timeoutSeconds": 600}, "checks": [{
         "id": "header", "drive": {"argv": ["app-check"]},
@@ -417,21 +557,10 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
         if let RecordedCall::RestGet(path) = call {
             script.step_clock(path);
         }
-        let read = match call {
-            RecordedCall::RestGet(path) => path.clone(),
-            RecordedCall::GraphqlQuery(query, vars) => format!("{query} {vars}"),
-            RecordedCall::GraphqlMutation { query, .. }
-                if script.already_clean && query.contains(ENABLE_AUTO_MERGE) =>
-            {
-                let errors = serde_json::from_value(json!([{
-                    "type": "UNPROCESSABLE", "message": "Pull request is in clean status",
-                    "path": [ENABLE_AUTO_MERGE],
-                }]));
-                let errors = errors.unwrap();
-                return Some(Err(GitHubError::GraphQl { errors }.into()));
-            }
-            _ => return None,
-        };
+        if let RecordedCall::GraphqlMutation { query, .. } = call {
+            return script.refusal_of(query).map(|refusal| Err(refusal.into()));
+        }
+        let read = read_text(call)?;
         if let Some(answer) = script.broken_answer(&read) {
             return Some(answer);
         }
@@ -488,8 +617,11 @@ fn serve_qa(
             }
         }
         "qa.gate" => {
-            let mut script = script.lock().unwrap();
-            script.answer_gate_call(op)?;
+            let gate_after_review = {
+                let mut script = script.lock().unwrap();
+                script.answer_gate_call(op)?;
+                script.gate_after_review
+            };
             let withheld = {
                 let checks = &github.state().check_runs;
                 let mut newest_first = checks.iter().rev();
@@ -499,7 +631,7 @@ fn serve_qa(
                     text.contains(r#""classification":"unknown""#) && !text.contains(DELEGATION)
                 })
             };
-            let (conclusion, reason) = match script.gate_after_review {
+            let (conclusion, reason) = match gate_after_review {
                 Some(reason) => ("failure", reason),
                 None if withheld => ("action_required", "visual_classification_unknown"),
                 None => ("success", "delegated_acceptance_only"),
@@ -507,6 +639,9 @@ fn serve_qa(
             let head = params["head_sha"].as_str().unwrap();
             let gate = gate_check(9_000, head, conclusion, reason);
             github.state().check_runs.push(gate);
+            if let Some(answered) = &script.lock().unwrap().gate_answered {
+                answered.open();
+            }
             Ok(json!({"gate_check_run_id": 9_000}))
         }
         "qa.revoke_non_ui_gate" => {
@@ -591,6 +726,44 @@ impl Rig {
         .await;
     }
 
+    async fn deliver_approval(&self, event: &str, head: &str) {
+        let review = self.approve(head);
+        if event == "check_run" {
+            return self.deliver_review(review).await;
+        }
+        self.report_approval_to_sync(&review);
+        let suite = json!({"head_sha": head, "pull_requests": [{"number": PR}]});
+        self.deliver(event, json!({"action": "completed", "check_suite": suite}))
+            .await;
+    }
+
+    fn report_approval_to_sync(&self, review: &Value) {
+        self.script.lock().unwrap().pull_checks = Some(vec![DeltaCheckRun {
+            name: "Pair review".into(),
+            state: "SUCCESS".into(),
+            issuer: Some("pair".into()),
+            id: review["id"].as_u64(),
+        }]);
+    }
+
+    async fn require_checks(&self, required: &str) {
+        let store = &self.daemon.core().store;
+        let mut repo = store.get_repo(REPO).await.unwrap().unwrap();
+        repo.config_yaml = Some(CONFIG.replace(GATED, required));
+        store.upsert_repo(repo).await.unwrap();
+    }
+
+    async fn sync(&self) {
+        let syncer = self.daemon.delta_syncer().unwrap();
+        let ctx = self.daemon.sync_context().unwrap();
+        syncer.sync_repo(ctx, REPO).await.unwrap();
+    }
+
+    async fn lane_state(&self, attempt: &str) -> LaneState {
+        let store = &self.daemon.core().store;
+        store.get_lane(attempt).await.unwrap().unwrap().state
+    }
+
     async fn deliver(&self, event: &str, mut body: Value) {
         body["repository"] = json!({"full_name": REPO});
         let client = WhClient::new(self.daemon.webhook_addr().unwrap(), Some(SECRET));
@@ -598,16 +771,45 @@ impl Rig {
     }
 
     async fn deliver_pull(&self, action: &str, head: &str) {
+        self.deliver_changed_pull(action, head, json!({})).await;
+    }
+
+    async fn deliver_changed_pull(&self, action: &str, head: &str, changed: Value) {
         let state = if action == "closed" { "closed" } else { "open" };
-        let pull = json!({
+        let mut pull = json!({
             "number": PR, "state": state, "merged": false, "draft": false, "body": "Closes #7",
             "head": {"sha": head, "ref": "feat/7-ui"}, "base": {"sha": self.base, "ref": "main"},
         });
+        for (field, value) in changed.as_object().unwrap() {
+            pull[field] = value.clone();
+        }
         self.deliver(
             "pull_request",
             json!({"action": action, "pull_request": pull}),
         )
         .await;
+    }
+
+    fn answer_only_together(&self, after: Option<&'static str>, reads: &[&'static str]) {
+        self.script.lock().unwrap().rendezvous = Some(Rendezvous {
+            after,
+            reads: reads.to_vec(),
+            all_asked: Arc::new(Barrier::new(reads.len())),
+        });
+        let script = self.script.clone();
+        self.github.delay_answers(move |call| {
+            let all_asked = script.lock().unwrap().rendezvous(&read_text(call)?)?;
+            Some(Box::pin(async move {
+                all_asked.wait().await;
+            }))
+        });
+    }
+
+    async fn assert_answered_together(&self, case: &str, delivery: impl Future<Output = ()>) {
+        let delivered = tokio::time::timeout(HANG_GUARD, delivery).await;
+        delivered.unwrap_or_else(|_| panic!("{case}: one of them waited for the other"));
+        let left = self.script.lock().unwrap().rendezvous.take().unwrap().reads;
+        assert!(left.is_empty(), "{case}: never asked for {left:?}");
     }
 
     fn break_read(&self, target: &'static str, answer: Option<Value>) {
@@ -931,6 +1133,454 @@ fn a_retried_pass_arms_a_delegated_acceptance_pull_and_parks_its_lane() {
         rig.tick_after(15).await;
         assert_eq!(state().await, LaneState::ParkedArmed);
         assert!(store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_review_delivery_makes_its_independent_github_reads_at_once() {
+    const CONFIG_READ: &str = ":.github/foreman.yml";
+    let armed = Some(ARMING_READ);
+    for (event, required, after, reads) in [
+        ("check_run", GATED, None, ["?filter=all", CONFIG_READ]),
+        ("check_run", GATED, None, ["/compare/", FILE_LISTING]),
+        (
+            "check_run",
+            GATED,
+            None,
+            ["VisualQaHeadRepository", LIVE_PULL_READ],
+        ),
+        ("check_run", GATED, armed, [CONFIG_READ, "/compare/"]),
+        ("check_run", UNGATED, None, [ARMING_READ, "/compare/"]),
+        ("check_suite", UNGATED, None, [ARMING_READ, "/compare/"]),
+    ] {
+        with_rig("recipes/screen/checks.json", async |rig: Rig| {
+            let case = format!("{event}, required {required}: {reads:?} after {after:?}");
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            rig.require_checks(required).await;
+            rig.publish_head(&head, false);
+
+            rig.answer_only_together(after, &reads);
+            rig.assert_answered_together(&case, rig.deliver_approval(event, &head))
+                .await;
+            let gate = &rig.checks("Visual QA")[0];
+            assert_eq!(gate["conclusion"], "success", "{case}");
+            assert!(rig.is_armed().await, "{case}");
+            assert_eq!(rig.lane_state(&attempt).await, LaneState::ParkedArmed);
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+async fn execute(store: &Store, sql: String) {
+    let write = store.write_tx(move |tx| {
+        tx.execute(&sql, [])?;
+        Ok(())
+    });
+    write.await.unwrap();
+}
+
+async fn refuse_ledger(store: &Store, follow_ups_starting: &str) {
+    let refused = format!(
+        "CREATE TRIGGER IF NOT EXISTS refuse_ledger BEFORE UPDATE ON repo_watch_state
+         WHEN NEW.state_json LIKE '%\"follow_ups\":{follow_ups_starting}%'
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"
+    );
+    execute(store, refused).await;
+}
+
+async fn accept_ledger(store: &Store) {
+    execute(store, "DROP TRIGGER IF EXISTS refuse_ledger".into()).await;
+}
+
+fn is_arming_read(call: &RecordedCall) -> bool {
+    read_text(call).is_some_and(|read| read.contains(ARMING_READ))
+}
+
+#[test]
+fn a_required_visual_qa_gate_passes_before_the_pull_is_armed_once() {
+    for event in ["check_run", "check_suite"] {
+        with_rig("recipes/screen/checks.json", async |rig: Rig| {
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            rig.publish_head(&head, false);
+            rig.github.clear();
+            rig.deliver_approval(event, &head).await;
+
+            let calls = rig.github.calls();
+            let classified = calls.iter().position(writes_delegation).unwrap();
+            let arming = calls.iter().position(is_arming_read).unwrap();
+            assert!(classified < arming, "{event}: {calls:?}");
+            let attempts = calls.iter().filter(|call| is_arming_read(call)).count();
+            assert_eq!(attempts, 1, "{event}");
+            assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 1, "{event}");
+            assert_eq!(rig.lane_state(&attempt).await, LaneState::ParkedArmed);
+            rig.assert_owed_arms(0, event).await;
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn an_arm_that_a_catch_up_takes_is_neither_repeated_nor_lost() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Taken {
+        BeforeTheGate,
+        SeeingTheGate,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fails {
+        Nothing,
+        ArmingRead,
+        StoringTheArm,
+        RemovingTheArm,
+    }
+    use Fails::{ArmingRead, Nothing, RemovingTheArm, StoringTheArm};
+    use Refusal::{Enable, MergeOfCleanPull};
+    use Taken::{BeforeTheGate, SeeingTheGate};
+
+    for (taken, refusal, fails) in [
+        (SeeingTheGate, None, Nothing),
+        (SeeingTheGate, Some(Enable), Nothing),
+        (SeeingTheGate, Some(MergeOfCleanPull), Nothing),
+        (SeeingTheGate, Some(Enable), RemovingTheArm),
+        (SeeingTheGate, Some(MergeOfCleanPull), RemovingTheArm),
+        (BeforeTheGate, None, Nothing),
+        (BeforeTheGate, Some(Enable), Nothing),
+        (BeforeTheGate, None, ArmingRead),
+        (BeforeTheGate, None, StoringTheArm),
+    ] {
+        with_rig("recipes/screen/checks.json", async |rig: Rig| {
+            let case = format!("{taken:?}, {refusal:?}, fails: {fails:?}");
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            rig.publish_head(&head, false);
+            let [hydrated, resumed, arming, gate, synced] = [(); 5].map(|()| Latch::closed());
+            {
+                let mut script = rig.script.lock().unwrap();
+                script.arming_refusal = refusal;
+                script.held_catch_up = Some([hydrated.clone(), resumed.clone()]);
+                script.gate_answered = Some(gate.clone());
+            }
+            let caught_up = synced.clone();
+            let store = rig.daemon.core().store.clone();
+            rig.github.delay_answers(move |call| {
+                if fails == RemovingTheArm
+                    && !caught_up.is_open()
+                    && matches!(call, RecordedCall::GraphqlMutation { .. })
+                {
+                    let store = store.clone();
+                    return Some(Box::pin(async move {
+                        refuse_ledger(&store, "[]").await;
+                    }));
+                }
+                let read = read_text(call)?;
+                if read.contains(ARMING_READ) {
+                    arming.open();
+                } else if read.contains("VisualQaHeadRepository") {
+                    resumed.open();
+                    return match taken {
+                        BeforeTheGate => caught_up.wait(),
+                        SeeingTheGate => arming.wait(),
+                    };
+                } else if read.contains("/compare/") && arming.is_open() && taken == SeeingTheGate {
+                    return gate.wait();
+                }
+                None
+            });
+            rig.github.clear();
+            let catch_up = async {
+                rig.sync().await;
+                match fails {
+                    ArmingRead => rig.break_read(ARMING_READ, None),
+                    StoringTheArm => refuse_ledger(&rig.daemon.core().store, "[{").await,
+                    Nothing | RemovingTheArm => {}
+                }
+                synced.open();
+            };
+            let delivery = async {
+                hydrated.opened().await;
+                rig.deliver_approval("check_run", &head).await;
+            };
+            let both = async { tokio::join!(catch_up, delivery) };
+            let finished = tokio::time::timeout(HANG_GUARD, both).await;
+            finished.unwrap_or_else(|_| panic!("{case}: the catch-up never took the arm"));
+
+            let calls = rig.github.calls();
+            let attempts = calls.iter().filter(|call| is_arming_read(call)).count();
+            let expected = match (taken, fails) {
+                (SeeingTheGate, _) | (_, StoringTheArm) => 1,
+                (BeforeTheGate, _) => 2,
+            };
+            assert_eq!(attempts, expected, "{case}");
+            let recovered = usize::from(matches!(fails, ArmingRead | StoringTheArm));
+            let owed = usize::from(matches!(fails, ArmingRead | RemovingTheArm));
+            rig.assert_mutations(1 - recovered, refusal, &case);
+            rig.assert_owed_arms(owed, &case).await;
+
+            rig.script.lock().unwrap().broken_read = None;
+            accept_ledger(&rig.daemon.core().store).await;
+            rig.report_approval_to_sync(&rig.checks("Pair review")[0]);
+            rig.github.clear();
+            rig.sync().await;
+            rig.assert_mutations(recovered, None, &case);
+            rig.assert_owed_arms(0, &case).await;
+            let state = match refusal {
+                None => LaneState::ParkedArmed,
+                Some(_) => LaneState::Running,
+            };
+            assert_eq!(rig.lane_state(&attempt).await, state, "{case}");
+            assert_eq!(rig.is_armed().await, refusal.is_none(), "{case}");
+
+            rig.github.clear();
+            rig.deliver_approval("check_run", &head).await;
+            let later_arm = usize::from(refusal.is_some());
+            rig.assert_mutations(later_arm, refusal, &case);
+            rig.assert_owed_arms(0, &case).await;
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn an_arm_refused_beside_a_pass_is_not_repeated_after_it() {
+    with_rig("recipes/screen/checks.json", async |rig: Rig| {
+        let head = rig.heads[0].clone();
+        let attempt = delegate_acceptance(&rig).await;
+        rig.require_checks(UNGATED).await;
+        rig.publish_head(&head, true);
+        rig.script.lock().unwrap().arming_refusal = Some(Refusal::Enable);
+        let [passing, refused] = [(); 2].map(|()| Latch::closed());
+        let started = passing.clone();
+        rig.github.delay_answers(move |call| {
+            if matches!(call, RecordedCall::GraphqlMutation { .. }) {
+                refused.open();
+            } else if read_text(call)?.contains("VisualQaHeadRepository") {
+                started.open();
+                return refused.wait();
+            }
+            None
+        });
+        rig.github.clear();
+        let pushed = json!({
+            "body": format!("Closes #{}", acceptance_subject(AuthorityAction::AcceptanceChange)),
+            "updated_at": foreman_store::format_rfc3339_utc(NOW + 60),
+        });
+        let push = rig.deliver_changed_pull("synchronize", &head, pushed);
+        let review = async {
+            passing.opened().await;
+            rig.deliver_approval("check_run", &head).await;
+        };
+        let both = async { tokio::join!(push, review) };
+        let finished = tokio::time::timeout(HANG_GUARD, both).await;
+        finished.expect("the review never tried to arm beside the pass");
+
+        rig.assert_mutations(1, Some(Refusal::Enable), "beside a pass");
+        rig.assert_owed_arms(0, "beside a pass").await;
+        assert_eq!(
+            rig.gate_conclusion_and_delegation(),
+            (json!("success"), true)
+        );
+        assert_eq!(rig.lane_state(&attempt).await, LaneState::Running);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_pass_takes_over_the_arm_that_a_later_review_left_owed() {
+    with_rig("recipes/screen/checks.json", async |rig: Rig| {
+        let head = rig.heads[0].clone();
+        let attempt = delegate_acceptance(&rig).await;
+        rig.publish_head(&head, false);
+        let review = json!({"id": 701, "state": "changes_requested", "submitted_at": NOW});
+        let store = &rig.daemon.core().store;
+        let mut pull = store.get_pull(REPO, PR).await.unwrap().unwrap();
+        pull.reviews_json = json!([review]).to_string();
+        store.upsert_pull(pull).await.unwrap();
+        rig.script.lock().unwrap().arming_refusal = Some(Refusal::Enable);
+        rig.break_read(ARMING_READ, None);
+        let [passing, dismissed] = [(); 2].map(|()| Latch::closed());
+        let (started, resumed) = (passing.clone(), dismissed.clone());
+        rig.github.delay_answers(move |call| {
+            if !read_text(call)?.contains("VisualQaHeadRepository") {
+                return None;
+            }
+            started.open();
+            resumed.wait()
+        });
+        rig.github.clear();
+        let later_review = async {
+            passing.opened().await;
+            let body =
+                json!({"action": "dismissed", "review": review, "pull_request": {"number": PR}});
+            rig.deliver("pull_request_review", body).await;
+            rig.assert_mutations(0, None, "dismissal");
+            rig.assert_owed_arms(1, "dismissal").await;
+            rig.repair_read("dismissal");
+            dismissed.open();
+        };
+        let both = async { tokio::join!(rig.deliver_approval("check_run", &head), later_review) };
+        let finished = tokio::time::timeout(HANG_GUARD, both).await;
+        finished.expect("the review was never dismissed during the pass");
+
+        rig.assert_mutations(1, Some(Refusal::Enable), "taken over");
+        rig.assert_owed_arms(0, "taken over").await;
+        rig.github.clear();
+        rig.sync().await;
+        rig.assert_mutations(0, None, "recovery");
+        assert_eq!(rig.lane_state(&attempt).await, LaneState::Running);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_refused_arm_is_final_and_an_undecided_one_stays_owed() {
+    for (event, required, refusal) in [
+        ("check_run", GATED, Some(Refusal::Enable)),
+        ("check_run", GATED, Some(Refusal::MergeOfCleanPull)),
+        ("check_run", GATED, Some(Refusal::EnableThenOutage)),
+        ("check_run", GATED, None),
+        ("check_run", UNGATED, Some(Refusal::Enable)),
+        ("check_run", UNGATED, Some(Refusal::MergeOfCleanPull)),
+        ("check_run", UNGATED, None),
+        ("check_suite", GATED, Some(Refusal::Enable)),
+        ("check_suite", UNGATED, Some(Refusal::Enable)),
+    ] {
+        with_rig("recipes/screen/checks.json", async |rig: Rig| {
+            let case = format!("{event}, required {required}, {refusal:?}");
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            rig.require_checks(required).await;
+            rig.publish_head(&head, false);
+            rig.script.lock().unwrap().arming_refusal = refusal;
+            if refusal.is_none() {
+                rig.break_read(ARMING_READ, None);
+            }
+            rig.github.clear();
+            rig.deliver_approval(event, &head).await;
+
+            let calls = rig.github.calls();
+            let attempts = calls.iter().filter(|call| is_arming_read(call)).count();
+            assert_eq!(attempts, 1, "{case}");
+            let refused = usize::from(refusal.is_some());
+            rig.assert_mutations(refused, refusal, &case);
+            assert_eq!(rig.lane_state(&attempt).await, LaneState::Running, "{case}");
+            rig.assert_owed_arms(1 - refused, &case).await;
+
+            rig.script.lock().unwrap().broken_read = None;
+            rig.github.clear();
+            rig.sync().await;
+            rig.assert_mutations(1 - refused, None, &case);
+            assert_eq!(rig.is_armed().await, refusal.is_none(), "{case}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn an_edited_reference_withdraws_and_restores_a_delegated_pass() {
+    with_rig("recipes/screen/checks.json", async |rig: Rig| {
+        let head = rig.heads[0].clone();
+        delegate_acceptance(&rig).await;
+        let edited_at = foreman_store::format_rfc3339_utc(NOW + 60);
+        let refs = |issue: u64| json!({"body": format!("Refs #{issue}"), "updated_at": edited_at});
+        let subject = acceptance_subject(AuthorityAction::AcceptanceChange);
+        rig.github.update_pull(REPO, PR, |pull| {
+            pull["body"] = refs(subject)["body"].clone();
+            pull["closingIssuesReferences"]["nodes"] = json!([]);
+        });
+        rig.publish_head(&head, false);
+        rig.deliver_changed_pull("opened", &head, refs(subject))
+            .await;
+        let stored = rig.daemon.core().store.get_pull(REPO, PR).await;
+        assert!(stored.unwrap().unwrap().closing_issues.is_empty());
+        rig.deliver_approval("check_run", &head).await;
+        let passed = (json!("success"), true);
+        assert_eq!(rig.gate_conclusion_and_delegation(), passed);
+
+        let withdrawn = (json!("action_required"), false);
+        for (issue, expected) in [(999, withdrawn), (subject, passed)] {
+            let edited = refs(issue);
+            rig.github.update_pull(REPO, PR, |pull| {
+                pull["body"] = edited["body"].clone();
+            });
+            rig.deliver_changed_pull("edited", &head, edited).await;
+            assert_eq!(rig.gate_conclusion_and_delegation(), expected, "#{issue}");
+        }
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn pull_events_start_visual_qa_only_when_its_inputs_changed() {
+    with_rig("ui/header.ts", async |rig: Rig| {
+        let [head, next_head] = rig.heads.clone();
+        rig.publish_head(&head, false);
+        let store = &rig.daemon.core().store;
+        let mut stored_by_command = make_pull(REPO, PR, &head, &rig.base);
+        stored_by_command.closing_issues = vec![7];
+        stored_by_command.updated_at = 0;
+        store.upsert_pull(stored_by_command).await.unwrap();
+
+        let same = json!({});
+        let other_issue = json!({"body": "Closes #8"});
+        let other_base = json!({"body": "Closes #8", "base": {"sha": next_head, "ref": "main"}});
+        let retargeted = json!({"body": "Closes #8", "base": {"sha": rig.base, "ref": "release"}});
+        let unlinked = json!({"body": "Refs #8", "base": {"sha": rig.base, "ref": "release"}});
+        for (case, action, head, changed, starts) in [
+            ("first event", "labeled", &head, &same, true),
+            ("reordered", "opened", &head, &same, false),
+            ("metadata", "labeled", &head, &same, false),
+            ("closing issue", "edited", &head, &other_issue, true),
+            ("metadata again", "unlabeled", &head, &other_issue, false),
+            ("base commit", "edited", &head, &other_base, true),
+            ("base branch", "edited", &head, &retargeted, true),
+            ("unlinked", "edited", &head, &unlinked, true),
+            ("possible reference", "edited", &head, &unlinked, true),
+            ("unlinked metadata", "labeled", &head, &unlinked, false),
+            ("push", "synchronize", &next_head, &retargeted, true),
+            (
+                "repeated push",
+                "synchronize",
+                &next_head,
+                &retargeted,
+                true,
+            ),
+        ] {
+            let mut pull = store.get_pull(REPO, PR).await.unwrap().unwrap();
+            pull.mergeable_local = MergeableLocal::Unknown;
+            store.upsert_pull(pull).await.unwrap();
+            store.delete_pr_files(REPO, PR).await.unwrap();
+            rig.github.clear();
+            rig.deliver_changed_pull(action, head, changed.clone())
+                .await;
+
+            let listed = store.list_pr_files_for_repo(REPO).await.unwrap();
+            assert_eq!(listed.contains_key(&PR), starts, "{case}: file listing");
+            let revision = format!("/repos/{REPO}/pulls/{PR}");
+            let calls = rig.github.calls();
+            let reconciled = calls
+                .iter()
+                .any(|call| matches!(call, RecordedCall::RestGet(path) if *path == revision));
+            assert_eq!(reconciled, starts, "{case}: {calls:?}");
+        }
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_new_pull_is_checked_for_conflicts_while_visual_qa_runs() {
+    with_rig("ui/header.ts", async |rig: Rig| {
+        let head = rig.heads[0].clone();
+        rig.publish_head(&head, false);
+        rig.answer_only_together(None, &["/pulls/7", MIRROR_FETCH]);
+        rig.assert_answered_together("opened", rig.deliver_pull("opened", &head))
+            .await;
+        assert_eq!(rig.checks(CLASSIFICATION).len(), 1);
+        let pull = rig.daemon.core().store.get_pull(REPO, PR).await;
+        let mergeable = pull.unwrap().unwrap().mergeable_local;
+        assert_eq!(mergeable, MergeableLocal::Clean);
         rig.daemon.shutdown().await.unwrap();
     });
 }
@@ -1456,6 +2106,23 @@ impl Rig {
         calls.iter().filter(named).count()
     }
 
+    fn assert_mutations(&self, attempts: usize, refusal: Option<Refusal>, case: &str) {
+        let merges = match refusal {
+            Some(Refusal::MergeOfCleanPull) => attempts,
+            _ => 0,
+        };
+        assert_eq!(self.mutations(ENABLE_AUTO_MERGE), attempts, "{case}");
+        assert_eq!(self.mutations(DIRECT_MERGE), merges, "{case}");
+    }
+
+    async fn assert_owed_arms(&self, count: usize, case: &str) {
+        let store = &self.daemon.core().store;
+        let owed = store.owed_follow_ups(REPO).await.unwrap();
+        assert_eq!(owed.len(), count, "{case}: {owed:?}");
+        let arms = |owed: &OwedFollowUp| matches!(owed.action, PullFollowUp::Arm { .. });
+        assert!(owed.iter().all(arms), "{case}: {owed:?}");
+    }
+
     fn end_grant_after_answers_to(
         &self,
         lost: Lost,
@@ -1804,7 +2471,7 @@ fn a_delegated_pass_arms_or_merges_only_while_its_authority_lasts() {
                 let enables = usize::from(kept || step == RefusedAsClean);
                 let merges = usize::from(kept && step == RefusedAsClean);
                 assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), enables, "{case}");
-                assert_eq!(rig.mutations("mergePullRequest"), merges, "{case}");
+                assert_eq!(rig.mutations(DIRECT_MERGE), merges, "{case}");
                 let armed = kept && step != RefusedAsClean;
                 assert_eq!(rig.is_armed().await, armed, "{case}");
                 let store = &rig.daemon.core().store;

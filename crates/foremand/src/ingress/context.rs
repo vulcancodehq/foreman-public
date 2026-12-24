@@ -17,7 +17,7 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::lifecycle::LaneLifecycle;
 use crate::sidecar::SidecarEndpoints;
 
-use super::engine::{ConflictOutcome, TrackerStateEngine};
+use super::engine::{ConflictOutcome, DecidedArms, TrackerStateEngine, UnrecordedArms};
 use super::merge_plan::{MergePlanEvaluator, UnixSidecarMergePlanner};
 use super::pr_check::PrCheckJobs;
 use super::visual_qa::{
@@ -126,6 +126,8 @@ pub struct SyncContext {
     pub(super) merge_planner: Arc<dyn MergePlanEvaluator>,
     pub(super) base_refs: Arc<PullBaseRefs>,
     pub(super) pending_merges: Mutex<HashMap<String, MergeCommits>>,
+    pub(super) decided_arms: DecidedArms,
+    pub(super) unrecorded_arms: UnrecordedArms,
     pub(super) visual_qa_locks: WeakLockMap<JobKey>,
     pub(super) qa_gate_pool: OnceCell<UnixRpcPool>,
     pub(super) diagnostic: Arc<super::diagnostic::DiagnosticSidecar>,
@@ -181,6 +183,8 @@ impl SyncContext {
             merge_planner,
             base_refs,
             pending_merges: Mutex::default(),
+            decided_arms: DecidedArms::default(),
+            unrecorded_arms: UnrecordedArms::default(),
             visual_qa_locks: WeakLockMap::new(256),
             qa_gate_pool: OnceCell::new(),
             diagnostic,

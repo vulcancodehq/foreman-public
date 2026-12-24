@@ -93,6 +93,11 @@ pub struct OwedFollowUp {
 }
 
 impl OwedFollowUp {
+    /// Higher than the ID of everything the repository owed before.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Whether both are the same obligation, however many lanes each has settled. The same work
     /// owed again later is another obligation.
     pub fn is_same(&self, other: &Self) -> bool {

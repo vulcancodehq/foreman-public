@@ -3,6 +3,7 @@ mod default_branch;
 mod dispatch;
 mod evidence;
 mod scenario;
+mod settlement;
 mod steps;
 mod tree;
 
@@ -19,7 +20,7 @@ use foreman_protocol::{
     MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
 };
 use foreman_runtime::BoxFuture;
-use foreman_store::{RepoRecord, u64_to_sql};
+use foreman_store::{PullRecord, RepoRecord, u64_to_sql};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -37,7 +38,10 @@ pub(super) use self::default_branch::{
 use self::dispatch::{Assessment, Availability, Target, cancel_superseded};
 pub(super) use self::dispatch::{AssessmentJobs, JobKey};
 use self::evidence::{Evidence, EvidenceKey};
+use self::settlement::Settlement;
+pub(super) use self::settlement::settle_with_visual_qa;
 use self::tree::file_text;
+use super::engine::AllowedArm;
 use super::sync::RefreshedPullFiles;
 use super::{MergePlanRequest, SyncContext};
 
@@ -49,6 +53,12 @@ pub(super) enum VisualQaTrigger {
     PullUpdated(Option<RefreshedPullFiles>),
     Backfill,
     RetryAttempt,
+}
+
+pub(super) struct PullPass<'a> {
+    pub pr: u64,
+    pub head: &'a str,
+    pub trigger: VisualQaTrigger,
 }
 
 enum Pass {
@@ -88,27 +98,39 @@ impl PullRevision<'_> {
 pub(super) async fn reconcile_pull_visual_qa(
     ctx: &SyncContext,
     repo: &RepoRecord,
-    pr: u64,
-    head: &str,
-    trigger: VisualQaTrigger,
+    pass: PullPass<'_>,
 ) {
+    let (tracker, name, pr) = (ctx.tracker(), &repo.repo, pass.pr);
+    let since = tracker.next_decided_arm(name, pr);
+    if let Some(head) = run_pull_pass(ctx, repo, pass, None).await {
+        let arm = AllowedArm { pr, head, since };
+        tracker.arm_allowed_head(name, arm).await;
+    }
+}
+
+/// Runs a pass, schedules what it still owes, and returns the head that it newly allows to be armed.
+async fn run_pull_pass(
+    ctx: &SyncContext,
+    repo: &RepoRecord,
+    pass: PullPass<'_>,
+    settlement: Option<&Settlement<'_>>,
+) -> Option<String> {
     if repo.config_yaml.is_none() || ctx.core.tracker_write().is_none() {
-        return;
+        return None;
     }
     let repo = &repo.repo;
+    let pr = pass.pr;
     let key = WakeKey::VisualQaPass {
         repo: repo.clone(),
         pr,
     };
-    match Box::pin(reconcile(ctx, repo, pr, head, trigger)).await {
+    match Box::pin(reconcile(ctx, repo, pass, settlement)).await {
         Ok(pass) => {
             ctx.core.wakes.recovered(&key);
             match pass {
                 Pass::Settled => {}
                 Pass::Deferred(at) => keep_deadline(ctx, &attempt_key(repo, pr), at),
-                Pass::Arm { head } => {
-                    ctx.tracker().maybe_auto_arm_and_park(repo, pr, &head).await;
-                }
+                Pass::Arm { head } => return Some(head),
             }
         }
         Err(error) => {
@@ -117,6 +139,7 @@ pub(super) async fn reconcile_pull_visual_qa(
             ctx.core.wakes.raise_after_failure(&key, now, &error);
         }
     }
+    None
 }
 
 pub(super) async fn wake_pull_visual_qa(
@@ -130,15 +153,20 @@ pub(super) async fn wake_pull_visual_qa(
         return Ok(run);
     };
     let retry = trigger.is_retry();
-    match Box::pin(reconcile(&ctx, &repo, pr, &pull.head_sha, trigger)).await? {
+    let since = ctx.tracker().next_decided_arm(&repo, pr);
+    let pass = PullPass {
+        pr,
+        head: &pull.head_sha,
+        trigger,
+    };
+    match Box::pin(reconcile(&ctx, &repo, pass, None)).await? {
         Pass::Settled => {}
         Pass::Deferred(at) if retry => run.next = Some(at),
         Pass::Deferred(at) => keep_deadline(&ctx, &attempt_key(&repo, pr), at),
         Pass::Arm { head } => {
             let arm: BoxFuture<'static, ()> = Box::pin(async move {
-                ctx.tracker()
-                    .maybe_auto_arm_and_park(&repo, pr, &head)
-                    .await;
+                let arm = AllowedArm { pr, head, since };
+                ctx.tracker().arm_allowed_head(&repo, arm).await;
             });
             run.follow_up = Some(arm);
         }
@@ -194,12 +222,23 @@ struct AppPins {
     reviewer_app_id: Option<u64>,
 }
 
-async fn reconcile(
+pub(super) async fn open_pull(
     ctx: &SyncContext,
     repo: &str,
     pr: u64,
     head: &str,
-    trigger: VisualQaTrigger,
+) -> ForemandResult<Option<PullRecord>> {
+    let pull = ctx.core.store.get_pull(repo, pr).await?;
+    Ok(pull.filter(|pull| {
+        pull.state.eq_ignore_ascii_case("open") && pull.head_sha.eq_ignore_ascii_case(head)
+    }))
+}
+
+async fn reconcile(
+    ctx: &SyncContext,
+    repo: &str,
+    PullPass { pr, head, trigger }: PullPass<'_>,
+    settlement: Option<&Settlement<'_>>,
 ) -> ForemandResult<Pass> {
     let Some(head) = validate_commit_sha(head).filter(|sha| !is_zero_sha(sha)) else {
         return Ok(Pass::Settled);
@@ -219,9 +258,7 @@ async fn reconcile(
     }) else {
         return Ok(Pass::Settled);
     };
-    let Some(pull) = store.get_pull(repo, pr).await?.filter(|pull| {
-        pull.state.eq_ignore_ascii_case("open") && pull.head_sha.eq_ignore_ascii_case(&head)
-    }) else {
+    let Some(pull) = open_pull(ctx, repo, pr, &head).await? else {
         return Ok(Pass::Settled);
     };
     let github = GitHubGateway::for_repo(&ctx.core, repo)?;
@@ -248,17 +285,20 @@ async fn reconcile(
     {
         return Ok(Pass::Settled);
     }
-    let (pool, pins) = qa_peer(ctx).await?;
-    let runs = github.all_commit_check_runs(&head).await?;
+    let default_config = async {
+        if !default_target {
+            return Ok(None);
+        }
+        let text = file_text(&github, revision.base, ".github/foreman.yml").await?;
+        Ok(text.and_then(|text| parse_config(&text).ok()))
+    };
+    let ((pool, pins), runs, default_config) = tokio::try_join!(
+        qa_peer(ctx),
+        github.all_commit_check_runs(&head),
+        default_config,
+    )?;
     let (previous_pass, revocable_pass) =
         automatic_gate_passes(&runs, revision, pins.qa_app_id, default_target);
-    let default_config = if default_target {
-        file_text(&github, revision.base, ".github/foreman.yml")
-            .await?
-            .and_then(|text| parse_config(&text).ok())
-    } else {
-        None
-    };
     reconcile_gate(
         ctx,
         &github,
@@ -270,7 +310,7 @@ async fn reconcile(
             previous_pass,
             revocable_pass,
             config: default_config,
-            issues: pull.closing_issues,
+            settlement,
         },
         trigger,
     )
@@ -312,7 +352,7 @@ struct GateInputs<'a> {
     previous_pass: bool,
     revocable_pass: bool,
     config: Option<ForemanConfig>,
-    issues: Vec<u64>,
+    settlement: Option<&'a Settlement<'a>>,
 }
 
 async fn reconcile_gate(
@@ -573,15 +613,17 @@ pub(super) async fn arming_authority(
         base: &request.base_sha,
         base_ref: &request.base_ref_name,
     };
-    let Some(policy) = github
-        .file_at_ref(revision.base, ".github/foreman.yml")
-        .await?
+    let (config, comparison) = tokio::join!(
+        github.file_at_ref(revision.base, ".github/foreman.yml"),
+        github.compare(revision.base, revision.head),
+    );
+    let Some(policy) = config?
         .and_then(|text| parse_config(&text).ok())
         .and_then(|cfg| cfg.visual_qa)
     else {
         return Ok(ArmingAuthority::NotNeeded);
     };
-    let comparison = github.compare(revision.base, revision.head).await?;
+    let comparison = comparison?;
     let (Some(files), Some(paths)) = (comparison.changed_files()?, comparison.complete_files())
     else {
         return Ok(ArmingAuthority::NotNeeded);
@@ -592,8 +634,8 @@ pub(super) async fn arming_authority(
     {
         return Ok(ArmingAuthority::NotNeeded);
     }
-    let (_, pins) = qa_peer(ctx).await?;
-    let runs = github.all_commit_check_runs(revision.head).await?;
+    let ((_, pins), runs) =
+        tokio::try_join!(qa_peer(ctx), github.all_commit_check_runs(revision.head))?;
     let digest = canonical_json_digest(&serde_json::to_value(&policy)?);
     let delegated = current_attestation(&runs, pins.foreman_app_id, revision, &digest)
         .is_some_and(|att| att["classification"] == "unknown" && is_delegated(&att));
@@ -693,7 +735,11 @@ async fn reconcile_owed(
     let evidence = if superseded || (classified && !assesses) {
         None
     } else {
-        Some(owed_evidence(ctx, github, revision, &owed, &inputs.issues).await?)
+        let evidence = owed_evidence(ctx, github, revision, &owed, inputs.settlement).await?;
+        let Some(evidence) = evidence else {
+            return Ok(Pass::Settled);
+        };
+        Some(evidence)
     };
     revoke_gate(inputs.pool, repo, revision, inputs.revocable_pass).await?;
     if gate_waits {
@@ -756,13 +802,14 @@ fn evidence_payload(
     Ok(payload)
 }
 
+/// Loads what an assessment needs, or returns `None` if the pull request moved on.
 async fn owed_evidence(
     ctx: &SyncContext,
     github: &GitHubGateway<'_>,
     revision: PullRevision<'_>,
     owed: &Owed<'_>,
-    issues: &[u64],
-) -> ForemandResult<Arc<Evidence>> {
+    settlement: Option<&Settlement<'_>>,
+) -> ForemandResult<Option<Arc<Evidence>>> {
     if owed.classification.reasons != ["ui_paths_touched"] {
         if !owed
             .classification
@@ -775,18 +822,24 @@ async fn owed_evidence(
                 &format!("{:?}", owed.classification.reasons),
             );
         }
-        return Ok(Arc::default());
+        return Ok(Some(Arc::default()));
     }
     if !same_head_repository(github, revision.pr).await? {
         warn_unclassified(github.repo(), revision.pr, "unverified head repository");
-        return Ok(Arc::default());
+        return Ok(Some(Arc::default()));
     }
+    if let Some(settlement) = settlement {
+        settlement.settle().await;
+    }
+    let Some(pull) = open_pull(ctx, github.repo(), revision.pr, revision.head).await? else {
+        return Ok(None);
+    };
     let key = EvidenceKey {
         repo: github.repo().to_owned(),
         base: revision.base.to_owned(),
         policy_digest: owed.classification.digest.to_owned(),
         recipes: owed.recipes.clone(),
-        issues: issues.iter().copied().collect(),
+        issues: pull.closing_issues.into_iter().collect(),
     };
     let evidence = ctx
         .visual_qa_jobs
@@ -796,9 +849,9 @@ async fn owed_evidence(
     match evidence {
         Err(ForemandError::Plan(defect)) => {
             warn_unclassified(github.repo(), revision.pr, &defect);
-            Ok(Arc::default())
+            Ok(Some(Arc::default()))
         }
-        read => read,
+        read => read.map(Some),
     }
 }
 
@@ -934,25 +987,26 @@ async fn confirmed_files(
     trigger: VisualQaTrigger,
 ) -> ForemandResult<Option<Vec<ChangedFile>>> {
     let PullRevision { pr, head, base, .. } = revision;
-    let Some(pinned) = github.compare(base, head).await?.changed_files()? else {
+    let listing = async {
+        match (trigger, &ctx.delta_syncer) {
+            (VisualQaTrigger::PullUpdated(Some(files)), _)
+                if files.base_sha.eq_ignore_ascii_case(base) =>
+            {
+                Ok(Some(files))
+            }
+            (_, Some(syncer)) => {
+                syncer
+                    .refresh_pull_files(&ctx.core, github.repo(), pr, head)
+                    .await
+            }
+            (_, None) => Ok(None),
+        }
+    };
+    let (comparison, files) = tokio::join!(github.compare(base, head), listing);
+    let Some(pinned) = comparison?.changed_files()? else {
         return Ok(None);
     };
-    let files = match trigger {
-        VisualQaTrigger::PullUpdated(Some(files)) if files.base_sha.eq_ignore_ascii_case(base) => {
-            Some(files)
-        }
-        VisualQaTrigger::PullUpdated(_)
-        | VisualQaTrigger::Backfill
-        | VisualQaTrigger::RetryAttempt => {
-            let Some(syncer) = &ctx.delta_syncer else {
-                return Ok(None);
-            };
-            syncer
-                .refresh_pull_files(&ctx.core, github.repo(), pr, head)
-                .await?
-        }
-    };
-    let Some(mut files) = files.filter(|files| files.base_sha.eq_ignore_ascii_case(base)) else {
+    let Some(mut files) = files?.filter(|files| files.base_sha.eq_ignore_ascii_case(base)) else {
         return Ok(None);
     };
     files.files.sort_unstable();

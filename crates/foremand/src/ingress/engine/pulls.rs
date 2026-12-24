@@ -42,6 +42,35 @@ impl PullUpdate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ingress) enum VisualQaInputs {
+    Unchanged,
+    /// The compared fields did not change, but no closing issue names the subject either. An edit
+    /// can still have changed the `Refs` lines that do.
+    Unlinked,
+    /// Also when ingress has not seen the pull request before, even if a command stored it.
+    Changed,
+}
+
+impl VisualQaInputs {
+    fn compare(previous: Option<&PullRecord>, update: &PullUpdate) -> Self {
+        let unchanged = |old: &PullRecord| {
+            old.head_sha.eq_ignore_ascii_case(&update.head_sha)
+                && old.base_sha.eq_ignore_ascii_case(&update.base_sha)
+                && old.closing_issues == update.closing_issues
+        };
+        if !update.state.eq_ignore_ascii_case("open") {
+            Self::Unchanged
+        } else if !previous.is_some_and(unchanged) {
+            Self::Changed
+        } else if update.closing_issues.is_empty() {
+            Self::Unlinked
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
 pub(in crate::ingress) struct PullTransition {
     pub head_sha: String,
     pub head_observation: HeadObservation,
@@ -49,7 +78,14 @@ pub(in crate::ingress) struct PullTransition {
     pub base_ref: Option<String>,
     pub base_sha_changed: bool,
     pub needs_conflict_check: bool,
+    pub visual_qa_inputs: VisualQaInputs,
     pub newly_merged_or_closed: bool,
+}
+
+impl PullTransition {
+    pub(in crate::ingress) fn targets(&self, branch: &str) -> bool {
+        self.base_ref.as_deref().is_none_or(|name| name == branch)
+    }
 }
 
 impl TrackerStateEngine<'_> {
@@ -101,7 +137,11 @@ impl TrackerStateEngine<'_> {
     fn remember_head(&self, repo: &str, pr: u64, head_time: Option<i64>) {
         match head_time {
             Some(at) => self.ctx.core.record_head_observed(repo, pr, at),
-            None => self.ctx.core.forget_head_observed(repo, pr),
+            None => {
+                self.ctx.core.forget_head_observed(repo, pr);
+                self.ctx.decided_arms.forget(repo, pr);
+                self.ctx.unrecorded_arms.forget(repo, pr);
+            }
         }
     }
 
@@ -149,10 +189,9 @@ impl TrackerStateEngine<'_> {
             Err(reason) => return Ok(Err(reason)),
         };
         let open = update.state.eq_ignore_ascii_case("open");
-        let prior_base = self
-            .known_base_ref(repo, pr_number)
-            .await?
-            .or(update.previous_base_ref.clone());
+        let known_base = self.known_base_ref(repo, pr_number).await?;
+        let first_observed = known_base.is_none();
+        let prior_base = known_base.or(update.previous_base_ref.clone());
         let retargeted = prior_base
             .as_ref()
             .zip(update.base_ref.as_ref())
@@ -177,6 +216,7 @@ impl TrackerStateEngine<'_> {
             && (head_moved
                 || base_changed
                 || previous_open.is_none_or(|old| old.mergeable_local == MergeableLocal::Unknown));
+        let same_target = previous_open.filter(|_| !first_observed && !retargeted);
         let transition = PullTransition {
             head_sha: update.head_sha.clone(),
             head_observation: update.head_observation,
@@ -184,6 +224,7 @@ impl TrackerStateEngine<'_> {
             base_ref: base_ref.clone().or(prior_base),
             base_sha_changed,
             needs_conflict_check,
+            visual_qa_inputs: VisualQaInputs::compare(same_target, &update),
             newly_merged_or_closed,
         };
 
@@ -340,7 +381,7 @@ impl TrackerStateEngine<'_> {
         };
         let owed = core.commit_pull(checked, effects).await?;
         drop(guard);
-        self.settle_all(name, owed).await;
+        self.settle_all(name, &owed).await;
         Ok(if became_conflicting {
             ConflictOutcome::BecameConflicting
         } else {

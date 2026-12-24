@@ -4,7 +4,7 @@ use foreman_contract::config::parse_config;
 use foreman_contract::gates::{GateState, GateStatus, VerificationGate, all_gates_passed};
 use foreman_contract::pr_attention::{check_gate_state, required_verification_gates};
 use foreman_protocol::{LaneResumeReason, MergeableLocal, WatchEvent};
-use foreman_store::sidecar::PullFollowUp;
+use foreman_store::sidecar::{OwedFollowUp, PullFollowUp};
 use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
@@ -57,7 +57,8 @@ pub(in crate::ingress) enum VerificationResult {
     StaleHead,
     Applied {
         round: u32,
-        woken: Vec<String>,
+        /// The caller settles these with [`TrackerStateEngine::settle_all`].
+        owed: Vec<OwedFollowUp>,
         checks_passed: bool,
         checks_changed: bool,
         reviews_changed: bool,
@@ -197,10 +198,9 @@ impl TrackerStateEngine<'_> {
         }
         drop(guard);
 
-        let woken = self.settle_all(name, owed).await;
         Ok(VerificationResult::Applied {
             round,
-            woken,
+            owed,
             checks_passed,
             checks_changed,
             reviews_changed,
@@ -507,7 +507,7 @@ pub fn is_required_check(repo: &RepoRecord, name: &str) -> bool {
     check_required(&required_checks(repo), name)
 }
 
-fn required_checks(repo: &RepoRecord) -> Vec<String> {
+pub(in crate::ingress) fn required_checks(repo: &RepoRecord) -> Vec<String> {
     repo.config_yaml
         .as_deref()
         .and_then(|raw| parse_config(raw).ok())

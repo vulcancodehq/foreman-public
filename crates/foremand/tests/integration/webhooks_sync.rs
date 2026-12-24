@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 use wiremock::matchers::{header, method, path, query_param};
@@ -8395,8 +8395,8 @@ fn opened_non_ui_pull_publishes_visual_classification() {
         let files = delta.0.lock().unwrap().pull_files.remove(&files_key).unwrap();
         wh.ok(
             "pull_request",
-            "repeated-open-1",
-            pr_ev("opened", 1, (&head, &base), "pr-1", false),
+            "repeated-push-1",
+            pr_ev("synchronize", 1, (&head, &base), "pr-1", false),
         )
         .await;
         delta.0.lock().unwrap().pull_files.insert(files_key, files);
@@ -9064,6 +9064,7 @@ impl QaIngressFixture {
             .with_clock(AtomicClock::arc(BOOT_NOW))
             .with_delta_client(delta.clone())
             .with_tracker_write(github.clone())
+            .with_merge_planner(Arc::new(ApproveMergePlan))
             .start()
             .await
             .unwrap();
@@ -9608,6 +9609,79 @@ async fn pair_approval_assesses_updated_closing_issue_obligations() {
     assert_eq!(first["review_id"], retained["review_id"]);
     assert_eq!(second["review_id"], added["review_id"]);
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_first_assessment_covers_the_closing_issues_that_arming_reads() {
+    for required in ["Pair review", "Pair review, Visual QA"] {
+        let tmp = TempDir::new().unwrap();
+        let mut rig = QaIngressFixture::start(&tmp, false).await;
+        let store = &rig.daemon.core().store;
+        let mut repo = store.get_repo("acme/app").await.unwrap().unwrap();
+        repo.config_yaml = Some(format!(
+            "{}{QA_CONFIG}",
+            TEST_CFG_YAML.replace(
+                "  required_checks: [CI]",
+                &format!("  auto: true\n  required_checks: [{required}]"),
+            )
+        ));
+        rig.github.state().config_yaml = repo.config_yaml.clone();
+        store.upsert_repo(repo).await.unwrap();
+        for number in [QA_PR, 8] {
+            let mut issue = make_issue("acme/app", number, "open");
+            issue.body = watch_issue_body(&rig.base, true);
+            store.upsert_issue(issue).await.unwrap();
+        }
+        let lane = LaneRecord {
+            state: LaneState::Running,
+            pr_number: Some(QA_PR),
+            ..starting_lane(&Uuid::new_v4().to_string(), "acme/app", QA_PR, 1)
+        };
+        store.insert_lane(lane).await.unwrap();
+        let head = rig.heads[0].clone();
+        rig.live_head(&head);
+        let mut pull = make_pull("acme/app", QA_PR, &head, &rig.base);
+        pull.closing_issues = vec![QA_PR];
+        let mut live = MockPull::open(&pull.branch, &head, vec![QA_PR, 8]);
+        live.node["baseRefOid"] = json!(rig.base);
+        store.upsert_pull(pull).await.unwrap();
+        rig.github.seed_pull("acme/app", QA_PR, live);
+
+        let compared = Arc::new(Semaphore::new(0));
+        rig.github.delay_answers(move |call| {
+            let compared = compared.clone();
+            match call {
+                RecordedCall::RestGet(path) if path.contains("/compare/") => {
+                    compared.add_permits(1);
+                    None
+                }
+                RecordedCall::GraphqlQuery(query, _) if query.contains("armingEvents:") => {
+                    Some(Box::pin(async move {
+                        compared.acquire().await.unwrap().forget();
+                    }))
+                }
+                _ => None,
+            }
+        });
+        let delivery = rig.complete_pair_review(&head, 1, QA_REVIEWER_APP, "success");
+        let delivered = tokio::time::timeout(HANG_GUARD, delivery).await;
+        delivered.unwrap_or_else(|_| panic!("{required}: arming held back the pass"));
+
+        let stored = get_pull(&rig.daemon, QA_PR).await;
+        assert!(stored.auto_merge, "{required}");
+        assert_eq!(stored.closing_issues, [QA_PR, 8], "{required}");
+        let classification = rig.classification(&head);
+        let obligations = classification["obligations"].as_array().unwrap();
+        let scenarios: Vec<_> = obligations.iter().map(|owed| &owed["scenario"]).collect();
+        assert_eq!(scenarios, [QA_SCENARIO, QA_OTHER_SCENARIO], "{required}");
+        let assessed = rig.assessment(&head).await;
+        assert_eq!(
+            assessed["screens"].as_array().unwrap().len(),
+            2,
+            "{required}"
+        );
+        rig.stop().await;
+    }
 }
 
 #[tokio::test]

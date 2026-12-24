@@ -9,7 +9,9 @@ use crate::snapshot_builder::extract_closing_issues;
 use super::super::DeltaPull;
 use super::super::engine::{HeadObservation, PrHydrationUpdate, PullUpdate, VerificationResult};
 use super::super::pr_check::schedule_pr_check;
-use super::super::visual_qa::{VisualQaTrigger, cancel_closed_visual_qa, reconcile_pull_visual_qa};
+use super::super::visual_qa::{
+    PullPass, VisualQaTrigger, cancel_closed_visual_qa, settle_with_visual_qa,
+};
 use super::super::watch::WatchSource;
 use super::super::{is_zero_sha, sync_sha};
 use super::{DeltaFetchOutcome, DeltaSyncer, SyncContext, SyncPass};
@@ -153,6 +155,7 @@ impl DeltaSyncer {
                 self.client.fetch_pull_checks(slug, &pr.head_sha).await?
             };
             let reviews = self.client.fetch_pull_reviews(slug, pr.number).await?;
+            let mut follow_ups = Vec::new();
             if checks.is_some() || reviews.is_some() {
                 let applied = tracker
                     .apply_pr_checks_and_reviews(
@@ -166,16 +169,23 @@ impl DeltaSyncer {
                     )
                     .await?;
                 if let VerificationResult::Applied {
+                    owed,
                     checks_changed,
                     reviews_changed,
                     ..
                 } = applied
                 {
+                    follow_ups = owed;
                     pass.found.add("checks_changed", checks_changed.into());
                     pass.found.add("reviews_changed", reviews_changed.into());
                 }
             }
-            reconcile_pull_visual_qa(ctx, repo, pr.number, &pr.head_sha, visual_trigger).await;
+            let visual_pass = PullPass {
+                pr: pr.number,
+                head: &pr.head_sha,
+                trigger: visual_trigger,
+            };
+            settle_with_visual_qa(ctx, repo, visual_pass, &follow_ups).await;
         }
         Ok(())
     }
@@ -195,8 +205,8 @@ impl DeltaSyncer {
         let pair_review_passed = checks.iter().any(|check| {
             check.name == "Pair review" && check.state.eq_ignore_ascii_case("success")
         });
-        let result = ctx
-            .tracker()
+        let tracker = ctx.tracker();
+        let result = tracker
             .apply_pr_checks_and_reviews(
                 repo,
                 pr_number,
@@ -207,10 +217,22 @@ impl DeltaSyncer {
                 },
             )
             .await?;
-        if matches!(result, VerificationResult::Applied { checks_passed, .. } if checks_passed || pair_review_passed)
+        if let VerificationResult::Applied {
+            owed,
+            checks_passed,
+            ..
+        } = result
         {
-            reconcile_pull_visual_qa(ctx, repo, pr_number, head_sha, VisualQaTrigger::Backfill)
-                .await;
+            if checks_passed || pair_review_passed {
+                let pass = PullPass {
+                    pr: pr_number,
+                    head: head_sha,
+                    trigger: VisualQaTrigger::Backfill,
+                };
+                settle_with_visual_qa(ctx, repo, pass, &owed).await;
+            } else {
+                tracker.settle_all(&repo.repo, &owed).await;
+            }
         }
         Ok(true)
     }

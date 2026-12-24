@@ -6,7 +6,7 @@ use foreman_contract::evidence::EvidenceRepeat;
 use foreman_protocol::{LaneState, MergeableLocal};
 use foreman_runtime::BoxFuture;
 use foreman_store::{IssueRecord, LaneRecord, PullRecord};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::TrackerStateEngine;
 use super::verification::verification_blocks_parking;
@@ -38,20 +38,6 @@ struct ApprovalPlan {
 }
 
 impl TrackerStateEngine<'_> {
-    pub(in crate::ingress) async fn maybe_auto_arm_and_park(
-        &self,
-        repo: &str,
-        pr: u64,
-        head_sha: &str,
-    ) {
-        match self.auto_arm_and_park_for_pr(repo, pr, head_sha).await {
-            Ok(ArmOutcome::Refused(error)) | Err(error) => {
-                warn!(repo, pr, head_sha, %error, "post-approval arming failed");
-            }
-            Ok(ArmOutcome::Parked | ArmOutcome::NotNeeded) => {}
-        }
-    }
-
     pub(super) async fn auto_arm_and_park_for_pr(
         &self,
         name: &str,

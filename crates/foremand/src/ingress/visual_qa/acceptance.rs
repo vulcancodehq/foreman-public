@@ -100,10 +100,14 @@ pub(super) async fn find_acceptance(
     {
         return Ok(Err(format!("{path}: outside visual acceptance inputs")));
     }
-    if !same_head_repository(github, revision.pr).await? {
+    let (same_repository, live) = tokio::join!(
+        same_head_repository(github, revision.pr),
+        github.live_pull(revision.pr),
+    );
+    if !same_repository? {
         return Ok(Err("unverified head repository".into()));
     }
-    let live = github.live_pull(revision.pr).await?;
+    let live = live?;
     if live.state != "open"
         || !live.head_sha.eq_ignore_ascii_case(revision.head)
         || live.base_sha.as_deref() != Some(revision.base)

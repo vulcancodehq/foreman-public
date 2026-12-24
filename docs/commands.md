@@ -449,7 +449,7 @@ Covers: #2, #3.
 - foreman: <observation>
 ```
 
-Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue with complete labels carrying `needs: human`. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion.
+Use `No gaps found.` when the review finds no gaps. Each other target's Decision contains only `See #<carrier>.`, and the carrier's `Covers:` line includes itself and every target that points to it. Product links use local issue syntax. An acceptance names a unique, non-superseded founder Decision in the carrier body. Production links require a local issue carrying `needs: human` or the `foreman-verification` marker, not closed as not planned. An observed resolution requires evidence and a valid date no later than the plan date. Foreman observations never gate completion.
 
 #### foreman launch
 

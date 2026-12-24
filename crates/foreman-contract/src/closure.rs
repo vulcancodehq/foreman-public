@@ -332,12 +332,17 @@ fn carrier_reasons(
     }
     reasons.extend(record.items.iter().enumerate().flat_map(|(idx, item)| {
         item_reasons(idx + 1, item, today, &decisions, |index, number| {
-            match evidence.read(number) {
-                Some(target) if !target.issue.has_label("needs: human") => vec![format!(
-                    "closure review production item {index} requires a local issue with complete labels carrying needs: human"
-                )],
-                _ => Vec::new(),
-            }
+            evidence.read(number).map_or_else(Vec::new, |target| {
+                let linked = ClosureSubIssue {
+                    number,
+                    body: &target.issue.body,
+                    labels: &target.issue.labels,
+                    state_reason: target.state_reason.as_deref(),
+                };
+                let required =
+                    "a local issue carrying needs: human or the foreman-verification marker";
+                check_verification(index, number, &[linked], required)
+            })
         })
     }));
     (record.covers, reasons)
@@ -383,7 +388,8 @@ pub fn closure_review_reasons(input: ClosureReviewInput<'_>) -> Vec<String> {
     let decisions = parse_decisions(input.body);
     reasons.extend(items.iter().enumerate().flat_map(|(idx, item)| {
         item_reasons(idx + 1, item, input.today, &decisions, |index, number| {
-            check_verification(index, number, input.sub_issues)
+            let required = "an epic verification sub-issue";
+            check_verification(index, number, input.sub_issues, required)
         })
     }));
     reasons
@@ -473,7 +479,12 @@ fn founder_accepted(resolution: &str, decisions: &DecisionRecord) -> bool {
             .any(|a| a.supersedes.iter().any(|s| s == id))
 }
 
-fn check_verification(index: usize, num: u64, subs: &[ClosureSubIssue<'_>]) -> Vec<String> {
+fn check_verification(
+    index: usize,
+    num: u64,
+    subs: &[ClosureSubIssue<'_>],
+    required: &str,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     let mut matching = subs.iter().filter(|c| c.number == num);
     if !matching.clone().any(|c| {
@@ -483,7 +494,7 @@ fn check_verification(index: usize, num: u64, subs: &[ClosureSubIssue<'_>]) -> V
                 .any(|l| l.eq_ignore_ascii_case("needs: human"))
     }) {
         reasons.push(format!(
-            "closure review production item {index} requires an epic verification sub-issue"
+            "closure review production item {index} requires {required}"
         ));
     }
     if matching.any(|c| {
@@ -622,6 +633,85 @@ mod tests {
             let json = serde_json::to_value(review)?;
             assert_eq!(json, expected);
             validate_command_result("GoalClosureReview", &json)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn goal_and_epic_reviews_resolve_production_items_alike()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let marker = "<!-- foreman-verification: issue=2 pr=7 -->";
+        let items = "- foreman: note\n- production: verify deploy. Resolved: #9";
+        let carrier = format!(
+            "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nCovers: #2, #3.\n{items}"
+        );
+        let sibling = "## Choices made\n### Decision, 2026-04-12 (coordinator; D1): goal closure review\nSee #2.";
+        let epic = format!("## Closure review\n\nReviewed 2026-04-12.\n{items}\n");
+        let epic_reasons = |sub_issues: &[ClosureSubIssue<'_>]| {
+            closure_review_reasons(ClosureReviewInput {
+                body: &epic,
+                sub_issues,
+                today: "2026-04-12",
+            })
+        };
+        let names_item = |reasons: &[String]| reasons.iter().any(|r| r.contains("item 2"));
+        let mut evidence = BTreeMap::from([
+            (2, closed_issue(2, &carrier, "COMPLETED")?),
+            (3, closed_issue(3, sibling, "COMPLETED")?),
+        ]);
+        assert_eq!(
+            goal_closure_review(&[2, 3], &evidence, "2026-04-12"),
+            Err(BTreeSet::from([9]))
+        );
+        for (body, label, state_reason, accepted) in [
+            (marker, None, "COMPLETED", true),
+            (marker, Some("needs: human"), "COMPLETED", true),
+            ("", Some("Needs: Human"), "COMPLETED", true),
+            (marker, None, "NOT_PLANNED", false),
+            (marker, None, "not_planned", false),
+            ("", Some("needs: human"), "NOT_PLANNED", false),
+            ("", Some("needs: human"), "not_planned", false),
+            ("", None, "COMPLETED", false),
+            ("", None, "NOT_PLANNED", false),
+        ] {
+            let case = format!("{body:?} {label:?} {state_reason}");
+            let mut target = closed_issue(9, body, state_reason)?;
+            target.issue.labels = label.into_iter().map(str::to_owned).collect();
+            let epic_reasons = epic_reasons(&[ClosureSubIssue {
+                number: 9,
+                body,
+                labels: &target.issue.labels,
+                state_reason: Some(state_reason),
+            }]);
+            evidence.insert(9, target);
+            let review = goal_closure_review(&[2, 3], &evidence, "2026-04-12")
+                .map_err(|missing| format!("missing evidence: {missing:?}"))?;
+            validate_command_result("GoalClosureReview", &serde_json::to_value(&review)?)?;
+            if accepted {
+                let recorded = GoalClosureReview::Recorded {
+                    issues: vec![2, 3],
+                    records: vec![2],
+                };
+                assert_eq!(review, recorded, "{case}");
+                assert!(epic_reasons.is_empty(), "{case}: {epic_reasons:?}");
+            } else {
+                assert!(
+                    matches!(&review, GoalClosureReview::Owed { issues, reasons, .. }
+                        if issues == &[2, 3] && names_item(reasons)),
+                    "{case}: {review:?}"
+                );
+                assert!(names_item(&epic_reasons), "{case}: {epic_reasons:?}");
+            }
+        }
+        for state_reasons in [["COMPLETED", "NOT_PLANNED"], ["NOT_PLANNED", "COMPLETED"]] {
+            let duplicates = state_reasons.map(|state_reason| ClosureSubIssue {
+                number: 9,
+                body: marker,
+                labels: &[],
+                state_reason: Some(state_reason),
+            });
+            let reasons = epic_reasons(&duplicates);
+            assert!(names_item(&reasons), "{state_reasons:?}: {reasons:?}");
         }
         Ok(())
     }

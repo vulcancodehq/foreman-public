@@ -40,7 +40,7 @@ pub(super) struct LogPath {
 }
 
 /// Identifies the file behind a name.
-pub(super) type FileId = (u64, u64);
+pub(super) type FileId = (libc::dev_t, libc::ino_t);
 
 pub(super) struct OpenLog {
     pub(super) file: File,
@@ -99,7 +99,7 @@ impl LogPath {
         }
         Ok(Some(OpenLog {
             file,
-            id: (u64::try_from(stat.st_dev).unwrap_or(0), stat.st_ino),
+            id: (stat.st_dev, stat.st_ino),
             len: u64::try_from(stat.st_size).unwrap_or(0),
         }))
     }

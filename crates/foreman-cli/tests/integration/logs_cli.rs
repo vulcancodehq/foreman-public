@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use foreman_protocol::observability::LANE_LOG_DIR;
 use foreman_protocol::{ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
 use foreman_test_support::{ChildGuard, MockUnixRpcServer};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -359,18 +360,22 @@ fn an_interrupted_follow_exits_cleanly() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("foremand.err.log"), "first\n").unwrap();
     let args = ["daemon", "foremand", "--err", "--follow"];
-    let mut child = ChildGuard::new(
-        foreman(&home, &home.join("absent.sock"), &args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut line = String::new();
-    BufReader::new(child.as_mut().unwrap().stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line, "first\n");
-    let pid = Pid::from_raw(child.as_mut().unwrap().id() as i32);
-    kill(pid, Signal::SIGINT).unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(EXIT_OK));
+    for inherited in [SigHandler::SigDfl, SigHandler::SigIgn] {
+        let mut command = foreman(&home, &home.join("absent.sock"), &args);
+        command.stdout(Stdio::piped());
+        // SAFETY: signal(2) is async-signal-safe and the hook allocates nothing and takes no locks.
+        unsafe {
+            command.pre_exec(move || Ok(signal(Signal::SIGINT, inherited).map(drop)?));
+        }
+        let mut child = ChildGuard::new(command.spawn().unwrap());
+        let mut line = String::new();
+        BufReader::new(child.as_mut().unwrap().stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "first\n", "{inherited:?}");
+        let pid = Pid::from_raw(child.as_mut().unwrap().id() as i32);
+        kill(pid, Signal::SIGINT).unwrap();
+        let code = child.wait().unwrap().code();
+        assert_eq!(code, Some(EXIT_OK), "{inherited:?}");
+    }
 }

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use foreman_ipc::cli::CliError;
-use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
 
 use super::files::{FileId, Line, LogPath, OpenLog, visit_lines};
 
@@ -28,6 +28,9 @@ impl UntilInterrupted {
         let mut interrupt = SigSet::empty();
         interrupt.add(Signal::SIGINT);
         interrupt.thread_block().map_err(|e| fail(e.to_string()))?;
+        // An ignored signal, as background jobs of a shell inherit it, never wakes sigwait(2).
+        // SAFETY: SIG_DFL installs no handler, so no code runs in signal context.
+        unsafe { signal(Signal::SIGINT, SigHandler::SigDfl) }.map_err(|e| fail(e.to_string()))?;
         let interrupted = Arc::new(AtomicBool::new(false));
         let (flag, reader) = (Arc::clone(&interrupted), thread::current());
         thread::Builder::new()

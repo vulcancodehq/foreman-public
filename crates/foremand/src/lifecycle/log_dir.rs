@@ -331,7 +331,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{DaemonConfig, DaemonCore, InMemoryBrokerClient, SidecarEndpoints};
+    use crate::{
+        DaemonConfig, DaemonCore, InMemoryBrokerClient, LaneIdentityPolicy, SidecarEndpoints,
+    };
 
     const ID: Uuid = Uuid::from_u128(7);
 
@@ -510,7 +512,8 @@ mod tests {
     async fn an_unreadable_log_directory_is_reported_and_does_not_keep_expired_generations() {
         let now = 1_700_000_000;
         let store = store_with_expired_generation(now * 1000 - GENERATION_TTL_MS - 1).await;
-        let config = DaemonConfig::in_dir(store.path().parent().unwrap());
+        let mut config = DaemonConfig::in_dir(store.path().parent().unwrap());
+        config.lane_identity = LaneIdentityPolicy::UnsafeCurrentUserForTests;
         config.ensure_directories().unwrap();
         let core = DaemonCore::new(
             config,

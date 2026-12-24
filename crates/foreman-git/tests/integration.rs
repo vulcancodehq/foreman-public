@@ -3,7 +3,7 @@ use std::fs::{self, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -906,6 +906,70 @@ async fn workspace_reaper_rename_gc_readonly_orphan_sweep_and_containment() {
     );
 
     reaper.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn workspace_reaper_reclaims_readonly_workspaces_without_touching_refused_modes() {
+    let root = TempDir::new().unwrap();
+    let base = root.path().join("base");
+    let workspaces_root = root.path().join("workspaces");
+    let trash_root = root.path().join("trash");
+    let outside = root.path().join("outside");
+    let set_mode = |path: &Path, mode| {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o777;
+    for tree in [&base, &outside] {
+        fs::create_dir_all(tree.join("nested/deep")).unwrap();
+        fs::write(tree.join("nested/deep/file.txt"), b"data").unwrap();
+        set_mode(&tree.join("nested/deep/file.txt"), 0o444);
+        for dir in ["nested/deep", "nested", ""] {
+            set_mode(&tree.join(dir), 0o555);
+        }
+    }
+    let reaper =
+        WorkspaceReaper::start(WorkspaceReaperConfig::new(&workspaces_root, &trash_root)).unwrap();
+    let options = ProvisionOptions::new(&workspaces_root).with_make_writable(false);
+
+    for (label, use_async) in [("owner/repo/sync", false), ("owner/repo/async", true)] {
+        let workspace = workspaces_root.join(label);
+        provision_workspace(&base, &workspace, &options).unwrap();
+        for dir in ["", "nested", "nested/deep"] {
+            assert_eq!(mode(&workspace.join(dir)), 0o555, "{label}/{dir}");
+        }
+        assert_eq!(mode(&workspace.join("nested/deep/file.txt")), 0o444);
+        let trashed = if use_async {
+            reaper.reclaim_async(&workspace).await
+        } else {
+            reaper.reclaim(&workspace)
+        }
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert!(!workspace.exists(), "{label}");
+        assert!(trashed.starts_with(reaper.trash_root()), "{label}");
+        reaper.drain().await.unwrap();
+        assert!(!trashed.exists(), "{label}");
+    }
+
+    let link = workspaces_root.join("link");
+    symlink(&outside, &link).unwrap();
+    for target in [link.clone(), link.join("nested")] {
+        assert!(matches!(
+            reaper.reclaim(&target),
+            Err(GitError::SymlinkNotAllowed { .. })
+        ));
+    }
+    assert!(matches!(
+        reaper.reclaim(&outside),
+        Err(GitError::PathEscape { .. })
+    ));
+    assert_eq!(mode(&outside), 0o555);
+    assert_eq!(mode(&outside.join("nested")), 0o555);
+
+    reaper.shutdown().await.unwrap();
+    for dir in ["", "nested", "nested/deep"] {
+        set_mode(&base.join(dir), 0o755);
+        set_mode(&outside.join(dir), 0o755);
+    }
 }
 
 #[tokio::test]

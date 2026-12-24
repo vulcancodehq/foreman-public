@@ -33,8 +33,15 @@ async fn replay_reuses_readonly_commit_cow_parallel_tabs_qad_wire_and_shutdown()
     assert_eq!(l1.path(), l2.path());
     assert_eq!(fs::symlink_metadata(l1.path()).unwrap().mode() & 0o222, 0);
     let manifest = l1.dep_manifest_hash().unwrap().to_owned();
-    drop((l1, l2));
+    let shared = l1.path().to_path_buf();
+    drop(l1);
     env.ws.reaper().drain().await.unwrap();
+    assert_eq!(fs::symlink_metadata(&shared).unwrap().mode() & 0o777, 0o555);
+    drop(l2);
+    env.ws.reaper().drain().await.unwrap();
+    assert!(!shared.exists());
+    let trash_root = env.ws.reaper().trash_root();
+    assert_eq!(fs::read_dir(trash_root).unwrap().count(), 0);
 
     let batch: Vec<Value> = (1..=4)
         .map(|i| j(&format!(r#"{{"scenario_id":"s-{i}","viewport_key":"desktop","viewport_width":1440,"viewport_height":900,"device_scale_factor":2.0,"steps":[{{"action":"navigate","url":"/s-{i}"}},{{"action":"measurement","expression":"document.title"}},{{"action":"screenshot","full_page":true}}]}}"#)))

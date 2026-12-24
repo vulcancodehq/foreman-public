@@ -506,14 +506,40 @@ pub(crate) fn rename_contained_to_dir(
     }
     let dest_path = trash_root.join(dest_name);
     let dest_cstr = os_str_to_cstring(dest_name, &dest_path)?;
-    fcntl::renameat(
-        &pinned.parent_fd,
-        pinned.leaf_name.as_c_str(),
-        trash_root_fd,
-        dest_cstr.as_c_str(),
-    )
+    let rename = || {
+        fcntl::renameat(
+            &pinned.parent_fd,
+            pinned.leaf_name.as_c_str(),
+            trash_root_fd,
+            dest_cstr.as_c_str(),
+        )
+    };
+    match rename() {
+        Err(Errno::EACCES) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => {
+            with_owner_writable_dir(pinned.parent_fd.as_fd(), &pinned.leaf_name, rename)
+        }
+        result => result,
+    }
     .map_err(|e| io_errno(&pinned.full_path, e))?;
     Ok(dest_path)
+}
+
+// Moving a directory to another parent rewrites its `..` entry, so the kernel
+// requires write permission on the directory itself.
+fn with_owner_writable_dir(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    rename: impl FnOnce() -> nix::Result<()>,
+) -> nix::Result<()> {
+    let (dir_fd, st) = open_child(parent, OsStr::from_bytes(name.to_bytes()), DIR_OFLAGS)?;
+    let original = Mode::from_bits_truncate(st.st_mode);
+    if original.contains(Mode::S_IWUSR) {
+        return Err(Errno::EACCES);
+    }
+    stat::fchmod(&dir_fd, original | Mode::S_IWUSR)?;
+    rename().inspect_err(|_| {
+        let _ = stat::fchmod(&dir_fd, original);
+    })
 }
 
 /// Descriptor-pinned forced removal of a file, symlink, or tree (including `0o555`/`0o000` dirs).
@@ -833,6 +859,38 @@ mod tests {
         let st = stat::fstat(fd).unwrap();
         assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFDIR);
         assert_eq!(st.st_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn owner_write_is_scoped_to_a_failed_rename_and_refuses_substitutions() {
+        let tmp = TempDir::new().unwrap();
+        let parent = open_pinned_dir(tmp.path()).unwrap();
+        let mode = |name: &str| {
+            fs::metadata(tmp.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, Permissions::from_mode(0o555)).unwrap();
+        symlink(&locked, tmp.path().join("sym")).unwrap();
+        fs::write(tmp.path().join("file"), b"keep").unwrap();
+        fs::set_permissions(tmp.path().join("file"), Permissions::from_mode(0o444)).unwrap();
+
+        for name in [c"sym", c"file"] {
+            let result = with_owner_writable_dir(parent.as_fd(), name, || Ok(()));
+            assert!(result.is_err(), "{name:?}");
+            assert_eq!((mode("locked"), mode("file")), (0o555, 0o444), "{name:?}");
+        }
+
+        let result = with_owner_writable_dir(parent.as_fd(), c"locked", || {
+            assert_eq!(mode("locked"), 0o755);
+            Err(Errno::ENOSPC)
+        });
+        assert_eq!(result, Err(Errno::ENOSPC));
+        assert_eq!(mode("locked"), 0o555);
     }
 
     #[test]

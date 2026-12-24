@@ -250,7 +250,7 @@ are exact IDs passed to `codex exec`. Antigravity values are exact model IDs pas
 | Antigravity | `gemini-4-carbon` (Gemini 4 Carbon)                                                    | `low`, `medium`, `high`                          |
 | Antigravity | `gemini-helium` (Gemini Helium)                                                        | `low`, `medium`, `high`, `xhigh`                 |
 
-`pair config show --json` reports `roles_file`, the model, effort and harness of each daemon role in `roles`, and any `leftover_role_keys`. Use `pair config unset <key>` to remove a leftover from the global user file.
+`pair config show --json` reports `roles_file`, each daemon role in `roles` as `{model, effort, harness}` or `null`, the implementer choices keyed by harness in `implementer_harnesses`, and any `leftover_role_keys`. `roles.implementer` is `null` when multiple implementer harnesses are configured. Use `pair config unset <key>` to remove a leftover from the global user file.
 
 Foreman applies the effective implementer selection when it starts a lane:
 Claude receives `--model <alias-or-supported-id>` and optional `--effort <level>`; Codex receives

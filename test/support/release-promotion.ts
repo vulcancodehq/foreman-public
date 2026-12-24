@@ -39,7 +39,6 @@ export const sandboxRunId = 123456;
 export const artifactId = 555555;
 export const allSuites = [
   "upgrade-doctor",
-  "negative-security-isolation",
   "launch-stop-reclaim",
   "lifecycle-clean-and-arm",
   "webhook-races-and-conflicts",

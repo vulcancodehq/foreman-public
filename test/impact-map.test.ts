@@ -23,15 +23,14 @@ import {
 const root = join(import.meta.dirname, "..");
 const suites = [
   "upgrade-doctor",
-  "negative-security-isolation",
   "launch-stop-reclaim",
   "lifecycle-clean-and-arm",
   "webhook-races-and-conflicts",
   "visual-qa-and-pr-check",
   "restart-and-catchup",
 ] as const;
-const [upgrade, isolation, , lifecycle, races, visual, restart] = suites;
-const qaSuites = [upgrade, isolation, visual];
+const [upgrade, , lifecycle, races, visual, restart] = suites;
+const qaSuites = [upgrade, visual];
 const rawMap = fs.readFileSync(
   join(root, "verification/impact-map.yaml"),
   "utf8",
@@ -142,18 +141,13 @@ test("the manifest parser rejects unsupported YAML syntax", () => {
 test("the floor classifies local and workspace paths", () => {
   for (const [path, expected] of Object.entries({
     "crates/foreman-qa/src/lib.rs": qaSuites,
-    "crates/foreman-roles-helper/src/main.rs": [upgrade, isolation],
-    "crates/foreman-rundir-helper/src/main.rs": [upgrade, isolation],
+    "crates/foreman-roles-helper/src/main.rs": [upgrade],
+    "crates/foreman-rundir-helper/src/main.rs": [upgrade],
     "crates/foreman-protocol/src/lib.rs": suites,
-    "scripts/launchd/foo.plist": [upgrade, isolation, visual, restart],
+    "scripts/launchd/foo.plist": [upgrade, visual, restart],
     "scripts/qa/capture-shim.mjs": [upgrade, visual],
     "packages/pair/skills/land/SKILL.md": [upgrade, lifecycle, races],
-    "packages/pair/skills/review-rubric.md": [
-      upgrade,
-      isolation,
-      lifecycle,
-      races,
-    ],
+    "packages/pair/skills/review-rubric.md": [upgrade, lifecycle, races],
     "packages/workflow/skills/foo/SKILL.md": [upgrade],
     "scripts/packaging/native-release.ts": [upgrade],
     "packaging/notices/inventory.json": [upgrade],

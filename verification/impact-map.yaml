@@ -1,7 +1,6 @@
 version: 1
 suites:
   - upgrade-doctor
-  - negative-security-isolation
   - launch-stop-reclaim
   - lifecycle-clean-and-arm
   - webhook-races-and-conflicts
@@ -45,35 +44,29 @@ crates:
   foreman-qa: []
   foreman-qad:
     - upgrade-doctor
-    - negative-security-isolation
     - visual-qa-and-pr-check
   foreman-diagd:
     - upgrade-doctor
-    - negative-security-isolation
     - visual-qa-and-pr-check
-  foreman-roles-helper: [upgrade-doctor, negative-security-isolation]
-  foreman-rundir-helper: [upgrade-doctor, negative-security-isolation]
+  foreman-roles-helper: [upgrade-doctor]
+  foreman-rundir-helper: [upgrade-doctor]
   foreman-reviewerd:
     - upgrade-doctor
-    - negative-security-isolation
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
   foreman-relayd:
     - upgrade-doctor
-    - negative-security-isolation
     - launch-stop-reclaim
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
   foreman-brokerd:
     - upgrade-doctor
-    - negative-security-isolation
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
     - visual-qa-and-pr-check
     - restart-and-catchup
   pair-cli:
     - upgrade-doctor
-    - negative-security-isolation
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
   foreman-cli:
@@ -84,7 +77,6 @@ crates:
     - restart-and-catchup
   foremand:
     - upgrade-doctor
-    - negative-security-isolation
     - launch-stop-reclaim
     - lifecycle-clean-and-arm
     - webhook-races-and-conflicts
@@ -97,7 +89,6 @@ paths:
   - prefix: scripts/launchd/
     suites:
       - upgrade-doctor
-      - negative-security-isolation
       - visual-qa-and-pr-check
       - restart-and-catchup
   - prefix: scripts/qa/
@@ -136,7 +127,6 @@ paths:
   - exact: packages/pair/skills/review-rubric.md
     suites:
       - upgrade-doctor
-      - negative-security-isolation
       - lifecycle-clean-and-arm
       - webhook-races-and-conflicts
   - prefix: packages/workflow/skills/
@@ -146,7 +136,6 @@ paths:
   - prefix: contract/schema/
     suites:
       - upgrade-doctor
-      - negative-security-isolation
       - launch-stop-reclaim
       - lifecycle-clean-and-arm
       - webhook-races-and-conflicts

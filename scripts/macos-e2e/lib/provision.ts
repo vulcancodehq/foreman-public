@@ -125,7 +125,43 @@ async function provisionRuntimeDirectories(): Promise<void> {
   ]);
 }
 
-/** Writes the launch agent that `program` renders for itself. */
+const XML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;",
+};
+
+const escapeXml = (text: string) =>
+  text.replace(/[&<>"']/g, (character) => XML_ESCAPES[character] ?? "");
+
+const ENVIRONMENT_KEY = "<key>EnvironmentVariables</key>";
+const ENVIRONMENT_RE = new RegExp(
+  String.raw`(${ENVIRONMENT_KEY}\s*<dict>)((?:\s*<key>[^<]+</key>\s*<string>[^<]*</string>)*)(?=\s*</dict>)`,
+);
+
+/**
+ * Adds `HOME` to the environment of a launchd property list. launchd starts a GUI job with the home
+ * of the login account, where `foremand` would write logs that the CLI does not read.
+ */
+export function withHome(plist: string, home: string): string {
+  const [, opening, variables] = ENVIRONMENT_RE.exec(plist) ?? [];
+  if (
+    opening === undefined ||
+    variables === undefined ||
+    plist.split(ENVIRONMENT_KEY).length !== 2 ||
+    variables.includes("<key>HOME</key>")
+  )
+    throw new PublicFailure(
+      "The launchd template has no single environment without HOME",
+    );
+  const entry = `\n        <key>HOME</key>\n        <string>${escapeXml(home)}</string>`;
+
+  return plist.replace(ENVIRONMENT_RE, () => opening + entry + variables);
+}
+
+/** Writes the launch agent that `program` renders for itself, for the founder's synthetic home. */
 export async function installAgent(
   program = FOREMAND,
   flags: readonly string[] = [],
@@ -143,7 +179,7 @@ export async function installAgent(
     ...flags,
   ]);
   mkdirSync(dirname(agent), { recursive: true, mode: 0o700 });
-  await writePrivateFile(agent, stdout);
+  await writePrivateFile(agent, withHome(stdout, home));
 }
 
 /** Builds a host without `foreman-routed`, with a GitHub sync client but no repository to sync. */

@@ -7,6 +7,7 @@ import {
   text,
   type Fields,
 } from "../../packaging/json-fields.ts";
+import { REVOKED_CASES } from "../drivers/isolation-probes.ts";
 import { USERS, type LaneAccount } from "./accounts.ts";
 import { WEBHOOK_SECRET, configureBroker } from "./configure.ts";
 import {
@@ -19,13 +20,14 @@ import { foremanJson, waitForForemand } from "./foreman.ts";
 import { PublicFailure } from "./failure.ts";
 import type { Host } from "./host.ts";
 import { writePrivateFile } from "./install.ts";
-import { WEBHOOK_PORT, founderPaths } from "./layout.ts";
+import { DRIVERS, NODE, WEBHOOK_PORT, founderPaths } from "./layout.ts";
 import type { Artifacts } from "./prepared.ts";
 import {
   abortable,
   asUser,
   until,
   type Clock,
+  type CommandOptions,
   type Executor,
 } from "./process.ts";
 import { restartForemand, restartSidecars } from "./services.ts";
@@ -198,6 +200,121 @@ async function abandonLane(
 export const capabilityFile = (account: LaneAccount) =>
   `/Users/Shared/foreman/caches/${account}/foreman-e2e-capability`;
 
+const CAPABILITY_RE = /^v1\.[\w-]{20,}\.[\w-]{32,}$/;
+
+/** Runs `work`, then `cleanUp`, whose own failure never hides that of `work`. */
+export async function withCleanup<T>(
+  work: () => Promise<T>,
+  cleanUp: () => Promise<unknown>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await work();
+  } catch (error) {
+    await cleanUp().catch(() => null);
+    throw error;
+  }
+  await cleanUp();
+
+  return result;
+}
+
+/** Removes the capability that a lane of the account recorded, if no probe has taken it. */
+export const discardCapability = (
+  account: LaneAccount,
+  options?: LaneOptions,
+) =>
+  asUser(USERS[account], ["/bin/rm", "-f", "--", capabilityFile(account)], {
+    ...options,
+    uninterruptible: true,
+  });
+
+async function readCapability(
+  account: LaneAccount,
+  options?: LaneOptions,
+): Promise<string> {
+  const file = ["/bin/cat", capabilityFile(account)];
+  const { stdout } = await asUser(USERS[account], file, options);
+  if (!CAPABILITY_RE.test(stdout))
+    throw new PublicFailure("The lane recorded no capability");
+
+  return stdout;
+}
+
+/**
+ * Reads the capability that the account's newest lane recorded, and removes its file. Pass it on
+ * only through the stdin of `runProbes`, so that no other account finds it in a file or an argument.
+ */
+export const takeCapability = (
+  account: LaneAccount,
+  options?: LaneOptions,
+): Promise<string> =>
+  withCleanup(
+    () => readCapability(account, options),
+    () => discardCapability(account, options),
+  );
+
+/** Runs one mode of the isolation probes as a lane account, with a capability as its `input`. */
+export async function runProbes(
+  account: LaneAccount,
+  args: readonly string[],
+  options?: CommandOptions,
+): Promise<Fields> {
+  const { stdout } = await asUser(
+    USERS[account],
+    [NODE, `${DRIVERS}/isolation-probes.ts`, ...args],
+    { timeoutMs: 70_000, ...options },
+  );
+
+  return jsonRecord(JSON.parse(stdout));
+}
+
+/** Uses a capability once on every lane socket, which `foreman stop` revokes before it replies. */
+export const probeRevoked = (
+  account: LaneAccount,
+  capability: string,
+  options?: CommandOptions,
+): Promise<Fields> =>
+  runProbes(account, ["revoked", FIXTURE_REPO], {
+    ...options,
+    input: capability,
+  });
+
+const isRevoked = (reported: Fields) =>
+  Object.entries(REVOKED_CASES).every(([name, codes]) =>
+    codes.some((code) => code === reported[name]),
+  );
+
+/**
+ * Polls every lane socket until each one refuses a capability that `foremand` revokes by itself,
+ * because it announces a parked or ended lane first. Returns the last report, also when time is up.
+ */
+export async function settledRevocation(
+  account: LaneAccount,
+  capability: string,
+  options?: LaneOptions,
+): Promise<Fields> {
+  const reports: Fields[] = [];
+  try {
+    return await until(
+      "every lane socket to refuse a revoked capability",
+      async (timeoutMs) => {
+        const attempt = { ...options, timeoutMs };
+        const report = await probeRevoked(account, capability, attempt);
+        reports.push(report);
+
+        return isRevoked(report) && report;
+      },
+      options,
+    );
+  } catch (error) {
+    const last = reports.at(-1);
+    if (last === undefined) throw error;
+
+    return last;
+  }
+}
+
 interface LaneRequest extends LaneOptions {
   account: LaneAccount;
   script: string;
@@ -239,6 +356,7 @@ export async function launchLane(
     };
   } catch (error) {
     await abandonLane(issue, options);
+    await discardCapability(account, options).catch(() => null);
     throw error;
   }
 }
@@ -283,20 +401,27 @@ export async function reclaimLane(lane: Lane): Promise<Fields | undefined> {
   );
 }
 
-/** Closes the lane's issue once `work` has ended the lane. If `work` fails, also stops the lane. */
-export async function withLane<T>(
-  { issue }: Pick<Lane, "issue">,
+/**
+ * Closes the lane's issue once `work` has ended the lane. If `work` fails, also stops the lane.
+ * Either way, no file keeps the lane's capability.
+ */
+export const withLane = <T>(
+  { issue, account }: Pick<Lane, "issue" | "account">,
   work: () => Promise<T>,
   options?: LaneOptions,
-): Promise<T> {
-  let result: T;
-  try {
-    result = await work();
-  } catch (error) {
-    await abandonLane(issue, options);
-    throw error;
-  }
-  await closeIssue(issue, options);
+): Promise<T> =>
+  withCleanup(
+    async () => {
+      let result: T;
+      try {
+        result = await work();
+      } catch (error) {
+        await abandonLane(issue, options);
+        throw error;
+      }
+      await closeIssue(issue, options);
 
-  return result;
-}
+      return result;
+    },
+    () => discardCapability(account, options),
+  );

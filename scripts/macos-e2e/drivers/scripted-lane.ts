@@ -40,7 +40,13 @@ const LANES: Readonly<Record<string, () => Promise<void>>> = {
   exit: async () => {
     while (!existsSync(".foreman-e2e-exit")) await delay(200);
   },
-  hold: holdUntilStopped,
+  hold: async () => {
+    writeMarker(
+      "live",
+      await captureCapability(FOREMAN_E2E_REPO, FOREMAN_E2E_CAPABILITY_FILE),
+    );
+    await holdUntilStopped();
+  },
   implement: async () => {
     if (await implement()) await holdUntilStopped();
   },

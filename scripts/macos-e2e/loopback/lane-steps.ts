@@ -4,6 +4,7 @@ import type { LaneAccount } from "../lib/accounts.ts";
 import { PublicFailure, recordDiagnostic } from "../lib/failure.ts";
 import { FIXTURE_REPO, ROUTED_ROUTE } from "../lib/fixture.ts";
 import { until } from "../lib/process.ts";
+import { withCleanup } from "../lib/repository.ts";
 import { DASHBOARD_PAGE, DASHBOARD_SCENARIO } from "./fixture-repository.ts";
 import { MAINTAINER } from "./identities.ts";
 import { DEFAULT_BRANCH, type Pull } from "./model.ts";
@@ -241,7 +242,7 @@ export async function resumeForConflict(
 }
 
 export async function laneRecord(
-  stage: Stage,
+  stage: Pick<Stage, "foreman">,
   { attemptId }: LaunchedLane,
 ): Promise<Fields> {
   const lanes = await stage.foreman(["lanes", FIXTURE_REPO, "--all"]);
@@ -298,15 +299,16 @@ export const lanePull = (
     { timeoutMs: LONG_WAIT_MS },
   );
 
-/** Stops a lane that is still live after `work`, so that no scripted harness outlives its step. */
-export async function withLane<T>(
-  stage: Stage,
+/**
+ * Stops a lane that is still live after `work`, so that no scripted harness outlives its step, and
+ * then removes the capability that it recorded.
+ */
+export const withLane = <T>(
+  stage: Pick<Stage, "foreman" | "discardCapability">,
   lane: LaunchedLane,
   work: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await work();
-  } finally {
+): Promise<T> =>
+  withCleanup(work, async () => {
     const { state } = await laneRecord(stage, lane).catch(() => ({
       state: "",
     }));
@@ -314,8 +316,8 @@ export async function withLane<T>(
       await stage
         .foreman(["stop", FIXTURE_REPO, String(lane.issue)])
         .catch(() => null);
-  }
-}
+    await stage.discardCapability(lane.account);
+  });
 
 export const eventCursor = async (stage: Stage): Promise<number> => {
   const { event_cursor: cursor } = await stage.foreman(["status"]);

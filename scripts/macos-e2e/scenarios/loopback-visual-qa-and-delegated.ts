@@ -34,6 +34,7 @@ import {
   CLASSIFICATION,
 } from "../loopback/check-evidence.ts";
 import { cancelInFlight } from "../loopback/slow-diagnostic.ts";
+import { checkTelemetry, checkVisualRecords } from "./observability.ts";
 
 const MILESTONE = "v3";
 const [REVIEW = ""] = REQUIRED_CHECKS;
@@ -184,6 +185,7 @@ async function checkPulls(stage: Stage, check: Check): Promise<void> {
   try {
     await checkNonUi(stage, check, nonUi);
     await checkUi(stage, check, ui);
+    await checkVisualRecords(stage, check, ui);
     await cancelBeforeAdmission(stage, check, ui);
     await cancelInFlight(stage, check, ui);
   } finally {
@@ -198,7 +200,9 @@ export async function visualQaAndDelegated(
   nested: NestedResult,
 ): Promise<void> {
   await checkPulls(stage, check);
-  await countAssertions(nested, check, (counted) =>
-    delegatedAcceptance(stage, counted),
-  );
+  let capabilities: string[] = [];
+  await countAssertions(nested, check, async (counted) => {
+    capabilities = await delegatedAcceptance(stage, counted);
+  });
+  await checkTelemetry(stage, check, capabilities);
 }

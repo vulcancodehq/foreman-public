@@ -22,6 +22,14 @@ export const REVIEWER_CONFIG = join(
   homeOf(USERS.reviewer),
   ".config/pair/config.json",
 );
+/** The private directories in which the sidecars keep the transcripts of their models. */
+export const TRANSCRIPTS = {
+  reviewer: join(
+    homeOf(USERS.reviewer),
+    ".local/state/foreman-reviewerd/transcripts",
+  ),
+  qa: join(homeOf(USERS.qa), ".local/state/foreman-qad/transcripts"),
+} as const;
 export const DIAG_STATE = join(homeOf(USERS.diag), "state");
 export const WEBHOOK_PORT = 7432;
 
@@ -40,6 +48,7 @@ export const daemonPlist = (service: string) =>
 export const founderPaths = () => {
   const home = homedir();
   const state = join(home, ".local/state/foreman");
+  const logs = join(home, "Library/Logs/foreman");
 
   return {
     home,
@@ -49,5 +58,7 @@ export const founderPaths = () => {
     releases: join(home, ".local/share/vulcancode/releases"),
     agent: join(home, "Library/LaunchAgents", `${labelOf("foremand")}.plist`),
     canary: join(home, "founder-canary"),
+    logs,
+    laneLogs: join(logs, "lanes"),
   };
 };

@@ -1,6 +1,10 @@
+import { lstatSync } from "node:fs";
 import type { Fields } from "../../packaging/json-fields.ts";
-import { jsonRecord } from "../../distribution/json.ts";
+import { sha256 } from "../../packaging/reviewed-notices.ts";
+import { isRecord, jsonRecord } from "../../distribution/json.ts";
 import { unixRpc } from "../drivers/unix-rpc.ts";
+import { ROLES } from "./configure.ts";
+import { FIXTURE_REPO } from "./fixture.ts";
 import { FOREMAN } from "./layout.ts";
 import {
   orInterrupted,
@@ -59,4 +63,266 @@ export function waitForForemand(
     },
     { clock },
   );
+}
+
+const CAPABILITY_RE = /v1\.[\w-]{20,}\.[\w-]{32,}/;
+const TOKEN_RE = /\bgh[oprsu]_|\bgithub_pat_|\bsk-or-/;
+
+/** Finds no known secret, and nothing that has the format of a capability or token. */
+export const isScrubbed = (content: string, secrets: readonly string[]) =>
+  !CAPABILITY_RE.test(content) &&
+  !TOKEN_RE.test(content) &&
+  secrets.every((secret) => !content.includes(secret));
+
+/** Whether a file is 0600, or a directory 0700, and belongs to this account. */
+export function isPrivate(path: string): boolean {
+  const entry = lstatSync(path);
+  const mode = entry.mode & 0o7777;
+
+  return (
+    entry.uid === process.getuid?.() &&
+    (entry.isDirectory()
+      ? mode === 0o700
+      : entry.isFile() && entry.nlink === 1 && mode === 0o600)
+  );
+}
+
+/** Whether each named rule holds. The names become assertion IDs. */
+export type Rules = Readonly<Record<string, boolean>>;
+
+const isRow = (value: unknown): value is Fields =>
+  isRecord(value) && Object.keys(value).length > 0;
+
+/** Screens are the only `.json` files with one value per line instead of one array. */
+const isArrayFile = (path: string) =>
+  path.endsWith(".json") && !path.startsWith("qa/screens/");
+
+/** Counts the records of a bundle file. A file that breaks the layout of its kind has none. */
+export function countRecords(path: string, content: string): number {
+  if (!content.endsWith("\n")) return 0;
+  try {
+    const parsed: unknown = isArrayFile(path)
+      ? JSON.parse(content)
+      : content
+          .slice(0, -1)
+          .split("\n")
+          .map((line): unknown => JSON.parse(line));
+
+    return Array.isArray(parsed) && parsed.every(isRow) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+type Field = (value: unknown) => boolean;
+type Shape = Readonly<Record<string, Field>>;
+
+const count: Field = (value) =>
+  Number.isSafeInteger(value) && Number(value) >= 0;
+
+const optional =
+  (field: Field): Field =>
+  (value) =>
+    value === null || field(value);
+
+const matches =
+  (pattern: RegExp): Field =>
+  (value) =>
+    typeof value === "string" && pattern.test(value);
+
+const memberOf = (values: readonly unknown[]): Field => {
+  const members = new Set(values);
+
+  return (value) => members.has(value);
+};
+
+const oneOf = (words: string) => memberOf(words.split(" "));
+
+const each = (names: string, field: Field): Shape =>
+  Object.fromEntries(names.split(" ").map((name) => [name, field]));
+
+const shaped =
+  (shape: Shape): Field =>
+  (value) =>
+    isRecord(value) &&
+    Object.keys(value).sort().join() === Object.keys(shape).sort().join() &&
+    Object.entries(shape).every(([name, field]) => field(value[name]));
+
+const optionalCount = optional(count);
+const uuid = matches(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+const commit = matches(/^[0-9a-f]{40}$/);
+const harness = oneOf("claude codex agy explicit unknown");
+const errorCode = oneOf(
+  "backend_error broker_error cancelled capture_failed concurrency_limit conflict daemon_restarted evidence_error forbidden git_error github_error image_error internal_error invalid_input invalid_json invalid_params io_error not_found payload_too_large qa_error rate_limited scope_mismatch shutting_down stale_pr store_error timeout vision_failed workspace_error other",
+);
+
+/** Rust numbers a secondary reviewer by 60 bits of a digest, plus one. */
+const MAX_SECONDARY = 2n ** 60n;
+
+const reviewerId: Field = (value) => {
+  if (value === "primary") return true;
+  if (typeof value !== "string") return false;
+  const [, digits] = /^secondary-([1-9]\d*)$/.exec(value) ?? [];
+
+  return digits !== undefined && BigInt(digits) <= MAX_SECONDARY;
+};
+
+const SHARED: Shape = {
+  ...each("schema_version", count),
+  ...each("ended_at_ms duration_ms bytes_dropped", optionalCount),
+  kind: oneOf("lane_generation review_job qa_assessment"),
+  repo: matches(/^repo-[0-9a-f]{12}$/),
+  /** The export replaces the name of any model that is not in Foreman's catalogue by `custom`. */
+  model: optional(
+    memberOf([
+      "custom",
+      ...Object.values(ROLES.roles).map(({ model }) => model),
+    ]),
+  ),
+  effort: optional(oneOf("low medium high xhigh max ultra")),
+  capture_status: oneOf(
+    "active complete truncated partial interrupted write_failed pruned unavailable",
+  ),
+};
+
+/** Fields that only the records of `foreman-reviewerd` and `foreman-qad` share. */
+const SIDECAR: Shape = {
+  head_sha: optional(commit),
+  corr_issue: optionalCount,
+  corr_attempt_id: optional(uuid),
+  corr_source: optional(oneOf("cap_claims founder_hint")),
+  harness: optional(harness),
+  error_code: optional(errorCode),
+  transcript_bytes: optionalCount,
+};
+
+/** The records of `crates/foreman-protocol/src/telemetry.rs`, by kind. */
+const RECORDS: Readonly<Record<string, Field>> = {
+  lane_generation: shaped({
+    ...SHARED,
+    ...each("issue attempt_num generation started_at_ms", count),
+    ...each("pr rounds_reported followups_count bytes_captured", optionalCount),
+    attempt_id: uuid,
+    role: optional(oneOf("implementer designer")),
+    skill: optional(oneOf("pair:implement pair:design custom")),
+    route: oneOf("primary routed fallback"),
+    account: oneOf("primary routed"),
+    harness,
+    current_lane_state: oneOf(
+      "starting running parked_armed resuming exited merged retired",
+    ),
+    outcome: optional(
+      oneOf(
+        "completed exited_with_pr hand_back ask_user not_actionable failed killed stopped signaled",
+      ),
+    ),
+    exit_code: optional(
+      oneOf(
+        "zero nonzero signaled not_logged_in exited_during_restart unknown",
+      ),
+    ),
+    phases_ms: shaped(
+      each("provision_ms spawn_ms first_observed_pr_ms", optionalCount),
+    ),
+  }),
+  review_job: shaped({
+    ...SHARED,
+    ...SIDECAR,
+    ...each("pr round discussion_exchanges", count),
+    ...each("origin_issue admitted_at_ms started_at_ms", optionalCount),
+    ...each("origin_attempt_id loop_id", optional(uuid)),
+    job_id: uuid,
+    reviewer_id: reviewerId,
+    job_kind: oneOf("review discuss other"),
+    scope: oneOf("full follow_up new_loop rebase ci_fix discuss other"),
+    state: oneOf("queued running completed failed stale cancelled other"),
+    verdict: optional(oneOf("approve request_changes comment other")),
+    phases_ms: optional(
+      shaped(
+        each(
+          "context_ms workspace_ms backend_ms verify_ms publish_ms",
+          optionalCount,
+        ),
+      ),
+    ),
+    findings_by_severity: optional(
+      shaped(each("low medium high blocker", count)),
+    ),
+    resolutions_by_disposition: optional(
+      shaped(each("fix discuss withdrawn maintained resolved", count)),
+    ),
+    verifier_decisions: optional(
+      shaped(each("kept rejected duplicate", count)),
+    ),
+  }),
+  qa_assessment: shaped({
+    ...SHARED,
+    ...SIDECAR,
+    ...each("screens_total screens_passed screens_failed", count),
+    ...each("vision_invoked started_at_ms", count),
+    pr: optionalCount,
+    assessment_id: uuid,
+    target_kind: oneOf("pr_screens default_branch"),
+    status: oneOf(
+      "running completed partial skipped already_assessed failed cancelled interrupted",
+    ),
+    phases_ms: optional(
+      shaped(
+        each("capture_ms baseline_ms vision_ms publish_ms", optionalCount),
+      ),
+    ),
+  }),
+};
+
+const isDocumented = (record: Fields) =>
+  RECORDS[String(record.kind)]?.(record) === true;
+
+/** Returns an empty record for a line that is not a JSON object, which then breaks each rule. */
+export function parseLine(line: string): Fields {
+  try {
+    return jsonRecord(JSON.parse(line));
+  } catch {
+    return {};
+  }
+}
+
+const orderOf = ({ kind, admitted_at_ms, started_at_ms }: Fields) =>
+  Number(
+    kind === "review_job" ? admitted_at_ms : (started_at_ms ?? Number.NaN),
+  );
+
+const PSEUDONYM = `repo-${sha256(FIXTURE_REPO).slice(0, 12)}`;
+
+/** Judges a whole `foreman telemetry export --scrub-repo-names` file. */
+export function telemetryRules(
+  content: string,
+  secrets: readonly string[],
+): Rules {
+  const records = content.replace(/\n$/, "").split("\n").map(parseLine);
+  const kinds = new Set(records.map(({ kind }) => kind));
+  const times = records.map(orderOf);
+
+  return {
+    "every record has schema version 1": records.every(
+      ({ schema_version }) => schema_version === 1,
+    ),
+    "lanes, reviews and assessments are all present": Object.keys(
+      RECORDS,
+    ).every((kind) => kinds.has(kind)),
+    "each repository appears only as its pseudonym":
+      records.every(({ repo }) => repo === PSEUDONYM) &&
+      FIXTURE_REPO.split("/").every((name) => !content.includes(name)),
+    "every record holds exactly its documented metadata":
+      records.every(isDocumented),
+    "every routed lane names its model only as custom": records.every(
+      ({ kind, account, model }) =>
+        kind !== "lane_generation" ||
+        account !== "routed" ||
+        model === "custom",
+    ),
+    "the records are ordered newest first": times.every(
+      (time, index) => time > 0 && time <= (times[index - 1] ?? Infinity),
+    ),
+    "no capability or token is present": isScrubbed(content, secrets),
+  };
 }

@@ -19,13 +19,22 @@ export interface LanePlan {
   note: string;
   /**
    * What follows the pull request. `hold` leaves the review to the suite, `review` asks for it and
-   * waits to be parked, and `hand-back` exits once the suite releases the lane.
+   * waits to be parked, and `hand-back` exits once the suite releases the lane. An `idle` lane
+   * opens no pull request and only holds its capability.
    */
-  after: "hold" | "review" | "hand-back";
+  after: "hold" | "review" | "hand-back" | "idle";
   requestChanges?: boolean;
   /** A resumed lane replaces this pull request on `main`, the commit that it conflicts with. */
   supersedes?: { pull: number; main: string };
 }
+
+/** Starts the line in which a lane prints secrets that `foremand` must redact. */
+export const LEAK_SENTINEL = "foreman-e2e-leak-sentinel";
+/** Synthetic values in the format of real tokens, assembled so that no scanner reports this file. */
+export const SYNTHETIC_TOKENS = [
+  `ghp_${"a1B2".repeat(9)}`,
+  `sk-or-v1-${"0c9d".repeat(16)}`,
+] as const;
 
 const PLAN_ENV = "FOREMAN_E2E_PLAN";
 const {
@@ -76,6 +85,11 @@ function command(
     );
 
   return stdout.trim();
+}
+
+function printSecrets(): void {
+  const secrets = [process.env.FOREMAN_LANE_CAP, ...SYNTHETIC_TOKENS];
+  console.log(`${LEAK_SENTINEL} ${secrets.join(" ")}`);
 }
 
 const git = (...args: string[]) => command("git", args);
@@ -260,6 +274,12 @@ export function fetchMain(
 export async function implement(): Promise<boolean> {
   const plan = readPlan();
   const { supersedes } = plan;
+  printSecrets();
+  if (plan.after === "idle") {
+    writeMarker("live", await captureCapability(REPO, CAPABILITY_FILE));
+
+    return true;
+  }
   configureIdentity();
   const base =
     supersedes === undefined

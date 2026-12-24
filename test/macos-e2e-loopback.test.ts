@@ -17,6 +17,7 @@ import {
   runProblems,
   type NestedResult,
 } from "../scripts/macos-e2e/lib/summary.ts";
+import { withHome } from "../scripts/macos-e2e/lib/provision.ts";
 import { withProgram } from "../scripts/macos-e2e/loopback/host-stage.ts";
 import { MAINTAINER } from "../scripts/macos-e2e/loopback/identities.ts";
 import {
@@ -314,4 +315,44 @@ test("the broker's launchd job changes its program and keeps every argument", ()
   );
   for (const template of [plist("/other"), plist(swap.from, swap.from)])
     assert.throws(() => withProgram(template, swap), /no single program/);
+});
+
+test("the founder's launchd job gains HOME and keeps everything else", () => {
+  const variables = (entries: string) =>
+    `<key>EnvironmentVariables</key>\n    <dict>${entries}\n    </dict>`;
+
+  const path = "\n        <key>PATH</key>\n        <string>/bin</string>";
+
+  const plist = (environment: string) =>
+    `<dict><array><string>/bin/foremand</string></array><key>ProcessType</key><string>Interactive</string>${environment}<key>Umask</key></dict>`;
+
+  for (const [home, escaped] of [
+    ["/Users/runner/e2e", "/Users/runner/e2e"],
+    [
+      `/a&b<c>"d"'e'/$&$1`,
+      "/a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;/$&amp;$1",
+    ],
+  ] as const) {
+    const entry = `\n        <key>HOME</key>\n        <string>${escaped}</string>`;
+    for (const kept of [path, ""])
+      assert.equal(
+        withHome(plist(variables(kept)), home),
+        plist(variables(entry + kept)),
+      );
+  }
+  const complete = variables(path);
+  for (const environment of [
+    "",
+    "<key>EnvironmentVariables</key>",
+    "<key>EnvironmentVariables</key><string>x</string>",
+    complete.replace("</dict>", ""),
+    complete.replace("</string>", ""),
+    complete.replace("PATH", "HOME"),
+    complete + complete,
+  ])
+    assert.throws(
+      () => withHome(plist(environment), "/home"),
+      /no single environment/,
+      environment,
+    );
 });

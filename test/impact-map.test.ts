@@ -31,6 +31,7 @@ const suites = [
 ] as const;
 const [upgrade, , lifecycle, races, visual, restart] = suites;
 const qaSuites = [upgrade, visual];
+const cliSuites = suites.filter((suite) => suite !== races);
 const rawMap = fs.readFileSync(
   join(root, "verification/impact-map.yaml"),
   "utf8",
@@ -158,10 +159,16 @@ test("the floor classifies local and workspace paths", () => {
     ".github/workflows/build-binaries.yml": [upgrade],
     ".github/workflows/promote-release.yml": [upgrade],
     "contract/schema/foreman-config.schema.json": suites,
+    "crates/foreman-cli/src/logs.rs": cliSuites,
+    "crates/foreman-cli/src/debug_bundle.rs": cliSuites,
+    "crates/foreman-cli/src/telemetry.rs": cliSuites,
+    "crates/foremand/src/rpc/observability.rs": suites,
     "crates/foreman-e2e/tests/foo.rs": [],
     "crates/foreman-bench/src/soak.rs": [],
     "crates/foreman-test-support/src/lib.rs": [],
     "docs/testing.md": [],
+    "scripts/macos-e2e/run.ts": [],
+    "scripts/macos-e2e/drivers/isolation-probes.ts": [],
     "README.md": [],
     "SECURITY.md": [],
     "pilot/example/foreman.yml": [],

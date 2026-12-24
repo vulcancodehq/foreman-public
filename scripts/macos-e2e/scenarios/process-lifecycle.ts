@@ -8,6 +8,7 @@ import {
   text,
   type Fields,
 } from "../../packaging/json-fields.ts";
+import { LANE_CASES, LIVE_CASES } from "../drivers/isolation-probes.ts";
 import { SEEDS } from "../lib/configure.ts";
 import { pathExists } from "../lib/absence.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
@@ -30,6 +31,7 @@ import {
   RUN_DIR,
   SHARED,
 } from "../lib/layout.ts";
+import { checkProbes } from "../lib/probes.ts";
 import {
   asUser,
   isGone,
@@ -46,7 +48,9 @@ import {
   reclaimLane,
   registerRepository,
   requestExit,
+  runProbes,
   stopLane,
+  takeCapability,
   withLane,
   type Lane,
 } from "../lib/repository.ts";
@@ -207,12 +211,12 @@ async function withTrackedLane(
   });
 }
 
-async function killForemand(check: Check): Promise<void> {
+async function killForemand(check: Check, phase: string): Promise<void> {
   await crashForemand();
   await waitForForemand(false);
   const leaks = await foremandLeaks();
   check(
-    "recovery: the automatic successor inherits no listed credential or proxy",
+    `${phase}: the automatic successor inherits no listed credential or proxy`,
     leaks.length === 0,
     leaks,
   );
@@ -250,9 +254,33 @@ async function checkIndependentExit(
   await checkReclaimed(check, "recovered exit", lane);
 }
 
+/** Presents a capability that this suite kept to `foremand-lane.sock`, as the lane's account. */
+async function checkCapability(
+  check: Check,
+  [phase, capability, state]: readonly [string, string, "live" | "revoked"],
+): Promise<void> {
+  checkProbes(check, phase, {
+    reported: await runProbes("primary", ["lane", FIXTURE_REPO], {
+      input: capability,
+    }),
+    cases: LANE_CASES[state],
+  });
+}
+
+/** Later instances of `foremand` know only the stored hash of the capability that this returns. */
+async function heldCapability(check: Check, lane: Lane): Promise<string> {
+  checkProbes(check, "recovery: the capability before the crash", {
+    reported: await readMarker(lane, "live"),
+    cases: LIVE_CASES,
+  });
+
+  return takeCapability("primary");
+}
+
 async function checkRecoveredStop(
   check: Check,
   { lane, pids, groups }: TrackedLane,
+  capability: string,
 ): Promise<void> {
   const stopped = await stopLane(lane);
   check(
@@ -260,19 +288,32 @@ async function checkRecoveredStop(
     stopped.new_state === "exited" && (await allGone(pids, groups)),
     stopped,
   );
+  const revoked = [capability, "revoked"] as const;
+  await checkCapability(check, ["recovered stop: the capability", ...revoked]);
+  await killForemand(check, "revocation");
+  await checkCapability(check, [
+    "revocation: the capability after another crash",
+    ...revoked,
+  ]);
   await checkReclaimed(check, "recovered stop", lane);
 }
 
 async function killDaemonAndReattach(host: Host, check: Check): Promise<void> {
   await withTrackedLane(host, { issue: 22, script: "hold" }, async (held) => {
+    const capability = await heldCapability(check, held.lane);
     const second = { issue: 23, script: "exit" } as const;
     await withTrackedLane(host, second, async (ending) => {
-      await killForemand(check);
+      await killForemand(check, "recovery");
       await checkReattached(check, "recovered stop", held);
+      await checkCapability(check, [
+        "recovery: the capability after the crash",
+        capability,
+        "live",
+      ]);
       await checkReattached(check, "recovered exit", ending);
       await checkIndependentExit(check, ending);
     });
-    await checkRecoveredStop(check, held);
+    await checkRecoveredStop(check, held, capability);
   });
 }
 

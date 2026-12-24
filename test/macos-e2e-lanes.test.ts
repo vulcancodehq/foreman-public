@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import {
-  CommandFailure,
-  PublicFailure,
-} from "../scripts/macos-e2e/lib/failure.ts";
+import { CommandFailure } from "../scripts/macos-e2e/lib/failure.ts";
 import { checkDoctor } from "../scripts/macos-e2e/lib/inspect.ts";
 import {
   interruptCommands,
@@ -13,18 +10,19 @@ import {
   type Executor,
 } from "../scripts/macos-e2e/lib/process.ts";
 import {
+  capabilityFile,
   launchLane,
   stopLane,
   withLane,
 } from "../scripts/macos-e2e/lib/repository.ts";
 import { recordScenario } from "../scripts/macos-e2e/lib/summary.ts";
 import { FakeForemand } from "./support/fake-foremand.ts";
-import { FakeServices, commandExit } from "./support/macos-e2e.ts";
-
-const POLLING_MS = 45_000;
-
-const isPublicFailure = (error: unknown) =>
-  error instanceof PublicFailure && !(error instanceof CommandFailure);
+import {
+  FakeServices,
+  POLLING_MS,
+  commandExit,
+  isPublicFailure,
+} from "./support/macos-e2e.ts";
 
 const REQUIRED = [
   "github_sync",
@@ -199,11 +197,30 @@ const HOST = { artifacts: { headSha: "a".repeat(40) } };
 
 function stockLanes(t: TestContext) {
   const foremand = new FakeForemand(t);
-  const { execute, clock } = foremand;
-  const options = { execute, clock };
+  /** The capability files that exist, and the lanes that ran when one was removed. */
+  const [files, runningAtRemoval] = [new Set<string>(), new Set<number>()];
+
+  const execute: Executor = async (program, args, options) => {
+    if (program !== "/usr/bin/sudo") {
+      const launched = await foremand.execute(program, args, options);
+      if (args.includes("launch")) files.add(capabilityFile("primary"));
+
+      return launched;
+    }
+    assert.deepEqual(args.slice(-4, -1), ["/bin/rm", "-f", "--"]);
+    assert.equal(options.uninterruptible, true);
+    files.delete(args.at(-1) ?? "");
+    for (const issue of foremand.running) runningAtRemoval.add(issue);
+
+    return commandExit(0);
+  };
+
+  const options = { execute, clock: foremand.clock };
 
   return {
     foremand,
+    files,
+    runningAtRemoval,
     launch: (issue: number) =>
       launchLane(HOST, issue, {
         account: "primary",
@@ -211,7 +228,7 @@ function stockLanes(t: TestContext) {
         ...options,
       }),
     during: <T>(issue: number, work: () => Promise<T>) =>
-      withLane({ issue }, work, options),
+      withLane({ issue, account: "primary" }, work, options),
     stop: (issue: number) => stopLane({ issue }, options),
   };
 }
@@ -327,6 +344,20 @@ test("a finished lane fails its scenario if its issue stays open", async (t) => 
       behaviour,
     );
   }
+});
+
+test("no file keeps the capability of a lane that passed, failed or never started", async (t) => {
+  const { files, foremand, launch, during, stop, ...lanes } = stockLanes(t);
+  await launch(11);
+  assert.equal(files.size, 1);
+  await during(11, () => stop(11));
+  assert.equal(files.size, 0);
+  await launch(12);
+  await assert.rejects(during(12, () => Promise.reject(new Error("failed"))));
+  assert.equal(files.size, 0);
+  foremand.refused.add("launch");
+  await assert.rejects(launch(21));
+  assert.deepEqual([files.size, lanes.runningAtRemoval.size], [0, 0]);
 });
 
 test("an interruption aborts the webhook in flight, and cleanup sends no other", async (t) => {

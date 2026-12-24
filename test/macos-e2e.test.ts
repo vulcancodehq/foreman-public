@@ -3,13 +3,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import {
-  FENCE_CASES,
-  FILE_CASES,
-  LIVE_CASES,
-  PEER_CASES,
-  REVOKED_CASES,
-} from "../scripts/macos-e2e/drivers/isolation-probes.ts";
+import * as probes from "../scripts/macos-e2e/drivers/isolation-probes.ts";
 import {
   accountPresence,
   jobPresence,
@@ -308,9 +302,13 @@ test("the verdict fails closed on an incomplete or unexpected run", () => {
 
 test("a lane's report must hold exactly the expected cases and codes", () => {
   for (const cases of [
-    { ...FILE_CASES, ...PEER_CASES },
-    { ...FENCE_CASES, ...LIVE_CASES },
-    REVOKED_CASES,
+    { ...probes.FILE_CASES, ...probes.PEER_CASES, ...probes.CAPABILITY_CASES },
+    { ...probes.FENCE_CASES, ...probes.LIVE_CASES },
+    probes.REVOKED_CASES,
+    probes.FOREIGN_CASES,
+    probes.NOT_OWNED_CASES,
+    probes.OWNED_CASES,
+    ...Object.values(probes.LANE_CASES),
   ]) {
     const report = Object.fromEntries(
       Object.entries(cases).map(([name, [code]]) => [name, code]),

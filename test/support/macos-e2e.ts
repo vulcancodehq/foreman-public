@@ -1,10 +1,17 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { TestContext } from "node:test";
+import { jsonRecord } from "../../scripts/distribution/json.ts";
+import { PEER_CASES } from "../../scripts/macos-e2e/drivers/isolation-probes.ts";
 import { USERS } from "../../scripts/macos-e2e/lib/accounts.ts";
+import {
+  CommandFailure,
+  PublicFailure,
+} from "../../scripts/macos-e2e/lib/failure.ts";
 import { writeGhFixture } from "../../scripts/macos-e2e/lib/fake-gh.ts";
 import { FIXTURE_REPO } from "../../scripts/macos-e2e/lib/fixture.ts";
 import {
@@ -21,15 +28,17 @@ import {
   type RuleKind,
 } from "../../scripts/macos-e2e/lib/packet-filter.ts";
 import { releaseAssets } from "../../scripts/macos-e2e/lib/prepared.ts";
-import type {
-  Clock,
-  Execution,
-  Executor,
+import {
+  run,
+  type Clock,
+  type Execution,
+  type Executor,
 } from "../../scripts/macos-e2e/lib/process.ts";
 import {
   emptySummary,
   type RunSummary,
 } from "../../scripts/macos-e2e/lib/summary.ts";
+import type { Fields } from "../../scripts/packaging/json-fields.ts";
 import { sha256 } from "../../scripts/packaging/reviewed-notices.ts";
 
 export const HOST_UIDS = new Map(
@@ -294,4 +303,83 @@ export function denySignals(t: TestContext): () => Promise<void> {
   t.after(endChildren);
 
   return endChildren;
+}
+
+/** How long the suite polls a live service by default. */
+export const POLLING_MS = 45_000;
+
+export const isPublicFailure = (error: unknown) =>
+  error instanceof PublicFailure && !(error instanceof CommandFailure);
+
+/** A synthetic lane capability in the real wire format. */
+export const CAPABILITY = `v1.${"c1aims".repeat(8)}.${"s1gned".repeat(8)}`;
+
+interface LaneRequest {
+  socket: string;
+  op: string;
+  params: Fields;
+}
+
+const LANE_SOCKETS = new Set(
+  Object.keys(PEER_CASES).map((name) => name.split(" ")[0] ?? ""),
+);
+
+/** Serves every socket that the probes call. `answer` returns "ok" or `code: message`. */
+async function fakeDaemons(
+  t: TestContext,
+  answer: (request: LaneRequest) => string,
+) {
+  const runDir = temporaryDirectory(t);
+  const requests: LaneRequest[] = [];
+  for (const name of LANE_SOCKETS) {
+    const server = createServer((socket) => {
+      socket.once("data", (frame: Buffer) => {
+        const text = frame.subarray(4).toString();
+        const { id, op, params } = jsonRecord(JSON.parse(text));
+        const fields = jsonRecord(params);
+        const request = { socket: name, op: String(op), params: fields };
+        requests.push(request);
+        const [code, message] = answer(request).split(": ");
+        const body = Buffer.from(
+          JSON.stringify({
+            v: 1,
+            id,
+            ok: code === "ok",
+            error: { code, message },
+          }),
+        );
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(body.length);
+        socket.end(Buffer.concat([header, body]));
+      });
+    });
+    const path = join(runDir, name);
+    mkdirSync(dirname(path), { recursive: true });
+    server.listen(path);
+    await once(server, "listening");
+
+    t.after(() => server.close());
+  }
+
+  return { runDir, requests };
+}
+
+const PROBES = resolve(
+  import.meta.dirname,
+  "../../scripts/macos-e2e/drivers/isolation-probes.ts",
+);
+
+/** Runs one mode of the isolation probes against fake daemons, with `CAPABILITY` on its stdin. */
+export async function runProbe(
+  t: TestContext,
+  args: readonly string[],
+  answer: (request: LaneRequest) => string,
+) {
+  const { runDir, requests } = await fakeDaemons(t, answer);
+  const { stdout } = await run(process.execPath, [PROBES, ...args], {
+    input: CAPABILITY,
+    env: { PATH: process.env.PATH, FOREMAN_E2E_RUN_DIR: runDir },
+  });
+
+  return { stdout, requests, report: jsonRecord(JSON.parse(stdout)) };
 }

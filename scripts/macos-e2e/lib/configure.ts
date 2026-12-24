@@ -231,7 +231,7 @@ export async function configureReviewerAndQa(
 
 export const IMPLEMENTER = { model: "sonnet", effort: "high" };
 
-const ROLES = {
+export const ROLES = {
   version: 1,
   revision: 1,
   updated_at: "2026-01-01T00:00:00Z",

@@ -23,6 +23,8 @@ export interface Stage {
   mirror: string;
   foreman: (args: readonly string[], options?: CliOptions) => Promise<Fields>;
   pair: (args: readonly string[], options?: CliOptions) => Promise<Fields>;
+  /** The exit status of a `foreman` command that may fail. */
+  exitCode: (args: readonly string[]) => Promise<number>;
   /** The watch events after `since`, oldest first. */
   events: (since: number) => Promise<Fields[]>;
   /** Launch flags that the lane driver needs on this host. */
@@ -32,8 +34,23 @@ export interface Stage {
   exists: (path: string) => Promise<boolean>;
   /** Reads a marker that the lane driver wrote, or null when it wrote none. */
   marker: (lane: LaneFiles, name: string) => Promise<Fields | null>;
-  /** Uses the lane's last capability on `relay.sock` and `foremand-lane.sock`. */
-  probeRevoked: (account: LaneAccount) => Promise<Fields>;
+  /** Polls every lane socket until each one refuses the capability, and returns the last report. */
+  settledRevocation: (
+    account: LaneAccount,
+    capability: string,
+  ) => Promise<Fields>;
+  /** Runs one mode of the isolation probes as a lane account, with a capability on its stdin. */
+  probe: (
+    account: LaneAccount,
+    args: readonly string[],
+    capability?: string,
+  ) => Promise<Fields>;
+  /** Takes the capability that the account's newest lane recorded, and removes its file. */
+  takeCapability: (account: LaneAccount) => Promise<string>;
+  /** Removes that file if nothing took the capability. */
+  discardCapability: (account: LaneAccount) => Promise<unknown>;
+  /** The owner, mode and type of a path that the founder cannot read. */
+  ownership: (path: string) => Promise<string>;
   diagnose: (op: string, params: object) => Promise<RpcReply>;
   /** Ends `foremand` with SIGKILL and returns once its successor serves. */
   killForemand: () => Promise<{ before: number; after: number }>;

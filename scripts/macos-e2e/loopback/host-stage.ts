@@ -41,7 +41,15 @@ import {
 import type { LoopbackArtifacts } from "../lib/prepared.ts";
 import { asUser, isGone, processGroup, sudo } from "../lib/process.ts";
 import { ensureFullHost, installAgent } from "../lib/provision.ts";
-import { capabilityFile, registerCheckout } from "../lib/repository.ts";
+import {
+  capabilityFile,
+  discardCapability,
+  registerCheckout,
+  runProbes,
+  settledRevocation,
+  takeCapability,
+  withCleanup,
+} from "../lib/repository.ts";
 import { fenced } from "../lib/seatbelt.ts";
 import {
   bootOut,
@@ -254,6 +262,12 @@ const hostStage = (github: FakeGithub, headSha: string): Stage => ({
   mirror: join(MIRRORS, "mirrors", `${FIXTURE_REPO}.git`),
   foreman: foremanJson,
   pair: (args, options) => cliJson(PAIR, args, options?.allowFailure),
+  exitCode: async (args) => {
+    const command = [FOREMAN, ...args, "--json"];
+    const options = { timeoutMs: 90_000, allowFailure: true };
+
+    return (await fenced(command, options)).code;
+  },
   events: watchEvents,
   laneEnvironment: (account) => [
     `FOREMAN_E2E_CAPABILITY_FILE=${capabilityFile(account)}`,
@@ -272,21 +286,13 @@ const hostStage = (github: FakeGithub, headSha: string): Stage => ({
 
     return isRecord(marker) ? marker : null;
   },
-  probeRevoked: async (account) => {
-    const { stdout } = await asUser(
-      USERS[account],
-      [
-        NODE,
-        `${DRIVERS}/isolation-probes.ts`,
-        "revoked",
-        FIXTURE_REPO,
-        capabilityFile(account),
-      ],
-      { timeoutMs: 70_000 },
-    );
-
-    return jsonRecord(JSON.parse(stdout));
-  },
+  settledRevocation: (account, capability) =>
+    settledRevocation(account, capability),
+  probe: (account, args, input) => runProbes(account, args, { input }),
+  takeCapability: (account) => takeCapability(account),
+  discardCapability: (account) => discardCapability(account),
+  ownership: async (path) =>
+    (await sudo(["/usr/bin/stat", "-f", "%Su %Lp %HT", path])).stdout.trim(),
   diagnose: (op, params) =>
     founderRpc(join(RUN_DIR, "diag/diag.sock"), op, params),
   killForemand: async () => {
@@ -316,7 +322,14 @@ async function openStage(host: Host): Promise<Stage> {
       secret: WEBHOOK_SECRET,
     },
   });
-  host.closeLoopback = () => github.close();
+  host.closeLoopback = () =>
+    withCleanup(
+      () => github.close(),
+      async () => {
+        for (const account of ["primary", "routed"] as const)
+          await discardCapability(account);
+      },
+    );
   const { origin } = github;
   await verifyLowPort(host, Number(new URL(origin).port));
   await swapBroker(host);

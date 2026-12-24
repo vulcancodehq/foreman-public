@@ -46,6 +46,7 @@ import {
   neverCovered,
   passedCheck,
 } from "../loopback/check-evidence.ts";
+import { checkDesignLog, laneCapability } from "./observability.ts";
 
 const MILESTONE = "v3";
 const [REVIEW = ""] = REQUIRED_CHECKS;
@@ -221,16 +222,19 @@ async function checkDelegation(
   );
 }
 
+/** Lands or abandons the covered change, and returns the capability of its lane. */
 async function landCovered(
   stage: Stage,
   check: Check,
   covered: Covered,
-): Promise<void> {
+): Promise<string> {
   const { label, issue } = covered;
   const cursor = await eventCursor(stage);
   const lane = await launch(stage, issue, { after: "review" });
-  await withLane(stage, lane, async () => {
+
+  return withLane(stage, lane, async () => {
     const pull = await lanePull(stage, lane);
+    const capability = await laneCapability(stage, lane);
     await checkDelegation(stage, check, { ...covered, pull });
     await waitForEvent(
       stage,
@@ -248,10 +252,14 @@ async function landCovered(
       reviewedWebhooks(pull, [REVIEW, CLASSIFICATION, GATE]),
     ]);
     if (label === "design") {
+      await checkDesignLog(stage, check, {
+        attemptId: lane.attemptId,
+        secrets: [capability],
+      });
       await abandon(stage, pull);
       await waitForLane(stage, lane, "retired");
 
-      return;
+      return capability;
     }
     const delegated = pull.headSha;
     await finishCi(stage, delegated);
@@ -262,6 +270,8 @@ async function landCovered(
       pull.mergedAt !== null && pull.headSha === delegated,
       pull,
     );
+
+    return capability;
   });
 }
 
@@ -291,10 +301,11 @@ async function withAutonomousRole(
   );
 }
 
+/** Returns the capabilities of the lanes that it ran, which no record may hold. */
 export async function delegatedAcceptance(
   stage: Stage,
   check: Check,
-): Promise<void> {
+): Promise<string[]> {
   check(
     "authority: no role or grant is active before the delegation",
     await isInactive(stage),
@@ -306,20 +317,24 @@ export async function delegatedAcceptance(
     milestone: MILESTONE,
     file: ACCEPTANCE_FILES.change,
   });
+  const capabilities: string[] = [];
   await withAutonomousRole(stage, check, async (revision) => {
-    await landCovered(stage, check, {
+    const designer = await landCovered(stage, check, {
       label: "design",
       issue: design,
       subject: product.number,
       action: "design-approval",
       revision,
     });
-    await landCovered(stage, check, {
+    const implementer = await landCovered(stage, check, {
       label: "acceptance",
       issue: change,
       subject: change.number,
       action: "acceptance-change",
       revision,
     });
+    capabilities.push(designer, implementer);
   });
+
+  return capabilities;
 }

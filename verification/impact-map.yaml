@@ -27,6 +27,7 @@ docs_only:
     - verification/tla/
     - .agents/
     - pilot/
+    - scripts/macos-e2e/
     - packages/workflow/tests/
     - contract/examples/
     - contract/fixtures/

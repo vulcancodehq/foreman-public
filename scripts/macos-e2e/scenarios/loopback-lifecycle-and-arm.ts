@@ -1,12 +1,18 @@
-import { isRecord } from "../../distribution/json.ts";
-import { rows } from "../../packaging/json-fields.ts";
-import { REVOKED_CASES } from "../drivers/isolation-probes.ts";
+import { isRecord, jsonRecord } from "../../distribution/json.ts";
+import { rows, text } from "../../packaging/json-fields.ts";
+import {
+  LIVE_CASES,
+  NOT_OWNED_CASES,
+  OWNED_CASES,
+  REVOKED_CASES,
+  type Target,
+} from "../drivers/isolation-probes.ts";
 import { FIXTURE_REPO } from "../lib/fixture.ts";
 import { until } from "../lib/process.ts";
 import { checkProbes } from "../lib/probes.ts";
 import type { Check } from "../lib/summary.ts";
 import { CI_CHECK, TARGETS, PR_CHECK } from "../loopback/fixture-repository.ts";
-import { appActorOf } from "../loopback/identities.ts";
+import { MAINTAINER, appActorOf } from "../loopback/identities.ts";
 import type { Stage } from "../loopback/stage.ts";
 import {
   eventCursor,
@@ -35,6 +41,7 @@ import {
 } from "../loopback/pull-steps.ts";
 import type { Pull } from "../loopback/model.ts";
 import { checkNamed, passedCheck } from "../loopback/check-evidence.ts";
+import { checkArmedRecords, laneCapability } from "./observability.ts";
 
 const MILESTONE = "v1";
 const REVIEW = "Pair review";
@@ -77,7 +84,7 @@ const announcedStatuses = ({ github }: Stage, id: number) =>
 async function checkParked(
   stage: Stage,
   check: Check,
-  { lane, pull, cursor }: ArmedLane,
+  { lane, pull, cursor, capability }: ArmedLane & { capability: string },
 ): Promise<void> {
   const parked = await waitForEvent(
     stage,
@@ -102,7 +109,7 @@ async function checkParked(
     { parked, armed: pull.autoMerge },
   );
   checkProbes(check, "armed: the parked lane", {
-    reported: await stage.probeRevoked("primary"),
+    reported: await stage.settledRevocation(lane.account, capability),
     cases: REVOKED_CASES,
   });
 }
@@ -166,10 +173,91 @@ async function armAndMerge(stage: Stage, check: Check): Promise<void> {
     );
     const noticeId = await openNotice(stage, check, pull);
     const armed = { issue, lane, pull, cursor, noticeId };
-    await checkParked(stage, check, armed);
+    const capability = await laneCapability(stage, lane);
+    await checkParked(stage, check, { ...armed, capability });
+    const secrets = [capability];
+    await checkArmedRecords(stage, check, { lane, pull, secrets });
     await finishCi(stage, pull.headSha);
     await checkMerged(stage, check, armed);
   });
+}
+
+/** Runs `work` beside a lane of another issue and account, which only holds its capability. */
+async function besideIdleLane(
+  stage: Stage,
+  check: Check,
+  work: (capability: string) => Promise<void>,
+): Promise<void> {
+  const issue = await fileIssue(stage, {
+    title: "Hold a capability beside another lane",
+    milestone: MILESTONE,
+    file: TARGETS.review,
+  });
+  const lane = await launch(stage, issue, { after: "idle", account: "routed" });
+  const presented = await withLane(stage, lane, async () => {
+    const capability = await laneCapability(stage, lane, "live");
+    checkProbes(check, "isolation: the other lane's capability", {
+      reported: jsonRecord(await stage.marker(lane, "live")),
+      cases: LIVE_CASES,
+    });
+    await work(capability);
+
+    return capability;
+  });
+  await waitForLane(stage, lane, "exited");
+  checkProbes(check, "isolation: the other lane after its stop", {
+    reported: await stage.settledRevocation(lane.account, presented),
+    cases: REVOKED_CASES,
+  });
+  const number = String(issue.number);
+  await stage.foreman(["retire", FIXTURE_REPO, number, "--founder"]);
+  await stage.github.exclusively(() =>
+    stage.github.product.issues.update(
+      issue.number,
+      { state: "closed", stateReason: "not_planned" },
+      MAINTAINER,
+    ),
+  );
+}
+
+/** A lane's capability reaches the pull request and job of its own issue, and no others. */
+async function checkOwnership(
+  stage: Stage,
+  check: Check,
+  { lane, pull }: Pick<ArmedLane, "lane" | "pull">,
+): Promise<void> {
+  const selector = `pr:${String(pull.number)}`;
+  const { job } = await stage.foreman([
+    "logs",
+    "review",
+    selector,
+    "--repo",
+    FIXTURE_REPO,
+  ]);
+  const target = JSON.stringify({
+    repo: FIXTURE_REPO,
+    pr: pull.number,
+    head: pull.headSha,
+    base: pull.baseSha,
+    job: text(jsonRecord(job), "job_id"),
+  } satisfies Target);
+  const own = await laneCapability(stage, lane);
+
+  const checkOwn = async (phase: string) => {
+    checkProbes(check, `isolation: the owning lane ${phase}`, {
+      reported: await stage.probe(lane.account, ["owned", target], own),
+      cases: OWNED_CASES,
+    });
+  };
+
+  await checkOwn("before the refusals");
+  await besideIdleLane(stage, check, async (capability) => {
+    checkProbes(check, "isolation: a lane of another issue", {
+      reported: await stage.probe("routed", ["not-owned", target], capability),
+      cases: NOT_OWNED_CASES,
+    });
+  });
+  await checkOwn("after the refusals");
 }
 
 async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
@@ -199,6 +287,7 @@ async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
       verdict === "approve" && pull.autoMerge === null,
       { verdict, status },
     );
+    await checkOwnership(stage, check, { lane, pull });
     await setHold(stage, issue, false);
     const reviewed = pull.headSha;
     const report = await stage.foreman([

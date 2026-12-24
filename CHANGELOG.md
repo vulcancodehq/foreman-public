@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.325.1 — 2026-12-24
+
+- fix(ci): eliminate macos-e2e and lane\_lifecycle test flakes (#2034) ([037f953](https://github.com/vulcancodehq/foreman/commit/037f953f9c3a6fbb6a2f879695b739b4fb61c125)).
+
 ## 0.325.0 — 2026-12-24
 
 ### feat(observability): add unified foreman logs, local debug-bundle, and metadata-only telemetry export

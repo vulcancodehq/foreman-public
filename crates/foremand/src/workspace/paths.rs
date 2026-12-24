@@ -32,6 +32,14 @@ pub(super) fn io_path(path: &Path, source: io::Error) -> ForemandError {
         source,
     }
 }
+pub(super) fn create_err(path: &Path, err: Errno) -> ForemandError {
+    let source = io_path(path, err.into());
+    if err == Errno::EEXIST {
+        ForemandError::WorkspaceEntryExists(Box::new(source))
+    } else {
+        source
+    }
+}
 pub(super) fn errno_err(op: &str, path: &Path, err: Errno) -> ForemandError {
     ws_err(format!(
         "{op}({}): {}",

@@ -106,6 +106,7 @@ struct RecordingBroker {
     signing_secret: Option<CapabilitySecret>,
     mint_gates: Mutex<HashMap<u64, CallGate>>,
     revoke_gates: Mutex<HashMap<Uuid, CallGate>>,
+    fail_mint: AtomicBool,
     block_revoke: AtomicBool,
     stall_revokes: AtomicBool,
     revoke_entered: Notify,
@@ -149,6 +150,9 @@ impl BrokerClient for RecordingBroker {
             let gate = self.mint_gates.lock().unwrap().remove(&r.issue);
             if let Some(gate) = gate {
                 gate.wait().await;
+            }
+            if self.fail_mint.load(Ordering::SeqCst) {
+                return Err(ForemandError::BrokerUnavailable("injected".into()));
             }
             let cap_id = Uuid::new_v4();
             let claims = CapClaims {
@@ -2511,6 +2515,463 @@ async fn restricted_resume_checks_and_creates_workspaces_as_the_lane_user() {
     }
 }
 
+type EditRequest = fn(&mut Value);
+type EditReply = fn(&Value, &mut CommandOutput);
+
+#[derive(Default)]
+struct LaneCommands {
+    ops: Mutex<Vec<String>>,
+    edit_request: Mutex<Option<EditRequest>>,
+    edit_reply: Mutex<Option<EditReply>>,
+}
+impl LaneCommands {
+    fn exec(
+        &self,
+        prog: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> ForemandResult<CommandOutput> {
+        if prog != foreman_runtime::SUDO_BIN_PATH {
+            return OsCommandRunner::default().run("/usr/bin/true", &[]);
+        }
+        let op = args[args.iter().position(|arg| arg == "workspace-op").unwrap() + 1].clone();
+        let (prog, args) = (&args[4], &args[5..]);
+        let Some(stdin) = stdin.filter(|_| op.starts_with("prepare-")) else {
+            self.ops.lock().unwrap().push(op);
+            return match stdin {
+                Some(stdin) => OsCommandRunner::default().run_with_stdin(prog, args, stdin),
+                None => OsCommandRunner::default().run(prog, args),
+            };
+        };
+        self.ops.lock().unwrap().push(op);
+        let mut request = serde_json::from_slice(stdin)?;
+        if let Some(edit) = *self.edit_request.lock().unwrap() {
+            edit(&mut request);
+        }
+        let stdin = serde_json::to_vec(&request)?;
+        let mut out = OsCommandRunner::default().run_with_stdin(prog, args, &stdin)?;
+        if let Some(edit) = *self.edit_reply.lock().unwrap() {
+            edit(&request, &mut out);
+        }
+        Ok(out)
+    }
+    fn take_ops(&self) -> Vec<String> {
+        std::mem::take(&mut *self.ops.lock().unwrap())
+    }
+}
+impl CommandRunner for LaneCommands {
+    fn run(&self, prog: &str, args: &[String]) -> ForemandResult<CommandOutput> {
+        self.exec(prog, args, None)
+    }
+    fn run_with_stdin(
+        &self,
+        prog: &str,
+        args: &[String],
+        stdin: &[u8],
+    ) -> ForemandResult<CommandOutput> {
+        self.exec(prog, args, Some(stdin))
+    }
+}
+
+struct RestrictedDaemon {
+    h: ForemandDaemon,
+    lanes: Arc<LaneCommands>,
+    rt: Arc<GatedPosixRuntime>,
+    broker: Arc<RecordingBroker>,
+    account_root: PathBuf,
+    _origin: TestGitRepo,
+}
+impl RestrictedDaemon {
+    async fn start(dir: &Path, port: u16) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let (origin, sha) = create_bare_origin();
+        let mut cfg = test_cfg(dir, WorkspaceProvisioningMode::GitCow);
+        cfg.default_lane_program = None;
+        cfg.default_lane_args.clear();
+        cfg.lane_identity = LaneIdentityPolicy::RestrictedUsers {
+            primary_user: "nobody".into(),
+            routed_user: "nobody".into(),
+            signal_authority: SudoSignalAuthority::default(),
+            wrapper_path: None,
+        };
+        let script = dir.join("fake-claude");
+        fs::write(&script, "#!/bin/sh\nexec sleep 300\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.harness_commands
+            .insert(foreman_protocol::HarnessKind::Claude, script);
+        write_roles_file(
+            &cfg.roles_file_path,
+            json!({"implementer":{"model":"sonnet","effort":"high"}}),
+        );
+        let lanes = Arc::new(LaneCommands::default());
+        let mut rt = GatedPosixRuntime::new(port, 4, None);
+        Arc::get_mut(&mut rt).unwrap().lane_sim = Some(Arc::new(LaneSim {
+            calls: Mutex::default(),
+            hidden: Mutex::default(),
+        }));
+        let access = OsWorkspaceAccessPreparer::with_runner_for_tests(lanes.clone(), None)
+            .with_lane_home_for_tests(dir.canonicalize().unwrap());
+        let broker = RecordingBroker::new();
+        let h = builder(dir, cfg, broker.clone(), rt.clone(), T0)
+            .with_workspace_access(Arc::new(access))
+            .with_workspace_deleter(Arc::new(OsRestrictedWorkspaceDeleter::with_runner(
+                lanes.clone(),
+            )))
+            .start()
+            .await
+            .unwrap();
+        let account_root = h.try_lifecycle().unwrap().workspaces_root().join("primary");
+        fs::create_dir(&account_root).unwrap();
+        fs::set_permissions(&account_root, fs::Permissions::from_mode(0o700)).unwrap();
+        register_repo(h.socket_path(), Some(origin.origin_url()), &sha, CFG_YAML).await;
+        for issue in 1..=3 {
+            put_issue(&h, ready_issue(issue, &sha, &[&format!("src/{issue}.rs")])).await;
+        }
+        let this = Self {
+            h,
+            lanes,
+            rt,
+            broker,
+            account_root,
+            _origin: origin,
+        };
+        this.settle().await;
+        this
+    }
+
+    async fn settle(&self) {
+        let lifecycle = self.h.try_lifecycle().unwrap();
+        lifecycle.drain_reclaimer().await.unwrap();
+        self.lanes.take_ops();
+        self.rt.captured_specs.lock().unwrap().clear();
+    }
+
+    async fn call(&self, op: &str, params: Value) -> Result<Value, String> {
+        let response = rpc(self.h.socket_path(), op, params.clone()).await;
+        match response.error() {
+            Some(error) => Err(error.message.clone()),
+            None => Ok(response.result().unwrap().clone()),
+        }
+    }
+
+    async fn launch(&self, issues: &[u64]) -> Result<Value, String> {
+        let request = json!({"repo": "acme/app", "issues": issues, "route": "claude"});
+        self.call("launch", request).await
+    }
+
+    async fn resume(&self, id: &str) -> Result<Value, String> {
+        self.call("resume", json!({"attempt_id": id, "reason": "manual"}))
+            .await
+    }
+
+    fn sudo_calls(&self) -> (Vec<String>, usize) {
+        let specs = self.rt.captured_specs.lock().unwrap();
+        let spawns = specs
+            .iter()
+            .filter(|spec| matches!(spec.privilege, PrivilegeStrategy::SudoOnce { .. }))
+            .count();
+        (self.lanes.take_ops(), spawns)
+    }
+
+    async fn leftovers(&self) -> Vec<PathBuf> {
+        let lifecycle = self.h.try_lifecycle().unwrap();
+        lifecycle.drain_reclaimer().await.unwrap();
+        ["", "acme/app", ".trash"]
+            .into_iter()
+            .flat_map(|dir| {
+                fs::read_dir(self.account_root.join(dir))
+                    .into_iter()
+                    .flatten()
+            })
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !path.ends_with("acme") && !path.ends_with(".trash"))
+            .collect()
+    }
+
+    async fn lane_of(&self, issue: u64) -> LaneRecord {
+        let lanes = self.h.core().store.list_lanes_for_repo("acme/app").await;
+        lanes
+            .unwrap()
+            .into_iter()
+            .rfind(|lane| lane.issue == issue)
+            .unwrap()
+    }
+}
+
+#[derive(Clone, Default)]
+struct BatchTimings(Arc<Mutex<Vec<HashMap<&'static str, f64>>>>);
+struct TimingFields(HashMap<&'static str, f64>);
+impl tracing::field::Visit for TimingFields {
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.0.insert(field.name(), value);
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name(), value as f64);
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+impl tracing::Subscriber for BatchTimings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.fields().field("total_ms").is_some()
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = TimingFields(HashMap::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn restricted_starts_use_one_sudo_to_prepare_an_account_and_one_to_spawn_each_lane() {
+    let timings = BatchTimings::default();
+    // With one dispatcher, tracing caches a callsite as disabled if another thread reaches it first.
+    let _second = tracing::Dispatch::new(timings.clone());
+    let _logs = tracing::subscriber::set_default(timings.clone());
+    for (issues, op) in [(&[1][..], "prepare-launch"), (&[1, 2, 3], "prepare-batch")] {
+        let tmp = TempDir::new().unwrap();
+        let daemon = RestrictedDaemon::start(tmp.path(), 52_700).await;
+        let launched = daemon.launch(issues).await.unwrap();
+        assert_eq!(daemon.sudo_calls(), (vec![op.to_owned()], issues.len()));
+        for spec in daemon.rt.captured_specs.lock().unwrap().iter() {
+            let tmpdir = Path::new(&spec.env_allowlist["TMPDIR"]);
+            assert_eq!(tmpdir.parent(), Some(daemon.account_root.as_path()));
+            assert!(tmpdir.join("pair-launcher.json").is_file());
+            assert!(spec.workspace_path.join("README.md").is_file());
+        }
+        let timing = timings.0.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (timing["lanes"], timing["failed"]),
+            (issues.len() as f64, 0.0)
+        );
+        for part in ["prep_ms", "spawn_ms"] {
+            assert!(
+                timing[part] > 0.0 && timing[part] <= timing["total_ms"],
+                "{timing:?}"
+            );
+        }
+
+        let id = jstr(&launched["launched"][0], "attempt_id");
+        stop_kill(daemon.h.socket_path(), &id).await;
+        daemon.settle().await;
+        daemon.resume(&id).await.unwrap();
+        assert_eq!(daemon.sudo_calls(), (vec!["prepare-resume".to_owned()], 1));
+        daemon.h.shutdown().await.unwrap();
+    }
+}
+
+fn require_route_key(files: &mut Value) {
+    files["launcher"]["credential_keys"] = json!(["OPENROUTER_API_KEY"]);
+}
+
+fn truncate_reply(_: &Value, out: &mut CommandOutput) {
+    out.stdout.truncate(out.stdout.len() / 2);
+}
+
+fn fail_exit(_: &Value, out: &mut CommandOutput) {
+    out.success = false;
+    out.exit_code = Some(2);
+}
+
+fn batch_lane(batch: &mut Value, issue: u64) -> &mut Value {
+    let workspace = format!("/issue-{issue}-");
+    let mut lanes = batch.as_array_mut().unwrap().iter_mut();
+    lanes
+        .find(|entry| {
+            let path = entry["lane"]["workspace"].as_str().unwrap();
+            path.contains(&workspace)
+        })
+        .unwrap()
+}
+
+fn append_reply(out: &mut CommandOutput, id: &Value, lane: Value) {
+    let mut replies: Vec<Value> = serde_json::from_str(&out.stdout).unwrap();
+    replies.push(json!({"id": id, "lane": lane}));
+    out.stdout = json!(replies).to_string();
+}
+
+fn repeat_issue_1(request: &Value, out: &mut CommandOutput, kind: &str) {
+    let id = batch_lane(&mut request.clone(), 1)["id"].clone();
+    let failed = json!({"status": "failed", "stage": "workspace", "kind": kind, "message": "late"});
+    append_reply(out, &id, failed);
+}
+
+fn repeat_issue_2(request: &Value, out: &mut CommandOutput) {
+    let id = batch_lane(&mut request.clone(), 2)["id"].clone();
+    let replies: Vec<Value> = serde_json::from_str(&out.stdout).unwrap();
+    let reply = replies.iter().find(|reply| reply["id"] == id).unwrap();
+    append_reply(out, &id, reply["lane"].clone());
+}
+
+fn occupy_issue_2(batch: &mut Value) {
+    let workspace = PathBuf::from(jstr(&batch_lane(batch, 2)["lane"], "workspace"));
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("keep"), b"earlier work").unwrap();
+}
+
+#[tokio::test]
+async fn a_restricted_batch_failure_leaves_no_lane_files_and_reports_the_failed_lanes() {
+    const PROVISION: &str = "workspace_provision_failed";
+    #[derive(Default)]
+    struct Fault {
+        request: Option<EditRequest>,
+        reply: Option<EditReply>,
+        mark_spawn: bool,
+        occupied: bool,
+    }
+    let bad_request = |edit| Fault {
+        request: Some(edit),
+        ..Fault::default()
+    };
+    let bad_reply = |edit| Fault {
+        reply: Some(edit),
+        ..Fault::default()
+    };
+    let occupied = |edit| Fault {
+        occupied: true,
+        reply: Some(edit),
+        ..bad_request(occupy_issue_2)
+    };
+    let mark_spawn = Fault {
+        mark_spawn: true,
+        ..Fault::default()
+    };
+    let missing_key: EditRequest =
+        |batch| require_route_key(&mut batch_lane(batch, 2)["lane"]["files"]);
+    let repeat_other: EditReply = |request, out| repeat_issue_1(request, out, "other");
+    let repeat_occupied: EditReply = |request, out| repeat_issue_1(request, out, "already_exists");
+    let unexpected_lane: EditReply = |_, out| {
+        let ready = json!({"status": "ready", "tmpdir": null, "launcher_path": null});
+        append_reply(out, &json!(Uuid::new_v4()), ready);
+    };
+    let whole_reply_twice: EditReply = |_, out| out.stdout = out.stdout.repeat(2);
+    let cases: [(Fault, &str, &[u64], &[u64]); 11] = [
+        (bad_request(missing_key), "spawn_failed", &[2], &[1, 3]),
+        (mark_spawn, "spawn_failed", &[1, 2, 3], &[]),
+        (bad_reply(truncate_reply), PROVISION, &[1, 2, 3], &[]),
+        (bad_reply(fail_exit), PROVISION, &[1, 2, 3], &[]),
+        (bad_reply(unexpected_lane), PROVISION, &[1, 2, 3], &[]),
+        (bad_reply(repeat_other), PROVISION, &[1], &[2, 3]),
+        (bad_reply(repeat_occupied), PROVISION, &[1], &[2, 3]),
+        (occupied(fail_exit), PROVISION, &[1, 2, 3], &[]),
+        (occupied(repeat_occupied), PROVISION, &[1, 2], &[3]),
+        (occupied(whole_reply_twice), PROVISION, &[1, 2, 3], &[]),
+        (occupied(repeat_issue_2), PROVISION, &[2], &[1, 3]),
+    ];
+    for (fault, stage, failed, started) in cases {
+        let tmp = TempDir::new().unwrap();
+        let daemon = RestrictedDaemon::start(tmp.path(), 52_720).await;
+        *daemon.lanes.edit_request.lock().unwrap() = fault.request;
+        *daemon.lanes.edit_reply.lock().unwrap() = fault.reply;
+        if fault.mark_spawn {
+            set_store_fault(&daemon.h, true, StartFault::MarkSpawn).await;
+        }
+        let mut events = daemon.h.core().subscribe_events();
+        let error = daemon.launch(&[1, 2, 3]).await.unwrap_err();
+        let mut ran = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let WatchEvent::LaneStarted { issue, .. } = event.event {
+                ran.push(issue);
+            }
+        }
+        ran.sort_unstable();
+        assert_eq!(ran, started, "{error}");
+        assert_eq!(daemon.sudo_calls().1, started.len(), "{error}");
+        for issue in 1..=3 {
+            let lane = daemon.lane_of(issue).await;
+            let cause = lane.exit_cause.as_deref().unwrap_or_default();
+            assert_eq!(
+                error.contains(&format!("issue #{issue} ")),
+                failed.contains(&issue)
+            );
+            assert_eq!(
+                lane.retired_without_process(),
+                failed.contains(&issue),
+                "{cause}"
+            );
+            assert_eq!(cause.starts_with(stage), failed.contains(&issue), "{cause}");
+            if started.contains(&issue) {
+                assert_eq!((lane.state, lane.pid), (LaneState::Exited, None));
+            }
+        }
+        let mut left = daemon.leftovers().await;
+        if fault.occupied {
+            let occupied = left.pop().unwrap();
+            assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"earlier work");
+        }
+        assert_eq!(left, Vec::<PathBuf>::new(), "{error}");
+        assert!(tracked(&daemon.h).await.is_empty());
+        daemon.h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_failed_restricted_resume_keeps_the_workspace_and_reclaims_its_new_tmpdir() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = RestrictedDaemon::start(tmp.path(), 52_740).await;
+    let launched = daemon.launch(&[1]).await.unwrap();
+    let id = jstr(&launched["launched"][0], "attempt_id");
+    let workspace = PathBuf::from(jstr(&launched["launched"][0], "workspace_path"));
+    fs::write(workspace.join("draft"), b"lane work").unwrap();
+    stop_kill(daemon.h.socket_path(), &id).await;
+    daemon.settle().await;
+
+    for tag in [
+        "resume_spawn_failed",
+        "workspace_prepare_failed",
+        "capability_mint_failed",
+    ] {
+        match tag {
+            "resume_spawn_failed" => {
+                *daemon.lanes.edit_request.lock().unwrap() =
+                    Some(|request| require_route_key(&mut request["files"]));
+            }
+            "workspace_prepare_failed" => {
+                *daemon.lanes.edit_reply.lock().unwrap() = Some(truncate_reply);
+            }
+            _ => daemon.broker.fail_mint.store(true, Ordering::SeqCst),
+        }
+        let error = daemon.resume(&id).await.unwrap_err();
+        *daemon.lanes.edit_request.lock().unwrap() = None;
+        *daemon.lanes.edit_reply.lock().unwrap() = None;
+        let lane = get_lane(&daemon.h, &id).await;
+        let cause = lane.exit_cause.unwrap();
+        assert_eq!(lane.state, LaneState::Exited);
+        assert!(cause.starts_with(tag), "{tag}: {cause} ({error})");
+        let left = daemon.leftovers().await;
+        assert_eq!(left, std::slice::from_ref(&workspace), "{tag}");
+        assert_eq!(fs::read(workspace.join("draft")).unwrap(), b"lane work");
+        assert!(daemon.rt.captured_specs.lock().unwrap().is_empty());
+    }
+    daemon.broker.fail_mint.store(false, Ordering::SeqCst);
+    daemon.resume(&id).await.unwrap();
+    daemon.h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restricted_lane_stopped_before_spawn_reclaims_its_prepared_files() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = RestrictedDaemon::start(tmp.path(), 52_760).await;
+    let GateControl { entered, release } = daemon.broker.gate_mint(1);
+    let (launched, ()) = tokio::join!(daemon.launch(&[1]), async {
+        entered.await.unwrap();
+        let stop = json!({"repo": "acme/app", "issue": 1, "action": "kill"});
+        daemon.call("stop", stop).await.unwrap();
+        release.send(()).unwrap();
+    });
+    assert!(launched.is_err());
+    assert_eq!(daemon.sudo_calls().1, 0);
+    assert!(daemon.lane_of(1).await.retired_without_process());
+    assert_eq!(daemon.leftovers().await, Vec::<PathBuf>::new());
+    daemon.h.shutdown().await.unwrap();
+}
+
 const PR_BINDING_WEBHOOK_SECRET: &str = "lane-pr-binding-test";
 
 async fn start_pr_binding_daemon(root: &Path) -> (ForemandDaemon, Arc<RecordingBroker>) {
@@ -3055,7 +3516,7 @@ impl StopAtProvision {
         program == foreman_runtime::SUDO_BIN_PATH
             && args
                 .windows(2)
-                .any(|pair| pair == ["workspace-op", "provision"])
+                .any(|pair| pair == ["workspace-op", "prepare-launch"])
     }
 }
 
@@ -3076,6 +3537,14 @@ impl CommandRunner for StopAtProvision {
                 String::new()
             },
         })
+    }
+    fn run_with_stdin(
+        &self,
+        prog: &str,
+        args: &[String],
+        _: &[u8],
+    ) -> ForemandResult<CommandOutput> {
+        self.run(prog, args)
     }
 }
 

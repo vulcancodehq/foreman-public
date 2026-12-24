@@ -7,6 +7,7 @@ mod lane_exec;
 mod lane_ops;
 mod ownership;
 mod paths;
+mod prepare;
 mod private_files;
 mod provisioner;
 mod reclaim;
@@ -23,8 +24,13 @@ pub(crate) use lane_exec::lane_exec_command;
 pub use lane_ops::{WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output};
 pub use paths::{account_dir, validate_restricted_target_user};
 pub(crate) use paths::{is_lane_tmp_name, lane_tmp_prefix};
+pub use prepare::{LaneFilesRequest, LauncherRequest, PrepareStage};
 pub use private_files::{LaneResultFile, LaneResultFileError};
-pub use provisioner::{OsWorkspaceAccessPreparer, WorkspaceAccessPreparer};
+pub(crate) use provisioner::repeat_error;
+pub use provisioner::{
+    LaneFiles, OsWorkspaceAccessPreparer, PrepareFailure, RestrictedLaunch, RestrictedResume,
+    WorkspaceAccessPreparer,
+};
 pub use reclaim::WorkspaceReclaimManager;
 pub use runner::{CommandOutput, CommandRunner, OsCommandRunner};
 

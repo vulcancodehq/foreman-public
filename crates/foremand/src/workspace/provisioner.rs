@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -16,12 +17,14 @@ use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{self, Mode};
 use nix::unistd::{self, AccessFlags, Gid, Uid};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::config::{LaneIdentityPolicy, WorkspaceProvisioningMode};
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::resolve_lane_home;
 
-use super::WORKSPACE_OP_ALREADY_EXISTS;
 use super::acl_grants::CodeGrants;
 use super::checkout::{
     CheckoutRequest, RestrictedGitCheckout, monotonic_ms, provision_checkout, validate_helper_path,
@@ -32,15 +35,68 @@ use super::ownership::{
     verify_pinned_workspace_and_git,
 };
 use super::paths::{
-    account_relative, clean_abs_utf8, errno_err, io_path, resolve_restricted_user_uid_gid,
-    resolve_workspace_rel, validate_restricted_target_user, ws_err,
+    account_relative, clean_abs_utf8, create_err, errno_err, io_path,
+    resolve_restricted_user_uid_gid, resolve_workspace_rel, validate_restricted_target_user,
+    ws_err,
 };
-use super::private_files::{
-    lane_private_dir, validate_safe_lane_filename, write_local_private_file,
+use super::prepare::{
+    BatchEntry, CheckoutSpec, LaneFilesRequest, LaunchSpec, PrepareError, PrepareErrorKind,
+    PrepareReply, PrepareStage, ResumeSpec,
 };
+use super::private_files::{validate_safe_lane_filename, write_local_private_file};
 use super::reclaim::WorkspaceReclaimManager;
 use super::runner::{CommandOutput, CommandRunner, OsCommandRunner, workspace_argv};
 use super::staging::STAGE_DIR_NAME;
+
+/// A new restricted lane, with the workspace and private files to create for it.
+pub struct RestrictedLaunch {
+    pub id: Uuid,
+    pub workspace: PathBuf,
+    pub files: LaneFilesRequest,
+}
+
+/// A restricted lane to start again in its workspace, with the private files to create for it.
+pub struct RestrictedResume {
+    pub account: LaneAccount,
+    pub workspace: PathBuf,
+    pub mode: WorkspaceProvisioningMode,
+    pub files: LaneFilesRequest,
+}
+
+/// The private files created for a lane.
+#[derive(Debug, Default)]
+pub struct LaneFiles {
+    pub tmpdir: Option<PathBuf>,
+    /// The launcher file, and the account home whose credentials the lane reads when it starts.
+    pub launcher: Option<(PathBuf, Option<PathBuf>)>,
+}
+
+#[derive(Debug)]
+pub struct PrepareFailure {
+    pub stage: PrepareStage,
+    /// The lane command may have left a workspace or a tmpdir behind.
+    pub may_leave_files: bool,
+    pub error: ForemandError,
+}
+
+impl PrepareFailure {
+    pub fn unknown_outcome(error: ForemandError) -> Self {
+        Self {
+            may_leave_files: true,
+            ..Self::from(error)
+        }
+    }
+}
+
+impl From<ForemandError> for PrepareFailure {
+    fn from(error: ForemandError) -> Self {
+        Self {
+            stage: PrepareStage::Workspace,
+            may_leave_files: false,
+            error,
+        }
+    }
+}
 
 /// Strategy ensuring a lane workspace is created/owned, traversable, and writable by the lane user.
 pub trait WorkspaceAccessPreparer: Send + Sync {
@@ -58,23 +114,25 @@ pub trait WorkspaceAccessPreparer: Send + Sync {
         self.write_lane_private_file(file, workspaces_root, privilege)
             .map(|path| (path, None))
     }
-    fn provision_workspace_for_privilege(
+    /// Prepares restricted lanes of one account with one lane command, and returns one result per
+    /// launch in the same order. `Err` means that the command never ran.
+    fn prepare_restricted_launches(
         &self,
-        _ws: &Path,
         _workspaces_root: &Path,
-        _git: Option<RestrictedGitCheckout<'_>>,
         _privilege: &PrivilegeStrategy,
-    ) -> ForemandResult<bool> {
-        Ok(false)
+        _git: Option<RestrictedGitCheckout<'_>>,
+        _launches: &[RestrictedLaunch],
+    ) -> ForemandResult<Vec<Result<LaneFiles, PrepareFailure>>> {
+        Err(ws_err("restricted lane launch unavailable"))
     }
+    /// Checks a restricted lane's workspace and creates its private files with one lane command.
     fn prepare_restricted_resume(
         &self,
-        _ws: &Path,
-        _root: &Path,
-        _identity: (LaneAccount, &str),
-        _mode: WorkspaceProvisioningMode,
-    ) -> ForemandResult<()> {
-        Err(ws_err("restricted workspace resume unavailable"))
+        _workspaces_root: &Path,
+        _privilege: &PrivilegeStrategy,
+        _resume: &RestrictedResume,
+    ) -> Result<LaneFiles, PrepareFailure> {
+        Err(ws_err("restricted lane resume unavailable").into())
     }
 
     fn prepare_workspace_access(
@@ -200,76 +258,223 @@ impl OsWorkspaceAccessPreparer {
         }
         Ok(Some(resolve_restricted_user_uid_gid(user)?))
     }
-    /// Writes a lane-private file as `user`, also checking its model credentials in that one
-    /// command when `model_env` names the account's home and the wanted credential keys.
-    fn write_private_as_lane(
+
+    fn verify_account_root(&self, account_root: &Path, user: &str) -> ForemandResult<()> {
+        validate_restricted_target_user(user)?;
+        let uid = self.lookup_uid_gid(user)?.map(|(uid, _)| uid);
+        verify_account_root_isolated(account_root, user, uid)
+    }
+
+    fn checkout_spec(&self, git: RestrictedGitCheckout<'_>) -> ForemandResult<CheckoutSpec> {
+        clean_abs_utf8(git.base_tree)?;
+        clean_abs_utf8(git.mirror_path)?;
+        if let Some(helper) = &self.provision_helper {
+            validate_helper_path(helper)?;
+        }
+        let publish_timeout = OsCommandRunner::PROVISION_TIMEOUT - Duration::from_secs(5);
+        let deadline_ms = monotonic_ms()? + publish_timeout.as_millis();
+        Ok(CheckoutSpec {
+            base_tree: git.base_tree.to_path_buf(),
+            mirror_path: git.mirror_path.to_path_buf(),
+            origin_url: git.origin_url.to_owned(),
+            base_sha: git.base_sha.to_owned(),
+            helper: self.provision_helper.clone(),
+            deadline_ms: Some(u64::try_from(deadline_ms).map_err(io::Error::other)?),
+        })
+    }
+
+    fn launch_spec(
         &self,
-        user: &str,
-        (dir, filename, contents): (&Path, &str, &[u8]),
+        launch: &RestrictedLaunch,
         workspaces_root: &Path,
-        model_env: Option<(&Path, &[&str])>,
-    ) -> ForemandResult<PathBuf> {
-        validate_safe_lane_filename(filename)?;
-        validate_restricted_target_user(user)?;
-        let (canon_root, rel) = lane_private_dir(dir, workspaces_root)?;
-        let account = canon_root.join(rel.iter().next().ok_or_else(|| ws_err("missing account"))?);
-        let path = canon_root.join(rel);
-        let length = contents.len().to_string();
-        let mut op = vec![
-            "private",
-            clean_abs_utf8(&account)?,
-            clean_abs_utf8(&path)?,
-            filename,
-            &length,
-        ];
-        if let Some((home, keys)) = model_env {
-            op.push(clean_abs_utf8(home)?);
-            op.extend(keys);
-        }
-        let out = self
-            .runner
-            .run_with_stdin(SUDO_BIN_PATH, &workspace_argv(user, &op)?, contents)
-            .map_err(|err| workspace_op_error("private", err))?;
-        if !out.success {
-            return Err(workspace_op_failure("private", &out.stderr));
-        }
-        Ok(dir.join(filename))
+        privilege: &PrivilegeStrategy,
+        git: Option<RestrictedGitCheckout<'_>>,
+    ) -> ForemandResult<(PathBuf, LaunchSpec)> {
+        let (account_root, workspace) =
+            restricted_workspace_path(&launch.workspace, workspaces_root)?;
+        let (files, lane_home) = self.lane_files_spec(&launch.files, &account_root, privilege)?;
+        let spec = LaunchSpec {
+            workspace,
+            checkout: git.map(|git| self.checkout_spec(git)).transpose()?,
+            files,
+            lane_home,
+        };
+        Ok((account_root, spec))
     }
 
-    fn run_workspace_op(&self, user: &str, args: &[&str]) -> ForemandResult<CommandOutput> {
-        validate_restricted_target_user(user)?;
-        let step = args.first().copied().unwrap_or("unknown");
-        self.runner
-            .run(SUDO_BIN_PATH, &workspace_argv(user, args)?)
-            .map_err(|err| workspace_op_error(step, err))
+    fn lane_files_spec(
+        &self,
+        files: &LaneFilesRequest,
+        account_root: &Path,
+        privilege: &PrivilegeStrategy,
+    ) -> ForemandResult<(LaneFilesRequest, Option<PathBuf>)> {
+        let lane_home = match &files.launcher {
+            Some(launcher) => {
+                validate_safe_lane_filename(&launcher.filename)?;
+                self.launcher_home(privilege)?
+            }
+            None => None,
+        };
+        let workspaces_root = account_root
+            .parent()
+            .ok_or_else(|| ws_err("missing workspaces root"))?;
+        let tmpdirs = files
+            .tmpdirs
+            .iter()
+            .map(
+                |tmpdir| match restricted_workspace_path(tmpdir, workspaces_root)? {
+                    (account, tmpdir) if account == account_root => Ok(tmpdir),
+                    _ => Err(ws_err("lane tmpdir is outside the account root")),
+                },
+            )
+            .collect::<ForemandResult<_>>()?;
+        let files = LaneFilesRequest {
+            tmpdirs,
+            launcher: files.launcher.clone(),
+        };
+        Ok((files, lane_home))
     }
 
-    fn resume_as_lane(
+    fn run_prepare(
         &self,
         user: &str,
-        account: &Path,
-        ws: &Path,
-        mode: ResumeMode,
-    ) -> ForemandResult<()> {
-        let out = self.run_workspace_op(
-            user,
-            &[
-                "resume",
-                clean_abs_utf8(account)?,
-                mode.as_str(),
-                clean_abs_utf8(ws)?,
-            ],
-        )?;
-        if out.success {
-            return Ok(());
+        (op, account_root): (&str, &Path),
+        request: &impl Serialize,
+        timeout: Option<Duration>,
+    ) -> ForemandResult<ForemandResult<CommandOutput>> {
+        let argv = workspace_argv(user, &[op, clean_abs_utf8(account_root)?])?;
+        let request = serde_json::to_vec(request)?;
+        let out = match timeout {
+            Some(timeout) => {
+                self.runner
+                    .run_with_stdin_timeout(SUDO_BIN_PATH, &argv, &request, timeout)
+            }
+            None => self.runner.run_with_stdin(SUDO_BIN_PATH, &argv, &request),
+        };
+        Ok(out.map_err(|err| workspace_op_error(op, err)))
+    }
+}
+
+// sudo can print lines of its own around the reply.
+fn read_replies<T: DeserializeOwned>(op: &str, out: &CommandOutput) -> ForemandResult<Vec<T>> {
+    let replies: Vec<T> = out
+        .stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if replies.is_empty() {
+        return Err(workspace_op_failure(op, &out.stderr));
+    }
+    Ok(replies)
+}
+
+fn resolve_reply(
+    op: &str,
+    replies: Vec<PrepareReply>,
+    distrust: Option<&ForemandError>,
+) -> ForemandResult<PrepareReply> {
+    let count = replies.len();
+    let refused = replies.iter().all(is_occupied_workspace);
+    match (replies.into_iter().next(), distrust) {
+        (Some(reply), _) if refused => Ok(reply),
+        (_, Some(err)) => Err(repeat_error(err)),
+        (Some(reply), None) if count == 1 => Ok(reply),
+        _ => {
+            let summary = workspace_op_summary(op);
+            Err(ws_err(format!("{summary}: {count} replies for one lane")))
         }
-        if out.last_stdout_line() == Some("missing") {
-            return Err(ws_err(format!(
-                "workspace {} no longer exists",
-                ws.display()
-            )));
+    }
+}
+
+fn is_occupied_workspace(reply: &PrepareReply) -> bool {
+    matches!(
+        reply,
+        PrepareReply::Failed(PrepareError {
+            stage: PrepareStage::Workspace,
+            kind: PrepareErrorKind::AlreadyExists,
+            ..
+        })
+    )
+}
+
+fn read_single_reply(op: &str, out: &CommandOutput) -> ForemandResult<PrepareReply> {
+    let replies = read_replies(op, out)?;
+    let ready = replies
+        .iter()
+        .any(|reply| matches!(reply, PrepareReply::Ready { .. }));
+    let distrust = (ready && !out.success).then(|| workspace_op_failure(op, &out.stderr));
+    resolve_reply(op, replies, distrust.as_ref())
+}
+
+fn read_batch_replies(
+    op: &str,
+    out: &CommandOutput,
+    lanes: &[BatchEntry<LaunchSpec>],
+) -> ForemandResult<Vec<ForemandResult<PrepareReply>>> {
+    let mut replies: HashMap<Uuid, Vec<PrepareReply>> =
+        lanes.iter().map(|lane| (lane.id, Vec::new())).collect();
+    let mut distrust = (!out.success).then(|| workspace_op_failure(op, &out.stderr));
+    for BatchEntry { id, lane } in read_replies::<Vec<_>>(op, out)?.into_iter().flatten() {
+        match replies.get_mut(&id) {
+            Some(replies) => replies.push(lane),
+            None => {
+                let summary = workspace_op_summary(op);
+                distrust.get_or_insert_with(|| {
+                    ws_err(format!("{summary}: reply for unknown lane {id}"))
+                });
+            }
         }
-        Err(workspace_op_failure("resume", &out.stderr))
+    }
+    let resolve = |lane: &BatchEntry<LaunchSpec>| {
+        let replies = replies.remove(&lane.id).unwrap_or_default();
+        resolve_reply(op, replies, distrust.as_ref())
+    };
+    Ok(lanes.iter().map(resolve).collect())
+}
+
+fn prepared_files(
+    op: &str,
+    reply: PrepareReply,
+    requested: &LaneFilesRequest,
+    lane_home: Option<PathBuf>,
+) -> Result<LaneFiles, PrepareFailure> {
+    let summary = workspace_op_summary(op);
+    match reply {
+        PrepareReply::Ready {
+            tmpdir,
+            launcher_path,
+        } => {
+            let launcher_matches = match (&tmpdir, &requested.launcher) {
+                (Some(dir), Some(launcher)) => {
+                    launcher_path.as_ref() == Some(&dir.join(&launcher.filename))
+                }
+                (None, Some(_)) => false,
+                (_, None) => launcher_path.is_none(),
+            };
+            let tmpdir_matches = match &tmpdir {
+                Some(tmpdir) => requested.tmpdirs.contains(tmpdir),
+                None => requested.tmpdirs.is_empty(),
+            };
+            if !tmpdir_matches || !launcher_matches {
+                let err = ws_err(format!("{summary}: unexpected paths in the reply"));
+                return Err(PrepareFailure::unknown_outcome(err));
+            }
+            Ok(LaneFiles {
+                tmpdir,
+                launcher: launcher_path.map(|path| (path, lane_home)),
+            })
+        }
+        PrepareReply::Missing => Err(PrepareFailure::unknown_outcome(ws_err(format!(
+            "{summary}: workspace is missing"
+        )))),
+        PrepareReply::Failed(mut err) => {
+            err.message = format!("{summary}: {}", err.message);
+            Err(PrepareFailure {
+                stage: err.stage,
+                may_leave_files: err.kind == PrepareErrorKind::CleanupFailed,
+                error: err.into_error(),
+            })
+        }
     }
 }
 
@@ -317,10 +522,6 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
     ) -> ForemandResult<(PathBuf, Option<PathBuf>)> {
         let home = self.launcher_home(privilege)?;
         let path = match (privilege, &home) {
-            (PrivilegeStrategy::SudoOnce { target_user, .. }, Some(home)) => {
-                let model_env = Some((home.as_path(), credential_keys));
-                self.write_private_as_lane(target_user, file, workspaces_root, model_env)?
-            }
             (PrivilegeStrategy::DropUidGid { uid, .. }, Some(home)) => {
                 read_model_env(home, *uid, credential_keys)?;
                 self.write_lane_private_file(file, workspaces_root, privilege)?
@@ -333,83 +534,94 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
         self.grants.grant(user, code_dirs)
     }
 
-    fn provision_workspace_for_privilege(
+    fn prepare_restricted_launches(
         &self,
-        ws: &Path,
         root: &Path,
-        git: Option<RestrictedGitCheckout<'_>>,
         privilege: &PrivilegeStrategy,
-    ) -> ForemandResult<bool> {
+        git: Option<RestrictedGitCheckout<'_>>,
+        launches: &[RestrictedLaunch],
+    ) -> ForemandResult<Vec<Result<LaneFiles, PrepareFailure>>> {
         let PrivilegeStrategy::SudoOnce { target_user, .. } = privilege else {
-            return Ok(false);
+            return Err(ws_err("lane account is not restricted"));
         };
-        validate_restricted_target_user(target_user)?;
-        let (account_root, workspace) = restricted_workspace_path(ws, root)?;
-        let uid = self.lookup_uid_gid(target_user)?.map(|(uid, _)| uid);
-        verify_account_root_isolated(&account_root, target_user, uid)?;
-        let mut op = vec![
-            "provision",
-            clean_abs_utf8(&account_root)?,
-            clean_abs_utf8(&workspace)?,
-        ];
-        let out = if let Some(git) = git {
-            let publish_timeout = OsCommandRunner::PROVISION_TIMEOUT - Duration::from_secs(5);
-            let deadline = format!(
-                "--deadline-ms={}",
-                monotonic_ms()? + publish_timeout.as_millis()
-            );
-            op.extend([
-                &deadline,
-                clean_abs_utf8(git.base_tree)?,
-                clean_abs_utf8(git.mirror_path)?,
-                git.origin_url,
-                git.base_sha,
-            ]);
-            if let Some(helper) = &self.provision_helper {
-                op.push(validate_helper_path(helper)?);
+        let mut lanes = Vec::with_capacity(launches.len());
+        let mut account_root = None;
+        for launch in launches {
+            let (account, lane) = self.launch_spec(launch, root, privilege, git)?;
+            if *account_root.get_or_insert_with(|| account.clone()) != account {
+                return Err(ws_err("one batch cannot prepare lanes of two accounts"));
             }
-            self.runner
-                .run_with_timeout(
-                    SUDO_BIN_PATH,
-                    &workspace_argv(target_user, &op)?,
-                    OsCommandRunner::PROVISION_TIMEOUT,
-                )
-                .map_err(|err| workspace_op_error("provision", err))?
-        } else {
-            self.run_workspace_op(target_user, &op)?
-        };
-        if !out.success {
-            let err = workspace_op_failure("provision", &out.stderr);
-            return Err(if out.exit_code == Some(WORKSPACE_OP_ALREADY_EXISTS) {
-                ForemandError::WorkspaceEntryExists(Box::new(err))
-            } else {
-                err
+            lanes.push(BatchEntry {
+                id: launch.id,
+                lane,
             });
         }
-        Ok(true)
+        let account_root = account_root.ok_or_else(|| ws_err("no lanes to prepare"))?;
+        self.verify_account_root(&account_root, target_user)?;
+        let timeout = git.map(|_| OsCommandRunner::PROVISION_TIMEOUT);
+        let (op, out) = if let [only] = lanes.as_slice() {
+            let target = ("prepare-launch", account_root.as_path());
+            (
+                target.0,
+                self.run_prepare(target_user, target, &only.lane, timeout)?,
+            )
+        } else {
+            let target = ("prepare-batch", account_root.as_path());
+            (
+                target.0,
+                self.run_prepare(target_user, target, &lanes, timeout)?,
+            )
+        };
+        let replies = out
+            .and_then(|out| match lanes.as_slice() {
+                [_] => Ok(vec![read_single_reply(op, &out)]),
+                _ => read_batch_replies(op, &out, &lanes),
+            })
+            .unwrap_or_else(|err| lanes.iter().map(|_| Err(repeat_error(&err))).collect());
+        Ok(lanes
+            .into_iter()
+            .zip(replies)
+            .map(|(BatchEntry { lane, .. }, reply)| {
+                let reply = reply.map_err(PrepareFailure::unknown_outcome)?;
+                prepared_files(op, reply, &lane.files, lane.lane_home)
+            })
+            .collect())
     }
 
     fn prepare_restricted_resume(
         &self,
-        ws: &Path,
         root: &Path,
-        (account, user): (LaneAccount, &str),
-        mode: WorkspaceProvisioningMode,
-    ) -> ForemandResult<()> {
-        let (root, rel) = resolve_workspace_rel(ws, root).ok_or_else(|| {
-            ws_err(format!(
-                "workspace {} is outside workspaces_root",
-                ws.display()
-            ))
-        })?;
-        let account_root = WorkspaceReclaimManager::restricted_account_root(&root, rel, account)?;
-        let uid = self.lookup_uid_gid(user)?.map(|(uid, _)| uid);
-        verify_account_root_isolated(&account_root, user, uid)?;
-        let mode = match mode {
-            WorkspaceProvisioningMode::GitCow => ResumeMode::Existing,
-            WorkspaceProvisioningMode::EmptyDirForTests => ResumeMode::Create,
+        privilege: &PrivilegeStrategy,
+        resume: &RestrictedResume,
+    ) -> Result<LaneFiles, PrepareFailure> {
+        const OP: &str = "prepare-resume";
+        let PrivilegeStrategy::SudoOnce { target_user, .. } = privilege else {
+            return Err(ws_err("lane account is not restricted").into());
         };
-        self.resume_as_lane(user, &account_root, &root.join(rel), mode)
+        let missing = |detail| ws_err(format!("workspace {} {detail}", resume.workspace.display()));
+        let (root, rel) = resolve_workspace_rel(&resume.workspace, root)
+            .ok_or_else(|| missing("is outside workspaces_root"))?;
+        let account_root =
+            WorkspaceReclaimManager::restricted_account_root(&root, rel, resume.account)?;
+        self.verify_account_root(&account_root, target_user)?;
+        let (files, lane_home) = self.lane_files_spec(&resume.files, &account_root, privilege)?;
+        let spec = ResumeSpec {
+            workspace: root.join(rel),
+            mode: match resume.mode {
+                WorkspaceProvisioningMode::GitCow => ResumeMode::Existing,
+                WorkspaceProvisioningMode::EmptyDirForTests => ResumeMode::Create,
+            },
+            files,
+            lane_home,
+        };
+        let reply = self
+            .run_prepare(target_user, (OP, &account_root), &spec, None)?
+            .and_then(|out| read_single_reply(OP, &out))
+            .map_err(PrepareFailure::unknown_outcome)?;
+        if matches!(reply, PrepareReply::Missing) {
+            return Err(missing("no longer exists").into());
+        }
+        prepared_files(OP, reply, &spec.files, spec.lane_home)
     }
 
     fn prepare_workspace_access(
@@ -421,10 +633,9 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
         match privilege {
             PrivilegeStrategy::CurrentUser => verify_pinned_workspace_and_git(ws, root)
                 .map_err(|e| ws_err(format!("workspace verification failed: {e}"))),
-            PrivilegeStrategy::SudoOnce { target_user, .. } => {
-                let (account, workspace) = restricted_workspace_path(ws, root)?;
-                self.resume_as_lane(target_user, &account, &workspace, ResumeMode::Existing)
-            }
+            PrivilegeStrategy::SudoOnce { .. } => Err(ws_err(
+                "only the lane account can prepare a restricted workspace",
+            )),
             PrivilegeStrategy::DropUidGid { uid, gid, .. } => {
                 ensure_intermediate_dirs_traversable(ws, root);
                 if let Some((canon_root, rel)) = resolve_workspace_rel(ws, root)
@@ -443,23 +654,6 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
                     .map_err(|e| ws_err(format!("workspace verification failed: {e}")))?;
                 chown_tree_pinned(ws, root, *uid, *gid)
             }
-        }
-    }
-
-    fn write_lane_private_file(
-        &self,
-        (dir, filename, contents): (&Path, &str, &[u8]),
-        workspaces_root: &Path,
-        privilege: &PrivilegeStrategy,
-    ) -> ForemandResult<PathBuf> {
-        match privilege {
-            PrivilegeStrategy::SudoOnce { target_user, .. } => self.write_private_as_lane(
-                target_user,
-                (dir, filename, contents),
-                workspaces_root,
-                None,
-            ),
-            _ => write_local_private_file(dir, filename, contents, workspaces_root, privilege),
         }
     }
 }
@@ -485,6 +679,14 @@ fn workspace_op_failure(step: &str, stderr: &str) -> ForemandError {
         .find_map(|line| line.strip_prefix("foremand: "))
         .unwrap_or("command exited unsuccessfully");
     ws_err(format!("{}: {detail}", workspace_op_summary(step)))
+}
+
+pub(crate) fn repeat_error(err: &ForemandError) -> ForemandError {
+    match err {
+        ForemandError::Io(err) => io::Error::new(err.kind(), err.to_string()).into(),
+        ForemandError::WorkspaceProvision { reason } => ws_err(reason.clone()),
+        err => ws_err(err.to_string()),
+    }
 }
 
 fn restricted_workspace_path(ws: &Path, root: &Path) -> ForemandResult<(PathBuf, PathBuf)> {
@@ -530,7 +732,8 @@ fn require_access(fd: &OwnedFd, path: &Path, flags: AccessFlags) -> ForemandResu
     unistd::faccessat(fd, c".", flags, AtFlags::AT_EACCESS).map_err(|e| io_path(path, e.into()))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum ResumeMode {
     Existing,
     Create,
@@ -542,13 +745,6 @@ impl ResumeMode {
             "existing" => Ok(Self::Existing),
             "create" => Ok(Self::Create),
             _ => Err(ws_err("invalid workspace resume mode")),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Existing => "existing",
-            Self::Create => "create",
         }
     }
 }
@@ -638,14 +834,7 @@ pub(super) fn provision_as_lane(
         Err(e) => return Err(io_path(ws, e.into())),
     }
     let Some(checkout) = checkout else {
-        return stat::mkdirat(&parent_fd, name, Mode::S_IRWXU).map_err(|e| {
-            let err = io_path(ws, e.into());
-            if e == Errno::EEXIST {
-                ForemandError::WorkspaceEntryExists(Box::new(err))
-            } else {
-                err
-            }
-        });
+        return stat::mkdirat(&parent_fd, name, Mode::S_IRWXU).map_err(|e| create_err(ws, e));
     };
     provision_checkout(account, account_fd, (&parent_fd, name, ws), checkout)
 }

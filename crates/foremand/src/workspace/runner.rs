@@ -55,16 +55,6 @@ impl CommandOutput {
 /// Injectable command runner seam for deterministic tests of `sudo -n -u` operations.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> ForemandResult<CommandOutput>;
-    /// Runs an operation that needs a different deadline from the runner's default.
-    fn run_with_timeout(
-        &self,
-        program: &str,
-        args: &[String],
-        _timeout: Duration,
-    ) -> ForemandResult<CommandOutput> {
-        self.run(program, args)
-    }
-
     fn run_with_stdin(
         &self,
         _program: &str,
@@ -74,6 +64,17 @@ pub trait CommandRunner: Send + Sync {
         Err(ws_err(
             "run_with_stdin is not supported by this command runner",
         ))
+    }
+
+    /// Runs an operation that needs a different deadline from the runner's default.
+    fn run_with_stdin_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+        _timeout: Duration,
+    ) -> ForemandResult<CommandOutput> {
+        self.run_with_stdin(program, args, stdin)
     }
 }
 
@@ -312,7 +313,6 @@ fn command_timeout(
                     *step,
                     "clone/writable"
                         | "git init"
-                        | "git remote add"
                         | "git fetch"
                         | "git cat-file"
                         | "git update-ref"
@@ -426,19 +426,6 @@ impl CommandRunner for OsCommandRunner {
         self.run_internal(program, args, None)
     }
 
-    fn run_with_timeout(
-        &self,
-        program: &str,
-        args: &[String],
-        timeout: Duration,
-    ) -> ForemandResult<CommandOutput> {
-        Self {
-            timeout,
-            ..self.clone()
-        }
-        .run_internal(program, args, None)
-    }
-
     fn run_with_stdin(
         &self,
         program: &str,
@@ -446,6 +433,20 @@ impl CommandRunner for OsCommandRunner {
         stdin: &[u8],
     ) -> ForemandResult<CommandOutput> {
         self.run_internal(program, args, Some(stdin))
+    }
+
+    fn run_with_stdin_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> ForemandResult<CommandOutput> {
+        Self {
+            timeout,
+            ..self.clone()
+        }
+        .run_internal(program, args, Some(stdin))
     }
 }
 

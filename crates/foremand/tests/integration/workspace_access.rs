@@ -6,15 +6,16 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foreman_protocol::LaneAccount;
 use foreman_runtime::seatbelt::LANE_TOOLCHAIN_CACHES;
 use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH, SudoSignalAuthority};
 use foreman_test_support::{create_fifo, git};
 use foremand::workspace_access::{
-    LaneResultFile, LaneResultFileError, WorkspaceOpStatus, run_workspace_op,
-    run_workspace_op_with_output,
+    LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError, LauncherRequest,
+    PrepareFailure, PrepareStage, RestrictedLaunch, RestrictedResume, WorkspaceOpStatus,
+    run_workspace_op, run_workspace_op_with_output,
 };
 use foremand::{
     CommandOutput, CommandRunner, ForemandError, ForemandResult, LaneIdentityPolicy,
@@ -25,8 +26,10 @@ use foremand::{
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::stat::{Mode, umask};
 use nix::unistd;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 const ENV_BIN_PATH: &str = "/usr/bin/env";
 const STAGE_DIR_NAME: &str = ".trash";
@@ -119,15 +122,6 @@ impl CommandRunner for FakeRunner {
         self.invoke(program, args, None, None)
     }
 
-    fn run_with_timeout(
-        &self,
-        program: &str,
-        args: &[String],
-        timeout: Duration,
-    ) -> ForemandResult<CommandOutput> {
-        self.invoke(program, args, None, Some(timeout))
-    }
-
     fn run_with_stdin(
         &self,
         program: &str,
@@ -135,6 +129,16 @@ impl CommandRunner for FakeRunner {
         stdin: &[u8],
     ) -> ForemandResult<CommandOutput> {
         self.invoke(program, args, Some(stdin), None)
+    }
+
+    fn run_with_stdin_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> ForemandResult<CommandOutput> {
+        self.invoke(program, args, Some(stdin), Some(timeout))
     }
 }
 
@@ -150,12 +154,12 @@ fn command_output(success: bool, stdout: impl Into<String>) -> CommandOutput {
 fn run_lane(call: &Call) -> ForemandResult<CommandOutput> {
     let args = call.lane_args();
     let input = call.stdin.as_deref().unwrap_or_default();
-    if args[0] == "provision" && args.len() > 3 {
+    if args[0].starts_with("prepare-") {
         let runner = call
             .timeout
             .map(OsCommandRunner::with_timeout)
             .unwrap_or_default();
-        return runner.run(env!("CARGO_BIN_EXE_foremand"), &call.args[6..]);
+        return runner.run_with_stdin(env!("CARGO_BIN_EXE_foremand"), &call.args[6..], input);
     }
     let mut output = Vec::new();
     let result = run_workspace_op_with_output(args, input, &mut output);
@@ -184,6 +188,47 @@ fn sudo_lane() -> PrivilegeStrategy {
         wrapper_path: None,
         signal_authority: SudoSignalAuthority::default(),
     }
+}
+
+fn edit_request(call: &mut Call, edit: impl FnOnce(&mut Value)) {
+    let stdin = call.stdin.as_mut().unwrap();
+    let mut request = serde_json::from_slice(stdin).unwrap();
+    edit(&mut request);
+    *stdin = serde_json::to_vec(&request).unwrap();
+}
+
+fn restricted_launch(workspace: &Path, files: LaneFilesRequest) -> RestrictedLaunch {
+    RestrictedLaunch {
+        id: Uuid::new_v4(),
+        workspace: workspace.to_path_buf(),
+        files,
+    }
+}
+
+fn prepare_one(
+    access: &OsWorkspaceAccessPreparer,
+    root: &Path,
+    git: Option<RestrictedGitCheckout<'_>>,
+    (workspace, files): (&Path, LaneFilesRequest),
+) -> Result<LaneFiles, PrepareFailure> {
+    let launch = restricted_launch(workspace, files);
+    let mut results = access.prepare_restricted_launches(root, &sudo_lane(), git, &[launch])?;
+    assert_eq!(results.len(), 1);
+    results.remove(0)
+}
+
+fn resume_one(
+    access: &OsWorkspaceAccessPreparer,
+    root: &Path,
+    (workspace, mode, files): (&Path, WorkspaceProvisioningMode, LaneFilesRequest),
+) -> Result<LaneFiles, PrepareFailure> {
+    let resume = RestrictedResume {
+        account: LaneAccount::Primary,
+        workspace: workspace.to_path_buf(),
+        mode,
+        files,
+    };
+    access.prepare_restricted_resume(root, &sudo_lane(), &resume)
 }
 
 fn mode(path: &Path) -> u32 {
@@ -254,23 +299,24 @@ fn restricted_provision_creates_private_checkouts_in_one_sudo_and_rolls_back_fai
     let ws = account.join("acme/app/issue-7");
     fs::create_dir(&account).unwrap();
     fs::set_permissions(&account, Permissions::from_mode(0o755)).unwrap();
-    let lane = sudo_lane();
     let runner = FakeRunner::lane();
     let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
-    let provision =
-        |ws: &Path, git| prep.provision_workspace_for_privilege(ws, &ws_root, git, &lane);
+    let provision = |ws: &Path, git| prepare_one(&prep, &ws_root, git, (ws, Default::default()));
     assert!(provision(&ws, Some(checkout)).is_err());
     assert!(runner.calls().is_empty());
 
     fs::set_permissions(&account, Permissions::from_mode(0o700)).unwrap();
-    assert!(provision(&ws, Some(checkout)).unwrap());
-    assert!(provision(&ws.with_file_name(".tmp-7"), None).unwrap());
+    provision(&ws, Some(checkout)).unwrap();
+    provision(&ws.with_file_name(".tmp-7"), None).unwrap();
     let calls = runner.take_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].timeout, Some(Duration::from_secs(450)));
     assert_eq!(calls[1].timeout, None);
     for call in &calls {
-        assert_eq!(call.lane_args()[0], "provision");
+        assert_eq!(
+            call.lane_args(),
+            ["prepare-launch", account.to_str().unwrap()]
+        );
     }
     for dir in [
         &account,
@@ -291,7 +337,7 @@ fn restricted_provision_creates_private_checkouts_in_one_sudo_and_rolls_back_fai
     assert_eq!(mode(&base.join("tracked")), 0o444);
 
     let short_tmp = account.join(".123abc42");
-    assert!(provision(&short_tmp, None).unwrap());
+    provision(&short_tmp, None).unwrap();
     assert_eq!(mode(&short_tmp), 0o700);
     fs::write(short_tmp.join("keep"), b"reserved").unwrap();
     let duplicate = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"))
@@ -306,7 +352,15 @@ fn restricted_provision_creates_private_checkouts_in_one_sudo_and_rolls_back_fai
     let dangling = ws.with_file_name("dangling");
     symlink("missing", &dangling).unwrap();
     for existing in [&ws, &dangling] {
-        assert!(provision(existing, Some(checkout)).is_err());
+        let failure = provision(existing, Some(checkout)).unwrap_err();
+        assert!(matches!(
+            failure.error,
+            ForemandError::WorkspaceEntryExists(_)
+        ));
+        assert_eq!(
+            (failure.stage, failure.may_leave_files),
+            (PrepareStage::Workspace, false)
+        );
     }
     assert!(dangling.is_symlink());
     assert_eq!(fs::read(ws.join("tracked")).unwrap(), b"fixture");
@@ -328,13 +382,26 @@ fn restricted_provision_creates_private_checkouts_in_one_sudo_and_rolls_back_fai
     let helper = install_provision_helper(&root);
     let helper_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner, Some(helper));
     let via_helper = |ws: &Path| {
-        helper_prep.provision_workspace_for_privilege(ws, &ws_root, Some(checkout), &lane)
+        prepare_one(
+            &helper_prep,
+            &ws_root,
+            Some(checkout),
+            (ws, Default::default()),
+        )
     };
     let copied = ws.with_file_name("copied");
-    assert!(via_helper(&copied).unwrap());
+    via_helper(&copied).unwrap();
     assert_eq!(fs::read(copied.join("tracked")).unwrap(), b"fixture");
     let racing = ws.with_file_name("racing");
-    assert!(via_helper(&racing).is_err());
+    let raced = via_helper(&racing).unwrap_err();
+    assert!(matches!(
+        raced.error,
+        ForemandError::WorkspaceEntryExists(_)
+    ));
+    assert_eq!(
+        (raced.stage, raced.may_leave_files),
+        (PrepareStage::Workspace, false)
+    );
     assert_eq!(fs::read(racing.join("keep")).unwrap(), b"reserved");
     assert_eq!(
         fs::read_dir(account.join(STAGE_DIR_NAME)).unwrap().count(),
@@ -348,7 +415,7 @@ fn restricted_provision_refuses_to_publish_after_the_founder_deadline() {
     let root = tmp.path().canonicalize().unwrap();
     let account = root.join("primary");
     private_dir(&account);
-    let ws = account.join("acme/app/expired");
+    let ws = account.join("acme/app/issue-9");
     let (base, mirror) = (root.join("base"), root.join("mirror"));
     let sha = prepare_checkout_fixture(&base, &mirror);
     let checkout = RestrictedGitCheckout {
@@ -359,24 +426,28 @@ fn restricted_provision_refuses_to_publish_after_the_founder_deadline() {
     };
     let runner = FakeRunner::new(|call| {
         let mut call = call.clone();
-        let deadline = call
-            .args
-            .iter_mut()
-            .find(|arg| arg.starts_with("--deadline-ms="))
-            .unwrap();
-        *deadline = "--deadline-ms=0".into();
+        edit_request(&mut call, |request| {
+            assert!(request["checkout"]["deadline_ms"].is_u64());
+            request["checkout"]["deadline_ms"] = json!(0);
+        });
         run_lane(&call)
     });
-    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner, None);
-    assert!(
-        prep.provision_workspace_for_privilege(&ws, &root, Some(checkout), &sudo_lane())
-            .is_err()
+    let prepare = |runner| {
+        let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner, None);
+        prepare_one(&prep, &root, Some(checkout), (&ws, Default::default()))
+    };
+    let failure = prepare(runner).unwrap_err();
+    assert_eq!(
+        (failure.stage, failure.may_leave_files),
+        (PrepareStage::Workspace, false)
     );
     assert!(!ws.exists());
     assert_eq!(
         fs::read_dir(account.join(STAGE_DIR_NAME)).unwrap().count(),
         0
     );
+    prepare(FakeRunner::lane()).unwrap();
+    assert!(ws.join("tracked").is_file());
 }
 
 #[test]
@@ -392,8 +463,8 @@ fn restricted_provision_git_failure_names_fetch_and_redacts_checkout_arguments()
     fs::create_dir(&non_repo)?;
     let ws = account.join("acme/app/check-out");
     let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(FakeRunner::lane(), None);
-    let result = prep.provision_workspace_for_privilege(
-        &ws,
+    let result = prepare_one(
+        &prep,
         &root,
         Some(RestrictedGitCheckout {
             base_tree: &base,
@@ -401,8 +472,9 @@ fn restricted_provision_git_failure_names_fetch_and_redacts_checkout_arguments()
             origin_url: "https://user:synthetic-secret@example.invalid/acme/app.git",
             base_sha: &sha,
         }),
-        &sudo_lane(),
-    );
+        (&ws, Default::default()),
+    )
+    .map_err(|failure| failure.error);
     assert!(
         matches!(result, Err(ForemandError::WorkspaceProvision { ref reason })
         if reason.contains("git fetch") && reason.contains("arguments redacted")
@@ -425,10 +497,7 @@ fn restricted_provision_never_follows_a_symlink_in_the_workspace_parent() {
     symlink(&outside, account.join("owner")).unwrap();
     let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(FakeRunner::lane(), None);
     let ws = account.join("owner/repo/ws");
-    assert!(
-        prep.provision_workspace_for_privilege(&ws, root, None, &sudo_lane())
-            .is_err()
-    );
+    assert!(prepare_one(&prep, root, None, (&ws, Default::default())).is_err());
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
@@ -1069,59 +1138,20 @@ fn write_lane_private_file_enforces_0600_confinement_and_stdin_sudo() {
         .is_err()
     );
 
-    let rec = FakeRunner::recording();
-    let sudo_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(
-        Arc::clone(&rec) as Arc<dyn CommandRunner>,
-        None,
+    assert!(
+        prep.write_lane_private_file((&lane_tmp, LAUNCHER, payload), &ws_root, &sudo_lane())
+            .is_err()
     );
-    let strat = PrivilegeStrategy::SudoOnce {
-        target_user: "foreman-lane".into(),
-        wrapper_path: None,
-        signal_authority: SudoSignalAuthority::default(),
+    let account = ws_root.canonicalize().unwrap().join("primary");
+    let write_as_lane = |dir: &str, filename: &str| {
+        let (dir, length) = (account.join(dir), payload.len().to_string());
+        let (account, path) = (account.to_str().unwrap(), dir.to_str().unwrap());
+        run_op(&["private", account, path, filename, &length], payload).map(|_| dir.join(filename))
     };
-    let sudo_out = sudo_prep
-        .write_lane_private_file((&lane_tmp, "pair-launcher.json", payload), &ws_root, &strat)
-        .unwrap();
-    assert_eq!(sudo_out, lane_tmp.join("pair-launcher.json"));
-    let calls = rec.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].program, SUDO_BIN_PATH);
-    assert_eq!(
-        &calls[0].args[..5],
-        ["-n", "-u", "foreman-lane", "--", ENV_BIN_PATH]
-    );
-    assert!(
-        !calls[0].args.iter().any(|a| a.contains("gemini-4-neon")),
-        "launcher JSON contents must never appear in argv"
-    );
-    assert_eq!(calls[0].stdin.as_deref(), Some(payload.as_slice()));
-
-    let shell_prep = OsWorkspaceAccessPreparer::with_runner_for_tests(
-        FakeRunner::lane() as Arc<dyn CommandRunner>,
-        None,
-    );
-    assert!(
-        shell_prep
-            .write_lane_private_file(
-                (&inter_sym.join("sub"), "pair-launcher.json", payload),
-                &ws_root,
-                &strat
-            )
-            .is_err()
-    );
     symlink(&written, lane_tmp.join("trap")).unwrap();
-    assert!(
-        shell_prep
-            .write_lane_private_file((&lane_tmp, "trap", payload), &ws_root, &strat)
-            .is_err()
-    );
-    let shell_out = shell_prep
-        .write_lane_private_file(
-            (&lane_tmp, "pair-launcher-2.json", payload),
-            &ws_root,
-            &strat,
-        )
-        .unwrap();
+    assert!(write_as_lane("acme/inter-sym/sub", LAUNCHER).is_err());
+    assert!(write_as_lane("acme/app/.tmp-1", "trap").is_err());
+    let shell_out = write_as_lane("acme/app/.tmp-1", "pair-launcher-2.json").unwrap();
     let meta = fs::symlink_metadata(&shell_out).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read(&shell_out).unwrap(), payload);
@@ -1380,53 +1410,626 @@ fn restricted_reclaim_repairs_locked_stage_and_nested_directories() {
     }
 }
 
-#[test]
-fn sudo_launcher_write_passes_only_the_home_keys_and_launcher_input() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let home = root.join("home");
-    let workspaces = root.join("workspaces");
-    let lane_tmp = workspaces.join("primary/acme/.tmp-1");
-    let credentials = home.join(".config/foreman-lanes/model-env.json");
-    fs::create_dir_all(&lane_tmp).unwrap();
-    fs::create_dir_all(credentials.parent().unwrap()).unwrap();
-    let key = "CLAUDE_CODE_OAUTH_TOKEN";
-    let token = "synthetic-token-8b5d";
-    fs::write(&credentials, format!(r#"{{"{key}":"{token}"}}"#)).unwrap();
-    fs::set_permissions(&credentials, Permissions::from_mode(0o600)).unwrap();
-    let runner = FakeRunner::lane();
-    let prep = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None)
-        .with_lane_home_for_tests(home.clone());
+const LANE_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const ROUTE_KEY: &str = "OPENROUTER_API_KEY";
+const LANE_TOKEN: &str = "synthetic-token-8b5d";
+const LAUNCHER: &str = "pair-launcher.json";
 
-    let contents = b"{}";
-    let (launcher, selected_home) = prep
-        .write_launcher_file(
-            (&lane_tmp, "launcher.json", contents),
-            &workspaces,
-            &sudo_lane(),
-            &[key],
-        )
-        .unwrap();
-    assert_eq!(selected_home, Some(home.clone()));
-    assert_eq!(fs::read(launcher).unwrap(), contents);
-    let calls = runner.calls();
-    let [call] = calls.as_slice() else {
-        panic!("expected one lane command");
+struct RestrictedAccount {
+    _tmp: TempDir,
+    root: PathBuf,
+    account: PathBuf,
+    home: PathBuf,
+    runner: Arc<FakeRunner>,
+    access: OsWorkspaceAccessPreparer,
+}
+
+impl RestrictedAccount {
+    fn new(run: impl Fn(&Call) -> ForemandResult<CommandOutput> + Send + Sync + 'static) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let account = root.join("primary");
+        private_dir(&account);
+        let home = root.join("home");
+        let credentials = home.join(".config/foreman-lanes/model-env.json");
+        fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+        fs::write(&credentials, format!(r#"{{"{LANE_KEY}":"{LANE_TOKEN}"}}"#)).unwrap();
+        fs::set_permissions(&credentials, Permissions::from_mode(0o600)).unwrap();
+        let runner = FakeRunner::new(run);
+        let access = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None)
+            .with_lane_home_for_tests(home.clone());
+        Self {
+            _tmp: tmp,
+            root,
+            account,
+            home,
+            runner,
+            access,
+        }
+    }
+
+    fn workspace(&self, name: &str) -> PathBuf {
+        self.account.join("acme/app").join(name)
+    }
+
+    fn tmpdirs(&self, names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|name| self.account.join(name)).collect()
+    }
+
+    fn entries(&self) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for dir in [
+            &self.account,
+            &self.account.join("acme/app"),
+            &self.account.join(".trash"),
+        ] {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().into_string().unwrap();
+                if !matches!(name.as_str(), "acme" | ".trash") {
+                    found.insert(name);
+                }
+            }
+        }
+        found
+    }
+}
+
+fn launcher(key: &str, contents: &str) -> Option<LauncherRequest> {
+    Some(LauncherRequest {
+        filename: LAUNCHER.into(),
+        contents: contents.into(),
+        credential_keys: vec![key.into()],
+    })
+}
+
+#[test]
+fn one_lane_command_creates_the_workspace_tmpdir_and_launcher() {
+    let lane = RestrictedAccount::new(run_lane);
+    let ws = lane.workspace("ws");
+    let contents = r#"{"model":"gemini-4-neon"}"#;
+    private_dir(&lane.account.join(".aaaaaa01"));
+    let files = |names: &[&str]| LaneFilesRequest {
+        tmpdirs: lane.tmpdirs(names),
+        launcher: launcher(LANE_KEY, contents),
     };
+    let launched = prepare_one(
+        &lane.access,
+        &lane.root,
+        None,
+        (&ws, files(&[".aaaaaa01", ".aaaaaa02", ".aaaaaa03"])),
+    )
+    .unwrap();
+    let resumed = resume_one(
+        &lane.access,
+        &lane.root,
+        (
+            &ws,
+            WorkspaceProvisioningMode::GitCow,
+            files(&[".aaaaaa02", ".aaaaaa04"]),
+        ),
+    )
+    .unwrap();
+    for (created, name) in [(launched, ".aaaaaa02"), (resumed, ".aaaaaa04")] {
+        let tmpdir = lane.account.join(name);
+        let path = tmpdir.join(LAUNCHER);
+        assert_eq!((mode(&tmpdir), mode(&path)), (0o700, 0o600));
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(created.tmpdir, Some(tmpdir));
+        assert_eq!(created.launcher, Some((path, Some(lane.home.clone()))));
+    }
+    assert!(!lane.account.join(".aaaaaa03").exists());
+
+    let calls = lane.runner.calls();
+    let ops: Vec<_> = calls.iter().map(|call| call.lane_args()).collect();
+    let account = lane.account.to_str().unwrap();
     assert_eq!(
-        call.lane_args(),
-        [
-            "private",
-            workspaces.join("primary").to_str().unwrap(),
-            lane_tmp.to_str().unwrap(),
-            "launcher.json",
-            "2",
-            home.to_str().unwrap(),
-            key,
-        ]
+        ops,
+        [["prepare-launch", account], ["prepare-resume", account]]
     );
-    assert_eq!(call.stdin.as_deref(), Some(contents.as_slice()));
-    assert!(call.args.iter().all(|arg| !arg.contains(token)));
+    for call in &calls {
+        let stdin = String::from_utf8(call.stdin.clone().unwrap()).unwrap();
+        assert!(stdin.contains(LANE_KEY) && stdin.contains("gemini-4-neon"));
+        assert!(!stdin.contains(LANE_TOKEN));
+        assert!(!call.args.iter().any(|arg| arg.contains("gemini-4-neon")));
+    }
+}
+
+#[test]
+fn failed_lane_preparation_removes_only_what_it_created() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        MissingCredential,
+        UnsafeLauncherPath,
+        TmpdirsOccupied,
+        WorkspaceOccupied,
+        LauncherWithoutTmpdir,
+    }
+    use Fault::*;
+    for (fault, stage) in [
+        (MissingCredential, PrepareStage::LaneFiles),
+        (UnsafeLauncherPath, PrepareStage::LaneFiles),
+        (TmpdirsOccupied, PrepareStage::LaneFiles),
+        (LauncherWithoutTmpdir, PrepareStage::LaneFiles),
+        (WorkspaceOccupied, PrepareStage::Workspace),
+    ] {
+        for resume in [false, true] {
+            if resume && fault == WorkspaceOccupied {
+                continue;
+            }
+            let lane = RestrictedAccount::new(move |call| {
+                let mut call = call.clone();
+                if fault == UnsafeLauncherPath {
+                    edit_request(&mut call, |request| {
+                        request["files"]["launcher"]["filename"] = json!("../escape");
+                    });
+                }
+                run_lane(&call)
+            });
+            let ws = lane.workspace("ws");
+            if resume || fault == WorkspaceOccupied {
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("keep"), b"lane work").unwrap();
+            }
+            if fault == TmpdirsOccupied {
+                private_dir(&lane.account.join(".aaaaaa01"));
+                fs::write(lane.account.join(".aaaaaa01/keep"), b"other lane").unwrap();
+            }
+            let before = lane.entries();
+            let key = if fault == MissingCredential {
+                ROUTE_KEY
+            } else {
+                LANE_KEY
+            };
+            let files = LaneFilesRequest {
+                tmpdirs: match fault {
+                    LauncherWithoutTmpdir => Vec::new(),
+                    _ => lane.tmpdirs(&[".aaaaaa01"]),
+                },
+                launcher: launcher(key, "{}"),
+            };
+            let result = if resume {
+                resume_one(
+                    &lane.access,
+                    &lane.root,
+                    (&ws, WorkspaceProvisioningMode::GitCow, files),
+                )
+            } else {
+                prepare_one(&lane.access, &lane.root, None, (&ws, files))
+            };
+            let failure = result.unwrap_err();
+            let occupied = matches!(fault, TmpdirsOccupied | WorkspaceOccupied);
+            assert_eq!(
+                matches!(failure.error, ForemandError::WorkspaceEntryExists(_)),
+                occupied,
+                "{failure:?}"
+            );
+            assert_eq!((failure.stage, failure.may_leave_files), (stage, false));
+            assert!(!failure.error.to_string().contains(LANE_TOKEN));
+            assert_eq!(lane.entries(), before, "resume={resume} {failure:?}");
+            if before.contains("ws") {
+                assert_eq!(fs::read(ws.join("keep")).unwrap(), b"lane work");
+            }
+        }
+    }
+}
+
+fn failed_reply(kind: &str) -> Value {
+    json!({"status": "failed", "stage": "workspace", "kind": kind, "message": "late"})
+}
+
+#[test]
+fn unusable_helper_replies_leave_the_outcome_unknown() {
+    type Tamper = fn(CommandOutput) -> ForemandResult<CommandOutput>;
+    fn also_failed(out: &CommandOutput, kind: &str) -> ForemandResult<CommandOutput> {
+        let failed = failed_reply(kind);
+        Ok(command_output(true, format!("{}{failed}\n", out.stdout)))
+    }
+    let cases: [(&str, Tamper); 9] = [
+        ("timed out", |_| {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "timed out").into())
+        }),
+        ("truncated", |out| {
+            let half = out.stdout.len() / 2;
+            Ok(command_output(true, &out.stdout[..half]))
+        }),
+        ("no output", |_| Ok(command_output(true, ""))),
+        ("killed after the reply", |out| {
+            Ok(command_output(false, out.stdout))
+        }),
+        ("ready twice", |out| {
+            Ok(command_output(true, out.stdout.repeat(2)))
+        }),
+        ("ready, then failed", |out| also_failed(&out, "other")),
+        ("ready, then already exists", |out| {
+            also_failed(&out, "already_exists")
+        }),
+        ("foreign tmpdir", |out| {
+            Ok(command_output(
+                true,
+                out.stdout.replace(".aaaaaa01", ".bbbbbb01"),
+            ))
+        }),
+        ("foreign launcher", |out| {
+            Ok(command_output(
+                true,
+                out.stdout.replace(LAUNCHER, "other.json"),
+            ))
+        }),
+    ];
+    for (case, tamper) in cases {
+        let lane = RestrictedAccount::new(move |call| tamper(run_lane(call)?));
+        let files = LaneFilesRequest {
+            tmpdirs: lane.tmpdirs(&[".aaaaaa01"]),
+            launcher: launcher(LANE_KEY, "{}"),
+        };
+        let ws = lane.workspace("ws");
+        let launched = prepare_one(&lane.access, &lane.root, None, (&ws, files.clone()));
+        fs::remove_dir_all(lane.account.join(".aaaaaa01")).unwrap();
+        let mode = WorkspaceProvisioningMode::GitCow;
+        let resumed = resume_one(&lane.access, &lane.root, (&ws, mode, files));
+        for result in [launched, resumed] {
+            let failure = result.expect_err(case);
+            assert!(failure.may_leave_files, "{case}: {failure:?}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_refusal_is_conclusive_only_for_an_existing_workspace() {
+    for (occupied, conclusive) in [("acme/app/ws", true), (".aaaaaa01", false)] {
+        let lane = RestrictedAccount::new(|call| {
+            let mut out = run_lane(call)?;
+            assert_eq!(out.exit_code, Some(3));
+            out.stdout = out.stdout.repeat(2);
+            Ok(out)
+        });
+        fs::create_dir_all(lane.account.join(occupied)).unwrap();
+        let files = LaneFilesRequest {
+            tmpdirs: lane.tmpdirs(&[".aaaaaa01"]),
+            launcher: launcher(LANE_KEY, "{}"),
+        };
+        let ws = lane.workspace("ws");
+        let failure = prepare_one(&lane.access, &lane.root, None, (&ws, files)).unwrap_err();
+        let already_exists = matches!(failure.error, ForemandError::WorkspaceEntryExists(_));
+        assert_eq!(
+            (already_exists, failure.may_leave_files),
+            (conclusive, !conclusive),
+            "{occupied}: {failure:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ready_reply_without_the_requested_launcher_leaves_the_outcome_unknown() {
+    let lane = RestrictedAccount::new(|_| {
+        let ready = json!({"status": "ready", "tmpdir": null, "launcher_path": null});
+        Ok(command_output(true, ready.to_string()))
+    });
+    let ws = lane.workspace("ws");
+    let mode = WorkspaceProvisioningMode::GitCow;
+    for (launcher, accepted) in [(launcher(LANE_KEY, "{}"), false), (None, true)] {
+        let files = LaneFilesRequest {
+            tmpdirs: Vec::new(),
+            launcher,
+        };
+        for result in [
+            prepare_one(&lane.access, &lane.root, None, (&ws, files.clone())),
+            resume_one(&lane.access, &lane.root, (&ws, mode, files)),
+        ] {
+            match result {
+                Ok(files) => assert!(accepted && files.tmpdir.is_none(), "{files:?}"),
+                Err(failure) => assert!(!accepted && failure.may_leave_files, "{failure:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn untrusted_batch_replies_leave_the_outcome_unknown_except_for_an_existing_workspace() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome {
+        Ready,
+        Unknown,
+        Refused(PrepareStage),
+    }
+    use Outcome::*;
+    const WORKSPACE: Outcome = Refused(PrepareStage::Workspace);
+    const TMPDIR: Outcome = Refused(PrepareStage::LaneFiles);
+    type Tamper = fn(&mut CommandOutput);
+    fn edit(out: &mut CommandOutput, edit: impl FnOnce(&mut Vec<Value>)) {
+        let mut replies = serde_json::from_str(&out.stdout).unwrap();
+        edit(&mut replies);
+        out.stdout = json!(replies).to_string();
+    }
+    fn repeat(out: &mut CommandOutput, lane: usize) {
+        edit(out, |replies| replies.push(replies[lane].clone()));
+    }
+    fn also_failed(out: &mut CommandOutput, lane: usize, kind: &str) {
+        edit(out, |replies| {
+            replies.push(json!({"id": replies[lane]["id"], "lane": failed_reply(kind)}));
+        });
+    }
+    fn unexpected_lane(out: &mut CommandOutput) {
+        let lane = json!({"status": "ready", "tmpdir": null, "launcher_path": null});
+        edit(out, |replies| {
+            replies.push(json!({"id": Uuid::new_v4(), "lane": lane}));
+        });
+    }
+    let occupied = [None, Some("acme/app/second"), Some(".aaaaaa02")];
+    let cases: [(&str, Tamper, Outcome, [Outcome; 3]); 13] = [
+        ("intact", |_| {}, Ready, [Ready, WORKSPACE, TMPDIR]),
+        (
+            "failed exit",
+            |out| out.success = false,
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "failed exit, truncated",
+            |out| {
+                out.success = false;
+                out.stdout.truncate(out.stdout.len() / 2);
+            },
+            Unknown,
+            [Unknown; 3],
+        ),
+        (
+            "unexpected lane",
+            unexpected_lane,
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "first missing",
+            |out| edit(out, |replies| drop(replies.remove(0))),
+            Unknown,
+            [Ready, WORKSPACE, TMPDIR],
+        ),
+        (
+            "first also failed",
+            |out| also_failed(out, 0, "other"),
+            Unknown,
+            [Ready, WORKSPACE, TMPDIR],
+        ),
+        (
+            "first also already exists",
+            |out| also_failed(out, 0, "already_exists"),
+            Unknown,
+            [Ready, WORKSPACE, TMPDIR],
+        ),
+        (
+            "failed exit, first also already exists",
+            |out| {
+                also_failed(out, 0, "already_exists");
+                out.success = false;
+            },
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "whole reply twice",
+            |out| out.stdout = out.stdout.repeat(2),
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "second twice",
+            |out| repeat(out, 1),
+            Ready,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "failed exit, second twice",
+            |out| {
+                repeat(out, 1);
+                out.success = false;
+            },
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "unexpected lane, second twice",
+            |out| {
+                repeat(out, 1);
+                unexpected_lane(out);
+            },
+            Unknown,
+            [Unknown, WORKSPACE, Unknown],
+        ),
+        (
+            "second also failed",
+            |out| also_failed(out, 1, "other"),
+            Ready,
+            [Unknown; 3],
+        ),
+    ];
+    for (case, tamper, first, second) in cases {
+        for (occupied, second) in occupied.into_iter().zip(second) {
+            let lane = RestrictedAccount::new(move |call| {
+                let mut out = run_lane(call)?;
+                tamper(&mut out);
+                Ok(out)
+            });
+            if let Some(path) = occupied {
+                fs::create_dir_all(lane.account.join(path)).unwrap();
+            }
+            let launches =
+                [("first", ".aaaaaa01"), ("second", ".aaaaaa02")].map(|(name, tmpdir)| {
+                    let files = LaneFilesRequest {
+                        tmpdirs: lane.tmpdirs(&[tmpdir]),
+                        launcher: launcher(LANE_KEY, "{}"),
+                    };
+                    restricted_launch(&lane.workspace(name), files)
+                });
+            let results = lane
+                .access
+                .prepare_restricted_launches(&lane.root, &sudo_lane(), None, &launches)
+                .unwrap();
+            let outcomes: Vec<_> = results
+                .iter()
+                .map(|result| match result {
+                    Ok(_) => Ready,
+                    Err(failure) if failure.may_leave_files => Unknown,
+                    Err(failure) => {
+                        assert!(matches!(
+                            failure.error,
+                            ForemandError::WorkspaceEntryExists(_)
+                        ));
+                        Refused(failure.stage)
+                    }
+                })
+                .collect();
+            assert_eq!(outcomes, [first, second], "{case}, occupied: {occupied:?}");
+        }
+    }
+}
+
+#[test]
+fn batch_preparation_isolates_a_failed_lane_from_its_siblings() {
+    let lane = RestrictedAccount::new(run_lane);
+    for (case, tmpdir, key) in [
+        ("credential", ".aaaaaa02", ROUTE_KEY),
+        ("occupied", ".cccccc01", LANE_KEY),
+    ] {
+        let _ = fs::create_dir(lane.account.join(".cccccc01"));
+        let before = lane.entries();
+        let launches: Vec<_> = [
+            (".aaaaaa01", LANE_KEY),
+            (tmpdir, key),
+            (".aaaaaa03", LANE_KEY),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (tmpdir, key))| {
+            let files = LaneFilesRequest {
+                tmpdirs: lane.tmpdirs(&[tmpdir]),
+                launcher: launcher(key, "{}"),
+            };
+            restricted_launch(&lane.workspace(&format!("{case}-{index}")), files)
+        })
+        .collect();
+        let results = lane
+            .access
+            .prepare_restricted_launches(&lane.root, &sudo_lane(), None, &launches)
+            .unwrap();
+        let calls = lane.runner.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].lane_args()[0], "prepare-batch");
+
+        let [first, Err(failure), third] = results.as_slice() else {
+            panic!("{case}: {results:?}");
+        };
+        assert_eq!(
+            (failure.stage, failure.may_leave_files),
+            (PrepareStage::LaneFiles, false)
+        );
+        assert_eq!(
+            matches!(failure.error, ForemandError::WorkspaceEntryExists(_)),
+            case == "occupied"
+        );
+        let mut expected = before;
+        for (index, sibling, tmpdir) in [(0, first, ".aaaaaa01"), (2, third, ".aaaaaa03")] {
+            let tmpdir = lane.account.join(tmpdir);
+            assert_eq!(sibling.as_ref().unwrap().tmpdir.as_ref(), Some(&tmpdir));
+            assert_eq!(fs::read(tmpdir.join(LAUNCHER)).unwrap(), b"{}");
+            expected.insert(format!("{case}-{index}"));
+            expected.insert(tmpdir.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+        assert_eq!(lane.entries(), expected, "{case}");
+        for tmpdir in [".aaaaaa01", ".aaaaaa03"] {
+            fs::remove_dir_all(lane.account.join(tmpdir)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn batch_checks_out_different_repositories_at_once_within_a_low_open_file_limit() {
+    const LANES: usize = 8;
+    let lane = RestrictedAccount::new(run_lane);
+    let deep: PathBuf = std::iter::repeat_n("d", 60).collect();
+    let repositories: Vec<_> = ["one", "two"]
+        .map(|name| {
+            let (base, mirror) = (
+                lane.root.join(format!("base-{name}")),
+                lane.root.join(format!("mirror-{name}")),
+            );
+            prepare_checkout_fixture(&base, &mirror);
+            for tree in [&base, &mirror] {
+                fs::create_dir_all(tree.join(&deep)).unwrap();
+                fs::write(tree.join(&deep).join("name"), name).unwrap();
+            }
+            git(&mirror, &["add", "."]);
+            git(&mirror, &["commit", "-m", name]);
+            let sha = git(&mirror, &["rev-parse", "HEAD"]);
+            (name, base, mirror, sha)
+        })
+        .into();
+    let spec = |tag: &str, index: usize| {
+        let (_, base, mirror, sha) = &repositories[index % 2];
+        json!({
+            "workspace": lane.workspace(&format!("{tag}-{index}")),
+            "checkout": {
+                "base_tree": base, "mirror_path": mirror, "base_sha": sha,
+                "origin_url": "https://example.invalid/acme/app.git",
+            },
+            "files": {"tmpdirs": [], "launcher": null},
+        })
+    };
+    let run = |op: &str, request: &Value| {
+        let mut helper = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -Sn 48 && exec \"$@\"", "sh"])
+            .args([env!("CARGO_BIN_EXE_foremand"), "workspace-op", op])
+            .arg(&lane.account)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = helper.stdin.take().unwrap();
+        serde_json::to_writer(stdin, request).unwrap();
+        let output = helper.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let batch: Vec<_> = (0..LANES)
+        .map(|index| json!({"id": Uuid::new_v4(), "lane": spec("batch", index)}))
+        .collect();
+    let started = Instant::now();
+    let replies = run("prepare-batch", &json!(batch));
+    let elapsed = started.elapsed();
+    eprintln!("prepare-batch: {LANES} checkouts in one command took {elapsed:?}");
+
+    for (index, (entry, reply)) in batch.iter().zip(replies.as_array().unwrap()).enumerate() {
+        assert_eq!(reply["id"], entry["id"]);
+        assert_eq!(reply["lane"]["status"], "ready", "{reply}");
+        let (name, _, _, sha) = &repositories[index % 2];
+        let ws = lane.workspace(&format!("batch-{index}"));
+        assert_eq!(git(&ws, &["rev-parse", "HEAD"]), *sha);
+        assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+        assert_eq!(
+            fs::read_to_string(ws.join(&deep).join("name")).unwrap(),
+            *name
+        );
+    }
+    assert_eq!(replies.as_array().unwrap().len(), LANES);
+    assert_eq!(lane.entries().len(), LANES);
+}
+
+#[test]
+fn malformed_prepare_requests_are_refused_without_echoing_them() {
+    let lane = RestrictedAccount::new(run_lane);
+    let account = lane.account.to_str().unwrap();
+    for op in ["prepare-launch", "prepare-resume", "prepare-batch"] {
+        for request in [
+            r#"{"workspace":"secret-4d1c""#,
+            r#"{"mode":"secret-4d1c"}"#,
+            "7",
+        ] {
+            let error = run_op(&[op, account], request.as_bytes()).unwrap_err();
+            assert!(!error.to_string().contains("secret-4d1c"), "{op}: {error}");
+        }
+    }
+    assert!(lane.entries().is_empty());
 }
 
 #[test]
@@ -1506,15 +2109,13 @@ fn workspace_op_resume_distinguishes_missing_existing_and_creating() {
     private_dir(&account);
     let runner = FakeRunner::new(|call| {
         let mut out = run_lane(call)?;
-        if !out.success && out.stdout == "missing\n" {
-            out.stdout = "sudo banner\n  missing  \n  \n".into();
-        }
+        out.stdout = format!("sudo banner\n{}  \n", out.stdout);
         Ok(out)
     });
     let access = OsWorkspaceAccessPreparer::with_runner_for_tests(runner.clone(), None);
     let ws = account.join("owner/repo/ws");
     let resume = |mode: WorkspaceProvisioningMode| {
-        access.prepare_restricted_resume(&ws, &root, (LaneAccount::Primary, "foreman-lane"), mode)
+        resume_one(&access, &root, (&ws, mode, Default::default())).map_err(|failure| failure.error)
     };
 
     let run = |account: &Path, mode: &str, ws: &Path| {
@@ -1582,6 +2183,35 @@ fn workspace_op_resume_distinguishes_missing_existing_and_creating() {
 }
 
 #[test]
+fn resuming_a_missing_workspace_exits_1_and_prints_only_the_reply_of_that_operation() {
+    let lane = RestrictedAccount::new(run_lane);
+    let (account, ws) = (lane.account.to_str().unwrap(), lane.workspace("absent"));
+    let request = json!({"workspace": ws, "mode": "existing", "files": {"tmpdirs": []}});
+    let run = |args: &[&str]| {
+        let args = [&["workspace-op"], args].concat();
+        OsCommandRunner::default()
+            .run_with_stdin(
+                env!("CARGO_BIN_EXE_foremand"),
+                &paths(&args),
+                request.to_string().as_bytes(),
+            )
+            .unwrap()
+    };
+    let prepared = run(&["prepare-resume", account]);
+    assert_eq!(prepared.exit_code, Some(1));
+    assert_eq!(
+        serde_json::from_str::<Value>(&prepared.stdout).unwrap(),
+        json!({"status": "missing"})
+    );
+    let resumed = run(&["resume", account, "existing", ws.to_str().unwrap()]);
+    assert_eq!(
+        (resumed.exit_code, resumed.stdout.as_str()),
+        (Some(1), "missing\n")
+    );
+    assert!(lane.entries().is_empty());
+}
+
+#[test]
 fn restricted_resume_refuses_symlinks_and_other_partitions_before_creating_directories() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -1613,14 +2243,7 @@ fn restricted_resume_refuses_symlinks_and_other_partitions_before_creating_direc
             WorkspaceProvisioningMode::GitCow,
         ] {
             assert!(
-                access
-                    .prepare_restricted_resume(
-                        &root.join(rel),
-                        &root,
-                        (LaneAccount::Primary, "foreman-lane"),
-                        mode
-                    )
-                    .is_err(),
+                resume_one(&access, &root, (&root.join(rel), mode, Default::default())).is_err(),
                 "{rel}",
             );
         }

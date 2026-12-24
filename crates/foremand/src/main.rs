@@ -148,7 +148,9 @@ fn workspace_op(args: &[String]) {
         Ok(WorkspaceOpStatus::Staged) => println!("staged"),
         Ok(WorkspaceOpStatus::Done) => {}
         Ok(WorkspaceOpStatus::Missing) => {
-            println!("missing");
+            if args.first().is_some_and(|op| op == "resume") {
+                println!("missing");
+            }
             process::exit(1);
         }
         Err(err @ ForemandError::WorkspaceEntryExists(_)) => {

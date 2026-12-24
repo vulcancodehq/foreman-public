@@ -14,6 +14,7 @@ use nix::errno::Errno;
 use nix::fcntl::{self, AtFlags};
 use nix::sys::stat::{self, Mode};
 use nix::unistd;
+use serde::Serialize;
 
 use crate::error::ForemandResult;
 
@@ -23,6 +24,7 @@ use super::paths::{
     account_relative, clean_abs_utf8, io_path, is_lane_tmp_name, is_lane_tmp_prefix, open_subpath,
     plain_lane_name, ws_err,
 };
+use super::prepare::{PrepareReply, prepare_batch, prepare_launch, prepare_resume, read_request};
 use super::private_files::{read_lane_result, validate_safe_lane_filename, write_private_at};
 use super::provisioner::{ResumeMode, provision_as_lane, resume_workspace};
 use super::runner::{MAX_COMMAND_STDOUT_BYTES, read_bounded};
@@ -70,7 +72,7 @@ fn move_to_stage(src: &OwnedFd, name: &OsStr, dest: &OwnedFd, target: &OsStr) ->
     Ok(())
 }
 
-fn stage_sources(
+pub(super) fn stage_sources(
     account: &OwnedFd,
     root: &Path,
     source: &Path,
@@ -161,8 +163,7 @@ pub fn run_workspace_op(args: &[String], input: impl Read) -> ForemandResult<boo
     }
 }
 
-/// Runs one operation in the lane helper process. Git provisioning changes that process's
-/// working directory to the pinned Git metadata directory before running Git.
+/// Runs one operation in the lane helper process.
 #[doc(hidden)]
 pub fn run_workspace_op_with_output(
     args: &[String],
@@ -181,7 +182,15 @@ pub fn run_workspace_op_with_output(
     clean_abs_utf8(dir)?;
     match (*op, rest) {
         ("private", [path, name, length, model_env @ ..]) => {
-            write_private(dir, Path::new(path), (name, length), model_env, input)?;
+            let contents = read_exact_input(input, length)?;
+            let model_env = model_env.split_first().map(|(home, keys)| ModelEnv {
+                home: Path::new(home),
+                keys,
+            });
+            write_private(dir, Path::new(path), (name, &contents), model_env)?;
+        }
+        ("prepare-launch" | "prepare-resume" | "prepare-batch", []) => {
+            return prepare_as_lane(op, dir, input, output);
         }
         ("writable", [path]) => {
             let path = Path::new(path);
@@ -205,6 +214,50 @@ pub fn run_workspace_op_with_output(
         }
     }
     Ok(WorkspaceOpStatus::Done)
+}
+
+fn read_exact_input(input: impl Read, length: &str) -> ForemandResult<Vec<u8>> {
+    let length = length
+        .parse::<usize>()
+        .map_err(|_| ws_err("invalid input length"))?;
+    let contents = read_bounded(input, length)?;
+    if contents.len() != length {
+        return Err(ws_err("incomplete private file input"));
+    }
+    Ok(contents)
+}
+
+fn prepare_as_lane(
+    op: &str,
+    account: &Path,
+    input: impl Read,
+    output: impl Write,
+) -> ForemandResult<WorkspaceOpStatus> {
+    match op {
+        "prepare-launch" => send_reply(prepare_launch(account, &read_request(input)?), output),
+        "prepare-resume" => send_reply(prepare_resume(account, &read_request(input)?), output),
+        _ => {
+            let batch: Vec<_> = read_request(input)?;
+            send_line(&prepare_batch(account, &batch), output)?;
+            Ok(WorkspaceOpStatus::Done)
+        }
+    }
+}
+
+fn send_reply(reply: PrepareReply, output: impl Write) -> ForemandResult<WorkspaceOpStatus> {
+    send_line(&reply, output)?;
+    match reply {
+        PrepareReply::Ready { .. } => Ok(WorkspaceOpStatus::Done),
+        PrepareReply::Missing => Ok(WorkspaceOpStatus::Missing),
+        PrepareReply::Failed(err) => Err(err.into_error()),
+    }
+}
+
+fn send_line(value: &impl Serialize, mut output: impl Write) -> ForemandResult<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
+    Ok(output.flush()?)
 }
 
 fn existing_paths(input: impl Read, mut output: impl Write) -> ForemandResult<()> {
@@ -254,33 +307,30 @@ fn checkout_args<'a>(args: &'a [&str]) -> ForemandResult<Option<CheckoutRequest<
     }))
 }
 
-fn write_private(
+#[derive(Clone, Copy)]
+pub(super) struct ModelEnv<'a> {
+    pub(super) home: &'a Path,
+    pub(super) keys: &'a [&'a str],
+}
+
+pub(super) fn write_private(
     dir: &Path,
     path: &Path,
-    (filename, length): (&str, &str),
-    model_env: &[&str],
-    input: impl Read,
+    (filename, contents): (&str, &[u8]),
+    model_env: Option<ModelEnv<'_>>,
 ) -> ForemandResult<()> {
     validate_safe_lane_filename(filename)?;
-    if let [home, keys @ ..] = model_env {
-        let home = Path::new(home);
+    if let Some(ModelEnv { home, keys }) = model_env {
         clean_abs_utf8(home)?;
         read_model_env(home, unistd::geteuid().as_raw(), keys)?;
     }
     let fd = open_subpath(open_partition(dir)?, account_relative(dir, path)?)?;
     checked_entry_kind(&fd, OsStr::new(filename))?;
-    let length = length
-        .parse::<usize>()
-        .map_err(|_| ws_err("invalid input length"))?;
-    let contents = read_bounded(input, length)?;
-    if contents.len() != length {
-        return Err(ws_err("incomplete private file input"));
-    }
     write_private_at(
         fd,
         path,
         filename,
-        &contents,
+        contents,
         &PrivilegeStrategy::CurrentUser,
     )?;
     Ok(())

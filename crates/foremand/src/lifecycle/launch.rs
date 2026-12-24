@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use foreman_contract::goal::GoalInput;
 use foreman_git::{ProvisionOptions, RepoSlug, provision_workspace, validate_commit_sha};
@@ -25,6 +26,7 @@ use foreman_store::{
     RepoRecord, StoreResult, format_rfc3339_utc,
 };
 use secrecy::ExposeSecret;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::warn;
 use uuid::Uuid;
@@ -42,7 +44,9 @@ use crate::harness::{
 };
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
-    RestrictedGitCheckout, account_dir, init_git_checkout_with, lane_exec_command, lane_tmp_prefix,
+    LaneFiles, LaneFilesRequest, LauncherRequest, PrepareFailure, PrepareStage,
+    RestrictedGitCheckout, RestrictedLaunch, account_dir, init_git_checkout_with,
+    lane_exec_command, lane_tmp_prefix, repeat_error,
 };
 
 use super::admission::{
@@ -141,6 +145,7 @@ pub(super) struct LaneSpawnRequest<'a> {
     pub(super) attempt_id: Uuid,
     pub(super) workspace: &'a Path,
     pub(super) planned: PlannedIssueLaunch,
+    pub(super) files: Option<LaneFiles>,
     pub(super) minted: &'a MintedLaneCapability,
     pub(super) env: BTreeMap<String, String>,
     pub(super) activation: LaneActivation,
@@ -175,6 +180,7 @@ struct PreparedLaunch {
 }
 
 struct BatchLaunchEnv {
+    admission_started: Instant,
     repo: String,
     cow_ctx: Option<GitCowContext>,
     base_env: BTreeMap<String, String>,
@@ -203,9 +209,51 @@ impl LaunchFailure {
     }
 }
 
+#[derive(Default)]
 struct StartRollback {
     capability: Option<(Uuid, i64)>,
     workspace: Option<PathBuf>,
+    sweep_tmpdirs: bool,
+}
+
+struct PreparedLane {
+    minted: MintedLaneCapability,
+    workspace: PathBuf,
+    files: Option<LaneFiles>,
+}
+
+struct PrepareTicket {
+    launch: RestrictedLaunch,
+    reply: oneshot::Sender<Result<LaneFiles, PrepareFailure>>,
+}
+
+type PrepareQueue = mpsc::UnboundedSender<PrepareTicket>;
+
+#[derive(Default)]
+struct LaneTiming {
+    prep: Duration,
+    spawn: Duration,
+}
+
+impl LaneTiming {
+    fn slowest(self, other: Self) -> Self {
+        Self {
+            prep: self.prep.max(other.prep),
+            spawn: self.spawn.max(other.spawn),
+        }
+    }
+
+    fn log(&self, batch: &BatchLaunchEnv, lanes: usize, failed: usize) {
+        tracing::info!(
+            repo = %batch.repo,
+            lanes,
+            failed,
+            prep_ms = self.prep.as_secs_f64() * 1e3,
+            spawn_ms = self.spawn.as_secs_f64() * 1e3,
+            total_ms = batch.admission_started.elapsed().as_secs_f64() * 1e3,
+            "lane batch launch finished"
+        );
+    }
 }
 
 impl LaneLifecycle {
@@ -286,6 +334,7 @@ impl LaneLifecycle {
         req: LaunchRequest,
         review: Option<&super::queued_launch::QueueReview>,
     ) -> ForemandResult<LaunchBatchResult> {
+        let admission_started = Instant::now();
         let slug = RepoSlug::parse(&req.repo)?.canonical();
         let repo = slug.as_str();
         if req.route.trim().is_empty() {
@@ -328,6 +377,7 @@ impl LaneLifecycle {
         drop(in_flight);
         drop(admission);
         let shared = Arc::new(BatchLaunchEnv {
+            admission_started,
             repo: repo.to_owned(),
             cow_ctx,
             base_env: lane_env(cfg, req.env),
@@ -629,17 +679,26 @@ impl LaneLifecycle {
     ) -> ForemandResult<LaunchBatchResult> {
         let mut indexed = Vec::with_capacity(reserved.len());
         let mut tasks = JoinSet::new();
-        let mut identities = HashMap::with_capacity(reserved.len());
+        let lanes = reserved.len();
+        let mut identities = HashMap::with_capacity(lanes);
+        let queues = self.start_restricted_preparations(&shared, &prepared);
         for (index, (record, plan)) in reserved.into_iter().zip(prepared).enumerate() {
             let (lc, env) = (Arc::clone(self), Arc::clone(&shared));
             let (issue, attempt_id) = (record.issue, plan.id);
-            let task = tasks.spawn(async move { lc.start_reserved_lane(&env, record, plan).await });
+            let queue = queues.get(&record.account).cloned();
+            let task =
+                tasks.spawn(async move { lc.start_reserved_lane(&env, record, plan, queue).await });
             identities.insert(task.id(), (index, issue, attempt_id));
         }
+        drop(queues);
         let mut failures = BTreeMap::new();
+        let mut timing = LaneTiming::default();
         while let Some(joined) = tasks.join_next_with_id().await {
             let (id, result) = match joined {
-                Ok(pair) => pair,
+                Ok((id, (lane_timing, result))) => {
+                    timing = timing.slowest(lane_timing);
+                    (id, result)
+                }
                 Err(err) => (
                     err.id(),
                     Err(("launch_task_failed", format!("launch_task_failed: {err}"))),
@@ -663,6 +722,7 @@ impl LaneLifecycle {
                 }
             };
         }
+        timing.log(&shared, lanes, failures.len());
         if !failures.is_empty() {
             self.rollback_partial_batch(indexed).await;
             return Err(ForemandError::LaunchFailed {
@@ -693,34 +753,124 @@ impl LaneLifecycle {
         }
     }
 
+    fn start_restricted_preparations(
+        self: &Arc<Self>,
+        shared: &Arc<BatchLaunchEnv>,
+        lanes: &[PlannedLane],
+    ) -> HashMap<LaneAccount, PrepareQueue> {
+        let mut queues = HashMap::new();
+        for PlannedLane { plan, .. } in lanes {
+            let account = plan.resolved_route.account;
+            if !matches!(plan.privilege, PrivilegeStrategy::SudoOnce { .. })
+                || queues.contains_key(&account)
+            {
+                continue;
+            }
+            let (queue, tickets) = mpsc::unbounded_channel();
+            tokio::spawn(Arc::clone(self).prepare_restricted_lanes(
+                Arc::clone(shared),
+                (account, plan.privilege.clone()),
+                tickets,
+            ));
+            queues.insert(account, queue);
+        }
+        queues
+    }
+
+    async fn prepare_restricted_lanes(
+        self: Arc<Self>,
+        shared: Arc<BatchLaunchEnv>,
+        account: (LaneAccount, PrivilegeStrategy),
+        mut tickets: mpsc::UnboundedReceiver<PrepareTicket>,
+    ) {
+        let (mut launches, mut replies) = (Vec::new(), Vec::new());
+        while let Some(PrepareTicket { launch, reply }) = tickets.recv().await {
+            launches.push(launch);
+            replies.push(reply);
+        }
+        if launches.is_empty() {
+            return;
+        }
+        match self.run_preparation(shared, account, launches).await {
+            Ok(results) => {
+                for (reply, result) in replies.into_iter().zip(results) {
+                    let _ = reply.send(result);
+                }
+            }
+            Err(err) => {
+                for reply in replies {
+                    let _ = reply.send(Err(repeat_error(&err).into()));
+                }
+            }
+        }
+    }
+
+    async fn run_preparation(
+        &self,
+        shared: Arc<BatchLaunchEnv>,
+        (account, privilege): (LaneAccount, PrivilegeStrategy),
+        launches: Vec<RestrictedLaunch>,
+    ) -> ForemandResult<Vec<Result<LaneFiles, PrepareFailure>>> {
+        let prefixes: BTreeSet<String> = launches
+            .iter()
+            .map(|launch| lane_tmp_prefix(launch.id))
+            .collect();
+        let mut guards = Vec::with_capacity(prefixes.len());
+        for prefix in prefixes {
+            let lock = self.lane_tmpdir_locks.get((account, prefix));
+            guards.push(lock.lock_owned().await);
+        }
+        let (ws_root, prep, code_dirs) = (
+            self.reclaimer.workspaces_root().to_path_buf(),
+            Arc::clone(&self.workspace_access),
+            self.code_dirs(),
+        );
+        let lanes = launches.len();
+        tokio::task::spawn_blocking(move || {
+            let git = shared.cow_ctx.as_ref().map(GitCowContext::checkout);
+            if let (Some(_), PrivilegeStrategy::SudoOnce { target_user, .. }) = (git, &privilege) {
+                let dirs: Vec<&Path> = code_dirs.iter().map(PathBuf::as_path).collect();
+                prep.grant_lane_code_access(target_user, &dirs)?;
+            }
+            prep.prepare_restricted_launches(&ws_root, &privilege, git, &launches)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            let stopped =
+                || PrepareFailure::unknown_outcome(ForemandError::TaskJoin(err.to_string()));
+            Ok((0..lanes).map(|_| Err(stopped())).collect())
+        })
+    }
+
     async fn start_reserved_lane(
         self: &Arc<Self>,
         batch: &BatchLaunchEnv,
         record: LaneRecord,
         planned: PlannedLane,
-    ) -> Result<LaunchEntry, (&'static str, String)> {
-        let mut rollback = StartRollback {
-            capability: None,
-            workspace: None,
-        };
+        queue: Option<PrepareQueue>,
+    ) -> (LaneTiming, Result<LaunchEntry, (&'static str, String)>) {
+        let mut rollback = StartRollback::default();
+        let started = Instant::now();
         let prepared = self
-            .prepare_reserved_lane(batch, &record, &planned, &mut rollback)
+            .prepare_reserved_lane(batch, &record, (&planned, queue), &mut rollback)
             .await;
+        let prep = started.elapsed();
 
         let lock = self.attempt_locks.get(record.attempt_id.clone());
         let _guard = lock.lock().await;
+        let spawning = Instant::now();
         let started = match prepared {
-            Ok((minted, workspace)) => {
-                let planned = PlannedLane {
-                    workspace,
-                    ..planned
-                };
-                self.spawn_reserved_lane(batch, &record, planned, &minted)
+            Ok(prepared) => {
+                self.spawn_reserved_lane(batch, &record, planned, prepared)
                     .await
             }
             Err(err) => Err(err),
         };
-        match started {
+        let timing = LaneTiming {
+            prep,
+            spawn: spawning.elapsed(),
+        };
+        let result = match started {
             Ok(entry) => Ok(entry),
             Err(failure) => {
                 let (tag, failure) = failure.into_parts();
@@ -729,31 +879,96 @@ impl LaneLifecycle {
                     .await;
                 Err((tag, cause))
             }
-        }
+        };
+        (timing, result)
     }
 
     async fn prepare_reserved_lane(
         &self,
         batch: &BatchLaunchEnv,
         lane: &LaneRecord,
-        planned: &PlannedLane,
+        (planned, queue): (&PlannedLane, Option<PrepareQueue>),
         rollback: &mut StartRollback,
-    ) -> Result<(MintedLaneCapability, PathBuf), LaunchFailure> {
+    ) -> Result<PreparedLane, LaunchFailure> {
         let minted = self
             .mint_lane_cap(lane, planned.id)
             .await
             .map_err(LaunchFailure::Mint)?;
         rollback.capability = Some((minted.cap_id, minted.claims.exp_unix));
-        let workspace = self
-            .provision_launch_workspace(
-                &planned.workspace,
-                batch.cow_ctx.clone(),
-                &planned.plan.privilege,
-            )
-            .await
-            .map_err(LaunchFailure::Provision)?;
+        let (workspace, files) = match queue {
+            Some(queue) => {
+                let files = self
+                    .prepare_restricted_lane(planned, lane.account, queue, rollback)
+                    .await?;
+                (planned.workspace.clone(), Some(files))
+            }
+            None => {
+                let workspace = self
+                    .provision_launch_workspace(
+                        &planned.workspace,
+                        batch.cow_ctx.clone(),
+                        &planned.plan.privilege,
+                    )
+                    .await
+                    .map_err(LaunchFailure::Provision)?;
+                (workspace, None)
+            }
+        };
         rollback.workspace = Some(workspace.clone());
-        Ok((minted, workspace))
+        Ok(PreparedLane {
+            minted,
+            workspace,
+            files,
+        })
+    }
+
+    async fn prepare_restricted_lane(
+        &self,
+        planned: &PlannedLane,
+        account: LaneAccount,
+        queue: PrepareQueue,
+        rollback: &mut StartRollback,
+    ) -> Result<LaneFiles, LaunchFailure> {
+        let files = self
+            .lane_files_request(&planned.plan.execution, account, planned.id)
+            .map_err(|err| LaunchFailure::Spawn(SpawnFailure::NotSpawned(err)))?;
+        let (reply, prepared) = oneshot::channel();
+        let launch = RestrictedLaunch {
+            id: planned.id,
+            workspace: planned.workspace.clone(),
+            files,
+        };
+        let _ = queue.send(PrepareTicket { launch, reply });
+        drop(queue);
+        let failure = match prepared.await {
+            Ok(Ok(files)) => return Ok(files),
+            Ok(Err(failure)) => failure,
+            Err(_) => PrepareFailure::unknown_outcome(ForemandError::TaskJoin(
+                "restricted lane preparation stopped".into(),
+            )),
+        };
+        if failure.may_leave_files {
+            rollback.workspace = Some(planned.workspace.clone());
+            rollback.sweep_tmpdirs = true;
+        }
+        Err(match failure.stage {
+            PrepareStage::Workspace => LaunchFailure::Provision(failure.error),
+            PrepareStage::LaneFiles => {
+                LaunchFailure::Spawn(SpawnFailure::NotSpawned(failure.error))
+            }
+        })
+    }
+
+    async fn require_starting_lane(&self, attempt_id: &str) -> ForemandResult<LaneRecord> {
+        let lane = self.require_lane(attempt_id).await?;
+        if lane.state != LaneState::Starting {
+            return Err(ForemandError::InvalidLaneState {
+                attempt_id: lane.attempt_id,
+                from: lane.state,
+                to: LaneState::Running,
+            });
+        }
+        Ok(lane)
     }
 
     async fn spawn_reserved_lane(
@@ -761,29 +976,30 @@ impl LaneLifecycle {
         batch: &BatchLaunchEnv,
         record: &LaneRecord,
         planned: PlannedLane,
-        minted: &MintedLaneCapability,
+        prepared: PreparedLane,
     ) -> Result<LaunchEntry, LaunchFailure> {
-        let lane = self
-            .require_lane(&record.attempt_id)
-            .await
-            .map_err(|err| LaunchFailure::Spawn(SpawnFailure::NotSpawned(err)))?;
-        if lane.state != LaneState::Starting {
-            return Err(LaunchFailure::Spawn(SpawnFailure::NotSpawned(
-                ForemandError::InvalidLaneState {
-                    attempt_id: lane.attempt_id,
-                    from: lane.state,
-                    to: LaneState::Running,
-                },
-            )));
-        }
+        let PreparedLane {
+            minted,
+            workspace,
+            files,
+        } = prepared;
+        let lane = match self.require_starting_lane(&record.attempt_id).await {
+            Ok(lane) => lane,
+            Err(err) => {
+                let tmpdir = files.and_then(|files| files.tmpdir);
+                self.reclaim_tmpdir(tmpdir, record.account).await;
+                return Err(LaunchFailure::Spawn(SpawnFailure::NotSpawned(err)));
+            }
+        };
         let route = planned.plan.resolved_route.route.clone();
         let (active, pid, port_base, cap_id) = self
             .prepare_and_spawn_lane(LaneSpawnRequest {
                 lane: &lane,
                 attempt_id: planned.id,
-                workspace: &planned.workspace,
+                workspace: &workspace,
                 planned: planned.plan,
-                minted,
+                files,
+                minted: &minted,
                 env: batch.base_env.clone(),
                 activation: LaneActivation::Launch {
                     started_at: batch.started_at,
@@ -798,7 +1014,7 @@ impl LaneLifecycle {
             account: record.account,
             route,
             state: active.state.as_str().to_owned(),
-            workspace_path: planned.workspace,
+            workspace_path: workspace,
             pid: Some(pid),
             port_base: Some(port_base),
             capability_id: Some(cap_id),
@@ -848,6 +1064,10 @@ impl LaneLifecycle {
         }
         if let Some(workspace) = rollback.workspace {
             self.try_reclaim_workspace(&workspace, lane.account).await;
+        }
+        if rollback.sweep_tmpdirs {
+            self.sweep_orphaned_lane_tmpdirs(None, &lane.attempt_id, lane.account)
+                .await;
         }
         if let Some(row) = starting {
             self.record_launch_rollback(&row, cause, failure).await?;
@@ -899,20 +1119,17 @@ impl LaneLifecycle {
             attempt_id,
             workspace,
             planned,
+            files,
             minted,
             env,
             activation,
         } = request;
-        let needs_tmpdir = matches!(planned.execution, PreparedLaneExecution::NativeHarness(_))
-            || self.core.config.seatbelt_write_fence;
-        let tmpdir = if needs_tmpdir {
-            Some(
-                self.provision_lane_tmpdir(lane.account, attempt_id, &planned.privilege)
-                    .await
-                    .map_err(SpawnFailure::NotSpawned)?,
-            )
-        } else {
-            None
+        let files = match files {
+            Some(files) => files,
+            None => self
+                .create_local_lane_files(&planned, lane.account, attempt_id)
+                .await
+                .map_err(SpawnFailure::NotSpawned)?,
         };
         let mut spec = SpawnSpec {
             attempt_id,
@@ -929,14 +1146,9 @@ impl LaneLifecycle {
             sandbox: None,
             stdin_bytes: None,
         };
-        let configured = self
-            .configure_spawn_spec(
-                &mut spec,
-                planned.execution,
-                &planned.resolved_route.route,
-                tmpdir.as_deref(),
-            )
-            .await;
+        let route = &planned.resolved_route.route;
+        let configured = self.configure_spawn_spec(&mut spec, planned.execution, route, &files);
+        let tmpdir = files.tmpdir;
         let (harness, model) = match configured {
             Ok(Some((harness, model))) => (Some(harness), model),
             Ok(None) => (None, None),
@@ -956,17 +1168,17 @@ impl LaneLifecycle {
         .await
     }
 
-    async fn configure_spawn_spec(
+    fn configure_spawn_spec(
         &self,
         spec: &mut SpawnSpec,
         execution: PreparedLaneExecution,
         route: &str,
-        tmpdir: Option<&Path>,
+        files: &LaneFiles,
     ) -> ForemandResult<Option<(HarnessKind, Option<String>)>> {
         let caches =
             resolve_lane_cache_directory(&self.core.config, spec.account, &spec.privilege)?;
         let cache_dir = caches.as_deref();
-        if let Some(dir) = tmpdir {
+        if let Some(dir) = &files.tmpdir {
             spec.sandbox = self.build_lane_sandbox(&spec.workspace_path, dir, cache_dir)?;
         }
         let restricted = !matches!(spec.privilege, PrivilegeStrategy::CurrentUser);
@@ -990,12 +1202,9 @@ impl LaneLifecycle {
                 None
             }
             PreparedLaneExecution::NativeHarness(inv) => {
-                let dir =
-                    tmpdir.ok_or_else(|| ws_err("native harness requires a private tmpdir"))?;
                 let harness = inv.harness;
                 let model = Some(inv.target.model().to_owned());
-                self.configure_harness_spawn(spec, *inv, route, (dir, cache_dir))
-                    .await?;
+                Self::configure_harness_spawn(spec, *inv, route, (files, cache_dir))?;
                 Some((harness, model))
             }
         };
@@ -1008,25 +1217,19 @@ impl LaneLifecycle {
         Ok(harness)
     }
 
-    async fn configure_harness_spawn(
-        &self,
+    fn configure_harness_spawn(
         spec: &mut SpawnSpec,
         inv: NativeHarnessInvocation,
         route: &str,
-        (tmpdir, cache_dir): (&Path, Option<&Path>),
+        (files, cache_dir): (&LaneFiles, Option<&Path>),
     ) -> ForemandResult<()> {
-        let mut launcher_bytes = serde_json::to_vec_pretty(&inv.launcher_file)?;
-        launcher_bytes.push(b'\n');
+        let (tmpdir, (launcher_path, credential_home)) = files
+            .tmpdir
+            .as_deref()
+            .zip(files.launcher.as_ref())
+            .ok_or_else(|| ws_err("native harness requires a private tmpdir and launcher file"))?;
         let privilege = &spec.privilege;
         let credentials = model_credentials(&inv.target);
-        let (launcher_path, credential_home) = self
-            .write_launcher_file_async(
-                tmpdir,
-                launcher_bytes,
-                privilege,
-                credentials.iter().map(|(key, _)| *key).collect(),
-            )
-            .await?;
         let result_path = tmpdir.join(FOREMAN_RESULT_FILENAME);
         let fallback_home;
         let lane_home = match (privilege, credential_home.as_deref()) {
@@ -1042,7 +1245,7 @@ impl LaneLifecycle {
             &inv.target,
             privilege,
             NativeLaneEnvPaths {
-                launcher_file: &launcher_path,
+                launcher_file: launcher_path,
                 result_file: &result_path,
                 tmpdir,
                 lane_home: Some(lane_home),
@@ -1268,23 +1471,7 @@ impl LaneLifecycle {
             Arc::clone(&self.workspace_access),
             privilege.clone(),
         );
-        let code_dirs = self.code_dirs();
         tokio::task::spawn_blocking(move || -> ForemandResult<PathBuf> {
-            if let (Some(_), PrivilegeStrategy::SudoOnce { target_user, .. }) =
-                (cow_ctx.as_ref(), &priv_copy)
-            {
-                let dirs: Vec<&Path> = code_dirs.iter().map(PathBuf::as_path).collect();
-                prep.grant_lane_code_access(target_user, &dirs)?;
-            }
-            let git = cow_ctx.as_ref().map(|c| RestrictedGitCheckout {
-                base_tree: &c.base_tree,
-                mirror_path: &c.mirror_path,
-                origin_url: &c.origin_url,
-                base_sha: &c.base_sha,
-            });
-            if prep.provision_workspace_for_privilege(&ws_dest, &ws_root, git, &priv_copy)? {
-                return Ok(ws_dest);
-            }
             match fs::symlink_metadata(&ws_dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => {
@@ -1331,9 +1518,6 @@ impl LaneLifecycle {
             privilege.clone(),
         );
         tokio::task::spawn_blocking(move || -> ForemandResult<PathBuf> {
-            if prep.provision_workspace_for_privilege(&tmp_dest, &ws_root, None, &priv_copy)? {
-                return Ok(tmp_dest);
-            }
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&tmp_dest)
@@ -1359,32 +1543,83 @@ impl LaneLifecycle {
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
     }
 
-    async fn provision_lane_tmpdir(
+    pub(super) fn lane_files_request(
         &self,
+        execution: &PreparedLaneExecution,
         account: LaneAccount,
         attempt_id: Uuid,
+    ) -> ForemandResult<LaneFilesRequest> {
+        let launcher = match execution {
+            PreparedLaneExecution::NativeHarness(inv) => Some(launcher_request(inv)?),
+            PreparedLaneExecution::ExplicitCommand { .. } => None,
+        };
+        let tmpdirs = if launcher.is_some() || self.core.config.seatbelt_write_fence {
+            let parent = self.reclaimer.workspaces_root().join(account_dir(account));
+            let prefix = lane_tmp_prefix(attempt_id);
+            let first = Uuid::new_v4().as_bytes()[0];
+            (0..3)
+                .map(|n| parent.join(format!("{prefix}{:02x}", first.wrapping_add(n))))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(LaneFilesRequest { tmpdirs, launcher })
+    }
+
+    async fn create_local_lane_files(
+        &self,
+        planned: &PlannedIssueLaunch,
+        account: LaneAccount,
+        attempt_id: Uuid,
+    ) -> ForemandResult<LaneFiles> {
+        let request = self.lane_files_request(&planned.execution, account, attempt_id)?;
+        let privilege = &planned.privilege;
+        let tmpdir = {
+            let lock = self
+                .lane_tmpdir_locks
+                .get((account, lane_tmp_prefix(attempt_id)));
+            let _guard = lock.lock().await;
+            self.provision_first_unused_tmpdir(&request.tmpdirs, privilege)
+                .await?
+        };
+        let launcher = match (&tmpdir, request.launcher) {
+            (Some(dir), Some(launcher)) => {
+                match self
+                    .write_launcher_file_async(dir, launcher, privilege)
+                    .await
+                {
+                    Ok(launcher) => Some(launcher),
+                    Err(err) => {
+                        self.reclaim_tmpdir(tmpdir, account).await;
+                        return Err(err);
+                    }
+                }
+            }
+            _ => None,
+        };
+        Ok(LaneFiles { tmpdir, launcher })
+    }
+
+    async fn provision_first_unused_tmpdir(
+        &self,
+        candidates: &[PathBuf],
         privilege: &PrivilegeStrategy,
-    ) -> ForemandResult<PathBuf> {
-        let parent = self.reclaimer.workspaces_root().join(account_dir(account));
-        let prefix = lane_tmp_prefix(attempt_id);
-        let lock = self.lane_tmpdir_locks.get((account, prefix.clone()));
-        let _guard = lock.lock().await;
-        let path = || parent.join(format!("{prefix}{:02x}", Uuid::new_v4().as_bytes()[0]));
-        for _ in 0..2 {
-            match self.provision_private_tmpdir(&path(), privilege).await {
-                Err(ForemandError::WorkspaceEntryExists(_)) => continue,
-                result => return result,
+    ) -> ForemandResult<Option<PathBuf>> {
+        let mut occupied = None;
+        for path in candidates {
+            match self.provision_private_tmpdir(path, privilege).await {
+                Err(err @ ForemandError::WorkspaceEntryExists(_)) => occupied = Some(err),
+                result => return result.map(Some),
             }
         }
-        self.provision_private_tmpdir(&path(), privilege).await
+        occupied.map_or(Ok(None), Err)
     }
 
     async fn write_launcher_file_async(
         &self,
         dir: &Path,
-        contents: Vec<u8>,
+        launcher: LauncherRequest,
         privilege: &PrivilegeStrategy,
-        credential_keys: Vec<&'static str>,
     ) -> ForemandResult<(PathBuf, Option<PathBuf>)> {
         let (ws_root, dir_owned, prep, priv_copy) = (
             self.reclaimer.workspaces_root().to_path_buf(),
@@ -1393,12 +1628,17 @@ impl LaneLifecycle {
             privilege.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            prep.write_launcher_file(
-                (&dir_owned, PAIR_LAUNCHER_FILENAME, &contents),
-                &ws_root,
-                &priv_copy,
-                &credential_keys,
-            )
+            let keys: Vec<&str> = launcher
+                .credential_keys
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let file = (
+                dir_owned.as_path(),
+                launcher.filename.as_str(),
+                launcher.contents.as_bytes(),
+            );
+            prep.write_launcher_file(file, &ws_root, &priv_copy, &keys)
         })
         .await
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
@@ -1437,6 +1677,20 @@ impl LaneLifecycle {
         }
     }
 }
+
+fn launcher_request(inv: &NativeHarnessInvocation) -> ForemandResult<LauncherRequest> {
+    let mut contents = serde_json::to_string_pretty(&inv.launcher_file)?;
+    contents.push('\n');
+    Ok(LauncherRequest {
+        filename: PAIR_LAUNCHER_FILENAME.to_owned(),
+        contents,
+        credential_keys: model_credentials(&inv.target)
+            .into_iter()
+            .map(|(key, _)| key.to_owned())
+            .collect(),
+    })
+}
+
 fn rollback_transition(
     lane: &LaneRecord,
     failure: &SpawnFailure,
@@ -1512,6 +1766,17 @@ fn activation_record(
     }
 }
 
+impl GitCowContext {
+    fn checkout(&self) -> RestrictedGitCheckout<'_> {
+        RestrictedGitCheckout {
+            base_tree: &self.base_tree,
+            mirror_path: &self.mirror_path,
+            origin_url: &self.origin_url,
+            base_sha: &self.base_sha,
+        }
+    }
+}
+
 fn clone_launch_checkout(
     ctx: &GitCowContext,
     workspace: &Path,
@@ -1520,9 +1785,8 @@ fn clone_launch_checkout(
     let clone = provision_workspace(&ctx.base_tree, workspace, &ProvisionOptions::new(root))
         .map_err(|err| ws_err(format!("clone/writable (workspace copy): {err}")))?;
     let result = init_git_checkout_with(
-        &ctx.mirror_path,
-        &ctx.origin_url,
-        &ctx.base_sha,
+        ctx.checkout(),
+        &clone.destination.join(".git"),
         &clone.destination,
         |_, args| isolated_git(&clone.destination, args),
     );
@@ -1587,7 +1851,10 @@ mod tests {
         .unwrap();
         let runtime = Arc::new(LocalPosixRuntime::with_defaults().unwrap());
         let lifecycle = LaneLifecycle::new(Arc::new(core), runtime, None, None, None).unwrap();
-        let tmpdir = root.join("lane-tmp");
+        let files = LaneFiles {
+            tmpdir: Some(root.join("lane-tmp")),
+            launcher: None,
+        };
         for account in [LaneAccount::Primary, LaneAccount::Routed] {
             let mut spec = SpawnSpec {
                 attempt_id: Uuid::new_v4(),
@@ -1612,8 +1879,7 @@ mod tests {
                 args: vec!["test".to_owned()],
             };
             lifecycle
-                .configure_spawn_spec(&mut spec, execution, "codex", Some(&tmpdir))
-                .await
+                .configure_spawn_spec(&mut spec, execution, "codex", &files)
                 .unwrap();
             let cache_dir = cache_root.join(account.as_str());
             assert_eq!(

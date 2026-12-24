@@ -18,7 +18,7 @@ use nix::unistd::{self, UnlinkatFlags};
 
 use crate::error::ForemandResult;
 
-use super::paths::{errno_err, io_path, is_clean_abs_path, path_utf8, ws_err};
+use super::paths::{create_err, errno_err, io_path, is_clean_abs_path, path_utf8, ws_err};
 use super::runner::{PROVISION_STEP_PREFIX, lane_command};
 use super::staging::{PROVISION_STAGE_PREFIX, STAGE_DIR_NAME, create_provision_stage};
 
@@ -54,13 +54,31 @@ fn validate_mirror_path(path: &Path) -> ForemandResult<&str> {
     Ok(m)
 }
 
+fn quoted_config_value(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+fn add_origin_remote(git_directory: &Path, url: &str) -> ForemandResult<()> {
+    let section = format!(
+        "[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        quoted_config_value(url)
+    );
+    let path = git_directory.join("config");
+    OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .and_then(|mut config| config.write_all(section.as_bytes()))
+        .map_err(|error| io_path(&path, error))
+}
+
 struct CheckoutGitConfig {
     directory: PathBuf,
     path: PathBuf,
 }
 
 impl CheckoutGitConfig {
-    fn create(parent: &Path) -> ForemandResult<Self> {
+    fn trusting(mirror: &str, parent: &Path) -> ForemandResult<Self> {
         let directory = parent.join(format!(".git-fetch-{}", uuid::Uuid::new_v4().simple()));
         fs::DirBuilder::new()
             .mode(0o700)
@@ -76,6 +94,10 @@ impl CheckoutGitConfig {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&config.path)
+            .and_then(|mut file| {
+                let section = format!("[safe]\n\tdirectory = {}\n", quoted_config_value(mirror));
+                file.write_all(section.as_bytes())
+            })
             .map_err(|error| io_path(&config.path, error))?;
         Ok(config)
     }
@@ -84,25 +106,31 @@ impl CheckoutGitConfig {
 impl Drop for CheckoutGitConfig {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_file(self.directory.join("config.lock"));
         let _ = fs::remove_dir(&self.directory);
     }
 }
 
 /// Initializes the checkout with an absolute, caller-owned directory for temporary Git config.
 pub(crate) fn init_git_checkout_with(
-    mirror_path: &Path,
-    origin_url: &str,
-    base_sha: &str,
+    RestrictedGitCheckout {
+        mirror_path,
+        origin_url,
+        base_sha,
+        ..
+    }: RestrictedGitCheckout<'_>,
+    git_directory: &Path,
     config_directory: &Path,
     mut git_command: impl FnMut(&str, &[&str]) -> Command,
 ) -> ForemandResult<()> {
     validate_mirror_path(mirror_path)?;
+    if origin_url.chars().any(char::is_control) {
+        return Err(ws_err("unsafe origin URL"));
+    }
     let canonical = mirror_path
         .canonicalize()
         .map_err(|error| io_path(mirror_path, error))?;
     let mirror = validate_mirror_path(&canonical)?;
-    let config = CheckoutGitConfig::create(config_directory)?;
+    let config = CheckoutGitConfig::trusting(mirror, config_directory)?;
     let config_path = path_utf8(&config.path)?;
     let no_global_config = "/dev/null";
     let mut run_git = |step: &str, args: &[&str], global_config: &str, allow_fail| {
@@ -123,19 +151,8 @@ pub(crate) fn init_git_checkout_with(
         mirror,
     ];
     run_git("git init", &["init", "--quiet"], no_global_config, false)?;
-    run_git(
-        "git remote add",
-        &["remote", "add", "origin", "--", origin_url],
-        no_global_config,
-        false,
-    )?;
+    add_origin_remote(git_directory, origin_url)?;
     // Local upload-pack inherits GIT_CONFIG_GLOBAL when Git clears command-line configuration.
-    run_git(
-        "git config",
-        &["config", "--file", config_path, "safe.directory", mirror],
-        no_global_config,
-        false,
-    )?;
     let mut heads = fetch.to_vec();
     heads.push("+refs/heads/*:refs/remotes/origin/*");
     run_git("git fetch", &heads, config_path, false)?;
@@ -211,7 +228,7 @@ pub(super) fn provision_checkout(
             git.base_tree,
             helper,
         )?;
-        init_lane_git(&fd, ws, &stage_path, git)?;
+        init_lane_git(&fd, (&stage_path, name, ws), git)?;
         if let Some(deadline) = deadline_ms
             && monotonic_ms()? >= deadline
         {
@@ -222,7 +239,6 @@ pub(super) fn provision_checkout(
         publish_checkout(&fd, &stage, parent, name, ws)
     })();
     if result.is_err() {
-        let _ = unistd::fchdir(&account_fd);
         let _ = remove_entry_in_dir_fd(trash, &trash_path, OsStr::new(&staging));
     } else {
         let _ = unistd::unlinkat(&trash, staging.as_str(), UnlinkatFlags::RemoveDir);
@@ -265,7 +281,7 @@ fn publish_checkout(
     ws: &Path,
 ) -> ForemandResult<()> {
     let staged = stat::fstat(checkout).map_err(|e| errno_err("fstat", ws, e))?;
-    rename_checkout(stage, parent, name).map_err(|e| io_path(ws, e.into()))?;
+    rename_checkout(stage, parent, name).map_err(|e| create_err(ws, e))?;
     let published = stat::fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|e| errno_err("fstatat", ws, e))?;
     if (staged.st_dev, staged.st_ino) != (published.st_dev, published.st_ino) {
@@ -299,44 +315,36 @@ fn clone_checkout(
 
 fn init_lane_git(
     workspace: &OwnedFd,
-    ws: &Path,
-    config_directory: &Path,
+    (stage_path, name, ws): (&Path, &OsStr, &Path),
     git: RestrictedGitCheckout<'_>,
 ) -> ForemandResult<()> {
     stat::mkdirat(workspace, c".git", Mode::S_IRWXU)
         .map_err(|e| io_path(&ws.join(".git"), e.into()))?;
-    let git_dir = open_child_dir(workspace, OsStr::new(".git"))
-        .map_err(|e| io_path(&ws.join(".git"), e.into()))?;
-    unistd::fchdir(&git_dir).map_err(|e| io_path(&ws.join(".git"), e.into()))?;
+    let git_directory = stage_path.join(name).join(".git");
     let bin = resolve_git_bin_path()?;
-    init_git_checkout_with(
-        git.mirror_path,
-        git.origin_url,
-        git.base_sha,
-        config_directory,
-        |step, args| {
-            report_provision_step(step);
-            let mut command = lane_command(bin);
-            command
-                .args([
-                    "--git-dir=.",
-                    "--work-tree=..",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "credential.helper=",
-                    "-c",
-                    "maintenance.auto=false",
-                ])
-                .envs([
-                    ("GIT_CONFIG_NOSYSTEM", "1"),
-                    ("GIT_NO_REPLACE_OBJECTS", "1"),
-                    ("GIT_TERMINAL_PROMPT", "0"),
-                ])
-                .args(args);
-            command
-        },
-    )
+    init_git_checkout_with(git, &git_directory, stage_path, |step, args| {
+        report_provision_step(step);
+        let mut command = lane_command(bin);
+        command
+            .current_dir(&git_directory)
+            .args([
+                "--git-dir=.",
+                "--work-tree=..",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .envs([
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_NO_REPLACE_OBJECTS", "1"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ])
+            .args(args);
+        command
+    })
 }
 
 fn report_provision_step(step: &str) {
@@ -444,18 +452,18 @@ fn rename_checkout(src: &OwnedFd, dest: &OwnedFd, name: &OsStr) -> nix::Result<(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     use foreman_test_support::TestGitRepo;
 
     use super::*;
 
     const BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-    const ORIGIN: &str = "https://example.invalid/acme/app.git";
+    const ORIGIN: &str = r#"https://example.invalid/acme/a"p\p;x #1.git"#;
 
     #[test]
     fn checkout_upload_pack_inherits_only_the_canonical_mirror() -> ForemandResult<()> {
-        let fixture = TestGitRepo::named("acme", "app mirror");
+        let fixture = TestGitRepo::named("acme", r#"app "mirror" \1"#);
         let heads = fixture.commit_file("tracked", b"heads", "main fixture");
         fixture.push_ref("main");
         let fallback = fixture.commit_file("tracked", b"fallback", "fallback fixture");
@@ -469,22 +477,45 @@ mod tests {
             &probe,
             r#"set -eu
 "$FOREMAN_CHECKOUT_GIT" config --get-all safe.directory >> "$FOREMAN_CHECKOUT_PROBE_LOG"
+ls -ld "${GIT_CONFIG_GLOBAL%/*}" "$GIT_CONFIG_GLOBAL" | cut -c1-10 >> "$FOREMAN_CHECKOUT_PROBE_LOG"
 test "$FOREMAN_CHECKOUT_PROBE_FAIL" = 0
 exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
 "#,
         )?;
         let bin = resolve_git_bin_path()?;
 
-        for (case, source, sha, fail, fetches) in [
-            ("heads", &mirror, &heads, "0", 1),
-            ("fallback", &alias, &fallback, "0", 2),
-            ("failure", &mirror, &heads, "1", 1),
+        const SETUP: [&str; 3] = ["git init", "git fetch", "git cat-file"];
+        const CHECKOUT: [&str; 2] = ["git update-ref", "git read-tree"];
+        for (case, source, sha, fail, expected_steps) in [
+            (
+                "heads",
+                &mirror,
+                &heads,
+                "0",
+                [&SETUP[..], &CHECKOUT].concat(),
+            ),
+            (
+                "fallback",
+                &alias,
+                &fallback,
+                "0",
+                [&SETUP[..], &["git fetch"], &CHECKOUT].concat(),
+            ),
+            ("failure", &mirror, &heads, "1", SETUP[..2].to_vec()),
         ] {
             let destination = root.join(case);
             fs::create_dir(&destination)?;
             let log = root.join(format!("{case}.log"));
-            let mut config = None;
-            let result = init_git_checkout_with(source, ORIGIN, sha, &root, |_, args| {
+            let checkout = RestrictedGitCheckout {
+                base_tree: &root,
+                mirror_path: source,
+                origin_url: ORIGIN,
+                base_sha: sha,
+            };
+            let mut steps = Vec::new();
+            let git_directory = destination.join(".git");
+            let result = init_git_checkout_with(checkout, &git_directory, &root, |step, args| {
+                steps.push(step.to_owned());
                 let mut command = lane_command(bin);
                 command.current_dir(&destination).envs([
                     ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -492,21 +523,7 @@ exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
                     ("FOREMAN_CHECKOUT_GIT", bin),
                     ("FOREMAN_CHECKOUT_PROBE_FAIL", fail),
                 ]);
-                if let ["config", "--file", path, "safe.directory", _] = args {
-                    config = Some(PathBuf::from(path));
-                }
                 if args.contains(&"fetch") {
-                    if let Some(path) = &config {
-                        assert_eq!(
-                            fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                            0o600
-                        );
-                        let parent = path.parent().unwrap();
-                        assert_eq!(
-                            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
-                            0o700
-                        );
-                    }
                     let separator = args.iter().position(|arg| *arg == "--").unwrap();
                     command
                         .args(&args[..separator])
@@ -519,23 +536,35 @@ exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
                 }
                 command
             });
+            assert_eq!(steps, expected_steps, "{case}: {result:?}");
+            let fetches = steps.iter().filter(|step| *step == "git fetch").count();
             assert_eq!(
                 fs::read_to_string(&log)?.lines().collect::<Vec<_>>(),
-                vec![path_utf8(&mirror)?; fetches],
+                [path_utf8(&mirror)?, "drwx------", "-rw-------"].repeat(fetches),
                 "{case}: {result:?}"
             );
-            let path = config.expect("checkout config was created");
-            assert!(!path.exists(), "{case}: retained config at {path:?}");
             assert!(
-                !path.parent().unwrap().exists(),
+                fs::read_dir(&root)?
+                    .flatten()
+                    .all(|entry| { !entry.file_name().as_bytes().starts_with(b".git-fetch-") }),
                 "{case}: retained config directory"
             );
             if fail == "0" {
                 result?;
-                assert_eq!(
-                    foreman_test_support::git(&destination, &["rev-parse", "HEAD"]),
-                    *sha
-                );
+                for (args, expected) in [
+                    (&["rev-parse", "HEAD"][..], sha.as_str()),
+                    (&["remote", "get-url", "origin"], ORIGIN),
+                    (
+                        &["config", "--get-all", "remote.origin.fetch"],
+                        "+refs/heads/*:refs/remotes/origin/*",
+                    ),
+                ] {
+                    assert_eq!(
+                        foreman_test_support::git(&destination, args),
+                        expected,
+                        "{case}"
+                    );
+                }
             } else {
                 assert!(result.is_err(), "{case}: upload-pack failure was ignored");
             }
@@ -568,10 +597,7 @@ exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
             Path::new(OsStr::from_bytes(b"/mirrors/\xff.git")),
             &alias,
         ] {
-            let error = init_git_checkout_with(mirror, ORIGIN, BASE_SHA, tmp.path(), |_, _| {
-                panic!("unexpected git command for {mirror:?}")
-            })
-            .expect_err("invalid mirror path passed validation");
+            let error = refused_checkout(tmp.path(), mirror, ORIGIN);
             let expected = if mirror.to_str().is_some() {
                 "unsafe mirror path"
             } else {
@@ -584,6 +610,34 @@ exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn checkout_rejects_origin_urls_that_could_inject_git_config() -> ForemandResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let mirror = tmp.path().canonicalize()?;
+        for control in ['\n', '\r', '\0', '\t'] {
+            let origin = format!("https://user:example-secret@example.invalid/{control}[core]");
+            let error = refused_checkout(&mirror, &mirror, &origin).to_string();
+            for leak in ["example-secret", "example.invalid"] {
+                assert!(!error.contains(leak), "{error}");
+            }
+        }
+        assert_eq!(fs::read_dir(&mirror)?.count(), 0);
+        Ok(())
+    }
+
+    fn refused_checkout(root: &Path, mirror: &Path, origin: &str) -> crate::error::ForemandError {
+        let checkout = RestrictedGitCheckout {
+            base_tree: root,
+            mirror_path: mirror,
+            origin_url: origin,
+            base_sha: BASE_SHA,
+        };
+        init_git_checkout_with(checkout, root, root, |step, _| {
+            panic!("unexpected {step} for {mirror:?}")
+        })
+        .expect_err("unsafe checkout passed validation")
     }
 
     #[test]

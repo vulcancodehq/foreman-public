@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use foreman_contract::goal::GoalInput;
@@ -29,6 +29,9 @@ use crate::harness::{
     NativeRouteRequest, had_no_login, infer_route_harness, resolve_lane_pair_config,
 };
 use crate::scheduler::ResolvedRoute;
+use crate::workspace_access::{
+    LaneFiles, PrepareFailure, PrepareStage, RestrictedResume, lane_tmp_prefix,
+};
 
 use super::admission::{
     AdmissionContext, AdmissionGuard, PlannedIssueLaunch, PreparedLaneExecution,
@@ -1002,20 +1005,31 @@ impl LaneLifecycle {
         let env = resume_env(&self.core.config, &lane, request, &plan);
         let mut minted_cap = None;
         let attempt: Result<SpawnedMeta, (&str, SpawnFailure)> = async {
-            let workspace = self
-                .prepare_resume_workspace(&lane, attempt_id, &plan.launch.privilege)
+            let (workspace, files) = self
+                .prepare_resume(&lane, attempt_id, &plan.launch)
                 .await
-                .map_err(|err| ("workspace_prepare_failed", SpawnFailure::NotSpawned(err)))?;
-            let minted = self
-                .mint_lane_cap(&lane, attempt_id)
-                .await
-                .map_err(|err| ("capability_mint_failed", SpawnFailure::NotSpawned(err)))?;
+                .map_err(|failure| {
+                    let tag = match failure.stage {
+                        PrepareStage::Workspace => "workspace_prepare_failed",
+                        PrepareStage::LaneFiles => "resume_spawn_failed",
+                    };
+                    (tag, SpawnFailure::NotSpawned(failure.error))
+                })?;
+            let minted = match self.mint_lane_cap(&lane, attempt_id).await {
+                Ok(minted) => minted,
+                Err(err) => {
+                    let tmpdir = files.and_then(|files| files.tmpdir);
+                    self.reclaim_tmpdir(tmpdir, lane.account).await;
+                    return Err(("capability_mint_failed", SpawnFailure::NotSpawned(err)));
+                }
+            };
             minted_cap = Some((minted.cap_id, minted.claims.exp_unix));
             self.prepare_and_spawn_lane(LaneSpawnRequest {
                 lane: &lane,
                 attempt_id,
                 workspace: &workspace,
                 planned: plan.launch,
+                files,
                 minted: &minted,
                 env,
                 activation: LaneActivation::Resume {
@@ -1102,52 +1116,121 @@ impl LaneLifecycle {
         }
     }
 
-    async fn prepare_resume_workspace(
+    async fn prepare_resume(
         &self,
         lane: &LaneRecord,
-        attempt_uuid: Uuid,
-        privilege: &PrivilegeStrategy,
+        attempt_id: Uuid,
+        launch: &PlannedIssueLaunch,
+    ) -> Result<(PathBuf, Option<LaneFiles>), PrepareFailure> {
+        let path = self.resume_workspace_path(lane, attempt_id)?;
+        if matches!(launch.privilege, PrivilegeStrategy::SudoOnce { .. }) {
+            let files = self
+                .prepare_restricted_resume(lane, attempt_id, &path, launch)
+                .await?;
+            return Ok((path, Some(files)));
+        }
+        let path = self
+            .prepare_local_resume(path, launch.privilege.clone())
+            .await?;
+        Ok((path, None))
+    }
+
+    fn resume_workspace_path(
+        &self,
+        lane: &LaneRecord,
+        attempt_id: Uuid,
     ) -> ForemandResult<PathBuf> {
-        let mode = self.core.config.workspace_provisioning;
-        let is_git_cow = mode == WorkspaceProvisioningMode::GitCow;
-        let path = match lane.workspace_path.as_deref() {
-            Some(p) => PathBuf::from(p),
-            None if is_git_cow => {
-                return Err(ws_err(format!(
+        match lane.workspace_path.as_deref() {
+            Some(path) => Ok(PathBuf::from(path)),
+            None if self.core.config.workspace_provisioning
+                == WorkspaceProvisioningMode::GitCow =>
+            {
+                Err(ws_err(format!(
                     "lane {} has no workspace_path",
                     lane.attempt_id
-                )));
+                )))
             }
-            None => self.workspace_path_for(
+            None => Ok(self.workspace_path_for(
                 lane.account,
                 &RepoSlug::parse(&lane.repo)?.canonical(),
                 lane.issue,
-                attempt_uuid,
-            ),
+                attempt_id,
+            )),
+        }
+    }
+
+    async fn prepare_restricted_resume(
+        &self,
+        lane: &LaneRecord,
+        attempt_id: Uuid,
+        workspace: &Path,
+        launch: &PlannedIssueLaunch,
+    ) -> Result<LaneFiles, PrepareFailure> {
+        let resume = RestrictedResume {
+            account: lane.account,
+            workspace: workspace.to_path_buf(),
+            mode: self.core.config.workspace_provisioning,
+            files: self
+                .lane_files_request(&launch.execution, lane.account, attempt_id)
+                .map_err(|error| PrepareFailure {
+                    stage: PrepareStage::LaneFiles,
+                    may_leave_files: false,
+                    error,
+                })?,
         };
-        let account = lane.account;
+        let (root, prep, privilege) = (
+            self.reclaimer.workspaces_root().to_path_buf(),
+            Arc::clone(&self.workspace_access),
+            launch.privilege.clone(),
+        );
+        let prepared = {
+            let lock = self
+                .lane_tmpdir_locks
+                .get((lane.account, lane_tmp_prefix(attempt_id)));
+            let _guard = lock.lock().await;
+            tokio::task::spawn_blocking(move || {
+                prep.prepare_restricted_resume(&root, &privilege, &resume)
+            })
+            .await
+        }
+        .unwrap_or_else(|err| {
+            let err = ForemandError::TaskJoin(err.to_string());
+            Err(PrepareFailure::unknown_outcome(err))
+        });
+        if prepared
+            .as_ref()
+            .is_err_and(|failure| failure.may_leave_files)
+        {
+            self.sweep_orphaned_lane_tmpdirs(None, &lane.attempt_id, lane.account)
+                .await;
+        }
+        prepared
+    }
+
+    async fn prepare_local_resume(
+        &self,
+        path: PathBuf,
+        privilege: PrivilegeStrategy,
+    ) -> ForemandResult<PathBuf> {
+        let is_git_cow =
+            self.core.config.workspace_provisioning == WorkspaceProvisioningMode::GitCow;
         let ws_root = self.reclaimer.workspaces_root().to_path_buf();
         let prep = Arc::clone(&self.workspace_access);
-        let privilege = privilege.clone();
         tokio::task::spawn_blocking(move || {
-            if let PrivilegeStrategy::SudoOnce { target_user, .. } = &privilege {
-                prep.prepare_restricted_resume(&path, &ws_root, (account, target_user), mode)?;
-            } else {
-                if !path.exists() {
-                    if is_git_cow {
-                        return Err(ws_err(format!(
-                            "workspace {} no longer exists",
-                            path.display()
-                        )));
-                    }
-                    fs::create_dir_all(&path).map_err(|source| ForemandError::IoPath {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+            if !path.exists() {
+                if is_git_cow {
+                    return Err(ws_err(format!(
+                        "workspace {} no longer exists",
+                        path.display()
+                    )));
                 }
-                prep.prepare_workspace_access(&path, &ws_root, &privilege)?;
+                fs::create_dir_all(&path).map_err(|source| ForemandError::IoPath {
+                    path: path.clone(),
+                    source,
+                })?;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
             }
+            prep.prepare_workspace_access(&path, &ws_root, &privilege)?;
             Ok(path)
         })
         .await

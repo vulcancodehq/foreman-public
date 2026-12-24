@@ -49,7 +49,7 @@ covered_files:
   crates/foremand/src/lifecycle/verify.rs: "53a5bec88e853ed10e70f017006799eefbf3dc0b"
   crates/foremand/src/github_gateway/pulls.rs: "75ff34cfdb4b06c41baff90800e8554d74f25ec9"
   crates/foremand/src/ingress/engine.rs: "52a34c19baaed2bf51c87d7389acc836f34f1e08"
-  crates/foremand/src/ingress/engine/decided_arms.rs: "fdd564e0f61cc34cf4dd5d33e51cbbc9c62b7463"
+  crates/foremand/src/ingress/engine/decided_arms.rs: "da23dab3ee8611903ecdabd0c1c0ef15d5a76a29"
   crates/foremand/src/ingress/engine/verification.rs: "75f506c9373ed7abf66f3ce083891bdad198dddc"
   crates/foremand/src/ingress/visual_qa/settlement.rs: "73215e86cb7bf3cee8c9f7e785f62f65bff3351e"
   crates/foremand/src/ingress/engine/auto_arm.rs: "b7d4abff7281efdce6d79fe5977ab901bde1d1d3"

@@ -708,6 +708,12 @@ impl Rig {
         }
     }
 
+    fn move_live_pull(&self, head: &str, approved: bool) {
+        self.publish_head(head, approved);
+        let moved = |pull: &mut Value| pull["headRefOid"] = json!(head);
+        self.github.update_pull(REPO, PR, moved);
+    }
+
     fn approve(&self, head: &str) -> Value {
         let review = json!({
             "id": 100, "name": "Pair review", "head_sha": head, "status": "completed",
@@ -1383,6 +1389,70 @@ fn an_arm_refused_beside_a_pass_is_not_repeated_after_it() {
             (json!("success"), true)
         );
         assert_eq!(rig.lane_state(&attempt).await, LaneState::Running);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_late_arm_of_an_abandoned_head_keeps_the_unstored_arm_of_the_current_one() {
+    with_rig("recipes/screen/checks.json", async |mut rig: Rig| {
+        let [current, abandoned] = rig.heads.clone();
+        let attempt = delegate_acceptance(&rig).await;
+        let store = rig.daemon.core().store.clone();
+        let subject = acceptance_subject(AuthorityAction::AcceptanceChange);
+        let pushed = json!({
+            "body": format!("Closes #{subject}"),
+            "updated_at": foreman_store::format_rfc3339_utc(NOW + 60),
+        });
+        let passed = (json!("success"), true);
+
+        rig.move_live_pull(&current, true);
+        refuse_ledger(&store, "[{").await;
+        rig.deliver_changed_pull("synchronize", &current, pushed.clone())
+            .await;
+        assert_eq!(rig.gate_conclusion_and_delegation(), passed);
+        rig.assert_owed_arms(0, "refused by the store").await;
+
+        rig.move_live_pull(&abandoned, true);
+        rig.script.lock().unwrap().qa_refuses = qa_restarting();
+        rig.deliver_changed_pull("synchronize", &abandoned, pushed)
+            .await;
+        assert_eq!(rig.next_due().await, 15);
+        rig.script.lock().unwrap().qa_refuses = None;
+
+        let [passing, returned] = [(); 2].map(|()| Latch::closed());
+        let (started, resumed) = (passing.clone(), returned.clone());
+        rig.github.delay_answers(move |call| {
+            if !writes_delegation(call) {
+                return None;
+            }
+            started.open();
+            resumed.wait()
+        });
+        let return_to_current = async {
+            passing.opened().await;
+            rig.move_live_pull(&current, false);
+            let mut pull = store.get_pull(REPO, PR).await.unwrap().unwrap();
+            assert_eq!(pull.head_sha, abandoned);
+            pull.head_sha.clone_from(&current);
+            store.upsert_pull(pull).await.unwrap();
+            returned.open();
+        };
+        let both = async { tokio::join!(rig.tick_after(15), return_to_current) };
+        let finished = tokio::time::timeout(HANG_GUARD, both).await;
+        finished.expect("the wake never classified the abandoned head");
+        let gate = rig.checks("Visual QA").pop().unwrap();
+        assert_eq!(gate["head_sha"], abandoned);
+        assert_eq!(rig.gate_conclusion_and_delegation(), passed);
+        rig.assert_mutations(0, None, "abandoned head");
+        rig.assert_owed_arms(0, "abandoned head").await;
+
+        accept_ledger(&store).await;
+        rig.sync().await;
+        rig.assert_mutations(1, None, "recovery");
+        rig.assert_owed_arms(0, "recovery").await;
+        assert!(rig.is_armed().await);
+        assert_eq!(rig.lane_state(&attempt).await, LaneState::ParkedArmed);
         rig.daemon.shutdown().await.unwrap();
     });
 }

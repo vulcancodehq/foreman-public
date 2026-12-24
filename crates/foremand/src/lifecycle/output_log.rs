@@ -143,7 +143,7 @@ impl LaneLogs {
     }
 
     pub(super) fn start(&self, start: CaptureStart, ts_ms: i64) -> GenerationCapture {
-        let (tx, queue) = mpsc::channel(QUEUE_CHUNKS);
+        let (tx, mut queue) = mpsc::channel(QUEUE_CHUNKS);
         let progress = Arc::new(Mutex::new(Progress::default()));
         let recorder = Recorder {
             log: self.attempt_log(start.attempt_id),
@@ -157,7 +157,7 @@ impl LaneLogs {
         };
         if let Err(error) = thread::Builder::new()
             .name("lane-log".to_owned())
-            .spawn(move || recorder.run(start, queue))
+            .spawn(move || recorder.run(start, &mut queue))
         {
             warn!(%error, "failed to start a lane log writer");
         }
@@ -437,7 +437,8 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn run(mut self, start: CaptureStart, mut queue: mpsc::Receiver<Message>) {
+    /// Borrows `queue` so that the log is released before the queue closes, even in a panic.
+    fn run(mut self, start: CaptureStart, queue: &mut mpsc::Receiver<Message>) {
         let mut lines = [OutputStream::Stdout, OutputStream::Stderr]
             .map(|stream| StreamingLineScrubber::new(Arc::clone(&start.secrets), stream));
         self.write_header(&start);
@@ -454,9 +455,7 @@ impl Recorder {
                     lines[usize::from(stream == OutputStream::Stderr)].push(&bytes, &mut self);
                 }
                 Message::End { lost, end, reply } => {
-                    self.ts_ms = end.ts_ms;
-                    self.apply_loss(lost, &mut lines);
-                    let _ = reply.send(self.finish(end, &mut lines));
+                    let _ = reply.send(self.finish(lost, end, lines));
                     return;
                 }
             }
@@ -514,11 +513,19 @@ impl Recorder {
         }
     }
 
-    fn finish(&mut self, end: CaptureEnd, lines: &mut [StreamingLineScrubber; 2]) -> CaptureResult {
+    /// Consumes the recorder so that its log is released before the result is reported.
+    fn finish(
+        mut self,
+        lost: Loss,
+        end: CaptureEnd,
+        mut lines: [StreamingLineScrubber; 2],
+    ) -> CaptureResult {
+        self.ts_ms = end.ts_ms;
+        self.apply_loss(lost, &mut lines);
         self.dropped += end.pipe_dropped_bytes;
-        let lost = self.dropped > 0;
-        for line in lines {
-            line.finish(lost, self);
+        let lossy = self.dropped > 0;
+        for line in &mut lines {
+            line.finish(lossy, &mut self);
         }
         let bytes_captured = lock(&self.progress).captured_bytes;
         let bytes_dropped = self.dropped;
@@ -670,13 +677,16 @@ impl RecordSink for Recorder {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+    use std::pin::pin;
     use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use foreman_protocol::LaneAccount;
     use foreman_protocol::observability::{GenerationRole, GenerationRoute};
     use foreman_protocol::redact::MAX_ENCODED_RECORD_BYTES;
+    use foreman_test_support::{HANG_GUARD, wait_until_async};
+    use futures_util::FutureExt;
     use serde_json::Value;
 
     use super::*;
@@ -684,25 +694,56 @@ mod tests {
     const SECRET: &str = "v1.lane-capability-under-test";
     const TS_MS: i64 = 1_700_000_000_000;
 
-    /// One in-memory log whose writes can be stalled or refused.
+    /// Holds everything that reaches it while it is shut.
+    #[derive(Default)]
+    struct Gate {
+        shut: Mutex<bool>,
+        opened: Condvar,
+        reached: AtomicUsize,
+    }
+
+    /// Keeps a gate shut until it is dropped, so that a failed test strands no writer.
+    #[must_use]
+    struct Shut<'a>(&'a Gate);
+
+    impl Drop for Shut<'_> {
+        fn drop(&mut self) {
+            *lock(&self.0.shut) = false;
+            self.0.opened.notify_all();
+        }
+    }
+
+    impl Gate {
+        fn shut(&self) -> Shut<'_> {
+            *lock(&self.shut) = true;
+            Shut(self)
+        }
+
+        fn pass(&self) {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            drop(self.opened.wait_while(lock(&self.shut), |shut| *shut));
+        }
+
+        fn reached(&self) -> usize {
+            self.reached.load(Ordering::SeqCst)
+        }
+    }
+
+    /// One in-memory log whose writes and closes can be stalled, and whose writes can fail.
     #[derive(Default)]
     struct FakeLog {
         /// Bytes that the log already held before the test.
         base: u64,
         written: Mutex<Vec<u8>>,
-        stalled: Mutex<bool>,
-        released: Condvar,
+        appends: Gate,
+        closes: Gate,
         refuse: AtomicBool,
-        appends_begun: AtomicUsize,
+        /// The append that panics, counted from 1.
+        panics_at: Option<usize>,
         cuts_to_refuse: AtomicUsize,
     }
 
     impl FakeLog {
-        fn stall(&self, stalled: bool) {
-            *lock(&self.stalled) = stalled;
-            self.released.notify_all();
-        }
-
         fn records(&self) -> Vec<Value> {
             let written = lock(&self.written);
             assert!(written.is_empty() || written.ends_with(b"\n"));
@@ -758,9 +799,8 @@ mod tests {
         }
 
         fn append(&mut self, record: &[u8]) -> io::Result<()> {
-            self.0.appends_begun.fetch_add(1, Ordering::SeqCst);
-            let stalled = lock(&self.0.stalled);
-            drop(self.0.released.wait_while(stalled, |stalled| *stalled));
+            self.0.appends.pass();
+            assert_ne!(Some(self.0.appends.reached()), self.0.panics_at);
             if self.0.refuse.load(Ordering::SeqCst) {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
@@ -779,6 +819,12 @@ mod tests {
             }
             lock(&self.0.written).truncate((size - self.0.base) as usize);
             Ok(())
+        }
+    }
+
+    impl Drop for FakeFile {
+        fn drop(&mut self) {
+            self.0.closes.pass();
         }
     }
 
@@ -845,8 +891,12 @@ mod tests {
             reason: EndReason::Exited,
             pipe_dropped_bytes,
         };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        capture.finish(end, deadline).await
+        capture.finish(end, Instant::now() + HANG_GUARD).await
+    }
+
+    async fn until(condition: impl Fn() -> bool) {
+        let met = || ready(condition().then_some(()));
+        wait_until_async(HANG_GUARD, met).await.unwrap();
     }
 
     use OutputStream::{Stderr, Stdout};
@@ -891,6 +941,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_generation_finishes_only_after_its_log_is_closed() {
+        let complete = CaptureStatus::Complete;
+        let failed = CaptureStatus::WriteFailed;
+        for (output, panics_at, status) in [
+            (None, None, complete),
+            (Some("lost\n"), Some(2), failed),
+            (None, Some(2), failed),
+            (None, Some(1), failed),
+        ] {
+            let (log, logs) = logs(FakeLog {
+                panics_at,
+                ..FakeLog::default()
+            });
+            let closing = log.closes.shut();
+            let capture = start(&logs, 1, None);
+            if let Some(text) = output {
+                offer(&capture, Stdout, text, false);
+            }
+            let mut finish = pin!(end(&capture, 0));
+            let early = tokio::select! {
+                biased;
+                result = &mut finish => Some(result),
+                () = until(|| log.closes.reached() > 0) => finish.as_mut().now_or_never(),
+            };
+            drop(closing);
+            assert_eq!(early, None, "{output:?} {panics_at:?}");
+            assert_eq!(finish.await.status, status);
+            assert!(!logs.is_open(Uuid::nil()));
+        }
+    }
+
+    #[tokio::test]
     async fn a_full_log_stays_within_its_hard_limit_through_repeated_resumes() {
         let (log, logs) = logs(FakeLog {
             base: MAX_BODY_BYTES - 500,
@@ -927,9 +1009,7 @@ mod tests {
         let (log, logs) = logs(FakeLog::default());
         let capture = start(&logs, 1, None);
         offer(&capture, Stdout, "kept\n", false);
-        while log.texts("stdout").is_empty() {
-            tokio::task::yield_now().await;
-        }
+        until(|| !log.texts("stdout").is_empty()).await;
         log.refuse.store(true, Ordering::SeqCst);
         offer(&capture, Stdout, "lost\n", false);
         offer(&capture, Stdout, "lost\n", false);
@@ -952,7 +1032,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_disk_never_blocks_the_feed_and_its_writer_stops_after_the_deadline() {
         let (log, logs) = logs(FakeLog::default());
-        log.stall(true);
+        let stalled_disk = log.appends.shut();
         let stalled = start(&logs, 1, None);
         for _ in 0..QUEUE_CHUNKS * 2 {
             offer(&stalled, Stdout, "stale\n", false);
@@ -973,7 +1053,7 @@ mod tests {
         );
         let next = start(&logs, 2, None);
         offer(&next, Stdout, "fresh\n", false);
-        log.stall(false);
+        drop(stalled_disk);
         assert_eq!(end(&next, 0).await.status, CaptureStatus::Complete);
         assert_eq!(log.texts("stdout"), ["fresh"]);
     }
@@ -989,13 +1069,11 @@ mod tests {
             offer(&kept, Stdout, "kept\n", false);
             end(&kept, 0).await;
             let before = log.records();
-            log.stall(true);
-            let begun = log.appends_begun.load(Ordering::SeqCst);
+            let stalled_disk = log.appends.shut();
+            let begun = log.appends.reached();
             let in_flight = start(&logs, 2, None);
             offer(&in_flight, Stdout, "stale\n", false);
-            while log.appends_begun.load(Ordering::SeqCst) == begun {
-                tokio::task::yield_now().await;
-            }
+            until(|| log.appends.reached() > begun).await;
             let queued = start(&logs, 3, None);
             offer(&queued, Stdout, "stale\n", false);
             for capture in [&in_flight, &queued] {
@@ -1004,7 +1082,7 @@ mod tests {
                 assert_eq!((result.bytes_captured, result.bytes_dropped), (0, 6));
             }
             let next = start(&logs, 4, None);
-            log.stall(false);
+            drop(stalled_disk);
             assert_eq!(end(&next, 0).await.status, CaptureStatus::Complete);
             closed(&logs).await;
             let records = log.records();
@@ -1020,23 +1098,19 @@ mod tests {
             cuts_to_refuse: AtomicUsize::new(cuts_to_refuse),
             ..FakeLog::default()
         });
-        log.stall(true);
+        let stalled_disk = log.appends.shut();
         let abandoned = start(&logs, 1, None);
-        while log.appends_begun.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+        until(|| log.appends.reached() > 0).await;
         let result = give_up(&abandoned, EndReason::Exited).await;
         assert_eq!(result.status, CaptureStatus::Partial);
-        log.stall(false);
+        drop(stalled_disk);
         closed(&logs).await;
         assert_eq!(generations(&log), [1]);
         (log, logs)
     }
 
     async fn closed(logs: &LaneLogs) {
-        while logs.is_open(Uuid::nil()) {
-            tokio::task::yield_now().await;
-        }
+        until(|| !logs.is_open(Uuid::nil())).await;
     }
 
     fn generations(log: &FakeLog) -> Vec<u64> {
@@ -1079,7 +1153,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_that_outruns_the_disk_is_an_interruption_unless_a_write_failed() {
         let (log, logs) = logs(FakeLog::default());
-        log.stall(true);
+        let _stalled = log.appends.shut();
         let capture = start(&logs, 1, None);
         let result = give_up(&capture, EndReason::Interrupted).await;
         assert_eq!(result.status, CaptureStatus::Interrupted);
@@ -1090,7 +1164,6 @@ mod tests {
             let result = give_up(&capture, reason).await;
             assert_eq!(result.status, CaptureStatus::WriteFailed);
         }
-        log.stall(false);
     }
 
     #[tokio::test]
@@ -1130,16 +1203,14 @@ mod tests {
     #[tokio::test]
     async fn a_recorder_drop_hides_only_its_stream_and_a_pipe_drop_hides_both() {
         let (log, logs) = logs(FakeLog::default());
-        log.stall(true);
+        let stalled_disk = log.appends.shut();
         let capture = start(&logs, 1, None);
         while lock(&capture.feed).lost == Loss::default() {
             offer(&capture, Stderr, "e\n", false);
         }
-        log.stall(false);
+        drop(stalled_disk);
         let queue = lock(&capture.feed).tx.clone().unwrap();
-        while queue.capacity() < QUEUE_CHUNKS {
-            tokio::task::yield_now().await;
-        }
+        until(|| queue.capacity() == QUEUE_CHUNKS).await;
         drop(queue);
         offer(&capture, Stderr, "hidden\n", false);
         offer(&capture, Stdout, "shown\n", false);
@@ -1179,8 +1250,10 @@ mod tests {
             offer(&live, Stdout, "new\n", false);
         }
         assert!(logs.is_open(Uuid::nil()));
-        for capture in [&live, &departing] {
+        for (capture, still_open) in [(&live, true), (&departing, false)] {
             assert_eq!(end(capture, 0).await.status, CaptureStatus::Complete);
+            assert_eq!(logs.is_open(Uuid::nil()), still_open);
+            assert_eq!(log.closes.reached() == 0, still_open);
         }
         for (generation, text) in [(1, "old"), (2, "new")] {
             let own: Vec<_> = log

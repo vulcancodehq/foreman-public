@@ -94,7 +94,6 @@ async fn global_lane_caps_parked_armed_accounting_and_repo_quotas() {
     let mut cfg = test_daemon_config(dir.path(), None);
     cfg.governor.max_lanes = 4;
     cfg.governor.max_active_coding = 2;
-    cfg.governor.pressure_poll_interval_secs = 3600;
 
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));
@@ -211,8 +210,7 @@ async fn global_lane_caps_parked_armed_accounting_and_repo_quotas() {
 #[tokio::test]
 async fn pressure_transitions_gate_launch_and_resume_and_emit_events() {
     let dir = TempDir::new().unwrap();
-    let mut cfg = test_daemon_config(dir.path(), None);
-    cfg.governor.pressure_poll_interval_secs = 3600;
+    let cfg = test_daemon_config(dir.path(), None);
 
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));
@@ -356,8 +354,7 @@ async fn cpu_pressure_confirms_entry_and_recovery_at_each_boundary() {
     use PressureLevel::{Critical, Normal, Warn};
 
     let dir = TempDir::new().unwrap();
-    let mut cfg = test_daemon_config(dir.path(), None);
-    cfg.governor.pressure_poll_interval_secs = 3600;
+    let cfg = test_daemon_config(dir.path(), None);
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(Normal));
     let daemon = ForemandBuilder::new(cfg)
@@ -477,8 +474,7 @@ async fn missing_pressure_readings_keep_confirmed_cpu_pressure_and_apply_kernel_
     use PressureLevel::{Critical, Normal, Warn};
 
     let dir = TempDir::new().unwrap();
-    let mut cfg = test_daemon_config(dir.path(), None);
-    cfg.governor.pressure_poll_interval_secs = 3600;
+    let cfg = test_daemon_config(dir.path(), None);
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(FalliblePressureProbe(Mutex::new(Some(
         HostPressureSnapshot::synthetic(Normal),
@@ -551,8 +547,7 @@ async fn missing_pressure_readings_keep_confirmed_cpu_pressure_and_apply_kernel_
 #[tokio::test]
 async fn cross_repo_route_exhaustion_and_automatic_failover() {
     let dir = TempDir::new().unwrap();
-    let mut cfg = test_daemon_config(dir.path(), None);
-    cfg.governor.pressure_poll_interval_secs = 3600;
+    let cfg = test_daemon_config(dir.path(), None);
 
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));
@@ -662,7 +657,6 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
     let mut cfg = test_daemon_config(dir.path(), None);
     cfg.lane_socket_path = Some(dir.path().join("run/foremand-lane.sock"));
     cfg.governor.max_builds = 6;
-    cfg.governor.pressure_poll_interval_secs = 3600;
     cfg.stop_running_lanes_on_shutdown = false;
 
     let secret = CapabilitySecret::new([0x5A; 32]);
@@ -973,7 +967,6 @@ async fn slot_acquire_wait_aborts_on_revocation_disconnect_and_shutdown() {
     let mut cfg = test_daemon_config(dir.path(), None);
     cfg.lane_socket_path = Some(dir.path().join("run/foremand-lane.sock"));
     cfg.governor.max_builds = 1;
-    cfg.governor.pressure_poll_interval_secs = 3600;
 
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));

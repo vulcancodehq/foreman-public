@@ -31,7 +31,9 @@ use foreman_store::{
     IssueRecord, LaneRecord, LaneRetirement, LaneTransition, PrFilesUpdate, PullRecord,
     SchemaProfile, Store, StoreConfig,
 };
-use foreman_test_support::{AtomicClock, MockUnixRpcServer, TestGitRepo, rpc_err, rpc_ok};
+use foreman_test_support::{
+    AtomicClock, HANG_GUARD, MockUnixRpcServer, TestGitRepo, rpc_err, rpc_ok, wait_until_async,
+};
 use foremand::admin::{handle_authority_grant, handle_authority_role_set};
 use foremand::test_support::{
     MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
@@ -5629,23 +5631,15 @@ fn configured_check_history(daemon: &ForemandDaemon, pr: u64) -> PathBuf {
 }
 
 async fn wait_for_check_history(path: &Path, observed: impl Fn(&Value) -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            match tokio::fs::read(path).await {
-                Ok(bytes) if observed(&serde_json::from_slice::<Value>(&bytes).unwrap()) => break,
-                Ok(_) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if observed(&Value::Null) {
-                        break;
-                    }
-                }
-                Err(error) => panic!("{}: {error}", path.display()),
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
+    let settled = wait_until_async(HANG_GUARD, || async {
+        let history = match tokio::fs::read(path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(error) => panic!("{}: {error}", path.display()),
+        };
+        observed(&history).then_some(())
+    });
+    settled.await.unwrap_or_else(|_| {
         panic!(
             "configured PR check history did not settle at {}",
             path.display()
@@ -5673,7 +5667,7 @@ fn configured_check_reads(github: &MockTrackerClient) -> (Vec<Value>, usize) {
 
 #[tokio::test]
 async fn configured_pr_check_retries_back_off_without_repeating_proof_reads() {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         let tmp = TempDir::new().unwrap();
         let remote = TestGitRemote::create();
         let endpoints = test_sidecars(&tmp);
@@ -5741,7 +5735,7 @@ async fn configured_pr_check_retries_back_off_without_repeating_proof_reads() {
 
 #[tokio::test]
 async fn configured_pr_checks_follow_trusted_open_heads_across_webhook_sync_and_restart() {
-    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+    tokio::time::timeout(HANG_GUARD, async {
         let tmp = TempDir::new().unwrap();
         let remote = TestGitRemote::create();
         let endpoints = test_sidecars(&tmp);
@@ -5812,7 +5806,7 @@ async fn configured_pr_checks_follow_trusted_open_heads_across_webhook_sync_and_
         plain.config_yaml = Some(TEST_CFG_YAML.into());
         daemon.core().store.upsert_repo(plain).await.unwrap();
         daemon.delta_syncer().unwrap().sync_repo(daemon.sync_context().unwrap(), "acme/plain").await.unwrap();
-        while configured_check_reads(&github).0.len() < 3 { tokio::task::yield_now().await; }
+        wait_until_async(HANG_GUARD, || async { (configured_check_reads(&github).0.len() >= 3).then_some(()) }).await.unwrap();
         let (proof_reads, _) = configured_check_reads(&github);
         assert_eq!(proof_reads.len(), 3);
         assert!(proof_reads.iter().all(|vars| vars["repo"] == "app"));
@@ -5893,7 +5887,7 @@ async fn configured_pr_checks_follow_trusted_open_heads_across_webhook_sync_and_
 
 #[tokio::test]
 async fn configured_pr_check_publication_is_issuer_bound_and_retries_without_rerunning() {
-    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+    tokio::time::timeout(HANG_GUARD, async {
         let tmp = TempDir::new().unwrap();
         let remote = TestGitRemote::create();
         let endpoints = test_sidecars(&tmp);
@@ -6093,7 +6087,7 @@ async fn configured_pr_check_publication_is_issuer_bound_and_retries_without_rer
 
 #[tokio::test]
 async fn configured_pr_check_publication_and_revalidation_failures_back_off() {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(HANG_GUARD, async {
         let remote = TestGitRemote::create();
         for fault in ["post", "patch", "revalidation"] {
             let tmp = TempDir::new().unwrap();
@@ -9201,17 +9195,16 @@ impl QaIngressFixture {
     }
 
     async fn next(&mut self, operation: &str) -> Value {
-        let (op, params) =
-            tokio::time::timeout(std::time::Duration::from_secs(3), self.requests.recv())
-                .await
-                .unwrap_or_else(|_| panic!("QA ingress fixture did not receive {operation}"))
-                .expect("QA ingress sidecar disconnected");
+        let (op, params) = tokio::time::timeout(HANG_GUARD, self.requests.recv())
+            .await
+            .unwrap_or_else(|_| panic!("QA ingress fixture did not receive {operation}"))
+            .expect("QA ingress sidecar disconnected");
         assert_eq!(operation, op);
         params
     }
 
     async fn assessment(&mut self, head: &str) -> Value {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(HANG_GUARD, async {
             if self.separate_mirror {
                 for sha in [head, &self.base, &self.pin] {
                     let sync = tokio::select! {

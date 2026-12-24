@@ -9,7 +9,7 @@ use foreman_protocol::{LaneState, MergeableLocal, PressureLevel, WatchEvent};
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
 use foreman_store::{IssueRecord, LaneRecord, PullRecord, Store};
-use foreman_test_support::AtomicClock;
+use foreman_test_support::{AtomicClock, HANG_GUARD};
 use foremand::test_support::{MockTrackerClient, RecordedCall, WhClient, test_daemon_config};
 use foremand::{
     DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandError,
@@ -28,7 +28,6 @@ const NEXT_UTC_DATE_STARTS: i64 = 6_400;
 const REPO: &str = "acme/app";
 const WEBHOOK_SECRET: &str = "timed-alerts";
 const HALF_THE_RUN_LIMIT: Duration = Duration::from_secs(150);
-const HANG_GUARD: Duration = Duration::from_secs(10);
 const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nlanes:\n  disarmed_alert_minutes: 10\n  review_stalled_minutes: 7\n";
 
 type Seen = (i64, u64, &'static str);

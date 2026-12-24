@@ -84,12 +84,14 @@ pub use sync_client::{
 pub(crate) mod test_spawn_guard {
     use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
-    // macOS lacks SOCK_CLOEXEC, so socket creation and FD_CLOEXEC are two syscalls.
-    // Serialize test socket creation against child process spawns so no child inherits
-    // a listening Unix socket FD across drop().
+    // A spawned child holds a copy of every open descriptor until it execs, and macOS lacks
+    // SOCK_CLOEXEC, so a copy taken between socket() and FD_CLOEXEC survives the exec. Either copy
+    // keeps a listener accepting connections after the test drops it.
     static LOCK: RwLock<()> = RwLock::new(());
 
-    pub(crate) fn socket_bind() -> RwLockReadGuard<'static, ()> {
+    /// Excludes child spawns from before a test creates a listener until it has observed that
+    /// the dropped listener refuses connections.
+    pub(crate) fn listener_lifetime() -> RwLockReadGuard<'static, ()> {
         LOCK.read().unwrap_or_else(PoisonError::into_inner)
     }
 

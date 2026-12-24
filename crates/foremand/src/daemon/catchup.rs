@@ -91,8 +91,8 @@ impl CatchupCoordinator {
                         if !running {
                             break;
                         }
-                        match ticks.run(self.queue_due(&ctx)).await {
-                            Some(Ok(())) => {}
+                        match ticks.run(self.observe(&ctx)).await {
+                            Some(Ok(activity)) => syncs.queue_and_start(&syncer, activity.queue()),
                             Some(Err(err)) => {
                                 warn!(error = %err, "background delta catch-up tick failed");
                             }
@@ -105,49 +105,62 @@ impl CatchupCoordinator {
         })
     }
 
-    /// Queues what is due now, then runs the queue and waits for the syncs it started.
+    /// Queues what is due now and, in the same step, starts as much of it as may run. Then runs the
+    /// rest of the queue as syncs end and waits for the syncs it started.
     pub async fn tick(
         &self,
         syncer: &Arc<DeltaSyncer>,
         ctx: &Arc<SyncContext>,
     ) -> ForemandResult<SyncSweepReport> {
-        self.queue_due(ctx).await?;
+        let activity = self.observe(ctx).await?;
         let mut syncs = RunningSyncs::new(self, ctx);
         let mut report = SyncSweepReport::default();
-        loop {
-            syncs.start_queued(syncer);
-            let Some(ended) = syncs.tasks.join_next_with_id().await else {
-                return Ok(report);
-            };
+        syncs.queue_and_start(syncer, activity.queue());
+        while let Some(ended) = syncs.tasks.join_next_with_id().await {
             match syncs.finish(ended) {
                 Some(Ok(synced)) => report.succeeded.push(synced),
                 Some(Err(failure)) => report.failed.push(failure),
                 None => {}
             }
+            syncs.start_queued(syncer);
         }
+        Ok(report)
     }
 
-    /// Queues repositories that are due. Under critical host pressure it queues none and keeps the
-    /// sleep-wake baseline, so a clock jump stays pending.
-    async fn queue_due(&self, ctx: &SyncContext) -> ForemandResult<()> {
+    /// Prunes old webhook deliveries when that is due, then reads what decides which repositories
+    /// are due.
+    async fn observe(&self, ctx: &SyncContext) -> ForemandResult<RepoActivities> {
         let core = &ctx.core;
-        let repos = core.store.list_repos().await?;
-        let webhooks = core.webhook_stats.last_delivery_by_repo();
-        let retries = ctx.recovery.retry_times();
-        let suppressed = core.governor.should_suppress_background_sync();
-        if suppressed {
-            debug!("catch-up syncs wait for critical host pressure to fall");
-        }
-        let prune_cutoff = self
-            .state()
-            .queue_due(&repos, &webhooks, &retries, suppressed);
+        let prune_cutoff = self.state().prune_cutoff();
         if let Some(cutoff) = prune_cutoff {
             report_maintenance_result(
                 "prune_webhook_deliveries",
                 core.store.prune_webhook_deliveries(cutoff).await,
             );
         }
-        Ok(())
+        Ok(RepoActivities {
+            repos: core.store.list_repos().await?,
+            webhooks: core.webhook_stats.last_delivery_by_repo(),
+            retries: ctx.recovery.retry_times(),
+        })
+    }
+}
+
+struct RepoActivities {
+    repos: Vec<RepoRecord>,
+    webhooks: HashMap<String, i64>,
+    retries: HashMap<String, i64>,
+}
+
+impl RepoActivities {
+    /// The queueing step for [`RunningSyncs::queue_and_start`].
+    fn queue(&self) -> impl FnOnce(&mut CatchupState, bool) {
+        |state, suppressed| {
+            if suppressed {
+                debug!("catch-up syncs wait for critical host pressure to fall");
+            }
+            state.queue_due(&self.repos, &self.webhooks, &self.retries, suppressed);
+        }
     }
 }
 
@@ -170,9 +183,21 @@ impl<'a> RunningSyncs<'a> {
     }
 
     fn start_queued(&mut self, syncer: &Arc<DeltaSyncer>) {
+        self.queue_and_start(syncer, |_, _| ());
+    }
+
+    /// Holds the state lock from `queue` until the starts, so no other caller starts what `queue`
+    /// added while a slot was free. `queue` and the starts get the same answer to whether critical
+    /// host pressure suppresses syncs.
+    fn queue_and_start(
+        &mut self,
+        syncer: &Arc<DeltaSyncer>,
+        queue: impl FnOnce(&mut CatchupState, bool),
+    ) {
         let boot_pending = &self.coordinator.boot_pending;
         let suppressed = self.ctx.core.governor.should_suppress_background_sync();
         let mut state = self.coordinator.state();
+        queue(&mut state, suppressed);
         while let Some(repo) =
             state.next_start(|repo| !suppressed || boot_pending.borrow().contains(repo))
         {
@@ -226,23 +251,23 @@ impl Drop for RunningSyncs<'_> {
 }
 
 impl CatchupState {
-    /// Returns the cutoff when old webhook deliveries are due for pruning.
+    /// Queues repositories that are due. Under critical host pressure it queues none and keeps the
+    /// sleep-wake baseline, so a clock jump stays pending.
     fn queue_due(
         &mut self,
         repos: &[RepoRecord],
         webhooks: &HashMap<String, i64>,
         retries: &HashMap<String, i64>,
         suppressed: bool,
-    ) -> Option<i64> {
+    ) {
         let registered: HashSet<_> = repos.iter().map(|repo| repo.repo.as_str()).collect();
         self.syncs
             .retain(|repo, sync| sync.running || registered.contains(repo.as_str()));
 
-        let sample = self.detector.sample();
-        let prune_cutoff = self.prune_cutoff(sample.wall_unix);
         if suppressed {
-            return prune_cutoff;
+            return;
         }
+        let sample = self.detector.sample();
         let idle = RepoSync::default();
         for repo in repos {
             let sync = self.syncs.get(&repo.repo).unwrap_or(&idle);
@@ -263,7 +288,6 @@ impl CatchupState {
             self.queue.push_back(repo.repo.clone());
         }
         self.detector.advance(sample);
-        prune_cutoff
     }
 
     /// Takes the next queued repository that may start, if a slot is free, and marks it running.
@@ -290,7 +314,9 @@ impl CatchupState {
         }
     }
 
-    fn prune_cutoff(&mut self, wall_now: i64) -> Option<i64> {
+    /// Returns the cutoff when old webhook deliveries are due for pruning.
+    fn prune_cutoff(&mut self) -> Option<i64> {
+        let wall_now = self.detector.wall_unix();
         let prune = self.last_delivery_prune_at.is_none_or(|last| {
             wall_now < last || wall_now.saturating_sub(last) >= WEBHOOK_DELIVERY_PRUNE_INTERVAL_SECS
         });
@@ -303,10 +329,16 @@ impl CatchupState {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use foreman_protocol::PressureLevel;
+    use foreman_runtime::StaticPressureProbe;
     use foreman_test_support::AtomicClock;
 
     use super::*;
-    use crate::test_support::test_daemon_config;
+    use crate::test_support::{InertDeltaClient, test_daemon_config};
     use crate::{ForemandBuilder, InMemoryBrokerClient};
 
     const START: i64 = 1_000;
@@ -455,6 +487,72 @@ mod tests {
             assert_eq!(owed, panics, "{name}");
             assert_eq!(next().is_some(), repeats, "{name}");
         }
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tick_starts_what_it_queued_before_another_caller_can() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_delta_client(Arc::new(InertDeltaClient))
+            .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+                PressureLevel::Normal,
+            )))
+            .start()
+            .await
+            .unwrap();
+        let (ctx, syncer) = (
+            daemon.sync_context().unwrap(),
+            daemon.delta_syncer().unwrap(),
+        );
+        let never_synced = RepoRecord {
+            last_sync_at: None,
+            ..repo("acme/app")
+        };
+        ctx.core.store.upsert_repo(never_synced).await.unwrap();
+        let coordinator = CatchupCoordinator::new(HostTime::new(), 60);
+
+        let report = {
+            let mut tick = pin!(coordinator.tick(syncer, ctx));
+            let finished = poll_fn(|cx| {
+                if let Poll::Ready(report) = tick.as_mut().poll(cx) {
+                    return Poll::Ready(Some(report));
+                }
+                let state = coordinator.state();
+                let queued_or_running =
+                    !state.queue.is_empty() || state.syncs.values().any(|sync| sync.running);
+                if queued_or_running {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            let mut background = RunningSyncs::new(&coordinator, ctx);
+            background.start_queued(syncer);
+            assert!(background.tasks.is_empty());
+            match finished {
+                Some(report) => report,
+                None => tick.await,
+            }
+            .unwrap()
+        };
+        let failed = report.failed.iter().map(|failure| failure.repo.as_str());
+        let succeeded = report.succeeded.iter().map(|synced| synced.repo.as_str());
+        assert_eq!(succeeded.chain(failed).collect::<Vec<_>>(), ["acme/app"]);
+
+        let mut syncs = RunningSyncs::new(&coordinator, ctx);
+        let mut state_was_locked = false;
+        syncs.queue_and_start(syncer, |state, _| {
+            state.queue.push_back("acme/app".to_owned());
+            state_was_locked = matches!(
+                coordinator.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+        });
+        assert!(state_was_locked && syncs.tasks.len() == 1);
+        drop(syncs);
         daemon.shutdown().await.unwrap();
     }
 

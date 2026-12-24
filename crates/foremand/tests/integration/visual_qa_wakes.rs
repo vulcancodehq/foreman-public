@@ -3,7 +3,6 @@ use std::fmt;
 use std::future::Future;
 use std::slice;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::Engine as _;
 use foreman_contract::sha256::sha256_hex;
@@ -16,7 +15,7 @@ use foreman_protocol::{
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::LaneRecord;
 use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
-use foreman_test_support::{AtomicClock, MockUnixRpcServer, TestGitRepo, rpc_ok};
+use foreman_test_support::{AtomicClock, HANG_GUARD, MockUnixRpcServer, TestGitRepo, rpc_ok};
 use foremand::admin::{handle_authority_grant, handle_authority_revoke};
 use foremand::test_support::{
     MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
@@ -40,7 +39,6 @@ const SECRET: &str = "visual-qa-wakes";
 const FOREMAN_APP: u64 = 1001;
 const REVIEWER_APP: u64 = 2001;
 const QA_APP: u64 = 3001;
-const HANG_GUARD: Duration = Duration::from_secs(10);
 const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [Pair review, Visual QA]\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n  generated_acceptance:\n    - path: generated.json\n      recipes: [recipes/screen#header]\n";
 const CLASSIFICATION: &str = "Visual QA classification";
 const DELEGATION: &str = "\"delegation\"";

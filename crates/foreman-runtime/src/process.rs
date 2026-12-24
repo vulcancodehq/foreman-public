@@ -995,11 +995,48 @@ pub(crate) fn build_std_command(
 
 type UidDrop = (libc::uid_t, libc::gid_t, Vec<libc::gid_t>);
 
+/// Marks every descriptor above stderr close-on-exec, so the lane keeps only its standard streams.
+///
+/// macOS sets `FD_CLOEXEC` in a second system call after `pipe(2)`, `socket(2)` and `accept(2)`,
+/// so a descriptor that another thread is creating reaches a forked child without the flag. A
+/// lane that kept one would hold another child's pipe or a daemon socket open while it runs.
+#[cfg(target_os = "macos")]
+fn close_inherited_descriptors_on_exec() -> io::Result<()> {
+    // SAFETY: Both calls are system calls that touch no memory of this process. Without a buffer,
+    // PROC_PIDLISTFDS reports the size of the descriptor table, which bounds every open descriptor.
+    unsafe {
+        let listed = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        if listed <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let table_len = listed / size_of::<libc::proc_fdinfo>() as libc::c_int;
+        for fd in (libc::STDERR_FILENO + 1)..table_len {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0
+                && flags & libc::FD_CLOEXEC == 0
+                && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn configure_lane_child(cmd: &mut Command, drop_spec: Option<UidDrop>) {
     // SAFETY: The closure runs between fork() and exec() and performs only
     // async-signal-safe syscalls on pre-allocated data (no heap allocations or locks).
     unsafe {
         cmd.pre_exec(move || {
+            #[cfg(target_os = "macos")]
+            close_inherited_descriptors_on_exec()?;
+
             if libc::setsid() == -1 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EPERM) || libc::setpgid(0, 0) == -1 {
@@ -1565,6 +1602,28 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         let mask = String::from_utf8(output.stdout).unwrap();
         assert_eq!(u32::from_str_radix(mask.trim(), 8), Ok(0o022));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lane_child_inherits_no_descriptor_above_stderr() {
+        use std::os::fd::AsRawFd as _;
+
+        let held = std::fs::File::open("/dev/null").unwrap();
+        let inherited = held.as_raw_fd();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", r#"[ ! -e "/dev/fd/$1" ]"#, "--"])
+            .arg(inherited.to_string());
+        // SAFETY: fcntl is async-signal-safe. It clears FD_CLOEXEC in the child only, as on a
+        // descriptor that another thread was still creating when the child forked.
+        unsafe {
+            cmd.pre_exec(move || match libc::fcntl(inherited, libc::F_SETFD, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        configure_lane_child(&mut cmd, None);
+        assert!(cmd.status().unwrap().success());
     }
 
     fn build_with_private_workspace(

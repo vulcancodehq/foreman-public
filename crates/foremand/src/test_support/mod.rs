@@ -40,6 +40,7 @@ pub fn test_daemon_config(root: &Path, webhook_secret: Option<&str>) -> DaemonCo
     cfg.workspace_provisioning = WorkspaceProvisioningMode::EmptyDirForTests;
     cfg.sync_tick_interval = Duration::from_secs(3600);
     cfg.revocation_retry_interval = Duration::from_secs(3600);
+    cfg.governor.pressure_poll_interval_secs = 3600;
     cfg.webhook.secret = webhook_secret.map(SecretString::from);
     cfg.webhook.catchup_silence_secs = 60;
     cfg.default_lane_program = Some(PathBuf::from("/bin/sh"));
@@ -120,7 +121,7 @@ impl WhClient {
     }
 }
 
-struct InertDeltaClient;
+pub(crate) struct InertDeltaClient;
 
 impl TrackerDeltaClient for InertDeltaClient {
     fn fetch_issues_delta<'a>(

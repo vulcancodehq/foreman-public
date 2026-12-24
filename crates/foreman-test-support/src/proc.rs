@@ -129,6 +129,10 @@ fn read_lines_fd(file: &mut File, n: usize, timeout: Duration) -> io::Result<Vec
     Ok(s.lines().take(n).map(str::to_owned).collect())
 }
 
+/// Bound for a wait that returns as soon as its condition holds. It only stops a hung test, so it
+/// exceeds the slowest run on a loaded host instead of estimating the expected one.
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
+
 /// Bounded condition waiter for external OS/process state transitions.
 pub fn wait_for_condition<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> io::Result<T> {
     let deadline = Instant::now() + timeout;

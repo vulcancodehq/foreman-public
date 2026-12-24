@@ -20,7 +20,9 @@ pub use peer::{
     UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN, test_uid_role_map,
 };
 pub use png::{encode_rgba_png, fill_rect_rgba, make_png, make_seeded_png, solid_rgba};
-pub use proc::{ChildGuard, FifoRendezvous, create_fifo, wait_for_condition, wait_until_async};
+pub use proc::{
+    ChildGuard, FifoRendezvous, HANG_GUARD, create_fifo, wait_for_condition, wait_until_async,
+};
 pub use rpc::{
     MockUnixRpcServer, assert_dropped, expect_connection_refused_as, rpc_call, rpc_call_as,
     rpc_call_on, rpc_call_with_limit, rpc_err, rpc_ok, rpc_ok_typed,

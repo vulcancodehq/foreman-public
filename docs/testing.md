@@ -49,6 +49,10 @@ try {
 
 `operation` and `assertIntermediateState` stand for the existing operation and the assertion at its injected boundary. Release the gate in cleanup so an assertion failure cannot leave work pending.
 
+A Rust test that must wait for work in another thread or process waits for its condition with `wait_for_condition` or `wait_until_async` from [`foreman-test-support`](../crates/foreman-test-support/src/proc.rs), bounded by `HANG_GUARD`. That bound only stops a hung test. Do not estimate how long the work takes, wrap a test body in a shorter deadline, or spin on `yield_now`: a loaded runner makes a test several times slower.
+
+A test that drives a daemon step itself, such as `trigger_catchup_tick`, shares state with the daemon's background loops. Assert only what that step guarantees whichever of them runs first.
+
 Tests run on macOS and Linux. Do not assume a particular pid is dead or free, that the test user is not root, or that a process has a particular name. When process identity is the behaviour, own the child or inject identity evidence through the existing seam.
 
 ## Extend the nearest table
@@ -60,6 +64,8 @@ A table can contain input, expected output and a descriptive case name. Loop ove
 ## Use processes and serial execution deliberately
 
 Use real child processes, signals, pipes or lock files only when their interaction is the behaviour under test. Put those test files in [test/support/serial-files.json](../test/support/serial-files.json). A planner branch or argument-validation case belongs in process even when the command can also launch a child.
+
+A child that another test thread spawns holds a copy of every open descriptor until it execs, and on macOS it keeps a pipe or socket that was still being created. A Rust test must not assert that a listener refuses connections, or that a pipe reaches end of file, the moment it closes its own end while other tests in the executable spawn children. Exclude those spawns for the descriptor's whole lifetime, as the `foreman-ipc` unit tests do with `test_spawn_guard`.
 
 A crate with more than one Rust integration suite links them into one test executable: `tests/integration/main.rs` declares each suite as a module. Add a suite there rather than as another `tests/*.rs` file, which links a separate executable, and run it alone with `cargo test -p <crate> --test integration <suite>::`. The filter matches substrings, so no other suite name in the crate may end with `<suite>`. Suites share one process, so a Rust integration test must not change process-wide state such as environment variables, the current directory or the umask.
 

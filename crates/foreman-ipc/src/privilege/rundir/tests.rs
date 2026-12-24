@@ -533,11 +533,12 @@ fn flat_socket_requests_name_only_known_sidecars_in_the_system_directory() {
 fn flat_socket_removal_respects_locks_live_listeners_and_file_types() {
     use nix::fcntl::{Flock, FlockArg};
 
+    let _listeners = crate::test_spawn_guard::listener_lifetime();
     let fixture = Fixture::new();
     let roots = &fixture.roots;
     fixture.layout().provision().unwrap();
     let path = |name: &str| roots.run_dir.join(name);
-    let bind = |name: &str| bind_listener(&path(name));
+    let bind = |name: &str| UnixListener::bind(path(name)).unwrap();
     let remove = |service: &str| {
         let dirs = SIDECAR_DIRS
             .into_iter()
@@ -596,7 +597,7 @@ fn flat_socket_removal_respects_locks_live_listeners_and_file_types() {
     remove("brokerd");
     assert!(socket.exists() && lock.exists());
     fs::remove_file(&socket).unwrap();
-    drop(bind_listener(&fixture.tmp.path().join("victim.sock")));
+    drop(UnixListener::bind(fixture.tmp.path().join("victim.sock")).unwrap());
     symlink(fixture.tmp.path().join("victim.sock"), &socket).unwrap();
     remove("brokerd");
     assert!(fs::symlink_metadata(&socket).is_ok() && lock.exists());
@@ -608,10 +609,11 @@ fn flat_socket_removal_respects_locks_live_listeners_and_file_types() {
 
 #[test]
 fn flat_socket_removal_holds_the_lock_during_its_final_check() {
+    let _listeners = crate::test_spawn_guard::listener_lifetime();
     let fixture = Fixture::new();
     fixture.layout().provision().unwrap();
     let (dir, socket, lock) = flat_broker_socket(&fixture);
-    drop(bind_listener(&socket));
+    drop(UnixListener::bind(&socket).unwrap());
     let excludes_a_binder = Cell::new(false);
 
     flat_sockets::remove_unused(&dir, &socket, |path| {
@@ -633,6 +635,7 @@ fn flat_socket_removal_holds_the_lock_during_its_final_check() {
 #[test]
 fn flat_socket_removal_keeps_a_socket_bound_after_its_first_check() {
     type Bind = fn(&Path) -> Box<dyn Any>;
+    let _listeners = crate::test_spawn_guard::listener_lifetime();
     let binders: [(Bind, bool); 2] = [
         (
             |path| Box::new(bind_unix_socket(path, 0o600, None, None).unwrap()),
@@ -641,7 +644,7 @@ fn flat_socket_removal_keeps_a_socket_bound_after_its_first_check() {
         (
             |path| {
                 fs::remove_file(path).unwrap();
-                Box::new(bind_listener(path))
+                Box::new(UnixListener::bind(path).unwrap())
             },
             false,
         ),
@@ -650,7 +653,7 @@ fn flat_socket_removal_keeps_a_socket_bound_after_its_first_check() {
         let fixture = Fixture::new();
         fixture.layout().provision().unwrap();
         let (dir, socket, lock) = flat_broker_socket(&fixture);
-        drop(bind_listener(&socket));
+        drop(UnixListener::bind(&socket).unwrap());
         let replacement = OnceCell::new();
 
         flat_sockets::remove_unused(&dir, &socket, |path| {
@@ -664,11 +667,6 @@ fn flat_socket_removal_keeps_a_socket_bound_after_its_first_check() {
         UnixStream::connect(&socket).unwrap();
         assert_eq!(lock.exists(), locks);
     }
-}
-
-fn bind_listener(path: &Path) -> UnixListener {
-    let _guard = crate::test_spawn_guard::socket_bind();
-    UnixListener::bind(path).unwrap()
 }
 
 fn flat_broker_socket(fixture: &Fixture) -> (OwnedFd, PathBuf, PathBuf) {

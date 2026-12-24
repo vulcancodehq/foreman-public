@@ -990,8 +990,7 @@ async fn pressure_changes_are_announced_in_order_once_their_events_can_be_stored
     let dir = TempDir::new().unwrap();
     let probe = Arc::new(StaticPressureProbe::with_level(Normal));
     let clock = AtomicClock::arc(NOW);
-    let mut config = test_daemon_config(dir.path(), None);
-    config.governor.pressure_poll_interval_secs = 3_600;
+    let config = test_daemon_config(dir.path(), None);
     let daemon = ForemandBuilder::new(config)
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(clock.clone())

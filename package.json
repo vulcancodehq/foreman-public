@@ -13,6 +13,7 @@
     "node": ">=26"
   },
   "scripts": {
+    "release:cut": "node scripts/dispatch-release.ts",
     "release:preview": "node scripts/release.ts --preview",
     "measure:coordinator": "node scripts/measure-coordinator.ts",
     "lint:code": "node scripts/lint-budget.ts",

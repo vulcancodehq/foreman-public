@@ -21,8 +21,13 @@ import {
   stageNativeBundle,
   writeSha256Sums,
 } from "../scripts/packaging/native-release.ts";
+import { jsonRecord } from "../scripts/distribution/json.ts";
 import { readTargetChecksums } from "../scripts/packaging/homebrew.ts";
-import { assertCompletePaths, assertReleaseHold } from "./support/ci-gates.ts";
+import {
+  assertCompletePaths,
+  assertRefusesUngatedJobs,
+  assertValidationOnly,
+} from "./support/ci-gates.ts";
 import { assertGatingJobs } from "./support/macos-e2e-job.ts";
 import {
   assertRefusesOtherBuilds,
@@ -299,15 +304,18 @@ test("private native publication accepts artifacts from exactly one build path",
 
 test("main CI uses hosted public runners and an opt-in private fallback", () => {
   const ci = parseDocument(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
-  assert.partialDeepStrictEqual(ci.toJS(), {
-    on: {
-      workflow_dispatch: {
-        inputs: {
-          local_fallback: fallbackInput,
-          allow_fallback_release: fallbackInput,
+  assert.deepEqual(jsonRecord(ci.toJS()).on, {
+    push: { branches: ["main"] },
+    workflow_dispatch: {
+      inputs: {
+        local_fallback: {
+          description: "Run validation in the private repository",
+          ...fallbackInput,
         },
       },
     },
+  });
+  assert.partialDeepStrictEqual(ci.toJS(), {
     jobs: {
       "mirror-ci": {
         if: "${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}",
@@ -395,6 +403,8 @@ test("the main CI gates pass only for one complete validation path", () => {
   assertCompletePaths(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
 });
 
-test("main CI holds a release that no public run validated until it is authorized", () => {
-  assertReleaseHold(readFileSync(join(WORKFLOWS, "ci.yml"), "utf8"));
+test("main CI validates without releasing", () => {
+  const yaml = readFileSync(join(WORKFLOWS, "ci.yml"), "utf8");
+  assertValidationOnly(yaml);
+  assertRefusesUngatedJobs(yaml);
 });

@@ -43,7 +43,7 @@ test("only promote-release.yml on main can promote", () => {
     GITHUB_SHA: promoter.sha,
   };
   assert.deepEqual(promoterFromEnv(env), promoter);
-  for (const workflow of ["ci.yml", "release-binaries.yml"])
+  for (const workflow of ["ci.yml", "release.yml", "release-binaries.yml"])
     assert.throws(() =>
       promoterFromEnv({
         ...env,

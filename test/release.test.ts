@@ -1476,7 +1476,7 @@ function jobRuns(
   assert.ok(typeof condition === "string");
   const expression = condition
     .replace(/^\$\{\{ (.*) \}\}$/, "$1")
-    .replaceAll("needs.mirror-build", 'needs["mirror-build"]');
+    .replace(/\bneeds\.([\w-]+)/g, 'needs["$1"]');
   const result: unknown = runInNewContext(expression, {
     cancelled: () => false,
     vars: {},
@@ -1600,7 +1600,8 @@ const standaloneRun = {
 };
 const calledRun = {
   ...standaloneRun,
-  workflow_ref: "vulcancodehq/foreman/.github/workflows/ci.yml@refs/heads/main",
+  workflow_ref:
+    "vulcancodehq/foreman/.github/workflows/release.yml@refs/heads/main",
 };
 
 test("a standalone renewal skips both builds and dispatches its request once", () => {
@@ -1636,7 +1637,6 @@ test("a standalone renewal skips both builds and dispatches its request once", (
 
   assert.ok(dispatches(standaloneRun));
   assert.equal(dispatches(calledRun), false);
-  assert.equal(dispatches({ ...calledRun, event_name: "push" }), false);
   for (const change of [
     { ref: "refs/heads/feature" },
     { repository: "vulcancodehq/foreman-public" },
@@ -1656,14 +1656,17 @@ test("a standalone renewal skips both builds and dispatches its request once", (
     );
 });
 
-test("standalone and main CI dispatch the same verification request", () => {
+test("standalone and dispatched releases send the same verification request", () => {
   const name = "Dispatch candidate verification";
   const script = workflowStep(
     "release-binaries.yml",
     "dispatch-verification",
     name,
   );
-  assert.equal(script, workflowStep("ci.yml", "dispatch-verification", name));
+  assert.equal(
+    script,
+    workflowStep("release.yml", "dispatch-verification", name),
+  );
   assert.partialDeepStrictEqual(releaseWorkflow().toJS(), {
     jobs: {
       "dispatch-verification": {
@@ -1705,17 +1708,16 @@ test("a publisher is a release workflow run on main", () => {
     GITHUB_EVENT_NAME: "push",
   };
   assert.deepEqual(publisherFromEnv(env), candidatePublisher);
-  const repair = {
-    ...env,
-    GITHUB_WORKFLOW_REF:
-      "vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main",
-    GITHUB_EVENT_NAME: "workflow_dispatch",
-  };
-  assert.partialDeepStrictEqual(publisherFromEnv(repair), {
-    workflow: ".github/workflows/release-binaries.yml",
-    event: "workflow_dispatch",
-  });
   const path = ".github/workflows";
+  for (const file of ["release.yml", "release-binaries.yml"])
+    assert.partialDeepStrictEqual(
+      publisherFromEnv({
+        ...env,
+        GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/${file}@refs/heads/main`,
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+      }),
+      { workflow: `${path}/${file}`, event: "workflow_dispatch" },
+    );
   for (const change of [
     { GITHUB_WORKFLOW_REF: undefined },
     { GITHUB_WORKFLOW_REF: `other/foreman/${path}/ci.yml@refs/heads/main` },
@@ -1725,9 +1727,11 @@ test("a publisher is a release workflow run on main", () => {
     {
       GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/other.yml@refs/heads/main`,
     },
-    {
-      GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/promote-release.yml@refs/heads/main`,
-    },
+    ...["promote-release.yml", "release-other.yml", "releaseXyml"].map(
+      (file) => ({
+        GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/${file}@refs/heads/main`,
+      }),
+    ),
     {
       GITHUB_WORKFLOW_REF: `vulcancodehq/foreman/${path}/ci.yml@refs/tags/v1.2.3`,
     },
@@ -1834,67 +1838,110 @@ test("syncCargoWorkspaceVersion fails closed on missing or malformed [workspace.
   }
 });
 
-function mainCiWorkflow() {
-  return parseDocument(
+const dispatchedRelease = () =>
+  parseDocument(
     readFileSync(
-      new URL("../.github/workflows/ci.yml", import.meta.url),
+      new URL("../.github/workflows/release.yml", import.meta.url),
       "utf8",
     ),
   );
-}
 
-test("main CI gates release and passes only the mirror credential to native publication", () => {
-  const ci = mainCiWorkflow();
-  const needs = ci.getIn(["jobs", "check", "needs"]);
-  assert.ok(isSeq(needs));
-  const gates = [
-    "mirror-ci",
-    "changes",
-    "repo-checks",
-    "workflow",
-    "rust",
-    "rust-linux",
-    "formal",
-    "macos-e2e",
-    "macos-e2e-summary",
-  ];
-  assert.deepEqual(needs.items.map(String), gates);
-  assert.partialDeepStrictEqual(ci.toJS(), {
+test("a release starts only by hand and verifies its commit before it can sign", () => {
+  const workflow = dispatchedRelease();
+  const { on } = jsonRecord(workflow.toJS());
+  assert.deepEqual(Object.keys(jsonRecord(on)), ["workflow_dispatch"]);
+  const optional = { type: "boolean", required: false, default: false };
+  assert.partialDeepStrictEqual(workflow.toJS(), {
+    on: {
+      workflow_dispatch: {
+        inputs: {
+          commit_sha: { type: "string", required: true },
+          local_fallback: optional,
+          allow_fallback_release: optional,
+        },
+      },
+    },
+    permissions: { contents: "read" },
     jobs: {
       release: {
+        environment: "release",
+        "runs-on": "ubuntu-24.04",
         concurrency: {
           group: "foreman-release-main",
           "cancel-in-progress": false,
         },
-        steps: [{ id: "release", run: "node scripts/release.ts" }],
+        permissions: { contents: "read", actions: "read" },
+        steps: [
+          {
+            run: "node scripts/dispatch-release.ts --verify-server",
+            env: {
+              GH_TOKEN: "${{ github.token }}",
+              COMMIT_SHA: "${{ inputs.commit_sha }}",
+              GITHUB_SHA: "${{ github.sha }}",
+              ALLOW_FALLBACK_RELEASE: "${{ inputs.allow_fallback_release }}",
+            },
+          },
+          {
+            id: "release",
+            run: "node scripts/release.ts",
+            env: { GH_TOKEN: "${{ steps.app-token.outputs.token }}" },
+          },
+        ],
         outputs: { tag: "${{ steps.release.outputs.tag }}" },
-      },
-      "release-binaries": {
-        needs: "release",
-        if: "${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' }}",
-        uses: "./.github/workflows/release-binaries.yml",
-        permissions: { contents: "write" },
-        with: {
-          tag: "${{ needs.release.outputs.tag }}",
-          local_fallback: "${{ inputs.local_fallback == true }}",
-        },
       },
     },
   });
-  const secrets = ci.getIn(["jobs", "release-binaries", "secrets"]);
-  assert.ok(isMap(secrets));
-  assert.deepEqual(secrets.toJSON(), {
-    MIRROR_PUSH_TOKEN: "${{ secrets.MIRROR_PUSH_TOKEN }}",
-  });
+  assert.deepEqual(stepNames(workflow, "release").slice(-3), [
+    "Verify the commit passed main CI",
+    "Configure release signing",
+    "release",
+  ]);
+  const steps = workflow.getIn(["jobs", "release", "steps"]);
+  assert.ok(isSeq(steps));
+  for (const step of steps.items)
+    assert.ok(isMap(step) && !step.has("if") && !step.has("continue-on-error"));
 });
 
-test("main CI dispatches candidate verification after native publication", () => {
-  const ci = mainCiWorkflow();
-  assert.partialDeepStrictEqual(ci.toJS(), {
+test("a release runs only for a dispatch on private main", () => {
+  const workflow = dispatchedRelease();
+  assert.ok(jobRuns(workflow, "release", { github: calledRun }));
+  for (const change of [
+    { event_name: "push" },
+    { ref: "refs/heads/feature" },
+    { repository: "vulcancodehq/foreman-public" },
+  ])
+    assert.equal(
+      jobRuns(workflow, "release", { github: { ...calledRun, ...change } }),
+      false,
+    );
+});
+
+test("a dispatched release passes only the mirror credential to native publication", () => {
+  const workflow = dispatchedRelease();
+  assert.deepEqual(
+    jsonRecord(
+      jsonRecord(jsonRecord(workflow.toJS()).jobs)["release-binaries"],
+    ),
+    {
+      needs: "release",
+      if: "${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' }}",
+      uses: "./.github/workflows/release-binaries.yml",
+      permissions: { contents: "write" },
+      with: {
+        tag: "${{ needs.release.outputs.tag }}",
+        local_fallback: "${{ inputs.local_fallback == true }}",
+      },
+      secrets: { MIRROR_PUSH_TOKEN: "${{ secrets.MIRROR_PUSH_TOKEN }}" },
+    },
+  );
+});
+
+test("a dispatched release requests candidate verification after native publication", () => {
+  assert.partialDeepStrictEqual(dispatchedRelease().toJS(), {
     jobs: {
       "dispatch-verification": {
         needs: ["release", "release-binaries"],
-        if: "${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' && needs.release-binaries.outputs.already_promoted != 'true' }}",
+        if: "${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' && needs.release-binaries.outputs.already_promoted != 'true' }}",
         environment: "release",
         "runs-on": "ubuntu-24.04",
         "timeout-minutes": 5,
@@ -1923,7 +1970,7 @@ test("main CI dispatches candidate verification after native publication", () =>
     },
   });
   const script = workflowStep(
-    "ci.yml",
+    "release.yml",
     "dispatch-verification",
     "Dispatch candidate verification",
   );

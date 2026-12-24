@@ -1,18 +1,44 @@
 # Releases
 
-A successful `main` CI run launches the `release` job after `check`. It runs only in `vulcancodehq/foreman` on `main`, for a push or a manually dispatched workflow, and only when `mirror-ci` verified the public run or the dispatch [authorizes the private fallback](#releases-from-the-private-fallback). Release automation publishes a signed tag and stages a portable distribution on a draft GitHub Release. Publication finishes in [the native binary release workflow](../.github/workflows/release-binaries.yml).
+The founder cuts each release by hand. A push to `main` runs `ci.yml`, which only validates: it never creates a tag, uses the `release` environment or builds release binaries. [`release.yml`](../.github/workflows/release.yml) runs only on `workflow_dispatch` in `vulcancodehq/foreman` on `main`. It publishes a signed tag and stages a portable distribution on a draft GitHub Release. Publication finishes in [the native binary release workflow](../.github/workflows/release-binaries.yml).
+
+## Cutting a release
+
+Wait for `ci.yml` to pass on the current `main` commit. Then preview the release and dispatch it:
+
+```sh
+pnpm release:cut --dry-run
+pnpm release:cut
+```
+
+`pnpm release:cut [sha]` fetches `origin/main` and the tags, and uses `origin/main` when you give no SHA. It exits 1 without dispatching anything, also with `--dry-run`, if:
+
+- the commit is not the `origin/main` tip;
+- there are [no unreleased source changes](#what-changes-a-version); or
+- `ci.yml` has no passing `main` run for that exact commit with `check` and `mirror-ci` successful.
+
+Otherwise it prints the planned tag, version, bump type, source commit, CI run ID and number of changed source files. With `--dry-run` it then prints the `gh workflow run` command and exits 0. Without it, it dispatches `release.yml`.
+
+| Flag                       | Effect                                                                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------- |
+| `--dry-run`                | Run every check and print the dispatch command without running it.                          |
+| `--local-fallback`         | Build the native binaries in the private repository.                                        |
+| `--allow-fallback-release` | Accept a commit that only [private validation](#releases-from-the-private-fallback) passed. |
+
+A dispatch from the GitHub UI cannot skip these CI checks. Before the `release` job configures signing or runs `scripts/release.ts`, it checks that `commit_sha` is a full lowercase SHA, is the commit that was dispatched, and is still the `origin/main` tip. It then repeats the CI check. If `main` moves first, the job fails: wait for CI on the new tip and dispatch again.
 
 ## Releases from the private fallback
 
-The [offline macOS suite](testing.md#offline-macos-suite) runs only in the public repository. When `ci.yml` validates in the private repository instead, because `MIRROR_CI_ENABLED` is `false` or a dispatch sets `local_fallback=true`, `check` still reports main health but the `release` job is skipped. The next `main` run that the mirror verifies releases the held changes.
+The [offline macOS suite](testing.md#offline-macos-suite) runs only in the public repository. When `ci.yml` validates in the private repository instead, because `MIRROR_CI_ENABLED` is `false` or a dispatch sets `local_fallback=true`, `check` still reports main health but `mirror-ci` is skipped, so `release.yml` refuses the commit.
 
-To release without the macOS suite, dispatch `ci.yml` and authorize it explicitly:
+To release without the macOS suite, authorize it explicitly after the private run passes:
 
 ```sh
-gh workflow run ci.yml --ref main -f local_fallback=true -f allow_fallback_release=true
+gh workflow run ci.yml --ref main -f local_fallback=true
+pnpm release:cut --allow-fallback-release
 ```
 
-`allow_fallback_release` has no effect on a push, and it never releases a commit whose `check` failed.
+`--allow-fallback-release` sets the `allow_fallback_release` input. It accepts a skipped `mirror-ci` only when `check`, `changes` and `repo-checks` all succeeded and no other job failed. Add `--local-fallback` to also build the native binaries in the private repository.
 
 ## What changes a version
 
@@ -33,7 +59,7 @@ Change fragments added since the last tag are sorted by issue number and placed 
 
 The `vulcan-release` App supplies a short-lived token with contents write access. The `release` environment allows only `main` and holds the App key, client ID, and release signing key. The release job checks the secret SSH key against [the pinned public key](../.github/release-signing.pub), bumps `package.json`, syncs `[workspace.package].version` in `Cargo.toml` and workspace entries in `Cargo.lock`, updates `CHANGELOG.md`, signs and verifies the `chore(release)` commit and annotated tag, and atomically pushes both refs. The generated commit has `[skip ci]`. A competing push rejects both refs; the script never rebases untested source.
 
-Before creating a tag or pushing release refs, a full distribution preflight checks the local release commit—including the new `CHANGELOG.md` copied into the distribution—with the same generator and content policy. On refusal, it restores only its local metadata changes while the candidate is still clean; no tag, pushed release commit, or GitHub release assets are created. Correct the fragment in a later source commit and let checked-main automation try again.
+Before creating a tag or pushing release refs, a full distribution preflight checks the local release commit—including the new `CHANGELOG.md` copied into the distribution—with the same generator and content policy. On refusal, it restores only its local metadata changes while the candidate is still clean; no tag, pushed release commit, or GitHub release assets are created. Correct the fragment in a later source commit, then [cut the release](#cutting-a-release) again.
 
 During publication from the signed tag, the job verifies the tag and release diff (only `package.json`, `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock` may differ from the checked parent), records the [draft intent](#release-state-records), creates a draft GitHub Release, generates the format-2 native distribution (`components.foreman.distribution: "native"`), packs it into `foreman-distribution-X.Y.Z.tar.gz`, computes its SHA-256 checksum, and uploads the exact 3-asset set:
 
@@ -42,7 +68,7 @@ During publication from the signed tag, the job verifies the tag and release dif
 
 Each checksum contains `<sha256>  <asset-name>`. The archive has one top-level `foreman-distribution-X.Y.Z/` directory. All assets are uploaded with `--clobber` while the release is a draft; a refreshed release lookup must show exactly those three names before finalization. Both the initial lookup and refreshed reconciliation start at page 1 of the REST releases listing using the release App credentials, so interrupted drafts remain visible. Each subprocess requests one page of 100 releases and projects only the unfiltered page count and each matching release's identity, publication state and asset metadata before returning output. Lookup continues through pages without a match and past the first match until a short page (including an empty page after a full final page), refusing duplicate tags on any page. Historical release notes never enter the captured output. Missing or stray assets stop finalization. A retry completes the same tag without version drift or duplicate names; archive bytes may differ on retry, and the archive and checksum are replaced together. The verified draft updates the draft intent with its release ID and asset digests. The release script skips published releases and older tags.
 
-`ci.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles, each with a `share/foreman/THIRD_PARTY_NOTICES.md` generated offline from the target's crates, and retains the three target artifacts for one day.
+`release.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles, each with a `share/foreman/THIRD_PARTY_NOTICES.md` generated offline from the target's crates, and retains the three target artifacts for one day.
 
 The private `publish` job runs only from `main`. It checks out `main`, fetches the requested tag as Git data, and verifies the signed tag against the release key pinned on `main`. It never runs scripts from the tag or trusts a key that the tag supplies. It also requires the tag on GitHub to be the verified tag object, and checks that again immediately before it publishes.
 
@@ -65,19 +91,28 @@ Repair assets only on a confirmed draft, and always dispatch `release-binaries.y
 
 Releases published before the release state records existed have no records under `refs/foreman/release-state`. `publish-release.ts` does not support them: a retry and `reauthorize_only` both refuse them without changing anything. Verify such a release independently, using its signed tag, its `.sha256` files and the asset digests that GitHub reports.
 
-With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds. `ci.yml` sends it for its own releases, and `release-binaries.yml` sends it when you dispatch that workflow directly. The dispatch includes the candidate tag and request ID, and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites, then uploads its evidence. It cannot change a release: [a separate workflow in this repository](#promotion-to-latest) checks the evidence and promotes the candidate. A failed verification leaves the candidate as a prerelease.
+With the promotion gate enabled, `dispatch-verification` sends `verify-candidate` to `vulcancodehq/foreman-sandbox` after native publication succeeds. `release.yml` sends it for its own releases, and `release-binaries.yml` sends it when you dispatch that workflow directly. The dispatch includes the candidate tag and request ID, and enables promotion. The Release App must be installed on the sandbox repository with contents write access for the dispatch. The sandbox selects and runs the required Tier 3 suites, then uploads its evidence. It cannot change a release: [a separate workflow in this repository](#promotion-to-latest) checks the evidence and promotes the candidate. A failed verification leaves the candidate as a prerelease.
 
 To rotate the key, create a new date-suffixed `RELEASE_SIGNING_KEY_YYYY_MM` environment secret and a PR replacing the pinned `.github/release-signing.pub` value and workflow reference. Register the public key as an SSH signing key on the founder's account. Before you merge that PR, finish pending publications and promote or abandon held prereleases: `publish` accepts only tags signed with the key pinned on `main`. Do not move tags or edit package versions by hand.
 
-If the `release` job fails, re-run that job or run `gh workflow run ci.yml --ref main`. A skipped `release` job after private validation is [held](#releases-from-the-private-fallback), not failed. The script fetches tags, finishes pending publication before planning a new version, and skips stale source commits. It can recover a tag already pushed by the same checked source commit. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
+If the `release` job fails before it pushes the tag, re-run that job or [cut the release](#cutting-a-release) again. If it fails after the push, a re-run is refused, because the release commit is now the `main` tip. That commit has `[skip ci]`, so validate it first and, when that run passes, dispatch `release.yml` for it directly:
 
-A request ID expires 48 hours after it is issued. To renew it for a held prerelease, dispatch the release workflow with `reauthorize_only=true`:
+```sh
+gh workflow run ci.yml -R vulcancodehq/foreman --ref main
+gh workflow run release.yml -R vulcancodehq/foreman --ref main -f commit_sha=<release commit SHA>
+```
+
+If `MIRROR_CI_ENABLED` is `false`, `ci.yml` validates only in the private repository, so `release.yml` refuses the release commit by default. If the founder approves [releasing without the macOS suite](#releases-from-the-private-fallback), add `-f allow_fallback_release=true` to the `release.yml` dispatch.
+
+`pnpm release:cut` does not dispatch this recovery, because the release commit has no unreleased changes. The script fetches tags and finishes pending publication before planning a new version. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
+
+A request ID expires 48 hours after it is issued. To renew it for a held prerelease, dispatch `release-binaries.yml` with `reauthorize_only=true`:
 
 ```sh
 gh workflow run release-binaries.yml -R vulcancodehq/foreman --ref main -f tag=vX.Y.Z -f reauthorize_only=true
 ```
 
-The renewal needs no build and no build artifacts. It compares the signed tag, the release, all 11 assets and the baseline with the candidate record. Then it issues a new request ID and sends `verify-candidate` with that ID. Use it also when the CI re-run window has expired. It changes and sends nothing if the release is already promoted or the promotion gate is off.
+The renewal needs no build and no build artifacts. It compares the signed tag, the release, all 11 assets and the baseline with the candidate record. Then it issues a new request ID and sends `verify-candidate` with that ID. Use it also when the release run can no longer be re-run. It changes and sends nothing if the release is already promoted or the promotion gate is off.
 
 ## Promotion to latest
 
@@ -130,7 +165,7 @@ Publication keeps private JSON records under the Git ref `refs/foreman/release-s
 
 - `drafts/<tag>.json` is the draft intent. GitHub shows drafts only to callers with push access, so this record lets a read-only job find an overdue draft. A retry keeps `created_at`. Its status changes in this order:
   - `draft_pending`: the `release` job writes it before it creates the draft.
-  - `draft_ready`: the `release` job verified the three distribution assets. `publish` refuses a draft that never reached this status; re-run the `release` job.
+  - `draft_ready`: the `release` job verified the three distribution assets. `publish` refuses a draft that never reached this status; [recover the `release` job](#signing-and-publication).
   - `publish_pending`: `publish` verified the draft and is about to publish it. The record adds all 11 assets, the baseline, the build provenance and whether the promotion gate was off.
 - `candidates/<tag>.json` is the candidate publication record. The commit that adds it also deletes the draft intent. It holds the signed commit, tag and tree, the release ID, the ID, size and SHA-256 of all 11 assets, the build provenance, the publishing run, and a request ID that expires after 48 hours. Its status is `held_prerelease`, or `bypassed_latest` when the promotion gate is off. Promotion changes `held_prerelease` to `promoted`.
 - `promotions/<request_id>.json` is the promotion record. The commit that adds it also marks the candidate `promoted`. It holds the release ID, the manifest digest, the route, the sandbox run, the evidence artifact ID and digest, and the promoting run. A request ID that has this record cannot be used again.

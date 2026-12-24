@@ -309,7 +309,7 @@ jobs:
           fi
           node scripts/packaging/publish-release.ts --tag "$TAG" "${source[@]}"
 
-  # A called workflow sees its caller's github context, so workflow_ref excludes ci.yml, which dispatches itself.
+  # A called workflow sees its caller's github context, so workflow_ref excludes release.yml, which dispatches itself.
   dispatch-verification:
     needs: publish
     if: ${{ !cancelled() && github.workflow_ref == 'vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && needs.publish.result == 'success' && needs.publish.outputs.promotion_gate_bypassed != 'true' && needs.publish.outputs.already_promoted != 'true' && needs.publish.outputs.request_id != '' }}

@@ -132,104 +132,6 @@ function gatePasses(
   return status === 0;
 }
 
-interface Execution {
-  github: { event_name: string; ref: string; repository: string };
-  inputs: { local_fallback?: boolean; allow_fallback_release?: boolean };
-  needs: Record<string, { result: Result }>;
-  cancelled: boolean;
-}
-
-function execution(
-  event_name: "push" | "workflow_dispatch",
-  mirror: Result,
-  {
-    check = "success",
-    cancelled = false,
-    ref = "refs/heads/main",
-    repository = PRIVATE,
-    ...inputs
-  }: Execution["inputs"] & {
-    check?: Result;
-    cancelled?: boolean;
-    ref?: string;
-    repository?: string;
-  } = {},
-): Execution {
-  return {
-    github: { event_name, ref, repository },
-    inputs,
-    needs: { check: { result: check }, "mirror-ci": { result: mirror } },
-    cancelled,
-  };
-}
-
-const AUTHORIZED = { local_fallback: true, allow_fallback_release: true };
-
-const RELEASED = [
-  execution("push", "success"),
-  execution("workflow_dispatch", "success"),
-  execution("workflow_dispatch", "skipped", AUTHORIZED),
-  execution("workflow_dispatch", "skipped", { allow_fallback_release: true }),
-];
-
-const HELD = [
-  execution("push", "skipped"),
-  execution("push", "skipped", AUTHORIZED),
-  execution("workflow_dispatch", "skipped"),
-  execution("workflow_dispatch", "skipped", { local_fallback: true }),
-  execution("workflow_dispatch", "skipped", {
-    local_fallback: true,
-    allow_fallback_release: false,
-  }),
-  ...UNSUCCESSFUL.flatMap((check) => [
-    execution("push", "success", { check }),
-    execution("workflow_dispatch", "skipped", { ...AUTHORIZED, check }),
-  ]),
-  execution("push", "success", { cancelled: true }),
-  execution("push", "success", { ref: "refs/heads/feature" }),
-  execution("push", "success", { repository: PUBLIC }),
-];
-
-/**
- * Evaluates a job's `if` for each execution. In jq, `==`, `and` and `or` have the same meaning and
- * precedence as `==`, `&&` and `||` in an Actions expression.
- */
-function evaluateCondition(
-  condition: unknown,
-  executions: readonly Execution[],
-): unknown[] {
-  const expression = /^\$\{\{ (.*) \}\}$/.exec(String(condition))?.[1];
-  assert.ok(expression);
-  const program = expression
-    .replaceAll("!cancelled()", "(.cancelled | not)")
-    .replaceAll("&&", "and")
-    .replaceAll("||", "or")
-    .replaceAll("'", '"')
-    .replace(
-      /\b(?:github|inputs|needs)(?:\.[\w-]+)+/g,
-      (path) =>
-        `.${path
-          .split(".")
-          .map((key) => `["${key}"]`)
-          .join("")}`,
-    );
-  const { error, status, stdout, stderr }: SpawnSyncReturns<string> = spawnSync(
-    "jq",
-    ["-c", program],
-    {
-      encoding: "utf8",
-      input: executions.map((run) => JSON.stringify(run)).join("\n"),
-    },
-  );
-  assert.ifError(error);
-  assert.equal(status, 0, stderr);
-
-  return stdout
-    .trim()
-    .split("\n")
-    .map((line): unknown => JSON.parse(line));
-}
-
 /** Proves that `check` and `macos-e2e-summary` pass only for a complete validation path. */
 export function assertCompletePaths(yaml: string): void {
   assert.equal(ciJob(yaml, "check").if, "${{ always() }}");
@@ -246,16 +148,49 @@ export function assertCompletePaths(yaml: string): void {
         );
 }
 
-/** Proves that a release needs a public run, or a manual run that authorizes the fallback. */
-export function assertReleaseHold(yaml: string): void {
-  const { needs, if: condition } = ciJob(yaml, "release");
-  assert.deepEqual(needs, ["check", "mirror-ci"]);
-  for (const [released, executions] of [
-    [true, RELEASED],
-    [false, HELD],
-  ] as const)
-    assert.deepEqual(
-      evaluateCondition(condition, executions),
-      executions.map(() => released),
+const VALIDATION_JOBS = [
+  "mirror-ci",
+  "changes",
+  "repo-checks",
+  "workflow",
+  "rust",
+  "macos-e2e",
+  "macos-e2e-summary",
+  "rust-linux",
+  "formal",
+];
+
+export function assertValidationOnly(yaml: string): void {
+  const workflow = jsonRecord(parse(yaml));
+  const jobs = jsonRecord(workflow.jobs);
+  assert.deepEqual(Object.keys(jobs), [...VALIDATION_JOBS, "check"]);
+  const gated = list(ciJob(yaml, "check"), "needs");
+  assert.equal(gated.length, VALIDATION_JOBS.length);
+  assert.deepEqual(new Set(gated), new Set(VALIDATION_JOBS));
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  for (const [name, value] of Object.entries(jobs)) {
+    const { environment, uses, permissions = {} } = jsonRecord(value);
+    assert.deepEqual([environment, uses], [undefined, undefined], name);
+    assert.ok(
+      !Object.values(jsonRecord(permissions)).includes("write"),
+      `${name} can write`,
     );
+  }
+  assert.deepEqual(
+    [...yaml.matchAll(/secrets\.(\w+)/g)].map(([, name]) => name),
+    ["MIRROR_PUSH_TOKEN"],
+  );
+}
+
+export function assertRefusesUngatedJobs(yaml: string): void {
+  for (const job of VALIDATION_JOBS) {
+    const need = `      - ${job}\n`;
+    assert.equal(yaml.split(need).length, 2, job);
+    for (const replacement of ["", need + need, `${need}      - other\n`])
+      assert.throws(
+        () => assertValidationOnly(yaml.replace(need, replacement)),
+        assert.AssertionError,
+        job,
+      );
+  }
 }

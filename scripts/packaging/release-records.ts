@@ -18,7 +18,8 @@ import {
 
 const REPO_RE = /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/;
 export const TAG_RE = /^v\d+\.\d+\.\d+$/;
-const WORKFLOW_RE = /^\.github\/workflows\/(?:ci|release-binaries)\.yml$/;
+const WORKFLOW_RE =
+  /^\.github\/workflows\/(?:ci|release|release-binaries)\.yml$/;
 export const UUID_V4_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const ARTIFACT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;

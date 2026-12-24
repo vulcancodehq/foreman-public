@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full lowercase SHA of the main commit to release
+        type: string
+        required: true
+      local_fallback:
+        description: Build native binaries in the private repository
+        type: boolean
+        required: false
+        default: false
+      allow_fallback_release:
+        description: Allow releasing a commit that only private fallback CI validated, without public macOS Layer 3A
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    if: ${{ github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: foreman-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify the commit passed main CI
+        run: node scripts/dispatch-release.ts --verify-server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          GITHUB_SHA: ${{ github.sha }}
+          ALLOW_FALLBACK_RELEASE: ${{ inputs.allow_fallback_release }}
+      - name: Configure release signing
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_2026_09 }}
+        run: |
+          set -eu
+          test -n "$RELEASE_SIGNING_KEY"
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/foreman-release-key"
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/foreman-release-key" > "$RUNNER_TEMP/foreman-release.pub"
+          cmp "$RUNNER_TEMP/foreman-release.pub" .github/release-signing.pub
+          printf '%s %s\n' '4982414+rgommezz@users.noreply.github.com' "$(cat .github/release-signing.pub)" > "$RUNNER_TEMP/foreman-allowed-signers"
+          git config --local user.name rgommezz
+          git config --local user.email 4982414+rgommezz@users.noreply.github.com
+          git config --local gpg.format ssh
+          git config --local user.signingkey "$RUNNER_TEMP/foreman-release-key"
+          git config --local gpg.ssh.allowedSignersFile "$RUNNER_TEMP/foreman-allowed-signers"
+      - id: release
+        run: node scripts/release.ts
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+  release-binaries:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' }}
+    uses: ./.github/workflows/release-binaries.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      local_fallback: ${{ inputs.local_fallback == true }}
+    secrets:
+      MIRROR_PUSH_TOKEN: ${{ secrets.MIRROR_PUSH_TOKEN }}
+
+  dispatch-verification:
+    needs: [release, release-binaries]
+    if: ${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && needs.release.outputs.tag != '' && needs.release-binaries.outputs.promotion_gate_bypassed != 'true' && needs.release-binaries.outputs.already_promoted != 'true' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: sandbox-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman-sandbox
+          permission-contents: write
+      - name: Dispatch candidate verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          REQUEST_ID: ${{ needs.release-binaries.outputs.request_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          payload=(-f "client_payload[candidate_release]=$TAG" -F "client_payload[promote]=true")
+          if [[ -n "$REQUEST_ID" ]]; then
+            if [[ ! "$REQUEST_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+              echo "Invalid request ID: $REQUEST_ID" >&2
+              exit 1
+            fi
+            payload+=(-f "client_payload[request_id]=$REQUEST_ID")
+          fi
+          gh api repos/vulcancodehq/foreman-sandbox/dispatches \
+            -f event_type=verify-candidate \
+            "${payload[@]}"

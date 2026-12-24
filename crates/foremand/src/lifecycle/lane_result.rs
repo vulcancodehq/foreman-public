@@ -6,6 +6,7 @@ use foreman_store::{LaneRecord, PullRecord};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::telemetry::GenerationResult;
 use crate::harness::NOT_LOGGED_IN_CAUSE;
 use crate::workspace_access::LaneResultFile;
 
@@ -50,6 +51,8 @@ impl<'a> ExitLane<'a> {
 struct LaneReport {
     outcome: &'static str,
     pr: Option<u64>,
+    rounds: Option<u64>,
+    followups: Option<u64>,
     cause: Option<&'static str>,
     notes: Option<String>,
     questions: Option<Vec<LaneResultQuestion>>,
@@ -62,12 +65,13 @@ impl LaneReport {
         let outcome =
             closed_string(value.get("outcome").ok_or("outcome")?, OUTCOMES).ok_or("outcome")?;
         let pr = optional(&value, "pr", positive_number)?;
-        optional(&value, "rounds", Value::as_u64)?;
-        optional(&value, "followups", |v| {
-            v.as_array()?
+        let rounds = optional(&value, "rounds", stored_number)?;
+        let followups = optional(&value, "followups", |v| {
+            let numbers = v.as_array()?;
+            numbers
                 .iter()
                 .all(|n| positive_number(n).is_some())
-                .then_some(())
+                .then_some(numbers.len() as u64)
         })?;
         let notes = optional(&value, "notes", |v| {
             Some(v.as_str()?.trim().chars().take(2000).collect::<String>())
@@ -88,6 +92,8 @@ impl LaneReport {
         Ok(Self {
             outcome,
             pr,
+            rounds,
+            followups,
             cause,
             notes,
             questions,
@@ -140,8 +146,13 @@ fn closed_string(value: &Value, choices: &[&'static str]) -> Option<&'static str
     choices.iter().copied().find(|choice| *choice == text)
 }
 
+/// Accepts only what an SQLite integer can hold.
+fn stored_number(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&n| i64::try_from(n).is_ok())
+}
+
 fn positive_number(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|&n| n > 0)
+    stored_number(value).filter(|&n| n > 0)
 }
 
 fn bounded_text(value: &Value, max: usize) -> Option<String> {
@@ -241,6 +252,18 @@ impl ResolvedExit {
 
     pub(super) fn pr(&self) -> Option<u64> {
         self.pr
+    }
+
+    /// Describes the live generation of `lane`, which ended with `exit_cause`.
+    pub(super) fn telemetry(&self, lane: &ExitLane<'_>, exit_cause: &str) -> GenerationResult {
+        let report = self.report.as_ref();
+        GenerationResult {
+            outcome: self.outcome.parse().ok(),
+            exit_cause: exit_cause.to_owned(),
+            rounds_reported: report.and_then(|r| r.rounds),
+            followups_count: report.and_then(|r| r.followups),
+            found_pr: lane.pr.is_none() && self.pr.is_some(),
+        }
     }
 
     pub(super) fn exit_cause(&self, process_cause: String) -> String {
@@ -390,8 +413,17 @@ mod tests {
             r#"{"outcome":"ask_user","pr":0}"#,
             r#"{"outcome":"ask_user","rounds":-1}"#,
             r#"{"outcome":"ask_user","followups":[1,0]}"#,
+            r#"{"outcome":"ask_user","pr":9223372036854775808}"#,
+            r#"{"outcome":"ask_user","rounds":9223372036854775808}"#,
+            r#"{"outcome":"ask_user","followups":9223372036854775808}"#,
+            r#"{"outcome":"ask_user","followups":[9223372036854775808]}"#,
         ] {
             assert!(LaneReport::parse(text, &mut Vec::new()).is_err(), "{text}");
+        }
+        for rounds in [0, 3, i64::MAX as u64] {
+            let text = json!({"outcome": "ask_user", "rounds": rounds}).to_string();
+            let report = LaneReport::parse(&text, &mut Vec::new()).ok().unwrap();
+            assert_eq!(report.rounds, Some(rounds));
         }
         for file in [
             LaneResultFile::Present("{".to_owned()),

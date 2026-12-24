@@ -2,7 +2,7 @@ use foreman_protocol::{LaneState, NoticeKind};
 use foreman_store::lanes::{
     LaneBindingUpdate, LaneCapability, RoutePersistUpdate, SpawnedLaneActivation,
 };
-use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
+use foreman_store::test_support::{TempStore, make_pull, make_repo, new_generation, starting_lane};
 use foreman_store::{
     DepartingProcess, FieldUpdate, LaneRecord, LaneTransition, NewEvent, NoticeRecord,
     PortLeaseRecord, PrFilesUpdate, StoreError, StoredCommitCheck, StoredMainHealthCommit,
@@ -50,6 +50,7 @@ async fn committing_a_resumed_or_retired_lane_acknowledges_its_issue_notices()
             store
                 .activate_spawned_lane_with_event(
                     SpawnedLaneActivation {
+                        generation: new_generation(now * 1000),
                         pid: 12,
                         start_time_ns: Some(34),
                         capability: LaneCapability::of_token("cap", "token", now + 60),
@@ -138,6 +139,7 @@ async fn parking_rolls_back_process_lease_and_event_on_failure() {
             pid: 42,
             start_time_ns: 77,
             port_base: lease.port_base,
+            generation: Some(1),
         }),
     };
     for trigger in [
@@ -219,6 +221,7 @@ async fn spawned_lane_activation_commits_the_entire_generation_or_nothing() {
         leased_at: foreman_store::format_rfc3339_utc(before.started_at),
     };
     let activation = |lease| SpawnedLaneActivation {
+        generation: new_generation(before.started_at * 1000),
         lease,
         pid: 42,
         start_time_ns: Some(77),
@@ -290,7 +293,9 @@ async fn spawned_lane_activation_commits_the_entire_generation_or_nothing() {
         })
         .await
         .unwrap();
-    let (running, seq, _) = activate().await.unwrap();
+    let (activated, seq, _) = activate().await.unwrap();
+    let running = activated.lane;
+    assert_eq!(activated.generation, 1);
     assert_eq!(
         running,
         LaneRecord {
@@ -515,6 +520,7 @@ async fn a_token_digest_is_kept_only_while_its_lane_is_live_and_the_capability_u
         pid: 9,
         start_time_ns: 1,
         port_base: 51_000,
+        generation: None,
     };
     let ends = [
         End::Transition(LaneTransition::Exited {

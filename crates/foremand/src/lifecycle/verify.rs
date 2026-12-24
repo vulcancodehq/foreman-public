@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use foreman_git::RepoSlug;
+use foreman_protocol::observability::GenerationOutcome;
 use foreman_protocol::{LaneAccount, LaneExitOutcome, LaneState, WatchEvent};
 use foreman_runtime::{PortLease, ProcessIdentity, RuntimeError, StopAction};
 use foreman_store::{
@@ -21,6 +22,7 @@ use super::resume::parked_event;
 use super::supervisor::{
     GenerationAttachment, RevokeTiming, WatchTarget, format_exit_outcome, is_unspawned,
 };
+use super::telemetry::{BoundGeneration, EndedGenerations, GenerationResult, exit_during_restart};
 use super::{
     AutoParkedProcess, GenerationPhase, LaneLifecycle, VerifiedLane, VerifyResult,
     parse_attempt_uuid, parse_cap, persisted_identity,
@@ -221,6 +223,7 @@ impl LaneLifecycle {
     /// Restores process supervision and port ownership before admitting new lanes.
     pub async fn recover_persisted_lanes(self: &Arc<Self>) -> ForemandResult<usize> {
         let store = &self.core.store;
+        store.interrupt_open_captures().await?;
         let mut recovered = 0;
         for (attempt_id, process) in store.list_departing_lane_processes().await? {
             self.recover_departing_process(&attempt_id, process).await?;
@@ -256,9 +259,14 @@ impl LaneLifecycle {
             start_time_ns: process.start_time_ns,
         };
         let Some(exit_rx) = self.watch_persisted_process(&lane, identity).await? else {
+            let exits = process.generation.map(exit_during_restart);
             self.core
                 .store
-                .delete_matching_port_lease(attempt_id, process.port_base)
+                .release_departed_generations(
+                    attempt_id,
+                    vec![process.port_base],
+                    exits.into_iter().collect(),
+                )
                 .await?;
             return Ok(());
         };
@@ -287,6 +295,11 @@ impl LaneLifecycle {
             port_lease: Some(port_lease),
             tmpdir: None,
             exit_rx,
+            bound: process.generation.map(|generation| BoundGeneration {
+                generation,
+                started: None,
+                first_observed_pr_ms: None,
+            }),
             output_pump: None,
         })
         .await;
@@ -315,6 +328,7 @@ impl LaneLifecycle {
             return Ok(false);
         };
         let port_lease = self.recover_port_lease(&lane).await?;
+        let bound = self.recorded_generation(&lane).await;
         let target = WatchTarget {
             phase: if lane.state == LaneState::Running {
                 GenerationPhase::Live
@@ -336,6 +350,7 @@ impl LaneLifecycle {
             port_lease,
             tmpdir: None,
             exit_rx,
+            bound,
             output_pump: None,
         })
         .await;
@@ -430,10 +445,12 @@ impl LaneLifecycle {
             lane.account,
         )
         .await;
-        if let Err(err) = self
-            .settle_interrupted_lane(&lane, now, None, Vec::new())
-            .await
-        {
+        let bound = self.recorded_generation(&lane).await;
+        let ended = EndedGenerations {
+            live: bound.map(|bound| exit_during_restart(bound.generation)),
+            ..EndedGenerations::default()
+        };
+        if let Err(err) = self.settle_interrupted_lane(&lane, now, None, ended).await {
             warn!(attempt_id = %lane.attempt_id, error = %err, "failed to settle lane during recovery");
         }
     }
@@ -443,7 +460,7 @@ impl LaneLifecycle {
         lane: &LaneRecord,
         now: i64,
         outcome: Option<LaneExitOutcome>,
-        leases: Vec<PortLease>,
+        ended: EndedGenerations,
     ) -> ForemandResult<LaneState> {
         let attempt_uuid = parse_attempt_uuid(&lane.attempt_id)?;
         if lane.state == LaneState::Resuming
@@ -451,12 +468,18 @@ impl LaneLifecycle {
         {
             let event = parked_event(lane, attempt_uuid, pr_number, now);
             let recorded_port = lane.port_base.filter(|_| lane.pid.is_some());
+            let (exits, leases) = ended.settled(None);
             let released_ports = leases.iter().map(PortLease::base_port).chain(recorded_port);
             let transition = self
                 .park_transition(&lane.attempt_id, Some(pr_number), now, released_ports)
                 .await;
             let updated = self
-                .commit_lane_transition(&lane.attempt_id, transition, Some(event), leases)
+                .commit_lane_transition(
+                    &lane.attempt_id,
+                    transition.ending(exits),
+                    Some(event),
+                    leases,
+                )
                 .await?;
             return Ok(updated.state);
         }
@@ -472,6 +495,7 @@ impl LaneLifecycle {
         let resolved = self
             .resolve_exit(&subject, exit, &cause, LaneResultFile::Absent)
             .await;
+        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
         let tr = if is_unspawned(lane) {
             LaneTransition::RetiredWithoutProcess {
                 ended_at: now,
@@ -486,7 +510,7 @@ impl LaneLifecycle {
         };
         let event = resolved.event(&subject, exit, now);
         let updated = self
-            .commit_lane_transition(&lane.attempt_id, tr, Some(event), leases)
+            .commit_lane_transition(&lane.attempt_id, tr.ending(exits), Some(event), leases)
             .await?;
         Ok(updated.state)
     }
@@ -643,20 +667,31 @@ impl LaneLifecycle {
             .await?;
         result.capability_revoked = stopped.capability_revoked;
         if let Some(transition) = transition {
+            let outcome = match pull {
+                Some(TerminalPull::Merged { .. }) => GenerationOutcome::Completed,
+                _ => GenerationOutcome::Stopped,
+            };
+            let (exits, leases) = stopped.ended.settled(Some(GenerationResult {
+                outcome: Some(outcome),
+                exit_cause: "stopped".to_owned(),
+                rounds_reported: None,
+                followups_count: None,
+                found_pr: lane.pr_number.is_none() && pull.is_some(),
+            }));
             let event = pull
                 .zip(emitted)
                 .and_then(|(pr, seen)| seen.insert(pr.number()).then_some(pr))
                 .map(|pr| pr.event(&lane, now));
             result.new_state = self
-                .commit_lane_transition(&lane.attempt_id, transition, event, stopped.leases)
+                .commit_lane_transition(&lane.attempt_id, transition.ending(exits), event, leases)
                 .await?
                 .state;
         } else {
+            self.release_ended(&lane.attempt_id, stopped.ended).await;
             self.core
                 .store
                 .delete_port_lease_by_attempt(&lane.attempt_id)
                 .await?;
-            drop(stopped.leases);
         }
         result.workspace_reclaimed = match lane.workspace_path.as_deref() {
             Some(path) => {

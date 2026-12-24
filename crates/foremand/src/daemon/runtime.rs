@@ -24,11 +24,20 @@ const MAINTENANCE_TICK: Duration = Duration::from_secs(300);
 
 pub(super) fn spawn_maintenance_loop(
     core: Arc<DaemonCore>,
+    lifecycle: Option<Arc<LaneLifecycle>>,
     stop: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticks = PeriodicTicks::new(MAINTENANCE_TICK, stop);
-        while ticks.next().await {
+        loop {
+            if let Some(lifecycle) = &lifecycle
+                && let Some(result) = ticks.run(lifecycle.prune_lane_observability()).await
+            {
+                report_maintenance_result("prune_lane_observability", result);
+            }
+            if !ticks.next().await {
+                return;
+            }
             maintain_store(&core).await;
         }
     })

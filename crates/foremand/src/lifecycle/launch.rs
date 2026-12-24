@@ -9,24 +9,26 @@ use std::time::{Duration, Instant};
 
 use foreman_contract::goal::GoalInput;
 use foreman_git::{ProvisionOptions, RepoSlug, provision_workspace, validate_commit_sha};
+use foreman_protocol::observability::{GenerationRoute, StartFailureStage};
+use foreman_protocol::redact::SecretScrubber;
 use foreman_protocol::{
-    CapabilityAudience, FOREMAN_DAEMON_UID_ENV, HarnessKind, LaneAccount, LaneResumeReason,
-    LaneState, NoticeKind, WatchEvent,
+    CapabilityAudience, FOREMAN_DAEMON_UID_ENV, LaneAccount, LaneResumeReason, LaneState,
+    NoticeKind, WatchEvent,
 };
 use foreman_runtime::{
-    OutputLimits, PrivilegeStrategy, RuntimeError, SandboxPolicy, SessionDescriptor,
-    SessionProcess, SessionRequest, SessionRole, SpawnSpec, SpawnedLane, StopAction,
+    OutputChunk, OutputLimits, OutputTailBuffer, PrivilegeStrategy, RuntimeError, SandboxPolicy,
+    SessionDescriptor, SessionProcess, SessionRequest, SpawnSpec, SpawnedLane, StopAction,
 };
 use foreman_store::lanes::{
     LaneCapability, LaneReservation, RoutePersistUpdate, SpawnedLaneActivation,
 };
 use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
-    EventPruneStats, LaneRecord, LaneTransition, NewEvent, NoticeRecord, PortLeaseRecord,
-    RepoRecord, StoreResult, format_rfc3339_utc,
+    ActivatedLane, EventPruneStats, LaneRecord, LaneTransition, NewEvent, NewLaneGeneration,
+    NoticeRecord, PortLeaseRecord, RepoRecord, StoreResult, format_rfc3339_utc,
 };
 use secrecy::ExposeSecret;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::warn;
 use uuid::Uuid;
@@ -38,10 +40,12 @@ use crate::error::{ForemandError, ForemandResult};
 #[cfg(target_os = "macos")]
 use crate::harness::append_harness_sandbox_write_paths;
 use crate::harness::{
-    FOREMAN_RESULT_FILENAME, HOMEBREW_RUSTUP_BIN, LaneRoleChoices, NativeHarnessInvocation,
-    NativeLaneEnvPaths, PAIR_LAUNCHER_FILENAME, apply_lane_toolchain_env, build_native_lane_env,
-    model_credentials, prepend_lane_bin, resolve_lane_cache_directory, resolve_lane_home,
+    FOREMAN_RESULT_FILENAME, HOMEBREW_RUSTUP_BIN, LaneRole, LaneRoleChoices, LaneRouteTarget,
+    NativeHarnessInvocation, NativeLaneEnvPaths, PAIR_LAUNCHER_FILENAME, apply_lane_toolchain_env,
+    build_native_lane_env, model_credentials, prepend_lane_bin, resolve_lane_cache_directory,
+    resolve_lane_home,
 };
+use crate::scheduler::ResolvedRoute;
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
     LaneFiles, LaneFilesRequest, LauncherRequest, PrepareFailure, PrepareStage,
@@ -54,7 +58,9 @@ use super::admission::{
     validate_launch_issues,
 };
 use super::mirror_auth::{AuthoritativeRepoPair, GitCowContext, LoadedRepoPair};
+use super::output_log::CaptureStart;
 use super::supervisor::{GenerationAttachment, LoginCheck, OutputPumpConfig, WatchTarget};
+use super::telemetry::BoundGeneration;
 use super::{
     GenerationPhase, LaneLifecycle, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchRequest,
     conflict, is_terminal_state, ws_err,
@@ -62,12 +68,30 @@ use super::{
 
 pub(super) type SpawnedMeta = (LaneRecord, u32, u16, Uuid);
 
+type LaneOutput = (
+    mpsc::Receiver<OutputChunk>,
+    OutputTailBuffer,
+    watch::Receiver<bool>,
+);
+
 pub(super) enum SpawnFailure {
     NotSpawned(ForemandError),
     Spawned(ForemandError),
 }
 
 impl SpawnFailure {
+    /// Names the closed stage for a failure that the lane's cause reports under `tag`.
+    pub(super) fn stage(&self, tag: &str) -> StartFailureStage {
+        match (tag, self) {
+            ("capability_mint_failed", _) => StartFailureStage::CapabilityMint,
+            ("workspace_provision_failed" | "workspace_prepare_failed", _) => {
+                StartFailureStage::WorkspacePrepare
+            }
+            (_, Self::NotSpawned(_)) => StartFailureStage::Spawn,
+            (_, Self::Spawned(_)) => StartFailureStage::Activation,
+        }
+    }
+
     pub(super) fn cause(&self, stage: &str) -> String {
         let (Self::NotSpawned(err) | Self::Spawned(err)) = self;
         format!("{stage}: {err}")
@@ -149,13 +173,15 @@ pub(super) struct LaneSpawnRequest<'a> {
     pub(super) minted: &'a MintedLaneCapability,
     pub(super) env: BTreeMap<String, String>,
     pub(super) activation: LaneActivation,
+    /// Time spent on preparing the start.
+    pub(super) provision: Duration,
 }
 
 struct SpawnPreparation<'a> {
     spec: SpawnSpec,
     tmpdir: Option<PathBuf>,
-    harness: Option<HarnessKind>,
-    model: Option<String>,
+    role: LaneRole,
+    facts: NewLaneGeneration,
     minted: &'a MintedLaneCapability,
     activation: LaneActivation,
 }
@@ -220,6 +246,7 @@ struct PreparedLane {
     minted: MintedLaneCapability,
     workspace: PathBuf,
     files: Option<LaneFiles>,
+    provision: Duration,
 }
 
 struct PrepareTicket {
@@ -562,6 +589,7 @@ impl LaneLifecycle {
                 skill: ctx.lane_role(issue).skill(foreman_cfg).to_owned(),
                 role_selection: None,
                 spawn: PlannedIssueLaunch {
+                    role: ctx.lane_role(issue),
                     resolved_route: resolved_route.clone(),
                     privilege: privilege.clone(),
                     execution: PreparedLaneExecution::ExplicitCommand {
@@ -641,6 +669,7 @@ impl LaneLifecycle {
                     issue,
                     route: spawn.resolved_route.route.clone(),
                     account,
+                    role: Some(spawn.role.generation_role()),
                     skill: Some(skill),
                     role_selection,
                     workspace_path: Some(workspace.to_string_lossy().into_owned()),
@@ -860,7 +889,8 @@ impl LaneLifecycle {
         let _guard = lock.lock().await;
         let spawning = Instant::now();
         let started = match prepared {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
+                prepared.provision = prep;
                 self.spawn_reserved_lane(batch, &record, planned, prepared)
                     .await
             }
@@ -919,6 +949,7 @@ impl LaneLifecycle {
             minted,
             workspace,
             files,
+            provision: Duration::ZERO,
         })
     }
 
@@ -982,6 +1013,7 @@ impl LaneLifecycle {
             minted,
             workspace,
             files,
+            provision,
         } = prepared;
         let lane = match self.require_starting_lane(&record.attempt_id).await {
             Ok(lane) => lane,
@@ -1004,6 +1036,7 @@ impl LaneLifecycle {
                 activation: LaneActivation::Launch {
                     started_at: batch.started_at,
                 },
+                provision,
             })
             .await
             .map_err(LaunchFailure::Spawn)?;
@@ -1030,7 +1063,7 @@ impl LaneLifecycle {
     ) -> String {
         let cause = failure.cause(tag);
         let rollback_error = self
-            .rollback_written_start(lane, rollback, &cause, failure)
+            .rollback_written_start(lane, rollback, (tag, &cause), failure)
             .await
             .err()
             .map(|err| err.to_string());
@@ -1042,7 +1075,7 @@ impl LaneLifecycle {
         &self,
         lane: &LaneRecord,
         rollback: StartRollback,
-        cause: &str,
+        (tag, cause): (&str, &str),
         failure: &SpawnFailure,
     ) -> ForemandResult<()> {
         if self.live_phase(&lane.attempt_id).await.is_some() {
@@ -1070,7 +1103,8 @@ impl LaneLifecycle {
                 .await;
         }
         if let Some(row) = starting {
-            self.record_launch_rollback(&row, cause, failure).await?;
+            self.record_launch_rollback(&row, (tag, cause), failure)
+                .await?;
         }
         Ok(())
     }
@@ -1078,11 +1112,14 @@ impl LaneLifecycle {
     async fn record_launch_rollback(
         &self,
         lane: &LaneRecord,
-        cause: &str,
+        (tag, cause): (&str, &str),
         failure: &SpawnFailure,
     ) -> ForemandResult<()> {
         let now = self.core.clock.now_unix();
-        let transition = rollback_transition(lane, failure, cause.to_owned(), now);
+        let transition = Self::after_failed_start(
+            rollback_transition(lane, failure, cause.to_owned(), now),
+            failure.stage(tag),
+        );
         let notice = NoticeRecord {
             notice_id: format!("notice-launch-{}", lane.attempt_id),
             repo: lane.repo.clone(),
@@ -1123,7 +1160,11 @@ impl LaneLifecycle {
             minted,
             env,
             activation,
+            provision,
         } = request;
+        let role = planned.role;
+        let mut facts = generation_facts(&planned);
+        facts.provision_ms = whole_ms(provision);
         let files = match files {
             Some(files) => files,
             None => self
@@ -1149,19 +1190,15 @@ impl LaneLifecycle {
         let route = &planned.resolved_route.route;
         let configured = self.configure_spawn_spec(&mut spec, planned.execution, route, &files);
         let tmpdir = files.tmpdir;
-        let (harness, model) = match configured {
-            Ok(Some((harness, model))) => (Some(harness), model),
-            Ok(None) => (None, None),
-            Err(err) => {
-                self.reclaim_tmpdir(tmpdir, lane.account).await;
-                return Err(SpawnFailure::NotSpawned(err));
-            }
-        };
+        if let Err(err) = configured {
+            self.reclaim_tmpdir(tmpdir, lane.account).await;
+            return Err(SpawnFailure::NotSpawned(err));
+        }
         self.spawn_persist_and_attach(SpawnPreparation {
             spec,
             tmpdir,
-            harness,
-            model,
+            role,
+            facts,
             minted,
             activation,
         })
@@ -1174,7 +1211,7 @@ impl LaneLifecycle {
         execution: PreparedLaneExecution,
         route: &str,
         files: &LaneFiles,
-    ) -> ForemandResult<Option<(HarnessKind, Option<String>)>> {
+    ) -> ForemandResult<()> {
         let caches =
             resolve_lane_cache_directory(&self.core.config, spec.account, &spec.privilege)?;
         let cache_dir = caches.as_deref();
@@ -1182,7 +1219,7 @@ impl LaneLifecycle {
             spec.sandbox = self.build_lane_sandbox(&spec.workspace_path, dir, cache_dir)?;
         }
         let restricted = !matches!(spec.privilege, PrivilegeStrategy::CurrentUser);
-        let harness = match execution {
+        match execution {
             PreparedLaneExecution::ExplicitCommand { program, args } => {
                 if restricted {
                     let home = resolve_lane_home(&spec.privilege)?;
@@ -1199,22 +1236,18 @@ impl LaneLifecycle {
                 } else {
                     (program, args)
                 };
-                None
             }
             PreparedLaneExecution::NativeHarness(inv) => {
-                let harness = inv.harness;
-                let model = Some(inv.target.model().to_owned());
                 Self::configure_harness_spawn(spec, *inv, route, (files, cache_dir))?;
-                Some((harness, model))
             }
-        };
+        }
         let brew_bin = Path::new(HOMEBREW_RUSTUP_BIN);
         apply_lane_toolchain_env(
             &mut spec.env_allowlist,
             cache_dir,
             (restricted && brew_bin.is_dir()).then_some(brew_bin),
         );
-        Ok(harness)
+        Ok(())
     }
 
     fn configure_harness_spawn(
@@ -1276,7 +1309,7 @@ impl LaneLifecycle {
         settled: Option<OwedFollowUp>,
         event: NewEvent,
         now: i64,
-    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+    ) -> StoreResult<(ActivatedLane, i64, EventPruneStats)> {
         let store = &self.core.store;
         match settled {
             Some(settled) => {
@@ -1299,8 +1332,8 @@ impl LaneLifecycle {
         let SpawnPreparation {
             spec,
             tmpdir,
-            harness,
-            model,
+            role,
+            mut facts,
             minted,
             activation,
         } = prepared;
@@ -1314,16 +1347,16 @@ impl LaneLifecycle {
             cap_exp_unix: Some(minted.claims.exp_unix),
         };
         let key = target.attempt_id.to_string();
-        let cap_id = minted.cap_id.to_string();
         let descriptor = SessionDescriptor {
-            role: SessionRole::Implementer,
+            role: role.session_role(),
             repo: target.repo.clone(),
             target_id: key.clone(),
-            harness,
-            model,
+            harness: facts.harness,
+            model: facts.model.clone(),
             session_id: Uuid::new_v4().to_string(),
             attachable: false,
         };
+        let spawning = Instant::now();
         let spawned = match self.spawn_marked(spec, descriptor, minted).await {
             Ok(spawned) => spawned,
             Err(failure) => {
@@ -1331,45 +1364,84 @@ impl LaneLifecycle {
                 return Err(failure);
             }
         };
+        let started = tokio::time::Instant::now();
+        facts.spawn_ms = whole_ms(spawning.elapsed());
+        facts.started_at_ms = self.now_ms();
         let now = self.core.clock.now_unix();
         let (event, route_update, attempt_spent, settled) = activation.event(&target, now);
         let pid = spawned.identity.pid;
         let port_base = spawned.port_lease.base_port();
-        let activation = activation_record(&spawned, key, minted, route_update, now);
-        let record = match self
+        let activation = activation_record(&spawned, (key, now), minted, route_update, &facts);
+        let activated = match self
             .core
             .commit_event(event, |row, now| {
                 self.commit_activation(activation, settled, row, now)
             })
             .await
         {
-            Ok((record, _)) => record,
+            Ok((activated, _)) => activated,
             Err(err) => {
                 self.settle_failed_activation(target, spawned, tmpdir).await;
                 return Err(SpawnFailure::Spawned(err));
             }
         };
+        let output = (
+            spawned.output_rx,
+            spawned.output_tail,
+            spawned.output_drained,
+        );
+        let output_pump =
+            self.output_pump(&target, &activated, (facts, minted, attempt_spent), output);
         self.attach_generation(GenerationAttachment {
             target,
             identity: spawned.identity,
             port_lease: Some(spawned.port_lease),
             tmpdir,
             exit_rx: spawned.exit_rx,
-            output_pump: Some(OutputPumpConfig {
-                output_rx: spawned.output_rx,
-                login_check: harness.map(|harness| LoginCheck {
-                    harness,
-                    tail: spawned.output_tail,
-                    drained: spawned.output_drained,
-                    attempt_spent,
-                }),
-                active_harness: harness,
-                expected_route: record.route.clone(),
-                expected_capability_id: cap_id,
+            bound: Some(BoundGeneration {
+                generation: activated.generation,
+                started: Some(started),
+                first_observed_pr_ms: None,
             }),
+            output_pump: Some(output_pump),
         })
         .await;
-        Ok((record, pid, port_base, minted.cap_id))
+        Ok((activated.lane, pid, port_base, minted.cap_id))
+    }
+
+    /// Starts the generation's log and prepares the pump that feeds it.
+    fn output_pump(
+        &self,
+        target: &WatchTarget,
+        activated: &ActivatedLane,
+        (facts, minted, attempt_spent): (NewLaneGeneration, &MintedLaneCapability, bool),
+        (output_rx, tail, drained): LaneOutput,
+    ) -> OutputPumpConfig {
+        let harness = facts.harness;
+        let started_at_ms = facts.started_at_ms;
+        let start = CaptureStart {
+            attempt_id: target.attempt_id,
+            repo: target.repo.clone(),
+            issue: target.issue,
+            generation: activated.generation,
+            facts,
+            pruned_through: activated.pruned_through,
+            secrets: Arc::new(SecretScrubber::new([minted.token.expose_secret()])),
+        };
+        OutputPumpConfig {
+            output_rx,
+            tail: tail.clone(),
+            capture: self.lane_logs.start(start, started_at_ms),
+            login_check: harness.map(|harness| LoginCheck {
+                harness,
+                tail,
+                drained,
+                attempt_spent,
+            }),
+            active_harness: harness,
+            expected_route: activated.lane.route.clone(),
+            expected_capability_id: minted.cap_id.to_string(),
+        }
     }
 
     async fn spawn_marked(
@@ -1439,6 +1511,7 @@ impl LaneLifecycle {
             port_lease: Some(spawned.port_lease),
             tmpdir,
             exit_rx: spawned.exit_rx,
+            bound: None,
             output_pump: None,
         })
         .await;
@@ -1744,14 +1817,47 @@ fn stored_capability(minted: &MintedLaneCapability) -> LaneCapability {
     )
 }
 
+fn whole_ms(elapsed: Duration) -> Option<u64> {
+    u64::try_from(elapsed.as_millis()).ok()
+}
+
+/// What the planned process executes. The caller adds its times.
+fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
+    let ResolvedRoute {
+        account,
+        failed_over,
+        ..
+    } = planned.resolved_route;
+    let target = match &planned.execution {
+        PreparedLaneExecution::NativeHarness(inv) => Some(&inv.target),
+        PreparedLaneExecution::ExplicitCommand { .. } => None,
+    };
+    NewLaneGeneration {
+        role: target.map(|_| planned.role.generation_role()),
+        route: match account {
+            _ if failed_over => GenerationRoute::Fallback,
+            LaneAccount::Primary => GenerationRoute::Primary,
+            LaneAccount::Routed => GenerationRoute::Routed,
+        },
+        account,
+        harness: target.map(LaneRouteTarget::harness),
+        model: target.map(|target| target.model().to_owned()),
+        effort: target.and_then(|target| target.effort().map(str::to_owned)),
+        started_at_ms: 0,
+        provision_ms: None,
+        spawn_ms: None,
+    }
+}
+
 fn activation_record(
     spawned: &SpawnedLane,
-    attempt_id: String,
+    (attempt_id, now): (String, i64),
     minted: &MintedLaneCapability,
     route_update: Option<RoutePersistUpdate>,
-    now: i64,
+    facts: &NewLaneGeneration,
 ) -> SpawnedLaneActivation {
     SpawnedLaneActivation {
+        generation: facts.clone(),
         pid: spawned.identity.pid,
         start_time_ns: i64::try_from(spawned.identity.start_time_ns).ok(),
         capability: stored_capability(minted),

@@ -49,6 +49,11 @@ fn read_regular_utf8_nofollow(
     decode_utf8_no_nul(bytes, path, label)
 }
 
+/// Names the GitHub repository that the current checkout's `origin` points at.
+pub(crate) fn checkout_repo() -> Result<Option<String>, CliError> {
+    context::detect_git_repo_info(&resolve_cwd(None)?).map(|info| info.repo)
+}
+
 pub(crate) fn resolve_cwd(cwd: Option<&Path>) -> Result<PathBuf, CliError> {
     let dir = match cwd {
         Some(p) => p.to_path_buf(),

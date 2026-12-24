@@ -3,12 +3,13 @@
 use std::ops::Deref;
 use std::path::Path;
 
-use foreman_protocol::{IssueRelationKind, LaneAccount, LaneState, MergeableLocal};
+use foreman_protocol::observability::{GenerationRole, GenerationRoute};
+use foreman_protocol::{HarnessKind, IssueRelationKind, LaneAccount, LaneState, MergeableLocal};
 use tempfile::TempDir;
 
 use crate::{
-    IssueRecord, IssueRelation, LaneRecord, PrCheckClaimRequest, PullRecord, RepoRecord,
-    SchemaProfile, Store, StoreConfig, StoreResult,
+    IssueRecord, IssueRelation, LaneRecord, NewLaneGeneration, PrCheckClaimRequest, PullRecord,
+    RepoRecord, SchemaProfile, Store, StoreConfig, StoreResult,
 };
 
 /// Owns a SQLite store and its temporary directory.
@@ -151,6 +152,21 @@ pub fn starting_lane(attempt_id: &str, repo: &str, issue: u64, attempt_num: u32)
         ended_at: None,
         retirement: None,
         spawn_attempted: false,
+    }
+}
+
+/// Standard [`NewLaneGeneration`] of a primary Claude implementer.
+pub fn new_generation(started_at_ms: i64) -> NewLaneGeneration {
+    NewLaneGeneration {
+        role: Some(GenerationRole::Implementer),
+        route: GenerationRoute::Primary,
+        account: LaneAccount::Primary,
+        harness: Some(HarnessKind::Claude),
+        model: Some("opus".to_owned()),
+        effort: Some("high".to_owned()),
+        started_at_ms,
+        provision_ms: Some(118),
+        spawn_ms: Some(16),
     }
 }
 

@@ -62,20 +62,24 @@ impl ThreadIdStreamScanner {
 
     /// Feeds one output chunk and returns `Some(thread_id)` on the chunk that first captures it.
     ///
-    /// When `truncated` is `true` (previous stdout chunks were dropped under backpressure), any
-    /// partial buffered line is discarded and scanning resynchronizes at the next `\n`.
+    /// `truncated` means that chunks were dropped before this one, on either stream. Even when it
+    /// arrives with a stderr chunk, any partial buffered line is discarded and scanning
+    /// resynchronizes at the next stdout `\n`.
     pub fn push_chunk(
         &mut self,
         stream: OutputStream,
         bytes: &[u8],
         truncated: bool,
     ) -> Option<&str> {
-        if self.captured.is_some() || stream != OutputStream::Stdout {
+        if self.captured.is_some() {
             return None;
         }
         if truncated {
             self.buf.clear();
             self.discard_until_newline = true;
+        }
+        if stream != OutputStream::Stdout {
+            return None;
         }
         for line in bytes.split_inclusive(|&byte| byte == b'\n') {
             let terminated = line.strip_suffix(b"\n");

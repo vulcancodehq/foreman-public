@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foreman_contract::schema::{validate_command_error, validate_command_result};
+use foreman_protocol::observability::LANE_LOG_DIR;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
 use foreman_test_support::{ChildGuard, FifoRendezvous, MockUnixRpcServer};
 use foremand::test_support::InProcessForemand;
@@ -534,6 +535,89 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
     validate_command_result("plan", &invalid_plan).unwrap();
 
     daemon.shutdown();
+}
+
+#[test]
+fn logs_show_what_foremand_recorded_and_follow_a_lane_to_its_end() {
+    let daemon = InProcessForemand::start();
+    let sock = daemon.socket_path.clone();
+    let base_sha = "a".repeat(40);
+    let cfg_dir = TempDir::new().unwrap();
+    let config = cfg_dir.path().join("foreman.yml");
+    fs::write(
+        &config,
+        "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\n",
+    )
+    .unwrap();
+    let register = [
+        "register",
+        "acme/app",
+        "--default-sha",
+        &base_sha,
+        "--config",
+        config.to_str().unwrap(),
+        "--json",
+    ];
+    assert_eq!(run_cli_json(&sock, &register).0, EXIT_OK);
+    daemon.seed_ready_issue("acme/app", 11);
+    let mut gate = FifoRendezvous::open(cfg_dir.path().join("gate.fifo")).unwrap();
+    let script = format!(
+        "echo cap=$FOREMAN_LANE_CAP; read _ < '{}'; echo done",
+        gate.path().display()
+    );
+    let launch = [
+        "launch",
+        "acme/app",
+        "11",
+        "--command",
+        "/bin/sh",
+        "--arg",
+        "-c",
+        "--arg",
+        &script,
+        "--json",
+    ];
+    let (code, launched) = run_cli_json(&sock, &launch);
+    assert_eq!(code, EXIT_OK, "{launched}");
+    let id = launched["launched"][0]["attempt_id"].as_str().unwrap();
+
+    let logs_dir = &daemon.daemon().core().config.lane_logs_dir;
+    let home = logs_dir
+        .to_str()
+        .and_then(|dir| dir.strip_suffix(LANE_LOG_DIR))
+        .map(|home| Path::new(home).canonicalize().unwrap())
+        .unwrap();
+    let logs = |args: &[&str]| {
+        let mut command = foreman_cmd();
+        command
+            .env("HOME", &home)
+            .current_dir(&home)
+            .arg("--socket")
+            .arg(&sock)
+            .args(["logs", "lane"])
+            .args(args);
+        command
+    };
+    let mut follow = ChildGuard::new(
+        logs(&["issue:11", "--follow"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(follow.as_mut().unwrap().stdout.take().unwrap()).lines();
+    let shown = lines.find(|line| line.as_ref().unwrap().contains(" stdout "));
+    assert!(shown.unwrap().unwrap().ends_with("stdout cap=[REDACTED]"));
+    gate.signal().unwrap();
+    let rest: Vec<_> = lines.map(Result::unwrap).collect();
+    assert!(rest[0].ends_with("stdout done"), "{rest:?}");
+    assert!(rest[1].contains("meta generation_end"), "{rest:?}");
+    assert_eq!(follow.wait().unwrap().code(), Some(EXIT_OK));
+
+    let output = logs(&[id, "--json"]).output().unwrap();
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["attempt_id"], id);
+    assert_eq!(document["generation"], 1);
+    assert_eq!(document["records"].as_array().unwrap().len(), 4);
 }
 
 #[test]

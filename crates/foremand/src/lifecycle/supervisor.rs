@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use foreman_protocol::{
-    HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind, WatchEvent,
-};
+use foreman_protocol::{HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind};
 use foreman_runtime::{
     OutputChunk, OutputStream, OutputTailBuffer, PortLease, ProcessIdentity, RuntimeError,
     StopAction,
@@ -36,6 +34,8 @@ use crate::workspace_access::{
 
 use super::lane_result::{ExitLane, ResolvedExit};
 use super::linked_pulls::linked_pull;
+use super::output_log::{CaptureEnd, EndReason, GenerationCapture};
+use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment};
 use super::{
     AutoParkedProcess, GenerationHandle, GenerationPhase, LaneLifecycle, LaneSelector,
     RetireLaneOutcome, StopResult, is_terminal_state, parse_attempt_uuid, parse_cap,
@@ -123,14 +123,14 @@ struct StopProgress {
     stopped_live: Option<LaneExitOutcome>,
     survivors_remain: bool,
     first_err: Option<ForemandError>,
-    leases: Vec<PortLease>,
+    ended: EndedGenerations,
 }
 
 pub(super) struct StoppedGenerations {
     exit: Option<LaneExitOutcome>,
     survivors_remain: bool,
     pub(super) capability_revoked: bool,
-    pub(super) leases: Vec<PortLease>,
+    pub(super) ended: EndedGenerations,
 }
 
 pub(super) struct WatchTarget {
@@ -149,13 +149,14 @@ pub(super) struct GenerationAttachment {
     pub(super) port_lease: Option<PortLease>,
     pub(super) tmpdir: Option<PathBuf>,
     pub(super) exit_rx: oneshot::Receiver<LaneExitOutcome>,
+    pub(super) bound: Option<BoundGeneration>,
     pub(super) output_pump: Option<OutputPumpConfig>,
 }
 
 struct ExitedGeneration {
     lane: Option<LaneRecord>,
     departing: bool,
-    lease: Option<PortLease>,
+    ended: EndedGenerations,
     result: LaneResultFile,
 }
 
@@ -165,8 +166,18 @@ struct ExitWatcher {
     attempt_key: String,
     generation: u64,
     exit_rx: oneshot::Receiver<LaneExitOutcome>,
-    output_tasks: JoinSet<()>,
+    output: Option<WatchedOutput>,
     login_check: Option<LoginCheck>,
+}
+
+/// The running output pump of a generation, and the log it feeds.
+struct WatchedOutput {
+    pump: JoinSet<()>,
+    /// Resolves once the thread ID scan needs no more output.
+    scanned: oneshot::Receiver<()>,
+    capture: Arc<GenerationCapture>,
+    tail: OutputTailBuffer,
+    generation: u32,
 }
 
 impl ExitWatcher {
@@ -176,13 +187,17 @@ impl ExitWatcher {
             Some(check) => check.login_failure(deadline).await,
             None => None,
         };
-        let _ = timeout_at(deadline, self.output_tasks.join_next()).await;
+        if let Some(output) = &mut self.output {
+            let _ = timeout_at(deadline, &mut output.scanned).await;
+        }
         login_failure
     }
 }
 
 pub(super) struct OutputPumpConfig {
     pub(super) output_rx: mpsc::Receiver<OutputChunk>,
+    pub(super) tail: OutputTailBuffer,
+    pub(super) capture: GenerationCapture,
     pub(super) login_check: Option<LoginCheck>,
     pub(super) active_harness: Option<HarnessKind>,
     pub(super) expected_route: String,
@@ -269,17 +284,6 @@ impl LaneLifecycle {
             grace: self.core.config.default_stop_grace,
         }
     }
-    async fn release_departing_lease(&self, id: &str, lease: &PortLease) {
-        if let Err(err) = self
-            .core
-            .store
-            .delete_matching_port_lease(id, lease.base_port())
-            .await
-        {
-            warn!(attempt_id = id, error = %err, "failed to release departing generation lease");
-        }
-    }
-
     pub(super) async fn try_transition_lane(&self, attempt_id: &str, transition: LaneTransition) {
         let target = transition.target_state();
         if let Err(err) = self
@@ -290,14 +294,6 @@ impl LaneLifecycle {
         {
             warn!(attempt_id, ?target, error = %err, "failed to persist lane transition");
         }
-    }
-    pub(super) async fn transition_exited(&self, attempt_id: &str, cause: impl Into<String>) {
-        let tr = LaneTransition::Exited {
-            exit_cause: Some(cause.into()),
-            ended_at: self.core.clock.now_unix(),
-            pr_number: None,
-        };
-        self.try_transition_lane(attempt_id, tr).await;
     }
     pub(super) async fn try_reclaim_workspace(&self, path: &Path, account: LaneAccount) -> bool {
         self.reclaimer
@@ -572,6 +568,7 @@ impl LaneLifecycle {
             port_lease,
             tmpdir,
             exit_rx,
+            bound,
             output_pump,
         } = attachment;
         let attempt_key = target.attempt_id.to_string();
@@ -583,6 +580,7 @@ impl LaneLifecycle {
             cap_exp_unix: target.cap_exp_unix,
             tmpdir,
             watch_generation: generation,
+            bound,
             phase: target.phase,
         };
         self.active_lanes
@@ -592,34 +590,41 @@ impl LaneLifecycle {
             .or_default()
             .attach(handle);
 
-        let mut output_tasks = JoinSet::new();
-        let login_check = output_pump.and_then(|pump| {
-            let OutputPumpConfig {
-                output_rx,
-                login_check,
-                active_harness,
-                expected_route,
-                expected_capability_id,
-            } = pump;
-            let target = ThreadIdTarget {
-                attempt_key: attempt_key.clone(),
-                generation,
-                route: expected_route,
-                pid: identity.pid,
-                capability_id: expected_capability_id,
-            };
-            let lc = Arc::clone(self);
-            output_tasks
-                .spawn(async move { lc.read_thread_id(target, active_harness, output_rx).await });
-            login_check
-        });
+        let (output, login_check) = match output_pump.zip(bound) {
+            Some((pump, bound)) => {
+                let target = ThreadIdTarget {
+                    attempt_key: attempt_key.clone(),
+                    generation,
+                    route: pump.expected_route,
+                    pid: identity.pid,
+                    capability_id: pump.expected_capability_id,
+                };
+                let capture = Arc::new(pump.capture);
+                let (scan_done, scanned) = oneshot::channel();
+                let mut tasks = JoinSet::new();
+                let (lc, feed) = (Arc::clone(self), Arc::clone(&capture));
+                tasks.spawn(async move {
+                    let scan = (target, pump.active_harness, scan_done);
+                    lc.pump_output(scan, &feed, pump.output_rx).await;
+                });
+                let output = WatchedOutput {
+                    pump: tasks,
+                    scanned,
+                    capture,
+                    tail: pump.tail,
+                    generation: bound.generation,
+                };
+                (Some(output), pump.login_check)
+            }
+            None => (None, None),
+        };
         let watcher = ExitWatcher {
             target,
             identity,
             attempt_key,
             generation,
             exit_rx,
-            output_tasks,
+            output,
             login_check,
         };
         let lc = Arc::clone(self);
@@ -627,26 +632,58 @@ impl LaneLifecycle {
         let mut tasks = self.exit_tasks.lock().await;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let _ = lc.run_exit_watcher(watcher, shutdown).await;
+            lc.run_exit_watcher(watcher, shutdown).await;
         });
     }
 
-    async fn read_thread_id(
+    /// Scans the output for the thread ID and feeds every chunk to the log.
+    async fn pump_output(
         &self,
-        target: ThreadIdTarget,
-        harness: Option<HarnessKind>,
+        (target, harness, scan_done): (ThreadIdTarget, Option<HarnessKind>, oneshot::Sender<()>),
+        capture: &GenerationCapture,
         mut output: mpsc::Receiver<OutputChunk>,
     ) {
-        let mut scanner = ThreadIdStreamScanner::new(harness);
+        let mut scan = Some((ThreadIdStreamScanner::new(harness), scan_done));
         while let Some(chunk) = output.recv().await {
-            if let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
+            if let Some((scanner, _)) = &mut scan
+                && let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
                 && self.persist_generation_thread_id(&target, tid).await
             {
-                return;
+                scan = None;
             }
+            capture.offer(chunk, self.now_ms());
         }
-        if let Some(tid) = scanner.finish() {
+        if let Some((mut scanner, _scan_done)) = scan
+            && let Some(tid) = scanner.finish()
+        {
             self.persist_generation_thread_id(&target, tid).await;
+        }
+    }
+
+    /// Ends the generation's log outside the attempt lock, within `lane_log_drain`.
+    async fn finish_capture(&self, attempt_id: &str, mut output: WatchedOutput, exited: bool) {
+        let deadline = Instant::now() + self.core.config.lane_log_drain;
+        let reason = if !exited {
+            EndReason::Interrupted
+        } else if timeout_at(deadline, output.pump.join_next()).await.is_ok() {
+            EndReason::Exited
+        } else {
+            EndReason::LeftOpen
+        };
+        output.pump.abort_all();
+        let end = CaptureEnd {
+            ts_ms: self.now_ms(),
+            reason,
+            pipe_dropped_bytes: output.tail.stats().dropped_bytes,
+        };
+        let result = output.capture.finish(end, deadline).await;
+        if let Err(error) = self
+            .core
+            .store
+            .finish_generation_capture(attempt_id, output.generation, result)
+            .await
+        {
+            warn!(attempt_id, %error, "failed to record the state of the lane log");
         }
     }
 
@@ -680,19 +717,33 @@ impl LaneLifecycle {
         &self,
         mut watcher: ExitWatcher,
         mut shutdown: watch::Receiver<bool>,
-    ) -> Option<()> {
-        let outcome = until_shutdown(&mut shutdown, &mut watcher.exit_rx)
-            .await?
-            .unwrap_or(LaneExitOutcome::Unknown);
+    ) {
+        let exit = until_shutdown(&mut shutdown, &mut watcher.exit_rx).await;
+        let exited = exit.is_some();
+        if let Some(outcome) = exit {
+            let outcome = outcome.unwrap_or(LaneExitOutcome::Unknown);
+            self.handle_watched_exit(&mut watcher, outcome).await;
+        }
+        if let Some(output) = watcher.output.take() {
+            self.finish_capture(&watcher.attempt_key, output, exited)
+                .await;
+        }
+    }
+
+    async fn handle_watched_exit(&self, watcher: &mut ExitWatcher, outcome: LaneExitOutcome) {
+        let exited = (outcome, self.exit_moment());
         let lock = self.attempt_locks.get(watcher.attempt_key.clone());
         let _guard = lock.lock().await;
-        self.confirm_watched_exit(&watcher).await?;
+        if self.confirm_watched_exit(watcher).await.is_none() {
+            return;
+        }
         let login_failure = watcher.drain_output().await;
-        let _ = self.settle_watched_exit(watcher.target, watcher.generation, outcome, login_failure)
-            .await.inspect_err(|err| {
-                warn!(attempt_id = %watcher.attempt_key, error = %err, "failed to settle watched lane exit");
-            });
-        Some(())
+        if let Err(err) = self
+            .settle_watched_exit(&watcher.target, watcher.generation, exited, login_failure)
+            .await
+        {
+            warn!(attempt_id = %watcher.attempt_key, error = %err, "failed to settle watched lane exit");
+        }
     }
 
     async fn confirm_watched_exit(&self, watcher: &ExitWatcher) -> Option<()> {
@@ -721,6 +772,7 @@ impl LaneLifecycle {
         &self,
         target: &WatchTarget,
         generation: u64,
+        (outcome, ended): (LaneExitOutcome, ExitMoment),
     ) -> Option<ExitedGeneration> {
         let attempt_key = target.attempt_id.to_string();
         let (removed, replacement) = self.take_generation(&attempt_key, generation).await;
@@ -771,37 +823,42 @@ impl LaneLifecycle {
             )
             .await;
         }
-        let lease = removed.port_lease;
+        let ended = EndedGenerations {
+            leases: removed.port_lease.into_iter().collect(),
+            live: removed.bound.map(|bound| bound.exit(outcome, ended)),
+            departed: Vec::new(),
+        };
         if !settle_exit {
-            if let Some(lease) = lease.as_ref() {
-                self.release_departing_lease(&attempt_key, lease).await;
-            }
+            self.release_ended(&attempt_key, ended).await;
             return None;
         }
         Some(ExitedGeneration {
             lane,
             departing,
-            lease,
+            ended,
             result,
         })
     }
 
     async fn settle_watched_exit(
         &self,
-        target: WatchTarget,
+        target: &WatchTarget,
         generation: u64,
-        outcome: LaneExitOutcome,
+        exited: (LaneExitOutcome, ExitMoment),
         login_failure: Option<bool>,
     ) -> ForemandResult<()> {
         let Some(ExitedGeneration {
             lane,
             departing,
-            lease,
+            ended,
             result,
-        }) = self.collect_exited_generation(&target, generation).await
+        }) = self
+            .collect_exited_generation(target, generation, exited)
+            .await
         else {
             return Ok(());
         };
+        let (outcome, _) = exited;
         let attempt_key = target.attempt_id.to_string();
         self.release_build_slots(&attempt_key).await;
         let now = self.core.clock.now_unix();
@@ -809,7 +866,7 @@ impl LaneLifecycle {
             && !departing
             && matches!(lane.state, LaneState::Starting | LaneState::Resuming)
         {
-            self.settle_interrupted_lane(lane, now, Some(outcome), lease.into_iter().collect())
+            self.settle_interrupted_lane(lane, now, Some(outcome), ended)
                 .await?;
             return Ok(());
         }
@@ -824,6 +881,7 @@ impl LaneLifecycle {
         let resolved = self.resolve_exit(&subject, outcome, &cause, result).await;
         self.persist_lane_result(&subject, &resolved, now).await;
         let cause = resolved.exit_cause(cause);
+        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
         let pr_number = resolved.pr();
         let event = resolved.event(&subject, outcome, now);
         match lane {
@@ -835,9 +893,9 @@ impl LaneLifecycle {
                 };
                 self.commit_lane_transition(
                     &attempt_key,
-                    transition,
+                    transition.ending(exits),
                     Some(event),
-                    lease.into_iter().collect(),
+                    leases,
                 )
                 .await?;
             }
@@ -847,9 +905,9 @@ impl LaneLifecycle {
                         let result = self
                             .core
                             .store
-                            .release_port_lease_with_event(&attempt_key, row, now)
+                            .release_port_lease_with_event(&attempt_key, exits, row, now)
                             .await;
-                        drop(lease);
+                        drop(leases);
                         result
                     })
                     .await?;
@@ -893,18 +951,6 @@ impl LaneLifecycle {
                 warn!(attempt_id = %lane.id, error = %err, "failed to persist lane finding");
             }
         }
-    }
-
-    pub(super) async fn exited_event(
-        &self,
-        lane: ExitLane<'_>,
-        exit: LaneExitOutcome,
-        cause: &str,
-        now: i64,
-    ) -> WatchEvent {
-        self.resolve_exit(&lane, exit, cause, LaneResultFile::Absent)
-            .await
-            .event(&lane, exit, now)
     }
 
     pub(super) async fn resolve_exit(
@@ -990,25 +1036,24 @@ impl LaneLifecycle {
             .teardown_generations(&lane, self.stop_grace(), RevokeTiming::BeforeSignal)
             .await?;
         let was_active = lane.state.is_live();
-        let event = if was_active && let Ok(id) = Uuid::parse_str(attempt_id) {
-            Some(
-                self.exited_event(
-                    ExitLane::from_record(&lane, id),
-                    stopped.exit.unwrap_or(LaneExitOutcome::Unknown),
-                    "stopped",
-                    now,
-                )
-                .await,
-            )
+        let (event, result) = if was_active && let Ok(id) = Uuid::parse_str(attempt_id) {
+            let subject = ExitLane::from_record(&lane, id);
+            let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
+            let resolved = self
+                .resolve_exit(&subject, exit, "stopped", LaneResultFile::Absent)
+                .await;
+            let result = resolved.telemetry(&subject, "stopped");
+            (Some(resolved.event(&subject, exit, now)), Some(result))
         } else {
-            None
+            (None, None)
         };
+        let (exits, leases) = stopped.ended.settled(result);
         match self
             .commit_lane_transition(
                 attempt_id,
-                LaneTransition::Retired { ended_at: now },
+                LaneTransition::Retired { ended_at: now }.ending(exits),
                 event,
-                stopped.leases,
+                leases,
             )
             .await
         {
@@ -1063,18 +1108,35 @@ impl LaneLifecycle {
         let key = &lane.attempt_id;
         let lock = self.attempt_locks.get(key.clone());
         let _guard = lock.lock().await;
+        self.settle_unwatched_exit(lane).await;
         if let Some(port) = lane.port_base
             && self.core.store.get_lane(key).await.is_ok_and(|row| {
                 row.is_some_and(|row| {
                     row.state == LaneState::ParkedArmed && row.capability_id == lane.capability_id
                 })
             })
-            && let Err(error) = self.core.store.delete_matching_port_lease(key, port).await
+            && let Err(error) = self
+                .core
+                .store
+                .release_departed_generations(key, vec![port], Vec::new())
+                .await
         {
             warn!(attempt_id = key, %error, "failed to release auto-parked process port lease");
         }
         self.sweep_orphaned_lane_tmpdirs(lane.workspace_path.as_deref(), key, lane.account)
             .await;
+    }
+
+    /// Settles the generation of a stopped process that no watcher was attached to.
+    async fn settle_unwatched_exit(&self, lane: &LaneRecord) {
+        if let Some(bound) = self.recorded_generation(lane).await {
+            let departed = vec![bound.exit(LaneExitOutcome::Unknown, self.exit_moment())];
+            let ended = EndedGenerations {
+                departed,
+                ..EndedGenerations::default()
+            };
+            self.release_ended(&lane.attempt_id, ended).await;
+        }
     }
 
     pub(super) async fn teardown_generations(
@@ -1132,7 +1194,7 @@ impl LaneLifecycle {
             exit: progress.primary_exit,
             survivors_remain: progress.survivors_remain,
             capability_revoked,
-            leases: progress.leases,
+            ended: progress.ended,
         })
     }
 
@@ -1191,10 +1253,18 @@ impl LaneLifecycle {
             progress.survivors_remain = true;
             return;
         }
-        if let Some(generation) = generation
-            && let (Some(removed), _) = self.take_generation(&lane.attempt_id, generation).await
-        {
-            if !removed.phase.is_departing() {
+        let ended = self.exit_moment();
+        let Some(generation) = generation else {
+            let bound = self.recorded_generation(lane).await;
+            progress.ended.live = bound.map(|bound| bound.exit(outcome, ended));
+            return;
+        };
+        if let (Some(removed), _) = self.take_generation(&lane.attempt_id, generation).await {
+            let exit = removed.bound.map(|bound| bound.exit(outcome, ended));
+            if removed.phase.is_departing() {
+                progress.ended.departed.extend(exit);
+            } else {
+                progress.ended.live = exit;
                 if teardown.revoke_timing() == RevokeTiming::AfterExit
                     && let Some(cap) = removed.capability_id
                 {
@@ -1202,7 +1272,7 @@ impl LaneLifecycle {
                 }
                 progress.stopped_live = Some(outcome);
             }
-            progress.leases.extend(removed.port_lease);
+            progress.ended.leases.extend(removed.port_lease);
             self.reclaim_tmpdir(removed.tmpdir, lane.account).await;
         }
     }
@@ -1211,18 +1281,17 @@ impl LaneLifecycle {
         if let Some(outcome) = progress.stopped_live {
             self.release_build_slots(&lane.attempt_id).await;
             let now = self.core.clock.now_unix();
-            let leases = std::mem::take(&mut progress.leases);
+            let ended = std::mem::take(&mut progress.ended);
             if let Err(err) = self
-                .settle_interrupted_lane(lane, now, Some(outcome), leases)
+                .settle_interrupted_lane(lane, now, Some(outcome), ended)
                 .await
             {
                 warn!(attempt_id = %lane.attempt_id, error = %err, "failed to settle live generation after partial stop");
                 progress.first_err.get_or_insert(err);
             }
         }
-        for lease in progress.leases.drain(..) {
-            self.release_departing_lease(&lane.attempt_id, &lease).await;
-        }
+        self.release_ended(&lane.attempt_id, std::mem::take(&mut progress.ended))
+            .await;
     }
 
     async fn settle_stopped_lane(
@@ -1235,12 +1304,9 @@ impl LaneLifecycle {
         let can_exit = can_transition_lane_state(lane.state, LaneState::Exited);
         let shutdown = matches!(mode, StopSettlement::Shutdown);
         if stopped.survivors_remain || !can_exit || shutdown && !lane.state.is_live() {
+            self.release_ended(id, stopped.ended).await;
             if shutdown && !stopped.survivors_remain {
                 self.core.store.delete_port_lease_by_attempt(id).await?;
-            } else {
-                for lease in stopped.leases {
-                    self.release_departing_lease(id, &lease).await;
-                }
             }
             return Ok(lane.state);
         }
@@ -1253,7 +1319,7 @@ impl LaneLifecycle {
                     lane,
                     now,
                     Some(stopped.exit.unwrap_or(LaneExitOutcome::Unknown)),
-                    stopped.leases,
+                    stopped.ended,
                 )
                 .await;
         }
@@ -1261,14 +1327,17 @@ impl LaneLifecycle {
             .exit
             .map(format_exit_outcome)
             .unwrap_or_else(|| mode.default_cause().to_owned());
+        let subject = ExitLane::from_record(lane, parse_attempt_uuid(id)?);
+        let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
+        let resolved = self
+            .resolve_exit(&subject, exit, mode.default_cause(), LaneResultFile::Absent)
+            .await;
+        let (exits, leases) = stopped
+            .ended
+            .settled(Some(resolved.telemetry(&subject, &cause)));
         let (pr_number, event) = if shutdown {
             (None, None)
         } else {
-            let subject = ExitLane::from_record(lane, parse_attempt_uuid(id)?);
-            let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
-            let resolved = self
-                .resolve_exit(&subject, exit, mode.default_cause(), LaneResultFile::Absent)
-                .await;
             (resolved.pr(), Some(resolved.event(&subject, exit, now)))
         };
         let transition = if is_unspawned(lane) {
@@ -1283,7 +1352,7 @@ impl LaneLifecycle {
                 pr_number,
             }
         };
-        self.commit_lane_transition(id, transition, event, stopped.leases)
+        self.commit_lane_transition(id, transition.ending(exits), event, leases)
             .await
             .map(|row| row.state)
     }

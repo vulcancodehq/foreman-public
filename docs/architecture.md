@@ -99,6 +99,8 @@ The core protocol, storage, credential boundary, Git, GitHub, runtime, contract,
 
 Additional frozen system endpoints under `/var/run/foreman/` isolate reviewer, QA, and diagnostic helpers (`reviewer/reviewer.sock`, `qa/qa-lane.sock`, `qa/qa-founder.sock`, `diag/diag.sock`). On macOS, `launchd` starts each sidecar directly as its service account through `UserName`, never as root. The founder can ask a sidecar to drain and exit over its socket, and `launchd` starts the installed binary again. Each account owns its socket directory `/var/run/foreman/<service>/` and its private log directory `/var/log/foreman/<service>/`. [Daemon topology](isolation.md#foreman-v2-daemon-topology-and-port-isolation) lists both.
 
+`foremand` keeps the scrubbed output of each lane attempt in `~/Library/Logs/foreman/lanes/` and the facts about each run of its process in the `lane_generations` table. Output takes a path of its own: a slow or full disk costs log records, never the thread ID scan, the login check or the lane. The founder socket serves the table through `observability.list_generations` and `observability.lane_detail`. Both accept `max_response_bytes`, at least 128, and continue through `next_cursor`. When an error message does not fit that budget, `foremand` logs it and answers with a shorter one. `foremand-lane.sock` refuses them. [foreman logs](commands.md#foreman-logs) reads the files.
+
 ```mermaid
 flowchart LR
     GitHub["GitHub API and Webhooks"] -->|"Tailscale Funnel -> 127.0.0.1:7432 /foreman/webhooks"| Foremand["foremand (founder LaunchAgent, control/foremand.sock 0600)"]

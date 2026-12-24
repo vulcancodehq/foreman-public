@@ -12,7 +12,9 @@ pub mod fs;
 pub mod gates;
 pub mod ids;
 pub mod models;
+pub mod observability;
 pub mod parity;
+pub mod redact;
 pub mod refine_measure;
 pub mod relay;
 pub mod rpc;
@@ -88,6 +90,7 @@ pub use parity::{
     RepoInitParams, RepoInitResult, RepoLaneRow, RepoLanesParams, RepoLanesResult,
     RepoStateIssueRow, RepoStateParams, RepoStateResult,
 };
+pub use redact::{is_sensitive_key, redact_secrets};
 pub use refine_measure::{
     MeasureAction, MeasureClaimParams, MeasureConclusionKind, MeasureConfirmationNext,
     MeasureConfirmationView, MeasureDecisionBudget, MeasureDigestCheck, MeasureGrantRevisionRef,
@@ -105,7 +108,7 @@ pub use refine_measure::{
 };
 pub use rpc::{
     ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION, PROTOCOL_VERSION, RpcError, RpcPayload,
-    RpcRequest, RpcResponse, RpcVersion, is_sensitive_key, redact_secrets,
+    RpcRequest, RpcResponse, RpcVersion,
 };
 pub use rpc_common::{
     CancelParams, ERR_BROKER_ERROR, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_GITHUB_ERROR,

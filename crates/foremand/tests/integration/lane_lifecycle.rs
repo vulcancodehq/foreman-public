@@ -46,6 +46,8 @@ use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot, watch};
 use uuid::Uuid;
 
+mod observability;
+
 const CFG_YAML: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 3\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
 const CFG_ONE: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 1\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
 const BODY: &str = "## Goal\nShip\n\n## Done when\n- [ ] Ok\n\n## Out of scope\nNone\n\n## Choices made\nDefault\n";
@@ -6428,7 +6430,7 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
     fs::create_dir_all(&bin_dir).unwrap();
 
     let report = json!({
-        "outcome": "hand_back", "cause": "spec_gap",
+        "outcome": "hand_back", "cause": "spec_gap", "rounds": 2, "followups": [7],
         "notes": "Storage choice is open. <!-- foreman-append: untrusted -->",
         "findings": ["Missing runbook", "Missing runbook"],
         "questions": [{
@@ -6995,6 +6997,7 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
         aid3_after.thread_id, None,
         "cross-harness failover crash without stdout must clear stale thread_id"
     );
+    observability::assert_native_generations(sock, &aid1, &aid3).await;
 
     h.shutdown().await.unwrap();
 

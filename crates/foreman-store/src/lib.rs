@@ -6,6 +6,7 @@
 pub mod error;
 pub mod events;
 pub mod governance;
+pub mod lane_generations;
 pub mod lanes;
 pub mod migrations;
 pub mod qa;
@@ -30,8 +31,12 @@ pub use governance::{
     AuthorityMutationOutcome, AuthorityRoleRecord, FindingRecord, NewFinding, NoticeRecord,
     PullHeadSnapshot, RateLimitRecord, RouteExhaustionRecord,
 };
+pub use lane_generations::{
+    CaptureResult, GenerationExit, GenerationFilter, GenerationPosition, LaneDetailItem,
+    LaneDetailPosition, LaneLogUse, LaneTelemetry, NewLaneGeneration,
+};
 pub use lanes::{
-    DepartingProcess, FieldUpdate, LaneBindingUpdate, LaneRecord, LaneRetirement,
+    ActivatedLane, DepartingProcess, FieldUpdate, LaneBindingUpdate, LaneRecord, LaneRetirement,
     LaneRoleSelection, LaneThreadIdUpdate, LaneTransition, can_transition_lane_state,
     is_active_lane_state,
 };

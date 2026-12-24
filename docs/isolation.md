@@ -65,6 +65,8 @@ On macOS, the root-owned `/usr/local/libexec/foreman/rundir-helper` provisions t
 | `foreman-qad`       | `/var/run/foreman/qa`       | `/var/log/foreman/qad`       |
 | `foreman-diagd`     | `/var/run/foreman/diag`     | `/var/log/foreman/diagd`     |
 
+Lane output reaches the founder only through `foremand`, which reads the lane's pipes and stores a [scrubbed log](commands.md#foreman-logs) under its own account. The lane accounts cannot read these logs, and the founder needs no access to a lane home.
+
 The log directories have mode `0700` and an ACL that gives the founder read-only access to them and to new files inside. Lane accounts share the `staff` group with the sidecars and get `EACCES`. [Runtime and log directories](setup.md#runtime-and-log-directories) lists owners and modes.
 
 Each bundled sidecar LaunchDaemon sets `UserName` to its service account, so `launchd` never runs the founder-writable binary as root. `ThrottleInterval` is `2` seconds, which shortens the default 10-second respawn delay and still limits a crash loop. The plists also pass `--run-as <account>`. A sidecar started without root refuses to run under any other account. It binds the sockets that its flags and config resolve to only if that account owns the socket directory and neither the mode nor an ACL lets anyone else write to it. A sidecar started as root, for example by hand on Linux, binds in a root-owned directory and then drops to the account permanently.

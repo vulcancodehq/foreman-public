@@ -39,6 +39,7 @@ pub fn test_daemon_config(root: &Path, webhook_secret: Option<&str>) -> DaemonCo
     cfg.lane_identity = LaneIdentityPolicy::UnsafeCurrentUserForTests;
     cfg.workspace_provisioning = WorkspaceProvisioningMode::EmptyDirForTests;
     cfg.sync_tick_interval = Duration::from_secs(3600);
+    cfg.lane_log_drain = Duration::from_secs(30);
     cfg.revocation_retry_interval = Duration::from_secs(3600);
     cfg.governor.pressure_poll_interval_secs = 3600;
     cfg.webhook.secret = webhook_secret.map(SecretString::from);

@@ -16,7 +16,7 @@ use crate::broker::{BrokerClient, UnixBrokerClient};
 use crate::config::DaemonConfig;
 use crate::core::{CoreServices, DaemonCore, spawn_revocation_retry_loop};
 use crate::error::ForemandResult;
-use crate::lifecycle::{LaneLifecycle, MirrorAuthProvider};
+use crate::lifecycle::{LaneLifecycle, LaneLogFiles, MirrorAuthProvider};
 use crate::peer::{
     BoundUnixListener, Clock, FounderPeerPolicy, LanePeerPolicy, OsPeerAuthenticator,
     PeerAuthenticator, SystemClock, bind_founder_unix_listener, bind_lane_unix_listener,
@@ -40,6 +40,7 @@ pub struct ForemandBuilder {
     sidecar_endpoints: Option<SidecarEndpoints>,
     runtime: Option<Arc<dyn LaneRuntime>>,
     session_transport: Option<Arc<dyn SessionTransport>>,
+    lane_log_files: Option<Arc<dyn LaneLogFiles>>,
     workspace_access: Option<Arc<dyn WorkspaceAccessPreparer>>,
     workspace_deleter: Option<Arc<dyn RestrictedWorkspaceDeleter>>,
     mirror_auth: Option<Arc<dyn MirrorAuthProvider>>,
@@ -66,6 +67,7 @@ impl ForemandBuilder {
             sidecar_endpoints: None,
             runtime: None,
             session_transport: None,
+            lane_log_files: None,
             workspace_access: None,
             workspace_deleter: None,
             mirror_auth: None,
@@ -121,6 +123,12 @@ impl ForemandBuilder {
 
     pub fn with_session_transport(mut self, transport: Arc<dyn SessionTransport>) -> Self {
         self.session_transport = Some(transport);
+        self
+    }
+
+    /// Stores the lane logs in `files` instead of `config.lane_logs_dir`.
+    pub fn with_lane_log_files(mut self, files: Arc<dyn LaneLogFiles>) -> Self {
+        self.lane_log_files = Some(files);
         self
     }
 
@@ -219,7 +227,8 @@ impl ForemandBuilder {
         let lane_rpc_task = lane_rpc.map(|server| tokio::spawn(server.serve(stop.clone())));
         let webhook_task = webhook.map(|server| tokio::spawn(server.serve(stop.clone())));
         let retry_task = spawn_revocation_retry_loop(Arc::clone(&core), stop.clone());
-        let maintenance_task = spawn_maintenance_loop(Arc::clone(&core), stop.clone());
+        let maintenance_task =
+            spawn_maintenance_loop(Arc::clone(&core), lifecycle.clone(), stop.clone());
         let pressure_task = spawn_pressure_poll_loop(Arc::clone(&core), stop.clone());
         let watch_tasks = Arc::new(super::watch_tasks::WatchTasks::new(
             core.sidecar_endpoints(),
@@ -325,6 +334,10 @@ impl ForemandBuilder {
         )?;
         let lifecycle = match self.session_transport.take() {
             Some(transport) => lifecycle.with_session_transport(transport),
+            None => lifecycle,
+        };
+        let lifecycle = match self.lane_log_files.take() {
+            Some(files) => lifecycle.with_lane_log_files(files),
             None => lifecycle,
         };
         Ok(Some(Arc::new(lifecycle)))

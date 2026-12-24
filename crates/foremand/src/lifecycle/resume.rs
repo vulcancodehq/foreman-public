@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use foreman_contract::goal::GoalInput;
 use foreman_git::RepoSlug;
+use foreman_protocol::observability::StartFailureStage;
 use foreman_protocol::{
     LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind, WatchEvent,
 };
@@ -17,6 +18,7 @@ use foreman_store::{
     can_transition_lane_state,
 };
 use tokio::sync::OwnedMutexGuard;
+use tokio::time::Instant;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -38,6 +40,7 @@ use super::admission::{
 };
 use super::launch::{LaneActivation, LaneSpawnRequest, SpawnFailure, SpawnedMeta, lane_env};
 use super::mirror_auth::{AuthoritativeRepoPair, LoadedRepoPair};
+use super::telemetry::EndedGenerations;
 use super::{
     AutoParkedProcess, GenerationPhase, LaneLifecycle, LaneSelector, ParkArmedResult, ResumeResult,
     conflict, parse_attempt_uuid, parse_cap, persisted_identity, ws_err,
@@ -156,6 +159,7 @@ impl LaneLifecycle {
                         pid: live.identity.pid,
                         start_time_ns: live.identity.start_time_ns,
                         port_base: live.port_lease.as_ref()?.base_port(),
+                        generation: live.bound.map(|bound| bound.generation),
                     })
                 }),
             }
@@ -489,6 +493,11 @@ impl LaneLifecycle {
                 let mut live_gen = st.live.take()?;
                 let departing = (live_gen.identity, live_gen.capability_id);
                 live_gen.phase = phase;
+                if lane.pr_number.is_none()
+                    && let Some(bound) = &mut live_gen.bound
+                {
+                    bound.first_observed_pr_ms = bound.elapsed_ms(Instant::now());
+                }
                 st.departing.push(live_gen);
                 Some(departing)
             });
@@ -734,7 +743,12 @@ impl LaneLifecycle {
         }
         let now = self.core.clock.now_unix();
         if let Err(err) = self
-            .settle_interrupted_lane(lane, now, Some(LaneExitOutcome::Unknown), Vec::new())
+            .settle_interrupted_lane(
+                lane,
+                now,
+                Some(LaneExitOutcome::Unknown),
+                EndedGenerations::default(),
+            )
             .await
         {
             warn!(attempt_id = %lane.attempt_id, error = %err, "failed to settle stopped resume");
@@ -880,6 +894,7 @@ impl LaneLifecycle {
                 };
                 Ok(ResumePlan {
                     launch: PlannedIssueLaunch {
+                        role: context.lane_role(lane.issue),
                         resolved_route,
                         privilege,
                         execution,
@@ -926,7 +941,6 @@ impl LaneLifecycle {
             roles.launcher_config(&cfg.roles_file_path, failover_order),
         )?;
         let role_sel = roles.resolve(role, &cfg.roles_file_path)?;
-        let exhausted = self.core.governor.active_exhausted_routes().await?;
         let (resolved_route, target) = NativeRouteRequest {
             requested_route: &lane.route,
             requested_account: lane.account,
@@ -934,7 +948,7 @@ impl LaneLifecycle {
             role_sel: &role_sel,
             foreman_cfg,
             failover_order,
-            exhausted_routes: &exhausted,
+            exhausted_routes: &self.core.governor.active_exhausted_routes().await?,
             now_unix: self.core.clock.now_unix(),
         }
         .resolve()?;
@@ -982,6 +996,7 @@ impl LaneLifecycle {
         .build()?;
         Ok(ResumePlan {
             launch: PlannedIssueLaunch {
+                role,
                 resolved_route,
                 privilege: session.privilege,
                 execution: PreparedLaneExecution::NativeHarness(Box::new(inv)),
@@ -1004,6 +1019,7 @@ impl LaneLifecycle {
         let previous_state = lane.state;
         let env = resume_env(&self.core.config, &lane, request, &plan);
         let mut minted_cap = None;
+        let preparing = Instant::now();
         let attempt: Result<SpawnedMeta, (&str, SpawnFailure)> = async {
             let (workspace, files) = self
                 .prepare_resume(&lane, attempt_id, &plan.launch)
@@ -1038,6 +1054,7 @@ impl LaneLifecycle {
                     attempt_spent: !had_no_login(lane.exit_cause.as_deref()),
                     settled: plan.settled,
                 },
+                provision: preparing.elapsed(),
             })
             .await
             .map_err(|err| ("resume_spawn_failed", err))
@@ -1084,7 +1101,8 @@ impl LaneLifecycle {
         if lane.state == LaneState::ParkedArmed
             || (lane.state == LaneState::Resuming && lane.pr_number.is_some())
         {
-            self.restore_parked_after_resume(lane).await;
+            self.restore_parked_after_resume(lane, failure.stage(tag))
+                .await;
         } else {
             let cause = failure.cause(tag);
             let cause = if matches!(failure, SpawnFailure::NotSpawned(_))
@@ -1094,24 +1112,24 @@ impl LaneLifecycle {
             } else {
                 cause
             };
-            self.transition_exited(&lane.attempt_id, cause).await;
+            let exited = LaneTransition::Exited {
+                exit_cause: Some(cause),
+                ended_at: self.core.clock.now_unix(),
+                pr_number: None,
+            };
+            let exited = Self::after_failed_start(exited, failure.stage(tag));
+            self.try_transition_lane(&lane.attempt_id, exited).await;
         }
         self.core.wake_watch(&lane.repo, WakeCause::LaneChanged);
     }
 
-    async fn restore_parked_after_resume(&self, lane: &LaneRecord) {
+    async fn restore_parked_after_resume(&self, lane: &LaneRecord, stage: StartFailureStage) {
         let _revocation_wake = self.core.revocation_wake();
         let now = self.core.clock.now_unix();
         let id = &lane.attempt_id;
-        let transition = self.park_transition(id, lane.pr_number, now, []).await;
-        let store = &self.core.store;
-        let result = match transition {
-            LaneTransition::ParkedArmed { pr_number } => {
-                store.park_lane_armed_at(id, pr_number, now).await
-            }
-            transition => store.transition_lane(id, transition).await,
-        };
-        if let Err(err) = result {
+        let parked = self.park_transition(id, lane.pr_number, now, []).await;
+        let parked = Self::after_failed_start(parked, stage);
+        if let Err(err) = self.core.store.transition_lane_at(id, parked, now).await {
             warn!(attempt_id = %id, error = %err, "failed to restore parked lane after resume");
         }
     }

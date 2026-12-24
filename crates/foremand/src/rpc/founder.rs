@@ -27,6 +27,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use super::events::{handle_events_subscribe_conn, parse_subscribe_params};
+use super::observability::dispatch_observability;
 use super::slots::{handle_governor_unary, handle_slot_acquire_conn, handle_slot_unary};
 use super::{
     ipc_server_config, map_err, map_serve_result, parse, respond, to_rpc_json, unknown_op,
@@ -429,6 +430,7 @@ async fn dispatch_by_namespace(
     let response = match namespace {
         "lint" | "authority" | "alert" | "founder_notice" | "founder_approval" | "capacity"
         | "finding" | "notice" => dispatch_admin_unary(core, op, params).await,
+        "observability" => return dispatch_observability(core, op, params).await,
         "slot" => return handle_slot_unary(core, op, params, None).await,
         "quota" | "route" => return handle_governor_unary(core, op, params).await,
         "launch" => return handle_launch_queue(lifecycle, op, params).await,

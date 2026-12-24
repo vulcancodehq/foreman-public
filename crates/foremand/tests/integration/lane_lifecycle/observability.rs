@@ -1,0 +1,926 @@
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::sync::Condvar;
+
+use foreman_protocol::observability::{
+    CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationExitCode, GenerationOutcome, GenerationRole,
+    GenerationRoute, GenerationSummary, LANE_LOG_DIR, LaneDetailResult, ListGenerationsResult,
+    MIN_OBSERVABILITY_RESPONSE_BYTES, StartFailureStage,
+};
+use foreman_protocol::{ERR_INTERNAL, HarnessKind, MAX_CONTROL_FRAME_BYTES};
+use foremand::lifecycle::{LaneLogDir, LaneLogFile, LaneLogFiles, StoredLaneLog};
+
+use super::*;
+
+const DAY_SECS: i64 = 86_400;
+
+async fn detail(sock: &Path, id: &str) -> LaneDetailResult {
+    let detail = rpc_ok(sock, "observability.lane_detail", json!({"attempt_id": id})).await;
+    serde_json::from_value(detail).unwrap()
+}
+
+/// Waits until the newest generation has ended and its log is closed.
+async fn settled(sock: &Path, id: &str) -> Vec<GenerationSummary> {
+    wait_until(
+        || async {
+            let newest = detail(sock, id).await.generations.into_iter().next();
+            newest.is_some_and(|row| {
+                row.exit_code.is_some() && row.capture_status != CaptureStatus::Active
+            })
+        },
+        "generation settled",
+    )
+    .await;
+    detail(sock, id).await.generations
+}
+
+async fn launch_script(sock: &Path, issue: u64, script: &str) -> String {
+    let request = json!({
+        "repo": "acme/app", "issues": [issue], "command": "/bin/sh", "args": ["-c", script],
+    });
+    jstr(
+        &rpc_ok(sock, "launch", request).await["launched"][0],
+        "attempt_id",
+    )
+}
+
+async fn resume_script(sock: &Path, id: &str, script: &str) {
+    let request = json!({
+        "attempt_id": id, "reason": "manual", "command": "/bin/sh", "args": ["-c", script],
+    });
+    rpc_ok(sock, "resume", request).await;
+}
+
+fn log_records(root: &Path, id: &str) -> Vec<Value> {
+    let path = root.join(LANE_LOG_DIR).join(format!("{id}.jsonl"));
+    let text = fs::read_to_string(path).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Gives logs all the time they need, so that a busy host cannot cut them short.
+fn logged_cfg(root: &Path) -> DaemonConfig {
+    let mut cfg = test_cfg(root, WorkspaceProvisioningMode::EmptyDirForTests);
+    cfg.lane_log_drain = Duration::from_secs(30);
+    cfg
+}
+
+async fn ready_env(
+    tmp: &TempDir,
+    port: u16,
+) -> (ForemandDaemon, Arc<RecordingBroker>, Arc<GatedPosixRuntime>) {
+    ready_env_with(logged_cfg(tmp.path()), tmp, port).await
+}
+
+async fn ready_env_with(
+    cfg: DaemonConfig,
+    tmp: &TempDir,
+    port: u16,
+) -> (ForemandDaemon, Arc<RecordingBroker>, Arc<GatedPosixRuntime>) {
+    let broker = RecordingBroker::new();
+    let rt = GatedPosixRuntime::new(port, 8, None);
+    let h = builder(tmp.path(), cfg, broker.clone(), rt.clone(), T0)
+        .start()
+        .await
+        .unwrap();
+    let sha = "a".repeat(40);
+    register_repo(h.socket_path(), None, &sha, CFG_YAML).await;
+    for issue in 1..=2 {
+        put_issue(&h, ready_issue(issue, &sha, &[&format!("src/{issue}.rs")])).await;
+    }
+    (h, broker, rt)
+}
+
+#[tokio::test]
+async fn each_generation_is_logged_scrubbed_and_settled_with_its_own_facts() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _, rt) = ready_env(&tmp, 63_100).await;
+    let sock = h.socket_path();
+    let id = launch_script(sock, 1, "echo cap=$FOREMAN_LANE_CAP; echo oops >&2").await;
+    let first = &settled(sock, &id).await[0];
+    assert_eq!(
+        (first.generation, first.exit_code, first.outcome),
+        (
+            1,
+            Some(GenerationExitCode::Zero),
+            Some(GenerationOutcome::Completed)
+        )
+    );
+    assert_eq!(first.capture_status, CaptureStatus::Complete);
+    assert_eq!((first.role, first.harness), (None, None));
+    assert_eq!(first.route, GenerationRoute::Primary);
+    assert_eq!(first.started_at_ms, T0 * 1000);
+    assert_eq!(first.ended_at_ms, Some(T0 * 1000));
+    assert!(first.duration_ms.is_some() && first.spawn_ms.is_some());
+    assert!(first.provision_ms.is_some());
+    assert_eq!((first.rounds_reported, first.followups_count), (None, None));
+    let file = format!("{id}.jsonl");
+    assert_eq!(first.log_file.as_deref(), Some(file.as_str()));
+
+    let path = tmp.path().join(LANE_LOG_DIR).join(&file);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    let texts: HashSet<_> = log_records(tmp.path(), &id)
+        .into_iter()
+        .filter_map(|record| Some(record.get("text")?.as_str()?.to_owned()))
+        .collect();
+    assert_eq!(texts, ["cap=[REDACTED]", "oops"].map(String::from).into());
+
+    rt.fail_after_spawn.store(true, Ordering::SeqCst);
+    let resume = json!({"attempt_id": id, "reason": "manual"});
+    assert!(rpc(sock, "resume", resume).await.error().is_some());
+    rt.fail_after_spawn.store(false, Ordering::SeqCst);
+    let failed = detail(sock, &id).await;
+    assert_eq!(
+        failed.lane.last_start_failure_stage,
+        Some(StartFailureStage::Activation)
+    );
+    assert_eq!(failed.generations.len(), 1);
+
+    resume_script(sock, &id, "echo again; exit 3").await;
+    let rows = settled(sock, &id).await;
+    let codes: Vec<_> = rows
+        .iter()
+        .map(|row| (row.generation, row.exit_code))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (2, Some(GenerationExitCode::Nonzero)),
+            (1, Some(GenerationExitCode::Zero))
+        ]
+    );
+    assert_eq!(detail(sock, &id).await.lane.last_start_failure_stage, None);
+    let ends: Vec<_> = log_records(tmp.path(), &id)
+        .into_iter()
+        .filter(|record| record["event"] == "generation_end")
+        .map(|record| record["gen"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ends, [1, 2]);
+    h.shutdown().await.unwrap();
+}
+
+/// Checks a hand-back with a report, and a routed lane that failed over to another harness.
+pub(super) async fn assert_native_generations(sock: &Path, reported: &str, routed: &str) {
+    let row = settled(sock, reported).await.pop().unwrap();
+    assert_eq!(row.outcome, Some(GenerationOutcome::HandBack));
+    assert_eq!(
+        (row.rounds_reported, row.followups_count),
+        (Some(2), Some(1))
+    );
+    let executed: Vec<_> = settled(sock, routed)
+        .await
+        .into_iter()
+        .map(|row| {
+            let model = row.model.unwrap();
+            (row.harness.unwrap(), model, row.role, row.account)
+        })
+        .collect();
+    let role = Some(GenerationRole::Implementer);
+    let expected = [
+        (HarnessKind::Codex, "qwen/qwen3-coder"),
+        (HarnessKind::Claude, "deepseek/deepseek-v4.1"),
+    ]
+    .map(|(harness, model)| (harness, model.to_owned(), role, LaneAccount::Routed));
+    assert_eq!(executed, expected);
+    assert_eq!(
+        settled(sock, routed).await[0].route,
+        GenerationRoute::Fallback
+    );
+}
+
+#[tokio::test]
+async fn a_design_lane_keeps_its_role_through_launch_and_resume() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("fake-claude");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = logged_cfg(tmp.path());
+    cfg.default_lane_program = None;
+    cfg.harness_commands.insert(HarnessKind::Claude, script);
+    let transport = Arc::new(RecordingTransport::default());
+    let rt = GatedPosixRuntime::new(63_800, 4, None);
+    let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, T0)
+        .with_session_transport(transport.clone())
+        .start()
+        .await
+        .unwrap();
+    let sock = h.socket_path();
+    let sha = "a".repeat(40);
+    let config = format!("{CFG_YAML}design:\n  skill: pair:design\n");
+    register_repo(sock, None, &sha, &config).await;
+    let mut design = ready_issue(3, &sha, &["docs/design.md"]);
+    design.body = design
+        .body
+        .replace("```yaml\n", "```yaml\ndesign: {for: 2}\n");
+    put_issue(&h, design).await;
+    let id = jstr(&launch_one(sock, 3).await, "attempt_id");
+    settled(sock, &id).await;
+    rpc_ok(
+        sock,
+        "resume",
+        json!({"attempt_id": id, "reason": "manual"}),
+    )
+    .await;
+    settled(sock, &id).await;
+
+    let detail = detail(sock, &id).await;
+    let designer = Some(GenerationRole::Designer);
+    assert_eq!(detail.lane.role, designer);
+    let roles: Vec<_> = detail
+        .generations
+        .iter()
+        .map(|row| (row.role, row.harness, row.model.as_deref()))
+        .collect();
+    assert_eq!(
+        roles,
+        [(designer, Some(HarnessKind::Claude), Some("fable")); 2]
+    );
+    let sessions: Vec<_> = transport.0.lock().unwrap().iter().map(|s| s.role).collect();
+    assert_eq!(sessions, [SessionRole::Designer; 2]);
+    for (role, expected) in [("designer", 2), ("implementer", 0)] {
+        let page = rpc_ok(
+            sock,
+            "observability.list_generations",
+            json!({"role": role}),
+        )
+        .await;
+        assert_eq!(
+            page["generations"].as_array().unwrap().len(),
+            expected,
+            "{role}"
+        );
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_start_from_parking_keeps_the_lane_parked_without_a_generation() {
+    let tmp = TempDir::new().unwrap();
+    let (h, broker, rt) = ready_env(&tmp, 63_200).await;
+    let sock = h.socket_path();
+    let release = rt.gate_next_successful_exit();
+    let id = jstr(&launch_one(sock, 1).await, "attempt_id");
+    park_ok(sock, &id, 52).await;
+    release.send(true).unwrap();
+    let parked = &settled(sock, &id).await[0];
+    assert_eq!(parked.current_lane_state, LaneState::ParkedArmed);
+    assert!(parked.first_observed_pr_ms.is_some());
+
+    rt.fail_after_spawn.store(true, Ordering::SeqCst);
+    let resume = json!({"attempt_id": id, "reason": "manual"});
+    assert!(rpc(sock, "resume", resume).await.error().is_some());
+    let lane = detail(sock, &id).await;
+    assert_eq!(lane.lane.state, LaneState::ParkedArmed);
+    assert_eq!(lane.lane.exit_cause, None);
+    assert_eq!(
+        lane.lane.last_start_failure_stage,
+        Some(StartFailureStage::Activation)
+    );
+    assert_eq!(lane.generations.len(), 1);
+
+    broker.fail_mint.store(true, Ordering::SeqCst);
+    let request = json!({"repo": "acme/app", "issues": [2]});
+    assert!(rpc(sock, "launch", request).await.error().is_some());
+    let store = &h.core().store;
+    let failed = store.list_lanes_for_issue("acme/app", 2).await.unwrap();
+    let lane = detail(sock, &failed[0].attempt_id).await;
+    assert_eq!(
+        lane.lane.last_start_failure_stage,
+        Some(StartFailureStage::CapabilityMint)
+    );
+    assert!(lane.generations.is_empty());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn output_held_open_by_a_detached_child_leaves_the_log_partial() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+    let (h, _, _) = ready_env_with(cfg, &tmp, 63_900).await;
+    let sock = h.socket_path();
+    let pid = FifoRendezvous::open(tmp.path().join("pid.fifo")).unwrap();
+    let mut detached = FifoRendezvous::open(tmp.path().join("detached.fifo")).unwrap();
+    let script = format!(
+        "echo done; perl -e 'use POSIX; exit if fork; POSIX::setsid(); \\
+         open(F, q(>), shift); print F qq($$\\n); close F; sleep 300' '{}'; read _ < '{}'",
+        pid.path().display(),
+        detached.path().display()
+    );
+    let id = launch_script(sock, 1, &script).await;
+    let child = pid.read_line_async(Duration::from_secs(30)).await.unwrap();
+    detached.signal().unwrap();
+    let row = settled(sock, &id).await.remove(0);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.trim().parse().unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    assert_eq!(row.exit_code, Some(GenerationExitCode::Zero));
+    assert_eq!(row.capture_status, CaptureStatus::Partial);
+    assert_eq!((row.bytes_captured, row.bytes_dropped), (Some(5), Some(0)));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_departing_exit_after_its_replacement_settles_only_its_own_generation() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _, rt) = ready_env(&tmp, 63_300).await;
+    let sock = h.socket_path();
+    let departing_gate = rt.gate_next_exit();
+    let id = jstr(&launch_one(sock, 1).await, "attempt_id");
+    park_ok(sock, &id, 52).await;
+    let live_gate = rt.gate_next_exit();
+    rpc_ok(
+        sock,
+        "resume",
+        json!({"attempt_id": id, "reason": "manual"}),
+    )
+    .await;
+    departing_gate.send(true).unwrap();
+    wait_until(
+        || async {
+            let rows = detail(sock, &id).await.generations;
+            rows[1].exit_code.is_some() && rows[1].capture_status != CaptureStatus::Active
+        },
+        "departing generation settled",
+    )
+    .await;
+    let rows = detail(sock, &id).await.generations;
+    assert_eq!((rows[0].generation, rows[0].exit_code), (2, None));
+    assert_eq!(rows[0].capture_status, CaptureStatus::Active);
+    assert_eq!(rows[1].exit_code, Some(GenerationExitCode::Nonzero));
+    assert_eq!((rows[1].outcome, rows[1].rounds_reported), (None, None));
+    assert!(rows[1].duration_ms.is_some() && rows[1].ended_at_ms.is_some());
+
+    live_gate.send(true).unwrap();
+    let rows = settled(sock, &id).await;
+    assert_eq!(rows[0].outcome, Some(GenerationOutcome::Failed));
+    h.shutdown().await.unwrap();
+}
+
+/// Leaves the captures open, as a daemon does that is killed.
+async fn reopen_captures(db_path: &Path) {
+    let profile = foreman_store::SchemaProfile::Foremand;
+    let config = foreman_store::StoreConfig::default().with_schema_profile(profile);
+    let store = Store::open_with_config(db_path, config).unwrap();
+    let reopened = store
+        .write_tx(|tx| Ok(tx.execute("UPDATE lane_generations SET capture_status = 'active'", [])?))
+        .await;
+    assert_eq!(reopened.unwrap(), 1);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_ordinal_and_reports_only_what_was_observed() {
+    for (dies_unwatched, daemon_crashed) in [(false, false), (true, false), (false, true)] {
+        let tmp = TempDir::new().unwrap();
+        let (h, _, rt) = ready_env(&tmp, 63_400).await;
+        let exit = rt.gate_next_exit();
+        let id = jstr(&launch_one(h.socket_path(), 1).await, "attempt_id");
+        let identity = *rt.exit_gates.lock().unwrap().keys().next().unwrap();
+        h.shutdown().await.unwrap();
+        if dies_unwatched {
+            let exited = rt.inner.watch_existing(identity).await.unwrap();
+            exit.send(true).unwrap();
+            exited.await.unwrap();
+        }
+        let cfg = logged_cfg(tmp.path());
+        if daemon_crashed {
+            reopen_captures(&cfg.db_path).await;
+        }
+        let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt.clone(), T0 + 60)
+            .start()
+            .await
+            .unwrap();
+        let sock = h.socket_path();
+        let reattached = &detail(sock, &id).await.generations[0];
+        assert_eq!(reattached.capture_status, CaptureStatus::Interrupted);
+        assert_eq!(
+            (reattached.ended_at_ms, reattached.duration_ms),
+            (None, None)
+        );
+        if dies_unwatched {
+            assert_eq!(
+                reattached.exit_code,
+                Some(GenerationExitCode::ExitedDuringRestart)
+            );
+        } else {
+            assert_eq!(reattached.exit_code, None);
+            exit.send(true).unwrap();
+            let row = &settled(sock, &id).await[0];
+            assert_eq!(row.generation, 1);
+            assert_eq!(row.capture_status, CaptureStatus::Interrupted);
+            assert_eq!(
+                (row.ended_at_ms, row.duration_ms),
+                (Some((T0 + 60) * 1000), None)
+            );
+        }
+        let last = log_records(tmp.path(), &id).pop().unwrap();
+        assert_eq!(last["event"], "capture_interrupted");
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// Lane logs on a disk that blocks every write, or refuses it.
+struct BrokenFiles(Arc<BrokenDisk>);
+
+struct BrokenDisk {
+    blocks: bool,
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+struct BrokenFile(Arc<BrokenDisk>);
+
+impl LaneLogFiles for BrokenFiles {
+    fn open(&self, _: &str) -> io::Result<Box<dyn LaneLogFile>> {
+        Ok(Box::new(BrokenFile(Arc::clone(&self.0))))
+    }
+
+    fn list(&self) -> io::Result<Vec<StoredLaneLog>> {
+        Ok(Vec::new())
+    }
+
+    fn remove(&self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LaneLogFile for BrokenFile {
+    fn size(&self) -> u64 {
+        0
+    }
+
+    fn append(&mut self, _: &[u8]) -> io::Result<()> {
+        if self.0.blocks {
+            let released = self.0.released.lock().unwrap();
+            drop(self.0.changed.wait_while(released, |done| !*done).unwrap());
+        }
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    fn truncate(&mut self, _: u64) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+}
+
+#[tokio::test]
+async fn a_broken_log_disk_affects_neither_the_thread_id_nor_the_login_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (blocks, expected) in [
+        (true, CaptureStatus::Partial),
+        (false, CaptureStatus::WriteFailed),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let script = tmp.path().join("fake-claude");
+        let gate = tmp.path().join("exit.fifo");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo '{{"type":"system","subtype":"init","session_id":"s-1"}}'
+i=0; while [ $i -lt 2000 ]; do echo "build output $i"; echo "warning $i" >&2; i=$((i+1)); done
+read _ < '{}'
+echo '{{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}}'
+exit 1
+"#,
+                gate.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut gate = FifoRendezvous::open(gate).unwrap();
+        let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+        cfg.default_lane_program = None;
+        cfg.harness_commands.insert(HarnessKind::Claude, script);
+        write_roles_file(
+            &cfg.roles_file_path,
+            json!({"implementer":{"model":"sonnet","effort":"high"}}),
+        );
+        let disk = Arc::new(BrokenDisk {
+            blocks,
+            released: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let rt = GatedPosixRuntime::new(63_500, 4, None);
+        let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, T0)
+            .with_lane_log_files(Arc::new(BrokenFiles(Arc::clone(&disk))))
+            .start()
+            .await
+            .unwrap();
+        let sock = h.socket_path();
+        let sha = "a".repeat(40);
+        register_repo(sock, None, &sha, CFG_YAML).await;
+        put_issue(&h, ready_issue(1, &sha, &["src/a.rs"])).await;
+        let request = json!({"repo": "acme/app", "issues": [1], "route": "claude"});
+        let id = jstr(
+            &rpc_ok(sock, "launch", request).await["launched"][0],
+            "attempt_id",
+        );
+        wait_until(
+            || async { get_lane(&h, &id).await.thread_id.as_deref() == Some("s-1") },
+            "thread ID captured",
+        )
+        .await;
+        gate.signal().unwrap();
+        let row = settled(sock, &id).await.remove(0);
+        assert_eq!(row.capture_status, expected);
+        assert_eq!(row.exit_code, Some(GenerationExitCode::NotLoggedIn));
+        assert_eq!(row.harness, Some(HarnessKind::Claude));
+        assert_eq!(row.model.as_deref(), Some("sonnet"));
+        assert_eq!(row.bytes_captured, Some(0));
+        assert!(row.bytes_dropped.unwrap() > 40_000);
+        let lane = get_lane(&h, &id).await;
+        assert_eq!(lane.state, LaneState::Exited);
+        assert_eq!(lane.exit_cause.as_deref(), Some("not_logged_in: exited(1)"));
+        *disk.released.lock().unwrap() = true;
+        disk.changed.notify_all();
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn retention_removes_expired_and_excess_logs_and_a_resumed_attempt_says_so() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _, rt) = ready_env(&tmp, 63_600).await;
+    let ended = launch_script(h.socket_path(), 1, "echo first").await;
+    settled(h.socket_path(), &ended).await;
+    let running_gate = rt.gate_next_exit();
+    let running = jstr(&launch_one(h.socket_path(), 2).await, "attempt_id");
+    h.shutdown().await.unwrap();
+
+    let dir = tmp.path().join(LANE_LOG_DIR);
+    let now = T0 + 14 * DAY_SECS;
+    let orphan = |age_days: i64, size: u64| {
+        let path = dir.join(format!("{}.jsonl", Uuid::new_v4()));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        let modified =
+            std::time::UNIX_EPOCH + Duration::from_secs((now - age_days * DAY_SECS).unsigned_abs());
+        file.set_modified(modified).unwrap();
+        path
+    };
+    let gib = 1 << 30;
+    let kept = [orphan(1, gib), orphan(2, gib / 2)];
+    let removed = [orphan(3, gib), orphan(14, 10)];
+    let unrelated = dir.join("notes.txt");
+    fs::write(&unrelated, "").unwrap();
+
+    let cfg = logged_cfg(tmp.path());
+    let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, now)
+        .start()
+        .await
+        .unwrap();
+    let sock = h.socket_path();
+    let ended_log = dir.join(format!("{ended}.jsonl"));
+    wait_until(
+        || async { !ended_log.exists() && removed.iter().all(|path| !path.exists()) },
+        "expired and excess logs removed",
+    )
+    .await;
+    assert!(kept.iter().chain([&unrelated]).all(|path| path.exists()));
+    assert!(dir.join(format!("{running}.jsonl")).exists());
+    let pruned = &detail(sock, &ended).await.generations[0];
+    assert_eq!(pruned.capture_status, CaptureStatus::Pruned);
+
+    resume_script(sock, &ended, "echo second").await;
+    settled(sock, &ended).await;
+    let header = &log_records(tmp.path(), &ended)[0];
+    assert_eq!(header["event"], "prior_generations_pruned");
+    assert_eq!(
+        (&header["up_to_gen"], &header["gen"]),
+        (&json!(1), &json!(2))
+    );
+    running_gate.send(true).unwrap();
+    h.shutdown().await.unwrap();
+}
+
+/// Lane logs whose first removal waits until the test lets it proceed.
+struct GatedRemoval {
+    logs: LaneLogDir,
+    entered: tokio::sync::mpsc::UnboundedSender<String>,
+    proceed: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl LaneLogFiles for GatedRemoval {
+    fn open(&self, name: &str) -> io::Result<Box<dyn LaneLogFile>> {
+        self.logs.open(name)
+    }
+
+    fn list(&self) -> io::Result<Vec<StoredLaneLog>> {
+        self.logs.list()
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let gate = self.proceed.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = self.entered.send(name.to_owned());
+            let _ = gate.recv();
+        }
+        self.logs.remove(name)
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_the_log_of_an_attempt_that_ran_again_since_it_was_listed() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _, rt) = ready_env(&tmp, 64_000).await;
+    let mut ids = Vec::new();
+    for issue in 1..=2 {
+        let id = launch_script(h.socket_path(), issue, "echo stale").await;
+        settled(h.socket_path(), &id).await;
+        ids.push(id);
+    }
+    h.shutdown().await.unwrap();
+    let dir = tmp.path().join(LANE_LOG_DIR);
+    let last = dir.join(format!("{}.jsonl", Uuid::new_v4()));
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(T0.unsigned_abs() + 60);
+    fs::File::create(&last)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+
+    let (entered, mut removals) = tokio::sync::mpsc::unbounded_channel();
+    let (proceed, gate) = std::sync::mpsc::channel();
+    let files = GatedRemoval {
+        logs: LaneLogDir::new(dir.clone()),
+        entered,
+        proceed: Mutex::new(Some(gate)),
+    };
+    let cfg = logged_cfg(tmp.path());
+    let h = builder(
+        tmp.path(),
+        cfg,
+        RecordingBroker::new(),
+        rt,
+        T0 + 15 * DAY_SECS,
+    )
+    .with_lane_log_files(Arc::new(files))
+    .start()
+    .await
+    .unwrap();
+    let sock = h.socket_path();
+    let removing = removals.recv().await.unwrap();
+    let (expired, resumed): (Vec<_>, Vec<_>) =
+        ids.iter().partition(|id| removing == format!("{id}.jsonl"));
+    let (expired, resumed) = (expired[0], resumed[0]);
+    resume_script(sock, resumed, "echo fresh").await;
+    settled(sock, resumed).await;
+    proceed.send(()).unwrap();
+    wait_until(|| async { !last.exists() }, "sweep reached the last log").await;
+
+    let texts: Vec<_> = log_records(tmp.path(), resumed)
+        .into_iter()
+        .filter_map(|record| Some(record.get("text")?.as_str()?.to_owned()))
+        .collect();
+    assert_eq!(texts, ["stale", "fresh"]);
+    let statuses = async |id: &str| -> Vec<_> {
+        let rows = detail(sock, id).await.generations;
+        rows.iter().map(|row| row.capture_status).collect()
+    };
+    assert_eq!(statuses(resumed).await, [CaptureStatus::Complete; 2]);
+    assert_eq!(statuses(expired).await, [CaptureStatus::Pruned]);
+    assert!(!dir.join(&removing).exists());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn counts_that_cannot_be_stored_do_not_keep_a_lane_from_settling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let (script, report) = (tmp.path().join("fake-harness"), tmp.path().join("report"));
+    let copy = format!(
+        "#!/bin/sh\ncat '{}' > \"$FOREMAN_RESULT\"\n",
+        report.display()
+    );
+    fs::write(&script, copy).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = logged_cfg(tmp.path());
+    cfg.default_lane_program = None;
+    for harness in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {
+        cfg.harness_commands.insert(harness, script.clone());
+    }
+    let (h, _, _) = ready_env_with(cfg, &tmp, 64_100).await;
+    let sock = h.socket_path();
+    let too_large = "9223372036854775808";
+    let mut attempt = None;
+    for (field, value, stored) in [
+        ("rounds", too_large, None),
+        ("followups", too_large, None),
+        ("pr", too_large, None),
+        ("rounds", "3", Some(3)),
+        ("rounds", "0", Some(0)),
+    ] {
+        let content = format!(r#"{{"outcome":"hand_back","{field}":{value}}}"#);
+        fs::write(&report, &content).unwrap();
+        let id = match attempt.take() {
+            None => jstr(&launch_one(sock, 1).await, "attempt_id"),
+            Some(id) => {
+                let resume = json!({"attempt_id": id, "reason": "manual"});
+                rpc_ok(sock, "resume", resume).await;
+                id
+            }
+        };
+        let row = settled(sock, &id).await.remove(0);
+        assert_eq!(row.exit_code, Some(GenerationExitCode::Zero), "{content}");
+        assert_eq!(row.rounds_reported, stored, "{content}");
+        let outcome = if stored.is_some() {
+            GenerationOutcome::HandBack
+        } else {
+            GenerationOutcome::Completed
+        };
+        assert_eq!(row.outcome, Some(outcome), "{content}");
+        assert_eq!(get_lane(&h, &id).await.state, LaneState::Exited);
+        assert!(h.core().store.list_port_leases().await.unwrap().is_empty());
+        attempt = Some(id);
+    }
+    h.shutdown().await.unwrap();
+}
+
+/// Checks that an error keeps its full message in every budget that can hold it, and its code in
+/// all others. Returns the length of the full response.
+async fn assert_error_fits_every_budget(
+    sock: &Path,
+    op: &str,
+    mut params: Value,
+    code: &str,
+) -> usize {
+    let full = rpc(sock, op, params.clone()).await;
+    let full_len = serde_json::to_vec(&full).unwrap().len();
+    assert_eq!(full.error().unwrap().code, code, "{op} {params}");
+    for budget in [
+        MIN_OBSERVABILITY_RESPONSE_BYTES,
+        full_len - 1,
+        full_len,
+        MAX_CONTROL_FRAME_BYTES,
+    ] {
+        let budget = budget.max(MIN_OBSERVABILITY_RESPONSE_BYTES);
+        params["max_response_bytes"] = json!(budget);
+        let reply = rpc(sock, op, params.clone()).await;
+        let len = serde_json::to_vec(&reply).unwrap().len();
+        assert!(len <= budget, "{op} {params}: {len}");
+        assert_eq!(reply.error().unwrap().code, code, "{op} {params}");
+        let kept = reply.error() == full.error();
+        assert_eq!(kept, full_len <= budget, "{op} {params}");
+    }
+    full_len
+}
+
+#[tokio::test]
+async fn pages_fit_the_callers_budget_as_serialized_and_continue_to_the_end() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _, _) = ready_env(&tmp, 63_700).await;
+    let sock = h.socket_path();
+    let id = launch_script(sock, 1, "exit 0").await;
+    settled(sock, &id).await;
+    for n in 0..60 {
+        let finding = foreman_store::NewFinding {
+            repo: "acme/app".into(),
+            issue: Some(1),
+            category: "lane".into(),
+            message: format!("{n} {}", "ü\"\n".repeat(300)),
+            created_at: "2026-12-24T00:00:00Z".into(),
+        };
+        h.core()
+            .store
+            .insert_finding_if_unique(finding)
+            .await
+            .unwrap();
+    }
+    const BUDGET: usize = 32 * 1024;
+    let (mut cursor, mut findings, mut pages) = (Value::Null, 0, 0);
+    loop {
+        let mut params = json!({"attempt_id": id, "max_response_bytes": BUDGET});
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let response = rpc(sock, "observability.lane_detail", params).await;
+        assert!(serde_json::to_vec(&response).unwrap().len() <= BUDGET);
+        let result = response.result().unwrap();
+        assert_eq!(
+            result["generations"].as_array().unwrap().len(),
+            usize::from(pages == 0)
+        );
+        findings += result["findings"].as_array().unwrap().len();
+        pages += 1;
+        cursor = result["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(findings, 60);
+    assert!(pages > 2);
+
+    let code = |reply: foreman_protocol::RpcResponse| reply.error().map(|e| e.code.clone());
+    for op in [
+        "observability.lane_detail",
+        "observability.list_generations",
+    ] {
+        for budget in [
+            MIN_OBSERVABILITY_RESPONSE_BYTES - 1,
+            MIN_OBSERVABILITY_RESPONSE_BYTES,
+            200,
+        ] {
+            let mut params = json!({"max_response_bytes": budget});
+            if op == "observability.lane_detail" {
+                params["attempt_id"] = json!(id);
+            }
+            let reply = rpc(sock, op, params).await;
+            let len = serde_json::to_vec(&reply).unwrap().len();
+            let expected = if budget < MIN_OBSERVABILITY_RESPONSE_BYTES {
+                ERR_INVALID_PARAMS
+            } else {
+                assert!(len <= budget, "{op}: {len} > {budget}");
+                ERR_PAGE_TOO_SMALL
+            };
+            assert_eq!(code(reply).as_deref(), Some(expected), "{op} {budget}");
+        }
+    }
+    for (op, params, expected) in [
+        (
+            "observability.list_generations",
+            json!({"limit": 201}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.list_generations",
+            json!({"limit": 0}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.list_generations",
+            json!({"cursor": "x"}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.list_generations",
+            json!({"repo": "x".repeat(200)}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.lane_detail",
+            json!({"attempt_id": id, "cursor": "x"}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.lane_detail",
+            json!({"attempt_id": Uuid::nil()}),
+            "not_found",
+        ),
+        (
+            "observability.list_generations",
+            json!({"extra": 1}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.list_generations",
+            json!({"role": "nobody"}),
+            ERR_INVALID_PARAMS,
+        ),
+        (
+            "observability.lane_detail",
+            json!({"attempt_id": "x"}),
+            ERR_INVALID_PARAMS,
+        ),
+    ] {
+        assert_error_fits_every_budget(sock, op, params, expected).await;
+    }
+
+    resume_script(sock, &id, "exit 0").await;
+    settled(sock, &id).await;
+    let list = async |params: Value| -> ListGenerationsResult {
+        let page = rpc_ok(sock, "observability.list_generations", params).await;
+        serde_json::from_value(page).unwrap()
+    };
+    let first = list(json!({"repo": "Acme/App", "issue": 1, "limit": 1})).await;
+    let next =
+        list(json!({"repo": "acme/app", "issue": 1, "limit": 1, "cursor": first.next_cursor}))
+            .await;
+    let generations = [&first, &next].map(|page| page.generations[0].generation);
+    assert_eq!(generations, [2, 1]);
+    assert_eq!((next.cutoff_ms, next.next_cursor), (first.cutoff_ms, None));
+
+    h.core()
+        .store
+        .write_tx(|tx| Ok(tx.execute_batch("ALTER TABLE lane_generations RENAME TO gone")?))
+        .await
+        .unwrap();
+    for op in [
+        "observability.lane_detail",
+        "observability.list_generations",
+    ] {
+        let params = if op == "observability.lane_detail" {
+            json!({"attempt_id": id})
+        } else {
+            json!({})
+        };
+        let full_len = assert_error_fits_every_budget(sock, op, params, ERR_INTERNAL).await;
+        assert!(full_len > MIN_OBSERVABILITY_RESPONSE_BYTES, "{op}");
+    }
+    h.shutdown().await.unwrap();
+}

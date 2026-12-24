@@ -8,9 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use foreman_github::{AuthScope, Priority, RateLimitBucket, RateLimitGovernor};
-use foreman_protocol::percent_encode_rfc3986;
+use foreman_protocol::redact::{REDACTED, SecretScrubber};
 use memchr::memmem;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -183,93 +182,21 @@ fn scrub_response_headers(
     safe_headers
 }
 
-struct TokenRedactor {
-    needles: Vec<Zeroizing<Vec<u8>>>,
-}
+struct TokenRedactor(SecretScrubber);
 
 impl TokenRedactor {
     fn new(token: &SecretString) -> Self {
-        let raw_tok = token.expose_secret();
-        let basic_raw = Zeroizing::new(format!("x-access-token:{raw_tok}"));
-        let basic_b64 = Zeroizing::new(BASE64_STD.encode(basic_raw.as_bytes()));
-
-        let mut needles: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(6);
-        let mut push_variants = |val: &str| {
-            if val.is_empty() {
-                return;
-            }
-            push_unique_needle(&mut needles, val.as_bytes().to_vec());
-            let pct_upper = Zeroizing::new(percent_encode_rfc3986(val));
-            push_unique_needle(&mut needles, pct_upper.as_bytes().to_vec());
-            let pct_lower = Zeroizing::new(lowercase_percent_escapes(&pct_upper));
-            push_unique_needle(&mut needles, pct_lower.as_bytes().to_vec());
-        };
-        push_variants(raw_tok);
-        push_variants(&basic_b64);
-
-        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
-        Self { needles }
+        Self(SecretScrubber::new([token.expose_secret()]))
     }
 
     fn scrub_bytes(&self, input: &[u8]) -> Vec<u8> {
-        let mut owned: Option<Zeroizing<Vec<u8>>> = None;
-        for needle in &self.needles {
-            let src = owned.as_deref().map_or(input, Vec::as_slice);
-            let mut iter = memmem::find_iter(src, needle.as_slice()).peekable();
-            if iter.peek().is_none() {
-                continue;
-            }
-            let mut out = Zeroizing::new(Vec::with_capacity(src.len()));
-            let mut last = 0;
-            for pos in iter {
-                out.extend_from_slice(&src[last..pos]);
-                out.extend_from_slice(b"[REDACTED]");
-                last = pos + needle.len();
-            }
-            out.extend_from_slice(&src[last..]);
-            owned = Some(out);
-        }
-        scrub_ghs_tokens(owned.as_deref().map_or(input, Vec::as_slice))
+        scrub_ghs_tokens(&self.0.redact_known_bytes(input))
     }
 
     fn scrub_text(&self, input: &str) -> String {
         let bytes = self.scrub_bytes(input.as_bytes());
         String::from_utf8_lossy(&bytes).into_owned()
     }
-}
-
-fn push_unique_needle(needles: &mut Vec<Zeroizing<Vec<u8>>>, candidate: Vec<u8>) {
-    let candidate = Zeroizing::new(candidate);
-    if !candidate.is_empty()
-        && !needles
-            .iter()
-            .any(|existing| existing.as_slice() == candidate.as_slice())
-    {
-        needles.push(candidate);
-    }
-}
-
-/// Lowercases only the two hex digits of `%XX` escapes while keeping literal characters intact.
-fn lowercase_percent_escapes(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            out.push(b'%');
-            out.push(bytes[i + 1].to_ascii_lowercase());
-            out.push(bytes[i + 2].to_ascii_lowercase());
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| encoded.to_owned())
 }
 
 fn is_secondary_rate_limit_text(body: &[u8]) -> bool {
@@ -351,26 +278,21 @@ fn scrub_ghs_tokens(input: &[u8]) -> Vec<u8> {
     const PREFIX: &[u8] = b"ghs_";
     const MIN_SUFFIX: usize = 20;
 
-    if input.len() < PREFIX.len() + MIN_SUFFIX {
-        return input.to_vec();
-    }
-
     let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if i + PREFIX.len() <= input.len() && &input[i..i + PREFIX.len()] == PREFIX {
-            let mut j = i + PREFIX.len();
-            while j < input.len() && (input[j].is_ascii_alphanumeric() || input[j] == b'_') {
-                j += 1;
-            }
-            if j - (i + PREFIX.len()) >= MIN_SUFFIX {
-                out.extend_from_slice(b"[REDACTED]");
-                i = j;
-                continue;
-            }
+    let mut copied = 0;
+    for at in memmem::find_iter(input, PREFIX) {
+        let suffix = &input[at + PREFIX.len()..];
+        let len = suffix
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        if at < copied || len < MIN_SUFFIX {
+            continue;
         }
-        out.push(input[i]);
-        i += 1;
+        out.extend_from_slice(&input[copied..at]);
+        out.extend_from_slice(REDACTED.as_bytes());
+        copied = at + PREFIX.len() + len;
     }
+    out.extend_from_slice(&input[copied..]);
     out
 }

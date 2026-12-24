@@ -1,6 +1,6 @@
 //! Versioned JSON RPC request and response envelopes.
 
-use std::{borrow::Cow, cmp::Reverse, fmt};
+use std::fmt;
 
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -9,6 +9,8 @@ use serde::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::redact::{REDACTED, is_sensitive_key, looks_like_secret};
 
 pub use crate::admin::{
     FounderNoticeAckParams as NoticeAckParams, FounderNoticeAckResult as NoticeAckResult,
@@ -397,8 +399,6 @@ pub enum RpcPayload {
 }
 
 const MAX_DEBUG_DEPTH: usize = 32;
-const REDACTED: &str = "[REDACTED]";
-const PEM_BEGIN: &str = "-----BEGIN ";
 
 struct Redacted;
 
@@ -406,131 +406,6 @@ impl fmt::Debug for Redacted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(REDACTED)
     }
-}
-
-/// Identifies credential fields after normalizing ASCII case and hyphens.
-pub fn is_sensitive_key(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "token",
-        "env",
-        "secret",
-        "secret_b64",
-        "capability",
-        "private_key",
-        "pem",
-        "authorization",
-        "proxy_authorization",
-        "api_key",
-        "password",
-        "passphrase",
-        "credential",
-        "credentials",
-        "bearer",
-        "jwt",
-        "cookie",
-        "set_cookie",
-    ];
-    const SUFFIX: &[&str] = &[
-        "_token",
-        "_secret",
-        "_secret_b64",
-        "_pem",
-        "_api_key",
-        "_private_key",
-        "_password",
-        "_capability",
-        "_credential",
-        "_credentials",
-        "_authorization",
-    ];
-    let k = key.to_ascii_lowercase().replace('-', "_");
-    EXACT.contains(&k.as_str()) || SUFFIX.iter().any(|s| k.ends_with(s))
-}
-
-fn looks_like_secret(value: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "ghs_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghr_",
-        "github_pat_",
-        "cap_v1_",
-        "sk-ant-",
-        "sk-proj-",
-        "xoxb-",
-        "xoxp-",
-        "ya29.",
-        PEM_BEGIN,
-    ];
-    let t = value.trim();
-    if MARKERS.iter().any(|m| t.contains(m)) || (t.starts_with("sk-") && t.len() >= 16) {
-        return true;
-    }
-    ["bearer ", "basic "].iter().any(|prefix| {
-        t.get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-            && {
-                let rest = t[prefix.len()..].trim();
-                !rest.is_empty() && !rest.contains(char::is_whitespace)
-            }
-    })
-}
-
-/// Scrubs non-blank known credentials, PEM blocks, and recognized token forms while retaining surrounding diagnostic text.
-pub fn redact_secrets(text: &str, known: &[&str]) -> String {
-    let mut known: Vec<_> = known
-        .iter()
-        .copied()
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    known.sort_unstable_by_key(|s| Reverse(s.len()));
-    let mut text = Cow::Borrowed(text);
-    for secret in known {
-        if text.contains(secret) {
-            text = Cow::Owned(text.replace(secret, REDACTED));
-        }
-    }
-
-    let mut redacted = String::with_capacity(text.len());
-    let mut remaining = text.as_ref();
-    while let Some((before, pem)) = remaining.split_once(PEM_BEGIN) {
-        redact_words(before, &mut redacted);
-        redacted.push_str(REDACTED);
-        remaining = pem
-            .split_once("-----END ")
-            .and_then(|(_, end)| end.split_once("-----"))
-            .map_or("", |(_, after)| after);
-    }
-    redact_words(remaining, &mut redacted);
-    redacted
-}
-
-fn redact_words(text: &str, output: &mut String) {
-    for (index, chunk) in text.split(REDACTED).enumerate() {
-        if index != 0 {
-            output.push_str(REDACTED);
-        }
-        let mut after_auth_scheme = false;
-        for segment in chunk.split_inclusive(word_separator) {
-            let word = segment.trim_end_matches(word_separator);
-            if !word.is_empty() {
-                let hide = after_auth_scheme || looks_like_secret(word);
-                output.push_str(if hide { REDACTED } else { word });
-                after_auth_scheme =
-                    word.eq_ignore_ascii_case("Bearer") || word.eq_ignore_ascii_case("Basic");
-            }
-            output.push_str(&segment[word.len()..]);
-        }
-    }
-}
-
-fn word_separator(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '"' | '\'' | '`' | '=' | ':' | ',' | ';' | '[' | ']' | '{' | '}' | '(' | ')'
-        )
 }
 
 struct RedactedValue<'a>(&'a Value, usize);
@@ -836,6 +711,7 @@ impl<'de> Deserialize<'de> for RpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::redact_secrets;
     use serde_json::json;
 
     #[test]

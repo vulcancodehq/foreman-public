@@ -1,3 +1,4 @@
+use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{HarnessKind, IssueRelationKind, LaneAccount, MergeableLocal};
 use foreman_store::lanes::LaneReservation;
 use foreman_store::test_support::{
@@ -484,6 +485,7 @@ async fn lane_configuration_survives_schema_upgrade_and_reservation() {
                 issue: 8,
                 route: "default".to_owned(),
                 account: LaneAccount::Primary,
+                role: Some(GenerationRole::Implementer),
                 skill: Some("pair:implement".to_owned()),
                 role_selection: Some(implementer.clone()),
                 workspace_path: None,
@@ -524,8 +526,55 @@ async fn lane_configuration_survives_schema_upgrade_and_reservation() {
 }
 
 #[tokio::test]
+async fn migration_0019_keeps_existing_lanes_without_inventing_generations() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        configure_writer_connection(&conn).unwrap();
+        let migrations = SchemaProfile::Foremand.builtin_migrations();
+        let cutoff = migrations.partition_point(|migration| migration.version <= 18);
+        run_migrations(&mut conn, &migrations[..cutoff], 100).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repos (repo, default_branch) VALUES ('org/app', 'main');
+             INSERT INTO lanes (attempt_id, repo, issue, attempt_num, state, route, account,
+                                started_at, pid, start_time_ns, role_harness, role_model)
+             VALUES ('legacy', 'org/app', 7, 1, 'running', 'default', 'primary', 100, 42, 77,
+                     'claude', 'opus');
+             INSERT INTO departing_lane_processes (attempt_id, port_base, pid, start_time_ns)
+             VALUES ('legacy', 51000, 41, 76);",
+        )
+        .unwrap();
+    }
+    let store = Store::open_with_config(
+        &db_path,
+        StoreConfig::default().with_schema_profile(SchemaProfile::Foremand),
+    )
+    .unwrap();
+    let (lane, items) = store
+        .lane_detail("legacy", None, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((lane.role, lane.last_start_failure_stage), (None, None));
+    assert!(items.is_empty());
+    let departing = store.list_departing_lane_processes().await.unwrap();
+    assert_eq!(departing[0].1.generation, None);
+    let process = store.generation_of_process("legacy", 42, Some(77)).await;
+    assert_eq!(process.unwrap(), None);
+    let next: i64 = store
+        .read(|conn| Ok(conn.query_row("SELECT next_generation FROM lanes", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(next, 1);
+    let kept = store.get_lane("legacy").await.unwrap().unwrap();
+    assert_eq!(kept.role_selection.unwrap().model.as_deref(), Some("opus"));
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 16), (SchemaProfile::Full, 15, 18)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 16), (SchemaProfile::Full, 15, 19)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1379,7 +1428,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
         .collect();
     assert_eq!(
         foremand_versions,
-        vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18]
+        vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19]
     );
     foremand_store.shutdown().await.unwrap();
 
@@ -1401,7 +1450,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
         ]
     );
 

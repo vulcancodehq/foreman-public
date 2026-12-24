@@ -60,6 +60,7 @@ Exit status follows the Foreman CLI contract:
 | Main loop   | [exec](#foreman-exec)                         | Daemon RPC    | Acquires a resource slot lease, runs command with heartbeats, and releases on exit         | None        |
 | Supervision | [status](#foreman-status)                     | Daemon RPC    | None; global or single-repo daemon status, lanes, notices, and webhook stats               | Read-only   |
 | Supervision | [lanes](#foreman-lanes)                       | Daemon RPC    | None; lists active or all implementer lanes for a repository                               | Read-only   |
+| Supervision | [logs](#foreman-logs)                         | Local files   | None; shows scrubbed lane output or a daemon's log                                         | Read-only   |
 | Supervision | [stop](#foreman-stop)                         | Daemon RPC    | Signals lane process group and revokes capability token                                    | `--dry-run` |
 | Supervision | [resume](#foreman-resume)                     | Daemon RPC    | Wakes a `parked_armed` or `exited` lane and spawns a resumed run                           | `--dry-run` |
 | Supervision | [retire](#foreman-retire)                     | Daemon RPC    | Retires a lane cleanly under founder or `recovery-followup` authority                      | `--dry-run` |
@@ -606,6 +607,54 @@ When Foreman observes a linked PR at exit, it fills an empty `pr_number`. Ingest
 Rows with a recorded `skill` include it in JSON. Resume uses that skill for the lane prompt. Older rows omit `skill`. On resume, they use `design.skill` for design issues and `implementer.skill` for other issues.
 
 When Foreman accepts a lane-reported outcome, `exit_cause` appends it to the process cause, for example `exited(0): hand_back (spec_gap)` when the lane also reports a valid cause.
+
+#### foreman logs
+
+```sh
+foreman logs lane <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--gen <N>] [--tail <N>] [--follow] [--raw] [--json]
+foreman logs design <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--gen <N>] [--tail <N>] [--follow] [--raw] [--json]
+foreman logs daemon <foremand | brokerd | relayd | reviewerd | qad | diagd> [--tail <N>] [--follow] [--err] [--json]
+```
+
+`logs lane` shows the output of one generation of a lane attempt. A generation is one run of the lane process: the launch, or a later resume. Without `--gen`, the newest generation is shown. `logs design` does the same and accepts only design lanes.
+
+- `issue:<N>` and `pr:<N>` select the newest attempt that ran. A bare number is refused because it could mean either.
+- Without `--repo`, the repository is the current checkout's if `foremand` manages it. Otherwise it is the only repository that matches. When several match, the command lists them and exits `2`.
+- `--tail <N>` limits the output to the last `N` records, or lines for `logs daemon`. `logs daemon` shows the last 200 lines by default.
+- `--raw` prints the stored JSONL records unchanged. They are already scrubbed. No option shows unscrubbed output.
+- `--json` prints one object with `attempt_id`, `generation`, `summary` and `records`, or `path` and `lines` for `logs daemon`. With `--follow`, it prints one JSON object per line instead.
+- `--follow` prints new records until the generation ends, its log is full or removed, or `SIGINT`. All of these exit `0`, unless the generation ended without a record. It keeps going while `foremand` is offline, and exits `2` when `foremand` refuses it or cannot be verified.
+
+`foremand` must run to resolve `issue:<N>` or `pr:<N>`. With an attempt UUID, the command falls back to the local file when `foremand` is offline. `logs design` and `--repo` then show a generation only if its own `generation_start` record names that role and repository. The exit status is `1` when nothing matches, the generation has no records or the output is gone, and `2` on usage or runtime errors.
+
+**Lane logs.** `foremand` writes the output of each attempt to `~/Library/Logs/foreman/lanes/<attempt UUID>.jsonl` (`0600` in a `0700` directory). Each record has `v`, `ts_ms`, `gen`, `seq` and `stream`. `stdout` and `stderr` records carry one line of `text`. `meta` records carry an `event`, such as `generation_start`, `generation_end`, `capture_interrupted` or `cap_reached`.
+
+Before it stores a line, `foremand` replaces the lane capability, credentials that it recognizes by name or format, and PEM blocks, and makes terminal control characters visible. Free text can still contain secrets that it cannot recognize, so treat the logs as sensitive.
+
+Foreman leaves out output that it cannot check, and records how many bytes that is:
+
+- a line longer than 64 KiB as stored, or one that is not UTF-8 (`record_suppressed`). Such a line can hide the start of a PEM block, so the lines after it on the same stream are withheld until a PEM end marker or the next generation (`text_withheld`)
+- output dropped because the lane wrote faster than it could be read or stored (`stream_discontinuity`), with the same effect on the lines after it
+- a last line without a newline (`fragment_discarded`).
+
+One log holds at most 32 MiB. After that, output is dropped and the lane keeps running. A full or failing disk does not affect the lane either. Foreman removes a log 14 days after its attempt last ran, and removes the oldest completed logs first while all logs together exceed 2 GiB. It deletes the stored details of a generation after 90 days.
+
+`summary.capture_status` reports the state of the log. `summary` is `null` while `foremand` is offline.
+
+| Status         | Meaning                                                                   |
+| -------------- | ------------------------------------------------------------------------- |
+| `active`       | The generation is running                                                 |
+| `complete`     | All output is stored, apart from redacted secrets                         |
+| `partial`      | Some output was dropped or withheld                                       |
+| `truncated`    | The log reached 32 MiB                                                    |
+| `interrupted`  | `foremand` stopped while the lane was running. Later output is not stored |
+| `write_failed` | Writing failed                                                            |
+| `pruned`       | Retention removed the log                                                 |
+| `unavailable`  | No output was stored                                                      |
+
+**Daemon logs.** `logs daemon` reads `~/Library/Logs/foreman/foremand.{out,err}.log`, or `/var/log/foreman/<service>/<service>{,.err}.log` for a sidecar. `--err` selects the standard error log. It needs no `sudo`.
+
+The command refuses a log that is a link or is in a linked directory, has more than one link, belongs to another account or is writable by others.
 
 #### foreman stop
 

@@ -11,6 +11,7 @@ mod goal_flags;
 mod lane_gh_wrapper;
 use upgrade::lane_pair;
 mod local_inspect;
+mod logs;
 mod posix;
 mod refine_measure;
 mod relay_gh;
@@ -68,6 +69,7 @@ use crate::local_inspect::{
     run_ci_profile, run_config, run_context, run_diagnostic, run_handover, run_init, run_lanes,
     run_project_sync, run_recovery_prompt, run_state,
 };
+use crate::logs::{Daemon as LogDaemon, MAX_LANE_TAIL, Selector as LogSelector, run_logs};
 use crate::refine_measure::{MeasureArgs, RefineArgs, run_measure, run_refine};
 use crate::routes::{RoutesArgs, run_routes};
 use crate::rpc_client::{
@@ -211,6 +213,8 @@ enum Command {
     Config(ConfigArgs),
     /// List active or all implementer lanes for a repository via `foremand`.
     Lanes(LanesArgs),
+    /// Show scrubbed lane output or a daemon's log from local files.
+    Logs(LogsArgs),
     /// Summarize bounded lane and event activity over a time window via `foremand`.
     Activity(ActivityArgs),
     /// Generate a structured coordinator handover summary via `foremand`.
@@ -472,6 +476,59 @@ pub(crate) struct ExecArgs {
         value_name = "COMMAND"
     )]
     pub(crate) command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LogsArgs {
+    #[command(subcommand)]
+    pub(crate) source: LogSource,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum LogSource {
+    /// Show the scrubbed output of a lane generation.
+    Lane(LaneLogArgs),
+    /// Show the scrubbed output of a design lane generation.
+    Design(LaneLogArgs),
+    /// Show the log of a Foreman daemon.
+    Daemon(DaemonLogArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LaneLogArgs {
+    /// Attempt UUID, `issue:<N>` or `pr:<N>` for the newest attempt.
+    #[arg(value_name = "SELECTOR")]
+    pub(crate) selector: LogSelector,
+    /// Repository of the issue or pull request (default: the current checkout's).
+    #[arg(long, value_name = "REPO")]
+    pub(crate) repo: Option<String>,
+    /// Generation of the attempt (default: the newest).
+    #[arg(long = "gen", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) generation: Option<u32>,
+    /// Show only the last N records.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(..=MAX_LANE_TAIL))]
+    pub(crate) tail: Option<u32>,
+    /// Keep printing new records until the generation ends.
+    #[arg(long)]
+    pub(crate) follow: bool,
+    /// Print the stored, already scrubbed JSONL records unchanged.
+    #[arg(long)]
+    pub(crate) raw: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DaemonLogArgs {
+    #[arg(value_enum, value_name = "DAEMON")]
+    pub(crate) daemon: LogDaemon,
+    /// Show the last N lines (default: 200).
+    #[arg(long, value_name = "N")]
+    pub(crate) tail: Option<usize>,
+    /// Keep printing new lines until interrupted.
+    #[arg(long)]
+    pub(crate) follow: bool,
+    /// Read the standard error log.
+    #[arg(long)]
+    pub(crate) err: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1460,6 +1517,7 @@ fn dispatch(
         Command::State(args) => run_state(rpc, args),
         Command::Config(args) => run_config(rpc, args),
         Command::Lanes(args) => run_lanes(rpc, args),
+        Command::Logs(args) => run_logs(rpc, args),
         Command::Activity(args) => run_activity(rpc, args),
         Command::Handover(args) => run_handover(rpc, args),
         Command::RecoveryPrompt(args) => run_recovery_prompt(rpc, args),

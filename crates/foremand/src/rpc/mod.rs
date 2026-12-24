@@ -4,6 +4,7 @@
 mod events;
 mod founder;
 mod lane;
+mod observability;
 mod slots;
 
 pub use founder::RpcServer;

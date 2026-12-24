@@ -864,6 +864,7 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
             issue,
             route: "default".into(),
             account: acct,
+            role: None,
             skill: None,
             role_selection: None,
             workspace_path: Some(format!("/ws/{issue}")),
@@ -986,11 +987,25 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     ));
 
     assert!(matches!(
-        s.park_lane_armed_at("a1", Some(77), 1_500).await,
+        s.transition_lane_at(
+            "a1",
+            LaneTransition::ParkedArmed {
+                pr_number: Some(77)
+            },
+            1_500
+        )
+        .await,
         Err(StoreError::InvalidLaneTransition { .. })
     ));
     assert!(matches!(
-        s.park_lane_armed_at("missing", Some(77), 1_500).await,
+        s.transition_lane_at(
+            "missing",
+            LaneTransition::ParkedArmed {
+                pr_number: Some(77)
+            },
+            1_500
+        )
+        .await,
         Err(StoreError::NotFound { .. })
     ));
     let run = LaneTransition::Running {
@@ -1065,7 +1080,16 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
             .as_deref(),
         Some("agy-conv-matched")
     );
-    let parked = s.park_lane_armed_at("a1", Some(77), 1_500).await.unwrap();
+    let parked = s
+        .transition_lane_at(
+            "a1",
+            LaneTransition::ParkedArmed {
+                pr_number: Some(77),
+            },
+            1_500,
+        )
+        .await
+        .unwrap();
     assert_eq!(parked.ended_at, Some(1_500));
     assert!(
         s.update_lane_thread_id_if_matches(LaneThreadIdUpdate {
@@ -1106,10 +1130,16 @@ async fn atomic_lane_reservation_capability_update_parked_at_and_webhook_delete(
     );
     s.transition_lane("a1", run).await.unwrap();
     assert_eq!(
-        s.park_lane_armed_at("a1", Some(77), 1_600)
-            .await
-            .unwrap()
-            .ended_at,
+        s.transition_lane_at(
+            "a1",
+            LaneTransition::ParkedArmed {
+                pr_number: Some(77)
+            },
+            1_600
+        )
+        .await
+        .unwrap()
+        .ended_at,
         Some(1_600)
     );
     let merged = s

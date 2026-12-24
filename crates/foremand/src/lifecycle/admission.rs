@@ -170,6 +170,7 @@ pub(super) enum PreparedLaneExecution {
 }
 
 pub(super) struct PlannedIssueLaunch {
+    pub(super) role: LaneRole,
     pub(super) resolved_route: ResolvedRoute,
     pub(super) privilege: PrivilegeStrategy,
     pub(super) execution: PreparedLaneExecution,
@@ -458,6 +459,7 @@ impl LaneLifecycle {
                 skill: skill.to_owned(),
                 role_selection: Some(role_selection),
                 spawn: PlannedIssueLaunch {
+                    role,
                     resolved_route,
                     privilege,
                     execution: PreparedLaneExecution::NativeHarness(Box::new(inv)),

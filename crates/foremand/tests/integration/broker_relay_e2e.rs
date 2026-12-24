@@ -217,7 +217,8 @@ async fn full_foremand_brokerd_relayd_capability_chain_lane_socket_and_conflict_
         broker_founder_sock.display(),
         my_uid,
     );
-    let cfg = DaemonConfig::from_yaml_str(&cfg_yaml).unwrap();
+    let mut cfg = DaemonConfig::from_yaml_str(&cfg_yaml).unwrap();
+    cfg.lane_logs_dir = dir.join("logs");
     let endpoints = SidecarEndpoints {
         broker: broker_founder_sock.clone(),
         relay: relay_sock.clone(),
@@ -820,6 +821,22 @@ async fn lane_socket_enforces_uid_account_binding_state_reattach_and_stream_revo
                 Some("forbidden"),
                 "expected EOF or forbidden for unauthorized UID"
             ),
+        }
+    }
+
+    for uid in [UID_PRIMARY, UID_ROUTED] {
+        auth.set_uid(uid);
+        for op in [
+            "observability.list_generations",
+            "observability.lane_detail",
+        ] {
+            let params = json!({ "capability": token, "attempt_id": attempt_id });
+            let refused = rpc_call(&lane_sock, op, params).await;
+            assert_eq!(
+                refused.error().map(|e| e.code.as_str()),
+                Some("forbidden"),
+                "{op} as UID {uid}"
+            );
         }
     }
 

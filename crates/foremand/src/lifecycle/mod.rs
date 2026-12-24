@@ -24,18 +24,25 @@ use crate::workspace_access::{
     WorkspaceAccessPreparer, WorkspaceReclaimManager,
 };
 
+use output_log::LaneLogs;
+use telemetry::BoundGeneration;
+
 mod admission;
 mod lane_monitor;
 mod lane_result;
 mod launch;
 mod linked_pulls;
+mod log_dir;
 mod mirror_auth;
+mod output_log;
 mod queued_launch;
 mod resume;
 mod supervisor;
+mod telemetry;
 mod verify;
 
 pub(crate) use lane_monitor::LaneMonitor;
+pub use log_dir::{LaneLogDir, LaneLogFile, LaneLogFiles, StoredLaneLog};
 pub use mirror_auth::{EnvMirrorAuthProvider, MirrorAuthProvider};
 pub use resume::ResumeLaneRequest;
 
@@ -132,6 +139,7 @@ struct GenerationHandle {
     cap_exp_unix: Option<i64>,
     tmpdir: Option<PathBuf>,
     watch_generation: u64,
+    bound: Option<BoundGeneration>,
     phase: GenerationPhase,
 }
 
@@ -164,6 +172,7 @@ pub struct LaneLifecycle {
     core: Arc<DaemonCore>,
     runtime: Arc<dyn LaneRuntime>,
     session_transport: Arc<dyn SessionTransport>,
+    lane_logs: LaneLogs,
     mirrors: Arc<MirrorManager>,
     base_trees: Arc<BaseTreeManager>,
     workspace_access: Arc<dyn WorkspaceAccessPreparer>,
@@ -207,11 +216,13 @@ impl LaneLifecycle {
             deleter,
         )?;
         let mirror_auth = mirror_auth.unwrap_or_else(|| Arc::new(EnvMirrorAuthProvider::new()));
+        let lane_logs = LaneLogs::new(Arc::new(LaneLogDir::new(cfg.lane_logs_dir.clone())));
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
             core,
             runtime,
             session_transport: Arc::new(DirectPipeTransport),
+            lane_logs,
             mirrors,
             base_trees,
             workspace_access,
@@ -232,6 +243,11 @@ impl LaneLifecycle {
 
     pub(crate) fn with_session_transport(mut self, transport: Arc<dyn SessionTransport>) -> Self {
         self.session_transport = transport;
+        self
+    }
+
+    pub(crate) fn with_lane_log_files(mut self, files: Arc<dyn LaneLogFiles>) -> Self {
+        self.lane_logs = LaneLogs::new(files);
         self
     }
 

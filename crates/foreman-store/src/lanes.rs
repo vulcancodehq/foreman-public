@@ -1,5 +1,6 @@
 //! Implementer lane lifecycle persistence and state-transition enforcement (`lanes` table).
 
+use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{
     HarnessKind, LaneAccount, LaneState, MAX_CAPABILITY_TTL_SECS, ParseEnumError, sha256_hex,
 };
@@ -8,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult, sql_to_u16, sql_to_u32, u64_to_sql};
 use crate::events::{EventPruneStats, NewEvent};
+use crate::lane_generations::{
+    GenerationExit, LaneTelemetry, NewLaneGeneration, insert_generation_on,
+    last_pruned_generation_on, record_telemetry_on, settle_generations_on,
+};
 use crate::scheduler::parse_rfc3339_to_unix;
 use crate::sidecar::{OwedFollowUp, settle_arm_on, settle_lanes_on};
 use crate::sql::{RowExt as _, opt_u64_to_sql, query_opt, query_vec};
@@ -171,6 +176,8 @@ pub struct DepartingProcess {
     pub pid: u32,
     pub start_time_ns: u64,
     pub port_base: u16,
+    /// `None` for a process recorded before generations were.
+    pub generation: Option<u32>,
 }
 
 /// Typed state transition applied to an existing lane record.
@@ -218,12 +225,33 @@ pub enum LaneTransition {
         ended_at: i64,
         exit_cause: String,
     },
+    /// Applies `then` and records `telemetry` in the same commit.
+    WithTelemetry {
+        telemetry: LaneTelemetry,
+        then: Box<LaneTransition>,
+    },
 }
 
 impl LaneTransition {
+    /// Settles the lane's ended generations in the commit of this transition.
+    pub fn ending(self, exits: Vec<GenerationExit>) -> Self {
+        if exits.is_empty() {
+            return self;
+        }
+        self.with_telemetry(LaneTelemetry::GenerationsEnded(exits))
+    }
+
+    pub fn with_telemetry(self, telemetry: LaneTelemetry) -> Self {
+        Self::WithTelemetry {
+            telemetry,
+            then: Box::new(self),
+        }
+    }
+
     /// Returns the target [`LaneState`] for this transition.
-    pub const fn target_state(&self) -> LaneState {
+    pub fn target_state(&self) -> LaneState {
         match self {
+            Self::WithTelemetry { then, .. } => then.target_state(),
             Self::Running { .. } => LaneState::Running,
             Self::ParkedArmed { .. } | Self::ParkedArmedWithDepartingProcess { .. } => {
                 LaneState::ParkedArmed
@@ -338,11 +366,21 @@ impl RoutePersistUpdate {
 
 /// One generation, identified by the attempt in its lease.
 pub struct SpawnedLaneActivation {
+    pub generation: NewLaneGeneration,
     pub lease: crate::PortLeaseRecord,
     pub pid: u32,
     pub start_time_ns: Option<i64>,
     pub capability: LaneCapability,
     pub route_update: Option<RoutePersistUpdate>,
+}
+
+/// A lane whose process became its newest generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedLane {
+    pub lane: LaneRecord,
+    pub generation: u32,
+    /// Newest earlier generation whose output retention removed.
+    pub pruned_through: Option<u32>,
 }
 
 impl Store {
@@ -475,7 +513,7 @@ impl Store {
         self.read(|conn| {
             query_vec(
                 conn,
-                "SELECT attempt_id, pid, start_time_ns, port_base
+                "SELECT attempt_id, pid, start_time_ns, port_base, generation
                  FROM departing_lane_processes ORDER BY attempt_id, port_base",
                 [],
                 |row| {
@@ -489,6 +527,8 @@ impl Store {
                                 row.get(3)?,
                                 "departing_lane_processes.port_base",
                             )?,
+                            generation: row
+                                .get_opt_u32(4, "departing_lane_processes.generation")?,
                         },
                     ))
                 },
@@ -606,19 +646,15 @@ impl Store {
         .await
     }
 
-    /// Park the lane and record the time used for PR attention in the same commit.
-    pub async fn park_lane_armed_at(
+    /// Like [`Self::transition_lane`], with the time that a parked lane records for PR attention.
+    pub async fn transition_lane_at(
         &self,
         attempt_id: &str,
-        pr_number: Option<u64>,
-        parked_at: i64,
+        transition: LaneTransition,
+        at: i64,
     ) -> StoreResult<LaneRecord> {
-        self.transition_lane_inner(
-            attempt_id,
-            LaneTransition::ParkedArmed { pr_number },
-            Some(parked_at),
-        )
-        .await
+        self.transition_lane_inner(attempt_id, transition, Some(at))
+            .await
     }
 
     async fn transition_lane_inner(
@@ -679,34 +715,7 @@ impl Store {
         transition: LaneTransition,
         parked_at: Option<i64>,
     ) -> impl FnOnce(&Transaction<'_>) -> StoreResult<LaneRecord> {
-        move |tx| {
-            let current = require_lane_tx(tx, &attempt_id)?;
-            let target = transition.target_state();
-            let keeps_lease = matches!(
-                transition,
-                LaneTransition::ParkedArmedWithDepartingProcess { .. }
-            );
-            let allowed = match transition {
-                LaneTransition::RetiredWithoutProcess { .. } => {
-                    current.state == LaneState::Starting && current.pid.is_none()
-                }
-                _ => can_transition_lane_state(current.state, target),
-            };
-            if !allowed {
-                return Err(StoreError::InvalidLaneTransition {
-                    attempt_id,
-                    from: current.state,
-                    to: target,
-                });
-            }
-
-            Self::persist_lane_transition(tx, &current, transition, parked_at)?;
-
-            if !target.is_live() && !keeps_lease {
-                Self::delete_port_lease_on(tx, &attempt_id)?;
-            }
-            require_lane_tx(tx, &attempt_id)
-        }
+        move |tx| apply_transition_on(tx, attempt_id, transition, parked_at)
     }
 
     fn persist_lane_transition(
@@ -730,6 +739,10 @@ impl Store {
             } => {
                 return write_lane_process(tx, attempt_id, target, (pid, start_time_ns), thread_id);
             }
+            LaneTransition::WithTelemetry { telemetry, then } => {
+                record_telemetry_on(tx, attempt_id, &telemetry)?;
+                return Self::persist_lane_transition(tx, current, *then, parked_at);
+            }
             LaneTransition::ParkedArmed { pr_number } => {
                 return write_parked_lane(tx, current, pr_number, parked_at);
             }
@@ -752,21 +765,7 @@ impl Store {
                 ended_at,
                 pr_number,
             } => {
-                let pr_number = opt_u64_to_sql(pr_number, "lanes.pr_number")?;
-                tx.execute(
-                    "UPDATE lanes
-                     SET state = ?2,
-                         pid = NULL,
-                         start_time_ns = NULL,
-                         exit_cause = ?3,
-                         ended_at = ?4,
-                         pr_number = COALESCE(pr_number, ?5),
-                         token_sha256 = NULL,
-                         token_exp_unix = NULL
-                     WHERE attempt_id = ?1",
-                    params![attempt_id, target.as_str(), exit_cause, ended_at, pr_number],
-                )?;
-                return Ok(());
+                return write_exited_lane(tx, attempt_id, exit_cause, ended_at, pr_number);
             }
             LaneTransition::Merged {
                 pr_number,
@@ -834,7 +833,7 @@ impl Store {
     pub async fn activate_spawned_lane(
         &self,
         activation: SpawnedLaneActivation,
-    ) -> StoreResult<LaneRecord> {
+    ) -> StoreResult<ActivatedLane> {
         self.write_tx(Self::apply_activation(activation)).await
     }
 
@@ -844,7 +843,7 @@ impl Store {
         activation: SpawnedLaneActivation,
         event: NewEvent,
         now: i64,
-    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+    ) -> StoreResult<(ActivatedLane, i64, EventPruneStats)> {
         self.write_tx_with_event(event, now, Self::apply_activation(activation))
             .await
     }
@@ -857,18 +856,18 @@ impl Store {
         settled: OwedFollowUp,
         event: NewEvent,
         now: i64,
-    ) -> StoreResult<(LaneRecord, i64, EventPruneStats)> {
+    ) -> StoreResult<(ActivatedLane, i64, EventPruneStats)> {
         self.write_tx_with_event(event, now, move |tx| {
-            let lane = Self::apply_activation(activation)(tx)?;
-            settle_lanes_on(tx, &lane.repo, settled, now)?;
-            Ok(lane)
+            let activated = Self::apply_activation(activation)(tx)?;
+            settle_lanes_on(tx, &activated.lane.repo, settled, now)?;
+            Ok(activated)
         })
         .await
     }
 
     fn apply_activation(
         activation: SpawnedLaneActivation,
-    ) -> impl FnOnce(&Transaction<'_>) -> StoreResult<LaneRecord> {
+    ) -> impl FnOnce(&Transaction<'_>) -> StoreResult<ActivatedLane> {
         move |tx| {
             let lease = activation.lease;
             let id = &lease.attempt_id;
@@ -887,6 +886,8 @@ impl Store {
                     lease.port_base, capability.id, route, thread_id, capability.token_sha256,
                     capability.exp_unix],
             )?;
+            let process = (activation.pid, activation.start_time_ns);
+            let generation = insert_generation_on(tx, id, process, &activation.generation)?;
             Self::delete_departing_process_on(tx, id, lease.port_base)?;
             Self::write_port_lease_on(tx, &lease)?;
             let now = parse_rfc3339_to_unix(&lease.leased_at).unwrap_or(current.started_at);
@@ -896,22 +897,16 @@ impl Store {
                 current.issue,
                 now,
             )?;
-            require_lane_tx(tx, id)
+            let lane = require_lane_tx(tx, id)?;
+            Ok(ActivatedLane {
+                lane,
+                generation,
+                pruned_through: last_pruned_generation_on(tx, id)?,
+            })
         }
     }
 
-    /// Forgets a departed process and releases only the durable lease for its port block.
-    pub async fn delete_matching_port_lease(
-        &self,
-        attempt_id: &str,
-        port_base: u16,
-    ) -> StoreResult<()> {
-        let attempt_id = attempt_id.to_owned();
-        self.write_tx(move |tx| Self::delete_matching_port_lease_on(tx, &attempt_id, port_base))
-            .await
-    }
-
-    fn delete_matching_port_lease_on(
+    pub(crate) fn delete_matching_port_lease_on(
         tx: &Transaction<'_>,
         id: &str,
         port_base: u16,
@@ -939,11 +934,13 @@ impl Store {
     pub async fn release_port_lease_with_event(
         &self,
         attempt_id: &str,
+        exits: Vec<GenerationExit>,
         event: NewEvent,
         now: i64,
     ) -> StoreResult<((), i64, EventPruneStats)> {
         let attempt_id = attempt_id.to_owned();
         self.write_tx_with_event(event, now, move |tx| {
+            settle_generations_on(tx, &attempt_id, &exits)?;
             Self::delete_port_lease_on(tx, &attempt_id)?;
             Ok(())
         })
@@ -1205,6 +1202,44 @@ impl Store {
     }
 }
 
+fn apply_transition_on(
+    tx: &Transaction<'_>,
+    attempt_id: String,
+    transition: LaneTransition,
+    parked_at: Option<i64>,
+) -> StoreResult<LaneRecord> {
+    if let LaneTransition::WithTelemetry { telemetry, then } = transition {
+        record_telemetry_on(tx, &attempt_id, &telemetry)?;
+        return apply_transition_on(tx, attempt_id, *then, parked_at);
+    }
+    let current = require_lane_tx(tx, &attempt_id)?;
+    let target = transition.target_state();
+    let keeps_lease = matches!(
+        transition,
+        LaneTransition::ParkedArmedWithDepartingProcess { .. }
+    );
+    let allowed = match transition {
+        LaneTransition::RetiredWithoutProcess { .. } => {
+            current.state == LaneState::Starting && current.pid.is_none()
+        }
+        _ => can_transition_lane_state(current.state, target),
+    };
+    if !allowed {
+        return Err(StoreError::InvalidLaneTransition {
+            attempt_id,
+            from: current.state,
+            to: target,
+        });
+    }
+
+    Store::persist_lane_transition(tx, &current, transition, parked_at)?;
+
+    if !target.is_live() && !keeps_lease {
+        Store::delete_port_lease_on(tx, &attempt_id)?;
+    }
+    require_lane_tx(tx, &attempt_id)
+}
+
 fn insert_reserved_lane(
     tx: &Transaction<'_>,
     repo: &str,
@@ -1219,18 +1254,18 @@ fn insert_reserved_lane(
         |row| row.get(0),
     )?;
     let attempt_num = sql_to_u32(max_attempt.saturating_add(1), "lanes.attempt_num")?;
-    let role = item.role_selection.as_ref();
+    let selection = item.role_selection.as_ref();
     tx.execute(
         "INSERT INTO lanes (
              attempt_id, repo, issue, attempt_num, state, route, account,
              pid, start_time_ns, thread_id, workspace_path, port_base,
              capability_id, pr_number, exit_cause, started_at, ended_at,
-             spawn_attempted, skill, role_harness, role_model, role_effort
+             spawn_attempted, skill, role_harness, role_model, role_effort, role
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6, ?7,
              NULL, NULL, NULL, ?8, NULL,
              ?9, NULL, NULL, ?10, NULL,
-             0, ?11, ?12, ?13, ?14
+             0, ?11, ?12, ?13, ?14, ?15
          )",
         params![
             &item.attempt_id,
@@ -1244,9 +1279,10 @@ fn insert_reserved_lane(
             &item.capability_id,
             item.started_at,
             &item.skill,
-            role.map(|role| role.harness.as_str()),
-            role.and_then(|role| role.model.as_deref()),
-            role.and_then(|role| role.effort.as_deref()),
+            selection.map(|choice| choice.harness.as_str()),
+            selection.and_then(|choice| choice.model.as_deref()),
+            selection.and_then(|choice| choice.effort.as_deref()),
+            item.role.map(GenerationRole::as_str),
         ],
     )?;
     Ok(LaneRecord {
@@ -1326,9 +1362,15 @@ fn write_departing_process(
         "departing_lane_processes.start_time_ns",
     )?;
     tx.execute(
-        "INSERT INTO departing_lane_processes (attempt_id, port_base, pid, start_time_ns)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![attempt_id, process.port_base, process.pid, start_time_ns],
+        "INSERT INTO departing_lane_processes (attempt_id, port_base, pid, start_time_ns, generation)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            attempt_id,
+            process.port_base,
+            process.pid,
+            start_time_ns,
+            process.generation
+        ],
     )?;
     Ok(())
 }
@@ -1361,6 +1403,36 @@ fn write_parked_lane(
         let exp_unix = parked_at.map_or(i64::MAX, |at| at.saturating_add(MAX_CAPABILITY_TTL_SECS));
         queue_capability_revocation(tx, cap_id, exp_unix)?;
     }
+    Ok(())
+}
+
+fn write_exited_lane(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    exit_cause: Option<String>,
+    ended_at: i64,
+    pr_number: Option<u64>,
+) -> StoreResult<()> {
+    let pr_number = opt_u64_to_sql(pr_number, "lanes.pr_number")?;
+    tx.execute(
+        "UPDATE lanes
+         SET state = ?2,
+             pid = NULL,
+             start_time_ns = NULL,
+             exit_cause = ?3,
+             ended_at = ?4,
+             pr_number = COALESCE(pr_number, ?5),
+             token_sha256 = NULL,
+             token_exp_unix = NULL
+         WHERE attempt_id = ?1",
+        params![
+            attempt_id,
+            LaneState::Exited.as_str(),
+            exit_cause,
+            ended_at,
+            pr_number
+        ],
+    )?;
     Ok(())
 }
 
@@ -1443,6 +1515,7 @@ pub struct LaneReservation {
     pub issue: u64,
     pub route: String,
     pub account: LaneAccount,
+    pub role: Option<GenerationRole>,
     pub skill: Option<String>,
     pub role_selection: Option<LaneRoleSelection>,
     pub workspace_path: Option<String>,

@@ -10,6 +10,7 @@ use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, TrustedFileError, TrustedFilePolicy, current_euid, normalize_lexical,
     read_trusted_bytes,
 };
+use foreman_protocol::observability::LANE_LOG_DIR;
 use foreman_protocol::{BROKER_SOCKET, FOREMAND_SOCKET_FILENAME, HarnessKind, LaneAccount};
 use foreman_runtime::seatbelt::validate_cache_root_path;
 use secrecy::{ExposeSecret, SecretString};
@@ -39,6 +40,7 @@ pub const DEFAULT_RPC_READ_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_RPC_WRITE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_EVENT_BROADCAST_CAPACITY: usize = 1024;
 pub const DEFAULT_STOP_GRACE_SECS: u64 = 10;
+pub const DEFAULT_LANE_LOG_DRAIN_MS: u64 = 250;
 pub const DEFAULT_PRIMARY_LANE_USER: &str = "foreman-lane";
 pub const DEFAULT_ROUTED_LANE_USER: &str = "foreman-routed";
 const MIN_LANE_CAP_TTL_SECS: i64 = 60;
@@ -319,6 +321,13 @@ pub struct DaemonConfig {
     pub pair_user_config_path: Option<PathBuf>,
     #[serde(skip)]
     pub roles_file_path: PathBuf,
+    /// Private directory of the scrubbed per-attempt output logs. `foreman logs` reads the same
+    /// fixed path, so it is not configurable.
+    #[serde(skip)]
+    pub lane_logs_dir: PathBuf,
+    /// Time that the log of an ended lane process gets to finish.
+    #[serde(skip)]
+    pub lane_log_drain: Duration,
     /// Optional per-harness executable path overrides (e.g. `agy: /usr/local/bin/agy`).
     #[serde(default)]
     pub harness_commands: BTreeMap<HarnessKind, PathBuf>,
@@ -346,6 +355,7 @@ impl DaemonConfig {
         cfg.pair_system_config_path = root.join("etc/pair/config.json");
         cfg.pair_user_config_path = Some(root.join("config/pair/config.json"));
         cfg.roles_file_path = root.join("etc/foreman/roles.json");
+        cfg.lane_logs_dir = root.join(LANE_LOG_DIR);
         cfg
     }
 
@@ -397,6 +407,10 @@ impl DaemonConfig {
             pair_system_config_path: default_pair_system_config_path(),
             pair_user_config_path: None,
             roles_file_path: PathBuf::from(ROLES_FILE_PATH),
+            lane_logs_dir: std::env::home_dir()
+                .unwrap_or_else(|| root.to_owned())
+                .join(LANE_LOG_DIR),
+            lane_log_drain: Duration::from_millis(DEFAULT_LANE_LOG_DRAIN_MS),
             harness_commands: BTreeMap::new(),
             stop_running_lanes_on_shutdown: false,
             seatbelt_write_fence: false,

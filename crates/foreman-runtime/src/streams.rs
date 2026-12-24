@@ -67,7 +67,8 @@ pub struct OutputChunk {
     pub stream: OutputStream,
     pub bytes: Vec<u8>,
     pub seq: u64,
-    /// `true` when one or more prior chunks were dropped due to subscriber backpressure.
+    /// `true` when one or more prior chunks were dropped due to subscriber backpressure. The
+    /// dropped chunks can belong to either stream.
     pub truncated: bool,
 }
 

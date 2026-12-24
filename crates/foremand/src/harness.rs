@@ -16,9 +16,10 @@ use foreman_host_config::roles::{Role, RoleChoice, RolesError, read_roles, singl
 use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, TrustedFilePolicy, current_euid, normalize_lexical, read_trusted_bytes,
 };
+use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason, is_valid_session_id};
 use foreman_runtime::seatbelt::{LANE_TOOLCHAIN_CACHES, verify_cache_account, verify_cache_root};
-use foreman_runtime::{PrivilegeStrategy, SandboxPolicy};
+use foreman_runtime::{PrivilegeStrategy, SandboxPolicy, SessionRole};
 use foreman_store::LaneRoleSelection;
 use nix::unistd::User;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,20 @@ impl LaneRole {
         match self {
             Self::Implementer => "implementer",
             Self::Designer => "designer",
+        }
+    }
+
+    pub(crate) const fn session_role(self) -> SessionRole {
+        match self {
+            Self::Implementer => SessionRole::Implementer,
+            Self::Designer => SessionRole::Designer,
+        }
+    }
+
+    pub(crate) const fn generation_role(self) -> GenerationRole {
+        match self {
+            Self::Implementer => GenerationRole::Implementer,
+            Self::Designer => GenerationRole::Designer,
         }
     }
 

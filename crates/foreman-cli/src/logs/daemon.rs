@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::files::{LogAccess, LogPath, tail_offset, visit_lines};
 use super::follow::{Cursor, Look, Pace, UntilInterrupted};
-use super::{Output, notice, stdout};
+use super::{Output, home_dir, notice, stdout};
 use crate::DaemonLogArgs;
 
 const DEFAULT_TAIL: usize = 200;
@@ -45,8 +45,7 @@ pub(super) fn run(json: bool, args: DaemonLogArgs) -> Result<i32, CliError> {
     } else {
         DEFAULT_LOG_DIR
     };
-    let home = std::env::home_dir()
-        .ok_or_else(|| CliError::runtime("cannot find the home directory; set HOME"))?;
+    let home = home_dir()?;
     let path = log_path(args.daemon, args.err, &home, Path::new(system_dir))?;
     let pace = args.follow.then(UntilInterrupted::start).transpose()?;
     show(

@@ -1,4 +1,4 @@
-mod dirs;
+pub(crate) mod dirs;
 mod source;
 mod transaction;
 

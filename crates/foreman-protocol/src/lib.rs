@@ -22,6 +22,7 @@ pub mod rpc_common;
 pub mod scheduler;
 pub mod sidecar_watch;
 pub mod sockets;
+pub mod telemetry;
 pub mod tracker;
 pub mod types;
 

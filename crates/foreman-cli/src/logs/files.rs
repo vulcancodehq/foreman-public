@@ -105,15 +105,15 @@ impl LogPath {
     }
 }
 
-pub(super) struct Line<'a> {
+pub(crate) struct Line<'a> {
     /// Without its newline, and cut at [`MAX_LINE_BYTES`].
-    pub(super) bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
     /// Where the line starts in the file.
-    pub(super) offset: u64,
+    pub(crate) offset: u64,
 }
 
 /// Visits the complete lines in `from..to` and returns the offset behind the last visited one.
-pub(super) fn visit_lines<E: From<CliError>>(
+pub(crate) fn visit_lines<E: From<CliError>>(
     file: &File,
     from: u64,
     to: u64,

@@ -9,7 +9,7 @@ use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
 use nix::sys::stat::{Mode, fchmod, fstatat, mkdirat};
 
-pub(super) const DIR_FLAGS: OFlag = OFlag::O_RDONLY
+pub(crate) const DIR_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
@@ -127,7 +127,7 @@ fn verify_prefix_dir(file: &File, owner: u32, ancestor: bool, path: &Path) -> io
     }
 }
 
-pub(super) fn open_child(dir: &File, name: &OsStr) -> nix::Result<File> {
+pub(crate) fn open_child(dir: &File, name: &OsStr) -> nix::Result<File> {
     openat(dir, name, DIR_FLAGS, Mode::empty()).map(File::from)
 }
 
@@ -147,7 +147,8 @@ pub(super) fn make_child(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Re
     Ok(next)
 }
 
-fn system_alias(
+/// Opens what a link of the operating system itself, such as `/tmp` on macOS, points to.
+pub(crate) fn system_alias(
     root: &File,
     dir: &File,
     path: &Path,

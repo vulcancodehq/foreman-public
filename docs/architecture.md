@@ -120,7 +120,7 @@ flowchart LR
 
 #### Sidecar history
 
-`foreman-reviewerd` and `foreman-qad` keep a record of their own work, which the founder reads over the sidecar's socket without `sudo`.
+`foreman-reviewerd` and `foreman-qad` keep a record of their own work, which the founder reads over the sidecar's socket without `sudo`. [foreman logs](commands.md#foreman-logs) shows one transcript, [foreman debug-bundle](commands.md#foreman-debug-bundle) collects all records of a pull request, and [foreman telemetry export](commands.md#foreman-telemetry-export) writes metadata that may leave the host.
 
 | Sidecar             | Facts                                                                                         | Transcript limit | Founder operations                                             |
 | ------------------- | --------------------------------------------------------------------------------------------- | ---------------- | -------------------------------------------------------------- |

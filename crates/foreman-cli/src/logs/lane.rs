@@ -1,29 +1,25 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, VecDeque};
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use foreman_ipc::cli::CliError;
 use foreman_ipc::{IpcError, current_euid};
 use foreman_protocol::observability::{
     CaptureStatus, GenerationRole, GenerationSummary, LANE_LOG_DIR, LaneDetailParams,
-    LaneDetailResult, ListGenerationsParams, ListGenerationsResult, MAX_GENERATIONS_PAGE,
-    lane_log_file_name,
+    LaneDetailResult, ListGenerationsParams, lane_log_file_name,
 };
 use foreman_protocol::redact::neutralize_controls;
-use foreman_protocol::{
-    ERR_NOT_FOUND, EXIT_FINDINGS, EXIT_OK, MAX_CONTROL_FRAME_BYTES, RepoSlug, StatusParams,
-};
+use foreman_protocol::{ERR_NOT_FOUND, EXIT_OK, MAX_CONTROL_FRAME_BYTES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::files::{Line, LogAccess, LogPath, OpenLog, visit_lines};
 use super::follow::{Cursor, Look, Pace, UntilInterrupted};
-use super::{Output, Selector, notice, stdout};
-use crate::local_inspect::checkout_repo;
+use super::{Output, Selector, event_text, home_dir, not_found, notice, stdout, timestamp};
+use crate::history::{canonical_id, is_absent, newest, wanted_repo};
 use crate::rpc_client::RpcClientError;
 use crate::{LaneLogArgs, RpcOptions};
 
@@ -85,7 +81,7 @@ pub(super) fn run(
         (false, false) => Format::Human,
     };
     let attempt_id = match args.selector {
-        Selector::Attempt(id) => id,
+        Selector::Id(id) => id,
         selector => match newest_attempt(rpc, selector, args.repo.as_deref(), role)? {
             Some(id) => id,
             None => return not_found("no started lane matches; see `foreman lanes <REPO> --all`"),
@@ -94,7 +90,7 @@ pub(super) fn run(
     let detail = match fetch_detail(rpc, attempt_id, args.generation) {
         Ok(Some(detail)) => Some(detail),
         Ok(None) => return not_found(&format!("no lane attempt {attempt_id}")),
-        Err(error) if matches!(args.selector, Selector::Attempt(_)) && is_offline(&error) => {
+        Err(error) if matches!(args.selector, Selector::Id(_)) && is_absent(&error) => {
             notice(&format!(
                 "{error}; reading the local log without lane details"
             ));
@@ -117,8 +113,7 @@ pub(super) fn run(
             detail.lane.repo
         ));
     }
-    let home = std::env::home_dir()
-        .ok_or_else(|| CliError::runtime("cannot find the home directory; set HOME"))?;
+    let home = home_dir()?;
     let path = lane_log_path(&home, attempt_id);
     if let Some(name) = summary.and_then(|row| row.log_file.as_deref())
         && name != path.name
@@ -145,29 +140,13 @@ pub(super) fn run(
     view.follow(&mut out, &mut UntilInterrupted::start()?, check)
 }
 
-fn not_found(message: &str) -> Result<i32, CliError> {
-    notice(message);
-    Ok(EXIT_FINDINGS)
-}
-
-fn lane_log_path(home: &Path, attempt_id: Uuid) -> LogPath {
+pub(super) fn lane_log_path(home: &Path, attempt_id: Uuid) -> LogPath {
     LogPath {
         dir: home.join(LANE_LOG_DIR),
         name: lane_log_file_name(attempt_id),
         owner: current_euid(),
         access: LogAccess::Private,
     }
-}
-
-fn is_offline(error: &RpcClientError) -> bool {
-    matches!(
-        error,
-        RpcClientError::Ipc(IpcError::Connect { source, .. })
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            )
-    )
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcClientError> {
@@ -242,7 +221,7 @@ fn capture_state(
     let detail = match detail {
         Ok(Some(detail)) => detail,
         Ok(None) => return Err(CliError::runtime("foremand no longer knows this attempt")),
-        Err(error) if is_offline(&error) => return Ok(Capture::Offline),
+        Err(error) if is_absent(&error) => return Ok(Capture::Offline),
         Err(error) => return Err(CliError::runtime(error.to_string())),
     };
     let row = detail
@@ -264,71 +243,26 @@ fn newest_attempt(
     role: Option<GenerationRole>,
 ) -> Result<Option<Uuid>, CliError> {
     let (issue, pr) = match selector {
-        Selector::Attempt(id) => return Ok(Some(id)),
+        Selector::Id(id) => return Ok(Some(id)),
         Selector::Issue(number) => (Some(number), None),
         Selector::Pr(number) => (None, Some(number)),
     };
-    let repo = match repo {
-        Some(repo) => Some(
-            RepoSlug::parse(repo)
-                .map(|slug| slug.canonical_key())
-                .map_err(|error| CliError::usage(format!("invalid --repo: {error}")))?,
-        ),
-        None => managed_checkout_repo(rpc)?,
-    };
-    let mut params = ListGenerationsParams {
+    let filter = ListGenerationsParams {
         issue,
         pr,
         role,
-        limit: Some(if repo.is_some() {
-            1
-        } else {
-            MAX_GENERATIONS_PAGE
-        }),
-        repo,
-        max_response_bytes: Some(MAX_CONTROL_FRAME_BYTES),
         ..ListGenerationsParams::default()
     };
-    let mut newest = None;
-    let mut repos = BTreeSet::new();
-    loop {
-        let page = rpc.call_unary("observability.list_generations", &params)?;
-        let page: ListGenerationsResult =
-            decode(page).map_err(|error| CliError::runtime(error.to_string()))?;
-        for row in page.generations {
-            newest.get_or_insert(row.attempt_id);
-            repos.insert(row.repo);
-        }
-        params.cursor = page.next_cursor;
-        if params.repo.is_some() || params.cursor.is_none() {
-            break;
-        }
-    }
-    if repos.len() > 1 {
-        let candidates: Vec<_> = repos.into_iter().collect();
-        return Err(CliError::usage(format!(
-            "several repositories match; pass --repo with one of: {}",
-            candidates.join(", ")
-        )));
-    }
-    newest
-        .map(|id| {
-            Uuid::try_parse(&id)
-                .map_err(|_| CliError::runtime(format!("foremand named an invalid attempt {id:?}")))
-        })
-        .transpose()
-}
-
-/// Names the current checkout's repository if `foremand` manages it.
-fn managed_checkout_repo(rpc: RpcOptions<'_>) -> Result<Option<String>, CliError> {
-    let Some(repo) = checkout_repo()? else {
+    let repo = wanted_repo(rpc, repo)?;
+    let Some(row) = newest::<GenerationSummary>(rpc, &filter, repo, false)? else {
         return Ok(None);
     };
-    let status = rpc.call_unary("status", &StatusParams { repo: None })?;
-    let managed = status["repos"]
-        .as_array()
-        .is_some_and(|repos| repos.iter().any(|row| row["repo"] == repo.as_str()));
-    Ok(managed.then_some(repo))
+    canonical_id(&row.attempt_id).map(Some).ok_or_else(|| {
+        CliError::runtime(format!(
+            "foremand named an invalid attempt {:?}",
+            row.attempt_id
+        ))
+    })
 }
 
 struct LaneView<'a> {
@@ -496,9 +430,7 @@ impl LaneView<'_> {
         if self.format != Format::Human {
             return out.line(line.bytes);
         }
-        let time = DateTime::<Utc>::from_timestamp_millis(record.ts_ms)
-            .unwrap_or_default()
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let time = timestamp(record.ts_ms);
         let text = match &record.text {
             Some(text) => Cow::Borrowed(text.as_ref()),
             None => Cow::Owned(describe_event(line.bytes)),
@@ -606,24 +538,10 @@ fn parse<'a>(line: &Line<'a>) -> Option<Record<'a>> {
 
 /// Renders a metadata record as its event name and the fields behind the envelope.
 fn describe_event(record: &[u8]) -> String {
-    let Ok(Value::Object(mut fields)) = serde_json::from_slice(record) else {
-        return String::new();
-    };
-    let event = fields.remove("event");
-    let mut text = event
-        .as_ref()
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    for (key, value) in fields {
-        if !matches!(key.as_str(), "v" | "ts_ms" | "gen" | "seq" | "stream") && !value.is_null() {
-            let value = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            text.push_str(&format!(" {key}={value}"));
-        }
+    match serde_json::from_slice(record) {
+        Ok(Value::Object(fields)) => event_text(fields),
+        _ => String::new(),
     }
-    text
 }
 
 #[cfg(test)]
@@ -634,7 +552,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use foreman_protocol::{ERR_FORBIDDEN, EXIT_USAGE_OR_ERROR, RpcError};
+    use foreman_protocol::{ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_USAGE_OR_ERROR, RpcError};
     use tempfile::TempDir;
 
     use super::*;
@@ -935,15 +853,15 @@ mod tests {
                 .err()
                 .unwrap()
         };
-        assert!(is_offline(&connect(current_euid())));
+        assert!(is_absent(&connect(current_euid())));
         let listener = UnixListener::bind(&socket).unwrap();
         let impostor = connect(current_euid() + 1);
         assert!(matches!(
             impostor,
             RpcClientError::Ipc(IpcError::PeerUidMismatch { .. })
         ));
-        assert!(!is_offline(&impostor));
+        assert!(!is_absent(&impostor));
         drop(listener);
-        assert!(is_offline(&connect(current_euid())));
+        assert!(is_absent(&connect(current_euid())));
     }
 }

@@ -1,6 +1,10 @@
 mod daemon_rpc;
+mod debug_bundle_cli;
 mod exec_cli;
+mod history_support;
 mod logs_cli;
 mod offline_cli;
 mod relay_gh_cli;
+mod sidecar_logs_cli;
 mod skills_cli;
+mod telemetry_cli;

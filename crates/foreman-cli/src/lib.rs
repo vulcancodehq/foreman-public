@@ -5,13 +5,16 @@
 
 mod admin;
 mod atomic_rename;
+mod debug_bundle;
 mod doctor;
 mod exec;
 mod goal_flags;
+mod history;
 mod lane_gh_wrapper;
 use upgrade::lane_pair;
 mod local_inspect;
 mod logs;
+mod new_path;
 mod posix;
 mod refine_measure;
 mod relay_gh;
@@ -19,6 +22,7 @@ mod roles;
 mod routes;
 mod rpc_client;
 mod skills;
+mod telemetry;
 mod tracker;
 mod upgrade;
 
@@ -59,6 +63,7 @@ use crate::admin::{
     run_capacity_clear, run_finding, run_founder_approval, run_founder_notice, run_notice_ack,
     run_quota, run_route_exhaust,
 };
+use crate::debug_bundle::{DEFAULT_MAX_BYTES, MIN_MAX_BYTES, run_debug_bundle};
 #[cfg(feature = "test-support")]
 pub use crate::doctor::DoctorHostPaths;
 use crate::doctor::{DoctorOptions, run_doctor_checks};
@@ -75,6 +80,7 @@ use crate::routes::{RoutesArgs, run_routes};
 use crate::rpc_client::{
     DEFAULT_RPC_TIMEOUT, RpcClient, RpcClientError, launch_rpc_timeout, resolve_socket_path,
 };
+use crate::telemetry::{parse_since, run_telemetry};
 use crate::tracker::{
     DecideArgs, DesignArgs, DisarmArgs, HoldArgs, IssueIntakeArgs, IssueWriteArgs, PrCloseArgs,
     PrReadyArgs, RearmArgs, RetireArgs, run_decide, run_design, run_disarm, run_hold,
@@ -213,8 +219,15 @@ enum Command {
     Config(ConfigArgs),
     /// List active or all implementer lanes for a repository via `foremand`.
     Lanes(LanesArgs),
-    /// Show scrubbed lane output or a daemon's log from local files.
+    /// Show scrubbed lane, review or QA output, or a daemon's log.
     Logs(LogsArgs),
+    /// Collect the records of an attempt, issue or pull request in a new local directory.
+    DebugBundle(DebugBundleArgs),
+    /// Export metadata about lanes, reviews and assessments.
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetryAction,
+    },
     /// Summarize bounded lane and event activity over a time window via `foremand`.
     Activity(ActivityArgs),
     /// Generate a structured coordinator handover summary via `foremand`.
@@ -490,6 +503,10 @@ pub(crate) enum LogSource {
     Lane(LaneLogArgs),
     /// Show the scrubbed output of a design lane generation.
     Design(LaneLogArgs),
+    /// Show the transcript of a review or discussion job.
+    Review(ReviewLogArgs),
+    /// Show the transcript of a Visual QA assessment.
+    Qa(QaLogArgs),
     /// Show the log of a Foreman daemon.
     Daemon(DaemonLogArgs),
 }
@@ -517,6 +534,41 @@ pub(crate) struct LaneLogArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct ReviewLogArgs {
+    /// Job UUID, `issue:<N>` or `pr:<N>` for the newest job.
+    #[arg(value_name = "SELECTOR")]
+    pub(crate) selector: LogSelector,
+    /// Repository of the issue or pull request (default: the current checkout's).
+    #[arg(long, value_name = "REPO")]
+    pub(crate) repo: Option<String>,
+    /// Select the newest job of this review round.
+    #[arg(long, value_name = "N")]
+    pub(crate) round: Option<u32>,
+    /// Select the newest job of this reviewer.
+    #[arg(long, value_name = "ID")]
+    pub(crate) reviewer: Option<String>,
+    /// Show only the last N records.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=MAX_LANE_TAIL))]
+    pub(crate) tail: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct QaLogArgs {
+    /// Assessment UUID, `issue:<N>` or `pr:<N>` for the newest assessment.
+    #[arg(value_name = "SELECTOR")]
+    pub(crate) selector: LogSelector,
+    /// Repository of the issue or pull request (default: the current checkout's).
+    #[arg(long, value_name = "REPO")]
+    pub(crate) repo: Option<String>,
+    /// Select the newest assessment of this scenario, and show only its screens and records.
+    #[arg(long, value_name = "ID")]
+    pub(crate) scenario: Option<String>,
+    /// Show only the last N records.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=MAX_LANE_TAIL))]
+    pub(crate) tail: Option<u32>,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct DaemonLogArgs {
     #[arg(value_enum, value_name = "DAEMON")]
     pub(crate) daemon: LogDaemon,
@@ -529,6 +581,52 @@ pub(crate) struct DaemonLogArgs {
     /// Read the standard error log.
     #[arg(long)]
     pub(crate) err: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DebugBundleArgs {
+    /// Attempt UUID, `issue:<N>` or `pr:<N>`.
+    #[arg(value_name = "SELECTOR")]
+    pub(crate) selector: LogSelector,
+    /// Repository of the issue or pull request (default: the current checkout's).
+    #[arg(long, value_name = "REPO")]
+    pub(crate) repo: Option<String>,
+    /// Directory to create. It must not exist.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) out: PathBuf,
+    /// Limit for all files together (default: 64 MiB).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_MAX_BYTES,
+        value_parser = clap::value_parser!(u64).range(MIN_MAX_BYTES..)
+    )]
+    pub(crate) max_bytes: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TelemetryAction {
+    /// Write one JSON object per lane generation, review job and assessment, newest first.
+    Export(ExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ExportArgs {
+    /// Export only the newest N records.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) last: Option<u64>,
+    /// Export only this repository.
+    #[arg(long, value_name = "REPO")]
+    pub(crate) repo: Option<String>,
+    /// Export only records from this ISO 8601 time or UTC date on.
+    #[arg(long, value_name = "TIME", value_parser = parse_since)]
+    pub(crate) since: Option<i64>,
+    /// Replace repository names with stable pseudonyms.
+    #[arg(long)]
+    pub(crate) scrub_repo_names: bool,
+    /// Write to this new file instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1518,6 +1616,8 @@ fn dispatch(
         Command::Config(args) => run_config(rpc, args),
         Command::Lanes(args) => run_lanes(rpc, args),
         Command::Logs(args) => run_logs(rpc, args),
+        Command::DebugBundle(args) => run_debug_bundle(rpc, &args),
+        Command::Telemetry { action } => run_telemetry(rpc, &action),
         Command::Activity(args) => run_activity(rpc, args),
         Command::Handover(args) => run_handover(rpc, args),
         Command::RecoveryPrompt(args) => run_recovery_prompt(rpc, args),

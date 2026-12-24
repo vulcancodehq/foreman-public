@@ -1,7 +1,7 @@
 mod apply;
 mod archive;
 mod distribution;
-mod install;
+pub(crate) mod install;
 mod lane_accounts;
 pub(crate) mod lane_pair;
 mod legacy_sockets;

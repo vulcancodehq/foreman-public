@@ -2,7 +2,7 @@
 
 ## Commands
 
-The native Rust `foreman` CLI (`crates/foreman-cli`) is a thin, synchronous binary (no async runtime) with `<5ms` cold-start latency. Local commands (`context`, `routes`, `skills`, `ci-profile`, `upgrade`, and offline `lint`/`state`/`plan`/`config`) run with no daemon. Control-plane commands communicate with `foremand` over a founder-only Unix domain socket. `run-diagnostic` connects to `foreman-diagd` and `relay-gh` connects to `foreman-relayd`.
+The native Rust `foreman` CLI (`crates/foreman-cli`) is a thin, synchronous binary (no async runtime) with `<5ms` cold-start latency. Local commands (`context`, `routes`, `skills`, `ci-profile`, `upgrade`, and offline `lint`/`state`/`plan`/`config`) run with no daemon. Control-plane commands communicate with `foremand` over a founder-only Unix domain socket. `run-diagnostic` connects to `foreman-diagd` and `relay-gh` connects to `foreman-relayd`. `logs review`, `logs qa`, `debug-bundle` and `telemetry export` also connect to `foreman-reviewerd` or `foreman-qad`.
 
 Top-level `-v`, `-V`, or `--version` prints the CLI, contract, and supported snapshot format versions (add `--json` for `version`, `contract`, and `snapshotFormats`). Pass `-h` or `--help` on the root binary or any subcommand for usage.
 
@@ -60,7 +60,9 @@ Exit status follows the Foreman CLI contract:
 | Main loop   | [exec](#foreman-exec)                         | Daemon RPC    | Acquires a resource slot lease, runs command with heartbeats, and releases on exit         | None        |
 | Supervision | [status](#foreman-status)                     | Daemon RPC    | None; global or single-repo daemon status, lanes, notices, and webhook stats               | Read-only   |
 | Supervision | [lanes](#foreman-lanes)                       | Daemon RPC    | None; lists active or all implementer lanes for a repository                               | Read-only   |
-| Supervision | [logs](#foreman-logs)                         | Local files   | None; shows scrubbed lane output or a daemon's log                                         | Read-only   |
+| Supervision | [logs](#foreman-logs)                         | Local + RPC   | None; shows scrubbed lane, review or QA output, or a daemon's log                          | Read-only   |
+| Supervision | [debug-bundle](#foreman-debug-bundle)         | Local + RPC   | Creates a new private directory with local records; changes no daemon state                | None        |
+| Supervision | [telemetry export](#foreman-telemetry-export) | Daemon RPC    | None, or creates the new file `--out`; prints metadata records                             | Read-only   |
 | Supervision | [stop](#foreman-stop)                         | Daemon RPC    | Signals lane process group and revokes capability token                                    | `--dry-run` |
 | Supervision | [resume](#foreman-resume)                     | Daemon RPC    | Wakes a `parked_armed` or `exited` lane and spawns a resumed run                           | `--dry-run` |
 | Supervision | [retire](#foreman-retire)                     | Daemon RPC    | Retires a lane cleanly under founder or `recovery-followup` authority                      | `--dry-run` |
@@ -613,13 +615,16 @@ When Foreman accepts a lane-reported outcome, `exit_cause` appends it to the pro
 ```sh
 foreman logs lane <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--gen <N>] [--tail <N>] [--follow] [--raw] [--json]
 foreman logs design <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--gen <N>] [--tail <N>] [--follow] [--raw] [--json]
+foreman logs review <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--round <N>] [--reviewer <ID>] [--tail <N>] [--json]
+foreman logs qa <UUID | issue:<N> | pr:<N>> [--repo <REPO>] [--scenario <ID>] [--tail <N>] [--json]
 foreman logs daemon <foremand | brokerd | relayd | reviewerd | qad | diagd> [--tail <N>] [--follow] [--err] [--json]
 ```
 
 `logs lane` shows the output of one generation of a lane attempt. A generation is one run of the lane process: the launch, or a later resume. Without `--gen`, the newest generation is shown. `logs design` does the same and accepts only design lanes.
 
-- `issue:<N>` and `pr:<N>` select the newest attempt that ran. A bare number is refused because it could mean either.
-- Without `--repo`, the repository is the current checkout's if `foremand` manages it. Otherwise it is the only repository that matches. When several match, the command lists them and exits `2`.
+- A UUID must be lowercase and hyphenated, as Foreman prints it.
+- `issue:<N>` and `pr:<N>` select the newest attempt that ran, or the newest review job or assessment. A bare number is refused because it could mean either.
+- Without `--repo`, the repository is the current checkout's if `foremand` manages it or is offline. Otherwise it is the only repository that matches. When several match, the command lists them and exits `2`.
 - `--tail <N>` limits the output to the last `N` records, or lines for `logs daemon`. `logs daemon` shows the last 200 lines by default.
 - `--raw` prints the stored JSONL records unchanged. They are already scrubbed. No option shows unscrubbed output.
 - `--json` prints one object with `attempt_id`, `generation`, `summary` and `records`, or `path` and `lines` for `logs daemon`. With `--follow`, it prints one JSON object per line instead.
@@ -652,9 +657,107 @@ One log holds at most 32 MiB. After that, output is dropped and the lane keeps r
 | `pruned`       | Retention removed the log                                                 |
 | `unavailable`  | No output was stored                                                      |
 
+**Review and QA transcripts.** `logs review` shows what the models of one review or discussion job wrote, and `logs qa` does the same for one Visual QA assessment. `foreman-reviewerd` and `foreman-qad` keep these [transcripts](architecture.md#sidecar-history) and serve them to the founder, so no `sudo` is needed. A UUID names a job or an assessment.
+
+- `--round` and `--reviewer` select the newest job of that round or reviewer.
+- `--scenario` selects the newest assessment with that scenario, and shows only its screens and records.
+- `issue:<N>` finds only work that names the issue. `pr:<N>` finds all work on the pull request, whoever started it.
+- Without `--tail`, the whole transcript is shown. Output appears when a model process ends, so there is no `--follow`.
+- The first line sums up the job or assessment. `logs qa` adds a line for each screen. Control characters in the output are made visible.
+
+`--json` prints one object:
+
+| Field                     | Content                                                                                 |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| `job`                     | `logs review`: the row of `reviewer.list_jobs`                                          |
+| `assessment`, `screens`   | `logs qa`: the answer of `qa.assessment_detail`                                         |
+| `records`                 | The stored records, oldest first                                                        |
+| `status`                  | `eof` when all was read, or `pruned`, `unavailable`, `stale_cursor` or `failed`         |
+| `capture_status`, `error` | How much of the output the transcript holds, and why reading failed. Each can be `null` |
+
+The exit status is `1` when nothing matches or the transcript has no matching records, is pruned or is unavailable. It is `2` when the sidecar cannot be reached or verified, or the transcript was replaced while it was read. Records shown before that are incomplete.
+
+The commands connect to the sockets in [Daemon topology](isolation.md#foreman-v2-daemon-topology-and-port-isolation) and accept only the UID of the sidecar's service account. For another installation, set `PAIR_REVIEWER_SOCKET` and `PAIR_REVIEWER_UID`, or `PAIR_QA_FOUNDER_SOCKET` and `PAIR_QA_UID`. A socket outside `/var/run/foreman` must belong to your own account unless you set the UID.
+
 **Daemon logs.** `logs daemon` reads `~/Library/Logs/foreman/foremand.{out,err}.log`, or `/var/log/foreman/<service>/<service>{,.err}.log` for a sidecar. `--err` selects the standard error log. It needs no `sudo`.
 
 The command refuses a log that is a link or is in a linked directory, has more than one link, belongs to another account or is writable by others.
+
+#### foreman debug-bundle
+
+```sh
+foreman debug-bundle <UUID | issue:<N> | pr:<N>> [--repo <REPO>] --out <NEW_DIR> [--max-bytes <N>] [--json]
+```
+
+Collects what `foremand`, `foreman-reviewerd` and `foreman-qad` recorded about a lane attempt, an issue or a pull request. It changes nothing in the daemons.
+
+**A bundle is sensitive.** It holds free text from lanes and models. Known credential formats are redacted again, but other secrets and private code can remain. Read the files before you share any of them.
+
+`--out` must not exist, not even as a link, and the path to it must not contain a link. Only links of the system itself, such as `/tmp` on macOS, are accepted. The command creates the directory with mode `0700` and its files with `0600`, and refuses a parent directory whose ACL would give other accounts access:
+
+| File                                | Content                                                                    |
+| ----------------------------------- | -------------------------------------------------------------------------- |
+| `manifest.json`                     | What the bundle holds and what is missing                                  |
+| `lane/summary.json`                 | One `lane` entry per attempt, and each `finding` and `notice` of its issue |
+| `lane/generations.json`             | The generations of the attempts                                            |
+| `lane/<attempt UUID>.jsonl`         | The [lane log](#foreman-logs)                                              |
+| `reviews/jobs.json`                 | The review and discussion jobs                                             |
+| `reviews/<job UUID>.jsonl`          | The transcript of a job                                                    |
+| `qa/assessments.json`               | The assessments                                                            |
+| `qa/screens/<assessment UUID>.json` | An assessment with its screens                                             |
+| `qa/<assessment UUID>.jsonl`        | The transcript of an assessment                                            |
+
+An attempt UUID or `issue:<N>` collects only the reviews and assessments that name that attempt or issue. `pr:<N>` collects all of the pull request. Without `--repo`, the repository is the current checkout's, as for [foreman logs](#foreman-logs). Otherwise it is the only one that `foremand`, `foreman-reviewerd` or `foreman-qad` names for the number. When they name several, the command lists them and exits `2`.
+
+An attempt counts as a lane only when `foremand` knows it or its local lane log exists. While `foremand` is offline, the log alone is enough, provided that `foreman-reviewerd` or `foreman-qad` answers.
+
+`--max-bytes` limits all files together, the manifest included. The default is 64 MiB and the minimum 4096. Transcripts are written last, so they are cut first, at the end of a record.
+
+`manifest.json` has these fields:
+
+- `schema_version` is `1`, and `sensitivity` is `local_founder_only_contains_free_text`.
+- `selector` and `repo` name what was collected.
+- `correlation.status` is `exact` when every record names the same attempt, `ambiguous` when the records name several, and `unknown` when some name none or could not be read. `correlation.attempts` lists the named and the confirmed attempts, and `correlation.unlinked_records` counts the reviews and assessments that name none. An empty `qa/assessments.json` does not mean that no assessment was required.
+- `files` lists `path`, `bytes` and `truncated` of each file except the manifest. `bytes_written` includes the manifest.
+- `truncated` is `true` when `omitted_or_truncated_files` names a file or the manifest itself was shortened. `manifest_entries_omitted` counts the entries that it then lacks.
+- `warnings` have a `source`, `code`, `id` and `message`, for example for a daemon that did not answer, a pruned transcript or a missing lane log.
+
+`--json` prints `path`, `files`, `lanes`, `reviews`, `assessments`, `correlation`, `bytes_written`, `max_bytes`, `truncated` and `warnings`. The exit status is `0` when a bundle was written, even with warnings, and `1` when nothing is recorded. Nothing is created on `1`. It is `2` on usage or runtime errors, such as an existing `--out`, no daemon that answers, or nothing found while a daemon did not answer.
+
+A daemon that is missing or refuses a request only causes a warning. A daemon that runs under another account than expected, or an invalid `PAIR_REVIEWER_UID` or `PAIR_QA_UID`, ends the command with `2`.
+
+#### foreman telemetry export
+
+```sh
+foreman telemetry export [--last <N>] [--repo <REPO>] [--since <TIME>] [--scrub-repo-names] [--out <NEW_FILE>]
+```
+
+Writes one JSON object per line for each lane generation, review job and Visual QA assessment, newest first. The records hold metadata only and are meant for analysis on another host.
+
+- `--last <N>` stops after the newest `N` records of all kinds together.
+- `--since <TIME>` takes an ISO 8601 time with an offset, or a date, which starts at midnight UTC.
+- `--scrub-repo-names` replaces each repository by `repo-` and 12 digits of a SHA-256 hash of its name. The pseudonym is the same in every export, so someone who guesses a name can confirm it.
+- `--out` creates a new `0600` file. It refuses any existing path, a path that ends in `/` or `/.`, and the same links and ACLs as [foreman debug-bundle](#foreman-debug-bundle). It then prints the number of records, or with `--json` an object with `path`, `records` and `unavailable`.
+
+Records are ordered by `started_at_ms` for generations and assessments, and by admission for review jobs, also those that never started. `--since` compares the same times.
+
+Every record has `schema_version` (`1`), `kind`, `repo`, `pr`, `harness`, `model`, `effort`, `started_at_ms`, `ended_at_ms`, `duration_ms`, `phases_ms` and `capture_status`. An unknown or unmeasured value is `null`, never `0`. The other fields depend on `kind`:
+
+| `kind`            | Other fields                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lane_generation` | `issue`, `attempt_id`, `attempt_num`, `generation`, `role`, `skill`, `route`, `account`, `current_lane_state`, `outcome`, `exit_code`, `rounds_reported`, `followups_count`, `bytes_captured`, `bytes_dropped`                                                                                                                                                 |
+| `review_job`      | `head_sha`, `origin_issue`, `origin_attempt_id`, `corr_issue`, `corr_attempt_id`, `corr_source`, `loop_id`, `job_id`, `reviewer_id`, `job_kind`, `scope`, `round`, `state`, `verdict`, `admitted_at_ms`, `findings_by_severity`, `resolutions_by_disposition`, `verifier_decisions`, `discussion_exchanges`, `error_code`, `transcript_bytes`, `bytes_dropped` |
+| `qa_assessment`   | `head_sha`, `corr_issue`, `corr_attempt_id`, `corr_source`, `assessment_id`, `target_kind`, `status`, `screens_total`, `screens_passed`, `screens_failed`, `vision_invoked`, `error_code`, `transcript_bytes`, `bytes_dropped`                                                                                                                                 |
+
+Apart from the repository name, text is a validated ID or comes from a fixed list. The export never copies other stored text:
+
+- `skill` is `pair:implement`, `pair:design` or `custom`.
+- `harness` is `claude`, `codex` or `agy`. A generation can also have `explicit` for a lane with its own command, or `unknown`.
+- `model` is an ID from Foreman's model catalogue, or `custom`. An `effort` that Foreman does not know is `null`.
+- `reviewer_id` is `primary`, or `secondary-<N>`, where `N` is a number from the first 60 bits of a SHA-256 hash of the reviewer's ID, plus 1. A reviewer has the same number in every export, so as with `--scrub-repo-names`, someone who guesses an ID can confirm it.
+- `error_code`, `job_kind`, `scope`, `state` and `verdict` are `other` when the stored value is not a known one.
+
+A daemon that is not installed or not running is named on stderr, and the export goes on without its records. The exit status is `2` when none of them runs, and on any other failure: a daemon under another account than expected, an invalid `PAIR_REVIEWER_UID` or `PAIR_QA_UID`, a refused request, a timeout or a malformed answer. If that happens on the first page of a listing, nothing is written. Later, the output is incomplete, and a file from `--out` stays.
 
 #### foreman stop
 

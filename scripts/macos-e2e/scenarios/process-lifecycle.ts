@@ -384,11 +384,6 @@ async function checkSeedCache(host: Host, check: Check): Promise<void> {
   check("reaper: diagd reclaims both writable job workspaces", reclaimed);
 }
 
-/**
- * Pins issue #1990: macOS refuses to move the read-only workspace of a finished replay to the
- * trash. The replay fails because no browser is installed, after it has leased that workspace.
- * This check fails once #1990 is fixed, and must then expect an empty directory.
- */
 async function checkReadOnlyReplay(host: Host, check: Check): Promise<void> {
   const replay = await diagnose("diag.replay", {
     commit_sha: host.artifacts.headSha,
@@ -404,19 +399,14 @@ async function checkReadOnlyReplay(host: Host, check: Check): Promise<void> {
     commit_sha: host.artifacts.headSha,
     command: ["/bin/test", "-f", "package.json"],
   });
-  const left = await until("a later job to be reclaimed", async () => {
-    const names = await diagnosticWorkspaces();
-
-    return names.length <= 1 && names;
-  });
-  const [name = ""] = left;
-  const mode = name ? await stat("%Lp", join(DIAGNOSTIC_WORKSPACES, name)) : "";
+  const reclaimed = await until(
+    "diagd to reclaim the replay and later job workspaces",
+    async () => (await diagnosticWorkspaces()).length === 0,
+  ).catch(() => false);
   check(
-    "issue-1990: a later job is reclaimed but the read-only replay workspace stays",
-    later.ok &&
-      name.startsWith(`commit-${host.artifacts.headSha}-`) &&
-      mode === "555",
-    { left, mode },
+    "issue-1990: diagd reclaims the read-only replay workspace and a later job",
+    later.ok && reclaimed,
+    { later, left: await diagnosticWorkspaces() },
   );
 }
 

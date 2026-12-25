@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::core::LoadedRepoState;
 use crate::core::wakes::{Wake, WakeCause, WakeKey};
+use crate::core::{DaemonCore, LoadedRepoState};
 use crate::daemon::sidecar_events::SidecarObservations;
 use crate::error::{ForemandError, ForemandResult};
 use crate::scheduler::is_coding_lane_state;
@@ -29,6 +29,7 @@ use self::attention::AttentionState;
 use self::health::{HealthObservation, HealthState};
 use self::pulls::PullState;
 use self::sidecars::SidecarWatchState;
+pub(super) use self::sidecars::{HeldCheck, OpenPulls, PullHold, StoredGate};
 use super::{DeltaPullMergeState, SyncContext};
 
 const COMPARISON_BUDGET: Duration = Duration::from_secs(60);
@@ -63,6 +64,49 @@ struct RepoWatchState {
     sidecars: SidecarWatchState,
 }
 
+/// Announces each hold that the current head of its pull request does not have yet. With `owed`, the
+/// pull requests that still owe an assessment, it also announces the gates that wait for nothing
+/// any more. Returns `false` if the repository is not watched yet.
+///
+/// The caller must not hold the watch lock.
+pub(super) async fn hold_pulls(
+    core: &DaemonCore,
+    repo: &str,
+    holds: Vec<PullHold>,
+    owed: Option<BTreeSet<u64>>,
+) -> ForemandResult<bool> {
+    let lock = core.watch_reconcile_lock(repo);
+    let _guard = lock.lock().await;
+    if !core.store.has_repo_watch_state(repo).await? {
+        return Ok(false);
+    }
+    let pulls = core.store.list_pulls(repo, Some("open")).await?;
+    let release = owed.is_some();
+    let open = OpenPulls::new(&pulls, owed.unwrap_or_default());
+    let now = core.clock.now_unix();
+    let name = repo.to_owned();
+    let announce = move |saved: Option<Option<RepoWatchState>>| {
+        let mut state = saved.flatten();
+        let mut events = Vec::new();
+        if let Some(state) = &mut state {
+            let mut signal = Signals {
+                repo: &name,
+                now,
+                events: &mut events,
+            };
+            for hold in holds {
+                state.sidecars.hold(hold, now, &open, &mut signal);
+            }
+            if release {
+                state.sidecars.release_gates(&open, &mut signal);
+            }
+        }
+        (state, events)
+    };
+    core.commit_watch_state(repo, now, announce).await?;
+    Ok(true)
+}
+
 type IssueGates = BTreeMap<u64, BTreeSet<String>>;
 
 struct Observation {
@@ -77,6 +121,7 @@ struct Observation {
     attention: Option<AttentionState>,
     disarmed_limit: Option<u64>,
     sidecars: SidecarObservations,
+    open_pulls: OpenPulls,
     default_qa: Option<Vec<MainCommit>>,
 }
 
@@ -316,6 +361,7 @@ impl SyncContext {
             }),
             disarmed_limit: config.map(|cfg| cfg.lanes.disarmed_alert_minutes),
             sidecars,
+            open_pulls: OpenPulls::new(&rows.pulls, self.visual_qa_jobs.owed_pulls(repo)),
             default_qa,
         };
         let (report, kinds) = oneshot::channel();
@@ -413,10 +459,12 @@ impl Observation {
             Some(current) => Some(current.reconcile(previous.health, &self.pulls, &mut signal)),
             None => previous.health,
         };
-        let sidecars =
-            previous
-                .sidecars
-                .reconcile(self.sidecars, self.default_qa, &self.pulls, &mut signal);
+        let sidecars = previous.sidecars.reconcile(
+            self.sidecars,
+            self.default_qa,
+            (&self.pulls, &self.open_pulls),
+            &mut signal,
+        );
 
         if !seeded {
             events.clear();

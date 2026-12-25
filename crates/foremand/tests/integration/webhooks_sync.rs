@@ -5776,6 +5776,64 @@ async fn configured_pr_check_retries_back_off_without_repeating_proof_reads() {
 }
 
 #[tokio::test]
+async fn a_pr_check_that_waits_for_foreman_diagd_is_held_once_per_reason() {
+    tokio::time::timeout(HANG_GUARD, async {
+        let tmp = TempDir::new().unwrap();
+        let remote = TestGitRemote::create();
+        let endpoints = test_sidecars(&tmp);
+        let github = Arc::new(MockTrackerClient::new(1));
+        let config = format!("{TEST_CFG_YAML}pr_check:\n  setup: none\n  commands: [[validate]]\n");
+        github.state().file_at_ref.insert(format!("{}:.github/foreman.yml", remote.base_sha), Some(config.clone()));
+        let (pin, head) = (remote.base_sha.clone(), remote.clean_head.clone());
+        github.override_response(Arc::new(move |_, _, call| {
+            let RecordedCall::GraphqlQuery(query, vars) = call else { return None; };
+            query.contains("ConfiguredPrCheckPull").then(|| Ok(json!({"repository": {
+                "defaultBranchRef": {"name": "main", "target": {"oid": pin}},
+                "pullRequest": {"state": "OPEN", "headRefOid": head, "baseRefName": "main",
+                    "headRepository": {"nameWithOwner": if vars["pr"] == 43 { "acme/fork" } else { "acme/app" }}},
+            }})))
+        }));
+        let clock = AtomicClock::arc(BOOT_NOW);
+        let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_sidecar_endpoints(endpoints.clone())
+            .with_clock(clock.clone())
+            .with_tracker_write(github.clone())
+            .with_delta_client(Arc::new(MockDeltaClient::new()))
+            .start().await.unwrap();
+        register_acme(&daemon, &remote, &remote.base_sha, Some(&config)).await;
+        sync_watch_repo(&daemon).await;
+        let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+        let head = remote.clean_head.as_str();
+        for pr in [43, 42] {
+            wh.ok("pull_request", &format!("held-{pr}"), pr_ev("opened", pr, (head, &remote.base_sha), "pr-clean", false)).await;
+        }
+        let path = configured_check_history(&daemon, 42);
+        let holds = || async {
+            ingress_events(&daemon).await.into_iter().filter_map(|event| match event {
+                WatchEvent::PrCheckHeld { pr_number, reason, .. } => Some((pr_number, reason)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut expected = vec![(42, "foreman-diagd is unreachable".to_owned())];
+        let mut diag = None;
+        for (index, delay) in [15, 30, 60, 120, 240].into_iter().enumerate() {
+            let at = clock.get() + delay;
+            wait_for_check_history(&path, |row| row["heads"][head]["Retry"]["at"] == at).await;
+            assert_eq!(holds().await, expected, "attempt {index}");
+            if index == 2 {
+                diag = Some(configured_diagnostic_socket(&endpoints.diag, &WatchFeed::default(), "relative".into()));
+                expected.push((42, "foreman-diagd answered with a state that foremand does not know".to_owned()));
+            }
+            clock.advance(delay);
+            daemon.trigger_watch_tick().await.unwrap();
+        }
+        daemon.shutdown().await.unwrap();
+        diag.unwrap().1.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn configured_pr_checks_follow_trusted_open_heads_across_webhook_sync_and_restart() {
     tokio::time::timeout(HANG_GUARD, async {
         let tmp = TempDir::new().unwrap();
@@ -5867,6 +5925,7 @@ async fn configured_pr_checks_follow_trusted_open_heads_across_webhook_sync_and_
         assert_eq!(second.request.params["commit_sha"], next_head);
         let second_id = second.request.params["job_id"].clone();
         feed.push(42, json!({"state": "held", "reason": "concurrency_limit", "run_id": second_id, "head_sha": next_head}));
+        daemon.trigger_watch_tick().await.unwrap();
         let mut retargeted = dated(pr_ev("edited", 42, (next_head, &remote.base_sha), "pr-clean", false), BOOT_NOW);
         retargeted["pull_request"]["base"]["ref"] = json!("release");
         wh.ok("pull_request", "configured-check-retargeted", retargeted.clone()).await;
@@ -6269,6 +6328,12 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
         .upsert_repo(make_repo("acme/app"))
         .await
         .unwrap();
+    for pr in 7..=12 {
+        let mut pull = make_pull("acme/app", pr, &"a".repeat(40), "base");
+        let review = if pr == 12 { "in_progress" } else { "failure" };
+        pull.checks_json = json!([{"name": "Pair review", "state": review}]).to_string();
+        daemon.core().store.upsert_pull(pull).await.unwrap();
+    }
     daemon.trigger_watch_tick().await.unwrap();
     assert!(ingress_events(&daemon).await.is_empty());
 
@@ -6296,6 +6361,20 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
         11,
         json!({"state": "gate", "conclusion": "in_progress", "reasons": ["qa_review_missing"]}),
     );
+    qa.push(
+        12,
+        json!({"state": "gate", "conclusion": "failure",
+            "reasons": ["pair_review_in_progress", "qa_verdict_failed"]}),
+    );
+    let finding = json!({"severity": "high", "body": "The header is missing"});
+    qa.push(
+        13,
+        json!({"state": "result", "status": "failed", "reason": null,
+        "target": "default_branch", "run_id": "run-13", "scenarios": [{
+            "scenario": "header", "review_id": "r", "run": "head", "verdict": "failed",
+            "findings": vec![finding; 10],
+        }]}),
+    );
     for _ in 0..2 {
         daemon.trigger_watch_tick().await.unwrap();
     }
@@ -6303,13 +6382,17 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
     assert!(
         matches!(events.as_slice(), [
         WatchEvent::PrCheckStarted { pr_number: 8, pid: 901, .. },
+        WatchEvent::PrCheckHeld { pr_number: 8, reason: unknown, .. },
         WatchEvent::PrCheckHeld { pr_number: 9, reason: diagnostic_reason, .. },
         WatchEvent::VisualQaStarted { pr_number: 8, pid: 902, .. },
         WatchEvent::VisualQaHeld { pr_number: 8, reason: qa_reason, .. },
         WatchEvent::VisualQaResult { pr_number: 8, status, reason: None, .. },
+        WatchEvent::VisualDefaultResult { pr: 13, scenarios, run_id, .. },
         WatchEvent::AcceptanceGateHeld { pr_number: 9, conclusion, reasons, .. },
-    ] if diagnostic_reason == "concurrency_limit" && qa_reason == "slot" && status == "passed"
-        && conclusion == "failure" && reasons == &["qa_review_missing"]),
+    ] if unknown == "foreman-diagd answered with a state that foremand does not know"
+        && diagnostic_reason == "concurrency_limit" && qa_reason == "slot" && status == "passed"
+        && conclusion == "failure" && reasons == &["qa_review_missing"] && run_id == "run-13"
+        && scenarios[0].findings.len() == 8 && scenarios[0].findings_omitted == 2),
         "{events:?}"
     );
     daemon.shutdown().await.unwrap();
@@ -8073,7 +8156,7 @@ fn start_visual_qa_mock(github: Arc<MockTrackerClient>) -> MockUnixRpcServer {
                 "output": {"text": text},
             }));
         }
-        Ok(json!({"gate_check_run_id": 100}))
+        Ok(json!({"evaluation": {"conclusion": conclusion}, "gate_check_run_id": 100}))
     })
 }
 
@@ -9604,6 +9687,15 @@ async fn ui_assessment_waits_for_current_pair_approval_and_cancels_stale_heads()
 
     rig.live_head(&fourth);
     rig.record_pair_review(&fourth, 6, QA_REVIEWER_APP, Some("success"));
+    rig.delta.0.lock().unwrap().pull_checks.insert(
+        fourth.clone(),
+        vec![DeltaCheckRun {
+            name: "Pair review".into(),
+            state: "SUCCESS".into(),
+            issuer: Some("pair".into()),
+            id: Some(6),
+        }],
+    );
     rig.delta.0.lock().unwrap().pulls = Some(vec![DeltaPull {
         base_sha: rig.base.clone(),
         base_ref: "main".into(),

@@ -4,7 +4,6 @@ mod state;
 mod tasks;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -28,7 +27,10 @@ use self::state::{Availability, Claim, MIN_RETRY_SECS, PullHistory};
 use self::tasks::Tasks;
 use super::SyncContext;
 use super::context::PullBaseRefs;
-use super::diagnostic::{DiagnosticSidecar, handoff_mirror};
+use super::diagnostic::{
+    DiagnosticSidecar, FaultKind, Sidecar, SidecarFault, diagnostic_error, handoff_mirror,
+};
+use super::watch::{HeldCheck, PullHold, hold_pulls};
 
 const MAX_DISPATCHES: usize = 16;
 const RECENT_LAUNCHES: usize = 256;
@@ -283,7 +285,12 @@ impl PrCheckJobs {
             if self.keep_running(key, &claim, head, self.core.clock.now_unix()) {
                 return Ok(None);
             }
-            self.cancel(key, &claim).await?;
+            if let Err(error) = self.cancel(key, &claim).await {
+                if let Some(head) = head {
+                    self.hold(key, head, SidecarFault::find(&error)).await;
+                }
+                return Err(error);
+            }
             history.set_claim(None);
             if history
                 .publication(&claim.head)
@@ -329,6 +336,8 @@ impl PrCheckJobs {
             Ok(Preparation::Deferred) => self.defer_preparation(key, revision, history).await,
             Err(error) => {
                 warn!(repo = %key.repo, pr = key.pr, %error, "could not prepare configured PR check");
+                self.hold(key, &revision.head, SidecarFault::find(&error))
+                    .await;
                 self.defer_preparation(key, revision, history).await
             }
         }
@@ -338,9 +347,6 @@ impl PrCheckJobs {
         let Ok(slot) = self.slots.clone().try_acquire_owned() else {
             return Ok(Preparation::Deferred);
         };
-        let Ok(pool) = self.pool().await else {
-            return Ok(Preparation::Deferred);
-        };
         let pinned = match self.policies.resolve(&self.core, key, revision).await? {
             Proof::Eligible(pinned) => pinned,
             Proof::Ineligible => return Ok(Preparation::Ineligible),
@@ -348,7 +354,7 @@ impl PrCheckJobs {
         };
         Ok(Preparation::Ready(PreparedCheck {
             slot,
-            pool: pool.clone(),
+            pool: self.pool().await?.clone(),
             pinned,
         }))
     }
@@ -384,6 +390,7 @@ impl PrCheckJobs {
         let head = &revision.head;
         if let Err(error) = handoff_mirror(&self.lifecycle, repo, &[head], &prepared.pool).await {
             warn!(repo = %key.repo, pr = key.pr, %error, "could not hand off configured PR check mirror");
+            self.hold(key, head, SidecarFault::find(&error)).await;
             history.record_publication(head, Report::held("diagnostic mirror unavailable"));
             let at = history.deferred(head.clone(), self.core.clock.now_unix());
             self.defer(key, at);
@@ -565,8 +572,24 @@ impl PrCheckJobs {
                 }),
             )
             .await
-            .map_err(io::Error::other)?;
+            .map_err(diagnostic_error)?;
         Ok(())
+    }
+
+    /// Announces once that this head waits for a sidecar whose answers cannot be used.
+    async fn hold(&self, key: &PullKey, head: &str, fault: Option<&SidecarFault>) {
+        let Some(fault) = fault else {
+            return;
+        };
+        let hold = PullHold {
+            check: HeldCheck::PrCheck,
+            pr: key.pr,
+            head: head.to_owned(),
+            reason: fault.reason().to_owned(),
+        };
+        if let Err(error) = hold_pulls(&self.core, &key.repo, vec![hold], None).await {
+            warn!(repo = %key.repo, pr = key.pr, %error, "could not announce a held PR check");
+        }
     }
 
     async fn pool(&self) -> ForemandResult<&UnixRpcPool> {
@@ -580,6 +603,8 @@ impl PrCheckJobs {
         }
         let outcome = DispatchOutcome::observe(key, &claim.id, &result);
         let report = outcome.report(&claim.id, &result);
+        let fault = dispatch_fault(&claim.id, &result);
+        self.hold(key, &claim.head, fault.as_ref()).await;
         if let Err(error) = self.record_result(key, claim, outcome, report).await {
             warn!(repo = %key.repo, pr = key.pr, %error, "could not record configured PR check outcome");
             self.defer(
@@ -717,6 +742,24 @@ impl PrCheckJobs {
     }
 }
 
+fn dispatch_fault(id: &str, result: &Result<RunResponse, IpcError>) -> Option<SidecarFault> {
+    match result {
+        Ok(response)
+            if response.job_id == id
+                && response.verification.is_some()
+                && !response.is_contradictory() =>
+        {
+            None
+        }
+        Ok(_) => Some(SidecarFault::new(
+            Sidecar::Diagnostic,
+            FaultKind::UnknownAnswer,
+            "unexpected job result",
+        )),
+        Err(error) => SidecarFault::of_job(Sidecar::Diagnostic, error),
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum DispatchOutcome {
     Evaluated,
@@ -815,6 +858,47 @@ mod tests {
     use super::*;
     use crate::test_support::{MockTrackerClient, test_daemon_config};
     use crate::{ForemandBuilder, InMemoryBrokerClient};
+
+    #[test]
+    fn an_unusable_verified_result_holds_the_head_and_still_counts_as_a_failure() {
+        let answer = |changed: serde_json::Value| {
+            let mut facts = json!({
+                "verified": true, "conclusion": "success", "cleanup_ok": true, "clean_before": true,
+                "clean_after": true, "finished_at": "2026-12-25T00:00:00Z", "reasons": [],
+            });
+            let changed = changed.as_object().unwrap().clone();
+            facts.as_object_mut().unwrap().extend(changed);
+            let answer =
+                json!({"job_id": "job", "exit_code": 0, "timed_out": false, "verification": facts});
+            Ok(serde_json::from_value::<RunResponse>(answer).unwrap())
+        };
+        for (changed, held, evaluated) in [
+            (json!({}), false, true),
+            (json!({"conclusion": "failure"}), true, false),
+            (json!({"conclusion": null}), true, false),
+            (json!({"finished_at": null}), true, false),
+            (json!({"cleanup_ok": false}), false, false),
+            (
+                json!({"verified": false, "error_code": "workspace_error"}),
+                false,
+                false,
+            ),
+        ] {
+            let result = answer(changed.clone());
+            let fault = dispatch_fault("job", &result).map(|fault| fault.reason());
+            let unknown = "foreman-diagd answered with a state that foremand does not know";
+            assert_eq!(fault, held.then_some(unknown), "{changed}");
+            let expected = if evaluated {
+                DispatchOutcome::Evaluated
+            } else {
+                DispatchOutcome::Rejected
+            };
+            assert!(
+                DispatchOutcome::classify("job", &result) == expected,
+                "{changed}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn default_branch_revision_drift_defers_dispatch_for_a_fresh_proof() {

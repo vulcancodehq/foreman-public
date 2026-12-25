@@ -21,6 +21,7 @@ use foreman_qad::broker::{
 use foreman_qad::config::{QadConfig, SystemQaConfigLayer};
 use foreman_qad::foreman_github::{GitHubClient, GovernorConfig};
 use foreman_qad::foreman_qa::{AppIdentities, sha256_hex};
+use foreman_qad::foreman_store::test_support::make_pull;
 use foreman_qad::foreman_store::{SchemaProfile, Store, StoreConfig};
 use foreman_qad::peer::OsPeerAuthenticator;
 use foreman_qad::rpc::{ERR_BROKER_ERROR, ERR_FORBIDDEN};
@@ -585,6 +586,9 @@ async fn assert_gate_watch_round_trip(root: &Path, mock_gh: &MockServer, founder
         json!({"repo": "acme/app"}),
     )
     .await;
+    let mut pull = make_pull("acme/app", 7, HEAD_SHA, BASE_SHA);
+    pull.checks_json = json!([{"name": "Pair review", "state": "SUCCESS"}]).to_string();
+    daemon.core().store.upsert_pull(pull).await.unwrap();
     let initial = rpc_ok(founder_sock, "qa.watch_events", json!({})).await;
     let initial = initial.as_array().unwrap();
     assert!(

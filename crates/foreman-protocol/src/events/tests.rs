@@ -90,3 +90,17 @@ fn health_status_failed_requires_structured_kind_and_detail() {
     }
     assert!(serde_json::from_value::<LaneExitOutcome>(json!({ "outcome": "exited" })).is_err());
 }
+
+#[test]
+fn default_scenarios_from_an_older_sidecar_decode_without_findings() {
+    let row = json!({
+        "type": "visual_default_result", "repo": "org/repo", "commit": "abc", "pr": 9,
+        "status": "failed", "run_id": "run", "reason": null, "ts_unix": 100,
+        "scenarios": [{"scenario": "header", "review_id": "r", "run": "head", "verdict": "failed"}],
+    });
+    let event: WatchEvent = serde_json::from_value(row.clone()).unwrap();
+    assert!(
+        matches!(&event, WatchEvent::VisualDefaultResult { scenarios, .. } if scenarios[0].findings.is_empty() && scenarios[0].findings_omitted == 0)
+    );
+    assert_eq!(serde_json::to_value(&event).unwrap(), row);
+}

@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn qa_watch_keeps_the_latest_results_within_its_wire_budget() {
-        use foreman_protocol::events::VisualScenarioVerdict;
+        use foreman_protocol::events::{VisualDefaultFinding, VisualScenarioVerdict};
         use foreman_qa::DefaultAssessment;
 
         let watch = QaWatch::default();
@@ -317,6 +317,11 @@ mod tests {
                         review_id: "a".repeat(64),
                         run: "r".repeat(len),
                         verdict: VisualScenarioVerdict::Failed,
+                        findings: vec![VisualDefaultFinding {
+                            severity: "high".to_owned(),
+                            body: "header is missing".to_owned(),
+                        }],
+                        findings_omitted: 0,
                     }],
                 })),
             );
@@ -331,6 +336,10 @@ mod tests {
         assert_eq!(
             retained["scenarios"][0]["run"].as_str().unwrap().len(),
             100_000
+        );
+        assert_eq!(
+            retained["scenarios"][0]["findings"],
+            json!([{"severity": "high", "body": "header is missing"}])
         );
         assert_eq!(oversized["pr"], 9);
         assert_eq!(oversized["status"], "failed");

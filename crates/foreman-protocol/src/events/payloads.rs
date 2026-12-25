@@ -234,6 +234,21 @@ pub struct VisualDefaultScenario {
     pub review_id: String,
     pub run: String,
     pub verdict: VisualScenarioVerdict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<VisualDefaultFinding>,
+    /// Findings of this scenario that are left out of `findings`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub findings_omitted: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualDefaultFinding {
+    pub severity: String,
+    pub body: String,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

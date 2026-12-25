@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use foreman_git::redact_url_credentials;
 use foreman_github::{ExposeSecret, RequestOptions, SecretString};
-use foreman_protocol::events::{VisualDefaultScenario, VisualScenarioVerdict};
+use foreman_protocol::events::{
+    VisualDefaultFinding, VisualDefaultScenario, VisualScenarioVerdict,
+};
 use foreman_protocol::redact_secrets;
 use foreman_store::QaDefaultRunRecord;
 use serde::Serialize;
@@ -127,6 +129,15 @@ impl QaPipeline {
                     QaVerdict::Blocked => VisualScenarioVerdict::Blocked,
                     QaVerdict::Inconclusive => VisualScenarioVerdict::Inconclusive,
                 },
+                findings: item
+                    .review_findings
+                    .into_iter()
+                    .map(|finding| VisualDefaultFinding {
+                        severity: finding.severity.as_str().to_owned(),
+                        body: finding.body,
+                    })
+                    .collect(),
+                findings_omitted: 0,
             })
             .collect();
         Ok(DefaultAssessment {
@@ -223,4 +234,71 @@ fn fenced_text(mut body: String) -> String {
     let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat((longest_run + 1).max(3));
     format!("{fence}\n{}\n{fence}", body.trim_end_matches('\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use foreman_github::GitHubClient;
+    use foreman_store::Store;
+
+    use super::*;
+    use crate::AppIdentities;
+    use crate::test_support::{MockCapture, MockVision, make_qa_png, sample_screen_spec};
+
+    #[tokio::test]
+    async fn a_failed_default_scenario_carries_its_blocking_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = make_qa_png(32, 32, [240, 240, 240, 255], None);
+        let names = ["header", "footer"];
+        let screens = [("header", "1"), ("footer", "2")].map(|(name, id)| PinnedScreen {
+            spec: sample_screen_spec(name, id.repeat(64), id.repeat(64), png.clone()),
+            recipe_revision: None,
+        });
+        let captures = names.map(|name| (name.to_owned(), png.clone()));
+        let pipeline = QaPipeline::new(
+            Store::open(dir.path().join("qa.sqlite")).unwrap(),
+            Arc::new(GitHubClient::builder().build().unwrap()),
+            Arc::new(MockCapture::new(captures.into())),
+            Arc::new(MockVision::new(
+                vec!["footer".into()],
+                Arc::new(AtomicUsize::new(0)),
+            )),
+        );
+        let config = PipelineConfig {
+            repo: "acme/app".into(),
+            pr: 1,
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            dep_manifest_hash: "c".repeat(64),
+            recipe_revision: "v1".into(),
+            policy_digest: "d".repeat(64),
+            evidence_repo: "acme/app-evidence".into(),
+            app_identities: AppIdentities {
+                qa_app_id: 1,
+                reviewer_app_id: 2,
+                foreman_app_id: 3,
+            },
+            qa_app_slug: None,
+            capture_concurrency: 1,
+            vision_concurrency: 1,
+            upload_concurrency: 1,
+            now_unix: 1,
+            baselines_dir: None,
+        };
+        let assessed = pipeline
+            .assess_default(&config, screens.into(), Arc::new([]))
+            .await
+            .unwrap();
+        let found = assessed.scenarios.iter();
+        let found: Vec<_> = found
+            .map(|item| (item.scenario.as_str(), item.findings.as_slice()))
+            .collect();
+        let finding = VisualDefaultFinding {
+            severity: "high".to_owned(),
+            body: "Altered header — Restore header".to_owned(),
+        };
+        assert_eq!(found, [("header", &[][..]), ("footer", &[finding][..])]);
+    }
 }

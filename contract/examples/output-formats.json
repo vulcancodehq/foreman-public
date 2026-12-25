@@ -275,13 +275,15 @@
       "repo": "fixture/repo",
       "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "pr": 9,
-      "status": "passed",
+      "status": "failed",
       "scenarios": [
         {
           "scenario": "overview",
           "review_id": "review-1",
           "run": "run-1",
-          "verdict": "passed"
+          "verdict": "failed",
+          "findings": [{ "severity": "high", "body": "The header is missing" }],
+          "findings_omitted": 2
         }
       ],
       "run_id": "run-1",
@@ -293,7 +295,7 @@
       "repo": "fixture/repo",
       "pr_number": 9,
       "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "reason": "waiting for Pair review",
+      "reason": "foreman-qad is unreachable",
       "ts_unix": 131
     },
     {
@@ -319,7 +321,7 @@
       "pr_number": 9,
       "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "conclusion": "failure",
-      "reasons": ["approval needed"],
+      "reasons": ["qa_verdict_failed"],
       "ts_unix": 134
     },
     {

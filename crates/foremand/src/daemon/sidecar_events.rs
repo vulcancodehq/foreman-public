@@ -4,14 +4,16 @@ use std::time::Duration;
 
 use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
+use foreman_protocol::events::VisualDefaultScenario;
 pub(crate) use foreman_protocol::sidecar_watch::{SidecarChange, SidecarObservation};
 use foreman_protocol::{SocketEndpoint, is_zero_sha, validate_commit_sha};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::error::ForemandResult;
+use crate::ingress::{FaultKind, Sidecar, hold_reason};
 use crate::sidecar::SidecarEndpoints;
 use crate::sync::SyncContext;
 
@@ -37,9 +39,74 @@ pub(crate) struct ObservedSidecar {
     pub(crate) observation: SidecarObservation,
     #[serde(default)]
     pub(crate) target: AssessmentTarget,
-    run_id: Option<String>,
+    pub(crate) run_id: Option<String>,
+    #[serde(default, deserialize_with = "readable_scenarios")]
+    pub(crate) scenarios: Vec<VisualDefaultScenario>,
+    pub(crate) scenario: Option<String>,
+    pub(crate) detail: Option<String>,
     #[serde(skip)]
     pub(crate) launched_here: bool,
+}
+
+fn readable_scenarios<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<VisualDefaultScenario>, D::Error> {
+    let rows = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            serde_json::from_value(row)
+                .inspect_err(|error| warn!(%error, "skipping unreadable Visual QA scenario"))
+                .ok()
+        })
+        .collect())
+}
+
+impl ObservedSidecar {
+    fn read(value: Value, sidecar: Sidecar) -> serde_json::Result<Self> {
+        serde_json::from_value(value.clone()).or_else(|error| {
+            let entry: UnknownObservation = serde_json::from_value(value)?;
+            warn!(?sidecar, repo = %entry.repo, pr = entry.pr, %error, "unknown sidecar observation");
+            Ok(entry.held(hold_reason(sidecar, FaultKind::UnknownAnswer)))
+        })
+    }
+}
+
+/// The subject of an observation whose state is unknown.
+#[derive(Deserialize)]
+struct UnknownObservation {
+    id: Uuid,
+    repo: String,
+    pr: u64,
+    head_sha: String,
+    ts_unix: i64,
+    #[serde(default)]
+    target: AssessmentTarget,
+    run_id: Option<String>,
+}
+
+impl UnknownObservation {
+    fn held(self, reason: &str) -> ObservedSidecar {
+        ObservedSidecar {
+            observation: SidecarObservation {
+                id: self.id,
+                repo: self.repo,
+                pr: self.pr,
+                head_sha: self.head_sha,
+                ts_unix: self.ts_unix,
+                change: SidecarChange::Held {
+                    reason: reason.to_owned(),
+                    status: None,
+                },
+            },
+            target: self.target,
+            run_id: self.run_id,
+            scenarios: Vec::new(),
+            scenario: None,
+            detail: None,
+            launched_here: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -65,9 +132,11 @@ impl SidecarWatcher {
 
     pub(super) async fn check_once(&mut self, ctx: &SyncContext) -> ForemandResult<()> {
         ctx.retry_pr_checks();
+        ctx.announce_ended_assessments().await;
         let (mut diagnostic, mut qa) = tokio::join!(
-            self.diagnostic.poll("diag.watch_events"),
-            self.qa.poll("qa.watch_events"),
+            self.diagnostic
+                .poll("diag.watch_events", Sidecar::Diagnostic),
+            self.qa.poll("qa.watch_events", Sidecar::Qa),
         );
         if diagnostic.is_none() && qa.is_none() {
             return Ok(());
@@ -149,7 +218,7 @@ impl SidecarFeed {
         self.pool.as_ref()
     }
 
-    async fn poll(&mut self, op: &str) -> Option<ObservationsByRepo> {
+    async fn poll(&mut self, op: &str, sidecar: Sidecar) -> Option<ObservationsByRepo> {
         let entries: Vec<Value> = match self.pool()?.call_typed(op, json!({})).await {
             Ok(entries) => entries,
             Err(error) => {
@@ -160,7 +229,7 @@ impl SidecarFeed {
         };
         let mut repos = ObservationsByRepo::new();
         for value in entries {
-            let Ok(entry) = serde_json::from_value::<ObservedSidecar>(value)
+            let Ok(entry) = ObservedSidecar::read(value, sidecar)
                 .inspect_err(|error| debug!(op, %error, "skipping unreadable sidecar observation"))
             else {
                 continue;

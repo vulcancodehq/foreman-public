@@ -1753,6 +1753,19 @@
       ],
       "additionalProperties": false
     },
+    "visual-default-finding": {
+      "type": "object",
+      "properties": {
+        "severity": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "required": ["severity", "body"],
+      "additionalProperties": false
+    },
     "visual-default-scenario": {
       "type": "object",
       "properties": {
@@ -1767,6 +1780,17 @@
         },
         "verdict": {
           "enum": ["passed", "failed", "blocked", "inconclusive"]
+        },
+        "findings": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/visual-default-finding"
+          }
+        },
+        "findings_omitted": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": ["scenario", "review_id", "run", "verdict"],

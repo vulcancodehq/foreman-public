@@ -114,6 +114,15 @@ impl RunResponse {
         )
     }
 
+    /// Whether the run claims a verified result that is missing or contradicts itself.
+    pub(super) fn is_contradictory(&self) -> bool {
+        let claims = self
+            .verification
+            .as_ref()
+            .is_some_and(|facts| facts.verified && facts.cleanup_ok && facts.error_code.is_none());
+        claims && self.verified().is_none()
+    }
+
     pub(super) fn error_code(&self) -> Option<&str> {
         self.verification.as_ref()?.error_code.as_deref()
     }

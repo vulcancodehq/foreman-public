@@ -11,6 +11,7 @@ mod wake;
 mod watch;
 pub(super) mod webhook;
 
+pub(crate) use self::diagnostic::{FaultKind, Sidecar, hold_reason};
 pub(crate) use self::wake::RepoActivity;
 
 use foreman_git::{ConflictCandidate, validate_commit_sha, validate_git_ref};

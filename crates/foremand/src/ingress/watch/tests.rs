@@ -126,6 +126,7 @@ fn persisted_watch_state_keeps_recent_health_and_retained_pull_history() {
         attention: None,
         disarmed_limit: None,
         sidecars: SidecarObservations::default(),
+        open_pulls: OpenPulls::default(),
         default_qa: None,
     };
     let (next, events) = observed.reconcile(Some(old));
@@ -692,6 +693,7 @@ async fn malformed_repo_watch_state_reseeds_without_historical_events() {
             attention: None,
             disarmed_limit: None,
             sidecars: SidecarObservations::default(),
+            open_pulls: OpenPulls::default(),
             default_qa: None,
         };
         let events = store

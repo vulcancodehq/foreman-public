@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::slice;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_github::{GitHubError, Priority, RateLimitBucket, RateLimitReason};
 use foreman_protocol::{
     AuthorityAction, AuthorityRevokeParams, ERR_CONCURRENCY_LIMIT, ERR_SHUTTING_DOWN, LaneState,
-    MergeableLocal, PressureLevel, RpcError,
+    MergeableLocal, PressureLevel, RpcError, WatchEvent,
 };
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::sidecar::{OwedFollowUp, PullFollowUp};
@@ -276,6 +277,8 @@ struct Script {
     clock_step: Option<ClockStep>,
     gate_after_review: Option<&'static str>,
     qa_refuses: Option<RpcError>,
+    sidecar_answers: HashMap<&'static str, Value>,
+    fork: Option<u64>,
     gate_calls_until_qa_stops: Option<usize>,
     already_clean: bool,
     arming_refusal: Option<Refusal>,
@@ -286,6 +289,7 @@ struct Script {
     held_catch_up: Option<[Latch; 2]>,
     gate_answered: Option<Latch>,
     assessments: VecDeque<&'static str>,
+    qa_feed: Vec<Value>,
     live: HashMap<String, Value>,
 }
 
@@ -296,6 +300,8 @@ impl Script {
             clock_step: None,
             gate_after_review: None,
             qa_refuses: None,
+            sidecar_answers: HashMap::new(),
+            fork: None,
             gate_calls_until_qa_stops: None,
             already_clean: false,
             arming_refusal: None,
@@ -306,6 +312,7 @@ impl Script {
             held_catch_up: None,
             gate_answered: None,
             assessments: VecDeque::new(),
+            qa_feed: Vec::new(),
             live,
         }
     }
@@ -392,6 +399,7 @@ struct Rig {
     scheduled: mpsc::UnboundedReceiver<i64>,
     assessed: mpsc::UnboundedReceiver<Value>,
     changed_files: Vec<&'static str>,
+    sockets: [PathBuf; 2],
     base: String,
     heads: [String; 2],
 }
@@ -425,10 +433,15 @@ fn with_changes<F: Future<Output = ()>>(
     let (send, assessed) = mpsc::unbounded_channel();
     let qa = serve_qa(&github, &script, send);
     let mirrors = config.mirrors_root.canonicalize().unwrap();
+    let answers = script.clone();
     let diag = MockUnixRpcServer::start("diag.sock", move |op, _| match op {
+        _ if answers.lock().unwrap().sidecar_answers.contains_key(op) => {
+            Ok(answers.lock().unwrap().sidecar_answers[op].clone())
+        }
         "diag.ping" => Ok(json!({"status": "ok", "mirror_root": mirrors})),
         _ => Ok(json!([])),
     });
+    let sockets = [qa.socket_path.clone(), diag.socket_path.clone()];
     let planner = ApproveMergePlan::default();
     let builder = ForemandBuilder::new(config)
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
@@ -465,6 +478,7 @@ fn with_changes<F: Future<Output = ()>>(
                 scheduled,
                 assessed,
                 changed_files,
+                sockets,
                 base,
                 heads,
             })
@@ -572,7 +586,9 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
             RecordedCall::RestGet(path) => script.live.get(path).cloned().map(Ok),
             RecordedCall::GraphqlQuery(query, vars) => {
                 let object = if query.contains("VisualQaHeadRepository") {
-                    let head = json!({"headRepository": {"nameWithOwner": REPO}});
+                    let forked = script.fork.is_some_and(|pr| vars["pr"] == pr);
+                    let owner = if forked { "acme/fork" } else { REPO };
+                    let head = json!({"headRepository": {"nameWithOwner": owner}});
                     return Some(Ok(json!({"repository": {"pullRequest": head}})));
                 } else if query.contains("VisualQaScenarios") {
                     return Some(Ok(
@@ -601,7 +617,10 @@ fn serve_qa(
 ) -> MockUnixRpcServer {
     let (github, script) = (github.clone(), script.clone());
     MockUnixRpcServer::start("qa-founder.sock", move |op, params| match op {
-        "qa.watch_events" => Ok(json!([])),
+        _ if script.lock().unwrap().sidecar_answers.contains_key(op) => {
+            Ok(script.lock().unwrap().sidecar_answers[op].clone())
+        }
+        "qa.watch_events" => Ok(json!(script.lock().unwrap().qa_feed)),
         "qa.ping" => match script.lock().unwrap().qa_refuses.clone() {
             Some(refusal) => Err(refusal),
             None => Ok(json!({"app_identities": {
@@ -642,7 +661,7 @@ fn serve_qa(
             if let Some(answered) = &script.lock().unwrap().gate_answered {
                 answered.open();
             }
-            Ok(json!({"gate_check_run_id": 9_000}))
+            Ok(json!({"evaluation": {"conclusion": conclusion}, "gate_check_run_id": 9_000}))
         }
         "qa.revoke_non_ui_gate" => {
             script.lock().unwrap().answer_gate_call(op)?;
@@ -897,6 +916,51 @@ impl Rig {
         self.daemon.trigger_watch_tick().await.unwrap();
     }
 
+    async fn events<T>(&self, pick: impl Fn(WatchEvent) -> Option<T>) -> Vec<T> {
+        let store = &self.daemon.core().store;
+        let rows = store.query_events_since(Some(REPO), 0, 100).await.unwrap();
+        rows.iter()
+            .filter_map(|row| pick(serde_json::from_str(&row.payload_json).unwrap()))
+            .collect()
+    }
+
+    /// Saves the first watch state, so that later events are announced. That sync runs without the
+    /// Visual QA policy, or it would also schedule a default-branch lookup.
+    async fn start_watching(&mut self) {
+        let store = &self.daemon.core().store;
+        let configured = store.get_repo(REPO).await.unwrap().unwrap();
+        let mut plain = configured.clone();
+        plain.config_yaml = Some("contract: 2\nareas: [core]\n".into());
+        store.upsert_repo(plain).await.unwrap();
+        self.sync().await;
+        let mut synced = store.get_repo(REPO).await.unwrap().unwrap();
+        synced.config_yaml = configured.config_yaml;
+        store.upsert_repo(synced).await.unwrap();
+        self.daemon.trigger_watch_tick().await.unwrap();
+        assert!(self.scheduled.try_recv().is_err());
+    }
+
+    async fn store_passed_check(&self, name: &str) {
+        let store = &self.daemon.core().store;
+        let mut pull = store.get_pull(REPO, PR).await.unwrap().unwrap();
+        pull.checks_json = json!([{"name": name, "state": "SUCCESS"}]).to_string();
+        store.upsert_pull(pull).await.unwrap();
+    }
+
+    /// The head and reason of every `visual_qa_held`.
+    async fn holds(&self) -> Vec<(String, String)> {
+        self.events(|event| match event {
+            WatchEvent::VisualQaHeld {
+                pr_number: PR,
+                head_sha,
+                reason,
+                ..
+            } => Some((head_sha, reason)),
+            _ => None,
+        })
+        .await
+    }
+
     fn assert_no_attempt_since_tick(&mut self, case: &str) {
         let prepared = self.github.calls().iter().any(|call| {
             matches!(call, RecordedCall::GraphqlQuery(query, _) if query.contains("VisualQaHeadRepository"))
@@ -972,6 +1036,209 @@ fn failed_visual_qa_passes_are_retried_until_one_dispatches() {
         assert_eq!(rig.assessment().await["head_sha"], head);
         rig.daemon.shutdown().await.unwrap();
     });
+}
+
+#[test]
+fn each_head_that_waits_for_a_sidecar_is_held_once_per_reason() {
+    const QAD_GONE: &str = "foreman-qad is unreachable";
+    const QAD_UNKNOWN: &str = "foreman-qad answered with a state that foremand does not know";
+    const DIAGD_GONE: &str = "foreman-diagd is unreachable";
+    const DIAGD_UNKNOWN: &str = "foreman-diagd answered with a state that foremand does not know";
+    let refuses = |code: &'static str| Some(RpcError::new(code, "scripted"));
+    let apps = json!({
+        "foreman_app_id": FOREMAN_APP, "qa_app_id": QA_APP, "reviewer_app_id": REVIEWER_APP,
+    });
+    let dreaming = [
+        (
+            "qa.ping",
+            json!({"status": "dreaming", "app_identities": apps}),
+        ),
+        (
+            "diag.ping",
+            json!({"status": "dreaming", "mirror_root": "/elsewhere"}),
+        ),
+    ];
+    let unsynced = vec![
+        (
+            "diag.ping",
+            json!({"status": "ok", "mirror_root": "/elsewhere"}),
+        ),
+        (
+            "diag.sync_mirror",
+            json!({"synced": true, "already_present": true}),
+        ),
+    ];
+    let [qad_dreams, diagd_dreams] = dreaming.map(|answer| vec![answer]);
+    for (case, refusal, gone, answers, reason) in [
+        ("restarting", refuses("unavailable"), None, vec![], QAD_GONE),
+        ("unknown", refuses("hibernating"), None, vec![], QAD_UNKNOWN),
+        ("no QA socket", None, Some(0), vec![], QAD_GONE),
+        ("no diagnostic socket", None, Some(1), vec![], DIAGD_GONE),
+        ("QA status", None, None, qad_dreams, QAD_UNKNOWN),
+        ("diagnostic status", None, None, diagd_dreams, DIAGD_UNKNOWN),
+        ("mirror answer", None, None, unsynced, DIAGD_UNKNOWN),
+    ] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            rig.start_watching().await;
+            rig.script.lock().unwrap().qa_refuses = refusal.clone();
+            rig.script.lock().unwrap().sidecar_answers = answers.into_iter().collect();
+            if let Some(index) = gone {
+                let socket: &PathBuf = &rig.sockets[index];
+                std::fs::rename(socket, socket.with_extension("away")).unwrap();
+            }
+            let mut expected = Vec::new();
+            for (head, action) in rig.heads.clone().iter().zip(["opened", "synchronize"]) {
+                rig.publish_head(head, true);
+                rig.deliver_pull(action, head).await;
+                expected.push((head.clone(), reason.to_owned()));
+                for _ in 0..3 {
+                    let delay = rig.next_due().await;
+                    rig.tick_after(delay).await;
+                    assert_eq!(rig.holds().await, expected, "{case}");
+                }
+            }
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_fork_is_not_held_while_foreman_qad_is_unreachable() {
+    const FORK: u64 = 8;
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        rig.start_watching().await;
+        let [head, fork_head] = rig.heads.clone();
+        rig.publish_head(&fork_head, true);
+        {
+            let mut script = rig.script.lock().unwrap();
+            script.qa_refuses = qa_restarting();
+            script.fork = Some(FORK);
+            let live = script.live[&format!("/repos/{REPO}/pulls/{PR}")].clone();
+            let path = format!("/repos/{REPO}/pulls/{FORK}");
+            script.live.insert(path, live);
+        }
+        rig.publish_head(&head, true);
+        let fork = json!({"number": FORK, "head": {"sha": fork_head, "ref": "fork"}});
+        rig.deliver_changed_pull("opened", &fork_head, fork).await;
+        assert_eq!(rig.next_due().await, 15);
+        rig.deliver_pull("opened", &head).await;
+        assert_eq!(rig.next_due().await, 15);
+        for _ in 0..2 {
+            rig.tick_after(60).await;
+        }
+        let held = |event| match event {
+            WatchEvent::VisualQaHeld { pr_number, .. } => Some(pr_number),
+            _ => None,
+        };
+        assert_eq!(rig.events(held).await, [PR]);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn an_unknown_gate_answer_holds_the_head_once_and_charges_no_attempt() {
+    with_rig("docs/readme.md", async |mut rig: Rig| {
+        rig.start_watching().await;
+        let unknown_gate = json!({"evaluation": {"conclusion": "dreaming"}});
+        rig.script.lock().unwrap().sidecar_answers = HashMap::from([("qa.gate", unknown_gate)]);
+        let head = rig.heads[0].clone();
+        rig.publish_head(&head, true);
+        rig.deliver_pull("opened", &head).await;
+        let unknown = "foreman-qad answered with a state that foremand does not know";
+        for _ in 0..3 {
+            let delay = rig.next_due().await;
+            assert_eq!(rig.holds().await, [(head.clone(), unknown.to_owned())]);
+            rig.tick_after(delay).await;
+        }
+        rig.script.lock().unwrap().sidecar_answers.clear();
+        let delay = rig.next_due().await;
+        rig.tick_after(delay).await;
+        assert!(rig.scheduled.try_recv().is_err());
+        assert_eq!(rig.holds().await.len(), 1);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_head_that_already_passed_the_gate_does_not_wait_for_an_unreachable_sidecar() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        rig.start_watching().await;
+        let head = rig.heads[0].clone();
+        rig.publish_head(&head, true);
+        rig.deliver_pull("opened", &head).await;
+        assert_eq!(rig.assessment().await["head_sha"], head);
+        rig.store_passed_check("Visual QA").await;
+        rig.script.lock().unwrap().qa_refuses = qa_restarting();
+        rig.deliver_pull("reopened", &head).await;
+        assert_eq!(rig.next_due().await, 15);
+        rig.tick_after(0).await;
+        assert!(rig.holds().await.is_empty());
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn the_last_failed_attempt_is_announced_once_and_releases_the_gate_that_waited_for_it() {
+    for (code, attempts, reason) in [
+        (
+            "qa_error",
+            6,
+            "every Visual QA attempt failed and no further attempt will start for this revision",
+        ),
+        (
+            "invalid_params",
+            1,
+            "foreman-qad refused the assessment and no further attempt will start for this revision",
+        ),
+    ] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            rig.start_watching().await;
+            rig.tick_after(0).await;
+            rig.script.lock().unwrap().assessments = vec![code; attempts].into();
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, true);
+            rig.deliver_pull("opened", &head).await;
+            let gates = |event| match event {
+                WatchEvent::AcceptanceGateHeld { reasons, .. } => Some(reasons),
+                _ => None,
+            };
+            for attempt in 1..attempts {
+                assert_eq!(rig.assessment().await["head_sha"], head);
+                let delay = rig.next_due().await;
+                assert_eq!(delay, 60 << (attempt - 1), "{code}");
+                if attempt == 1 {
+                    rig.store_passed_check("Pair review").await;
+                    rig.script.lock().unwrap().qa_feed.push(json!({
+                        "id": Uuid::new_v4(), "repo": REPO, "pr": PR, "head_sha": head,
+                        "ts_unix": NOW, "state": "gate", "conclusion": "failure",
+                        "reasons": ["evidence_readback_unverified"],
+                    }));
+                }
+                rig.tick_after(0).await;
+                assert!(rig.holds().await.is_empty(), "{code}: {attempt}");
+                assert!(rig.events(gates).await.is_empty(), "{code}: {attempt}");
+                rig.tick_after(delay).await;
+            }
+            assert_eq!(rig.assessment().await["head_sha"], head);
+            let expected = [(head.clone(), reason.to_owned())];
+            let announced = async {
+                while rig.holds().await.is_empty() {
+                    rig.tick_after(0).await;
+                }
+            };
+            tokio::time::timeout(HANG_GUARD, announced)
+                .await
+                .unwrap_or_else(|_| panic!("{code}: the last attempt was not announced"));
+            let released = usize::from(attempts > 1);
+            for _ in 0..2 {
+                rig.tick_after(3_600).await;
+                rig.assert_no_attempt_since_tick(code);
+                assert_eq!(rig.holds().await, expected, "{code}");
+                assert_eq!(rig.events(gates).await.len(), released, "{code}");
+            }
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
 }
 
 #[test]

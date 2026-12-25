@@ -1,14 +1,16 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use foreman_ipc::{Clock, IpcError, UnixRpcPool};
+use foreman_protocol::events::VisualScenarioVerdict;
 use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, ERR_INVALID_PARAMS, ERR_RATE_LIMITED, ERR_SHUTTING_DOWN,
 };
 use foreman_store::{LaneRecord, PullRecord, Store, StoreError};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -17,12 +19,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::evidence::{EvidenceCache, Screens};
-use super::{PullRevision, attempt_key, qa_error, qa_gate_pool};
+use super::{GateConclusion, PullRevision, attempt_key, qa_error, qa_gate_pool};
 use crate::core::wakes::{RetryBackoff, Wake, WakeCause, WakeKey};
 use crate::core::{Wakes, quota_reset};
 use crate::error::{ForemandError, ForemandResult};
 use crate::ingress::SyncContext;
-use crate::ingress::diagnostic::handoff_mirror;
+use crate::ingress::diagnostic::{FaultKind, Sidecar, SidecarFault, handoff_mirror, hold_reason};
 use crate::tracker_body::branch_issue;
 
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -31,6 +33,10 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const RECENT_ASSESSMENTS: usize = 256;
 const MAX_ATTEMPTS: u8 = 6;
 const MAX_DEFAULT_LOOKUPS: u8 = 3;
+const EXHAUSTED: &str =
+    "every Visual QA attempt failed and no further attempt will start for this revision";
+const REFUSED: &str =
+    "foreman-qad refused the assessment and no further attempt will start for this revision";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::ingress) enum Target {
@@ -153,7 +159,18 @@ struct State {
     outcomes: VecDeque<(JobKey, Fingerprint, Outcome)>,
     launched: VecDeque<String>,
     default_passes: VecDeque<(JobKey, DefaultProgress)>,
+    ended: EndedAssessments,
     stopped: bool,
+}
+
+/// The repositories where an assessment ended, each with the holds that are not stored yet.
+pub(super) type EndedAssessments = BTreeMap<String, BTreeSet<EndedHold>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct EndedHold {
+    pub(super) pr: u64,
+    pub(super) head: String,
+    pub(super) reason: &'static str,
 }
 
 pub(in crate::ingress) struct AssessmentJobs {
@@ -190,6 +207,28 @@ impl AssessmentJobs {
         let key = (repo.to_owned(), Target::Pull(rev.pr));
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.availability(&key, &Fingerprint::new(rev, digest), self.clock.now_unix())
+    }
+
+    pub(super) fn take_ended(&self) -> EndedAssessments {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.ended)
+    }
+
+    pub(super) fn announce_later(&self, repo: String, holds: BTreeSet<EndedHold>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ended.entry(repo).or_default().extend(holds);
+    }
+
+    /// The pull requests of `repo` that still owe an assessment after a failed one.
+    pub(in crate::ingress) fn owed_pulls(&self, repo: &str) -> BTreeSet<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let owed = state.outcomes.iter();
+        owed.filter(|(_, _, outcome)| outcome.retry_at().is_some())
+            .filter_map(|((known, target), _, _)| match target {
+                Target::Pull(pr) if known == repo => Some(*pr),
+                _ => None,
+            })
+            .collect()
     }
 
     /// When the failed assessment of this pull request is due again, even if that has passed.
@@ -450,18 +489,28 @@ impl AssessmentJobs {
         let now = self.clock.now_unix();
         let previous = state.outcome(&key, &fingerprint);
         let head = &fingerprint.head;
-        let (outcome, cause) = match result {
-            Ok(_) => (Outcome::Completed, None),
+        let (outcome, cause, held) = match result {
+            Ok(answer) => (Outcome::Completed, None, unknown_answer(&answer)),
             Err(error) if uncharged(&error) => {
                 info!(repo = %key.0, %head, %error, "Visual QA assessment not accepted");
                 let refused = Outcome::refusal(previous, now, &error);
-                (refused, Some(WakeCause::AssessmentRefused))
+                let held = refused.hold_reason(&error);
+                (refused, Some(WakeCause::AssessmentRefused), held)
             }
             Err(error) => {
                 let failed = Outcome::failure(&key.0, head, &error, previous, now);
-                (failed, Some(WakeCause::AssessmentFailed))
+                let held = failed.hold_reason(&error);
+                (failed, Some(WakeCause::AssessmentFailed), held)
             }
         };
+        if let (repo, Target::Pull(pr)) = &key {
+            let hold = held.map(|reason| EndedHold {
+                pr: *pr,
+                head: head.clone(),
+                reason,
+            });
+            state.ended.entry(repo.clone()).or_default().extend(hold);
+        }
         state.record_outcome(key.clone(), fingerprint, outcome);
         drop(state);
         if let (Some(at), Some(cause)) = (outcome.retry_at(), cause) {
@@ -755,6 +804,25 @@ impl Outcome {
         }
     }
 
+    /// Why the pull request waits after this error, if it waits for more than the next attempt.
+    fn hold_reason(self, error: &IpcError) -> Option<&'static str> {
+        if self.retry_at().is_none() {
+            return Some(if refuses_params(error) {
+                REFUSED
+            } else {
+                EXHAUSTED
+            });
+        }
+        match error {
+            IpcError::Io(error) => error
+                .get_ref()
+                .and_then(|error| error.downcast_ref())
+                .and_then(SidecarFault::find)
+                .map(SidecarFault::reason),
+            error => SidecarFault::of_job(Sidecar::Qa, error).map(|fault| fault.reason()),
+        }
+    }
+
     fn next_attempt(self) -> u8 {
         match self {
             Self::Completed | Self::Superseded => 1,
@@ -812,6 +880,30 @@ fn refuses_lane_hint(error: &IpcError) -> bool {
     code == ERR_INVALID_PARAMS && matches!(field, Some("corr_issue" | "corr_attempt_id"))
 }
 
+#[derive(Deserialize)]
+struct AssessmentAnswer {
+    verdict: Option<VisualScenarioVerdict>,
+    #[serde(rename = "gate_conclusion")]
+    _gate_conclusion: Option<GateConclusion>,
+    #[serde(default, rename = "screens")]
+    _screens: Vec<ScreenAnswer>,
+    #[serde(default)]
+    already_assessed: bool,
+}
+
+#[derive(Deserialize)]
+struct ScreenAnswer {
+    #[serde(rename = "verdict")]
+    _verdict: Option<VisualScenarioVerdict>,
+}
+
+/// The assessment still ran, so an answer that `foremand` does not know costs no attempt.
+fn unknown_answer(answer: &Value) -> Option<&'static str> {
+    let known = AssessmentAnswer::deserialize(answer)
+        .is_ok_and(|answer| answer.verdict.is_some() || answer.already_assessed);
+    (!known).then(|| hold_reason(Sidecar::Qa, FaultKind::UnknownAnswer))
+}
+
 fn uncharged(error: &IpcError) -> bool {
     match error {
         IpcError::Connect { .. } => true,
@@ -864,9 +956,7 @@ pub(super) async fn cancel_superseded(
         } else {
             "pull no longer eligible"
         };
-        let pool = qa_gate_pool(ctx)
-            .await
-            .map_err(|e| ForemandError::Plan(e.to_string()))?;
+        let pool = qa_gate_pool(ctx).await?;
         cancel(pool, &id, reason).await?;
     }
     Ok(())
@@ -970,6 +1060,90 @@ mod tests {
 
     fn finish_with_error(jobs: &AssessmentJobs, error: IpcError) {
         jobs.finish(pending_pull(jobs), Err(error));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_assessment_answer_holds_the_head_and_costs_no_attempt() {
+        let unknown = hold_reason(Sidecar::Qa, FaultKind::UnknownAnswer);
+        for (answer, held) in [
+            (json!({"verdict": "passed"}), None),
+            (json!({"verdict": "failed"}), None),
+            (json!({"verdict": "blocked"}), None),
+            (json!({"verdict": "inconclusive"}), None),
+            (json!({"already_assessed": true}), None),
+            (
+                json!({"verdict": "passed", "gate_conclusion": "in_progress",
+                "screens": [{"verdict": "passed"}]}),
+                None,
+            ),
+            (json!({"verdict": "dreaming"}), Some(unknown)),
+            (
+                json!({"verdict": "passed", "gate_conclusion": "dreaming"}),
+                Some(unknown),
+            ),
+            (
+                json!({"verdict": "passed", "screens": [{"verdict": "dreaming"}]}),
+                Some(unknown),
+            ),
+            (
+                json!({"already_assessed": true, "verdict": "dreaming"}),
+                Some(unknown),
+            ),
+            (json!({"already_assessed": false}), Some(unknown)),
+            (json!({}), Some(unknown)),
+            (Value::Null, Some(unknown)),
+        ] {
+            let (_, jobs) = jobs_at(1_000);
+            let _slots = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+            let pool = UnixRpcPool::new(PathBuf::from("unused-qa.sock"), Default::default());
+            spawn_pull(&jobs, &pool);
+            jobs.finish(pending_pull(&jobs), Ok(answer.clone()));
+            let ended = jobs.take_ended().remove("acme/app").unwrap();
+            let reasons: Vec<_> = ended.iter().map(|hold| hold.reason).collect();
+            assert_eq!(reasons, Vec::from_iter(held), "{answer}");
+            assert!(jobs.owed_pulls("acme/app").is_empty());
+            assert!(wakes(&jobs).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unstored_hold_outlives_any_number_of_completions_and_coalesces() {
+        let (_, jobs) = jobs_at(1_000);
+        let _slots = jobs.slots.clone().acquire_many_owned(4).await.unwrap();
+        let pool = UnixRpcPool::new(PathBuf::from("unused-qa.sock"), Default::default());
+        spawn_pull(&jobs, &pool);
+        finish_with_error(&jobs, remote(ERR_INVALID_PARAMS));
+        let refused = EndedHold {
+            pr: 7,
+            head: "head".into(),
+            reason: REFUSED,
+        };
+        for pr in 100..=100 + RECENT_ASSESSMENTS as u64 {
+            let mut other = assessment();
+            other.revision.pr = pr;
+            let key = ("acme/app".to_owned(), Target::Pull(pr));
+            jobs.spawn(&pool, key.clone(), other, ready(Ok(None)));
+            let request = {
+                let state = jobs.state.lock().unwrap();
+                let job = &state.active[&key];
+                QueuedAssessment {
+                    key: key.clone(),
+                    id: job.id.clone(),
+                    fingerprint: job.fingerprint.clone(),
+                    screens: Arc::default(),
+                    pr,
+                }
+            };
+            jobs.finish(request, Ok(json!({"verdict": "passed"})));
+            if pr % 50 == 0 {
+                let unstored = jobs.take_ended().remove("acme/app").unwrap();
+                jobs.announce_later("acme/app".into(), unstored.clone());
+                jobs.announce_later("acme/app".into(), unstored);
+            }
+        }
+        let ended = jobs.take_ended();
+        assert_eq!(ended["acme/app"], BTreeSet::from([refused]));
+        assert!(jobs.take_ended().is_empty());
     }
 
     #[tokio::test]
@@ -1579,7 +1753,7 @@ mod tests {
                         Some((code, message)) if first => {
                             RpcResponse::err(request.id, RpcError::new(*code, message.clone()))
                         }
-                        _ => RpcResponse::ok(request.id, json!({})),
+                        _ => RpcResponse::ok(request.id, json!({"verdict": "passed"})),
                     };
                     write_json_frame(&mut writer, &response, MAX_CONTROL_FRAME_BYTES)
                         .await

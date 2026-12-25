@@ -14,7 +14,7 @@ use std::time::Duration;
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy, parse_config};
 use foreman_contract::sha256::canonical_json_digest;
 use foreman_github::GitHubError;
-use foreman_ipc::peer::{SidecarPeerUidError, resolve_sidecar_expected_peer_uid};
+use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{IpcError, UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::{
     MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
@@ -35,14 +35,16 @@ pub(super) use self::acceptance::Acceptance;
 pub(super) use self::default_branch::{
     DefaultHead, reconcile_default_visual_qa, wake_default_visual_qa,
 };
-use self::dispatch::{Assessment, Availability, Target, cancel_superseded};
+use self::dispatch::{Assessment, Availability, EndedHold, Target, cancel_superseded};
 pub(super) use self::dispatch::{AssessmentJobs, JobKey};
 use self::evidence::{Evidence, EvidenceKey};
 use self::settlement::Settlement;
 pub(super) use self::settlement::settle_with_visual_qa;
 use self::tree::file_text;
+use super::diagnostic::{FaultKind, PingStatus, Sidecar, SidecarFault};
 use super::engine::AllowedArm;
 use super::sync::RefreshedPullFiles;
+use super::watch::{HeldCheck, PullHold, StoredGate, hold_pulls};
 use super::{MergePlanRequest, SyncContext};
 
 pub(super) const CLASSIFICATION_CHECK: &str = "Visual QA classification";
@@ -212,6 +214,8 @@ pub(super) async fn cancel_closed_visual_qa(ctx: &SyncContext, repo: &str, pr: u
 
 #[derive(Deserialize)]
 struct QaPing {
+    #[serde(rename = "status")]
+    _status: Option<PingStatus>,
     app_identities: AppPins,
 }
 
@@ -272,6 +276,40 @@ async fn reconcile(
         base_ref: &live.base_ref,
     };
     let default_target = revision.base_ref == record.default_branch;
+    let request = (trigger, default_target);
+    let pass = reconcile_revision(ctx, &github, (&pull, revision), request, settlement).await;
+    if let Err(error) = &pass
+        && default_target
+        && StoredGate::of(&pull) != StoredGate::Passed
+        && let Some(fault) = SidecarFault::find(error)
+    {
+        let hold = PullHold {
+            check: HeldCheck::VisualQa,
+            pr,
+            head: head.clone(),
+            reason: fault.reason().to_owned(),
+        };
+        let announced = async {
+            if same_head_repository(&github, pr).await? {
+                hold_pulls(&ctx.core, repo, vec![hold], None).await?;
+            }
+            Ok::<(), ForemandError>(())
+        };
+        if let Err(error) = announced.await {
+            warn!(repo, pr, %error, "could not announce held Visual QA");
+        }
+    }
+    pass
+}
+
+async fn reconcile_revision(
+    ctx: &SyncContext,
+    github: &GitHubGateway<'_>,
+    (pull, revision): (&PullRecord, PullRevision<'_>),
+    (trigger, default_target): (VisualQaTrigger, bool),
+    settlement: Option<&Settlement<'_>>,
+) -> ForemandResult<Pass> {
+    let (repo, pr, head) = (github.repo(), revision.pr, revision.head);
     cancel_superseded(ctx, repo, pr, default_target.then_some(revision)).await?;
     if trigger.is_retry() {
         match ctx.visual_qa_jobs.owed_attempt(repo, pr) {
@@ -289,19 +327,19 @@ async fn reconcile(
         if !default_target {
             return Ok(None);
         }
-        let text = file_text(&github, revision.base, ".github/foreman.yml").await?;
+        let text = file_text(github, revision.base, ".github/foreman.yml").await?;
         Ok(text.and_then(|text| parse_config(&text).ok()))
     };
     let ((pool, pins), runs, default_config) = tokio::try_join!(
         qa_peer(ctx),
-        github.all_commit_check_runs(&head),
+        github.all_commit_check_runs(head),
         default_config,
     )?;
     let (previous_pass, revocable_pass) =
         automatic_gate_passes(&runs, revision, pins.qa_app_id, default_target);
     reconcile_gate(
         ctx,
-        &github,
+        github,
         revision,
         GateInputs {
             pool,
@@ -315,6 +353,35 @@ async fn reconcile(
         trigger,
     )
     .await
+}
+
+impl SyncContext {
+    /// Announces why pull requests wait after their last assessment, and the gates that waited for
+    /// it. What cannot be stored yet is kept for the next call.
+    pub(crate) async fn announce_ended_assessments(&self) {
+        for (repo, ended) in self.visual_qa_jobs.take_ended() {
+            let holds = ended
+                .iter()
+                .cloned()
+                .map(|EndedHold { pr, head, reason }| PullHold {
+                    check: HeldCheck::VisualQa,
+                    pr,
+                    head,
+                    reason: reason.to_owned(),
+                })
+                .collect();
+            let owed = self.visual_qa_jobs.owed_pulls(&repo);
+            let stored = hold_pulls(&self.core, &repo, holds, Some(owed))
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(%repo, %error, "could not announce ended Visual QA assessments");
+                    false
+                });
+            if !stored {
+                self.visual_qa_jobs.announce_later(repo, ended);
+            }
+        }
+    }
 }
 
 async fn refresh_cached_base(
@@ -1141,20 +1208,51 @@ fn attestation_payload(text: &str) -> Option<Value> {
 }
 
 async fn qa_peer(ctx: &SyncContext) -> ForemandResult<(&UnixRpcPool, AppPins)> {
-    let pool = qa_gate_pool(ctx)
-        .await
-        .map_err(|error| ForemandError::Plan(error.to_string()))?;
-    let ping: QaPing = pool
-        .call_typed("qa.ping", json!({}))
-        .await
-        .map_err(qa_error)?;
+    let pool = qa_gate_pool(ctx).await?;
+    let unknown = |cause: &str| SidecarFault::new(Sidecar::Qa, FaultKind::UnknownAnswer, cause);
+    let ping: QaPing =
+        pool.call_typed("qa.ping", json!({}))
+            .await
+            .map_err(|error| match qa_error(error) {
+                ForemandError::Plan(refusal) => unknown(&refusal).into(),
+                error => error,
+            })?;
     let pins = ping.app_identities;
     if pins.foreman_app_id == 0 || pins.qa_app_id == 0 || pins.foreman_app_id == pins.qa_app_id {
-        return Err(ForemandError::Plan(
-            "invalid Visual QA App identities".into(),
-        ));
+        return Err(unknown("invalid Visual QA App identities").into());
     }
     Ok((pool, pins))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GateConclusion {
+    Success,
+    Failure,
+    InProgress,
+    ActionRequired,
+}
+
+#[derive(Deserialize)]
+struct GateAnswer {
+    #[serde(rename = "evaluation")]
+    _evaluation: GateEvaluation,
+}
+
+#[derive(Deserialize)]
+struct GateEvaluation {
+    #[serde(rename = "conclusion")]
+    _conclusion: GateConclusion,
+}
+
+/// Whether `foremand` knows the answer, which for a revocation names the check it changed, if any.
+fn known_gate_answer(op: &str, answer: &Value) -> bool {
+    if op == "qa.gate" {
+        GateAnswer::deserialize(answer).is_ok()
+    } else {
+        let id = answer.get("gate_check_run_id");
+        id.is_some_and(|id| id.is_null() || id.is_u64())
+    }
 }
 
 async fn call_gate(
@@ -1163,18 +1261,26 @@ async fn call_gate(
     repo: &str,
     PullRevision { pr, head, base, .. }: PullRevision<'_>,
 ) -> ForemandResult<()> {
-    pool.call(
-        op,
-        json!({"repo": repo, "pr": pr, "head_sha": head, "base_sha": base}),
-    )
-    .await
-    .map_err(qa_error)?;
-    Ok(())
+    let answer = pool
+        .call(
+            op,
+            json!({"repo": repo, "pr": pr, "head_sha": head, "base_sha": base}),
+        )
+        .await
+        .map_err(qa_error)?;
+    if known_gate_answer(op, &answer) {
+        return Ok(());
+    }
+    let cause = format!("unexpected {op} answer");
+    Err(SidecarFault::new(Sidecar::Qa, FaultKind::UnknownAnswer, cause).into())
 }
 
 /// Keeps the time a refused call may be retried at, such as when GitHub's quota resets.
 fn qa_error(error: IpcError) -> ForemandError {
     let message = error.to_string();
+    if let Some(fault) = SidecarFault::of_call(Sidecar::Qa, &error) {
+        return fault.into();
+    }
     match error {
         IpcError::Remote {
             retry_at: Some(at), ..
@@ -1186,11 +1292,12 @@ fn qa_error(error: IpcError) -> ForemandError {
     }
 }
 
-async fn qa_gate_pool(ctx: &SyncContext) -> Result<&UnixRpcPool, SidecarPeerUidError> {
+async fn qa_gate_pool(ctx: &SyncContext) -> ForemandResult<&UnixRpcPool> {
     ctx.qa_gate_pool
         .get_or_try_init(|| async {
             let path = &ctx.core.sidecar_endpoints().qa_founder;
-            let uid = resolve_sidecar_expected_peer_uid(path, SocketEndpoint::QaFounder, None)?;
+            let uid = resolve_sidecar_expected_peer_uid(path, SocketEndpoint::QaFounder, None)
+                .map_err(|error| SidecarFault::new(Sidecar::Qa, FaultKind::Unreachable, error))?;
             Ok(UnixRpcPool::new(
                 path.clone(),
                 UnixRpcPoolConfig {

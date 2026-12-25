@@ -61,8 +61,12 @@ pub struct PushArgs {
     pub add: Vec<String>,
     #[arg(long = "delete", value_name = "REPO_PATH")]
     pub delete: Vec<String>,
+    /// Optional assertion of the lane's issue; requires `--attempt-id`. Omit both in a Foreman lane:
+    /// its capability token already binds them.
     #[arg(long, value_name = "ISSUE")]
     pub issue: Option<u64>,
+    /// Optional assertion of the lane's existing attempt; requires `--issue`. Never generate a UUID.
+    /// Omit both in a Foreman lane: its capability token already binds them.
     #[arg(long, value_name = "UUID")]
     pub attempt_id: Option<String>,
     #[arg(long)]

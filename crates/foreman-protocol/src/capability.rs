@@ -208,16 +208,16 @@ pub enum CapabilityError {
         actual: CapabilityAudience,
     },
 
-    #[error("capability token repo mismatch: expected {expected}, got {actual}")]
+    #[error("requested repo {expected} does not match capability token repo {actual}")]
     RepoMismatch { expected: String, actual: String },
 
-    #[error("capability token issue mismatch: expected #{expected}, got #{actual}")]
+    #[error("requested issue #{expected} does not match capability token issue #{actual}")]
     IssueMismatch { expected: u64, actual: u64 },
 
-    #[error("capability token attempt mismatch: expected {expected}, got {actual}")]
+    #[error("requested attempt {expected} does not match capability token attempt {actual}")]
     AttemptMismatch { expected: Uuid, actual: Uuid },
 
-    #[error("capability token account mismatch: expected {expected}, got {actual}")]
+    #[error("peer account {expected} does not match capability token account {actual}")]
     AccountMismatch {
         expected: LaneAccount,
         actual: LaneAccount,
@@ -694,6 +694,79 @@ mod tests {
                         if expected == peer_acc && actual == tok_acc
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn binding_mismatches_name_the_caller_and_token_values() {
+        let secret = sample_secret();
+        let claims = sample_claims(LaneAccount::Primary);
+        let token = sign_capability(&secret, &claims).unwrap();
+        let other_attempt = Uuid::new_v4();
+        let lane = |repo, issue, attempt_id, account| ExpectedBinding::Lane {
+            aud: CapabilityAudience::Relay,
+            repo,
+            issue,
+            attempt_id,
+            account,
+        };
+        let CapClaims {
+            ref repo,
+            issue,
+            attempt_id,
+            account,
+            ..
+        } = claims;
+        type MismatchCase<'a> = (
+            ExpectedBinding<'a>,
+            fn(&CapabilityError) -> bool,
+            &'a str,
+            String,
+            String,
+        );
+        let cases: [MismatchCase<'_>; 4] = [
+            (
+                lane("acme/other", issue, attempt_id, account),
+                |e| matches!(e, CapabilityError::RepoMismatch { .. }),
+                "request",
+                "acme/other".to_owned(),
+                repo.clone(),
+            ),
+            (
+                lane(repo, 11, attempt_id, account),
+                |e| matches!(e, CapabilityError::IssueMismatch { .. }),
+                "request",
+                "11".to_owned(),
+                issue.to_string(),
+            ),
+            (
+                lane(repo, issue, other_attempt, account),
+                |e| matches!(e, CapabilityError::AttemptMismatch { .. }),
+                "request",
+                other_attempt.to_string(),
+                attempt_id.to_string(),
+            ),
+            (
+                lane(repo, issue, attempt_id, LaneAccount::Routed),
+                |e| matches!(e, CapabilityError::AccountMismatch { .. }),
+                "peer",
+                LaneAccount::Routed.to_string(),
+                account.to_string(),
+            ),
+        ];
+        for (binding, is_variant, source, caller, bound) in cases {
+            let error = verify_capability(&secret, &token, 1_000, binding, |_| false).unwrap_err();
+            assert!(is_variant(&error), "{error:?}");
+            let message = error.to_string();
+            let label = |value: &str, other: &str| {
+                let (before, _) = message.split_once(value).expect(value);
+                before.rsplit(other).next().unwrap().to_owned()
+            };
+            let caller_label = label(&caller, &bound);
+            assert!(caller_label.contains(source), "{message}");
+            assert!(!caller_label.contains("expected"), "{message}");
+            assert!(!caller_label.contains("token"), "{message}");
+            assert!(label(&bound, &caller).contains("token"), "{message}");
         }
     }
 

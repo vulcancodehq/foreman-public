@@ -3,10 +3,15 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV, RpcError};
+use foreman_protocol::{
+    CapClaims, CapabilityAudience, CapabilitySecret, ERR_UNAUTHORIZED_CAPABILITY, EXIT_OK,
+    EXIT_USAGE_OR_ERROR, ExpectedBinding, FOREMAN_LANE_CAP_ENV, LaneAccount, RpcError,
+    sign_capability, verify_capability,
+};
 use foreman_test_support::{MockUnixRpcServer as MockRpcServer, create_fifo};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use uuid::Uuid;
 
 fn pair_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_pair"))
@@ -436,6 +441,90 @@ fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
             "FOREMAN_LANE_CAP leaked on {bad_branch}: {out_txt}"
         );
         assert!(out_txt.contains("[REDACTED]"), "branch={bad_branch}");
+    }
+}
+
+#[test]
+fn push_lane_flags_are_optional_and_a_wrong_attempt_names_the_token_binding() {
+    let secret = || CapabilitySecret::new([0x42; 32]);
+    let bound = Uuid::from_u128(1);
+    let wrong = Uuid::from_u128(2);
+    let token = sign_capability(
+        &secret(),
+        &CapClaims {
+            cap_id: Uuid::from_u128(3),
+            aud: CapabilityAudience::Relay,
+            repo: "acme/app".to_owned(),
+            issue: 123,
+            attempt_id: bound,
+            account: LaneAccount::Primary,
+            exp_unix: 2_000,
+        },
+    )
+    .unwrap();
+    let relay = MockRpcServer::start("relay.sock", move |_, params| {
+        let aud = CapabilityAudience::Relay;
+        let account = LaneAccount::Primary;
+        let repo = params["repo"].as_str().unwrap();
+        let binding = match (params["issue"].as_u64(), params["attempt_id"].as_str()) {
+            (Some(issue), Some(attempt)) => ExpectedBinding::Lane {
+                aud,
+                repo,
+                issue,
+                attempt_id: attempt.parse().unwrap(),
+                account,
+            },
+            (None, None) => ExpectedBinding::Repo { aud, repo, account },
+            unpaired => panic!("unpaired lane binding {unpaired:?}"),
+        };
+        verify_capability(
+            &secret(),
+            params["capability"].as_str().unwrap(),
+            1_000,
+            binding,
+            |_| false,
+        )
+        .map_err(|error| RpcError::new(ERR_UNAUTHORIZED_CAPABILITY, error.to_string()))?;
+        Ok(json!({
+            "status": 200,
+            "body": {"data": {"createCommitOnBranch": {"commit": {"oid": "9".repeat(40)}}}}
+        }))
+    });
+    let envs = [
+        ("FOREMAN_RELAY_SOCKET", relay.socket_path.to_str().unwrap()),
+        (FOREMAN_LANE_CAP_ENV, token.as_str()),
+    ];
+    for (flags, expected) in [
+        (String::new(), EXIT_OK),
+        (format!("--issue 123 --attempt-id {bound}"), EXIT_OK),
+        (
+            format!("--issue 123 --attempt-id {wrong}"),
+            EXIT_USAGE_OR_ERROR,
+        ),
+    ] {
+        let (exit, result, stderr) = run_pair_json(
+            &format!(
+                "--json push --repo acme/app --branch fix/123-x --expected-head {} --message fix --delete old.txt {flags}",
+                "a".repeat(40)
+            ),
+            &[],
+            &envs,
+        );
+        assert_eq!(exit, expected, "{flags}: {result} {stderr}");
+        if expected == EXIT_OK {
+            continue;
+        }
+        assert_eq!(result["code"], ERR_UNAUTHORIZED_CAPABILITY);
+        let message = result["error"].as_str().unwrap();
+        let label = |value: Uuid, other: Uuid| {
+            let (before, _) = message.split_once(&value.to_string()).expect(message);
+            before.rsplit(&other.to_string()).next().unwrap().to_owned()
+        };
+        let requested = label(wrong, bound);
+        assert!(requested.contains("request"), "{message}");
+        assert!(!requested.contains("expected"), "{message}");
+        assert!(!requested.contains("token"), "{message}");
+        assert!(label(bound, wrong).contains("token"), "{message}");
     }
 }
 

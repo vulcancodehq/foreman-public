@@ -1,5 +1,152 @@
 # Changelog
 
+## 0.326.0 — 2026-12-25
+
+### feat(qa): add bounded retention and pruning for Visual QA baselines
+
+#### What changed
+
+After each successful pull request assessment, `foreman-qad` prunes that repository's superseded Visual QA baselines. For each screen and viewport it keeps a base commit's baseline while it is among the 8 most recently used and was used within the last 30 days. It always keeps the current default-branch head and the base commits of running assessments. Serving a cached baseline now refreshes its `created_at`.
+
+#### Why
+
+Every new base commit added a PNG and a `qa_baselines` row for each screen and viewport, and nothing removed them.
+
+#### Decisions
+
+Pruning removes files first, through directories opened without following symlinks, then deletes their rows in one transaction. A failed removal keeps the rows for the next pass. A row written or served since the pass read it is kept. If GitHub cannot name the default-branch head, the pass deletes nothing. Pruning failures are logged and never change an assessment's result.
+
+### docs(contract): align --route exhaustion text and pair config show README
+
+#### What changed
+
+Contract §2 now states that an explicit `--route` stays subject to exhaustion checks, and says how harness, `primary`, named fallback and designer routes behave when exhausted. The Claude host README describes `implementer_harnesses` and the nullable `roles.implementer` in `pair config show --json`.
+
+#### Why
+
+Both passages disagreed with the implementer roles behavior shipped in #1914. This corrects the descriptions only; runtime behavior, schemas and the contract version are unchanged.
+
+### fix(contract): align goal closure verification rules with epic gate
+
+#### What changed
+
+Goal closure reviews accept a `production:` link to a verification Task that carries the `foreman-verification` marker, with or without `needs: human`. They refuse a link to an issue closed as not planned, whichever form it uses, and the reason names the item.
+
+#### Why
+
+A finished goal stayed owed until someone added `needs: human` to its verification Task by hand, and an abandoned verification issue counted as verified.
+
+#### Decisions
+
+Goal and Epic closure reviews share one check. The Epic rules are the reference. An issue with neither the marker nor the label stays refused in both.
+
+### feat(coordinator): refine from subagent results without rereading drafts
+
+#### What changed
+
+- The verifier returns each disputed point with evidence and a proposed ruling, and lists the scope, authority and founder points separately. A `pass` carries the SHA-256 of the draft it verified.
+- A live `foreman refine --apply` requires that digest as `--verified-sha256` and refuses a missing or different one as `draft-unverified`, before any GitHub write. A dry run accepts a draft without a digest but refuses one that does not match.
+- A corrected draft goes to a fresh verifier before live apply.
+- `pnpm measure:coordinator` recognises a refinement pass when `refine --next` is piped, filtered, or run in a subshell, and reports a cost for each refined issue.
+
+#### Why
+
+The coordinator reopened briefs, drafts and source to rule on disputes, to write corrections, and to trust corrected drafts. That reading made up about half of the context cost of a refinement pass.
+
+#### Decisions
+
+- The gate binds verification to the exact draft bytes and needs no stored state. It does not identify who computed the digest.
+- The digest stays optional on a dry run because small disputes are previewed before correction.
+- The verifier needs a shell to compute the digest. Without one, live apply fails closed.
+
+### fix(supervision): announce failed releases and report accurate lane and replay events
+
+#### What changed
+
+- foremand finds the release jobs of a repository that declares no `release` checks, as contract §2 describes. A failed release on the default branch now emits `release_changed` there too.
+- A failed `release_changed` carries its `incident`. The checks in health and release incidents carry `run`, `job` and `url` when GitHub provides them.
+- A lane that exits 0 with no pull request and no readable result is reported as `failed`, not `completed`.
+- The event schema lists the `lane_exited` outcomes that foremand emits, and the contract example uses one of them.
+- An event that cannot be read during replay logs a warning with its sequence number. The events after it still arrive.
+
+#### Why
+
+A release job failed after `check` had passed and nobody was told, because foremand never looked for release jobs in workflows. Lane and replay events also hid what had happened.
+
+#### Decisions
+
+- A sync reads the workflows only when the default-branch head or the configuration has changed. If the read fails, foremand keeps the release checks it found before and tries again.
+- A detected release stays advisory: it does not stop ordinary launches.
+- After the upgrade, a failed release still in the five-commit window is announced once.
+- Stored events and commits without the new fields stay readable.
+
+### feat(supervision): explain Visual QA and PR-check holds and default results
+
+#### What changed
+
+- A pull request head that waits for an unreachable `foreman-qad` or `foreman-diagd`, or for an answer that `foremand` does not know, gets one `visual_qa_held` or `pr_check_held` per reason. Retries and restarts add none. Reports about an earlier head or a closed pull request are ignored.
+- The last failed Visual QA attempt for a head sends one `visual_qa_held` saying that no further attempt will start.
+- `acceptance_gate_held` waits until `Pair review` has finished and no Visual QA retry is due.
+- `visual_default_result` carries the scenarios, run and blocking reason from `foreman-qad`, with at most eight findings across all scenarios. It is sent even if the GitHub check was announced first.
+
+#### Why
+
+An outage or the end of the retries was visible only in the `foremand` log, gates that only waited for review looked like work, and a failed default-branch run did not say what it found.
+
+#### Decisions
+
+- Announced holds and gates that still wait are part of the saved watch state of the repository, so no migration is needed.
+- The first failed call announces the outage. The reason text stays the same however the fault shows.
+- `findings` and `findings_omitted` are optional, so older events and an older `foreman-qad` stay readable.
+
+### fix(git): reclaim read-only shared replay workspaces without EACCES
+
+#### What changed
+
+`WorkspaceReaper` moves read-only (`0o555`) workspace directories into trash and removes them in the background. When the kernel refuses the move with `EACCES`, the reaper adds owner write to the workspace root through a pinned, no-follow, same-device directory descriptor and retries the rename once. If the retry fails, it restores the original mode.
+
+#### Why
+
+Moving a directory to a different parent requires write permission on the directory itself. Every finished shared replay checkout in `foreman-diagd` therefore stayed on disk until a daemon restart swept its parent directory.
+
+#### Decisions
+
+The adjustment lives in the shared rename path, so every reaper caller gets it and shared replay checkouts stay read-only while leased. It touches only the workspace root, which keeps the exit path O(1); the background removal already handles read-only descendants. Workspaces that are already writable incur no extra system calls.
+
+### perf(lanes): eliminate per-lane git fetch during APFS workspace checkout
+
+#### What changed
+
+On macOS, `foremand` keeps a read-only Git directory beside each base tree that restricted lanes use, at `<bases_root>/bases/<owner>/<repo>/<sha>.git`. It holds a detached `HEAD` and an index at the base commit, and the mirror's branches as `refs/remotes/origin/*`. Each restricted lane copies it with APFS copy-on-write instead of fetching from the mirror.
+
+Before each launch `foremand` checks the directory against the mirror and sends the lane its digest. The lane copies the directory and uses the copy only if it has the same digest. Otherwise the lane fetches from the mirror as before. A lane also fetches when its workspace is on a different volume.
+
+#### Why
+
+The local `git fetch` took most of the time needed to create a lane workspace. With this repository's mirror, preparing one lane fell from 971 ms to 169 ms, and four lanes from 1,737 ms to 298 ms (medians, one local account, without `sudo`).
+
+#### Decisions
+
+The digest accepts only the files that `foremand` creates, so an unexpected file, link or loose ref makes the lane fetch. It covers pack files by name and size, because hashing their contents would slow launches of large repositories.
+
+`foremand` prepares the directory when it launches restricted lanes, so existing base trees need no migration and the review and diagnostic sidecars do no extra work. It records the digest beside the directory when it builds it, in `<sha>.git.digest`. Before each launch it replaces the directory if the digest or the mirror's branches differ. The replacement reuses only the pack files of the repository's newest unchanged directory, so it fetches only new objects. `foremand` keeps the four newest directories of each repository.
+
+### feat(ci): add manual secure release dispatch workflow and CLI
+
+#### What changed
+
+A push to `main` now only validates. The new `release.yml` workflow runs only on `workflow_dispatch` and cuts the signed release, native binaries and candidate verification. `pnpm release:cut [sha]` checks the commit, shows the planned release and dispatches the workflow. `--dry-run` shows the plan without dispatching.
+
+#### Why
+
+Every merge to `main` built a release and ran the hosted macOS sandbox verification, even when several commits were meant to ship together. The founder now chooses when to spend those minutes.
+
+#### Decisions
+
+- `release.yml` repeats the CLI's checks before it configures signing, so a dispatch from the GitHub UI cannot release a commit without a passing `ci.yml` run on `main`.
+- Only the `origin/main` tip can be released. If publication fails after the release commit is pushed, run `ci.yml` on that commit and dispatch `release.yml` for it.
+- Release state records accept `release.yml` and still accept `ci.yml`, which wrote the existing records.
+
 ## 0.325.1 — 2026-12-24
 
 - fix(ci): eliminate macos-e2e and lane\_lifecycle test flakes (#2034) ([037f953](https://github.com/vulcancodehq/foreman/commit/037f953f9c3a6fbb6a2f879695b739b4fb61c125)).

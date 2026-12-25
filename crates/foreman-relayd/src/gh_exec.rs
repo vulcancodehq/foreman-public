@@ -138,67 +138,85 @@ impl GhRunner for ProcessGhRunner {
 mod tests {
     use std::fs;
 
-    use foreman_test_support::FifoRendezvous;
+    use foreman_test_support::{FifoRendezvous, HANG_GUARD};
 
     use super::*;
 
-    fn stub_runner(dir: &Path, script: &str) -> ProcessGhRunner {
-        let binary = dir.join("gh");
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        ProcessGhRunner::new(Some(&binary))
+    fn shell_runner() -> ProcessGhRunner {
+        ProcessGhRunner::new(Some(Path::new("/bin/sh")))
+    }
+
+    fn shell_args(script: &str, args: [&str; 2]) -> Vec<String> {
+        ["-euc", script, "gh"]
+            .into_iter()
+            .chain(args)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn describe(result: &Result<GhOutput, GhRunError>) -> String {
+        match result {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr: String = stderr.chars().take(1_000).collect();
+                format!("exit code {}, stderr {stderr:?}", out.exit_code)
+            }
+            Err(error) => format!("{error:?}"),
+        }
     }
 
     #[tokio::test]
     async fn process_runner_rejects_output_over_the_limit_on_either_stream() {
-        let dir = tempfile::tempdir().unwrap();
-        let runner = stub_runner(
-            dir.path(),
-            r#"#!/bin/sh
-set -eu
+        let script = r#"
 if [ "$1" = stderr ]; then exec 1>&2; fi
 exec dd if=/dev/zero bs=65536 count="$2"
-"#,
-        );
+"#;
         let blocks = (MAX_GH_OUTPUT_BYTES / 65536 + 1).to_string();
         let token = SecretString::from("fixture-installation-token".to_owned());
         for stream in ["stdout", "stderr"] {
-            let args = [stream.to_owned(), blocks.clone()];
-            let result = runner
-                .run(&args, Vec::new(), &token, Duration::from_secs(5))
+            let args = shell_args(script, [stream, &blocks]);
+            let result = shell_runner()
+                .run(&args, Vec::new(), &token, HANG_GUARD)
                 .await;
             assert!(
                 matches!(result, Err(GhRunError::OutputTooLarge)),
-                "{stream}"
+                "{stream}: {}",
+                describe(&result)
             );
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn process_runner_times_out_a_child_waiting_on_a_pipe() {
         let dir = tempfile::tempdir().unwrap();
-        let runner = stub_runner(
-            dir.path(),
-            r#"#!/bin/sh
-set -eu
+        let ready = FifoRendezvous::open(dir.path().join("ready")).unwrap();
+        let hold = FifoRendezvous::open(dir.path().join("hold")).unwrap();
+        let args = shell_args(
+            r#"
 printf 'ready\n' > "$1"
 exec cat "$2"
 "#,
+            [&ready, &hold].map(|pipe| pipe.path().to_str().unwrap()),
         );
-        let ready = FifoRendezvous::open(dir.path().join("ready")).unwrap();
-        let hold = FifoRendezvous::open(dir.path().join("hold")).unwrap();
-        let args = [ready.path(), hold.path()].map(|path| path.to_str().unwrap().to_owned());
         let token = SecretString::from("fixture-installation-token".to_owned());
-        let timeout = Duration::from_millis(100);
+        let runner = shell_runner();
+        let timeout = HANG_GUARD * 2;
         let result = runner.run(&args, Vec::new(), &token, timeout);
         tokio::pin!(result);
         tokio::select! {
-            ready = ready.read_lines_async(1, Duration::from_secs(5)) => {
-                assert_eq!(ready.unwrap(), ["ready"]);
+            ready = ready.read_line_async(HANG_GUARD) => assert_eq!(ready.unwrap(), "ready"),
+            early = &mut result => {
+                fs::write(ready.path(), "\n").unwrap();
+                panic!("configured gh exited before reaching the pipe: {}", describe(&early));
             }
-            _ = &mut result => panic!("configured gh exited before reaching the pipe"),
         }
+        tokio::time::pause();
         tokio::time::advance(timeout).await;
-        assert!(matches!(result.await, Err(GhRunError::TimedOut)));
+        let result = result.await;
+        assert!(
+            matches!(result, Err(GhRunError::TimedOut)),
+            "{}",
+            describe(&result)
+        );
     }
 }

@@ -464,6 +464,7 @@ fn with_changes<F: Future<Output = ()>>(
     tracing::subscriber::with_default(ScheduledWakes(log), || {
         runtime.block_on(async {
             let daemon = builder.start().await.unwrap();
+            finish_boot_wakes_before_any_repo_exists(&daemon).await;
             let mut repo = make_repo(REPO);
             repo.checkout_path = Some(origin.origin_url().into());
             repo.config_yaml = Some(CONFIG.into());
@@ -485,6 +486,10 @@ fn with_changes<F: Future<Output = ()>>(
             .await;
         });
     });
+}
+
+async fn finish_boot_wakes_before_any_repo_exists(daemon: &ForemandDaemon) {
+    daemon.trigger_watch_tick().await.unwrap();
 }
 
 fn ui_evidence(base: &str) -> HashMap<String, Value> {

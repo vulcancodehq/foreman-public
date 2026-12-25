@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use foreman_host_config::hosts::OpenRouterFallback;
 use foreman_host_config::models::validate_harness_model_effort;
 use foreman_protocol::{HarnessKind, is_valid_session_id};
 use secrecy::SecretString;
@@ -55,6 +56,21 @@ fn args_with_options(flags: &[&str], options: &[(&str, &str)]) -> Vec<String> {
         .chain(options.iter().flat_map(|&(flag, value)| [flag, value]))
         .map(str::to_owned)
         .collect()
+}
+
+/// `codex-cli` 0.180.0 ignores `OPENAI_BASE_URL` for its built-in `openai` provider.
+fn codex_openrouter_args(openrouter: &OpenRouterFallback) -> impl Iterator<Item = String> {
+    [
+        ("model_provider", "openrouter"),
+        ("model_providers.openrouter.name", "OpenRouter"),
+        ("model_providers.openrouter.base_url", openrouter.base_url.1),
+        (
+            "model_providers.openrouter.env_key",
+            openrouter.credential_env.1,
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={}", json!(value))])
 }
 
 fn session_id(value: &Value) -> Option<String> {
@@ -193,6 +209,7 @@ impl HarnessDriver for CodexDriver {
         if let Some(effort) = req.effort {
             args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
         }
+        args.extend(req.openrouter.into_iter().flat_map(codex_openrouter_args));
         args.extend(
             ["--json", "--dangerously-bypass-approvals-and-sandbox", "--"].map(str::to_owned),
         );

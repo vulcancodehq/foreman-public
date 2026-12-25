@@ -1,3 +1,4 @@
+use foreman_host_config::hosts::OpenRouterFallback;
 use foreman_protocol::HarnessKind;
 
 use crate::{AgyDriver, driver_for};
@@ -10,6 +11,8 @@ pub struct ImplementerLaunch<'a> {
     pub effort: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
     pub prompt: &'a str,
+    /// OpenRouter wiring for a routed fallback, or `None` on the primary subscription route.
+    pub openrouter: Option<&'a OpenRouterFallback>,
 }
 
 /// Encodes one Antigravity NDJSON user message and rejects empty or NUL-containing lane prompts.
@@ -20,15 +23,7 @@ pub fn encode_agy_stream_json_prompt(prompt: &str) -> Result<Vec<u8>, String> {
 /// Builds lane argv and optional stdin from a validated route, session ID and prompt.
 pub fn build_implementer_invocation(
     harness: HarnessKind,
-    model: &str,
-    effort: Option<&str>,
-    resume_session_id: Option<&str>,
-    prompt: String,
+    launch: &ImplementerLaunch<'_>,
 ) -> Result<(Vec<String>, Option<Vec<u8>>), String> {
-    driver_for(harness).build_implementer_invocation(&ImplementerLaunch {
-        model,
-        effort,
-        resume_session_id,
-        prompt: &prompt,
-    })
+    driver_for(harness).build_implementer_invocation(launch)
 }

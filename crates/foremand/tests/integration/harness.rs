@@ -391,6 +391,59 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
     );
     assert!(codex_res.args.windows(2).any(|w| w == ["--", "thr-99"]));
+    assert!(!codex_res.args.iter().any(|a| a.contains("model_provider")));
+
+    let codex_fallback = LaneRouteTarget::RoutedFallback {
+        fallback: ImplementerFallback {
+            name: "qwen".into(),
+            provider: "openrouter".into(),
+            harness: HarnessKind::Codex,
+            model: "qwen/qwen3-coder".into(),
+            effort: Some("medium".into()),
+            min_credits_usd: None,
+            context_window_tokens: None,
+            auto_compact_window_tokens: None,
+            max_output_tokens: None,
+        },
+    };
+    for (mode, subcommand, session) in [
+        (LaneInvocationMode::Launch, &["exec"][..], None),
+        (
+            LaneInvocationMode::Resume {
+                reason: LaneResumeReason::Manual,
+                thread_id: Some("thr-100".into()),
+                pr_number: None,
+                conflicting_files: Vec::new(),
+            },
+            &["exec", "resume"],
+            Some("thr-100"),
+        ),
+    ] {
+        let routed = invoke(codex_fallback.clone(), 10, &mode).unwrap();
+        assert_eq!(
+            routed.route_env,
+            BTreeMap::from([(
+                "OPENAI_BASE_URL".into(),
+                "https://openrouter.ai/api/v1".into()
+            )])
+        );
+        let separator = routed.args.iter().position(|a| a == "--").unwrap();
+        let (options, operands) = routed.args.split_at(separator);
+        assert!(options.starts_with(&subcommand.iter().map(|&a| a.into()).collect::<Vec<_>>()));
+        for setting in [
+            r#"model_provider="openrouter""#,
+            r#"model_providers.openrouter.name="OpenRouter""#,
+            r#"model_providers.openrouter.base_url="https://openrouter.ai/api/v1""#,
+            r#"model_providers.openrouter.env_key="CODEX_API_KEY""#,
+        ] {
+            assert!(
+                options.windows(2).any(|w| w == ["-c", setting]),
+                "{mode:?} must pass {setting}"
+            );
+        }
+        assert_eq!(operands.len(), 2 + usize::from(session.is_some()));
+        assert_eq!(session, session.and(operands.get(1).map(String::as_str)));
+    }
 
     for bad_slug in [
         "deepseek/v4\",foo=\"bar",
@@ -442,6 +495,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
         resolve_route_target(&resolved_routed, &role_sel, &foreman_cfg, &[]).unwrap();
     let routed_inv = invoke(routed_target.clone(), 99, &LaneInvocationMode::Launch).unwrap();
     assert_eq!(routed_inv.harness, HarnessKind::Claude);
+    assert!(!routed_inv.args.iter().any(|a| a.contains("model_provider")));
     assert_eq!(
         routed_inv
             .route_env

@@ -8,7 +8,9 @@ use foreman_contract::config::{
     ForemanConfig, ImplementerFallback, PairConfigSection, expected_pair_config,
 };
 use foreman_contract::planner::state::design_for;
-use foreman_harness::{build_implementer_env, build_implementer_invocation, driver_for};
+use foreman_harness::{
+    ImplementerLaunch, build_implementer_env, build_implementer_invocation, driver_for,
+};
 use foreman_host_config::hosts::{HOST_DESCRIPTORS, host_descriptor};
 use foreman_host_config::models::{find_model, validate_harness_model_effort};
 use foreman_host_config::pair_config::{self, ConfigLayer, PairConfigLayers};
@@ -1451,12 +1453,19 @@ impl NativeInvocationRequest<'_> {
             .unwrap_or_else(|| PathBuf::from(driver_for(harness).default_program()));
 
         validate_invocation_target(&target)?;
+        let openrouter = match &target {
+            LaneRouteTarget::Primary { .. } => None,
+            LaneRouteTarget::RoutedFallback { .. } => host_descriptor(harness).openrouter.as_ref(),
+        };
         let (args, stdin_bytes) = build_implementer_invocation(
             harness,
-            target.model(),
-            target.effort(),
-            resume_tid,
-            prompt,
+            &ImplementerLaunch {
+                model: target.model(),
+                effort: target.effort(),
+                resume_session_id: resume_tid,
+                prompt: &prompt,
+                openrouter,
+            },
         )
         .map_err(cfg_err)?;
 

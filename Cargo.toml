@@ -100,7 +100,7 @@ url = "2"
 axum = "0.8"
 
 libc = "0.2"
-nix = { version = "0.32", features = ["user", "socket", "mman", "signal", "process", "fs", "dir"] }
+nix = { version = "0.32", features = ["user", "socket", "mman", "signal", "process", "fs", "dir", "poll", "resource", "time"] }
 png = "0.18"
 rayon = "1"
 

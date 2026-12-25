@@ -40,5 +40,4 @@ uuid.workspace = true
 [dev-dependencies]
 foreman-protocol = { workspace = true, features = ["async-io", "test-support"] }
 foreman-test-support.workspace = true
-nix = { workspace = true, features = ["poll"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

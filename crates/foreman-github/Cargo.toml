@@ -15,6 +15,9 @@ tokio = { workspace = true, features = ["sync", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 jsonwebtoken.workspace = true
+# Cargo unifies features per selected package. This gives `cargo test -p foremand` the `time` that
+# `plist` selects in workspace builds, so both share one build of everything above it.
+time = "0.3"
 sha2.workspace = true
 base64.workspace = true
 chrono.workspace = true

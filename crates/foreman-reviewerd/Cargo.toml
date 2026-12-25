@@ -39,5 +39,5 @@ tempfile.workspace = true
 foreman-brokerd = { path = "../foreman-brokerd", features = ["test-support"] }
 foreman-test-support.workspace = true
 jsonschema.workspace = true
-nix = { workspace = true, features = ["resource"] }
+nix.workspace = true
 wiremock.workspace = true

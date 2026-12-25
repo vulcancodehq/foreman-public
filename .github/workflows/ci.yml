@@ -145,9 +145,7 @@ jobs:
       - run: node scripts/packaging/third-party-notices.ts check --all-targets
       - name: Run live macOS Seatbelt tests
         if: runner.os == 'macOS'
-        run: |
-          cargo test --locked -p foreman-runtime -- --ignored
-          cargo test --locked -p foremand -- --ignored
+        run: cargo test --locked --workspace --tests -- --ignored
 
   macos-e2e:
     needs: [changes, repo-checks]

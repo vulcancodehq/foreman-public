@@ -5,10 +5,13 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { claudePlugins } from "./claude-plugins.ts";
-import { implement, writeMarker } from "./implement-lane.ts";
-import { captureCapability, writeFenceCodes } from "./isolation-probes.ts";
-
-const { FOREMAN_E2E_REPO = "", FOREMAN_E2E_CAPABILITY_FILE = "" } = process.env;
+import {
+  errorMarker,
+  implement,
+  recordCapability,
+  writeMarker,
+} from "./implement-lane.ts";
+import { writeFenceCodes } from "./isolation-probes.ts";
 
 async function holdUntilStopped(): Promise<void> {
   const timer = setInterval(String, 60_000);
@@ -41,10 +44,7 @@ const LANES: Readonly<Record<string, () => Promise<void>>> = {
     while (!existsSync(".foreman-e2e-exit")) await delay(200);
   },
   hold: async () => {
-    writeMarker(
-      "live",
-      await captureCapability(FOREMAN_E2E_REPO, FOREMAN_E2E_CAPABILITY_FILE),
-    );
+    writeMarker("live", await recordCapability());
     await holdUntilStopped();
   },
   implement: async () => {
@@ -53,10 +53,7 @@ const LANES: Readonly<Record<string, () => Promise<void>>> = {
   isolation: async () => {
     writeMarker("isolation", {
       ...writeFenceCodes(),
-      ...(await captureCapability(
-        FOREMAN_E2E_REPO,
-        FOREMAN_E2E_CAPABILITY_FILE,
-      )),
+      ...(await recordCapability()),
     });
     await holdUntilStopped();
   },
@@ -73,7 +70,7 @@ async function runLane(): Promise<void> {
   try {
     await lane();
   } catch (error) {
-    writeMarker("error", { error: String(error) });
+    writeMarker("error", errorMarker(error));
     throw error;
   }
 }

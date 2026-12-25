@@ -3,6 +3,7 @@ import {
   type ChildProcess,
   type ExecFileException,
 } from "node:child_process";
+import { basename } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { jsonRecord } from "../../distribution/json.ts";
@@ -12,6 +13,7 @@ import {
   PublicFailure,
   recordDiagnostic,
   type ExitStatus,
+  type PublicCode,
 } from "./failure.ts";
 
 export interface CommandOptions {
@@ -23,6 +25,8 @@ export interface CommandOptions {
   allowFailure?: boolean;
   /** Also runs after `interruptCommands`, which teardown needs. */
   uninterruptible?: boolean;
+  /** Finds the public reason of a failure in the command's output. */
+  codeOf?: (stdout: string) => PublicCode | undefined;
   /** Replaces the child process in tests. */
   execute?: Executor;
 }
@@ -149,6 +153,22 @@ const executeChild: Executor = (program, args, options) => {
   });
 };
 
+const SANDBOX_FLAGS = ["-D", "-f", "-n", "-p"];
+const SANDBOXED = ["foreman", "node", "pair"];
+
+/** The program that a wrapper runs, or the program itself. An unknown sandboxed one has no name. */
+function subjectOf(program: string, args: readonly string[]): string {
+  if (program === "/usr/bin/sudo")
+    return args.find((arg) => arg.startsWith("/")) ?? program;
+  if (program !== "/usr/bin/sandbox-exec") return program;
+  let index = 0;
+  while (SANDBOX_FLAGS.includes(args[index] ?? "")) index += 2;
+  if (args[index] === "--") index += 1;
+  const name = basename(args[index] ?? "");
+
+  return SANDBOXED.includes(name) ? name : "";
+}
+
 /** Runs a program without a shell. Its raw output reaches only the private diagnostics. */
 export async function run(
   program: string,
@@ -170,11 +190,11 @@ export async function run(
     (status !== 0 && options.allowFailure !== true)
   ) {
     recordDiagnostic("command", { program, args, status, stderr, stdout });
-    const elevated = program === "/usr/bin/sudo";
-    const subject = elevated
-      ? args.find((arg) => arg.startsWith("/"))
-      : program;
-    throw new CommandFailure(subject ?? program, status);
+    throw new CommandFailure(
+      subjectOf(program, args),
+      status,
+      options.codeOf?.(stdout),
+    );
   }
 
   return { code: status, stdout, stderr };
@@ -202,8 +222,14 @@ const systemClock: Clock = {
 
 interface WaitOptions {
   timeoutMs?: number;
+  intervalMs?: number;
   uninterruptible?: boolean;
   clock?: Clock;
+}
+
+function refuseInterrupted(description: string): void {
+  if (interruption.signal.aborted)
+    throw new PublicFailure(`Interrupted while waiting for ${description}`);
 }
 
 const POLL_INTERVAL_MS = 250;
@@ -219,17 +245,21 @@ export async function until<T>(
   probe: (attemptMs: number) => Promise<T | false | undefined>,
   options: WaitOptions = {},
 ): Promise<T> {
-  const { timeoutMs = 45_000, uninterruptible, clock = systemClock } = options;
+  const {
+    timeoutMs = 45_000,
+    intervalMs = POLL_INTERVAL_MS,
+    uninterruptible,
+    clock = systemClock,
+  } = options;
   const deadline = clock.now() + timeoutMs;
   let remainingMs = timeoutMs;
   while (remainingMs > 0) {
-    if (interruption.signal.aborted && uninterruptible !== true)
-      throw new PublicFailure(`Interrupted while waiting for ${description}`);
+    if (uninterruptible !== true) refuseInterrupted(description);
     const result = await probe(Math.min(MAX_ATTEMPT_MS, remainingMs));
     if (result !== undefined && result !== false) return result;
     remainingMs = deadline - clock.now();
     if (remainingMs <= 0) break;
-    await clock.pause(Math.min(POLL_INTERVAL_MS, remainingMs));
+    await clock.pause(Math.min(intervalMs, remainingMs));
     remainingMs = deadline - clock.now();
   }
   throw new PublicFailure(`Timed out waiting for ${description}`);

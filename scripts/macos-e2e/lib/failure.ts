@@ -7,15 +7,80 @@ export class PublicFailure extends Error {}
 export type ExitStatus =
   number | "timeout" | "interrupted" | "signal" | "error";
 
+/** Every code that a failed `foreman` command may print and that public output may repeat. */
+const WIRE_CODES = [
+  "backend_error",
+  "broker_error",
+  "browser_error",
+  "cancelled",
+  "capability_error",
+  "capability_revoked",
+  "capture_failed",
+  "concurrency_limit",
+  "conflict",
+  "daemon_restarted",
+  "disallowed_operation",
+  "evidence_error",
+  "forbidden",
+  "forbidden_override",
+  "git_error",
+  "github_error",
+  "image_error",
+  "internal_error",
+  "invalid_input",
+  "invalid_json",
+  "invalid_params",
+  "invalid_request",
+  "invalid_state",
+  "io_error",
+  "job_conflict",
+  "not_configured",
+  "not_found",
+  "not_implemented",
+  "outside_goal",
+  "page_too_small",
+  "payload_too_large",
+  "qa_error",
+  "rate_limited",
+  "recipe_invalid",
+  "repo_not_allowed",
+  "roles_file",
+  "scope_mismatch",
+  "shutting_down",
+  "stale_pr",
+  "store_error",
+  "timeout",
+  "token_issue_failed",
+  "unauthorized_capability",
+  "unavailable",
+  "unknown_op",
+  "unsupported_version",
+  "upstream_error",
+  "vision_failed",
+  "workspace_error",
+] as const;
+
+type WireCode = (typeof WIRE_CODES)[number];
+
+/** The suite's own names for a `concurrency_limit` that host pressure causes. */
+export type PressureCode = "pressure_warn" | "pressure_critical";
+
+export type PublicCode = WireCode | PressureCode;
+
+export const wireCode = (value: unknown): WireCode | undefined =>
+  WIRE_CODES.find((code) => code === value);
+
 export class CommandFailure extends PublicFailure {
   readonly status: ExitStatus;
+  readonly code: PublicCode | undefined;
 
-  constructor(program: string, status: ExitStatus) {
+  constructor(program: string, status: ExitStatus, code?: PublicCode) {
     const name = basename(program);
     super(
-      `${/^[a-z][a-z-]{0,30}$/.test(name) ? name : "a command"} ended with ${String(status)}`,
+      `${/^[a-z][a-z-]{0,30}$/.test(name) ? name : "a command"} ended with ${String(status)}${code === undefined ? "" : ` (${code})`}`,
     );
     this.status = status;
+    this.code = code;
   }
 }
 

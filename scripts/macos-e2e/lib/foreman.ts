@@ -4,6 +4,12 @@ import { sha256 } from "../../packaging/reviewed-notices.ts";
 import { isRecord, jsonRecord } from "../../distribution/json.ts";
 import { unixRpc } from "../drivers/unix-rpc.ts";
 import { ROLES } from "./configure.ts";
+import {
+  CommandFailure,
+  wireCode,
+  type PressureCode,
+  type PublicCode,
+} from "./failure.ts";
 import { FIXTURE_REPO } from "./fixture.ts";
 import { FOREMAN } from "./layout.ts";
 import {
@@ -19,6 +25,56 @@ import { fenced } from "./seatbelt.ts";
 export const founderRpc = (path: string, op: string, params: unknown) =>
   orInterrupted(unixRpc(path, op, params));
 
+const REMOTE_RE =
+  /^remote RPC error \((?<remote>[a-z_]+)(?:, retry_at=-?\d+)?\): (?<reason>.*)$/s;
+const PRESSURE_REASONS: ReadonlyMap<string, PressureCode> = new Map([
+  ["host pressure is warn: pausing new lane launches", "pressure_warn"],
+  ["host pressure is warn: holding lane resumes", "pressure_warn"],
+  ["host pressure is critical: pausing new lane launches", "pressure_critical"],
+  ["host pressure is critical: holding lane resumes", "pressure_critical"],
+]);
+
+/**
+ * Reads the reason from the JSON error of a failed `foreman` command. Most commands, `launch`
+ * among them, print the code of `foremand` only inside the `error` text. Two codes that disagree
+ * are no reason.
+ */
+export function foremanCode(stdout: string): PublicCode | undefined {
+  const { code, error } = parseLine(stdout);
+  const message = typeof error === "string" ? error : "";
+  const { remote = code, reason = message } =
+    REMOTE_RE.exec(message)?.groups ?? {};
+  if (code !== undefined && code !== remote) return undefined;
+  const known = wireCode(remote);
+
+  return known === "concurrency_limit"
+    ? (PRESSURE_REASONS.get(reason) ?? known)
+    : known;
+}
+
+/** Outlasts the decay of the one-minute CPU load, which `foremand` counts as host pressure. */
+export const PRESSURE_WAIT = { timeoutMs: 180_000, intervalMs: 5_000 };
+
+const isPressure = (error: unknown) =>
+  error instanceof CommandFailure &&
+  (error.code === "pressure_warn" || error.code === "pressure_critical");
+
+/** Repeats a launch or resume that `foremand` refuses for host pressure, before it reserves a lane. */
+export const outlastPressure = (
+  subject: string,
+  start: () => Promise<Fields>,
+  { clock }: { clock?: Clock } = {},
+): Promise<Fields> =>
+  until(
+    `host pressure to let ${subject} start`,
+    () =>
+      start().catch((error: unknown) => {
+        if (isPressure(error)) return false;
+        throw error;
+      }),
+    { ...PRESSURE_WAIT, clock },
+  );
+
 /** Calls the installed CLI inside the founder's network fence and parses its JSON output. */
 export async function foremanJson(
   args: readonly string[],
@@ -26,6 +82,7 @@ export async function foremanJson(
 ): Promise<Fields> {
   const { stdout } = await fenced([FOREMAN, ...args, "--json"], {
     timeoutMs: 75_000,
+    codeOf: foremanCode,
     ...options,
   });
 

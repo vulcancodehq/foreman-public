@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { fetchMain } from "../scripts/macos-e2e/drivers/implement-lane.ts";
+import {
+  fetchMain,
+  planEnvironment,
+} from "../scripts/macos-e2e/drivers/implement-lane.ts";
 import type { RpcReply } from "../scripts/macos-e2e/drivers/unix-rpc.ts";
+import { jsonRecord } from "../scripts/distribution/json.ts";
+import {
+  CommandFailure,
+  publicMessage,
+  type PublicCode,
+} from "../scripts/macos-e2e/lib/failure.ts";
 import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
 import {
   CLASSIFICATION,
@@ -19,6 +28,11 @@ import {
   MAINTAINER,
   appActorOf,
 } from "../scripts/macos-e2e/loopback/identities.ts";
+import {
+  launch,
+  waitForLane,
+  type LaunchedLane,
+} from "../scripts/macos-e2e/loopback/lane-steps.ts";
 import { openedHead } from "../scripts/macos-e2e/loopback/pull-steps.ts";
 import { cancelInFlight } from "../scripts/macos-e2e/loopback/slow-diagnostic.ts";
 import {
@@ -26,7 +40,7 @@ import {
   REVIEW,
   bareRepository,
 } from "./support/fake-github.ts";
-import { temporaryDirectory } from "./support/macos-e2e.ts";
+import { FakeServices, temporaryDirectory } from "./support/macos-e2e.ts";
 
 test("only a success of the check's own App is evidence that it passed", async (t) => {
   const { github, main } = await GithubHarness.start(t);
@@ -293,4 +307,117 @@ test("a pull request that is visible but not yet announced has its opening head"
   gate.resolve(null);
   assert.equal(await reading, head);
   await opening;
+});
+
+const ISSUE = { number: 28, milestone: "v3", base: "a".repeat(40), file: "f" };
+const LANE: LaunchedLane = {
+  issue: 28,
+  account: "primary",
+  attemptId: "attempt",
+  workspace: "/synthetic",
+  plan: { issue: 28, branch: "b", file: "f", note: "n", after: "review" },
+};
+
+test("a loopback launch outlasts host pressure and no other refusal", async () => {
+  const start = async (codes: (PublicCode | undefined)[]) => {
+    const { clock } = new FakeServices();
+    let launches = 0;
+    const stage = {
+      mirror: "/synthetic",
+      laneEnvironment: () => [],
+      foreman: ([command]: readonly string[]) => {
+        if (command === "plan")
+          return Promise.resolve({ ready: [{ number: 28, admitted: true }] });
+        launches += 1;
+        if (codes.length > 0)
+          return Promise.reject(
+            new CommandFailure("foreman", 2, codes.shift()),
+          );
+
+        return Promise.resolve({
+          launched: [{ attempt_id: "attempt", workspace_path: "/synthetic" }],
+        });
+      },
+    };
+    const outcome = await launch(stage, ISSUE, { after: "review", clock }).then(
+      ({ attemptId }) => attemptId,
+      publicMessage,
+    );
+
+    return { outcome, launches, elapsedMs: clock.now() };
+  };
+
+  assert.deepEqual(await start(["pressure_critical", "pressure_warn"]), {
+    outcome: "attempt",
+    launches: 3,
+    elapsedMs: 10_000,
+  });
+  for (const code of ["concurrency_limit", "forbidden", undefined] as const) {
+    const { outcome, launches } = await start([code]);
+    assert.equal(launches, 1, String(code));
+    assert.match(outcome, /^foreman ended with 2/, String(code));
+  }
+});
+
+test("a lane that ended too early names only a known stage and status", async () => {
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  const capability = `v1.${"a".repeat(24)}.${"b".repeat(43)}`;
+  for (const [marker, expected] of [
+    [{ code: "pair_push", status: 2, error: token }, "pair_push:2"],
+    [{ code: "relay_gh", status: "timeout" }, "relay_gh:timeout"],
+    [{ code: "git", status: token, error: capability }, "git"],
+    [{ code: "git", status: 1e9 }, "git"],
+    [{ code: token, status: 1 }, "unknown:1"],
+    [{ code: `pair_push ${capability}` }, "unknown"],
+    [{ error: token }, "unknown"],
+    [null, "unrecorded"],
+  ] as const) {
+    const stage = {
+      foreman: () =>
+        Promise.resolve({
+          lanes: [{ attempt_id: "attempt", state: "exited" }],
+        }),
+      marker: () => Promise.resolve(marker),
+    };
+    await assert.rejects(waitForLane(stage, LANE, "merged"), (error) => {
+      const message = publicMessage(error);
+      assert.ok(
+        message.startsWith(`Lane #28 ended too early (${expected})`),
+        message,
+      );
+      assert.doesNotMatch(message, /ghp_|v1\./);
+
+      return true;
+    });
+  }
+});
+
+test("the scripted lane records the stage and the status of its failure", (t) => {
+  const driver = resolve(
+    import.meta.dirname,
+    "../scripts/macos-e2e/drivers/scripted-lane.ts",
+  );
+  const [name = "", plan] = planEnvironment(LANE.plan).split(/=(.*)/s);
+  for (const [value, expected] of [
+    [plan, { code: "git", status: 128 }],
+    ["not json", { code: "plan_missing" }],
+    ["{}", { code: "plan_missing" }],
+  ] as const) {
+    const cwd = temporaryDirectory(t);
+    const { status } = spawnSync(process.execPath, [driver], {
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? "",
+        GIT_CEILING_DIRECTORIES: cwd,
+        FOREMAN_E2E_LANE: "implement",
+        [name]: value,
+      },
+    });
+    assert.equal(status, 1);
+    const { error, ...marker } = jsonRecord(
+      JSON.parse(readFileSync(join(cwd, ".foreman-e2e-error.json"), "utf8")),
+    );
+    assert.deepEqual(marker, expected);
+    assert.equal(typeof error, "string");
+  }
 });

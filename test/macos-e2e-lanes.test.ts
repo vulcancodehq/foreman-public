@@ -63,13 +63,28 @@ async function runFor(
   return takesMs > timeoutMs ? { ...run, status: "timeout" } : run;
 }
 
+const PURGED = commandExit(0);
+
 /** Answers each poll with the next run, then repeats the last one. */
-async function pollDoctor(runs: readonly TimedRun[]) {
+async function pollDoctor(
+  runs: readonly TimedRun[],
+  purged: Execution = PURGED,
+) {
   const { clock } = new FakeServices();
   const messages: string[] = [];
   const startedAt: number[] = [];
+  const purgedAt: number[] = [];
 
-  const execute: Executor = (_program, _args, options) => {
+  const execute: Executor = (program, args, options) => {
+    if (args.includes("/usr/sbin/purge")) {
+      assert.deepEqual(
+        [program, ...args],
+        ["/usr/bin/sudo", "-n", "/usr/sbin/purge"],
+      );
+      purgedAt.push(clock.now());
+
+      return Promise.resolve(purged);
+    }
     const run = runs[Math.min(startedAt.length, runs.length - 1)];
     assert.ok(run);
     startedAt.push(clock.now());
@@ -87,6 +102,7 @@ async function pollDoctor(runs: readonly TimedRun[]) {
     status,
     assertions,
     startedAt,
+    purgedAt,
     message: messages.join(""),
     elapsedMs: clock.now(),
   };
@@ -119,6 +135,7 @@ test("the doctor poll outlasts a transient failure of any kind", async () => {
           { id: STRICT, ok: true },
           { id: EVERY, ok: true },
         ],
+        purgedAt: [],
       },
       name,
     );
@@ -132,7 +149,7 @@ test("a slow doctor passes on its first attempt", async () => {
 });
 
 test("an attempt without a report hides no earlier finding, however late it starts", async () => {
-  const finding: TimedRun = doctorRun({ host_pressure_and_governor: "warn" });
+  const finding: TimedRun = doctorRun({ lane_caches: "warn" });
 
   const findings = (count: number) =>
     Array.from({ length: count }, () => finding);
@@ -149,7 +166,7 @@ test("an attempt without a report hides no earlier finding, however late it star
       ]);
       const name = `${last.stdout} ${String(leftMs)}`;
       assert.equal(startedAt[early.length], POLLING_MS - leftMs, name);
-      assert.ok(message.includes("(host_pressure_and_governor=warn)"), name);
+      assert.ok(message.includes("(lane_caches=warn)"), name);
       assert.equal(elapsedMs, POLLING_MS, name);
     }
 });
@@ -177,9 +194,9 @@ test("a doctor that never passes fails with public names and statuses only", asy
       REQUIRED.map((name) => `${name}=unknown`).join(", "),
     ],
   ] as const) {
-    const { status, assertions, startedAt, message, elapsedMs } =
+    const { status, assertions, startedAt, purgedAt, message, elapsedMs } =
       await pollDoctor([run]);
-    assert.equal(status, "failed");
+    assert.deepEqual([status, purgedAt], ["failed", []]);
     assert.equal(elapsedMs, POLLING_MS);
     assert.deepEqual(assertions.at(-1), { id, ok: false });
     assert.ok(startedAt.length > 1);
@@ -190,6 +207,41 @@ test("a doctor that never passes fails with public names and statuses only", asy
       message,
     );
     assert.doesNotMatch(message, /ghp|private|7\.0/);
+  }
+});
+
+test("the doctor waits longer, and purges once, only while host pressure is all that fails", async () => {
+  const pressure = doctorRun({ host_pressure_and_governor: "fail" });
+  const early = Array.from({ length: 182 }, () => pressure);
+  for (const purged of [
+    PURGED,
+    commandExit(1),
+    { ...PURGED, status: "timeout" },
+  ] as const) {
+    const polled = await pollDoctor([...early, doctorRun()], purged);
+    assert.equal(polled.status, "passed");
+    assert.deepEqual(polled.purgedAt, [POLLING_MS]);
+    assert.equal(polled.elapsedMs, POLLING_MS + 10_000);
+  }
+  const stuck = await pollDoctor([pressure]);
+  assert.deepEqual([stuck.elapsedMs, stuck.purgedAt], [225_000, [POLLING_MS]]);
+  assert.ok(stuck.message.includes("(host_pressure_and_governor=fail)"));
+});
+
+test("the longer doctor wait ends at the first report of any other failure", async () => {
+  const pressure = { host_pressure_and_governor: "fail" };
+  const early = Array.from({ length: 180 }, () => doctorRun(pressure));
+  for (const [other, reason] of [
+    [{ macos_seatbelt: "fail" }, "macos_seatbelt=fail"],
+    [{ ...pressure, lane_pair: "fail" }, "lane_pair=fail"],
+    [{ spotlight_indexing: "skip" }, "spotlight_indexing=skip"],
+  ] as const) {
+    const runs = [...early, HANGS, doctorRun(pressure), doctorRun(other)];
+    const polled = await pollDoctor([...runs, doctorRun()]);
+    assert.equal(polled.status, "failed", reason);
+    assert.deepEqual(polled.purgedAt, [POLLING_MS]);
+    assert.equal(polled.startedAt.length, runs.length, reason);
+    assert.ok(polled.message.includes(` (${reason}`), polled.message);
   }
 });
 

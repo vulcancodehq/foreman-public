@@ -30,6 +30,11 @@ import { route, type RestReply } from "./rest.ts";
 import { Schema } from "./schema.ts";
 import { WebhookSender, type WebhookTarget } from "./webhooks.ts";
 
+/**
+ * Longer than the 90 seconds for which the daemons' HTTP client pools an idle connection, because
+ * that client does not repeat a request that crosses the server's close.
+ */
+const KEEP_ALIVE_MS = 120_000;
 const MAX_PAGE = 100;
 const RAW_TYPE = "application/vnd.github.raw+json";
 const ROUTES = [
@@ -163,6 +168,8 @@ export class FakeGithub {
     this.#server = createServer((request, response) => {
       void this.#serve(request, response);
     });
+    this.#server.keepAliveTimeout = KEEP_ALIVE_MS;
+    this.#server.headersTimeout = KEEP_ALIVE_MS + 5_000;
   }
 
   static async start(options: FakeGithubOptions): Promise<FakeGithub> {

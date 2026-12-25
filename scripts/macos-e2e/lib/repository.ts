@@ -7,6 +7,7 @@ import {
   text,
   type Fields,
 } from "../../packaging/json-fields.ts";
+import { LANE_CODES, LANE_ENDS } from "../drivers/implement-lane.ts";
 import { REVOKED_CASES } from "../drivers/isolation-probes.ts";
 import { USERS, type LaneAccount } from "./accounts.ts";
 import { WEBHOOK_SECRET, configureBroker } from "./configure.ts";
@@ -16,8 +17,8 @@ import {
   ROUTED_ROUTE,
   readyIssueBody,
 } from "./fixture.ts";
-import { foremanJson, waitForForemand } from "./foreman.ts";
-import { PublicFailure } from "./failure.ts";
+import { foremanJson, outlastPressure, waitForForemand } from "./foreman.ts";
+import { PublicFailure, recordDiagnostic } from "./failure.ts";
 import type { Host } from "./host.ts";
 import { writePrivateFile } from "./install.ts";
 import { DRIVERS, NODE, WEBHOOK_PORT, founderPaths } from "./layout.ts";
@@ -343,7 +344,12 @@ export async function launchLane(
   ];
   try {
     await seedIssue(headSha, issue, options);
-    const [launched] = rows(await foremanJson(command, options), "launched");
+    const report = await outlastPressure(
+      `lane #${String(issue)}`,
+      () => foremanJson(command, options),
+      options,
+    );
+    const [launched] = rows(report, "launched");
     if (!launched) throw new PublicFailure("foreman launch started no lane");
 
     return {
@@ -372,16 +378,50 @@ export async function laneRecord(lane: Lane): Promise<Fields> {
   return record;
 }
 
-export function readMarker(lane: Lane, name: string): Promise<Fields> {
-  return until(`lane #${String(lane.issue)} to write ${name}`, async () => {
+const isLaneStatus = (status: unknown) =>
+  LANE_ENDS.some((end) => end === status) ||
+  (Number.isInteger(status) && Number(status) >= 0 && Number(status) <= 255);
+
+/** Names a lane's failure by its known code and status. Only the diagnostics keep the marker. */
+export function endedTooEarly(
+  issue: number,
+  marker: Fields | null,
+): PublicFailure {
+  const subject = `Lane #${String(issue)} ended too early`;
+  recordDiagnostic(subject, marker);
+  if (marker === null) return new PublicFailure(`${subject} (unrecorded)`);
+  const { code, status } = marker;
+  const known = LANE_CODES.find((entry) => entry === code) ?? "unknown";
+  const suffix = isLaneStatus(status) ? `:${String(status)}` : "";
+
+  return new PublicFailure(`${subject} (${known}${suffix})`);
+}
+
+export async function readMarker(
+  lane: Pick<Lane, "issue" | "user" | "workspace">,
+  name: string,
+  options?: LaneOptions,
+): Promise<Fields> {
+  const read = async (marker: string) => {
     const { code, stdout } = await asUser(
       lane.user,
-      ["/bin/cat", `${lane.workspace}/.foreman-e2e-${name}.json`],
-      { allowFailure: true },
+      ["/bin/cat", `${lane.workspace}/.foreman-e2e-${marker}.json`],
+      { ...options, allowFailure: true },
     );
 
     return code === 0 && jsonRecord(JSON.parse(stdout));
-  });
+  };
+
+  try {
+    return await until(
+      `lane #${String(lane.issue)} to write ${name}`,
+      () => read(name),
+      options,
+    );
+  } catch (error) {
+    const failed = await read("error").catch(() => false as const);
+    throw failed === false ? error : endedTooEarly(lane.issue, failed);
+  }
 }
 
 export const requestExit = ({ user, workspace }: Lane) =>

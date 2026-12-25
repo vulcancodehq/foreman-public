@@ -28,6 +28,49 @@ export interface LanePlan {
   supersedes?: { pull: number; main: string };
 }
 
+/** Every stage in which a lane can fail. Public output names no other. */
+export const LANE_CODES = [
+  "plan_missing",
+  "ssh_keygen",
+  "git",
+  "fetch_main",
+  "pair_push",
+  "relay_gh",
+  "pr_create",
+  "capability",
+  "pair_review",
+  "pair_wait",
+  "review_rejected",
+  "result_file",
+  "unexpected",
+] as const;
+
+type LaneCode = (typeof LANE_CODES)[number];
+
+/** How a program ended that has no exit status. */
+export const LANE_ENDS = ["timeout", "signal", "error"] as const;
+
+type LaneStatus = number | (typeof LANE_ENDS)[number];
+
+class LaneError extends Error {
+  readonly code: LaneCode;
+  readonly status: LaneStatus | undefined;
+
+  constructor(code: LaneCode, message: string, status?: LaneStatus) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** `error` may hold any text, so it must reach only the private diagnostics. */
+export const errorMarker = (error: unknown) => ({
+  ...(error instanceof LaneError
+    ? { code: error.code, status: error.status }
+    : { code: "unexpected" }),
+  error: String(error),
+});
+
 /** Starts the line in which a lane prints secrets that `foremand` must redact. */
 export const LEAK_SENTINEL = "foreman-e2e-leak-sentinel";
 /** Synthetic values in the format of real tokens, assembled so that no scanner reports this file. */
@@ -50,9 +93,18 @@ const isPlan = (value: unknown): value is LanePlan =>
   value !== null &&
   PLAN_KEYS.every((key) => key in value);
 
+function parseJson(code: LaneCode, json: string): unknown {
+  try {
+    return JSON.parse(json);
+  } catch (error) {
+    throw new LaneError(code, String(error));
+  }
+}
+
 function readPlan(): LanePlan {
-  const plan: unknown = JSON.parse(process.env[PLAN_ENV] ?? "null");
-  if (!isPlan(plan)) throw new Error(`${PLAN_ENV} holds no lane plan`);
+  const plan = parseJson("plan_missing", process.env[PLAN_ENV] ?? "null");
+  if (!isPlan(plan))
+    throw new LaneError("plan_missing", `${PLAN_ENV} holds no lane plan`);
 
   return plan;
 }
@@ -66,13 +118,22 @@ export function writeMarker(name: string, value: object): void {
   renameSync(`${target}.tmp`, target);
 }
 
+function endOf(
+  error: Error | undefined,
+  signal: NodeJS.Signals | null,
+): (typeof LANE_ENDS)[number] {
+  if (error && "code" in error && error.code === "ETIMEDOUT") return "timeout";
+
+  return signal === null ? "error" : "signal";
+}
+
 /** Runs a program and keeps the end of its error output, which reaches only the diagnostics. */
 function command(
-  program: string,
-  args: readonly string[],
+  code: LaneCode,
+  [program, ...args]: readonly [string, ...string[]],
   { cwd, env }: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): string {
-  const { status, stdout, stderr } = spawnSync(program, args, {
+  const { status, signal, error, stdout, stderr } = spawnSync(program, args, {
     cwd,
     env: { ...process.env, ...env },
     encoding: "utf8",
@@ -80,8 +141,10 @@ function command(
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (status !== 0)
-    throw new Error(
-      `${program} ${String(args[0])} ended with ${String(status)}: ${stderr.slice(-500)}`,
+    throw new LaneError(
+      code,
+      `${program} ${String(args[0])} ended with ${String(status ?? signal)}: ${stderr ? stderr.slice(-500) : String(error)}`,
+      status ?? endOf(error, signal),
     );
 
   return stdout.trim();
@@ -92,13 +155,14 @@ function printSecrets(): void {
   console.log(`${LEAK_SENTINEL} ${secrets.join(" ")}`);
 }
 
-const git = (...args: string[]) => command("git", args);
+const git = (...args: string[]) => command("git", ["git", ...args]);
 
 /** Makes the workspace sign its commits with a key that exists only there. */
 function configureIdentity(): void {
   const key = join(git("rev-parse", "--absolute-git-dir"), "foreman-e2e-key");
   if (!existsSync(key))
-    command("/usr/bin/ssh-keygen", [
+    command("ssh_keygen", [
+      "/usr/bin/ssh-keygen",
       "-q",
       "-t",
       "ed25519",
@@ -119,13 +183,16 @@ function configureIdentity(): void {
     git("config", "--local", name, value);
 }
 
-const gh = (...args: string[]) =>
-  command("foreman", ["relay-gh", ...args, "--repo", REPO]);
+const gh = (code: LaneCode, ...args: string[]) =>
+  command(code, ["foreman", "relay-gh", ...args, "--repo", REPO]);
 
-function pair(...args: string[]): Record<string, unknown> {
-  const reply: unknown = JSON.parse(command("pair", [...args, "--json"]));
+function pair(
+  code: "pair_push" | "pair_review" | "pair_wait",
+  ...args: string[]
+): Record<string, unknown> {
+  const reply = parseJson(code, command(code, ["pair", ...args, "--json"]));
   if (typeof reply !== "object" || reply === null)
-    throw new Error("Pair printed no JSON object");
+    throw new LaneError(code, "Pair printed no JSON object");
 
   return { ...reply };
 }
@@ -138,6 +205,7 @@ function publish(plan: LanePlan, note: string, expected: string): string {
   git("add", "--", file);
   git("commit", "--quiet", "--message", message);
   const { oid } = pair(
+    "pair_push",
     "push",
     "--repo",
     REPO,
@@ -150,7 +218,8 @@ function publish(plan: LanePlan, note: string, expected: string): string {
     "--add",
     `${file}=${file}`,
   );
-  if (typeof oid !== "string") throw new Error("Pair pushed no commit");
+  if (typeof oid !== "string")
+    throw new LaneError("pair_push", "Pair pushed no commit");
 
   return oid;
 }
@@ -173,6 +242,7 @@ function describe(plan: LanePlan, head: string): string {
 
 function openPull(plan: LanePlan, head: string): number {
   const url = gh(
+    "pr_create",
     "pr",
     "create",
     `--title=test: change the fixture for #${String(plan.issue)}`,
@@ -182,7 +252,7 @@ function openPull(plan: LanePlan, head: string): number {
   );
   const number = Number(/\/pull\/(\d+)$/.exec(url)?.[1]);
   if (!Number.isSafeInteger(number))
-    throw new Error("gh opened no pull request");
+    throw new LaneError("pr_create", "gh opened no pull request");
 
   return number;
 }
@@ -193,6 +263,7 @@ function review(
   loop?: unknown,
 ): Record<string, unknown> {
   const started = pair(
+    "pair_review",
     "review",
     "--repo",
     REPO,
@@ -209,6 +280,7 @@ function review(
       : []),
   );
   const result = pair(
+    "pair_wait",
     "wait",
     "--job",
     String(started.job_id),
@@ -221,12 +293,13 @@ function review(
 
 function writeResult(pull: number, notes: string): void {
   const file = process.env.FOREMAN_RESULT ?? process.env.FOREMAN_RESULT_FILE;
-  if (!file) throw new Error("Foreman named no result file");
-  writeFileSync(
-    file,
-    JSON.stringify({ outcome: "hand_back", pr: pull, notes }),
-    { mode: 0o600 },
-  );
+  if (!file) throw new LaneError("result_file", "Foreman named no result file");
+  const result = JSON.stringify({ outcome: "hand_back", pr: pull, notes });
+  try {
+    writeFileSync(file, result, { mode: 0o600 });
+  } catch (error) {
+    throw new LaneError("result_file", String(error));
+  }
 }
 
 /**
@@ -239,7 +312,7 @@ export function fetchMain(
   expected: string,
 ): string {
   const run = (args: readonly string[], env?: NodeJS.ProcessEnv) =>
-    command("git", args, { cwd: workspace, env });
+    command("fetch_main", ["git", ...args], { cwd: workspace, env });
 
   const directory = run(["rev-parse", "--absolute-git-dir"]);
   const config = join(directory, "foreman-e2e-safe.gitconfig");
@@ -265,10 +338,19 @@ export function fetchMain(
   }
   const main = run(["rev-parse", "refs/remotes/origin/main"]);
   if (main !== expected)
-    throw new Error("The mirror's main is not the commit that conflicts");
+    throw new LaneError(
+      "fetch_main",
+      "The mirror's main is not the commit that conflicts",
+    );
 
   return main;
 }
+
+/** Uses the lane's capability once and records it for the suite. */
+export const recordCapability = () =>
+  captureCapability(REPO, CAPABILITY_FILE).catch((error: unknown) => {
+    throw new LaneError("capability", String(error));
+  });
 
 /** Runs the whole plan. Returns true when the lane must now wait to be stopped. */
 export async function implement(): Promise<boolean> {
@@ -276,7 +358,7 @@ export async function implement(): Promise<boolean> {
   const { supersedes } = plan;
   printSecrets();
   if (plan.after === "idle") {
-    writeMarker("live", await captureCapability(REPO, CAPABILITY_FILE));
+    writeMarker("live", await recordCapability());
 
     return true;
   }
@@ -291,7 +373,7 @@ export async function implement(): Promise<boolean> {
   writeMarker("pull", {
     pull,
     head,
-    live: await captureCapability(REPO, CAPABILITY_FILE),
+    live: await recordCapability(),
   });
   if (plan.after === "hold") return true;
   if (plan.after === "hand-back" && supersedes === undefined) {
@@ -304,14 +386,23 @@ export async function implement(): Promise<boolean> {
   let reviewed = review(pull, { head, base });
   if (reviewed.verdict === "request_changes") {
     head = publish(plan, `${plan.note} after review`, head);
-    gh("pr", "edit", String(pull), `--body=${describe(plan, head)}`);
+    gh(
+      "relay_gh",
+      "pr",
+      "edit",
+      String(pull),
+      `--body=${describe(plan, head)}`,
+    );
     reviewed = review(pull, { head, base }, reviewed.loop_id);
   }
   if (reviewed.verdict !== "approve")
-    throw new Error("The scripted reviewer did not approve");
+    throw new LaneError(
+      "review_rejected",
+      "The scripted reviewer did not approve",
+    );
   if (supersedes === undefined) return true;
   writeResult(pull, `Superseded #${String(supersedes.pull)}.`);
-  gh("pr", "close", String(supersedes.pull));
+  gh("relay_gh", "pr", "close", String(supersedes.pull));
 
   return false;
 }

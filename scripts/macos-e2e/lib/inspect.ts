@@ -11,7 +11,7 @@ import {
   type Sidecar,
 } from "./accounts.ts";
 import { SYSTEM_PATH } from "./environment.ts";
-import { privilegedForeman, foremanJson } from "./foreman.ts";
+import { PRESSURE_WAIT, privilegedForeman, foremanJson } from "./foreman.ts";
 import { PublicFailure } from "./failure.ts";
 import type { Host } from "./host.ts";
 import {
@@ -264,6 +264,11 @@ const unmetChecks = ({ checks }: DoctorReport) =>
       !checks.some((entry) => entry.name === name && entry.status === "pass"),
   );
 
+const onlyPressure = (report: DoctorReport) =>
+  unmetChecks(report).length === 0 &&
+  report.findings.length > 0 &&
+  report.findings.every(({ name }) => name === "host_pressure_and_governor");
+
 /** Adds `reason` to the public message of a failed check, but not to its assertion ID. */
 function checkWithReason(
   check: Check,
@@ -292,6 +297,8 @@ export async function checkDoctor(
   let error: string | undefined;
   let ended: string | undefined;
 
+  const isPassing = () => report.passed && unmetChecks(report).length === 0;
+
   const attempt = async (timeoutMs: number) => {
     try {
       report = await runDoctor(timeoutMs, execute);
@@ -301,14 +308,30 @@ export async function checkDoctor(
       return false;
     }
 
-    return report.passed && unmetChecks(report).length === 0;
+    return true;
   };
 
-  await until("the strict doctor to pass", attempt, { clock }).catch(
-    (failure: unknown) => {
+  const poll = async (
+    isSettled: () => boolean,
+    wait?: typeof PRESSURE_WAIT,
+  ) => {
+    ended = undefined;
+    await until(
+      "the strict doctor to pass",
+      async (timeoutMs) => (await attempt(timeoutMs)) && isSettled(),
+      { ...wait, clock },
+    ).catch((failure: unknown) => {
       ended = String(failure);
-    },
-  );
+    });
+  };
+
+  await poll(isPassing);
+  if (onlyPressure(report)) {
+    await sudo(["/usr/sbin/purge"], { execute, allowFailure: true }).catch(
+      () => null,
+    );
+    await poll(() => !onlyPressure(report), PRESSURE_WAIT);
+  }
   const { passed, checks, findings, reason } = report;
   checkWithReason(check, `${phase}: foreman doctor --strict passes`, {
     ok: passed,

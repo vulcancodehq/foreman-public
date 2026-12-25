@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import * as probes from "../scripts/macos-e2e/drivers/isolation-probes.ts";
-import { CommandFailure } from "../scripts/macos-e2e/lib/failure.ts";
-import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
-import type { Execution, Executor } from "../scripts/macos-e2e/lib/process.ts";
 import {
+  CommandFailure,
+  publicMessage,
+} from "../scripts/macos-e2e/lib/failure.ts";
+import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
+import { foremanJson } from "../scripts/macos-e2e/lib/foreman.ts";
+import {
+  run,
+  type Execution,
+  type Executor,
+} from "../scripts/macos-e2e/lib/process.ts";
+import {
+  launchLane,
+  readMarker,
   settledRevocation,
   takeCapability,
 } from "../scripts/macos-e2e/lib/repository.ts";
@@ -14,6 +24,7 @@ import {
   withLane,
   type LaunchedLane,
 } from "../scripts/macos-e2e/loopback/lane-steps.ts";
+import { FakeForemand } from "./support/fake-foremand.ts";
 import {
   CAPABILITY,
   FakeServices,
@@ -207,5 +218,190 @@ test("a loopback lane is stopped before its capability is removed, whatever fail
     if (isPassing) assert.equal(await work, "done");
     else await assert.rejects(work, (error) => error === failure);
     assert.deepEqual(calls, expected, `${state} ${refused}`);
+  }
+});
+
+test("a sandboxed command is named by the program that it wraps", async () => {
+  const execute = () => Promise.resolve(commandExit(2, "ghp_out", "ghp_err"));
+
+  const program = "/usr/local/bin/foreman";
+  for (const [args, message] of [
+    [["-p", "(version 1)", program, "launch"], "foreman ended with 2"],
+    [["-D", "A=/b", "-f", "/x.sb", program], "foreman ended with 2"],
+    [["-p", "(version 1)", "/tmp/ghp_a1B2"], "a command ended with 2"],
+    [
+      ["-D", "X=secret", "-f", "/secret", "--", program],
+      "foreman ended with 2",
+    ],
+    [["--", "/usr/local/bin/pair"], "pair ended with 2"],
+    [["-n", "profile", "/opt/node"], "node ended with 2"],
+    [["-p", "x", "--", "/tmp/private-key"], "a command ended with 2"],
+    [["/tmp/private-key", program], "a command ended with 2"],
+    [["-p"], "a command ended with 2"],
+  ] as const)
+    await assert.rejects(run("/usr/bin/sandbox-exec", args, { execute }), {
+      message,
+    });
+});
+
+test("a failed foreman command names only a known error code", async () => {
+  const secret = `ghp_${"a1B2".repeat(9)}`;
+
+  const remote = (code: string, reason = secret) => ({
+    error: `remote RPC error (${code}): ${reason}`,
+  });
+
+  const limit = "concurrency_limit";
+  const pressure = "host pressure is critical: holding lane resumes";
+  for (const [report, suffix] of [
+    [{ error: secret, code: "not_found" }, " (not_found)"],
+    [remote("internal_error"), " (internal_error)"],
+    [remote(limit, pressure), " (pressure_critical)"],
+    [{ error: pressure, code: limit }, " (pressure_critical)"],
+    [remote(limit, `${pressure} ${secret}`), " (concurrency_limit)"],
+    [
+      remote(limit, "host pressure is ghp: holding lane resumes"),
+      " (concurrency_limit)",
+    ],
+    [{ error: "unrelated", code: "pressure_warn" }, ""],
+    [{ error: pressure, code: "pressure_critical" }, ""],
+    [{ code: "pressure_warn" }, ""],
+    [remote("pressure_critical", "unrelated"), ""],
+    [remote("pressure_critical", pressure), ""],
+    [{ ...remote(limit, pressure), code: "forbidden" }, ""],
+    [{ ...remote("forbidden", pressure), code: limit }, ""],
+    [{ ...remote(limit, pressure), code: null }, ""],
+    [{ ...remote(limit, pressure), code: limit }, " (pressure_critical)"],
+    [{ error: secret, code: secret }, ""],
+    [remote(secret), ""],
+    [{ error: `${secret} remote RPC error (forbidden): x` }, ""],
+    [{ error: { code: "forbidden" } }, ""],
+    [{}, ""],
+    [secret, ""],
+  ] as const) {
+    const stdout = JSON.stringify(report);
+
+    const execute = () => Promise.resolve(commandExit(2, stdout, secret));
+
+    await assert.rejects(foremanJson(["launch"], { execute }), (error) => {
+      assert.ok(error instanceof CommandFailure);
+      assert.equal(error.message, `foreman ended with 2${suffix}`, stdout);
+      assert.ok(!publicMessage(error).includes("ghp"), stdout);
+
+      return true;
+    });
+  }
+});
+
+/** A `foremand` that answers its first launches with `refusals`. */
+function pressedForemand(t: TestContext) {
+  const foremand = new FakeForemand(t);
+  const refusals: Execution[] = [];
+
+  const execute: Executor = async (program, args, options) => {
+    if (program === "/usr/bin/sudo") return commandExit(0);
+    const refusal = args.includes("launch") ? refusals.shift() : undefined;
+
+    return refusal ?? foremand.execute(program, args, options);
+  };
+
+  return {
+    foremand,
+    refusals,
+    launch: (issue: number) =>
+      launchLane({ artifacts: { headSha: "a".repeat(40) } }, issue, {
+        account: "primary",
+        script: "hold",
+        execute,
+        clock: foremand.clock,
+      }),
+  };
+}
+
+const refusal = (code: string, message: string) =>
+  commandExit(
+    2,
+    JSON.stringify({
+      error: `remote RPC error (${code}, retry_at=1300): ${message}`,
+      exit: 2,
+    }),
+  );
+
+const PAUSED = "pausing new lane launches";
+
+test("a stock launch outlasts host pressure and no other refusal", async (t) => {
+  const warn = refusal("concurrency_limit", `host pressure is warn: ${PAUSED}`);
+  const critical = refusal(
+    "concurrency_limit",
+    `host pressure is critical: ${PAUSED}`,
+  );
+  const passing = pressedForemand(t);
+  passing.refusals.push(critical, critical, warn);
+  await passing.launch(21);
+  assert.deepEqual([...passing.foremand.running], [21]);
+  assert.equal(passing.foremand.clock.now(), 15_000);
+
+  for (const [answer, reason] of [
+    [refusal("forbidden", `host pressure is warn: ${PAUSED}`), " (forbidden)"],
+    [
+      refusal("concurrency_limit", "global max_lanes limit reached (2+1 > 2)"),
+      " (concurrency_limit)",
+    ],
+    [refusal("ghp_code", "ghp_message"), ""],
+    [refusal("pressure_critical", `host pressure is critical: ${PAUSED}`), ""],
+    [commandExit(2, '{"code":"pressure_warn","error":"unrelated"}'), ""],
+    [
+      commandExit(
+        2,
+        JSON.stringify({
+          code: "forbidden",
+          error: `remote RPC error (concurrency_limit): host pressure is warn: ${PAUSED}`,
+        }),
+      ),
+      "",
+    ],
+    [commandExit(2, "ghp_output", "ghp_error"), ""],
+  ] as const) {
+    const { foremand, refusals, launch } = pressedForemand(t);
+    refusals.push(answer);
+    await assert.rejects(launch(21), (error) => {
+      assert.ok(error instanceof CommandFailure);
+      assert.equal(error.message, `foreman ended with 2${reason}`);
+
+      return true;
+    });
+    assert.equal(foremand.clock.now(), 0);
+    assert.deepEqual([foremand.open, foremand.running.size], [[], 0]);
+  }
+
+  const stuck = pressedForemand(t);
+  stuck.refusals.push(...Array.from({ length: 100 }, () => critical));
+  await assert.rejects(stuck.launch(21), /host pressure to let lane #21 start/);
+  assert.equal(stuck.foremand.clock.now(), 180_000);
+});
+
+test("a lane that fails before its marker names only a known stage", async () => {
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  for (const [marker, expected] of [
+    [
+      { code: "capability", status: 2, error: token },
+      "Lane #21 ended too early (capability:2)",
+    ],
+    [{ code: token, error: token }, "Lane #21 ended too early (unknown)"],
+    [null, "Timed out waiting for lane #21 to write live"],
+  ] as const) {
+    const execute: Executor = (_program, args) =>
+      Promise.resolve(
+        marker && args.at(-1)?.endsWith("-error.json")
+          ? commandExit(0, JSON.stringify(marker))
+          : commandExit(1),
+      );
+
+    const lane = { issue: 21, user: "foreman-lane", workspace: "/synthetic" };
+    const { clock } = new FakeServices();
+    await assert.rejects(
+      readMarker(lane, "live", { execute, clock }),
+      (error) => publicMessage(error).startsWith(expected),
+    );
   }
 });

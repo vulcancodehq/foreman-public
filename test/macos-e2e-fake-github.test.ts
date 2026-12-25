@@ -401,7 +401,7 @@ test("a GraphQL document with an unknown field or bad syntax returns no data", a
   ]);
 });
 
-test("lists paginate with a next link and answer an unchanged ETag with 304", async (t) => {
+test("lists paginate, idle connections outlive a 90-second pool and an unchanged ETag gives 304", async (t) => {
   const github = await GithubHarness.start(t);
   for (const title of ["1", "2", "3"])
     github.github.product.issues.create(
@@ -411,6 +411,7 @@ test("lists paginate with a next link and answer an unchanged ETag with 304", as
   const first = `/repos/${FIXTURE_REPO}/issues?state=all&per_page=2&page=1`;
   const page = await github.rest("control_plane_token", ["GET", first]);
   assert.equal(page.list.length, 2);
+  assert.equal(page.headers.get("keep-alive"), "timeout=120");
   const [, next = ""] =
     /<([^>]+)>; rel="next"/.exec(page.headers.get("link") ?? "") ?? [];
   const rest = await github.rest("control_plane_token", [

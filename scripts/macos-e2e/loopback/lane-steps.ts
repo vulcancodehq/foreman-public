@@ -3,8 +3,9 @@ import { planEnvironment, type LanePlan } from "../drivers/implement-lane.ts";
 import type { LaneAccount } from "../lib/accounts.ts";
 import { PublicFailure, recordDiagnostic } from "../lib/failure.ts";
 import { FIXTURE_REPO, ROUTED_ROUTE } from "../lib/fixture.ts";
-import { until } from "../lib/process.ts";
-import { withCleanup } from "../lib/repository.ts";
+import { outlastPressure } from "../lib/foreman.ts";
+import { until, type Clock } from "../lib/process.ts";
+import { endedTooEarly, withCleanup } from "../lib/repository.ts";
 import { DASHBOARD_PAGE, DASHBOARD_SCENARIO } from "./fixture-repository.ts";
 import { MAINTAINER } from "./identities.ts";
 import { DEFAULT_BRANCH, type Pull } from "./model.ts";
@@ -123,7 +124,7 @@ const scoped = ({ milestone }: Pick<FiledIssue, "milestone">) => [
 
 /** Returns null while foremand has not yet synced what the goal refers to. */
 export const planOf = (
-  stage: Stage,
+  stage: Pick<Stage, "foreman">,
   goal: Pick<FiledIssue, "milestone">,
   timeoutMs: number,
 ): Promise<Fields | null> =>
@@ -138,7 +139,7 @@ const listed = (plan: Fields | null, key: string) =>
   plan?.[key] === undefined ? [] : rows(plan, key);
 
 export async function waitForReady(
-  stage: Stage,
+  stage: Pick<Stage, "foreman">,
   issue: FiledIssue,
 ): Promise<void> {
   let last: Fields | null = null;
@@ -168,8 +169,10 @@ export interface LaunchedLane {
   plan: LanePlan;
 }
 
+type LaneHost = Pick<Stage, "foreman" | "laneEnvironment" | "mirror">;
+
 const laneFlags = (
-  stage: Stage,
+  stage: LaneHost,
   account: LaneAccount,
   plan: LanePlan,
 ): string[] =>
@@ -182,14 +185,15 @@ const laneFlags = (
   ].flatMap((entry) => ["--env", entry]);
 
 export async function launch(
-  stage: Stage,
+  stage: LaneHost,
   issue: FiledIssue,
   options: Pick<LanePlan, "after" | "requestChanges"> & {
     account?: LaneAccount;
     branch?: string;
+    clock?: Clock;
   },
 ): Promise<LaunchedLane> {
-  const { account = "primary", branch, ...rest } = options;
+  const { account = "primary", branch, clock, ...rest } = options;
   const { number, file } = issue;
   const plan: LanePlan = {
     ...rest,
@@ -199,7 +203,7 @@ export async function launch(
     note: `Synthetic lane change for #${String(number)}`,
   };
   await waitForReady(stage, issue);
-  const report = await stage.foreman([
+  const command = [
     "launch",
     FIXTURE_REPO,
     String(number),
@@ -208,7 +212,12 @@ export async function launch(
     "--route",
     account === "routed" ? ROUTED_ROUTE : "claude",
     ...laneFlags(stage, account, plan),
-  ]);
+  ];
+  const report = await outlastPressure(
+    `lane #${String(number)}`,
+    () => stage.foreman(command),
+    { clock },
+  );
   const [launched] = rows(report, "launched");
   if (!launched) throw new PublicFailure("foreman launch started no lane");
 
@@ -229,14 +238,17 @@ export async function resumeForConflict(
 ): Promise<{ report: Fields; branch: string }> {
   const branch = `${lane.plan.branch}-after-${String(supersedes.pull)}`;
   const plan = { ...lane.plan, branch, supersedes };
-  const report = await stage.foreman([
+  const command = [
     "resume",
     "--attempt-id",
     lane.attemptId,
     "--reason",
     "conflict",
     ...laneFlags(stage, lane.account, plan),
-  ]);
+  ];
+  const report = await outlastPressure(`lane #${String(lane.issue)}`, () =>
+    stage.foreman(command),
+  );
 
   return { report, branch };
 }
@@ -256,15 +268,16 @@ export async function laneRecord(
 
 const ENDED = ["exited", "merged", "retired"];
 
-/** Fails with the error that the scripted harness recorded, which only the diagnostics keep. */
-async function failEnded(stage: Stage, lane: LaunchedLane): Promise<never> {
-  const subject = `Lane #${String(lane.issue)} ended too early`;
-  recordDiagnostic(subject, await stage.marker(lane, "error"));
-  throw new PublicFailure(subject);
+/** Fails with the code that the scripted harness recorded. */
+async function failEnded(
+  stage: Pick<Stage, "marker">,
+  lane: LaunchedLane,
+): Promise<never> {
+  throw endedTooEarly(lane.issue, await stage.marker(lane, "error"));
 }
 
 export const waitForLane = (
-  stage: Stage,
+  stage: Pick<Stage, "foreman" | "marker">,
   lane: LaunchedLane,
   state: string,
 ): Promise<Fields> =>

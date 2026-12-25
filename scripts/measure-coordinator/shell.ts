@@ -1,88 +1,258 @@
-interface ShellSegment {
+export interface ShellSegment {
   words: string[];
   inputs: string[];
+  outputs: string[];
+  substitutions: Pipeline[];
+  group: Pipeline[];
 }
+
+export type Pipeline = ShellSegment[];
 
 interface HereDocument {
   delimiter: string;
   stripTabs: boolean;
 }
 
-function unquote(token: string): string {
-  return token.replace(/'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]/g, (part) => {
-    if (part.startsWith("'")) return part.slice(1, -1);
-    if (part.startsWith('"'))
-      return part
-        .slice(1, -1)
-        .replace(/\\([$`"\\\n])/g, (_: string, char: string) =>
-          char === "\n" ? "" : char,
-        );
-
-    return part === "\\\n" ? "" : part.slice(1);
-  });
+function emptySegment(): ShellSegment {
+  return { words: [], inputs: [], outputs: [], substitutions: [], group: [] };
 }
 
-function skipHereDocuments(
-  source: string,
-  start: number,
-  documents: HereDocument[],
-): number {
-  for (const { delimiter, stripTabs } of documents) {
-    let line: string;
+function hasContent(segment: ShellSegment): boolean {
+  return Object.values(segment).some((part: unknown[]) => part.length > 0);
+}
+
+function match(pattern: RegExp, source: string, at: number) {
+  pattern.lastIndex = at;
+
+  return pattern.exec(source)?.[0];
+}
+
+class Parser {
+  private at = 0;
+  private readonly source: string;
+
+  constructor(source: string) {
+    this.source = source;
+  }
+
+  parse(closer?: ")"): Pipeline[] {
+    const list = new CommandList();
+    while (this.at < this.source.length) {
+      const start = this.at;
+      const space = match(/(?:[^\S\n]|\\\n)+|#[^\n]*/y, this.source, start);
+      const redirect = match(
+        /\d*(?:<<<|<<-?|>>|<>|>&|<&|>\||[<>])|&>>?/y,
+        this.source,
+        start,
+      );
+      const operator = match(/&&|\|\||\|&|[;|&\n)]/y, this.source, start);
+      this.at += [space, redirect, operator].find(Boolean)?.length ?? 0;
+      if (space) continue;
+      if (redirect) list.redirect = redirect;
+      else if (operator === ")" && closer) return list.finish();
+      else if (operator) this.separate(list, operator);
+      else this.operand(list);
+    }
+
+    return list.finish();
+  }
+
+  private operand(list: CommandList): void {
+    if (this.source[this.at] === "(") this.group(list);
+    else list.addWord(this.word(list.segment));
+  }
+
+  private separate(list: CommandList, operator: string): void {
+    if (operator === "\n") this.skipHereDocuments(list.documents.splice(0));
+    if (operator === "\n" && list.awaitsStage()) return;
+    list.endSegment();
+    if (!/^\|&?$/.test(operator)) list.endPipeline();
+  }
+
+  private group(list: CommandList): void {
+    this.at++;
+    const nested = this.parse(")");
+    if (list.redirect) {
+      list.segment.substitutions.push(...nested);
+      list.redirect = undefined;
+    } else list.segment.group.push(...nested);
+  }
+
+  private word(segment: ShellSegment): string {
+    let word = "";
+    for (;;) {
+      const plain = match(/[^\s'"\\;&|<>()$`]+/y, this.source, this.at);
+      if (plain) {
+        word += plain;
+        this.at += plain.length;
+        continue;
+      }
+      const char = this.source[this.at];
+      if (char === "'") word += this.singleQuoted();
+      else if (char === '"') word += this.doubleQuoted(segment);
+      else if (char === "\\") word += this.escaped(/[\s\S]/);
+      else if (char === "$" || char === "`") word += this.expansion(segment);
+      else if (char === "(" && word) word += this.parentheses();
+      else return word;
+    }
+  }
+
+  private singleQuoted(): string {
+    const end = this.source.indexOf("'", this.at + 1);
+    const text = this.source.slice(this.at + 1, end < 0 ? undefined : end);
+    this.at += text.length + 2;
+
+    return text;
+  }
+
+  private doubleQuoted(segment: ShellSegment): string {
+    let text = "";
+    this.at++;
+    while (this.at < this.source.length) {
+      const char = this.source[this.at] ?? "";
+      if (char === '"') {
+        this.at++;
+        break;
+      }
+      if (char === "\\") text += this.escaped(/[$`"\\\n]/);
+      else if (char === "$" || char === "`") text += this.expansion(segment);
+      else {
+        text += char;
+        this.at++;
+      }
+    }
+
+    return text;
+  }
+
+  private escaped(special: RegExp): string {
+    const char = this.source[this.at + 1] ?? "";
+    this.at += 2;
+    if (char === "\n") return "";
+
+    return special.test(char) ? char : `\\${char}`;
+  }
+
+  private expansion(segment: ShellSegment): string {
+    const rest = match(/`|\$\(\(|\$\(|\$\{|\$/y, this.source, this.at);
+    if (rest === "`") return this.backquoted(segment);
+    if (rest === "$((") {
+      const start = this.at;
+      this.at++;
+      const text = this.parentheses();
+      if (text.endsWith("))")) return `$${text}`;
+      this.at = start;
+    }
+    if (rest === "$((" || rest === "$(") {
+      this.at += 2;
+      segment.substitutions.push(...this.parse(")"));
+
+      return "$()";
+    }
+    const text =
+      match(/\$\{(?:\\[\s\S]|[^\\}])*\}/y, this.source, this.at) ?? "$";
+    this.at += text.length;
+
+    return text;
+  }
+
+  private backquoted(segment: ShellSegment): string {
+    const text = match(/`(?:\\[\s\S]|[^\\`])*`?/y, this.source, this.at) ?? "`";
+    this.at += text.length;
+    const command = text.replace(/^`|`$/g, "").replace(/\\([$`\\])/g, "$1");
+    segment.substitutions.push(...parseShell(command));
+
+    return "$()";
+  }
+
+  private parentheses(): string {
+    const start = this.at;
+    let depth = 0;
     do {
-      const newline = source.indexOf("\n", start);
-      if (newline < 0) return source.length;
-      line = source.slice(start, newline);
-      if (stripTabs) line = line.replace(/^\t+/, "");
-      start = newline + 1;
-    } while (line !== delimiter);
+      const char = this.source[this.at++];
+      if (char === "(") depth++;
+      if (char === ")") depth--;
+    } while (depth > 0 && this.at < this.source.length);
+
+    return this.source.slice(start, this.at);
   }
 
-  return start;
-}
-
-function addOperand(
-  segment: ShellSegment,
-  redirect: string | undefined,
-  word: string,
-): void {
-  if (!redirect) segment.words.push(word);
-  if (redirect === "<") segment.inputs.push(word);
-}
-
-export function shellSegments(source: string): ShellSegment[] {
-  const lexer =
-    /#[^\n]*|\n|\d*(?:<<<|<<-?|>>|<>|>&|<&|[<>])|&&|\|\||[;|&]|[^\S\n]+|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\;&|<>])+/gy;
-  const segments: ShellSegment[] = [];
-  const documents: HereDocument[] = [];
-  let segment: ShellSegment = { words: [], inputs: [] };
-  let redirect: string | undefined;
-  for (let match = lexer.exec(source); match; match = lexer.exec(source)) {
-    const raw = match[0];
-    if (/^(?:&&|\|\||[;|&\n])$/.test(raw)) {
-      if (segment.words.length) segments.push(segment);
-      segment = { words: [], inputs: [] };
-      redirect = undefined;
-      if (raw === "\n")
-        lexer.lastIndex = skipHereDocuments(
-          source,
-          lexer.lastIndex,
-          documents.splice(0),
-        );
-      continue;
+  private skipHereDocuments(documents: HereDocument[]): void {
+    for (const { delimiter, stripTabs } of documents) {
+      let line: string;
+      do {
+        const newline = this.source.indexOf("\n", this.at);
+        const end = newline < 0 ? this.source.length : newline;
+        line = this.source.slice(this.at, end);
+        if (stripTabs) line = line.replace(/^\t+/, "");
+        this.at = Math.min(end + 1, this.source.length);
+      } while (line !== delimiter && this.at < this.source.length);
     }
-    if (/^(?:#|\s)/.test(raw)) continue;
-    if (/^\d*[<>]/.test(raw)) {
-      redirect = raw.replace(/^\d+/, "");
-      continue;
-    }
-    const word = unquote(raw);
-    if (redirect === "<<" || redirect === "<<-")
-      documents.push({ delimiter: word, stripTabs: redirect === "<<-" });
-    addOperand(segment, redirect, word);
-    redirect = undefined;
   }
-  if (segment.words.length) segments.push(segment);
+}
 
-  return segments;
+class CommandList {
+  segment = emptySegment();
+  redirect: string | undefined;
+  readonly documents: HereDocument[] = [];
+  private pipeline: Pipeline = [];
+  private readonly pipelines: Pipeline[] = [];
+
+  addWord(word: string): void {
+    const redirect = this.redirect;
+    this.redirect = undefined;
+    if (!redirect) {
+      this.segment.words.push(word);
+
+      return;
+    }
+    const operator = redirect.replace(/^\d+/, "");
+    const descriptor = redirect.slice(0, -operator.length);
+    if (operator === "<<" || operator === "<<-")
+      this.documents.push({ delimiter: word, stripTabs: operator === "<<-" });
+    else if (operator.endsWith("&") && /^(?:\d+-?|-)$/.test(word)) return;
+    else if (["<", "<<<"].includes(operator) && /^0?$/.test(descriptor))
+      this.segment.inputs.push(word);
+    else if (
+      [">", ">>", ">|", ">&", "&>", "&>>"].includes(operator) &&
+      /^1?$/.test(descriptor)
+    )
+      this.segment.outputs.push(word);
+  }
+
+  awaitsStage(): boolean {
+    return this.pipeline.length > 0 && !hasContent(this.segment);
+  }
+
+  endSegment(): void {
+    if (hasContent(this.segment)) this.pipeline.push(this.segment);
+    this.segment = emptySegment();
+    this.redirect = undefined;
+  }
+
+  endPipeline(): void {
+    if (this.pipeline.length) this.pipelines.push(this.pipeline);
+    this.pipeline = [];
+  }
+
+  finish(): Pipeline[] {
+    this.endSegment();
+    this.endPipeline();
+
+    return this.pipelines;
+  }
+}
+
+export function parseShell(source: string): Pipeline[] {
+  return new Parser(source).parse();
+}
+
+export function flattenSegments(pipelines: Pipeline[]): ShellSegment[] {
+  return pipelines
+    .flat()
+    .flatMap((segment) => [
+      ...flattenSegments(segment.substitutions),
+      ...flattenSegments(segment.group),
+      ...(segment.words.length ? [segment] : []),
+    ]);
 }

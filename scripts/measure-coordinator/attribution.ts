@@ -7,6 +7,12 @@ import {
   type Signals,
 } from "./commands.ts";
 import {
+  nextOutputs,
+  refinementResults,
+  type NextOutput,
+  type RefinementResult,
+} from "./projection.ts";
+import {
   isObject,
   objects,
   string,
@@ -28,18 +34,18 @@ const supervisionCommands = new Set([
   "TaskOutput",
 ]);
 
-export interface ToolActivity extends CommandSignals {
+interface ToolSignals extends CommandSignals {
+  nextOutputs: NextOutput[];
+}
+
+export interface ToolActivity extends ToolSignals {
   line: number;
 }
 
 export interface CallActivity extends Signals {
   call: ApiCall;
+  refined: number[];
   references: string[];
-}
-
-interface RefinementResult {
-  issues: number[];
-  complete: boolean;
 }
 
 export interface Arrival extends Signals {
@@ -87,14 +93,15 @@ function toolIssues(name: string, input: JsonObject): number[] {
   );
 }
 
-function measureTool(
-  block: JsonObject,
-  cwd: string | undefined,
-): CommandSignals {
+function measureTool(block: JsonObject, cwd: string | undefined): ToolSignals {
   const name = string(block.name) ?? "Tool";
   const input = isObject(block.input) ? block.input : {};
   const command = string(input.command);
-  if (name === "Bash" && command) return shellSignals(command, cwd);
+  if (name === "Bash" && command)
+    return {
+      ...shellSignals(command, cwd),
+      nextOutputs: nextOutputs(command),
+    };
   const reference =
     name === "Read"
       ? referencePath(string(input.file_path) ?? "", cwd)
@@ -103,6 +110,8 @@ function measureTool(
   return {
     commands: [namedTools.has(name) ? name : "Tool"],
     issues: toolIssues(name, input),
+    refined: [],
+    nextOutputs: [],
     references: reference ? [reference] : [],
   };
 }
@@ -125,6 +134,7 @@ export function callActivity(calls: ApiCall[]): {
       call,
       commands: unique(blocks.flatMap((block) => block.commands)),
       issues: issueNumbers(blocks.flatMap((block) => block.issues)),
+      refined: issueNumbers(blocks.flatMap((block) => block.refined)),
       references: blocks.flatMap((block) => block.references),
     };
   });
@@ -145,29 +155,9 @@ function refinementResult(
   block: JsonObject,
   tool: ToolActivity | undefined,
 ): RefinementResult[] {
-  if (
-    block.is_error === true ||
-    !tool?.commands.includes("foreman refine --next")
-  )
-    return [];
-  let result: unknown;
-  try {
-    result = JSON.parse(textContent(block.content));
-  } catch {
-    return [];
-  }
-  if (!isObject(result) || typeof result.complete !== "boolean") return [];
-  const candidates: unknown[] = Array.isArray(result.candidates)
-    ? result.candidates
-    : [];
-  const next = objects(result.next).map((entry) => entry.issue);
+  if (block.is_error === true || !tool) return [];
 
-  return [
-    {
-      complete: result.complete,
-      issues: issueNumbers([...candidates, ...next]),
-    },
-  ];
+  return refinementResults(textContent(block.content), tool.nextOutputs);
 }
 
 function notification(data: JsonObject): boolean {

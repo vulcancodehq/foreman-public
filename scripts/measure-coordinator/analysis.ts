@@ -27,22 +27,27 @@ function refinementPass(calls: CallActivity[], incoming: Arrival[]): Pass {
     commands.includes("foreman refine --next"),
   )?.call.line;
   if (start === undefined) return { complete: false, issues: [] };
-  const issues = new Set<number>();
-  for (const arrival of incoming) {
-    if (arrival.line <= start) continue;
-    for (const result of arrival.refinement) {
-      for (const issue of result.issues) issues.add(issue);
-      if (result.complete)
-        return {
-          start,
-          end: arrival.line,
-          complete: true,
-          issues: issueNumbers(issues),
-        };
-    }
-  }
+  const results = incoming
+    .filter(({ line }) => line > start)
+    .flatMap(({ line, refinement }) =>
+      refinement.map((result) => ({ ...result, line })),
+    );
+  const end = results.find(({ complete }) => complete)?.line;
 
-  return { start, complete: false, issues: issueNumbers(issues) };
+  const inPass = ({ line }: { line: number }) =>
+    line >= start && line <= (end ?? Infinity);
+
+  return {
+    start,
+    end,
+    complete: end !== undefined,
+    issues: issueNumbers([
+      ...results.filter(inPass).flatMap(({ issues }) => issues),
+      ...calls
+        .filter(({ call }) => inPass(call))
+        .flatMap(({ refined }) => refined),
+    ]),
+  };
 }
 
 function phaseAt(pass: Pass, line: number): Phase {

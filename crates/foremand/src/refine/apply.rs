@@ -31,6 +31,7 @@ use foreman_contract::body::{PerformanceObligation, heading_matches, headings};
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::lint::{Severity, lint_snapshot};
 use foreman_contract::planner::state::stale_base_reasons;
+use foreman_contract::sha256::sha256_hex;
 use foreman_contract::snapshot::{Issue, Snapshot};
 use foreman_protocol::{
     AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, RefineAction, RefineApplyParams,
@@ -54,6 +55,10 @@ pub async fn handle_refine_apply(
     let cfg = config.ok_or_else(no_config)?;
     let base = short_sha(snapshot.default_branch_sha.as_deref());
     let mut result = empty_refine_result(p.issue, base, p.dry_run);
+    if let Some(unverified) = unverified_draft(&p) {
+        result.reasons.push(unverified);
+        return Ok(result);
+    }
     if let Some(outside) = check_goal_scope(&snapshot, p.goal.as_ref(), p.issue)? {
         result.reasons.push(outside);
         return Ok(result);
@@ -98,6 +103,18 @@ pub async fn handle_refine_apply(
         validate_visual: p.validate_visual,
     };
     review.run(live_issue, live_rec, design_gaps, result).await
+}
+
+fn unverified_draft(p: &RefineApplyParams) -> Option<String> {
+    let Some(verified) = p.verified_sha256.as_deref() else {
+        return (!p.dry_run).then(|| {
+            "draft-unverified: live apply requires the verified draft's SHA-256".to_owned()
+        });
+    };
+    let received = sha256_hex(p.draft_body.as_bytes());
+    (verified != received).then(|| {
+        format!("draft-unverified: verified SHA-256 {verified} does not match draft {received}")
+    })
 }
 
 struct ApplyReview<'a> {

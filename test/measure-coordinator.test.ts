@@ -48,9 +48,9 @@ function tool(name: string, id: string, input: object) {
   return { type: "tool_use", name, id, input };
 }
 
-function next(id: string) {
-  return tool("Bash", id, { command: nextCommand });
-}
+const bash = (id: string, command: string) => tool("Bash", id, { command });
+
+const next = (id: string) => bash(id, nextCommand);
 
 function result(id: string, content: unknown) {
   return {
@@ -62,6 +62,8 @@ function result(id: string, content: unknown) {
 function jsonResult(id: string, content: object) {
   return result(id, JSON.stringify(content));
 }
+
+const bytes = (record: object) => Buffer.byteLength(JSON.stringify(record));
 
 function user(content: string) {
   return { type: "user", message: { content } };
@@ -98,28 +100,45 @@ async function reportOf(session: Buffer, host?: Buffer): Promise<unknown> {
   return report;
 }
 
-function completedPass() {
-  const done = jsonResult("finish", { complete: true, candidates: [] });
+const listed = '{"complete":false,"candidates":[11],"next":[{"issue":12}]}';
+const refineNext = "foreman refine x/y --next --json";
+const refineBoth = "foreman refine x/y 11; foreman refine x/y 12 | jq .action";
+const closes = `${refineNext} | jq .complete`;
+const projected = `${refineNext} | jq -c '[.next[].issue]'`;
+const openings: [command: string, output: string, finish?: string][] = [
+  [`${refineNext} | jq -r '.next[].issue'`, "11\n12", closes],
+  [`${refineNext} |\n  jq -r '.next[].issue'`, "11\n12"],
+  [`${refineNext} | jq -r '.next[].issue' >&1`, "11\n12"],
+  [`jq . <<< "$config" >/dev/null\n${refineNext}`, listed],
+  [`out=$(${refineNext}); jq -r ".next[].issue" <<< "$out"`, "11\n12"],
+  [`foreman plan x/y >/dev/null && ${projected}`, "[11,12]"],
+  [`${projected}; gh api x --jq '{issue:.number}'`, '[11,12]\n{"issue":99}'],
+  ['echo "$(foreman refine "$repo" --next --json | jq -c .)"', listed],
+  [nextCommand + " --issue 11 --issue 99", listed],
+  [`${refineNext} | jq '.next | length'`, "2"],
+  [`${refineNext} | jq '.next[]'`, '{\n "issue": 11\n}\n{\n "issue": 12\n}'],
+  ["foreman refine x/y --next | head -5", "#11: redraft — by #99\n#12: adopt"],
+  [`foreman plan x/y; ${refineNext} | tee n`, `{"batch":[99]}\n${listed}`],
+  [`if :; then (${refineNext}) | jq .; fi`, listed.replaceAll(",", ",\n")],
+  [`out=$(${refineNext} | jq -c .); echo "$out"`, listed],
+];
+
+function completedPass(opening: (typeof openings)[number]) {
+  const [command, output, finish = nextCommand] = opening;
+  const finished = finish === closes ? "true" : '{"complete":true}';
+  const done = result("finish", finished);
   const after = user("Post-pass reminder PRIVATE_POST_PASS");
-  const doneBytes = Buffer.byteLength(JSON.stringify(done));
-  const afterBytes = Buffer.byteLength(JSON.stringify(after));
+  const [doneBytes, afterBytes] = [bytes(done), bytes(after)];
   const session = jsonl(
     assistant({ context: 110, output: 2 }),
-    assistant({ context: 120, output: 3 }, [
-      tool("Bash", "start", {
-        command: nextCommand + " --issue 11 --issue 99",
-      }),
-    ]),
-    jsonResult("start", {
-      complete: false,
-      candidates: [11],
-      next: [{ issue: 12 }],
-    }),
+    assistant({ context: 120, output: 3 }, [bash("start", command)]),
+    result("start", output),
     assistant({ context: 130, output: 5 }, [
       tool("Agent", "verify", {
         description: "Verify #11",
         prompt: "Read drafts/12.md and brief-99.md PRIVATE_PROMPT",
       }),
+      bash("refine", output === "2" ? refineBoth : "ls"),
     ]),
     {
       type: "queue-operation",
@@ -127,7 +146,7 @@ function completedPass() {
       content:
         "<task-notification><summary>Draft #12 ready PRIVATE_NOTICE</summary></task-notification>",
     },
-    assistant({ context: 145, output: 4 }, [next("finish")]),
+    assistant({ context: 145, output: 4 }, [bash("finish", finish)]),
     done,
     after,
     assistant({ context: 149 + doneBytes + afterBytes, output: 7 }),
@@ -137,39 +156,40 @@ function completedPass() {
   return { session, doneBytes, afterBytes };
 }
 
+const cost = (issue: number, direct_tokens: number, shared_tokens: number) => ({
+  issue,
+  direct_tokens,
+  shared_tokens,
+  total_tokens: direct_tokens + shared_tokens,
+});
+
 test("reports the host and startup costs and splits shared refinement costs across pass issues", async () => {
-  const { session, doneBytes, afterBytes } = completedPass();
-  const report = await reportOf(session);
-  const shared = doneBytes + 14;
-  assert.partialDeepStrictEqual(report, {
-    baseline_tokens: 100,
-    baseline_shape_match: { model: true, cwd: true },
-    startup_tokens: 20,
-    refinement: {
-      pass_opened: true,
-      pass_complete: true,
-      total_tokens: shared + 15,
-      shared_tokens: shared,
-      unrelated_tokens: 1,
-      issues: [
-        {
-          issue: 11,
-          direct_tokens: 2,
-          shared_tokens: Math.ceil(shared / 2),
-          total_tokens: 2 + Math.ceil(shared / 2),
+  for (const opening of openings) {
+    const { session, doneBytes, afterBytes } = completedPass(opening);
+    const report = await reportOf(session);
+    const shared = doneBytes + 14;
+    const upper = Math.ceil(shared / 2);
+    assert.partialDeepStrictEqual(
+      report,
+      {
+        baseline_tokens: 100,
+        baseline_shape_match: { model: true, cwd: true },
+        startup_tokens: 20,
+        refinement: {
+          pass_opened: true,
+          pass_complete: true,
+          total_tokens: shared + 15,
+          shared_tokens: shared,
+          unrelated_tokens: 1,
+          issues: [cost(11, 2, upper), cost(12, 12, shared - upper)],
         },
-        {
-          issue: 12,
-          direct_tokens: 12,
-          shared_tokens: Math.floor(shared / 2),
-          total_tokens: 12 + Math.floor(shared / 2),
-        },
-      ],
-    },
-    api_calls: 5,
-    post_pass_tokens: afterBytes,
-    trailing_output_tokens: 7,
-  });
+        api_calls: 5,
+        post_pass_tokens: afterBytes,
+        trailing_output_tokens: 7,
+      },
+      opening[0],
+    );
+  }
 });
 
 test("deduplicates streaming calls and attributes signed arrivals by byte length", async () => {
@@ -190,7 +210,7 @@ test("deduplicates streaming calls and attributes signed arrivals by byte length
     const work = assistant({ context: 100 }, [], { uuid: "uuid" });
     const workUpdate = assistant(
       { context: 100, output },
-      [tool("Bash", "issue", { command })],
+      [bash("issue", command)],
       { uuid: "uuid" },
     );
     const session = jsonl(
@@ -240,12 +260,10 @@ test("reports coordinator reference reads by phase and ignores quoted and redire
         file_path:
           "/private/skills/foreman-coordinator/references/launch-and-refine.md",
       }),
-      tool("Bash", "extra", { command: shell }),
+      bash("extra", shell),
     ]),
     result("extra", "PRIVATE_REFERENCE_TEXT"),
-    assistant({ context: 120 }, [
-      tool("Bash", "start", { command: "2>/dev/null " + nextCommand }),
-    ]),
+    assistant({ context: 120 }, [bash("start", "2>/dev/null " + nextCommand)]),
     jsonResult("start", { candidates: [11], complete: false }),
     assistant({ context: 130 }, [
       tool("Read", "during", {
@@ -276,23 +294,20 @@ test("reports coordinator reference reads by phase and ignores quoted and redire
 });
 
 test("reports no open pass when refinement is absent or immediately complete", async () => {
-  for (const complete of [false, true]) {
-    const session = complete
-      ? jsonl(
-          assistant({ context: 110, output: 3 }, [next("next")]),
-          jsonResult("next", { complete: true, candidates: [], next: [] }),
-          assistant({ context: 120 }),
-        )
-      : jsonl(assistant({ context: 110 }), assistant({ context: 120 }));
-    const report = await reportOf(session);
-    assert.partialDeepStrictEqual(report, {
+  for (const [command, output, complete] of [
+    ["ls", listed, false],
+    [nextCommand, '{"complete":true,"candidates":[],"next":[]}', true],
+    [`echo '$(${refineNext})'`, listed, false],
+    [`echo "\\$(${refineNext})"`, listed, false],
+  ] as const) {
+    const session = jsonl(
+      assistant({ context: 110 }, [bash("next", command)]),
+      result("next", output),
+      assistant({ context: 120 }),
+    );
+    assert.partialDeepStrictEqual(await reportOf(session), {
       startup_tokens: complete ? 10 : 20,
-      refinement: {
-        pass_opened: false,
-        pass_complete: complete,
-        total_tokens: 0,
-        issues: [],
-      },
+      refinement: { pass_opened: false, pass_complete: complete, issues: [] },
       post_pass_tokens: complete ? 10 : 0,
     });
   }
@@ -303,22 +318,19 @@ test("both report formats omit private transcript data and retain command names"
   const supervision = jsonResult("supervise", {
     actions: [{ kind: "verify_merged_pr", detail: "PRIVATE_SUPERVISION" }],
   });
-  const shared = Buffer.byteLength(JSON.stringify(opening));
-  const unrelated = Buffer.byteLength(JSON.stringify(supervision));
+  const [shared, unrelated] = [bytes(opening), bytes(supervision)];
   const session = jsonl(
     assistant({ context: 110 }, [
-      tool("Bash", "read", {
-        command:
-          "foreman authority readiness PRIVATE_REPO --profile PRIVATE_PROFILE",
-      }),
+      bash(
+        "read",
+        "foreman authority readiness PRIVATE_REPO --profile PRIVATE_PROFILE",
+      ),
     ]),
     user("PRIVATE_TEXT"),
     { type: "attachment", attachment: { content: "PRIVATE_ATTACHMENT" } },
     assistant({ context: 150 }, [
       next("next"),
-      tool("Bash", "supervise", {
-        command: "foreman reconcile example/synthetic --json",
-      }),
+      bash("supervise", "foreman reconcile example/synthetic --json"),
     ]),
     opening,
     supervision,

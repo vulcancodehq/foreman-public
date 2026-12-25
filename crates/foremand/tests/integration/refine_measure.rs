@@ -203,6 +203,14 @@ Source: synthetic tracker #42
 Filed on 2026-01-02 at the founder's request
 ";
 
+async fn apply_verified(
+    core: &Arc<DaemonCore>,
+    mut request: RefineApplyParams,
+) -> foremand::error::ForemandResult<foreman_protocol::RefineResult> {
+    request.verified_sha256 = Some(sha256_hex(request.draft_body.as_bytes()));
+    handle_refine_apply(core, request).await
+}
+
 fn visual_apply_request(dry_run: bool, touch: &str, declared: &[&str]) -> RefineApplyParams {
     let scenarios: String = declared
         .iter()
@@ -239,6 +247,7 @@ lane:
 ```
 "
         ),
+        verified_sha256: None,
         validate_visual: true,
         expect_revision: None,
         dry_run,
@@ -265,7 +274,7 @@ async fn refine_visual_validation_accepts_non_ui_drafts_and_preserves_provenance
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
     seed_visual_apply_issue(&core, &writer).await;
     for dry_run in [true, false] {
-        let result = handle_refine_apply(
+        let result = apply_verified(
             &core,
             visual_apply_request(dry_run, "src/core/engine.rs", &[]),
         )
@@ -290,6 +299,89 @@ async fn refine_visual_validation_accepts_non_ui_drafts_and_preserves_provenance
                 .ok_or("missing issue")?;
             assert!(stored.body.contains(&choices.after));
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refine_apply_refuses_unverified_or_changed_drafts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let writes_before = writer.write_count();
+    let request = |dry_run| visual_apply_request(dry_run, "src/core/engine.rs", &[]);
+    let draft = request(false).draft_body;
+    let verified = sha256_hex(draft.as_bytes());
+    let edited = format!("{draft}\n");
+
+    for (name, dry_run, body, digest, expected) in [
+        (
+            "live, no digest",
+            false,
+            &draft,
+            None,
+            RefineAction::Refused,
+        ),
+        (
+            "live, edited draft",
+            false,
+            &edited,
+            Some(&verified),
+            RefineAction::Refused,
+        ),
+        (
+            "preview, edited draft",
+            true,
+            &edited,
+            Some(&verified),
+            RefineAction::Refused,
+        ),
+        (
+            "preview, no digest",
+            true,
+            &draft,
+            None,
+            RefineAction::Applied,
+        ),
+        (
+            "preview, verified",
+            true,
+            &draft,
+            Some(&verified),
+            RefineAction::Applied,
+        ),
+        (
+            "live, verified",
+            false,
+            &draft,
+            Some(&verified),
+            RefineAction::Applied,
+        ),
+    ] {
+        let result = handle_refine_apply(
+            &core,
+            RefineApplyParams {
+                draft_body: body.clone(),
+                verified_sha256: digest.cloned(),
+                ..request(dry_run)
+            },
+        )
+        .await?;
+        assert_eq!(result.action, expected, "{name}: {result:?}");
+        assert_eq!(
+            result
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("draft-unverified: ")),
+            expected == RefineAction::Refused,
+            "{name}: {result:?}"
+        );
+        let wrote = writer.write_count() > writes_before;
+        assert_eq!(
+            wrote,
+            expected == RefineAction::Applied && !dry_run,
+            "{name}"
+        );
     }
     Ok(())
 }
@@ -351,11 +443,11 @@ The operator can already receive reports.
         let writes_before = writer.write_count();
         let mut request = visual_apply_request(true, "src/core/engine.rs", &[]);
         request.draft_body.push_str(&footer);
-        let preview = handle_refine_apply(&core, request.clone()).await?;
+        let preview = apply_verified(&core, request.clone()).await?;
         assert_eq!(writer.write_count(), writes_before, "{name}");
 
         request.dry_run = false;
-        let applied = handle_refine_apply(&core, request).await?;
+        let applied = apply_verified(&core, request).await?;
         let stored = core
             .store
             .get_issue("acme/app", 60)
@@ -425,7 +517,7 @@ async fn refine_apply_requires_a_dated_decision_to_change_done_when()
         request.draft_body.push_str(&format!(
             "\n## Done when\n\n- [ ] The feature works.\n{addition}\n\n## Decisions\n\n{resolution}\n{decision}"
         ));
-        let result = handle_refine_apply(&core, request).await?;
+        let result = apply_verified(&core, request).await?;
         assert_eq!(result.action, expected, "{result:?}");
         if expected == RefineAction::Refused {
             assert!(
@@ -463,7 +555,7 @@ async fn spec_hash_marks_a_widened_ready_issue_refinable() {
         (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
     )
     .await;
-    let applied = handle_refine_apply(
+    let applied = apply_verified(
         &core,
         visual_apply_request(false, "src/core/engine.rs", &[]),
     )
@@ -554,7 +646,7 @@ async fn refine_visual_validation_accepts_acceptance_inputs_under_ui_globs()
     seed_visual_apply_issue(&core, &writer).await;
     for dry_run in [true, false] {
         let request = visual_apply_request(dry_run, "web/scenarios/new-screen.json#state", &[]);
-        let result = handle_refine_apply(&core, request).await?;
+        let result = apply_verified(&core, request).await?;
         assert_eq!(result.action, RefineAction::Applied, "{result:?}");
         if dry_run {
             assert_eq!(writer.write_count(), 0);
@@ -824,7 +916,7 @@ async fn refine_visual_validation_checks_pinned_ui_evidence_on_preview_and_apply
         writer.clear();
         let declared = [VISUAL_SCENARIO_PATH];
         for dry_run in [true, false] {
-            let result = handle_refine_apply(
+            let result = apply_verified(
                 &core,
                 visual_apply_request(
                     dry_run,
@@ -1070,7 +1162,7 @@ async fn refine_visual_validation_checks_design_ownership_and_each_required_reci
                 ),
             ],
         );
-        let result = handle_refine_apply(
+        let result = apply_verified(
             &core,
             visual_apply_request(true, touches, declared.as_slice()),
         )
@@ -1464,7 +1556,7 @@ async fn refine_visual_validation_gates_extending_foreign_approved_design() {
             request.validate_visual = !matches!(case.gate, DesignGate::NoVisualValidation);
             request.draft_body.push('\n');
             request.draft_body.push_str(case.draft_footer);
-            let result = handle_refine_apply(&core, request).await.unwrap();
+            let result = apply_verified(&core, request).await.unwrap();
             if let Some(detail) = case.refusal_detail {
                 assert_eq!(result.action, RefineAction::Refused, "{name}: {result:?}");
                 let [gap] = result.gaps.as_slice() else {
@@ -1797,12 +1889,13 @@ lane:
 ```
 "
     );
-    let res_missing = handle_refine_apply(
+    let res_missing = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 2,
             draft_body: bad_draft_missing_choice,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -1839,12 +1932,13 @@ lane:
 ```
 "
     );
-    let res_spoof = handle_refine_apply(
+    let res_spoof = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 2,
             draft_body: spoofed_amendment_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: false,
@@ -1888,12 +1982,13 @@ lane:
 None.
 "
     );
-    let rev_mismatch = handle_refine_apply(
+    let rev_mismatch = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 2,
             draft_body: valid_draft.clone(),
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: Some("0".repeat(64)),
             dry_run: false,
@@ -1916,7 +2011,7 @@ None.
             RefineAction::Refused,
         ),
     ] {
-        let dry_ok = handle_refine_apply(
+        let dry_ok = apply_verified(
             &core,
             RefineApplyParams {
                 repo: "acme/app".into(),
@@ -1924,6 +2019,7 @@ None.
                 draft_body: valid_draft
                     .replace(main_short, draft_base)
                     .replace("```", fence),
+                verified_sha256: None,
                 validate_visual: false,
                 expect_revision: Some(sha256_hex(issue2_body.as_bytes())),
                 dry_run: true,
@@ -1958,12 +2054,13 @@ None.
         (2, "\n## Unknown section\n", "design-needed-existing"),
         (6, "", "design-needed"),
     ] {
-        let reply = handle_refine_apply(
+        let reply = apply_verified(
             &core,
             RefineApplyParams {
                 repo: "acme/app".into(),
                 issue,
                 draft_body: valid_draft.replace("None.", "Design needed: widget panel") + suffix,
+                verified_sha256: None,
                 validate_visual: false,
                 expect_revision: None,
                 dry_run: true,
@@ -1978,12 +2075,13 @@ None.
         assert!(reply.gaps.iter().any(|gap| gap.rule == rule), "{reply:?}");
     }
 
-    let live_ok = handle_refine_apply(
+    let live_ok = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 2,
             draft_body: valid_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: Some(sha256_hex(issue2_body.as_bytes())),
             dry_run: false,
@@ -2150,12 +2248,13 @@ lane:
                 }));
             }
         }
-        let partial_res = handle_refine_apply(
+        let partial_res = apply_verified(
             &core,
             RefineApplyParams {
                 repo: "acme/app".into(),
                 issue: 5,
                 draft_body: partial_draft.clone(),
+                verified_sha256: None,
                 validate_visual: false,
                 expect_revision: None,
                 dry_run: false,
@@ -3539,12 +3638,13 @@ lane:
 ```
 "
     );
-    let r_no_ui = handle_refine_apply(
+    let r_no_ui = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: no_ui_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -3587,12 +3687,13 @@ lane:
 ```
 "
     );
-    let r_mixed = handle_refine_apply(
+    let r_mixed = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: mixed_acc_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -3632,12 +3733,13 @@ lane:
 ```
 "
     );
-    let r_missing_sc = handle_refine_apply(
+    let r_missing_sc = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: ui_missing_sc_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -3679,12 +3781,13 @@ lane:
 ```
 "
     );
-    let r_val_vis = handle_refine_apply(
+    let r_val_vis = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: ui_with_sc_draft,
+            verified_sha256: None,
             validate_visual: true,
             expect_revision: None,
             dry_run: false,
@@ -3729,6 +3832,7 @@ lane:
         repo: "acme/app".into(),
         issue: 60,
         draft_body: older_base_draft.replace(old_short, release_base),
+        verified_sha256: None,
         validate_visual: false,
         expect_revision: None,
         dry_run: true,
@@ -3765,7 +3869,7 @@ lane:
     };
     writer.clear();
     let changes_before = sqlite_changes(&core).await;
-    let release_preview = handle_refine_apply(&core, apply.clone()).await.unwrap();
+    let release_preview = apply_verified(&core, apply.clone()).await.unwrap();
     assert_eq!(
         release_preview.action,
         RefineAction::Applied,
@@ -3791,7 +3895,7 @@ lane:
             writer.fail_when(is_comparison_read);
         }
         for dry_run in [true, false] {
-            let result = handle_refine_apply(
+            let result = apply_verified(
                 &core,
                 RefineApplyParams {
                     draft_body: older_base_draft.clone(),
@@ -3843,12 +3947,13 @@ lane:
 ```
 "
     );
-    let r_live_bug = handle_refine_apply(
+    let r_live_bug = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: routine_non_bug_draft.clone(),
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: false,
@@ -3895,12 +4000,13 @@ lane:
 ```
 "
     );
-    let r_bad_narrow = handle_refine_apply(
+    let r_bad_narrow = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 60,
             draft_body: bad_narrow_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -3931,12 +4037,13 @@ lane:
     )
     .await;
     writer.fail_rest(WriteMethod::Delete, "/issues/61/labels/");
-    let r_step = handle_refine_apply(
+    let r_step = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 61,
             draft_body: routine_non_bug_draft,
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: false,
@@ -4195,12 +4302,13 @@ lane:
 ## Open questions
 Design needed: query panel
 ";
-    let result = handle_refine_apply(
+    let result = apply_verified(
         &core,
         RefineApplyParams {
             repo: "acme/app".into(),
             issue: 10,
             draft_body: draft.into(),
+            verified_sha256: None,
             validate_visual: false,
             expect_revision: None,
             dry_run: true,
@@ -4926,7 +5034,7 @@ async fn a_refused_body_write_leaves_the_newest_version_of_the_issue_stored() {
             node["updatedAt"] = json!(format_rfc3339_utc(read_at));
         });
         let request = visual_apply_request(false, "src/core/engine.rs", &[]);
-        let refused = handle_refine_apply(&core, request).await.unwrap();
+        let refused = apply_verified(&core, request).await.unwrap();
         assert_eq!(refused.action, RefineAction::Failed, "{case}: {refused:?}");
         let stored = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
         assert_eq!(stored.foreman_block_json.is_some(), keeps_write, "{case}");
@@ -4952,7 +5060,8 @@ async fn each_founder_command_is_announced_once_even_when_it_fails_part_way() {
         json!({"repo": "acme/app", "product": 66, "mode": mode})
     };
     let apply = |dry_run: bool| {
-        let request = visual_apply_request(dry_run, "src/core/engine.rs", &[]);
+        let mut request = visual_apply_request(dry_run, "src/core/engine.rs", &[]);
+        request.verified_sha256 = Some(sha256_hex(request.draft_body.as_bytes()));
         serde_json::to_value(request).unwrap()
     };
     let never: Fault = |_, _| false;

@@ -8,6 +8,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Arc;
 
+use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR};
 use foreman_test_support::create_fifo;
 use foremand::test_support::{InProcessForemand, MockIssue, MockPull, MockTrackerClient};
@@ -183,6 +184,10 @@ fn check_human_apply(sock: &Path, draft: &str) -> String {
     ] {
         let mut args = vec!["refine", "acme/app", "1", "--apply", "-"];
         args.extend(flags);
+        let digest = sha256_hex(body.as_bytes());
+        if !args.contains(&"--dry-run") {
+            args.extend(["--verified-sha256", &digest]);
+        }
         let (code, stdout, stderr) = run_cli(sock, &args, Some(body.as_bytes()));
         assert_eq!(code, EXIT_OK, "{stdout}\n{stderr}");
         assert!(stdout.lines().any(|line| line.starts_with("revision: ")));
@@ -430,6 +435,14 @@ lane:
             "--json",
         ],
         &["refine", "acme/app", "1", "--founder", "--json"],
+        &[
+            "refine",
+            "acme/app",
+            "1",
+            "--verified-sha256",
+            "0",
+            "--json",
+        ],
         &["refine", "acme/app", "1", "--brief-file", "", "--json"],
         &["refine", "acme/app", "1", "--brief-file", "   ", "--json"],
         &["refine", "acme/app", "1", "--brief-file", "-", "--json"],
@@ -647,10 +660,30 @@ lane:
     );
     assert_eq!(writer.write_count(), 0);
 
-    let valid_draft = check_human_apply(&server.socket_path, &valid_draft);
     let (code, stdout, stderr) = run_cli(
         &server.socket_path,
         &["refine", "acme/app", "1", "--apply", "-", "--json"],
+        Some(valid_draft.as_bytes()),
+    );
+    assert_eq!(code, EXIT_FINDINGS, "{stderr}");
+    let unverified: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(unverified["action"], "refused");
+    assert_eq!(writer.write_count(), 0);
+
+    let valid_draft = check_human_apply(&server.socket_path, &valid_draft);
+    let digest = sha256_hex(valid_draft.as_bytes());
+    let (code, stdout, stderr) = run_cli(
+        &server.socket_path,
+        &[
+            "refine",
+            "acme/app",
+            "1",
+            "--apply",
+            "-",
+            "--verified-sha256",
+            &digest,
+            "--json",
+        ],
         Some(valid_draft.as_bytes()),
     );
     assert_eq!(code, EXIT_OK, "live stdin apply failed: {stderr}");

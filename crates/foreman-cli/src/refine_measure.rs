@@ -83,6 +83,10 @@ pub(crate) struct RefineArgs {
     #[arg(long)]
     validate_visual: bool,
 
+    /// With `--apply`, SHA-256 of the draft that passed verification (required unless `--dry-run`).
+    #[arg(long, value_name = "SHA256")]
+    verified_sha256: Option<String>,
+
     /// Require the live issue body SHA-256 to match before writing.
     #[arg(long, value_name = "SHA256")]
     expect_revision: Option<String>,
@@ -721,6 +725,7 @@ fn validate_refine_flags(args: &RefineArgs) -> Result<(), CliError> {
         args.issue.is_none()
             && !(args.dry_run
                 || args.validate_visual
+                || args.verified_sha256.is_some()
                 || args.expect_revision.is_some()
                 || args.founder
                 || args.action.is_some())
@@ -728,7 +733,10 @@ fn validate_refine_flags(args: &RefineArgs) -> Result<(), CliError> {
         !has_wake_flags
             && (writing || !(args.dry_run || args.expect_revision.is_some()))
             && (args.mode.apply.is_some()
-                || !(args.validate_visual || args.founder || args.action.is_some()))
+                || !(args.validate_visual
+                    || args.verified_sha256.is_some()
+                    || args.founder
+                    || args.action.is_some()))
     };
     if valid_mode && args.limit != Some(0) {
         Ok(())
@@ -831,6 +839,7 @@ fn run_refine_apply(
         repo: args.repo,
         issue,
         draft_body,
+        verified_sha256: args.verified_sha256,
         validate_visual: args.validate_visual,
         expect_revision: args.expect_revision,
         dry_run: args.dry_run,

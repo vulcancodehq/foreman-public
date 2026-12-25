@@ -1,5 +1,5 @@
 import { posix as path } from "node:path";
-import { shellSegments } from "./shell.ts";
+import { flattenSegments, parseShell, type ShellSegment } from "./shell.ts";
 
 const foremanCommands = new Set(
   "activity alert authority bootstrap capacity capacity-clear ci-profile config context decide design disarm doctor events exec finding founder-approval founder-notice handover hold init issue-intake issue-write lanes launch lint measure notify park-armed ping plan pr-close pr-ready project-sync quota rearm reconcile recovery-prompt refine register relay-gh resume retire roles routes run-diagnostic skills state status stop upgrade verify".split(
@@ -79,6 +79,7 @@ export interface Signals {
 }
 
 export interface CommandSignals extends Signals {
+  refined: number[];
   references: string[];
 }
 
@@ -205,8 +206,14 @@ function shellSignal(
   return { command: "Bash", issues: [] };
 }
 
+const shellKeywords = new Set(
+  "! { do elif else if then time until while".split(" "),
+);
+
 function commandWords(words: string[]): string[] {
-  const first = words.findIndex((word) => word && !/^[A-Za-z_]\w*=/.test(word));
+  const first = words.findIndex(
+    (word) => word && !shellKeywords.has(word) && !/^[A-Za-z_]\w*=/.test(word),
+  );
   if (first < 0) return [];
   const executable = words[first];
   const rest = words.slice(first + 1);
@@ -308,19 +315,34 @@ function nextDirectory(
     : path.join(cwd, arg);
 }
 
+export function segmentCommand({ words }: Pick<ShellSegment, "words">): {
+  executable: string | undefined;
+  args: string[];
+  command: string | undefined;
+} {
+  const [raw, ...args] = commandWords(words);
+  if (!raw) return { executable: undefined, args, command: undefined };
+  const executable = path.basename(raw);
+
+  return { executable, args, command: shellSignal(executable, args).command };
+}
+
 export function shellSignals(
   command: string,
   cwd: string | undefined,
 ): CommandSignals {
   const commands = new Set<string>();
   const issues = new Set<number>();
+  const refined = new Set<number>();
   const references: string[] = [];
-  for (const segment of shellSegments(command)) {
+  for (const segment of flattenSegments(parseShell(command))) {
     const [raw, ...args] = commandWords(segment.words);
     if (!raw) continue;
     const executable = path.basename(raw);
     const signal = shellSignal(executable, args);
     commands.add(signal.command);
+    if (signal.command === "foreman refine")
+      for (const issue of signal.issues) refined.add(issue);
     for (const issue of [
       ...signal.issues,
       ...issueNumbers(
@@ -336,5 +358,10 @@ export function shellSignals(
     cwd = nextDirectory(executable, args[0], cwd);
   }
 
-  return { commands: [...commands], issues: issueNumbers(issues), references };
+  return {
+    commands: [...commands],
+    issues: issueNumbers(issues),
+    refined: issueNumbers(refined),
+    references,
+  };
 }

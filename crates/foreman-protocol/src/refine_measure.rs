@@ -247,6 +247,9 @@ pub struct RefineApplyParams {
     pub repo: String,
     pub issue: u64,
     pub draft_body: String,
+    /// SHA-256 of the draft bytes that passed verification. Live applies require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_sha256: Option<String>,
     #[serde(default)]
     pub validate_visual: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

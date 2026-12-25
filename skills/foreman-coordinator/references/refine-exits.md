@@ -4,6 +4,8 @@ If the draft file is missing, run apply with the expected path to report the unu
 
 If the verdict calls for structural re-drafting, end the candidate for this wake, keep it in `--tried`, remove it from `--in-progress`, and return to `--next`.
 
+If a corrected draft gets a `revise` verdict, end the candidate the same way.
+
 If a question stays open, including a parked founder call or a falsified Investigation, end the candidate as for structural re-drafting.
 
 If the correcting subagent errors, returns no change list, or leaves `draft_path` missing, end the candidate as for structural re-drafting.

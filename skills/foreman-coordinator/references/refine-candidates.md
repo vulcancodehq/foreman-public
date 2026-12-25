@@ -18,13 +18,13 @@ Use `--host codex`. `spawn_agent` takes `fork_turns: "none"`, `subagent_model` a
 Use `--host agy`. `invoke_subagent` takes `TypeName` `self` for drafts and corrections, `research` for verification. `Model` from `subagent_model`, omit it on retry if rejected.
 <!-- /host -->
 
-Until verdict use only receipt paths, `main`, and the drafter's reply. Fill each quoted prompt with the assignment path from the receipt.
+Decide from receipts and subagent replies: each dispute carries evidence and a proposed ruling. Fill quoted prompts with receipt paths.
 
 1. For a re-draft, take `draft_path` from your own refine output, never from the drafter's reply. `rm -f -- <draft_path>` first in plain shell. Start parallel drafters, one per named re-draft, with `Follow "<drafter_assignment_path>".` Do not send a follow-up to the drafter or start a second drafter for the candidate in the same wake.
 2. On return start the verifier with `Follow "<verifier_assignment_path>".`
-3. Preview intact draft on pass or small disputes with `--apply <draft_path> --dry-run`. Use `--validate-visual` iff JSON `validate_visual`. Check compact sections/line counts.
-4. Correct once if needed, parallel across drafts. Send `Follow "<correction_assignment_path>". Disputes, findings and rulings follow.` Include those points and preview directly with the same flags.
-5. After clean preview apply serially, same scope/validation. File [redesigns](refine-exits.md#redesign).
+3. Preview on pass or small disputes with `--apply <draft_path> --dry-run`. Use `--validate-visual` iff JSON `validate_visual`. Check compact sections/line counts.
+4. Correct once if needed, parallel across drafts. Send `Follow "<correction_assignment_path>". Disputes, findings and rulings follow.` Include those points. Then start a fresh verifier and preview again.
+5. After clean preview apply serially, same scope/validation, with `--verified-sha256 <digest>` from the last `pass`. File [redesigns](refine-exits.md#redesign).
 
 After a pass with live apply/refresh success, [launch](launch-and-refine.md#launch-once) again. End the wake after that launch pass; do not run a second refinement pass.
 

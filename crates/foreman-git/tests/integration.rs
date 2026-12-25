@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
@@ -11,9 +12,10 @@ use foreman_git::{
     BaseTreeManager, CloneStrategy, ConflictCandidate, ConflictOracle, DiffTreeOptions, GitError,
     LockfileKind, ManifestEnvSalt, MirrorManager, ProvisionOptions, ReaperConfigError,
     RefValidationError, RepoSlug, SlugValidationError, WorkspaceReaper, WorkspaceReaperConfig,
-    compute_dependency_manifest_hash, compute_dependency_manifest_hash_with_limit,
-    provision_workspace, validate_commit_sha, validate_git_ref, validate_remote_url,
-    validate_repo_path,
+    clone_git_snapshot, compute_dependency_manifest_hash,
+    compute_dependency_manifest_hash_with_limit, ensure_git_snapshot, git_snapshot_digest,
+    git_snapshot_path, provision_workspace, validate_commit_sha, validate_git_ref,
+    validate_remote_url, validate_repo_path,
 };
 use foreman_protocol::MergeableLocal;
 use foreman_test_support::{TestGitRepo, git};
@@ -1270,4 +1272,382 @@ fn dependency_manifest_hash_determinism_canonicalization_and_security() {
         ),
         "expected InvalidInput for FIFO lockfile, got {fifo_err:?}"
     );
+}
+
+#[tokio::test]
+async fn git_snapshot_follows_the_mirror_heals_damage_and_keeps_only_recent_bases() {
+    let fixture = TestGitRepo::empty();
+    let old = fixture.commit_file("file.txt", b"one\n", "one");
+    let sha = fixture.commit_file("file.txt", b"two\n", "two");
+    fixture.push_ref("main");
+    let root = TempDir::new().unwrap();
+    let mirrors = MirrorManager::new(root.path());
+    let bases = BaseTreeManager::new(root.path());
+    let slug = RepoSlug::parse("vulcancodehq/snapshot").unwrap();
+    let mirror = mirrors
+        .ensure_mirror(&slug, fixture.origin_url())
+        .await
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let base = bases.ensure_base_tree(&mirror, &slug, &sha).await.unwrap();
+    let repo_bases = base.parent().unwrap();
+    let entries = || -> Vec<String> {
+        fs::read_dir(repo_bases)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let record = repo_bases.join(format!("{sha}.git.digest"));
+    let orphan_record = repo_bases.join(format!("{old}.git.digest"));
+    let staging =
+        |id: u32| repo_bases.join(format!(".git-staging-{id:08x}-0000-4000-8000-000000000000"));
+    fs::create_dir(staging(1)).unwrap();
+    fs::write(staging(2), b"partial").unwrap();
+    for interrupted in [&record, &orphan_record] {
+        fs::write(interrupted, b"interrupted").unwrap();
+    }
+
+    let (first, second) = tokio::join!(
+        ensure_git_snapshot(&base, &mirror, &sha),
+        ensure_git_snapshot(&base, &mirror, &sha)
+    );
+    assert_eq!(first.unwrap(), second.unwrap());
+    let snapshot = git_snapshot_path(&base).unwrap();
+    let inode = || fs::symlink_metadata(&snapshot).unwrap().ino();
+    let mode =
+        |path: &std::path::Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    let mut names = entries();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            sha.clone(),
+            format!("{sha}.git"),
+            format!("{sha}.git.digest")
+        ]
+    );
+    assert!(!base.join(".git").exists());
+    assert_eq!(mode(&snapshot), 0o555);
+    for file in ["HEAD", "config", "index", "packed-refs"] {
+        assert_eq!(mode(&snapshot.join(file)), 0o444, "{file}");
+        let contents = fs::read(snapshot.join(file)).unwrap();
+        let text = String::from_utf8_lossy(&contents);
+        assert!(!text.contains(root.path().to_str().unwrap()), "{file}");
+    }
+    assert!(!snapshot.join("FETCH_HEAD").exists() && !snapshot.join("logs").exists());
+    assert_eq!(
+        git(
+            &snapshot,
+            &["for-each-ref", "--format=%(refname) %(objectname)"]
+        ),
+        format!("refs/remotes/origin/main {sha}")
+    );
+    let original = inode();
+    ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+    assert_eq!(inode(), original, "a current snapshot is reused");
+
+    let packs = || -> BTreeSet<PathBuf> {
+        fs::read_dir(snapshot.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let first_packs = packs();
+    fixture.checkout_new_branch("topic", None);
+    let branch = fixture.commit_on_branch("topic", "topic.txt", b"topic\n", "topic");
+    mirrors.fetch(&slug).await.unwrap();
+    ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+    assert_eq!(git(&snapshot, &["rev-parse", "origin/topic"]), branch);
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), sha);
+
+    assert!(packs().is_superset(&first_packs) && packs().len() == 2 * first_packs.len());
+
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), b"intact").unwrap();
+    let writable = |path: &std::path::Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let try_digest = || {
+        let dir = foreman_git::path_guard::open_pinned_dir(&snapshot).unwrap();
+        git_snapshot_digest(&dir, &snapshot)
+    };
+    let digest = || try_digest().unwrap();
+    let add_replacement = || {
+        let file = snapshot.join("packed-refs");
+        writable(&file);
+        let refs = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{refs}{old} refs/replace/{sha}\n")).unwrap();
+        assert_eq!(git(&snapshot, &["show", "HEAD:file.txt"]), "one");
+    };
+    let topic_base = repo_bases.join(&branch);
+    let topic_snapshot = git_snapshot_path(&topic_base).unwrap();
+    ensure_git_snapshot(&topic_base, &mirror, &branch)
+        .await
+        .unwrap();
+    writable(&topic_snapshot.join("objects/pack"));
+    for file in &first_packs {
+        let older = topic_snapshot
+            .join("objects/pack")
+            .join(file.file_name().unwrap());
+        fs::remove_file(older).unwrap();
+    }
+    git(
+        &topic_snapshot,
+        &["diff-index", "--cached", "--quiet", "HEAD"],
+    );
+    ensure_git_snapshot(&topic_base, &mirror, &branch)
+        .await
+        .unwrap();
+    assert_eq!(git(&topic_snapshot, &["rev-parse", "HEAD~2"]), old);
+    git(&topic_snapshot, &["fsck", "--strict"]);
+
+    for damage in [
+        "replacement",
+        "recorded replacement",
+        "unexpected pack entry",
+        "unpaired pack",
+        "missing record",
+        "wrong record",
+        "misplaced pair",
+        "head",
+        "index",
+        "config",
+        "packed-refs",
+        "renamed branch",
+        "loose ref",
+        "alternates",
+        "Alternates",
+        "commondir",
+        "nested link",
+        "snapshot link",
+        "not a directory",
+    ] {
+        writable(&snapshot);
+        let packs_before = packs();
+        match damage {
+            "replacement" => add_replacement(),
+            "recorded replacement" => {
+                add_replacement();
+                fs::write(&record, digest()).unwrap();
+            }
+            "unexpected pack entry" => {
+                writable(&snapshot.join("objects/pack"));
+                fs::write(snapshot.join("objects/pack/unexpected.txt"), b"stray").unwrap();
+                assert!(try_digest().is_err());
+            }
+            "unpaired pack" => {
+                writable(&snapshot.join("objects/pack"));
+                let packs = packs();
+                let index = packs.iter().find(|path| path.extension().unwrap() == "idx");
+                fs::remove_file(index.unwrap()).unwrap();
+                assert!(try_digest().is_err());
+            }
+            "missing record" => fs::remove_file(&record).unwrap(),
+            "misplaced pair" => {
+                writable(&topic_snapshot);
+                fs::rename(&snapshot, outside.join(damage)).unwrap();
+                fs::rename(&topic_snapshot, &snapshot).unwrap();
+                fs::rename(repo_bases.join(format!("{branch}.git.digest")), &record).unwrap();
+                assert_eq!(digest(), fs::read_to_string(&record).unwrap());
+                assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), branch);
+            }
+            "wrong record" => fs::write(&record, "0".repeat(64)).unwrap(),
+            "head" | "index" => {
+                let file = snapshot.join(if damage == "head" { "HEAD" } else { "index" });
+                writable(&file);
+                fs::write(&file, b"").unwrap();
+            }
+            "config" => {
+                let file = snapshot.join("config");
+                writable(&file);
+                let mut stale = fs::read(&file).unwrap();
+                stale.extend(b"[remote \"origin\"]\n\turl = https://stale.invalid/a.git\n");
+                fs::write(&file, stale).unwrap();
+            }
+            "packed-refs" => fs::remove_file(snapshot.join(damage)).unwrap(),
+            "renamed branch" => {
+                let file = snapshot.join("packed-refs");
+                writable(&file);
+                let refs = fs::read_to_string(&file).unwrap();
+                fs::write(&file, refs.replace("origin/main", "origin/gone")).unwrap();
+            }
+            "loose ref" => {
+                writable(&snapshot.join("refs"));
+                fs::write(snapshot.join("refs/stray"), "1".repeat(40)).unwrap();
+            }
+            "alternates" | "Alternates" => {
+                let info = snapshot.join("objects/info");
+                writable(&info);
+                let objects = mirror.join("objects");
+                fs::write(info.join(damage), objects.to_str().unwrap()).unwrap();
+            }
+            "commondir" => {
+                fs::write(snapshot.join(damage), mirror.to_str().unwrap()).unwrap();
+            }
+            "nested link" => symlink(&outside, snapshot.join("hooks")).unwrap(),
+            _ => {
+                fs::rename(&snapshot, outside.join(damage)).unwrap();
+                if damage == "snapshot link" {
+                    symlink(&outside, &snapshot).unwrap();
+                } else {
+                    fs::write(&snapshot, b"").unwrap();
+                }
+            }
+        }
+        let approved = ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+        assert_eq!(approved, digest(), "{damage}");
+        assert_eq!(fs::read_to_string(&record).unwrap(), approved, "{damage}");
+        assert_eq!(
+            git(&snapshot, &["show", "HEAD:file.txt"]),
+            "two",
+            "{damage}"
+        );
+        assert_eq!(git(&snapshot, &["rev-parse", "HEAD^"]), old, "{damage}");
+        if damage == "recorded replacement" {
+            assert_eq!(packs(), packs_before, "the packs were not reused");
+        }
+        assert!(!snapshot.join("objects/pack/unexpected.txt").exists());
+        assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), sha, "{damage}");
+        git(&snapshot, &["diff-index", "--cached", "--quiet", "HEAD"]);
+        git(&snapshot, &["fsck", "--strict"]);
+        assert_eq!(git(&snapshot, &["remote"]), "", "{damage}");
+        assert_eq!(git(&snapshot, &["rev-parse", "origin/topic"]), branch);
+        for control in ["objects/info/alternates", "commondir"] {
+            assert!(!snapshot.join(control).exists(), "{damage}");
+        }
+        assert!(
+            fs::symlink_metadata(&snapshot).unwrap().is_dir(),
+            "{damage}"
+        );
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"intact");
+    }
+
+    let missing = repo_bases.join("0".repeat(40));
+    assert!(
+        ensure_git_snapshot(&missing, &mirror, &"0".repeat(40))
+            .await
+            .is_err()
+    );
+    assert_eq!(entries().len(), 3, "{:?}", entries());
+    let misnamed = repo_bases.join(&old);
+    assert!(ensure_git_snapshot(&misnamed, &mirror, &sha).await.is_err());
+
+    fixture.checkout("main");
+    let mut shas = vec![old];
+    for index in 0..4 {
+        shas.push(fixture.commit_file("file.txt", format!("{index}").as_bytes(), "next"));
+    }
+    fixture.push_ref("main");
+    mirrors.fetch(&slug).await.unwrap();
+    for sha in &shas {
+        let base = repo_bases.join(sha);
+        ensure_git_snapshot(&base, &mirror, sha).await.unwrap();
+        let snapshot = git_snapshot_path(&base).unwrap();
+        assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), *sha);
+    }
+    let kept: Vec<_> = entries()
+        .into_iter()
+        .filter(|n| n.ends_with(".git"))
+        .collect();
+    assert_eq!(kept.len(), 4, "{kept:?}");
+    let records = entries()
+        .iter()
+        .filter(|n| n.ends_with(".git.digest"))
+        .count();
+    assert_eq!(records, 4);
+    assert!(!snapshot.exists() && !record.exists());
+
+    ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+    assert!(bases.remove_base_tree(&slug, &sha).await.unwrap());
+    assert!(!snapshot.exists() && !record.exists());
+    for name in entries() {
+        let dir = foreman_git::path_guard::open_pinned_dir(repo_bases).unwrap();
+        foreman_git::path_guard::remove_entry_in_dir_fd(dir, repo_bases, name.as_ref()).unwrap();
+    }
+}
+
+#[test]
+fn a_git_snapshot_is_not_cloned_to_another_device() {
+    let root = TempDir::new().unwrap();
+    let snapshot = root.path().join("snapshot");
+    fs::create_dir(&snapshot).unwrap();
+    let options = ProvisionOptions::new(root.path());
+    let clone_into = |workspace: &Path, name: &str| {
+        let workspace = foreman_git::path_guard::open_pinned_dir(workspace).unwrap();
+        let destination = root.path().join(name);
+        let result = clone_git_snapshot(&snapshot, &workspace, &destination, &options);
+        (result.is_ok(), destination.exists())
+    };
+    assert_eq!(clone_into(root.path(), "same"), (true, true));
+    assert_eq!(clone_into(Path::new("/dev"), "other"), (false, false));
+}
+
+#[tokio::test]
+async fn git_snapshot_cleanup_deletes_only_its_own_records_and_staging_entries() {
+    let fixture = TestGitRepo::empty();
+    let sha = fixture.commit_file("file.txt", b"one\n", "one");
+    fixture.push_ref("main");
+    let root = TempDir::new().unwrap();
+    let mirrors = MirrorManager::new(root.path());
+    let bases = BaseTreeManager::new(root.path());
+    let slug = RepoSlug::parse("vulcancodehq/records").unwrap();
+    let mirror = mirrors
+        .ensure_mirror(&slug, fixture.origin_url())
+        .await
+        .unwrap();
+    let base = bases.ensure_base_tree(&mirror, &slug, &sha).await.unwrap();
+    let repo_bases = base.parent().unwrap();
+    let snapshot = git_snapshot_path(&base).unwrap();
+    let record = |sha: &str| repo_bases.join(format!("{sha}.git.digest"));
+    let outside = root.path().join("outside");
+    let foreign = [
+        outside.clone(),
+        record("notes"),
+        record(&"a".repeat(40)),
+        repo_bases.join(".git-staging-notes"),
+    ];
+    for dir in &foreign {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("sentinel"), b"keep").unwrap();
+    }
+    fs::write(record("plain"), b"keep").unwrap();
+    let assert_foreign_kept = || {
+        for dir in &foreign {
+            let kept = fs::read(dir.join("sentinel")).unwrap();
+            assert_eq!(kept, b"keep", "{}", dir.display());
+        }
+        assert_eq!(fs::read(record("plain")).unwrap(), b"keep");
+    };
+    let (orphan_file, orphan_link) = (record(&"b".repeat(40)), record(&"c".repeat(40)));
+    fs::write(&orphan_file, b"orphan").unwrap();
+    symlink(&outside, &orphan_link).unwrap();
+
+    ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+    for orphan in [&orphan_file, &orphan_link] {
+        assert!(fs::symlink_metadata(orphan).is_err());
+    }
+    assert_foreign_kept();
+
+    let own_record = record(&sha);
+    fs::remove_file(&own_record).unwrap();
+    symlink(outside.join("sentinel"), &own_record).unwrap();
+    let digest = ensure_git_snapshot(&base, &mirror, &sha).await.unwrap();
+    assert!(fs::symlink_metadata(&own_record).unwrap().is_file());
+    assert_eq!(fs::read_to_string(&own_record).unwrap(), digest);
+    assert_foreign_kept();
+
+    fs::remove_file(&own_record).unwrap();
+    fs::create_dir(&own_record).unwrap();
+    fs::write(own_record.join("sentinel"), b"keep").unwrap();
+    let entries = || fs::read_dir(repo_bases).unwrap().count();
+    let before = entries();
+    assert!(ensure_git_snapshot(&base, &mirror, &sha).await.is_err());
+    assert_eq!(entries(), before);
+    assert!(snapshot.is_dir());
+    assert!(bases.remove_base_tree(&slug, &sha).await.unwrap());
+    assert!(!snapshot.exists());
+    assert_eq!(fs::read(own_record.join("sentinel")).unwrap(), b"keep");
+    assert_foreign_kept();
 }

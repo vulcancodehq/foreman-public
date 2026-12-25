@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use foreman_git::path_guard::{open_child_dir, open_partition, open_pinned_dir};
-use foreman_git::{GitError, validate_commit_sha};
+use foreman_git::{GitError, ensure_git_snapshot, validate_commit_sha};
 use foreman_protocol::LaneAccount;
 use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH};
 use nix::errno::Errno;
@@ -265,7 +265,11 @@ impl OsWorkspaceAccessPreparer {
         verify_account_root_isolated(account_root, user, uid)
     }
 
-    fn checkout_spec(&self, git: RestrictedGitCheckout<'_>) -> ForemandResult<CheckoutSpec> {
+    fn checkout_spec(
+        &self,
+        git: RestrictedGitCheckout<'_>,
+        snapshot_digest: Option<&str>,
+    ) -> ForemandResult<CheckoutSpec> {
         clean_abs_utf8(git.base_tree)?;
         clean_abs_utf8(git.mirror_path)?;
         if let Some(helper) = &self.provision_helper {
@@ -278,6 +282,7 @@ impl OsWorkspaceAccessPreparer {
             mirror_path: git.mirror_path.to_path_buf(),
             origin_url: git.origin_url.to_owned(),
             base_sha: git.base_sha.to_owned(),
+            snapshot_digest: snapshot_digest.map(str::to_owned),
             helper: self.provision_helper.clone(),
             deadline_ms: Some(u64::try_from(deadline_ms).map_err(io::Error::other)?),
         })
@@ -288,14 +293,16 @@ impl OsWorkspaceAccessPreparer {
         launch: &RestrictedLaunch,
         workspaces_root: &Path,
         privilege: &PrivilegeStrategy,
-        git: Option<RestrictedGitCheckout<'_>>,
+        git: Option<(RestrictedGitCheckout<'_>, Option<&str>)>,
     ) -> ForemandResult<(PathBuf, LaunchSpec)> {
         let (account_root, workspace) =
             restricted_workspace_path(&launch.workspace, workspaces_root)?;
         let (files, lane_home) = self.lane_files_spec(&launch.files, &account_root, privilege)?;
         let spec = LaunchSpec {
             workspace,
-            checkout: git.map(|git| self.checkout_spec(git)).transpose()?,
+            checkout: git
+                .map(|(git, digest)| self.checkout_spec(git, digest))
+                .transpose()?,
             files,
             lane_home,
         };
@@ -544,10 +551,12 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
         let PrivilegeStrategy::SudoOnce { target_user, .. } = privilege else {
             return Err(ws_err("lane account is not restricted"));
         };
+        let snapshot_digest = git.and_then(refresh_git_snapshot);
+        let checkout = git.map(|git| (git, snapshot_digest.as_deref()));
         let mut lanes = Vec::with_capacity(launches.len());
         let mut account_root = None;
         for launch in launches {
-            let (account, lane) = self.launch_spec(launch, root, privilege, git)?;
+            let (account, lane) = self.launch_spec(launch, root, privilege, checkout)?;
             if *account_root.get_or_insert_with(|| account.clone()) != account {
                 return Err(ws_err("one batch cannot prepare lanes of two accounts"));
             }
@@ -656,6 +665,22 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
             }
         }
     }
+}
+
+/// Prepares the Git directory that the lanes copy, and returns its digest once it matches the
+/// mirror. Without a digest each lane fetches from the mirror.
+fn refresh_git_snapshot(git: RestrictedGitCheckout<'_>) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let refresh = ensure_git_snapshot(git.base_tree, git.mirror_path, git.base_sha);
+    runtime
+        .block_on(refresh)
+        .inspect_err(|error| {
+            tracing::warn!(%error, base_sha = git.base_sha, "lanes will fetch from the mirror");
+        })
+        .ok()
 }
 
 fn workspace_op_summary(step: &str) -> String {

@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use foreman_git::path_guard::{make_dir_fd_writable, open_child_dir, remove_entry_in_dir_fd};
-use foreman_git::{ProvisionOptions, provision_workspace, redact_url_credentials};
+use foreman_git::path_guard::{
+    make_dir_fd_writable, open_child_dir, open_pinned_dir, remove_entry_in_dir_fd,
+};
+use foreman_git::{
+    ProvisionOptions, clone_git_snapshot, git_snapshot_digest, git_snapshot_path,
+    provision_workspace, redact_url_credentials,
+};
 use foreman_runtime::{OutputStream, OutputTailBuffer};
-use nix::fcntl::AtFlags;
+use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{self, Mode};
 use nix::time::{ClockId, clock_gettime};
 use nix::unistd::{self, UnlinkatFlags};
@@ -58,17 +63,23 @@ fn quoted_config_value(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', r"\\").replace('"', "\\\""))
 }
 
-fn add_origin_remote(git_directory: &Path, url: &str) -> ForemandResult<()> {
+fn validate_origin_url(url: &str) -> ForemandResult<()> {
+    if url.chars().any(char::is_control) {
+        return Err(ws_err("unsafe origin URL"));
+    }
+    Ok(())
+}
+
+fn add_origin_remote(git: &OwnedFd, git_directory: &Path, url: &str) -> ForemandResult<()> {
     let section = format!(
         "[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
         quoted_config_value(url)
     );
     let path = git_directory.join("config");
-    OpenOptions::new()
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-        .and_then(|mut config| config.write_all(section.as_bytes()))
+    let flags = OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    openat(git, c"config", flags, Mode::empty())
+        .map_err(io::Error::from)
+        .and_then(|config| fs::File::from(config).write_all(section.as_bytes()))
         .map_err(|error| io_path(&path, error))
 }
 
@@ -123,9 +134,7 @@ pub(crate) fn init_git_checkout_with(
     mut git_command: impl FnMut(&str, &[&str]) -> Command,
 ) -> ForemandResult<()> {
     validate_mirror_path(mirror_path)?;
-    if origin_url.chars().any(char::is_control) {
-        return Err(ws_err("unsafe origin URL"));
-    }
+    validate_origin_url(origin_url)?;
     let canonical = mirror_path
         .canonicalize()
         .map_err(|error| io_path(mirror_path, error))?;
@@ -151,7 +160,7 @@ pub(crate) fn init_git_checkout_with(
         mirror,
     ];
     run_git("git init", &["init", "--quiet"], no_global_config, false)?;
-    add_origin_remote(git_directory, origin_url)?;
+    add_origin_remote(&open_pinned_dir(git_directory)?, git_directory, origin_url)?;
     // Local upload-pack inherits GIT_CONFIG_GLOBAL when Git clears command-line configuration.
     let mut heads = fetch.to_vec();
     heads.push("+refs/heads/*:refs/remotes/origin/*");
@@ -192,6 +201,8 @@ pub struct RestrictedGitCheckout<'a> {
 
 pub(super) struct CheckoutRequest<'a> {
     pub(super) git: RestrictedGitCheckout<'a>,
+    /// Digest of the base tree's Git snapshot that the founder checked for this launch.
+    pub(super) snapshot_digest: Option<&'a str>,
     pub(super) helper: Option<&'a Path>,
     pub(super) deadline_ms: Option<u128>,
 }
@@ -212,6 +223,7 @@ pub(super) fn provision_checkout(
     (parent, name, ws): (&OwnedFd, &OsStr, &Path),
     CheckoutRequest {
         git,
+        snapshot_digest,
         helper,
         deadline_ms,
     }: CheckoutRequest<'_>,
@@ -228,7 +240,8 @@ pub(super) fn provision_checkout(
             git.base_tree,
             helper,
         )?;
-        init_lane_git(&fd, (&stage_path, name, ws), git)?;
+        let snapshot = snapshot_digest.map(|digest| (account, digest));
+        init_lane_git(snapshot, &fd, (&stage_path, name, ws), git)?;
         if let Some(deadline) = deadline_ms
             && monotonic_ms()? >= deadline
         {
@@ -314,15 +327,14 @@ fn clone_checkout(
 }
 
 fn init_lane_git(
+    snapshot: Option<(&Path, &str)>,
     workspace: &OwnedFd,
     (stage_path, name, ws): (&Path, &OsStr, &Path),
     git: RestrictedGitCheckout<'_>,
 ) -> ForemandResult<()> {
-    stat::mkdirat(workspace, c".git", Mode::S_IRWXU)
-        .map_err(|e| io_path(&ws.join(".git"), e.into()))?;
     let git_directory = stage_path.join(name).join(".git");
     let bin = resolve_git_bin_path()?;
-    init_git_checkout_with(git, &git_directory, stage_path, |step, args| {
+    let git_command = |step: &str, args: &[&str]| {
         report_provision_step(step);
         let mut command = lane_command(bin);
         command
@@ -344,7 +356,54 @@ fn init_lane_git(
             ])
             .args(args);
         command
-    })
+    };
+    if let Some(snapshot) = snapshot {
+        if adopt_git_snapshot(snapshot, (workspace, &git_directory), git).is_ok() {
+            return Ok(());
+        }
+        remove_entry_in_dir_fd(workspace, ws, OsStr::new(".git"))?;
+    }
+    stat::mkdirat(workspace, c".git", Mode::S_IRWXU)
+        .map_err(|e| io_path(&ws.join(".git"), e.into()))?;
+    init_git_checkout_with(git, &git_directory, stage_path, git_command)
+}
+
+/// Copies the founder's prepared Git directory, which needs no fetch from the mirror.
+fn adopt_git_snapshot(
+    (account, digest): (&Path, &str),
+    (workspace, git_directory): (&OwnedFd, &Path),
+    git: RestrictedGitCheckout<'_>,
+) -> ForemandResult<()> {
+    validate_origin_url(git.origin_url)?;
+    clone_git_snapshot(
+        &git_snapshot_path(git.base_tree)?,
+        workspace,
+        git_directory,
+        &ProvisionOptions::new(account),
+    )?;
+    let pinned = pin_private_git(workspace, git_directory)?;
+    if git_snapshot_digest(&pinned, git_directory)? != digest {
+        return Err(ws_err(
+            "the Git snapshot is not the one the founder checked",
+        ));
+    }
+    add_origin_remote(&pinned, git_directory, git.origin_url)?;
+    let identity = |fd: &OwnedFd| {
+        stat::fstat(fd)
+            .map(|st| (st.st_dev, st.st_ino))
+            .map_err(|e| errno_err("fstat", git_directory, e))
+    };
+    if identity(&pinned)? != identity(&pin_private_git(workspace, git_directory)?)? {
+        return Err(ws_err("the Git directory changed during provisioning"));
+    }
+    Ok(())
+}
+
+fn pin_private_git(workspace: &OwnedFd, git_directory: &Path) -> ForemandResult<OwnedFd> {
+    let git = open_child_dir(workspace, OsStr::new(".git"))
+        .map_err(|e| io_path(git_directory, e.into()))?;
+    stat::fchmod(&git, Mode::S_IRWXU).map_err(|e| errno_err("fchmod", git_directory, e))?;
+    Ok(git)
 }
 
 fn report_provision_step(step: &str) {
@@ -569,6 +628,33 @@ exec "$FOREMAN_CHECKOUT_GIT" upload-pack "$@"
                 assert!(result.is_err(), "{case}: upload-pack failure was ignored");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_git_directory_is_refused_without_touching_its_target() -> ForemandResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let (workspace, target) = (root.join("ws"), root.join("target"));
+        for dir in [&workspace, &target] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(target.join("config"), b"[core]\n")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o751))?;
+        let git_directory = workspace.join(".git");
+        symlink(&target, &git_directory)?;
+        let pinned = open_pinned_dir(&workspace)?;
+        assert!(pin_private_git(&pinned, &git_directory).is_err());
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o751);
+        assert_eq!(fs::read(target.join("config"))?, b"[core]\n");
+
+        fs::remove_file(&git_directory)?;
+        fs::rename(&target, &git_directory)?;
+        pin_private_git(&pinned, &git_directory)?;
+        let mode = fs::metadata(&git_directory)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         Ok(())
     }
 

@@ -302,6 +302,7 @@ fn checkout_args<'a>(args: &'a [&str]) -> ForemandResult<Option<CheckoutRequest<
             origin_url,
             base_sha,
         },
+        snapshot_digest: None,
         helper,
         deadline_ms,
     }))

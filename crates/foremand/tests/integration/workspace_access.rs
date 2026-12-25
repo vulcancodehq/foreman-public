@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use foreman_protocol::LaneAccount;
 use foreman_runtime::seatbelt::LANE_TOOLCHAIN_CACHES;
 use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH, SudoSignalAuthority};
+#[cfg(target_os = "macos")]
+use foreman_test_support::TestGitRepo;
 use foreman_test_support::{create_fifo, git};
 use foremand::workspace_access::{
     LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError, LauncherRequest,
@@ -2768,4 +2770,374 @@ async fn detached_helpers_cannot_reap_live_staging_containers() {
     manager.shutdown().await.unwrap();
     start(FakeRunner::lane()).shutdown().await.unwrap();
     assert!(!dest.exists());
+}
+
+#[cfg(target_os = "macos")]
+type BeforeLane = Box<dyn FnOnce(&mut Call) + Send>;
+
+#[cfg(target_os = "macos")]
+struct SnapshotFixture {
+    lane: RestrictedAccount,
+    repo: TestGitRepo,
+    git_root: PathBuf,
+    mirror: PathBuf,
+    base: PathBuf,
+    sha: String,
+    before_lane: Arc<Mutex<Option<BeforeLane>>>,
+    lane_stderr: Arc<Mutex<String>>,
+}
+
+#[cfg(target_os = "macos")]
+impl SnapshotFixture {
+    const ORIGIN: &str = "https://example.invalid/acme/app.git";
+
+    async fn new() -> Arc<Self> {
+        let lane_stderr = Arc::new(Mutex::new(String::new()));
+        let before_lane = Arc::new(Mutex::new(None::<BeforeLane>));
+        let (seen, hook) = (Arc::clone(&lane_stderr), Arc::clone(&before_lane));
+        let lane = RestrictedAccount::new(move |call| {
+            let mut call = call.clone();
+            if let Some(hook) = hook.lock().unwrap().take() {
+                hook(&mut call);
+            }
+            let out = run_lane(&call)?;
+            *seen.lock().unwrap() = out.stderr.clone();
+            Ok(out)
+        });
+        let repo = TestGitRepo::empty();
+        repo.write_exec_file("bin/run", b"#!/bin/sh\n");
+        repo.add_symlink("link", "tracked");
+        let sha = repo.commit_file("tracked", b"fixture", "fixture");
+        repo.push_ref("main");
+        let git_root = lane.root.join("git");
+        let mirror = foreman_git::MirrorManager::new(&git_root)
+            .ensure_mirror(&Self::slug(), repo.origin_url())
+            .await
+            .unwrap();
+        let base = foreman_git::BaseTreeManager::new(&git_root)
+            .ensure_base_tree(&mirror, &Self::slug(), &sha)
+            .await
+            .unwrap();
+        Arc::new(Self {
+            lane,
+            repo,
+            git_root,
+            mirror,
+            base,
+            sha,
+            before_lane,
+            lane_stderr,
+        })
+    }
+
+    fn slug() -> foreman_git::RepoSlug {
+        foreman_git::RepoSlug::parse("acme/app").unwrap()
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        foreman_git::git_snapshot_path(&self.base).unwrap()
+    }
+
+    fn before_lane(&self, hook: impl FnOnce(&mut Call) + Send + 'static) {
+        *self.before_lane.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn launch(&self, base_tree: &Path, names: &[&str]) -> Vec<PathBuf> {
+        let workspaces: Vec<_> = names.iter().map(|name| self.lane.workspace(name)).collect();
+        let launches: Vec<_> = workspaces
+            .iter()
+            .map(|ws| restricted_launch(ws, LaneFilesRequest::default()))
+            .collect();
+        let git = RestrictedGitCheckout {
+            base_tree,
+            mirror_path: &self.mirror,
+            origin_url: Self::ORIGIN,
+            base_sha: &self.sha,
+        };
+        let results = self
+            .lane
+            .access
+            .prepare_restricted_launches(&self.lane.root, &sudo_lane(), Some(git), &launches)
+            .unwrap();
+        for result in results {
+            result.unwrap();
+        }
+        workspaces
+    }
+
+    async fn launch_as_founder(
+        self: &Arc<Self>,
+        base_tree: &Path,
+        names: &'static [&'static str],
+    ) -> Vec<PathBuf> {
+        let (fixture, base_tree) = (Arc::clone(self), base_tree.to_path_buf());
+        tokio::task::spawn_blocking(move || fixture.launch(&base_tree, names))
+            .await
+            .unwrap()
+    }
+
+    fn launch_with_skipped_refresh(self: &Arc<Self>, name: &'static str) -> PathBuf {
+        let fixture = Arc::clone(self);
+        std::thread::spawn(move || fixture.launch(&fixture.base, &[name]).remove(0))
+            .join()
+            .unwrap()
+    }
+
+    fn lane_fetched(&self) -> bool {
+        self.lane_stderr.lock().unwrap().contains("git fetch")
+    }
+
+    fn assert_checkout(&self, ws: &Path) {
+        let head = fs::read_to_string(ws.join(".git/HEAD")).unwrap();
+        assert_eq!(head.trim(), self.sha);
+        assert_eq!(git(ws, &["status", "--porcelain"]), "");
+        assert_eq!(git(ws, &["diff", "HEAD"]), "");
+        assert_eq!(
+            git(ws, &["remote", "get-url", "--all", "origin"]),
+            Self::ORIGIN
+        );
+        assert_eq!(
+            git(ws, &["config", "--get-all", "remote.origin.fetch"]),
+            "+refs/heads/*:refs/remotes/origin/*"
+        );
+        assert_eq!(git(ws, &["rev-parse", "origin/main"]), self.sha);
+        assert_eq!(mode(&ws.join(".git")), 0o700);
+        for control in [
+            "commondir",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+        ] {
+            assert!(!ws.join(".git").join(control).exists(), "{control}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SnapshotFixture {
+    fn drop(&mut self) {
+        let bases = self.git_root.join("bases");
+        if let Ok(dir) = foreman_git::path_guard::open_pinned_dir(&bases) {
+            let _ = foreman_git::path_guard::make_dir_fd_writable(dir, &bases);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn confirmed_git_snapshot_gives_lanes_isolated_checkouts_without_a_fetch() {
+    let fixture = SnapshotFixture::new().await;
+    let no_repository = fixture.lane.root.join("empty");
+    fs::create_dir(&no_repository).unwrap();
+    let mut checkouts = Vec::new();
+    for names in [&["single"][..], &["one", "two", "three", "four"]] {
+        let unusable_mirror = json!(no_repository);
+        fixture.before_lane(move |call| {
+            edit_request(call, |request| match request.as_array_mut() {
+                Some(lanes) => {
+                    for entry in lanes {
+                        entry["lane"]["checkout"]["mirror_path"] = unusable_mirror.clone();
+                    }
+                }
+                None => request["checkout"]["mirror_path"] = unusable_mirror,
+            });
+        });
+        checkouts.extend(fixture.launch_as_founder(&fixture.base, names).await);
+        assert!(!fixture.lane_fetched());
+    }
+    let calls = fixture.lane.runner.calls();
+    let ops: Vec<_> = calls
+        .iter()
+        .map(|call| call.lane_args()[0].as_str())
+        .collect();
+    assert_eq!(ops, ["prepare-launch", "prepare-batch"]);
+    for ws in &checkouts {
+        fixture.assert_checkout(ws);
+        let config = fs::read_to_string(ws.join(".git/config")).unwrap();
+        assert!(!config.contains(fixture.lane.root.to_str().unwrap()));
+    }
+
+    let snapshot = fixture.snapshot();
+    let [changed, siblings @ ..] = checkouts.as_slice() else {
+        panic!("no checkouts");
+    };
+    fs::write(changed.join("tracked"), b"lane edit").unwrap();
+    git(changed, &["commit", "-am", "lane commit"]);
+    git(changed, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(changed, &["pack-refs", "--all"]);
+    let commit = git(changed, &["rev-parse", "HEAD"]);
+    assert_ne!(commit, fixture.sha);
+    for ws in siblings {
+        fixture.assert_checkout(ws);
+    }
+    for repository in siblings.iter().chain([&snapshot, &fixture.mirror]) {
+        let found = std::process::Command::new("git")
+            .current_dir(repository)
+            .args(["cat-file", "-e", &commit])
+            .output()
+            .unwrap();
+        assert!(!found.status.success(), "{}", repository.display());
+    }
+    let head = fs::read_to_string(snapshot.join("HEAD")).unwrap();
+    assert_eq!(head.trim(), fixture.sha);
+    assert_eq!(mode(&snapshot.join("config")), 0o444);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_snapshot_damaged_after_the_founder_check_falls_back_to_a_fetch() {
+    let fixture = SnapshotFixture::new().await;
+    let other = fixture.repo.commit_file("tracked", b"other", "other");
+    for (index, damage) in [
+        "none",
+        "missing",
+        "snapshot-link",
+        "nested-link",
+        "alternates",
+        "Alternates",
+        "http-alternates",
+        "HTTP-alternates",
+        "commondir",
+        "Commondir",
+        "loose-ref",
+        "renamed-branch",
+        "truncated-pack",
+        "unexpected-pack-entry",
+        "hooks",
+        "truncated-head",
+        "another-commit",
+        "missing-objects",
+        "corrupt-index",
+        "corrupt-config",
+        "stale-origin",
+        "missing-packed-refs",
+        "truncated-packed-refs",
+        "foreign-packed-ref",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (snapshot, mirror) = (fixture.snapshot(), fixture.mirror.clone());
+        let (sha, other) = (fixture.sha.clone(), other.clone());
+        let outside = fixture.lane.root.join(format!("outside-{index}"));
+        fixture.before_lane(move |_| {
+            let dir = foreman_git::path_guard::open_pinned_dir(&snapshot).unwrap();
+            foreman_git::path_guard::make_dir_fd_writable(dir, &snapshot).unwrap();
+            let append = |file: &str, extra: &str| {
+                let path = snapshot.join(file);
+                let contents = fs::read_to_string(&path).unwrap();
+                fs::write(path, contents + extra).unwrap();
+            };
+            let info = snapshot.join("objects/info");
+            let objects = mirror.join("objects");
+            match damage {
+                "none" => {}
+                "missing" => fs::rename(&snapshot, outside).unwrap(),
+                "snapshot-link" => {
+                    fs::rename(&snapshot, &outside).unwrap();
+                    symlink(&outside, &snapshot).unwrap();
+                }
+                "nested-link" => {
+                    fs::rename(snapshot.join("objects"), &outside).unwrap();
+                    symlink(&outside, snapshot.join("objects")).unwrap();
+                }
+                "alternates" | "Alternates" | "http-alternates" | "HTTP-alternates" => {
+                    fs::write(info.join(damage), objects.to_str().unwrap()).unwrap();
+                }
+                "commondir" | "Commondir" => {
+                    fs::write(snapshot.join(damage), mirror.to_str().unwrap()).unwrap();
+                }
+                "loose-ref" => {
+                    let origin = snapshot.join("refs/remotes/origin");
+                    fs::create_dir_all(&origin).unwrap();
+                    fs::write(origin.join("main"), "1".repeat(40) + "\n").unwrap();
+                }
+                "renamed-branch" => {
+                    let path = snapshot.join("packed-refs");
+                    let refs = fs::read_to_string(&path).unwrap();
+                    fs::write(path, refs.replace("origin/main", "origin/gone")).unwrap();
+                }
+                "unexpected-pack-entry" => {
+                    fs::write(snapshot.join("objects/pack/unexpected.txt"), b"stray").unwrap();
+                }
+                "truncated-pack" => {
+                    let pack = fs::read_dir(snapshot.join("objects/pack"))
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                        .unwrap();
+                    let len = fs::metadata(&pack).unwrap().len();
+                    let file = fs::OpenOptions::new().write(true).open(pack).unwrap();
+                    file.set_len(len - 1).unwrap();
+                }
+                "hooks" => fs::create_dir(snapshot.join(damage)).unwrap(),
+                "truncated-head" => fs::write(snapshot.join("HEAD"), &sha[..12]).unwrap(),
+                "another-commit" => {
+                    fs::write(snapshot.join("HEAD"), format!("{other}\n")).unwrap();
+                }
+                "missing-objects" => fs::remove_dir_all(snapshot.join("objects/pack")).unwrap(),
+                "corrupt-index" => fs::write(snapshot.join("index"), b"DIRC").unwrap(),
+                "corrupt-config" => append("config", "[core"),
+                "stale-origin" => append(
+                    "config",
+                    "[remote \"origin\"]\n\turl = https://stale.invalid/a.git\n",
+                ),
+                "missing-packed-refs" => fs::remove_file(snapshot.join("packed-refs")).unwrap(),
+                "truncated-packed-refs" => {
+                    let path = snapshot.join("packed-refs");
+                    let contents = fs::read(&path).unwrap();
+                    fs::write(&path, &contents[..contents.len() - 4]).unwrap();
+                }
+                "foreign-packed-ref" => {
+                    append("packed-refs", &format!("{sha} refs/replace/{sha}\n"));
+                }
+                other => panic!("unknown damage {other}"),
+            }
+        });
+        let name: &'static [&'static str] =
+            Vec::leak(vec![&*String::leak(format!("lane-{index}"))]);
+        let ws = fixture
+            .launch_as_founder(&fixture.base, name)
+            .await
+            .remove(0);
+        assert_eq!(fixture.lane_fetched(), damage != "none", "{damage}");
+        fixture.assert_checkout(&ws);
+        assert!(!ws.join(".git/objects").is_symlink(), "{damage}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_skipped_or_failed_founder_refresh_makes_lanes_fetch_the_advanced_mirror() {
+    let fixture = SnapshotFixture::new().await;
+    fixture.launch_as_founder(&fixture.base, &["warm"]).await;
+    assert!(!fixture.lane_fetched());
+
+    fixture.repo.checkout_new_branch("topic", None);
+    let topic = fixture
+        .repo
+        .commit_on_branch("topic", "topic", b"topic", "topic");
+    foreman_git::MirrorManager::new(&fixture.git_root)
+        .fetch(&SnapshotFixture::slug())
+        .await
+        .unwrap();
+    let alias = fixture.lane.root.join("alias");
+    symlink(fixture.base.parent().unwrap(), &alias).unwrap();
+    let aliased_base = alias.join(&fixture.sha);
+
+    let skipped = fixture.launch_with_skipped_refresh("skipped");
+    assert!(fixture.lane_fetched());
+    let failed = fixture
+        .launch_as_founder(&aliased_base, &["failed"])
+        .await
+        .remove(0);
+    assert!(fixture.lane_fetched());
+    let refreshed = fixture
+        .launch_as_founder(&fixture.base, &["refreshed"])
+        .await
+        .remove(0);
+    assert!(!fixture.lane_fetched());
+    for ws in [&skipped, &failed, &refreshed] {
+        fixture.assert_checkout(ws);
+        assert_eq!(git(ws, &["rev-parse", "origin/topic"]), topic);
+    }
 }

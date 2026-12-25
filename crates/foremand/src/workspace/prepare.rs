@@ -45,6 +45,8 @@ pub(super) struct CheckoutSpec {
     pub(super) mirror_path: PathBuf,
     pub(super) origin_url: String,
     pub(super) base_sha: String,
+    #[serde(default)]
+    pub(super) snapshot_digest: Option<String>,
     pub(super) helper: Option<PathBuf>,
     pub(super) deadline_ms: Option<u64>,
 }
@@ -60,6 +62,7 @@ impl CheckoutSpec {
                 origin_url: &self.origin_url,
                 base_sha: &self.base_sha,
             },
+            snapshot_digest: self.snapshot_digest.as_deref(),
             helper: self.helper.as_deref(),
             deadline_ms: self.deadline_ms.map(u128::from),
         })

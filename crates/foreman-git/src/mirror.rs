@@ -1149,7 +1149,7 @@ async fn run_git_with_limits(
     }
 }
 
-fn ensure_success(out: &Output, args: &[&str]) -> GitResult<()> {
+pub(crate) fn ensure_success(out: &Output, args: &[&str]) -> GitResult<()> {
     if out.status.success() {
         Ok(())
     } else {

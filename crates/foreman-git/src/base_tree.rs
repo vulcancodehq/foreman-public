@@ -13,25 +13,41 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
-use nix::sys::stat::{Mode, fchmod};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg, renameat};
+use nix::sys::stat::{Mode, fchmod, fstat};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, oneshot};
 use uuid::Uuid;
 
+use crate::cow::{ProvisionOptions, provision_workspace};
 use crate::error::{GitError, GitResult};
 use crate::mirror::{
-    GitChild, MirrorManager, MirrorRead, git_command_error, is_missing_object_stderr,
-    run_git_cancellable,
+    GitChild, MirrorManager, MirrorRead, ensure_success, git_command_error,
+    is_missing_object_stderr, run_git_async, run_git_cancellable,
 };
 use crate::path_guard::{
-    ensure_symlink_free_dir, io_errno, make_tree_children_readonly, open_pinned_dir,
-    openat_dir_nofollow, os_str_to_cstring, remove_entry_cstr_in_dir_fd, remove_tree_force,
+    child_stat_nofollow, ensure_symlink_free_dir, io_errno, make_tree_children_readonly,
+    open_child_dir, open_pinned_dir, open_single_link_file, openat_dir_nofollow, os_str_to_cstring,
+    read_dir_names_at, remove_entry_cstr_in_dir_fd, remove_tree_force, repair_dir,
+    unlink_entry_in_dir_fd,
 };
 use crate::slug::{RepoSlug, validate_commit_sha};
 
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const BASES_DIR: &str = "bases";
+const SNAPSHOT_SUFFIX: &str = ".git";
+const RECORD_SUFFIX: &str = ".git.digest";
+const SNAPSHOT_STAGING_PREFIX: &str = ".git-staging-";
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+const RETAINED_SNAPSHOTS: usize = 4;
+const MAX_SEED_PACKS: usize = 16;
+const MAX_SEED_TIPS: usize = 256;
+const PACK_DIR: &str = "objects/pack";
+const SNAPSHOT_FILES: [&CStr; 4] = [c"HEAD", c"config", c"index", c"packed-refs"];
 
 type BaseTreeLockMap = HashMap<(String, String), Arc<AsyncMutex<()>>>;
 type StagingHook = Box<dyn FnOnce(&Path) + Send>;
@@ -233,7 +249,7 @@ impl BaseTreeManager {
             .map_err(|err| GitError::TaskJoin(err.to_string()))?
     }
 
-    /// Removes a previously materialized read-only base tree if present.
+    /// Removes a previously materialized read-only base tree and its Git snapshot if present.
     pub async fn remove_base_tree(&self, slug: &RepoSlug, sha: &str) -> GitResult<bool> {
         let sha_lower = validate_commit_sha(sha)?;
         let lock = self.build_lock(slug, &sha_lower);
@@ -253,6 +269,7 @@ impl BaseTreeManager {
                     tokio::task::spawn_blocking(move || remove_tree_force(&target))
                         .await
                         .map_err(|err| GitError::TaskJoin(err.to_string()))??;
+                    remove_git_snapshot(repo_bases_dir, &sha_lower).await?;
                     Ok(true)
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
@@ -262,6 +279,553 @@ impl BaseTreeManager {
         .await
         .map_err(|err| GitError::TaskJoin(err.to_string()))?
     }
+}
+
+/// Returns the path of the Git snapshot paired with `base_tree`: its sibling `<sha>.git`.
+pub fn git_snapshot_path(base_tree: &Path) -> GitResult<PathBuf> {
+    let mut name = base_tree
+        .file_name()
+        .ok_or_else(|| GitError::InvalidBaseTree {
+            path: base_tree.to_path_buf(),
+        })?
+        .to_os_string();
+    name.push(SNAPSHOT_SUFFIX);
+    Ok(base_tree.with_file_name(name))
+}
+
+/// Ensures that the read-only Git directory paired with `base_tree` has a detached `HEAD` and a
+/// matching index at `sha`, and the mirror's current branches as `refs/remotes/origin/*`.
+///
+/// A snapshot is reused only while its digest equals the one recorded beside it when it was built
+/// and its refs equal the mirror's. A new one takes only the packs of the newest unchanged
+/// snapshot of the same repository, so only missing objects are fetched. Its config names neither
+/// the mirror nor a remote. Returns the [`git_snapshot_digest`] of the checked snapshot.
+pub async fn ensure_git_snapshot(
+    base_tree: &Path,
+    mirror_path: &Path,
+    sha: &str,
+) -> GitResult<String> {
+    let sha = validate_commit_sha(sha)?;
+    let target = git_snapshot_path(base_tree)?;
+    tokio::time::timeout(
+        SNAPSHOT_TIMEOUT,
+        refresh_snapshot(&target, mirror_path, &sha),
+    )
+    .await
+    .map_err(|_| {
+        let expired = io::Error::new(ErrorKind::TimedOut, "Git snapshot build timed out");
+        GitError::io_path(&target, expired)
+    })?
+}
+
+/// Clones `snapshot` to the new, caller-owned `destination` directly inside `workspace`, which
+/// must be on the same device. The caller compares the [`git_snapshot_digest`] of the clone with
+/// the one [`ensure_git_snapshot`] returned, and removes a partial `destination`.
+pub fn clone_git_snapshot(
+    snapshot: &Path,
+    workspace: &OwnedFd,
+    destination: &Path,
+    options: &ProvisionOptions,
+) -> GitResult<()> {
+    let source = open_pinned_dir(snapshot)?;
+    let device = |fd: &OwnedFd, path: &Path| {
+        fstat(fd)
+            .map(|st| st.st_dev)
+            .map_err(|err| io_errno(path, err))
+    };
+    if device(&source, snapshot)? != device(workspace, destination)? {
+        return Err(io_errno(snapshot, Errno::EXDEV));
+    }
+    let _in_use = Flock::lock(source, FlockArg::LockSharedNonblock)
+        .map_err(|(_, err)| io_errno(snapshot, err))?;
+    provision_workspace(snapshot, destination, options)?;
+    Ok(())
+}
+
+/// Returns the SHA-256 digest of the snapshot in the pinned Git directory `dir`.
+///
+/// Fails on any entry outside the exact layout that [`ensure_git_snapshot`] creates, so links,
+/// loose refs and Git control files are refused. Pack files count by name and size only. `path`
+/// is used only in errors.
+pub fn git_snapshot_digest(dir: &OwnedFd, path: &Path) -> GitResult<String> {
+    refuse_unlisted(dir, path, &[c"objects", c"refs"], &SNAPSHOT_FILES)?;
+    let mut digest = Sha256::new();
+    for name in SNAPSHOT_FILES {
+        let contents = read_snapshot_file(dir, path, name)?;
+        digest.update(name.to_bytes_with_nul());
+        digest.update((contents.len() as u64).to_le_bytes());
+        digest.update(contents);
+    }
+    refuse_loose_refs(
+        &openat_dir_nofollow(dir, c"refs", path)?,
+        &path.join("refs"),
+    )?;
+
+    let objects_path = path.join("objects");
+    let objects = openat_dir_nofollow(dir, c"objects", &objects_path)?;
+    refuse_unlisted(&objects, &objects_path, &[c"info", c"pack"], &[])?;
+    let info_path = objects_path.join("info");
+    let info = openat_dir_nofollow(&objects, c"info", &info_path)?;
+    refuse_unlisted(&info, &info_path, &[], &[])?;
+
+    let pack_path = objects_path.join("pack");
+    let pack = openat_dir_nofollow(&objects, c"pack", &pack_path)?;
+    let mut names = read_dir_names_at(&pack, &pack_path)?;
+    names.sort_unstable();
+    for name in &names {
+        if !is_paired_pack_file(name, &names) {
+            return Err(invalid_snapshot(
+                &child_path(&pack_path, name),
+                "unexpected entry",
+            ));
+        }
+        let (_, st) = open_single_link_file(&pack, name)
+            .map_err(|err| io_errno(&child_path(&pack_path, name), err))?;
+        digest.update(name.to_bytes_with_nul());
+        digest.update(st.st_size.to_le_bytes());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn is_paired_pack_file(name: &CStr, sorted_names: &[CString]) -> bool {
+    let Some((stem, "pack" | "idx" | "rev")) =
+        name.to_str().ok().and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    let listed = |extension: &str| {
+        let sibling = format!("{stem}.{extension}");
+        sorted_names
+            .binary_search_by(|name| name.as_bytes().cmp(sibling.as_bytes()))
+            .is_ok()
+    };
+    stem.strip_prefix("pack-")
+        .is_some_and(|id| validate_commit_sha(id).is_ok_and(|valid| valid == id))
+        && listed("pack")
+        && listed("idx")
+}
+
+struct SnapshotRepo {
+    dir: Flock<OwnedFd>,
+    path: PathBuf,
+}
+
+impl SnapshotRepo {
+    async fn lock(path: PathBuf) -> GitResult<Self> {
+        let dir = open_pinned_dir(&path)?;
+        tokio::task::spawn_blocking(move || match Flock::lock(dir, FlockArg::LockExclusive) {
+            Ok(dir) => Ok(Self { dir, path }),
+            Err((_, err)) => Err(io_errno(&path, err)),
+        })
+        .await
+        .map_err(|err| GitError::TaskJoin(err.to_string()))?
+    }
+
+    /// Removes `name`, unless a lane is still cloning it. The next build sweeps what is left.
+    fn reap(&self, name: &CStr) -> GitResult<()> {
+        let _unused = match open_child_dir(&*self.dir, OsStr::from_bytes(name.to_bytes())) {
+            Ok(dir) => match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => Some(lock),
+                Err(_) => return Ok(()),
+            },
+            Err(_) => None,
+        };
+        remove_entry_cstr_in_dir_fd(&*self.dir, &self.path, name)
+    }
+
+    /// Removes what an interrupted build left: staging entries and records without a snapshot.
+    /// Other names, and a directory in place of a record, are not this code's to delete.
+    fn sweep(&self) -> GitResult<()> {
+        let names = read_dir_names_at(&*self.dir, &self.path)?;
+        for name in &names {
+            let Ok(text) = name.to_str() else { continue };
+            if let Some(sha) = canonical_sha(text, RECORD_SUFFIX) {
+                let snapshot = format!("{sha}{SNAPSHOT_SUFFIX}");
+                if !names
+                    .iter()
+                    .any(|name| name.as_bytes() == snapshot.as_bytes())
+                {
+                    self.unlink_record(sha)?;
+                }
+            } else if is_staging_name(text) {
+                self.reap(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_is_directory(&self, sha: &str) -> GitResult<bool> {
+        let record = record_name(sha, &self.path)?;
+        match child_stat_nofollow(&*self.dir, &record) {
+            Ok(st) => Ok(st.st_mode & libc::S_IFMT == libc::S_IFDIR),
+            Err(Errno::ENOENT) => Ok(false),
+            Err(err) => Err(io_errno(&child_path(&self.path, &record), err)),
+        }
+    }
+
+    fn unlink_record(&self, sha: &str) -> GitResult<()> {
+        if self.record_is_directory(sha)? {
+            return Ok(());
+        }
+        let record = record_name(sha, &self.path)?;
+        let record = OsStr::from_bytes(record.as_bytes());
+        unlink_entry_in_dir_fd(&*self.dir, &self.path, record)
+    }
+
+    fn write_record(&self, sha: &str, digest: &str) -> GitResult<()> {
+        let (staging, staging_cstr) = staging_name(&self.path)?;
+        let record = record_name(sha, &self.path)?;
+        fs::write(&staging, digest).map_err(|err| GitError::io_path(&staging, err))?;
+        renameat(
+            &*self.dir,
+            staging_cstr.as_c_str(),
+            &*self.dir,
+            record.as_c_str(),
+        )
+        .map_err(|err| io_errno(&child_path(&self.path, &record), err))
+    }
+
+    /// Pins the snapshot at `sha` and returns its digest, if it is still what was built for `sha`.
+    fn open_unchanged(&self, sha: &str) -> GitResult<(OwnedFd, String)> {
+        let snapshot = self.snapshot_path(sha);
+        let dir = open_pinned_dir(&snapshot)?;
+        let digest = git_snapshot_digest(&dir, &snapshot)?;
+        let record = record_name(sha, &self.path)?;
+        if read_snapshot_file(&self.dir, &self.path, &record)? != digest.as_bytes() {
+            return Err(invalid_snapshot(&snapshot, "changed since it was built"));
+        }
+        check_head(&dir, &snapshot, sha)?;
+        Ok((dir, digest))
+    }
+
+    fn snapshot_path(&self, sha: &str) -> PathBuf {
+        self.path.join(format!("{sha}{SNAPSHOT_SUFFIX}"))
+    }
+
+    /// Removes the snapshot at `sha` and its record. The snapshot is moved aside first, so that no
+    /// lane finds a partial one.
+    fn retire(&self, sha: &str) -> GitResult<()> {
+        self.unlink_record(sha)?;
+        let path = self.snapshot_path(sha);
+        let name = os_str_to_cstring(OsStr::new(&format!("{sha}{SNAPSHOT_SUFFIX}")), &path)?;
+        let name = name.as_c_str();
+        let st = match child_stat_nofollow(&*self.dir, name) {
+            Ok(st) => st,
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(err) => return Err(io_errno(&path, err)),
+        };
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            repair_dir(&*self.dir, OsStr::from_bytes(name.to_bytes()))
+                .map_err(|err| GitError::io_path(&path, err))?;
+        }
+        let (_, retired) = staging_name(&self.path)?;
+        renameat(&*self.dir, name, &*self.dir, retired.as_c_str())
+            .map_err(|err| io_errno(&path, err))?;
+        self.reap(&retired)
+    }
+
+    /// Returns the commit of each snapshot, newest snapshot first.
+    fn newest_first(&self) -> GitResult<Vec<String>> {
+        let mut found = Vec::new();
+        for name in read_dir_names_at(&*self.dir, &self.path)? {
+            let sha = name
+                .to_str()
+                .ok()
+                .and_then(|name| canonical_sha(name, SNAPSHOT_SUFFIX));
+            if let Some(sha) = sha
+                && let Ok(st) = child_stat_nofollow(&*self.dir, &name)
+            {
+                found.push(((st.st_mtime, st.st_mtime_nsec), sha.to_owned()));
+            }
+        }
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(found.into_iter().map(|(_, sha)| sha).collect())
+    }
+
+    fn find_seed(&self) -> GitResult<Option<PackSeed>> {
+        for sha in self.newest_first()? {
+            if let Ok((dir, _)) = self.open_unchanged(&sha)
+                && let Ok(seed) = PackSeed::open(&dir, &self.snapshot_path(&sha), &sha)
+                && seed.pack_count <= MAX_SEED_PACKS
+            {
+                return Ok(Some(seed));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn build(
+        &self,
+        seed: Option<&PackSeed>,
+        mirror: &str,
+        (sha, heads): (&str, &[u8]),
+    ) -> GitResult<(StagingGuard, PathBuf, String)> {
+        let (staging, staging_cstr) = staging_name(&self.path)?;
+        let parent_fd = self
+            .dir
+            .try_clone()
+            .map_err(|err| GitError::io_path(&self.path, err))?;
+        let guard = StagingGuard {
+            parent_fd,
+            parent_path: self.path.clone(),
+            staging_cstr,
+            armed: true,
+        };
+        fs::create_dir(&staging).map_err(|err| GitError::io_path(&staging, err))?;
+        snapshot_git(&staging, &["init", "--quiet", "--bare", "--template="]).await?;
+        let config = snapshot_config(&open_pinned_dir(&staging)?, &staging)?;
+        let config_path = staging.join("config");
+        fs::write(&config_path, config).map_err(|err| GitError::io_path(&config_path, err))?;
+        if let Some(seed) = seed {
+            let packs = staging.join(PACK_DIR);
+            fs::remove_dir(&packs).map_err(|err| GitError::io_path(&packs, err))?;
+            provision_workspace(&seed.packs, &packs, &ProvisionOptions::new(&self.path))?;
+        }
+        let mut fetch = vec![
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "fetch.unpackLimit=1",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "core.logAllRefUpdates=false",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+        ];
+        let mut heads_fetch = fetch.clone();
+        heads_fetch.extend(seed.iter().flat_map(|seed| &seed.tips).map(String::as_str));
+        heads_fetch.extend(["--", mirror, "+refs/heads/*:refs/remotes/origin/*"]);
+        snapshot_git(&staging, &heads_fetch).await?;
+        let commit = format!("{sha}^{{commit}}");
+        let probe = run_git_async(&staging, &["cat-file", "-e", &commit]).await?;
+        if !probe.status.success() {
+            fetch.extend(["--", mirror, sha]);
+            snapshot_git(&staging, &fetch).await?;
+        }
+        let detach = [
+            "-c",
+            "core.logAllRefUpdates=false",
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            sha,
+        ];
+        snapshot_git(&staging, &detach).await?;
+        snapshot_git(&staging, &["read-tree", sha]).await?;
+        snapshot_git(&staging, &["pack-refs", "--all"]).await?;
+        let digest = check_current(&staging, sha, heads).await?;
+        make_tree_children_readonly(&staging)?;
+        Ok((guard, staging, digest))
+    }
+}
+
+async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitResult<String> {
+    let invalid = || GitError::InvalidBaseTree {
+        path: target.to_path_buf(),
+    };
+    let (parent, name) = target
+        .parent()
+        .zip(target.file_name())
+        .ok_or_else(invalid)?;
+    let name = os_str_to_cstring(name, target)?;
+    let mirror = mirror_path
+        .to_str()
+        .filter(|path| path.starts_with('/'))
+        .ok_or_else(invalid)?;
+
+    let repo = SnapshotRepo::lock(parent.to_path_buf()).await?;
+    if target != repo.snapshot_path(sha) {
+        return Err(invalid());
+    }
+    repo.sweep()?;
+    let heads = [
+        "for-each-ref",
+        "--format=%(objectname) refs/remotes/origin/%(refname:lstrip=2)",
+        "refs/heads",
+    ];
+    let heads = snapshot_git(mirror_path, &heads).await?;
+    if let Ok((_, digest)) = repo.open_unchanged(sha)
+        && check_refs(target, &heads).await.is_ok()
+    {
+        return Ok(digest);
+    }
+    if repo.record_is_directory(sha)? {
+        return Err(invalid_snapshot(target, "its digest record is a directory"));
+    }
+
+    let seeded = match repo.find_seed()? {
+        Some(seed) => repo.build(Some(&seed), mirror, (sha, &heads)).await.ok(),
+        None => None,
+    };
+    let (guard, staging, digest) = match seeded {
+        Some(built) => built,
+        None => repo.build(None, mirror, (sha, &heads)).await?,
+    };
+    repo.retire(sha)?;
+    repo.write_record(sha, &digest)?;
+    guard.publish(&staging, target.to_path_buf(), &name, None)?;
+
+    let others = repo
+        .newest_first()?
+        .into_iter()
+        .filter(|other| other != sha);
+    for old in others.skip(RETAINED_SNAPSHOTS - 1) {
+        repo.retire(&old)?;
+    }
+    Ok(digest)
+}
+
+/// The packs of an unchanged snapshot, and the commits that a fetch need not transfer again.
+struct PackSeed {
+    packs: PathBuf,
+    pack_count: usize,
+    tips: Vec<String>,
+}
+
+impl PackSeed {
+    fn open(dir: &OwnedFd, snapshot: &Path, sha: &str) -> GitResult<Self> {
+        let packs = snapshot.join(PACK_DIR);
+        let objects = openat_dir_nofollow(dir, c"objects", snapshot)?;
+        let names = read_dir_names_at(openat_dir_nofollow(&objects, c"pack", &packs)?, &packs)?;
+        let refs = read_snapshot_file(dir, snapshot, c"packed-refs")?;
+        let refs = String::from_utf8_lossy(&refs);
+        let branches = refs
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(_, name)| name.starts_with("refs/remotes/origin/"))
+            .map(|(oid, _)| oid);
+        Ok(Self {
+            packs,
+            pack_count: names
+                .iter()
+                .filter(|name| name.as_bytes().ends_with(b".pack"))
+                .count(),
+            tips: std::iter::once(sha)
+                .chain(branches)
+                .take(MAX_SEED_TIPS)
+                .map(|oid| format!("--negotiation-tip={oid}"))
+                .collect(),
+        })
+    }
+}
+
+async fn remove_git_snapshot(repo_bases_dir: PathBuf, sha: &str) -> GitResult<()> {
+    SnapshotRepo::lock(repo_bases_dir).await?.retire(sha)
+}
+
+fn canonical_sha<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    name.strip_suffix(suffix)
+        .filter(|sha| validate_commit_sha(sha).is_ok_and(|valid| valid == *sha))
+}
+
+fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(SNAPSHOT_STAGING_PREFIX)
+        .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+}
+
+fn record_name(sha: &str, parent: &Path) -> GitResult<CString> {
+    os_str_to_cstring(OsStr::new(&format!("{sha}{RECORD_SUFFIX}")), parent)
+}
+
+fn staging_name(parent: &Path) -> GitResult<(PathBuf, CString)> {
+    let name = format!("{SNAPSHOT_STAGING_PREFIX}{}", Uuid::new_v4());
+    let path = parent.join(&name);
+    let name = os_str_to_cstring(OsStr::new(&name), &path)?;
+    Ok((path, name))
+}
+
+async fn check_refs(snapshot: &Path, heads: &[u8]) -> GitResult<()> {
+    let refs = ["for-each-ref", "--format=%(objectname) %(refname)"];
+    if snapshot_git(snapshot, &refs).await? != heads {
+        return Err(invalid_snapshot(snapshot, "refs differ from the mirror"));
+    }
+    Ok(())
+}
+
+fn check_head(dir: &OwnedFd, path: &Path, sha: &str) -> GitResult<()> {
+    if read_snapshot_file(dir, path, c"HEAD")? != format!("{sha}\n").as_bytes() {
+        return Err(invalid_snapshot(path, "HEAD is not at the base commit"));
+    }
+    Ok(())
+}
+
+/// Checks a finished build before it is sealed, and returns its digest.
+async fn check_current(staging: &Path, sha: &str, heads: &[u8]) -> GitResult<String> {
+    let dir = open_pinned_dir(staging)?;
+    let digest = git_snapshot_digest(&dir, staging)?;
+    let expected_config = snapshot_config(&dir, staging)?;
+    if read_snapshot_file(&dir, staging, c"config")? != expected_config.as_bytes() {
+        return Err(invalid_snapshot(staging, "unexpected config"));
+    }
+    check_head(&dir, staging, sha)?;
+    let index = ["diff-index", "--cached", "--quiet", "HEAD", "--"];
+    tokio::try_join!(check_refs(staging, heads), snapshot_git(staging, &index))?;
+    Ok(digest)
+}
+
+async fn snapshot_git(git_dir: &Path, args: &[&str]) -> GitResult<Vec<u8>> {
+    let out = run_git_async(git_dir, args).await?;
+    ensure_success(&out, args)?;
+    Ok(out.stdout)
+}
+
+fn invalid_snapshot(path: &Path, reason: &str) -> GitError {
+    let reason = format!("invalid Git snapshot: {reason}");
+    GitError::io_path(path, io::Error::new(ErrorKind::InvalidData, reason))
+}
+
+/// The config that `git init` writes on this volume. `dir` must hold `HEAD`.
+fn snapshot_config(dir: &OwnedFd, path: &Path) -> GitResult<String> {
+    let mut config =
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n".to_owned();
+    match child_stat_nofollow(dir, c"head") {
+        Ok(_) => config.push_str("\tignorecase = true\n"),
+        Err(Errno::ENOENT) => {}
+        Err(err) => return Err(io_errno(path, err)),
+    }
+    if cfg!(target_os = "macos") {
+        config.push_str("\tprecomposeunicode = true\n");
+    }
+    Ok(config)
+}
+
+fn child_path(path: &Path, name: &CStr) -> PathBuf {
+    path.join(OsStr::from_bytes(name.to_bytes()))
+}
+
+fn read_snapshot_file(dir: &OwnedFd, path: &Path, name: &CStr) -> GitResult<Vec<u8>> {
+    let path = child_path(path, name);
+    let (file, _) = open_single_link_file(dir, name).map_err(|err| io_errno(&path, err))?;
+    let mut contents = Vec::new();
+    fs::File::from(file)
+        .read_to_end(&mut contents)
+        .map_err(|err| GitError::io_path(&path, err))?;
+    Ok(contents)
+}
+
+fn refuse_unlisted(dir: &OwnedFd, path: &Path, dirs: &[&CStr], files: &[&CStr]) -> GitResult<()> {
+    for name in read_dir_names_at(dir, path)? {
+        if !dirs.iter().chain(files).any(|listed| **listed == *name) {
+            return Err(invalid_snapshot(
+                &child_path(path, &name),
+                "unexpected entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn refuse_loose_refs(dir: &OwnedFd, path: &Path) -> GitResult<()> {
+    for name in read_dir_names_at(dir, path)? {
+        let child = child_path(path, &name);
+        refuse_loose_refs(&openat_dir_nofollow(dir, &name, &child)?, &child)?;
+    }
+    Ok(())
 }
 
 struct StagingGuard {

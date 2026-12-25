@@ -50,8 +50,8 @@ pub use qa::{
     MeasureTicketRecord, MeasureTicketStatus, MeasureTicketUpdateOutcome,
     MeasureTicketUpdateRequest, MeasureVerdict, PassReuseQuery, PrCheckClaimOutcome,
     PrCheckClaimRequest, PrCheckConclusion, PrCheckPubStatus, PrCheckRecord, PrCheckState,
-    QaBaselineQuery, QaBaselineRecord, QaClassification, QaDefaultRunRecord, QaObligationRecord,
-    QaObligationStatus, QaRunRecord, QaRunStage, QaRunVerdict,
+    QaBaselineLimits, QaBaselineQuery, QaBaselineRecord, QaClassification, QaDefaultRunRecord,
+    QaObligationRecord, QaObligationStatus, QaRunRecord, QaRunStage, QaRunVerdict,
 };
 pub use qa_assessments::{
     AssessmentOutcome, NewQaAssessment, NewQaAssessmentScreen, QaAssessmentEnd, QaAssessmentFilter,

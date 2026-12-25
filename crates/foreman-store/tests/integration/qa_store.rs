@@ -3,9 +3,9 @@ use foreman_store::{
     BUILTIN_MIGRATIONS, MeasureConclusion, MeasureDecisionRecord, MeasureTicketClaimOutcome,
     MeasureTicketClaimRequest, MeasureTicketRecord, MeasureTicketStatus,
     MeasureTicketUpdateOutcome, MeasureTicketUpdateRequest, MeasureVerdict, PassReuseQuery,
-    PrCheckClaimOutcome, PrCheckConclusion, PrCheckPubStatus, PrCheckState, QaBaselineQuery,
-    QaBaselineRecord, QaClassification, QaObligationRecord, QaObligationStatus, QaRunRecord,
-    QaRunStage, QaRunVerdict, SchemaProfile, Store, StoreConfig, StoreError,
+    PrCheckClaimOutcome, PrCheckConclusion, PrCheckPubStatus, PrCheckState, QaBaselineLimits,
+    QaBaselineQuery, QaBaselineRecord, QaClassification, QaObligationRecord, QaObligationStatus,
+    QaRunRecord, QaRunStage, QaRunVerdict, SchemaProfile, Store, StoreConfig, StoreError,
     configure_writer_connection, format_rfc3339_utc, run_migrations,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -641,4 +641,97 @@ async fn migration_0008_measure_pr_decisions_under_foremand_promotes_cleanly_to_
         .unwrap();
     assert_eq!(after.verdict, MeasureVerdict::Passed);
     full.shutdown().await.unwrap();
+}
+
+fn baseline(base: char, dep: &str, created_at: i64) -> QaBaselineRecord {
+    QaBaselineRecord {
+        repo: "acme/app".to_owned(),
+        base_sha: base.to_string().repeat(40),
+        scenario_id: "home".to_owned(),
+        viewport_key: "desktop".to_owned(),
+        dep_manifest_hash: dep.to_owned(),
+        recipe_revision: "recipe".to_owned(),
+        screenshot_sha256: "0".repeat(64),
+        artifacts_dir: String::new(),
+        measurements_json: "{}".to_owned(),
+        created_at,
+    }
+}
+
+#[tokio::test]
+async fn baselines_beyond_either_limit_are_superseded_and_deleted_unless_rewritten() {
+    let store = TempStore::open().unwrap();
+    let other = |scenario_id: &str, viewport_key: &str, repo: &str, created_at| QaBaselineRecord {
+        scenario_id: scenario_id.to_owned(),
+        viewport_key: viewport_key.to_owned(),
+        repo: repo.to_owned(),
+        ..baseline('9', "dep-1", created_at)
+    };
+    for record in [
+        baseline('a', "dep-1", 100),
+        baseline('a', "dep-2", 900),
+        baseline('b', "dep-1", 500),
+        baseline('c', "dep-1", 500),
+        baseline('d', "dep-1", 300),
+        baseline('d', "dep-2", 400),
+        other("home", "mobile", "acme/app", 200),
+        other("removed", "desktop", "acme/app", 199),
+        other("home", "desktop", "acme/other", 1),
+    ] {
+        store.upsert_qa_baseline(record).await.unwrap();
+    }
+    let limits = QaBaselineLimits {
+        most_recent: 2,
+        used_since: 200,
+    };
+    let superseded = store
+        .list_superseded_qa_baselines("Acme/App", limits)
+        .await
+        .unwrap();
+    let mut listed = superseded.clone();
+    listed.sort_by_key(|row| row.created_at);
+    assert_eq!(
+        listed,
+        [
+            other("removed", "desktop", "acme/app", 199),
+            baseline('d', "dep-1", 300),
+            baseline('d', "dep-2", 400),
+            baseline('b', "dep-1", 500),
+        ]
+    );
+
+    let served_again = baseline('d', "dep-2", 401);
+    store
+        .upsert_qa_baseline(served_again.clone())
+        .await
+        .unwrap();
+    store
+        .delete_unchanged_qa_baselines(superseded)
+        .await
+        .unwrap();
+    let everything = QaBaselineLimits {
+        most_recent: 0,
+        used_since: 0,
+    };
+    let mut kept = store
+        .list_superseded_qa_baselines("acme/app", everything)
+        .await
+        .unwrap();
+    kept.sort_by_key(|row| row.created_at);
+    assert_eq!(
+        kept,
+        [
+            baseline('a', "dep-1", 100),
+            other("home", "mobile", "acme/app", 200),
+            served_again,
+            baseline('c', "dep-1", 500),
+            baseline('a', "dep-2", 900),
+        ]
+    );
+    let untouched = store
+        .list_superseded_qa_baselines("acme/other", everything)
+        .await
+        .unwrap();
+    assert_eq!(untouched.len(), 1);
+    store.shutdown().await.unwrap();
 }

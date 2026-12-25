@@ -625,6 +625,8 @@ Configure `foreman-qad` through these layers and its private credential file.
 
 `pair qa-ping --json` reports `backend`, `model` and `effort` for the next run plus `roles_file` with `path`, `state` and `error`. The file state is `ok`, `missing`, `untrusted` or `invalid`. An unset or invalid `qa` entry reports `invalid`. The backend, model and effort are `null` when the daemon would refuse the run. An omitted effort is `null`, and an `ok` file has a `null` error. The socket status remains `ok` in all four file states. Both sockets include `leftover_role_keys` with `{path, key}` entries for `vision_model` in either QA config and `vision_backend` in the QA account config.
 
+`foreman-qad` keeps baseline screenshots in `baselines_dir` from `qad.json`, which defaults to `baselines` beside the state database. `baselines_dir` must be a real directory. If it is a symlink, baselines are neither reused nor pruned. After each successful pull request assessment it prunes that repository's baselines. For each screen and viewport it keeps a base commit's baseline while it is among the 8 most recently used and was used within the last 30 days. It always keeps the baselines of the current default-branch head and of the base commits of running assessments. If it cannot read the default-branch head from GitHub, it logs a warning and deletes nothing. A pruned baseline is captured again when needed.
+
 Verify both QA sockets with `foreman doctor --strict` and `pair qa-ping --json`. See [protected QA delegation](pilot/visual-assessment.md#protected-qa-delegation) for assessment receipts and evidence publication rules.
 
 ##### Lane network egress

@@ -3,10 +3,14 @@
 use std::path::Path;
 
 use foreman_git::{ManifestEnvSalt, ManifestHash, compute_dependency_manifest_hash};
-use foreman_store::{PassReuseQuery, QaBaselineQuery, QaBaselineRecord, Store};
+use foreman_store::{PassReuseQuery, QaBaselineLimits, QaBaselineQuery, QaBaselineRecord, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QaResult;
+use crate::pipeline::baseline_files::BaselineFile;
+
+const RETAINED_BASES_PER_SCREEN: u32 = 8;
+const RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// Lookup key identifying one cached `main` baseline screen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -15,6 +19,19 @@ pub struct BaselineKey {
     pub base_sha: String,
     pub scenario_id: String,
     pub viewport_key: String,
+}
+
+/// The `qa_baselines` rows that share one PNG and exceed a retention limit.
+#[derive(Debug)]
+pub struct SupersededBaseline {
+    key: BaselineKey,
+    rows: Vec<QaBaselineRecord>,
+}
+
+impl SupersededBaseline {
+    pub fn key(&self) -> &BaselineKey {
+        &self.key
+    }
 }
 
 /// Discriminated reuse decision for a QA screen before/after capture.
@@ -86,6 +103,50 @@ impl BaselineStore {
                 recipe_revision,
             })
             .await?)
+    }
+
+    /// Lists the baselines of `repo` beyond the retention limits at `now_unix`. The caller must
+    /// exempt the default-branch head and the base commits in use.
+    pub async fn superseded(&self, repo: &str, now_unix: i64) -> QaResult<Vec<SupersededBaseline>> {
+        let limits = QaBaselineLimits {
+            most_recent: RETAINED_BASES_PER_SCREEN,
+            used_since: now_unix.saturating_sub(RETENTION_SECS),
+        };
+        let mut groups: Vec<SupersededBaseline> = Vec::new();
+        for row in self
+            .store
+            .list_superseded_qa_baselines(repo, limits)
+            .await?
+        {
+            let key = BaselineKey {
+                repo: row.repo.clone(),
+                base_sha: row.base_sha.clone(),
+                scenario_id: row.scenario_id.clone(),
+                viewport_key: row.viewport_key.clone(),
+            };
+            match groups.last_mut() {
+                Some(group) if group.key == key => group.rows.push(row),
+                _ => groups.push(SupersededBaseline {
+                    key,
+                    rows: vec![row],
+                }),
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Removes the group's PNG below `root` without following symlinks. A missing file, or a key
+    /// that cannot name one, counts as removed.
+    pub fn remove_file(root: &Path, group: &SupersededBaseline) -> QaResult<()> {
+        BaselineFile::new(root, &group.key).map_or(Ok(()), |file| file.remove())
+    }
+
+    /// Deletes the rows of `groups` in one transaction, keeping rows written or served since
+    /// [`Self::superseded`] read them.
+    pub async fn delete_rows(&self, groups: Vec<SupersededBaseline>) -> QaResult<()> {
+        let rows = groups.into_iter().flat_map(|group| group.rows).collect();
+        self.store.delete_unchanged_qa_baselines(rows).await?;
+        Ok(())
     }
 
     /// Evaluates whether a screen can reuse a strictly matching prior passing run, compare against

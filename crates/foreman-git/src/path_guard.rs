@@ -571,6 +571,39 @@ pub fn remove_entry_in_dir_fd(
     remove_child_at(dir_fd.as_fd(), &entry_cstr, &display_path)
 }
 
+/// Unlinks the file or symlink `entry_name` inside `dir_fd`. Refuses a directory and treats a
+/// missing entry as removed.
+pub fn unlink_entry_in_dir_fd(
+    dir_fd: impl AsFd,
+    dir_path: &Path,
+    entry_name: &OsStr,
+) -> GitResult<()> {
+    let display_path = dir_path.join(entry_name);
+    let entry_cstr = os_str_to_cstring(entry_name, &display_path)?;
+    unlink_at_ignore_missing(
+        dir_fd.as_fd(),
+        &entry_cstr,
+        UnlinkatFlags::NoRemoveDir,
+        &display_path,
+    )
+}
+
+/// Removes the directory `entry_name` inside `dir_fd` only if it is empty. Returns whether it is
+/// gone, which includes a missing entry.
+pub fn remove_empty_dir_in_dir_fd(
+    dir_fd: impl AsFd,
+    dir_path: &Path,
+    entry_name: &OsStr,
+) -> GitResult<bool> {
+    let display_path = dir_path.join(entry_name);
+    let entry_cstr = os_str_to_cstring(entry_name, &display_path)?;
+    match unistd::unlinkat(dir_fd, entry_cstr.as_c_str(), UnlinkatFlags::RemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(true),
+        Err(Errno::ENOTEMPTY | Errno::EEXIST) => Ok(false),
+        Err(e) => Err(io_errno(&display_path, e)),
+    }
+}
+
 /// Removes direct child `entry_cstr` inside pinned directory `dir_fd`.
 pub fn remove_entry_cstr_in_dir_fd(
     dir_fd: impl AsFd,

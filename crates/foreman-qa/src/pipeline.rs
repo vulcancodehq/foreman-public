@@ -1,5 +1,5 @@
 mod assessor;
-mod baseline_files;
+pub(crate) mod baseline_files;
 mod default_branch;
 mod recorder;
 mod screen;

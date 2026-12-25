@@ -26,8 +26,9 @@ use foreman_ipc::{
 use foreman_protocol::sidecar_watch::SidecarChange;
 use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RestartAck,
-    RpcError, RpcRequest, RpcResponse, parse_empty_params,
+    RpcError, RpcRequest, RpcResponse, parse_empty_params, validate_commit_sha,
 };
+use foreman_qa::baseline::{BaselineStore, SupersededBaseline};
 use foreman_qa::pipeline::PinnedScreen;
 use foreman_qa::{
     AssessmentRecorder, CaptureExecutor, CodeRoleJobState, DefaultFailure, DefaultOutcome,
@@ -378,7 +379,7 @@ impl QadService {
             target: input.target,
             run_id: input.run_id.clone(),
         };
-        let _active_guard =
+        let active_guard =
             self.register_assessment(task_id.clone(), &subject, &input.base_sha, cancel_tx)?;
         let started_at_ms = self.now_ms();
         let resolution = self.resolve_vision().await?;
@@ -403,6 +404,7 @@ impl QadService {
         };
         recorder.finish(conclusion(&result)).await;
         let change = assessment_change(&result);
+        let assessed_pull = is_assessed_pull(&result);
         let (response, default) = match result {
             Ok((response, AssessmentOutcome::Default(outcome))) => (Ok(response), Some(outcome)),
             result => (result.map(|(response, _)| response), None),
@@ -411,7 +413,82 @@ impl QadService {
             self.watch_events
                 .record(&subject, change, self.clock.now_unix(), default);
         }
+        drop(active_guard);
+        if assessed_pull {
+            self.prune_baselines(&subject.repo).await;
+        }
         response
+    }
+
+    async fn prune_baselines(&self, repo: &str) {
+        if let Err(error) = self.prune_superseded_baselines(repo).await {
+            tracing::warn!(
+                repo, code = %error.code, error = %error.message,
+                "could not prune Visual QA baselines"
+            );
+        }
+    }
+
+    async fn prune_superseded_baselines(&self, repo: &str) -> Result<(), RpcError> {
+        let baselines = BaselineStore::new(self.store.clone());
+        let now = self.clock.now_unix();
+        let candidates = baselines.superseded(repo, now).await.map_err(map_qa)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let head = self.default_head(repo).await?;
+        let mut candidates = baselines.superseded(repo, now).await.map_err(map_qa)?;
+        candidates.retain(|group| {
+            group.key().base_sha != head && self.remove_unused_baseline_file(group)
+        });
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        baselines.delete_rows(candidates).await.map_err(map_qa)
+    }
+
+    /// Reports whether the group's file is gone. The `active_tasks` lock keeps its base commit
+    /// from coming into use between the check and the unlink.
+    fn remove_unused_baseline_file(&self, group: &SupersededBaseline) -> bool {
+        let key = group.key();
+        let removal = {
+            let active = self.active_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            if active
+                .values()
+                .any(|task| task.repo == key.repo && task.base == key.base_sha)
+            {
+                return false;
+            }
+            self.config
+                .baselines_dir
+                .as_deref()
+                .map_or(Ok(()), |root| BaselineStore::remove_file(root, group))
+        };
+        if let Err(error) = &removal {
+            tracing::warn!(
+                repo = %key.repo, base_sha = %key.base_sha, scenario_id = %key.scenario_id,
+                viewport_key = %key.viewport_key, %error,
+                "could not remove a superseded Visual QA baseline"
+            );
+        }
+        removal.is_ok()
+    }
+
+    async fn default_head(&self, repo: &str) -> Result<String, RpcError> {
+        let qa = self.broker.qa_token(repo).await.map_err(map_broker)?;
+        let commits: Value = self
+            .github
+            .get(
+                &qa.token,
+                &format!("/repos/{repo}/commits?per_page=1"),
+                RequestOptions::default(),
+            )
+            .await
+            .map_err(|error| map_qa(error.into()))?;
+        commits[0]["sha"]
+            .as_str()
+            .and_then(validate_commit_sha)
+            .ok_or_else(|| rpc_err(ERR_GITHUB_ERROR, "default branch has no head commit"))
     }
 
     fn register_assessment(
@@ -1236,6 +1313,10 @@ fn authorize_request(
         ));
     }
     Ok(op)
+}
+
+const fn is_assessed_pull(result: &Result<(Value, AssessmentOutcome), RpcError>) -> bool {
+    matches!(result, Ok((_, AssessmentOutcome::Pull(_))))
 }
 
 const fn is_assessed_stage(stage: QaRunStage) -> bool {

@@ -134,6 +134,7 @@ pub struct QaBaselineRecord {
     pub screenshot_sha256: String,
     pub artifacts_dir: String,
     pub measurements_json: String,
+    /// When the baseline was last written or served.
     pub created_at: i64,
 }
 
@@ -161,6 +162,13 @@ pub struct QaBaselineQuery<'a> {
     pub viewport_key: &'a str,
     pub dep_manifest_hash: &'a str,
     pub recipe_revision: &'a str,
+}
+
+/// Limits on the base commits kept for each `(repo, scenario_id, viewport_key)`.
+#[derive(Debug, Clone, Copy)]
+pub struct QaBaselineLimits {
+    pub most_recent: u32,
+    pub used_since: i64,
 }
 
 /// Visual QA run execution record (`qa_runs` table).
@@ -651,6 +659,70 @@ impl Store {
                 ],
                 QaBaselineRecord::from_row,
             )
+        })
+        .await
+    }
+
+    /// Lists every row of `repo` whose `(scenario_id, viewport_key, base_sha)` group exceeds
+    /// `limits`, with each group's rows adjacent. A group is as recent as its newest `created_at`,
+    /// and `base_sha` breaks ties.
+    pub async fn list_superseded_qa_baselines(
+        &self,
+        repo: &str,
+        limits: QaBaselineLimits,
+    ) -> StoreResult<Vec<QaBaselineRecord>> {
+        let repo = canonical_repo(repo, "qa_baselines.repo")?;
+        self.read(move |conn| {
+            query_vec(
+                conn,
+                &format!(
+                    "WITH ranked AS (
+                         SELECT scenario_id, viewport_key, base_sha, MAX(created_at) AS used_at,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY scenario_id, viewport_key
+                                    ORDER BY MAX(created_at) DESC, base_sha DESC
+                                ) AS position
+                         FROM qa_baselines
+                         WHERE repo = ?1
+                         GROUP BY scenario_id, viewport_key, base_sha
+                     )
+                     {QA_BASELINE_SELECT}
+                     WHERE repo = ?1 AND (scenario_id, viewport_key, base_sha) IN (
+                         SELECT scenario_id, viewport_key, base_sha FROM ranked
+                         WHERE position > ?2 OR used_at < ?3
+                     )
+                     ORDER BY scenario_id, viewport_key, base_sha"
+                ),
+                params![repo, limits.most_recent, limits.used_since],
+                QaBaselineRecord::from_row,
+            )
+        })
+        .await
+    }
+
+    /// Deletes `records` in one transaction, keeping any row whose `created_at` has changed.
+    pub async fn delete_unchanged_qa_baselines(
+        &self,
+        records: Vec<QaBaselineRecord>,
+    ) -> StoreResult<()> {
+        self.write_tx(move |tx| {
+            let mut delete = tx.prepare_cached(
+                "DELETE FROM qa_baselines
+                 WHERE repo = ?1 AND base_sha = ?2 AND scenario_id = ?3 AND viewport_key = ?4
+                   AND dep_manifest_hash = ?5 AND recipe_revision = ?6 AND created_at = ?7",
+            )?;
+            for record in &records {
+                delete.execute(params![
+                    record.repo,
+                    record.base_sha,
+                    record.scenario_id,
+                    record.viewport_key,
+                    record.dep_manifest_hash,
+                    record.recipe_revision,
+                    record.created_at,
+                ])?;
+            }
+            Ok(())
         })
         .await
     }

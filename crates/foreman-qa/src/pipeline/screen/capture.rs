@@ -137,30 +137,22 @@ impl ScreenRun {
         let lookup = self.recorder.enter(ScreenPhase::Baseline);
         let key = self.baseline_key(screen);
         let baselines = BaselineStore::new(self.store.clone());
-        let cached = baselines
-            .lookup_matching_baseline(
-                &key,
-                &self.config.dep_manifest_hash,
-                &self.config.recipe_revision,
-            )
-            .await?;
-        if let Some(record) = &cached
-            && let Some(png) = self.load_baseline(screen, &key, record).await
-        {
+        let (cached, png) = self.cached_baseline(&baselines, screen, &key).await?;
+        if png.is_some() {
             return Ok(BaselineCapture {
                 hit: true,
                 replayed: false,
-                png: Some(png),
+                png,
             });
         }
         if screen.reference_is_passing_baseline {
             return Ok(BaselineCapture {
-                hit: cached.is_some(),
+                hit: cached,
                 replayed: false,
                 png: None,
             });
         }
-        if cached.is_some() {
+        if cached {
             tracing::warn!(
                 repo = %self.repo, base_sha = %self.base_sha, scenario_id = %screen.scenario_id,
                 viewport_key = %screen.viewport_key,
@@ -202,6 +194,37 @@ impl ScreenRun {
             png: Some(png),
         })
     }
+
+    /// Reports whether a matching row exists and returns its PNG if that still loads. Serving the
+    /// PNG refreshes the row's recency.
+    async fn cached_baseline(
+        &self,
+        baselines: &BaselineStore,
+        screen: &mut ScreenSpec,
+        key: &BaselineKey,
+    ) -> QaResult<(bool, Option<Vec<u8>>)> {
+        let Some(record) = baselines
+            .lookup_matching_baseline(
+                key,
+                &self.config.dep_manifest_hash,
+                &self.config.recipe_revision,
+            )
+            .await?
+        else {
+            return Ok((false, None));
+        };
+        let png = self.load_baseline(screen, key, &record).await;
+        if png.is_some() {
+            baselines
+                .put_baseline(QaBaselineRecord {
+                    created_at: self.config.now_unix,
+                    ..record
+                })
+                .await?;
+        }
+        Ok((true, png))
+    }
+
     async fn load_baseline(
         &self,
         screen: &mut ScreenSpec,

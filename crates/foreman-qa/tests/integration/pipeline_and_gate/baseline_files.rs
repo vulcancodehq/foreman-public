@@ -1,3 +1,8 @@
+use foreman_qa::BaselineKey;
+use foreman_qa::baseline::BaselineStore;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+
 use super::*;
 
 const REPO: &str = "acme/.sample__app";
@@ -44,6 +49,8 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
     let head3 = "3".repeat(40);
     let head4 = "4".repeat(40);
     let head5 = "5".repeat(40);
+    let head6 = "6".repeat(40);
+    let head7 = "7".repeat(40);
     let rev_id = "9".repeat(64);
 
     let base_png = make_png(16, 16, [40, 80, 120, 255], None);
@@ -73,6 +80,7 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
         Vec::new(),
         Arc::clone(&capture.active_captures),
     ));
+    let baselines = BaselineStore::new(store.clone());
     let pipe = QaPipeline::new(
         store,
         github,
@@ -91,9 +99,9 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
         s
     };
 
-    let run_head = |head: &str, now_unix: i64| {
+    let run_in = |root: &std::path::Path, head: &str, now_unix: i64| {
         *current_head.lock().unwrap() = head.to_owned();
-        let cfg = baseline_config(baselines_dir.clone(), &base_sha, head, now_unix);
+        let cfg = baseline_config(root.to_path_buf(), &base_sha, head, now_unix);
         let pipe = &pipe;
         let sc = mk_screen();
         async move {
@@ -107,6 +115,8 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
             .unwrap()
         }
     };
+
+    let run_head = |head: &str, now_unix: i64| run_in(&baselines_dir, head, now_unix);
 
     let png_path = baselines_dir
         .join("acme")
@@ -123,6 +133,18 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
     let r2 = run_head(&head2, 1_700_000_200).await;
     assert_eq!((r2.baseline_hits, r2.base_replays), (1, 0));
     assert_eq!(capture.base_calls.load(Ordering::SeqCst), 1);
+    let key = BaselineKey {
+        repo: REPO.to_owned(),
+        base_sha: base_sha.clone(),
+        scenario_id: "hero".to_owned(),
+        viewport_key: "1440x900@1".to_owned(),
+    };
+    let served = baselines
+        .lookup_matching_baseline(&key, "dep-1", &base_sha)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(served.created_at, 1_700_000_200);
 
     std::fs::write(&png_path, b"corrupted-bytes").unwrap();
     let r3 = run_head(&head3, 1_700_000_300).await;
@@ -151,6 +173,17 @@ async fn baseline_disk_persistence_reload_and_missing_corrupt_symlink_fallback_t
                 .file_type()
                 .is_file()
         );
+
+        std::fs::create_dir(baselines_dir.join("child")).unwrap();
+        let through_parent = baselines_dir.join("child/..");
+        let r7 = run_in(&through_parent, &head7, 1_700_000_550).await;
+        assert_eq!((r7.baseline_hits, r7.base_replays), (1, 0));
+
+        let moved = dir.path().join("moved");
+        std::fs::rename(&baselines_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &baselines_dir).unwrap();
+        let r6 = run_head(&head6, 1_700_000_600).await;
+        assert_eq!((r6.baseline_hits, r6.base_replays), (0, 1));
     }
 }
 
@@ -199,4 +232,154 @@ async fn invalid_baseline_key_refuses_before_capturing_any_screen() {
         })
     ));
     assert_eq!(capture.total_calls.load(Ordering::SeqCst), 0);
+}
+
+async fn put_unused(baselines: &BaselineStore, base_sha: &str, scenario_id: &str) {
+    baselines
+        .put_baseline(QaBaselineRecord {
+            repo: REPO.to_owned(),
+            base_sha: base_sha.to_owned(),
+            scenario_id: scenario_id.to_owned(),
+            viewport_key: "desktop".to_owned(),
+            dep_manifest_hash: "dep-1".to_owned(),
+            recipe_revision: base_sha.to_owned(),
+            screenshot_sha256: "0".repeat(64),
+            artifacts_dir: String::new(),
+            measurements_json: "{}".to_owned(),
+            created_at: 0,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn superseded_files_are_removed_without_following_symlinks() {
+    let dir = tempdir().unwrap();
+    let baselines = BaselineStore::new(Store::open(dir.path().join("qa.db")).unwrap());
+    let root = dir.path().join("baselines");
+    let repo_dir = root.join(REPO);
+    let outside = dir.path().join("outside");
+    let outside_png = outside.join("hero/desktop.png");
+    std::fs::create_dir_all(outside.join("hero")).unwrap();
+    std::fs::write(&outside_png, b"outside").unwrap();
+    let base = |ch: char| ch.to_string().repeat(40);
+    let png = |ch: char, scenario: &str| repo_dir.join(base(ch)).join(scenario).join("desktop.png");
+    for path in [png('a', "hero"), png('b', "hero"), png('b', "detail")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"png").unwrap();
+    }
+    std::fs::create_dir_all(png('c', "hero").parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside_png, png('c', "hero")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo_dir.join(base('d'))).unwrap();
+    std::fs::create_dir_all(repo_dir.join(base('e'))).unwrap();
+    std::os::unix::fs::symlink(outside.join("hero"), repo_dir.join(base('e')).join("hero"))
+        .unwrap();
+    std::fs::create_dir_all(repo_dir.join(base('f'))).unwrap();
+
+    let nested = png('2', "hero").join("keep");
+    std::fs::create_dir_all(png('2', "hero")).unwrap();
+    std::fs::write(&nested, b"keep").unwrap();
+    let sibling = png('3', "hero").with_file_name("mobile.png");
+    std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+    std::fs::write(&sibling, b"sibling").unwrap();
+    std::fs::write(png('3', "hero"), b"png").unwrap();
+    std::fs::create_dir_all(png('4', "hero").parent().unwrap()).unwrap();
+    std::fs::write(png('4', "hero"), b"png").unwrap();
+    let not_utf8 = png('4', "hero").with_file_name(OsStr::from_bytes(b"\xff"));
+    let accepts_non_utf8 = std::fs::write(&not_utf8, b"keep").is_ok();
+
+    let cases = [
+        ('a', "hero", true),
+        ('b', "hero", true),
+        ('c', "hero", true),
+        ('d', "hero", false),
+        ('e', "hero", false),
+        ('f', "hero", true),
+        ('0', "hero", true),
+        ('1', "invalid scenario", true),
+        ('2', "hero", false),
+        ('3', "hero", true),
+        ('4', "hero", true),
+    ];
+    for (ch, scenario, _) in cases {
+        put_unused(&baselines, &base(ch), scenario).await;
+    }
+    let now = 1_700_000_000;
+    let groups = baselines.superseded(REPO, now).await.unwrap();
+    assert_eq!(groups.len(), cases.len());
+    let mut removed = Vec::new();
+    for group in groups {
+        let (ch, _, removable) = cases
+            .into_iter()
+            .find(|(ch, ..)| base(*ch) == group.key().base_sha)
+            .unwrap();
+        for _ in 0..2 {
+            let removal = BaselineStore::remove_file(&root, &group);
+            assert_eq!(removal.is_ok(), removable, "{ch}: {removal:?}");
+        }
+        if removable {
+            removed.push(group);
+        }
+    }
+    baselines.delete_rows(removed).await.unwrap();
+
+    let kept = baselines.superseded(REPO, now).await.unwrap();
+    let kept: Vec<_> = kept
+        .iter()
+        .map(|group| group.key().base_sha.clone())
+        .collect();
+    assert_eq!(kept, [base('2'), base('d'), base('e')]);
+    assert_eq!(std::fs::read(&nested).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling");
+    assert!(!png('3', "hero").exists() && !png('4', "hero").exists());
+    assert_eq!(not_utf8.exists(), accepts_non_utf8);
+    assert_eq!(std::fs::read(&outside_png).unwrap(), b"outside");
+    let mut left: Vec<_> = std::fs::read_dir(&repo_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort_unstable();
+    let mut expected = vec![base('2'), base('3'), base('b'), base('d'), base('e')];
+    if accepts_non_utf8 {
+        expected.insert(2, base('4'));
+    }
+    assert_eq!(left, expected);
+    assert!(png('b', "detail").is_file());
+    assert!(!png('b', "hero").parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn a_symlinked_baselines_root_is_never_followed_for_removal() {
+    let dir = tempdir().unwrap();
+    let baselines = BaselineStore::new(Store::open(dir.path().join("qa.db")).unwrap());
+    let base_sha = "a".repeat(40);
+    put_unused(&baselines, &base_sha, "hero").await;
+    let real = dir.path().join("real");
+    let png = real.join(REPO).join(&base_sha).join("hero/desktop.png");
+    std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+    std::fs::write(&png, b"png").unwrap();
+    let linked = dir.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).unwrap();
+
+    let [group] = baselines
+        .superseded(REPO, 1_700_000_000)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for root in [&linked, &linked.join(""), &linked.join("."), &dangling] {
+        let removal = BaselineStore::remove_file(root, &group);
+        assert!(removal.is_err(), "{}", root.display());
+        assert_eq!(std::fs::read(&png).unwrap(), b"png");
+    }
+    std::fs::create_dir(real.join("child")).unwrap();
+    for root in [real.clone(), real.join("child/..")] {
+        std::fs::create_dir_all(png.parent().unwrap()).unwrap();
+        std::fs::write(&png, b"png").unwrap();
+        BaselineStore::remove_file(&root, &group).unwrap();
+        assert!(real.join(REPO).is_dir());
+        assert!(!real.join(REPO).join(&base_sha).exists());
+    }
 }

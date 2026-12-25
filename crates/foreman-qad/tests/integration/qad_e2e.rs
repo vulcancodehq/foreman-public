@@ -18,7 +18,9 @@ use foreman_protocol::{
     MAX_ARTIFACT_FRAME_BYTES as MAX_F, PeerRole, RpcError, RpcRequest, RpcResponse,
     write_json_frame,
 };
-use foreman_qa::test_support::{MockCapture, MockQaGitHub, MockVision, make_qa_png as make_png};
+use foreman_qa::test_support::{
+    MockCapture, MockQaGitHub, MockQaGitHubSpec, MockVision, make_qa_png as make_png,
+};
 use foreman_qa::*;
 use foreman_qad::broker::{BoxFuture as Bf, *};
 use foreman_qad::config::*;
@@ -49,7 +51,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch};
 use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
-use wiremock::matchers::{any, header, method, path};
+use wiremock::matchers::{any, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const ALL_ROLES: &[PeerRole] = &[
@@ -1890,6 +1892,137 @@ async fn already_assessed_pull_refreshes_its_gate_without_replaying() {
         parse_gate_reasons(gate["output"]["text"].as_str().unwrap()).unwrap(),
         ["qa_review_missing"]
     );
+    rig.tx.send(true).unwrap();
+    rig.task.await.unwrap().unwrap();
+    rig.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_pull_assessments_prune_all_but_the_default_head_and_bases_in_use() {
+    let dir = tempdir().unwrap();
+    let gh = MockServer::start().await;
+    let store = Store::open(dir.path().join("qad.db")).unwrap();
+    let repo_dir = dir.path().join("baselines/acme/app");
+    let (assessed, default_head) = (hex_n('a', 40), hex_n('b', 40));
+    let (in_use, superseded, linked) = (hex_n('c', 40), hex_n('d', 40), hex_n('e', 40));
+    let outside = dir.path().join("outside");
+    for base in [&default_head, &in_use, &superseded, &linked] {
+        store
+            .upsert_qa_baseline(QaBaselineRecord {
+                repo: "acme/app".into(),
+                base_sha: base.clone(),
+                scenario_id: "header".into(),
+                viewport_key: "desktop".into(),
+                dep_manifest_hash: base.clone(),
+                recipe_revision: base.clone(),
+                screenshot_sha256: hex_n('0', 64),
+                artifacts_dir: String::new(),
+                measurements_json: "{}".into(),
+                created_at: 1_600_000_000,
+            })
+            .await
+            .unwrap();
+        let base_dir = if *base == linked {
+            outside.clone()
+        } else {
+            repo_dir.join(base)
+        };
+        std::fs::create_dir_all(base_dir.join("header")).unwrap();
+        std::fs::write(base_dir.join("header/desktop.png"), b"png").unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, repo_dir.join(&linked)).unwrap();
+    let rows = async || {
+        let read = store.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT base_sha FROM qa_baselines ORDER BY base_sha")?;
+            let bases = statement.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(bases.collect::<Result<Vec<_>, _>>()?)
+        });
+        read.await.unwrap()
+    };
+    let has_png = |base: &str| repo_dir.join(base).join("header/desktop.png").is_file();
+
+    let current_head = MockQaGitHub::mount_dynamic(
+        &gh,
+        MockQaGitHubSpec {
+            evidence_repo: "acme/qa-evidence",
+            product_repo: "acme/app",
+            pr: 42,
+            head_sha: &hex_n('1', 40),
+            commit_ev: &hex_n('9', 40),
+            app_ids: APP_IDS,
+            review_id_gh: 901,
+            gate_check_id: 8801,
+        },
+        None,
+    )
+    .await;
+    let png = make_png(32, 32, [8, 24, 32, 255], None);
+    let rig = spawn_qad(
+        dir.path(),
+        gh.uri(),
+        store.clone(),
+        (BTreeMap::from([("header".to_owned(), png.clone())]), ""),
+        (UID_FOUNDER, Default::default()),
+    );
+    let founder = rig.cfg.founder_socket_path.clone();
+    let request = |pr, head: &str, base: &str| {
+        let mut params = managed_assessment(pr, head, base, &png);
+        params.as_object_mut().unwrap().remove("run_id");
+        params
+    };
+    let assess = async |ch: char| {
+        let head = hex_n(ch, 40);
+        current_head.lock().unwrap().clone_from(&head);
+        rpc_ok(&founder, "qa.assess", request(42, &head, &assessed)).await
+    };
+
+    assert_eq!(assess('1').await["base_replays"], 1);
+    let everything = [&assessed, &default_head, &in_use, &superseded, &linked];
+    assert_eq!(rows().await, everything.map(String::clone));
+    assert!(has_png(&superseded));
+
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/commits"))
+        .and(query_param("per_page", "1"))
+        .and(header("authorization", "Bearer ghs_qa"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"sha": default_head}])))
+        .with_priority(1)
+        .mount(&gh)
+        .await;
+    let (active, _release) = rig.broker.gate_token();
+    let running = tokio::spawn({
+        let (founder, params) = (founder.clone(), request(43, &hex_n('7', 40), &in_use));
+        async move { rpc_raw(&founder, "qa.assess", params).await }
+    });
+    active.await.unwrap();
+    assert_eq!(assess('2').await["baseline_hits"], 1);
+    let retained = [&assessed, &default_head, &in_use, &linked].map(String::clone);
+    assert_eq!(rows().await, retained);
+    assert!(!repo_dir.join(&superseded).exists());
+    assert!(has_png(&default_head) && has_png(&in_use) && has_png(&assessed));
+
+    rpc_ok(&founder, "qa.cancel", json!({"repo": "acme/app", "pr": 43})).await;
+    let cancelled = running.await.unwrap();
+    assert_eq!(cancelled.error().unwrap().code, ERR_CANCELLED);
+    assert_eq!(rows().await, retained);
+    assert!(has_png(&in_use));
+
+    let (root, moved) = (dir.path().join("baselines"), dir.path().join("moved"));
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &root).unwrap();
+    assess('4').await;
+    assert_eq!(rows().await, retained);
+    assert!(has_png(&in_use));
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+
+    assess('3').await;
+    let retained = [&assessed, &default_head, &linked].map(String::clone);
+    assert_eq!(rows().await, retained);
+    assert!(!repo_dir.join(&in_use).exists());
+    assert!(has_png(&default_head) && outside.join("header/desktop.png").is_file());
+
     rig.tx.send(true).unwrap();
     rig.task.await.unwrap().unwrap();
     rig.svc.store().shutdown().await.unwrap();

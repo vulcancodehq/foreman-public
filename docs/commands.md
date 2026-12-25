@@ -574,6 +574,8 @@ foreman exec --slot <KIND> [--wait-timeout-ms <MS>] [--lease-ttl-secs <SECS>] [-
 
 Acquires a named resource slot lease (for example `--slot build`) from `foremand`, runs `<COMMAND>...` in its own process group with background lease heartbeats, and releases the lease on exit (propagating the child's exit code). `--lease-ttl-secs` is clamped by `foremand` to `10..=600`.
 
+`foremand` grants 3 build slots by default, because one Cargo build can use every core. To change it, set `governor.max_builds` in the file passed to `foremand --config` and restart `foremand`. `--wait-timeout-ms` waits up to `600000` ms for a slot. If it is `0` or omitted, a full host refuses at once. Waiting callers have no order: any of them can take the next free slot. A refusal or an expired wait reports `concurrency_limit` and exits `2`. If `foremand` is not running, the error contains `failed to connect to Unix socket`.
+
 - Human mode inherits stdin, stdout, and stderr directly for live streaming. `--json` captures up to a 1 MiB tail ring per stream (draining to EOF and trimming split leading UTF-8 bytes when truncated) and emits `lease`, `exit_code`, `stdout`, `stderr`, `stdout_truncated`, and `stderr_truncated`.
 - `SIGTERM` and `SIGINT` are forwarded to the child process group (escalating to `SIGKILL` after a short grace period if any group member survives), the lease is released, and `foreman exec` exits `128 + signal` (suppressing `--json` stdout output on signal termination).
 - Terminal `slot.heartbeat` errors (such as a revoked capability or missing/expired lease) immediately terminate the child process group, emit the scrubbed error on stderr (plus the standard CLI JSON error envelope on stdout when `--json` is set), and exit `2`.

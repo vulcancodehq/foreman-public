@@ -253,3 +253,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-17 (#1666): `skills/review-rubric.md` replaces the severities `blocking`, `advisory` and `question` with `blocker`, `high`, `medium` and `low`, ties the verdict to them, and keeps a finding raised again at least as severe. `hosts/claude/README.md`, `README.md` and `skills/implement/references/review-loop.md` describe the new headers, the review-mode line and replies only to argued findings.
 
 - 2026-12-17 (#1670): `foreman-reviewerd` selects single or split reviews again, as `bin/selection.mjs`, `bin/worker-split.mjs` and `bin/backend.mjs` did, from its own `review_mode` and `split_min_lines` in `/etc/pair/reviewerd.json`. `hosts/claude/README.md` describes the selection, the split review, the review-mode line and the `review_mode` and `verification` result fields.
+
+- 2026-12-25 (#2053): `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `hosts/claude/README.md` tell Foreman lanes to wait up to 10 minutes for a build slot.

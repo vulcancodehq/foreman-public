@@ -57,6 +57,25 @@ fn daemon_validates_cpu_pressure_configuration() {
 }
 
 #[test]
+fn build_slot_limit_defaults_to_three_and_accepts_positive_overrides() {
+    for (yaml, expected) in [
+        ("{}", Some(3)),
+        ("governor: {max_lanes: 20}", Some(3)),
+        ("governor: {max_builds: 5}", Some(5)),
+        ("governor: {max_builds: 0}", None),
+    ] {
+        let cfg = DaemonConfig::from_yaml_str(yaml);
+        match expected {
+            Some(limit) => assert_eq!(cfg.unwrap().governor.max_builds, limit, "{yaml}"),
+            None => assert!(
+                matches!(cfg, Err(ForemandError::InvalidConfig { .. })),
+                "{yaml}: {cfg:?}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn validates_loopback_secrets_paths_lexical_parent_and_identities() {
     for raw in ["0.0.0.0:7432", "[::]:7432", "192.168.1.50:7432"] {
         let mut cfg = DaemonConfig::default();

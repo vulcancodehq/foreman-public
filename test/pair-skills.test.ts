@@ -142,7 +142,7 @@ test("Pair skills and host wrappers drop legacy mjs runners and adopt decoupled 
   ]) {
     const text = readFileSync(file, "utf8");
     assert.ok(
-      text.includes("foreman exec --slot build --"),
+      text.includes("foreman exec --slot build --wait-timeout-ms 600000 --"),
       `${file}: missing build-slot governance command`,
     );
   }

@@ -73,7 +73,7 @@ jobs:
             printf '%s\n' "$files"
             match() { grep -qE "$1|$shared" <<<"$files" && echo true || echo false; }
             workflow=$(match '^(packages/workflow|contract)/')
-            rust=$(grep -qE '^(Cargo\.toml|Cargo\.lock|clippy\.toml|rust-toolchain\.toml|\.node-version|\.github/workflows/ci\.yml|verification/impact-map\.yaml|scripts/(check-rust-invariants|rust-source-ratchets|triage-impact|impact-map)\.ts|scripts/rust-lint-budget\.json)$|^(crates|contract|packaging|scripts/(launchd|packaging|qa)|test/fixtures/state)/' <<<"$files" && echo true || echo false)
+            rust=$(grep -qE '^(Cargo\.toml|Cargo\.lock|\.cargo/config\.toml|clippy\.toml|rust-toolchain\.toml|\.node-version|\.github/workflows/ci\.yml|verification/impact-map\.yaml|scripts/(check-rust-invariants|rust-source-ratchets|triage-impact|impact-map)\.ts|scripts/rust-lint-budget\.json)$|^(crates|contract|packaging|scripts/(launchd|packaging|qa)|test/fixtures/state)/' <<<"$files" && echo true || echo false)
             formal=$(match '^(verification/|\.agents/skills/verify-|scripts/verify-formal\.ts$)')
           else
             echo "No reachable passing base; running every suite."

@@ -649,8 +649,8 @@ async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitRe
         "refs/heads",
     ];
     let heads = snapshot_git(mirror_path, &heads).await?;
-    if let Ok((_, digest)) = repo.open_unchanged(sha)
-        && check_refs(target, &heads).await.is_ok()
+    if let Ok((dir, digest)) = repo.open_unchanged(sha)
+        && check_packed_refs(&dir, target, &heads).is_ok()
     {
         return Ok(digest);
     }
@@ -743,6 +743,40 @@ async fn check_refs(snapshot: &Path, heads: &[u8]) -> GitResult<()> {
     let refs = ["for-each-ref", "--format=%(objectname) %(refname)"];
     if snapshot_git(snapshot, &refs).await? != heads {
         return Err(invalid_snapshot(snapshot, "refs differ from the mirror"));
+    }
+    Ok(())
+}
+
+fn parse_packed_ref_line(line: &str) -> Option<(&str, &str)> {
+    let (oid, name) = line.split_once(' ')?;
+    let valid_oid = validate_commit_sha(oid).ok().as_deref() == Some(oid);
+    let valid_name = name.starts_with("refs/remotes/origin/")
+        && !name.bytes().any(|byte| byte.is_ascii_whitespace());
+    (valid_oid && valid_name).then_some((oid, name))
+}
+
+fn check_packed_refs(dir: &OwnedFd, path: &Path, heads: &[u8]) -> GitResult<()> {
+    let raw = read_snapshot_file(dir, path, c"packed-refs")?;
+    if raw.contains(&b'\r') || (!raw.is_empty() && !raw.ends_with(b"\n")) {
+        return Err(invalid_snapshot(path, "malformed packed-refs line endings"));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| invalid_snapshot(path, "packed-refs is not UTF-8"))?;
+    let mut actual = Vec::with_capacity(heads.len());
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 && line.starts_with("# pack-refs with:") {
+            continue;
+        }
+        let Some((oid, name)) = parse_packed_ref_line(line) else {
+            return Err(invalid_snapshot(path, "unexpected packed-refs entry"));
+        };
+        actual.extend_from_slice(oid.as_bytes());
+        actual.push(b' ');
+        actual.extend_from_slice(name.as_bytes());
+        actual.push(b'\n');
+    }
+    if actual.as_slice() != heads {
+        return Err(invalid_snapshot(path, "refs differ from the mirror"));
     }
     Ok(())
 }
@@ -1406,5 +1440,87 @@ mod tests {
         );
 
         assert!(bases.remove_base_tree(&slug, &sha).await.unwrap());
+    }
+
+    #[test]
+    fn packed_refs_comparison_validates_in_process_and_rejects_drift() {
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let heads =
+            format!("{sha_a} refs/remotes/origin/main\n{sha_b} refs/remotes/origin/topic\n");
+        let header = "# pack-refs with: peeled fully-peeled sorted \n";
+
+        for (case, content, expected_heads, should_pass) in [
+            (
+                "matching packed-refs with header",
+                format!("{header}{heads}").into_bytes(),
+                heads.as_bytes(),
+                true,
+            ),
+            (
+                "empty repo with header only",
+                header.as_bytes().to_vec(),
+                b"".as_slice(),
+                true,
+            ),
+            (
+                "mismatched ref oid",
+                format!(
+                    "{header}{sha_b} refs/remotes/origin/main\n{sha_b} refs/remotes/origin/topic\n"
+                )
+                .into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "extra replace ref",
+                format!("{header}{heads}{sha_a} refs/replace/{sha_b}\n").into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "peeled tag line rejected",
+                format!("{header}{heads}^{sha_a}\n").into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "unexpected comment line rejected",
+                format!("{header}# extra comment\n{heads}").into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "unsorted refs rejected",
+                format!(
+                    "{header}{sha_b} refs/remotes/origin/topic\n{sha_a} refs/remotes/origin/main\n"
+                )
+                .into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "uppercase sha rejected",
+                format!(
+                    "{header}{} refs/remotes/origin/main\n{sha_b} refs/remotes/origin/topic\n",
+                    "A".repeat(40)
+                )
+                .into_bytes(),
+                heads.as_bytes(),
+                false,
+            ),
+            (
+                "non-utf8 rejected",
+                vec![0xff, 0xfe, b'\n'],
+                heads.as_bytes(),
+                false,
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("packed-refs"), content).unwrap();
+            let dir = open_pinned_dir(tmp.path()).unwrap();
+            let result = check_packed_refs(&dir, tmp.path(), expected_heads);
+            assert_eq!(result.is_ok(), should_pass, "{case}: {result:?}");
+        }
     }
 }

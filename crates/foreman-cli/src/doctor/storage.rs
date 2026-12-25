@@ -338,8 +338,21 @@ mod spotlight {
         let Some(status_json) = status_json else {
             return finding(CheckStatus::Skip, "foremand status unavailable", None);
         };
+        let (roots, missing) = collect_roots(status_json);
+        let results = if roots.is_empty() {
+            Vec::new()
+        } else {
+            match inspect(roots) {
+                Ok(results) => results,
+                Err(err) => return finding(CheckStatus::Skip, err, None),
+            }
+        };
+        summarize(results, &missing)
+    }
+
+    fn collect_roots(status_json: &Value) -> (BTreeSet<PathBuf>, Vec<&'static str>) {
         let mut missing = Vec::new();
-        let roots: BTreeSet<_> = ROOT_FIELDS
+        let mut roots: BTreeSet<_> = ROOT_FIELDS
             .into_iter()
             .filter_map(
                 |field| match status_json.get(field).and_then(Value::as_str) {
@@ -351,15 +364,33 @@ mod spotlight {
                 },
             )
             .collect();
-        let results = if roots.is_empty() {
-            Vec::new()
-        } else {
-            match inspect(roots) {
-                Ok(results) => results,
-                Err(err) => return finding(CheckStatus::Skip, err, None),
-            }
+        if let Some(path) = status_json
+            .get("caches_dir")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+        {
+            roots.insert(PathBuf::from(path));
+        }
+        for worktrees in existing_repo_worktrees(status_json) {
+            roots.insert(worktrees);
+        }
+        (roots, missing)
+    }
+
+    fn existing_repo_worktrees(status_json: &Value) -> Vec<PathBuf> {
+        let Some(repos) = status_json.get("repos").and_then(Value::as_array) else {
+            return Vec::new();
         };
-        summarize(results, &missing)
+        repos
+            .iter()
+            .filter_map(|repo| {
+                repo.get("checkout_path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+            })
+            .map(|checkout| PathBuf::from(checkout).join(".worktrees"))
+            .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+            .collect()
     }
 
     fn summarize(results: Vec<RootFinding>, missing: &[&str]) -> DoctorCheck {

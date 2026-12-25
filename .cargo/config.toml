@@ -1,0 +1,4 @@
+# libtest starts one thread per core. The process and filesystem tests then contend in the kernel,
+# which costs CPU without saving time. A value already in the environment wins.
+[env]
+RUST_TEST_THREADS = "4"

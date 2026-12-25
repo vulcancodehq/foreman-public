@@ -118,6 +118,8 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'macos-15' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 40
+    env:
+      RUST_TEST_THREADS: "3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0

@@ -67,6 +67,8 @@ Use real child processes, signals, pipes or lock files only when their interacti
 
 A child that another test thread spawns holds a copy of every open descriptor until it execs, and on macOS it keeps a pipe or socket that was still being created. A Rust test must not assert that a listener refuses connections, or that a pipe reaches end of file, the moment it closes its own end while other tests in the executable spawn children. Exclude those spawns for the descriptor's whole lifetime, as the `foreman-ipc` unit tests do with `test_spawn_guard`.
 
+`.cargo/config.toml` runs each Rust test executable with 4 threads. Set `RUST_TEST_THREADS` to override it for one run.
+
 A crate with more than one Rust integration suite links them into one test executable: `tests/integration/main.rs` declares each suite as a module. Add a suite there rather than as another `tests/*.rs` file, which links a separate executable, and run it alone with `cargo test -p <crate> --test integration <suite>::`. The filter matches substrings, so no other suite name in the crate may end with `<suite>`. Suites share one process, so a Rust integration test must not change process-wide state such as environment variables, the current directory or the umask.
 
 A new shared test should finish well under a second. If it cannot, explain why in the PR body. Prefer one process-boundary test for a mechanism plus fast data-driven coverage of its decisions. See [development](development.md#continuous-integration) for how the shared and serial groups run.

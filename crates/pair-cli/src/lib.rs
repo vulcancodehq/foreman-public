@@ -93,6 +93,11 @@ enum Command {
     /// Event-driven check waiter via `foremand` (`events.subscribe`).
     WaitChecks(WaitChecksArgs),
     /// Push a single verified commit via `relay.sock` GraphQL `createCommitOnBranch`.
+    ///
+    /// GitHub creates a new server-side commit whose returned `oid` differs from local `git HEAD`,
+    /// which is left unchanged. For the pushed commit, use the returned `oid`, not local
+    /// `git rev-parse HEAD`, for `--head` (`pair review`, `pair merge-plan`), `Evidence result:` and
+    /// `Evidence covers:`.
     Push(PushArgs),
     /// Query QA gate status via `qa-lane.sock` or `qa-founder.sock` (`qa.status`).
     StatusQa(StatusQaArgs),

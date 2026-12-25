@@ -23,6 +23,7 @@ use foreman_runtime::{
 use foreman_store::test_support::{
     make_issue, make_pull as store_pull, make_relation, make_repo, starting_lane,
 };
+use foreman_store::tracker::PullEffects;
 use foreman_store::{
     IssueRecord, LaneRecord, LaneTransition, NoticeRecord, PortLeaseRecord, PrFilesUpdate,
     PullRecord, RepoRecord, Store, StoredCommitCheck, StoredMainHealthCommit, format_rfc3339_utc,
@@ -1958,9 +1959,9 @@ async fn lane_exit_ignores_historical_merges_and_prefers_an_open_pull() {
                 merged.updated_at = T0;
                 put_pull(&h, merged).await;
             }
-            let mut pull = make_pull(pr, state, &base, vec![issue], MergeableLocal::Clean);
-            pull.updated_at = T0;
-            put_pull(&h, pull).await;
+            for state in ["open", state] {
+                record_pull(&h, pr, issue, "main", (state, T0)).await;
+            }
         }
         release.send(true).unwrap();
         let event = wait_for_event(&mut events, |event| {
@@ -1976,6 +1977,254 @@ async fn lane_exit_ignores_historical_merges_and_prefers_an_open_pull() {
         );
         assert_eq!(get_lane(&h, &id).await.pr_number, next.map(|(pr, _)| pr));
     }
+    h.shutdown().await.unwrap();
+}
+
+/// What Foreman stored about one pull request: number offset, base branch, and each state with
+/// GitHub's time for it.
+type PullHistory = (u64, &'static str, &'static [(&'static str, i64)]);
+
+struct ExitCase {
+    name: &'static str,
+    pulls: &'static [PullHistory],
+    issue_closed: bool,
+    bound: bool,
+    state: LaneState,
+    pr: Option<u64>,
+}
+
+impl ExitCase {
+    const MERGED: &[(&str, i64)] = &[("open", T0), ("merged", T0)];
+
+    fn all() -> Vec<Self> {
+        let open_issue = |name, pulls, state, pr| Self {
+            name,
+            pulls,
+            issue_closed: false,
+            bound: false,
+            state,
+            pr,
+        };
+        let (merged, exited) = (LaneState::Merged, LaneState::Exited);
+        let unseen: &[PullHistory] = &[(0, "main", &[("merged", T0)])];
+        let release: &[PullHistory] = &[(0, "release/1", Self::MERGED)];
+        vec![
+            open_issue("default", &[(0, "main", Self::MERGED)], merged, Some(0)),
+            open_issue("release", release, exited, None),
+            open_issue("never seen open", unseen, exited, None),
+            open_issue(
+                "edited after launch",
+                &[(
+                    0,
+                    "main",
+                    &[("open", T0 - 2), ("merged", T0 - 1), ("merged", T0 + 5)],
+                )],
+                exited,
+                None,
+            ),
+            open_issue(
+                "default behind a release merge",
+                &[(0, "main", Self::MERGED), (1, "release/1", Self::MERGED)],
+                merged,
+                Some(0),
+            ),
+            open_issue(
+                "default behind an open pull",
+                &[(0, "main", Self::MERGED), (1, "main", &[("open", T0)])],
+                merged,
+                Some(0),
+            ),
+            open_issue("open", &[(0, "main", &[("open", T0)])], exited, Some(0)),
+            Self {
+                issue_closed: true,
+                ..open_issue("closed issue", unseen, merged, Some(0))
+            },
+            Self {
+                bound: true,
+                ..open_issue("already bound", release, merged, Some(0))
+            },
+        ]
+    }
+
+    async fn store(&self, h: &ForemandDaemon, id: &str, issue: u64) {
+        let first = issue * 10;
+        if self.bound {
+            let store = &h.core().store;
+            assert!(store.bind_armed_lane_pr(id, first).await.unwrap());
+        }
+        for (offset, base_ref, states) in self.pulls {
+            for (state, at) in *states {
+                record_pull(h, first + offset, issue, base_ref, (state, *at)).await;
+            }
+        }
+        if self.issue_closed {
+            put_issue(h, make_issue("acme/app", issue, "closed")).await;
+        }
+    }
+
+    async fn assert_settled(&self, h: &ForemandDaemon, id: &str, issue: u64) -> LaneRecord {
+        let lane = get_lane(h, id).await;
+        let expected = (self.state, self.pr.map(|offset| issue * 10 + offset));
+        assert_eq!((lane.state, lane.pr_number), expected, "{}", self.name);
+        let workspace = Path::new(lane.workspace_path.as_deref().unwrap());
+        let kept = self.state == LaneState::Exited;
+        assert_eq!(workspace.exists(), kept, "{}", self.name);
+        lane
+    }
+}
+
+async fn record_pull(
+    h: &ForemandDaemon,
+    pr: u64,
+    issue: u64,
+    base_ref: &str,
+    (state, updated_at): (&str, i64),
+) {
+    let base = "a".repeat(40);
+    let mut pull = make_pull(pr, state, &base, vec![issue], MergeableLocal::Clean);
+    pull.updated_at = updated_at;
+    let head = pull.head_sha.clone();
+    let effects = PullEffects {
+        base_ref: Some(base_ref.to_owned()),
+        ..PullEffects::default()
+    };
+    let store = &h.core().store;
+    store
+        .upsert_pull_with_effects(pull, effects, T0)
+        .await
+        .unwrap();
+    if state == "open" {
+        let files = PrFilesUpdate {
+            repo: "acme/app",
+            pr_number: pr,
+            head_sha: &head,
+            files: vec![format!("pulls/{pr}.rs")],
+            updated_at,
+        };
+        store.set_pr_files(files).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_exit_or_stop_records_only_a_merge_that_settles_the_lane() {
+    let tmp = TempDir::new().unwrap();
+    let (h, broker, runtime) = start_env(tmp.path(), false, 53_100).await;
+    let sock = h.socket_path();
+    let store = &h.core().store;
+    let base = "a".repeat(40);
+    register_repo(sock, None, &base, CFG_YAML).await;
+    let mut lanes = 0;
+    let cases = ExitCase::all().into_iter().map(|case| (case, false));
+    let cases = cases.chain(ExitCase::all().into_iter().map(|case| (case, true)));
+    for ((case, stopped), issue) in cases.zip(1..) {
+        put_issue(&h, ready_issue(issue, &base, &[&format!("src/{issue}.rs")])).await;
+        let mut events = h.core().subscribe_events();
+        let release = (!stopped).then(|| runtime.gate_next_successful_exit());
+        let launched = launch_one(sock, issue).await;
+        let id = jstr(&launched, "attempt_id");
+        case.store(&h, &id, issue).await;
+        if let Some(release) = release {
+            release.send(true).unwrap();
+            wait_for_event(&mut events, |event| {
+                matches!(event, WatchEvent::LaneExited { attempt_id, .. }
+                    if attempt_id.to_string() == id)
+            })
+            .await;
+            let lifecycle = h.try_lifecycle().unwrap();
+            wait_until(
+                || async { lifecycle.attempt_lock_waiters(&id) == 0 },
+                "the exit releases the attempt",
+            )
+            .await;
+        } else {
+            let stopped = stop_kill(sock, &id).await;
+            assert_eq!(stopped["new_state"], json!(case.state), "{}", case.name);
+        }
+        let lane = case.assert_settled(&h, &id, issue).await;
+        assert!(lane.exit_cause.is_some());
+        assert!(broker.is_revoked(juuid(&launched, "capability_id")));
+        assert_eq!(store.port_slot_for_attempt(&id).await.unwrap(), None);
+        rpc_ok(sock, "verify", json!({"repo": "acme/app"})).await;
+        case.assert_settled(&h, &id, issue).await;
+        for (offset, base_ref, states) in case.pulls {
+            if let [("open", _)] = states {
+                let closed = ("closed", T0);
+                record_pull(&h, issue * 10 + offset, issue, base_ref, closed).await;
+            }
+        }
+        lanes += 1;
+    }
+    let exits = lane_watch_events(&h).await;
+    let exits = exits.iter().filter(|e| e.kind_str() == "lane_exited");
+    assert_eq!(exits.count(), lanes);
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_records_only_a_merge_that_settles_the_lane() {
+    let tmp = TempDir::new().unwrap();
+    let (h, _) = start_pr_binding_daemon(tmp.path()).await;
+    let workspaces = h.try_lifecycle().unwrap().workspaces_root().to_path_buf();
+    let mut lanes = Vec::new();
+    for (case, issue) in ExitCase::all().into_iter().zip(1..) {
+        put_issue(&h, make_issue("acme/app", issue, "open")).await;
+        let id = Uuid::new_v4().to_string();
+        let workspace = workspaces.join(format!("issue-{issue}"));
+        fs::create_dir_all(&workspace).unwrap();
+        let lane = LaneRecord {
+            workspace_path: Some(workspace.to_string_lossy().into_owned()),
+            ..lane_row(&id, issue, LaneState::Running, Uuid::new_v4())
+        };
+        h.core().store.insert_lane(lane).await.unwrap();
+        case.store(&h, &id, issue).await;
+        lanes.push((case, id, issue));
+    }
+    h.shutdown().await.unwrap();
+
+    let (h, _) = start_pr_binding_daemon(tmp.path()).await;
+    for (case, id, issue) in &lanes {
+        case.assert_settled(&h, id, *issue).await;
+    }
+    rpc_ok(h.socket_path(), "verify", json!({"repo": "acme/app"})).await;
+    for (case, id, issue) in &lanes {
+        case.assert_settled(&h, id, *issue).await;
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_exit_settles_a_merge_that_rearm_bound_during_its_revocation() {
+    let tmp = TempDir::new().unwrap();
+    let (h, broker, runtime) = start_env(tmp.path(), false, 53_300).await;
+    let sock = h.socket_path();
+    let store = &h.core().store;
+    let base = "a".repeat(40);
+    register_repo(sock, None, &base, CFG_YAML).await;
+    put_issue(&h, ready_issue(1, &base, &["src/a.rs"])).await;
+    let mut events = h.core().subscribe_events();
+    let exit = runtime.gate_next_successful_exit();
+    let launched = launch_one(sock, 1).await;
+    let id = jstr(&launched, "attempt_id");
+    let GateControl { entered, release } = broker.gate_revoke(juuid(&launched, "capability_id"));
+    exit.send(true).unwrap();
+    entered.await.unwrap();
+    assert!(store.bind_armed_lane_pr(&id, 51).await.unwrap());
+    record_pull(&h, 51, 1, "main", ("merged", T0)).await;
+    assert!(store.merged_pulls("acme/app").await.unwrap().is_empty());
+    release.send(()).unwrap();
+
+    let event = wait_for_event(&mut events, |event| event.kind_str() == "lane_exited").await;
+    assert!(
+        matches!(&event, WatchEvent::LaneExited { pr: Some(51), outcome: Some(outcome), .. }
+            if outcome == "completed"),
+        "{event:?}"
+    );
+    wait_until(
+        || async { get_lane(&h, &id).await.state == LaneState::Merged },
+        "the bound merge settles the lane",
+    )
+    .await;
+    assert_eq!(get_lane(&h, &id).await.pr_number, Some(51));
     h.shutdown().await.unwrap();
 }
 
@@ -3060,6 +3309,61 @@ async fn pull_ingest_binds_a_lane_when_its_concurrent_exit_has_no_pr() {
     }
 
     assert_eq!(get_lane(&h, &id).await.pr_number, Some(51));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_merge_delivered_during_an_exit_settles_the_lane_once() {
+    let tmp = TempDir::new().unwrap();
+    let (h, broker) = start_pr_binding_daemon(tmp.path()).await;
+    let store = &h.core().store;
+    let id = Uuid::new_v4().to_string();
+    let cap = Uuid::new_v4();
+    put_issue(&h, make_issue("acme/app", 41, "open")).await;
+    store
+        .insert_lane(lane_row(&id, 41, LaneState::Running, cap))
+        .await
+        .unwrap();
+    let webhook = WhClient::new(h.webhook_addr().unwrap(), Some(PR_BINDING_WEBHOOK_SECRET));
+    let pull = |action: &str, merged: bool| {
+        json!({
+            "action": action,
+            "repository": { "full_name": "acme/app" },
+            "pull_request": {
+                "number": 51, "state": if merged { "closed" } else { "open" }, "merged": merged,
+                "body": "Closes #41", "updated_at": format_rfc3339_utc(T0 + 20),
+                "head": { "sha": "b".repeat(40), "ref": "fix/41-synthetic" },
+                "base": { "sha": "a".repeat(40), "ref": "main" }
+            }
+        })
+    };
+    webhook
+        .ok("pull_request", "opened", pull("opened", false))
+        .await;
+
+    let GateControl { entered, release } = broker.gate_revoke(cap);
+    let lifecycle = h.try_lifecycle().unwrap();
+    let (stopped, delivered, ()) = tokio::join!(
+        stop_kill(h.socket_path(), &id),
+        async {
+            entered.await.unwrap();
+            webhook
+                .ok("pull_request", "merged", pull("closed", true))
+                .await
+        },
+        async {
+            wait_until(
+                || async { lifecycle.attempt_lock_waiters(&id) >= 2 },
+                "the merge waits for the exit",
+            )
+            .await;
+            release.send(()).unwrap();
+        }
+    );
+    assert_eq!(stopped["new_state"], "merged");
+    assert_eq!(delivered["detail"]["merged"], true);
+    let lane = get_lane(&h, &id).await;
+    assert_eq!((lane.state, lane.pr_number), (LaneState::Merged, Some(51)));
     h.shutdown().await.unwrap();
 }
 

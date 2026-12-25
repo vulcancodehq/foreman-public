@@ -36,6 +36,7 @@ use super::lane_result::{ExitLane, ResolvedExit};
 use super::linked_pulls::linked_pull;
 use super::output_log::{CaptureEnd, EndReason, GenerationCapture};
 use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment};
+use super::verify::DefaultMerges;
 use super::{
     AutoParkedProcess, GenerationHandle, GenerationPhase, LaneLifecycle, LaneSelector,
     RetireLaneOutcome, StopResult, is_terminal_state, parse_attempt_uuid, parse_cap,
@@ -861,6 +862,7 @@ impl LaneLifecycle {
         let (outcome, _) = exited;
         let attempt_key = target.attempt_id.to_string();
         self.release_build_slots(&attempt_key).await;
+        let lane = self.core.store.get_lane(&attempt_key).await.unwrap_or(lane);
         let now = self.core.clock.now_unix();
         if let Some(lane) = &lane
             && !departing
@@ -868,6 +870,7 @@ impl LaneLifecycle {
         {
             self.settle_interrupted_lane(lane, now, Some(outcome), ended)
                 .await?;
+            self.settle_exit_after_merge(&attempt_key).await?;
             return Ok(());
         }
         let subject = ExitLane {
@@ -898,6 +901,7 @@ impl LaneLifecycle {
                     leases,
                 )
                 .await?;
+                self.settle_exit_after_merge(&lane.attempt_id).await?;
             }
             _ => {
                 self.core
@@ -960,15 +964,18 @@ impl LaneLifecycle {
         cause: &str,
         file: LaneResultFile,
     ) -> ResolvedExit {
-        let pulls = self.core.store.list_pulls(lane.repo, None).await;
-        if let Err(error) = &pulls {
+        let pull = self.read_exit_pull(lane).await.unwrap_or_else(|error| {
             warn!(repo = lane.repo, issue = lane.issue, %error, "could not read linked PR for lane exit");
-        }
-        let pull = pulls
-            .as_deref()
-            .ok()
-            .and_then(|pulls| exit_pull(lane, pulls));
-        ResolvedExit::resolve(file, exit, cause, pull)
+            None
+        });
+        ResolvedExit::resolve(file, exit, cause, pull.as_ref())
+    }
+
+    async fn read_exit_pull(&self, lane: &ExitLane<'_>) -> ForemandResult<Option<PullRecord>> {
+        let closed = self.issue_closed(lane.repo, lane.issue).await?;
+        let merges = self.default_merges(lane.repo).await?;
+        let pulls = self.core.store.list_pulls(lane.repo, None).await?;
+        Ok(exit_pull(lane, pulls, closed, &merges))
     }
 
     pub async fn stop_lane(
@@ -1010,6 +1017,9 @@ impl LaneLifecycle {
             .settle_stopped_lane(&latest, stopped, StopSettlement::Operator)
             .await;
         result.new_state = match settled {
+            Ok(LaneState::Exited) if latest.state != LaneState::Exited => {
+                self.settle_exit_after_merge(&latest.attempt_id).await?
+            }
             Ok(state) => state,
             Err(ForemandError::Store(foreman_store::StoreError::InvalidLaneTransition {
                 from,
@@ -1546,20 +1556,30 @@ fn watched_exit_cause(outcome: LaneExitOutcome, login_failure: Option<bool>) -> 
     }
 }
 
-fn exit_pull<'a>(lane: &ExitLane<'_>, pulls: &'a [PullRecord]) -> Option<&'a PullRecord> {
+fn exit_pull(
+    lane: &ExitLane<'_>,
+    pulls: Vec<PullRecord>,
+    issue_closed: bool,
+    merges: &DefaultMerges,
+) -> Option<PullRecord> {
+    let unbound = lane.pr.is_none();
+    let settles = |pr: &PullRecord| {
+        lane.started_at
+            .zip(merges.settling(pr, lane.issue, issue_closed))
+            .is_some_and(|(start, at)| at >= start)
+    };
     pulls
-        .iter()
+        .into_iter()
         .filter(|pr| linked_pull(pr, lane.issue, lane.pr))
         .filter(|pr| {
             pr.state.eq_ignore_ascii_case("open")
                 || (pr.state.eq_ignore_ascii_case("merged")
-                    && (lane.pr == Some(pr.number)
-                        || lane.started_at.is_some_and(|start| pr.updated_at >= start)))
+                    && (lane.pr == Some(pr.number) || settles(pr)))
         })
         .max_by_key(|pr| {
             (
                 lane.pr == Some(pr.number),
-                pr.state.eq_ignore_ascii_case("open"),
+                pr.state.eq_ignore_ascii_case("merged") == unbound,
                 pr.number,
             )
         })

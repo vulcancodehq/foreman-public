@@ -117,6 +117,15 @@ struct PullLedger {
     last_id: u64,
     follow_ups: Vec<OwedFollowUp>,
     base_refs: BTreeMap<u64, String>,
+    merged_pulls: BTreeMap<u64, MergedPull>,
+}
+
+/// A merge recorded for a pull request that was known while it was open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedPull {
+    pub base_ref: String,
+    /// GitHub's time when the merge was first recorded. Later edits do not move it.
+    pub merged_at: i64,
 }
 
 /// Kept beside the watch baseline in `repo_watch_state`, because a repository that is still silent
@@ -151,9 +160,16 @@ pub(crate) fn record_pull_ledger(
     base_ref: Option<String>,
     now: i64,
 ) -> StoreResult<Vec<OwedFollowUp>> {
+    let open = pull.state.eq_ignore_ascii_case("open");
+    let oldest_lane = if open {
+        None
+    } else {
+        oldest_unsettled_lane_on(tx, &pull.repo)?
+    };
     update_ledger_on(tx, &pull.repo, now, |ledger| {
-        if !pull.state.eq_ignore_ascii_case("open") {
-            ledger.base_refs.remove(&pull.number);
+        if !open {
+            let known = ledger.base_refs.remove(&pull.number);
+            ledger.record_merge(pull, known, base_ref, oldest_lane);
         } else if let Some(name) = base_ref {
             ledger.base_refs.insert(pull.number, name);
         }
@@ -162,6 +178,15 @@ pub(crate) fn record_pull_ledger(
             .map(|action| ledger.owe(pull.number, action))
             .collect()
     })
+}
+
+fn oldest_unsettled_lane_on(tx: &Transaction<'_>, repo: &str) -> StoreResult<Option<i64>> {
+    Ok(tx.query_row(
+        "SELECT MIN(started_at) FROM lanes
+         WHERE repo = ?1 AND state IN ('starting', 'running', 'parked_armed', 'resuming', 'exited')",
+        [repo],
+        |row| row.get(0),
+    )?)
 }
 
 /// Adds the lanes that `settled` lists to the same stored follow-up.
@@ -196,6 +221,28 @@ pub(crate) fn settle_arm_on(
 }
 
 impl PullLedger {
+    /// Drops the merges that no unsettled lane is old enough to match.
+    fn record_merge(
+        &mut self,
+        pull: &PullRecord,
+        known: Option<String>,
+        observed: Option<String>,
+        oldest_lane: Option<i64>,
+    ) {
+        if pull.state.eq_ignore_ascii_case("merged")
+            && let Some(known) = known
+        {
+            let merge = MergedPull {
+                base_ref: observed.unwrap_or(known),
+                merged_at: pull.updated_at,
+            };
+            self.merged_pulls.insert(pull.number, merge);
+        }
+        self.merged_pulls.retain(|&number, merge| {
+            number == pull.number || oldest_lane.is_some_and(|start| merge.merged_at >= start)
+        });
+    }
+
     fn owe(&mut self, pr: u64, action: PullFollowUp) -> OwedFollowUp {
         let stored = self.follow_ups.iter().map(|owed| owed.id).max();
         self.last_id = self.last_id.max(stored.unwrap_or_default()) + 1;
@@ -457,6 +504,13 @@ impl Store {
     pub async fn pull_base_ref(&self, repo: &str, pr: u64) -> StoreResult<Option<String>> {
         let repo = repo.to_owned();
         self.read(move |conn| Ok(read_ledger_on(conn, &repo)?.base_refs.remove(&pr)))
+            .await
+    }
+
+    /// Merges that an unsettled lane of the repository can still match, by pull request.
+    pub async fn merged_pulls(&self, repo: &str) -> StoreResult<BTreeMap<u64, MergedPull>> {
+        let repo = repo.to_owned();
+        self.read(move |conn| Ok(read_ledger_on(conn, &repo)?.merged_pulls))
             .await
     }
 
@@ -936,9 +990,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TempStore, make_pull, make_repo};
+    use crate::test_support::{TempStore, make_pull, make_repo, starting_lane};
     use crate::tracker::PullEffects;
     use crate::{SchemaProfile, run_migrations};
+    use foreman_protocol::LaneState;
 
     type Rows = &'static [(&'static str, &'static str)];
 
@@ -1038,6 +1093,61 @@ mod tests {
                 settled = Some(arm);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_kept_while_an_unsettled_lane_can_match_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(&path).unwrap();
+        let repo = "org/app";
+        store.upsert_repo(make_repo(repo)).await.unwrap();
+        let record = async |store: &Store, pr: u64, state: &str, at: i64| {
+            let mut pull = make_pull(repo, pr, "a", "b");
+            pull.state = state.to_owned();
+            pull.updated_at = at;
+            let effects = PullEffects {
+                base_ref: Some("main".to_owned()),
+                ..PullEffects::default()
+            };
+            store
+                .upsert_pull_with_effects(pull, effects, at)
+                .await
+                .unwrap();
+            let merges = store.merged_pulls(repo).await.unwrap();
+            merges
+                .into_iter()
+                .map(|(pr, merge)| (pr, merge.merged_at))
+                .collect::<Vec<_>>()
+        };
+        for (id, started_at) in [("old", 100), ("new", 200)] {
+            let lane = crate::LaneRecord {
+                state: LaneState::Exited,
+                started_at,
+                ..starting_lane(id, repo, started_at.unsigned_abs(), 1)
+            };
+            store.insert_lane(lane).await.unwrap();
+        }
+        for pr in 1..=6 {
+            record(&store, pr, "open", 50).await;
+        }
+        assert_eq!(record(&store, 1, "merged", 99).await, [(1, 99)]);
+        assert_eq!(record(&store, 2, "merged", 100).await, [(2, 100)]);
+        assert_eq!(record(&store, 2, "merged", 300).await, [(2, 100)]);
+        assert_eq!(record(&store, 3, "closed", 150).await, [(2, 100)]);
+        assert_eq!(record(&store, 9, "merged", 150).await, [(2, 100)]);
+        store.shutdown().await.unwrap();
+
+        let store = Store::open(&path).unwrap();
+        let both = [(2, 100), (4, 250)];
+        assert_eq!(record(&store, 4, "merged", 250).await, both);
+        let ended = |ended_at| crate::LaneTransition::Retired { ended_at };
+        store.transition_lane("old", ended(260)).await.unwrap();
+        assert_eq!(record(&store, 3, "closed", 260).await, [(4, 250)]);
+        store.transition_lane("new", ended(270)).await.unwrap();
+        assert_eq!(record(&store, 5, "merged", 280).await, [(5, 280)]);
+        assert_eq!(record(&store, 6, "merged", 290).await, [(6, 290)]);
+        store.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -34,14 +34,15 @@ LaneTargets == [Starting |-> {"Running", "Exited", "Retired"},
 Init ==
     /\ daemonUp = TRUE
     /\ lane = [state |-> "Starting", retirement |-> "None", spawnAttempted |-> FALSE,
-               persistedPid |-> 0, capabilityId |-> 0, boundPr |-> 0, resumedFrom |-> "None"]
+               persistedPid |-> 0, capabilityId |-> 0, boundPr |-> 0, resumedFrom |-> "None",
+               settleMerge |-> FALSE]
     /\ processes = [generation |-> 0, phase |-> "Idle", spawnedChild |-> FALSE,
                     notSpawnedProof |-> FALSE, alivePids |-> {}, watchedPids |-> {},
                     departingPids |-> {}, autoParked |-> FALSE,
                     portLeaseHeld |-> {}, tmpdirHeld |-> {}]
     /\ auth = [issued |-> {}, expired |-> {}, registered |-> {}, stored |-> {}, remembered |-> {},
                localRevoked |-> {}, durablyRevoked |-> {}, unsavedRevocations |-> {}]
-    /\ pr = [prState |-> "None", issueClosed |-> FALSE, pairReviewCheck |-> "None", reviewState |-> "None",
+    /\ pr = [prState |-> "None", issueClosed |-> FALSE, mergedToDefault |-> FALSE, mergeEvidence |-> FALSE, pairReviewCheck |-> "None", reviewState |-> "None",
              autoMergeState |-> "None", autoArmPending |-> FALSE, cleanObserved |-> FALSE,
              disarm |-> "None"]
 
@@ -49,7 +50,7 @@ TypeOK ==
     /\ daemonUp \in BOOLEAN
     /\ lane \in [state: DOMAIN LaneTargets, retirement: {"None", "Closed", "WithoutProcess"},
                  spawnAttempted: BOOLEAN, persistedPid: MaybePid, capabilityId: MaybePid, boundPr: 0..1,
-                 resumedFrom: {"None", "ParkedArmed", "Exited"}]
+                 resumedFrom: {"None", "ParkedArmed", "Exited"}, settleMerge: BOOLEAN]
     /\ processes \in [generation: MaybePid, phase: {"Idle", "Marked", "Spawned", "Interrupted"},
                       spawnedChild: BOOLEAN, notSpawnedProof: BOOLEAN,
                       alivePids: SUBSET Pids, watchedPids: SUBSET Pids, departingPids: SUBSET Pids,
@@ -57,9 +58,12 @@ TypeOK ==
     /\ auth \in [issued: SUBSET Pids, expired: SUBSET Pids, registered: SUBSET Pids,
                  stored: SUBSET Pids, remembered: SUBSET Pids, localRevoked: SUBSET Pids, durablyRevoked: SUBSET Pids,
                  unsavedRevocations: SUBSET Pids]
-    /\ pr \in [prState: {"None", "Open", "Merged", "Closed"}, issueClosed: BOOLEAN, pairReviewCheck: Checks,
+    /\ pr \in [prState: {"None", "Open", "Merged", "Closed"}, issueClosed: BOOLEAN, mergedToDefault: BOOLEAN, mergeEvidence: BOOLEAN,
+               pairReviewCheck: Checks,
                reviewState: Reviews, autoMergeState: ArmOutcomes \cup {"None"},
                autoArmPending: BOOLEAN, cleanObserved: BOOLEAN, disarm: Disarms]
+
+MergeSettlesLane == pr.prState = "Merged" /\ (lane.boundPr = 1 \/ pr.issueClosed \/ pr.mergedToDefault)
 
 DisarmStands == pr.disarm \in {"Deliberate", "Lane"}
 
@@ -92,11 +96,13 @@ RestoreDepartures(recovered) ==
 
 FinishLane(to, retirement, stopped, proof) ==
     LET bindings == CASE to = "Merged" -> {1}
-                      [] to = "Exited" /\ pr.prState \in {"Open", "Merged"} -> {lane.boundPr, 1}
+                      [] to = "Exited" /\ MergeSettlesLane -> {1}
+                      [] to = "Exited" /\ pr.prState = "Open" -> {lane.boundPr, 1}
                       [] OTHER -> {lane.boundPr}
     IN
     /\ \E number \in bindings :
-         lane' = [lane EXCEPT !.state = to, !.persistedPid = 0, !.retirement = retirement, !.boundPr = number]
+         lane' = [lane EXCEPT !.state = to, !.persistedPid = 0, !.retirement = retirement, !.boundPr = number,
+                              !.settleMerge = to = "Exited" /\ MergeSettlesLane]
     /\ processes' = RestoreDepartures(
          [DropProcesses(stopped) EXCEPT !.phase = "Idle", !.notSpawnedProof = proof,
                                        !.portLeaseHeld = IF daemonUp THEN @ ELSE {}])
@@ -114,7 +120,7 @@ SettleInterrupted(stopped) == SettleStart(stopped, FALSE, lane.boundPr = 1)
 
 BeginResume ==
     LET p == lane.capabilityId IN
-    /\ Serving /\ lane.state \in {"ParkedArmed", "Exited"}
+    /\ Serving /\ lane.state \in {"ParkedArmed", "Exited"} /\ ~lane.settleMerge
     /\ pr.prState \notin {"Merged", "Closed"} /\ processes.generation < 2
     /\ lane' = [lane EXCEPT !.state = "Resuming", !.resumedFrom = lane.state]
     /\ pr' = [pr EXCEPT !.cleanObserved = FALSE]
@@ -177,7 +183,8 @@ GoDown ==
 Suspend ==
     /\ ~StartInFlight /\ GoDown
     /\ lane' = IF processes.phase = "Interrupted"
-               THEN [lane EXCEPT !.persistedPid = processes.generation] ELSE lane
+               THEN [lane EXCEPT !.persistedPid = processes.generation]
+               ELSE [lane EXCEPT !.settleMerge = FALSE]
 
 CrashBeforeSpawn == processes.phase = "Marked" /\ GoDown /\ UNCHANGED lane
 
@@ -230,15 +237,21 @@ StopLane ==
     /\ UNCHANGED pr
 
 RetireOrVerify(to) ==
-    /\ Serving /\ ~StartInFlight /\ lane.state # "Retired"
+    /\ Serving /\ ~StartInFlight /\ lane.state # "Retired" /\ ~lane.settleMerge
     /\ IF to = "Merged"
-       THEN /\ pr.prState = "Merged" /\ (lane.boundPr = 1 \/ pr.issueClosed)
+       THEN /\ MergeSettlesLane
             /\ lane.state \in ParkableStates \cup {"ParkedArmed", "Exited"}
        ELSE /\ lane.state # "Merged"
             /\ \/ ~pr.issueClosed
                \/ lane.boundPr = 1 /\ pr.prState = "Closed"
                \/ lane.state = "Exited" /\ pr.prState \in {"None", "Closed"}
     /\ FinishLane(to, IF to = "Retired" THEN "Closed" ELSE "None", processes.alivePids, FALSE)
+    /\ UNCHANGED pr
+
+\* The exit holds the attempt lock until it has settled the merge that it recorded.
+SettleExit ==
+    /\ Serving /\ lane.settleMerge
+    /\ FinishLane("Merged", "None", processes.alivePids, FALSE)
     /\ UNCHANGED pr
 
 GeneralRpc(p, signed) ==
@@ -290,13 +303,16 @@ ObservePull(to) ==
     /\ IF to = "Open"
        THEN pr.prState \in {"None", "Closed"}
        ELSE pr.prState = "Open" /\ (pr.autoMergeState # "CleanDirectMerged" \/ to = "Merged")
-    /\ pr' = [pr EXCEPT !.prState = to, !.autoArmPending = FALSE, !.cleanObserved = FALSE,
-        !.autoMergeState = IF to = "Open" THEN "None" ELSE @]
+    /\ \E toDefault \in IF to = "Merged" THEN BOOLEAN ELSE {FALSE} :
+         pr' = [pr EXCEPT !.prState = to, !.autoArmPending = FALSE, !.cleanObserved = FALSE,
+             !.mergedToDefault = toDefault,
+             !.mergeEvidence = to = "Merged" /\ (lane.boundPr = 1 \/ pr.issueClosed \/ toDefault),
+             !.autoMergeState = IF to = "Open" THEN "None" ELSE @]
     /\ UNCHANGED <<lane, processes, auth>>
 
 ObserveIssue(closed) ==
     /\ Serving /\ pr.issueClosed # closed
-    /\ pr' = [pr EXCEPT !.issueClosed = closed]
+    /\ pr' = [pr EXCEPT !.issueClosed = closed, !.mergeEvidence = @ \/ (closed /\ pr.prState = "Merged")]
     /\ UNCHANGED <<lane, processes, auth>>
 
 BindExitedPull ==
@@ -323,10 +339,14 @@ Disarm(byLane) ==
     /\ pr' = [pr EXCEPT !.autoMergeState = "None", !.disarm = IF byLane THEN "Lane" ELSE "Deliberate"]
     /\ UNCHANGED <<lane, processes, auth, daemonUp>>
 
+\* Foreman's own command also binds the PR. An arm on GitHub, or a failed write, leaves it unbound.
 ArmOnRequest ==
     /\ pr.prState = "Open" /\ pr.disarm # "None"
     /\ pr' = [pr EXCEPT !.autoMergeState = "Armed", !.disarm = "None"]
-    /\ UNCHANGED <<lane, processes, auth, daemonUp>>
+    /\ \E number \in IF daemonUp /\ lane.state \in ParkableStates \cup {"ParkedArmed", "Exited"}
+                      THEN {lane.boundPr, 1} ELSE {lane.boundPr} :
+         lane' = [lane EXCEPT !.boundPr = number]
+    /\ UNCHANGED <<processes, auth, daemonUp>>
 
 DispatchArm ==
     /\ Serving /\ pr.autoArmPending
@@ -347,7 +367,7 @@ Terminal == lane.state = "Retired" /\ UNCHANGED vars
 Next ==
     \/ StartStep \/ Suspend \/ CrashBeforeSpawn \/ Recover \/ DispatchArm \/ ArmOnRequest
     \/ \E byLane \in BOOLEAN : Disarm(byLane)
-    \/ BeginResume \/ StopLane \/ RetryPark \/ BindExitedPull \/ SendUnsavedRevocations \/ Terminal
+    \/ BeginResume \/ SettleExit \/ StopLane \/ RetryPark \/ BindExitedPull \/ SendUnsavedRevocations \/ Terminal
     \/ \E p \in Pids : Expire(p) \/ RegisterStored(p) \/ (\E failed \in BOOLEAN : ExitProcess(p, failed))
     \/ \E founder \in BOOLEAN : ManualPark(founder)
     \/ \E to \in {"Merged", "Retired"} : RetireOrVerify(to)
@@ -357,9 +377,16 @@ Next ==
     \/ \E review \in Reviews : ObserveReview(review)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(StartStep) /\ WF_vars(Recover) /\ WF_vars(DispatchArm)
+        /\ WF_vars(SettleExit)
 
 ValidTransition == lane.state' = lane.state \/ lane.state' \in LaneTargets[lane.state]
 ValidStateTransition == [][ValidTransition]_vars
+
+\* Evidence is recorded with the observations, independently of what an exit binds.
+MergeNeedsEvidence ==
+    pr.prState = "Merged" /\ (lane.boundPr = 1 \/ lane.state = "Merged") => pr.mergeEvidence
+ExitAfterMergeSettles == lane.settleMerge ~> (lane.state = "Merged" \/ ~daemonUp)
+
 NoConcurrentProcessesPerLane == Cardinality(NonDeparting) <= 1
 
 NoLeasedResourceFreedWhileAlive ==

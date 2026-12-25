@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,6 +6,7 @@ use foreman_git::RepoSlug;
 use foreman_protocol::observability::GenerationOutcome;
 use foreman_protocol::{LaneAccount, LaneExitOutcome, LaneState, WatchEvent};
 use foreman_runtime::{PortLease, ProcessIdentity, RuntimeError, StopAction};
+use foreman_store::sidecar::MergedPull;
 use foreman_store::{
     DepartingProcess, LaneRecord, LaneTransition, PullRecord, can_transition_lane_state,
 };
@@ -94,7 +95,7 @@ impl<'a> TerminalPull<'a> {
 enum VerifyScope<'a> {
     Repo {
         pulls: HashMap<u64, &'a PullRecord>,
-        closed_issues: HashMap<u64, ClosedIssuePulls<'a>>,
+        issues: HashMap<u64, IssuePulls<'a>>,
     },
     ClosedPr(TerminalPull<'a>),
 }
@@ -106,18 +107,56 @@ enum VerifyMode {
     ApplyAndPublish,
 }
 
-#[derive(Default)]
-struct ClosedIssuePulls<'a> {
-    has_open: bool,
-    merged: Vec<&'a PullRecord>,
+/// Merges into the default branch, which close the issues they name.
+pub(super) struct DefaultMerges {
+    default_branch: String,
+    merged: BTreeMap<u64, MergedPull>,
 }
 
-impl<'a> ClosedIssuePulls<'a> {
+impl DefaultMerges {
+    /// When `pr` merged, if GitHub closes `issue` because of it.
+    fn closing(&self, pr: &PullRecord, issue: u64) -> Option<i64> {
+        let merge = self.merged.get(&pr.number)?;
+        (pr.state.eq_ignore_ascii_case("merged")
+            && merge.base_ref == self.default_branch
+            && pr.closing_issues.contains(&issue))
+        .then_some(merge.merged_at)
+    }
+
+    /// The time to compare with the start of an unbound lane, if `pr` can settle a lane of the
+    /// linked `issue`.
+    pub(super) fn settling(&self, pr: &PullRecord, issue: u64, closed: bool) -> Option<i64> {
+        if closed {
+            pr.state
+                .eq_ignore_ascii_case("merged")
+                .then_some(pr.updated_at)
+        } else {
+            self.closing(pr, issue)
+        }
+    }
+}
+
+struct IssuePulls<'a> {
+    closed: bool,
+    has_open: bool,
+    /// Each merge that settles a lane of the issue, after its time.
+    merged: Vec<(i64, &'a PullRecord)>,
+}
+
+impl<'a> IssuePulls<'a> {
+    fn new(closed: bool) -> Self {
+        Self {
+            closed,
+            has_open: false,
+            merged: Vec::new(),
+        }
+    }
+
     fn merged_since(&self, started_at: i64) -> Option<TerminalPull<'a>> {
         self.merged
             .iter()
-            .copied()
-            .filter(|pr| pr.updated_at >= started_at)
+            .filter(|(at, _)| *at >= started_at)
+            .map(|&(_, pr)| pr)
             .max_by_key(|pr| pr.number)
             .and_then(TerminalPull::from_record)
     }
@@ -133,19 +172,19 @@ struct LaneVerification<'a> {
 impl<'a> VerifyScope<'a> {
     fn for_repo(
         pulls: &'a [PullRecord],
-        mut closed_issues: HashMap<u64, ClosedIssuePulls<'a>>,
+        mut issues: HashMap<u64, IssuePulls<'a>>,
+        merges: &DefaultMerges,
     ) -> Self {
-        if !closed_issues.is_empty() {
+        if !issues.is_empty() {
             for pr in pulls.iter().filter(|pr| pr.number > 0) {
                 let open = pr.state.eq_ignore_ascii_case("open");
                 let merged = pr.state.eq_ignore_ascii_case("merged");
                 if open || merged {
                     for issue in linked_issues(pr) {
-                        if let Some(matches) = closed_issues.get_mut(&issue) {
+                        if let Some(matches) = issues.get_mut(&issue) {
                             matches.has_open |= open;
-                            if merged {
-                                matches.merged.push(pr);
-                            }
+                            let merged_at = merges.settling(pr, issue, matches.closed);
+                            matches.merged.extend(merged_at.map(|at| (at, pr)));
                         }
                     }
                 }
@@ -153,7 +192,7 @@ impl<'a> VerifyScope<'a> {
         }
         Self::Repo {
             pulls: pulls.iter().map(|pr| (pr.number, pr)).collect(),
-            closed_issues,
+            issues,
         }
     }
 
@@ -163,11 +202,8 @@ impl<'a> VerifyScope<'a> {
         now: i64,
     ) -> (Option<TerminalPull<'a>>, Option<LaneTransition>) {
         let (pull, retire) = match self {
-            Self::Repo {
-                pulls,
-                closed_issues,
-            } => {
-                let issue = closed_issues.get(&lane.issue);
+            Self::Repo { pulls, issues } => {
+                let issue = issues.get(&lane.issue);
                 let bound = lane
                     .pr_number
                     .and_then(|number| pulls.get(&number).copied());
@@ -179,7 +215,7 @@ impl<'a> VerifyScope<'a> {
                     None
                 };
                 let retire = lane.state == LaneState::Exited
-                    && issue.is_some_and(|issue| !issue.has_open)
+                    && issue.is_some_and(|issue| issue.closed && !issue.has_open)
                     && !bound.is_some_and(|pr| pr.state.eq_ignore_ascii_case("open"));
                 (pull, retire)
             }
@@ -450,9 +486,19 @@ impl LaneLifecycle {
             live: bound.map(|bound| exit_during_restart(bound.generation)),
             ..EndedGenerations::default()
         };
-        if let Err(err) = self.settle_interrupted_lane(&lane, now, None, ended).await {
+        if let Err(err) = self.settle_unattached_lane(&lane, now, ended).await {
             warn!(attempt_id = %lane.attempt_id, error = %err, "failed to settle lane during recovery");
         }
+    }
+
+    async fn settle_unattached_lane(
+        &self,
+        lane: &LaneRecord,
+        now: i64,
+        ended: EndedGenerations,
+    ) -> ForemandResult<LaneState> {
+        self.settle_interrupted_lane(lane, now, None, ended).await?;
+        self.settle_exit_after_merge(&lane.attempt_id).await
     }
 
     pub(super) async fn settle_interrupted_lane(
@@ -535,24 +581,17 @@ impl LaneLifecycle {
         repo: &str,
         mode: VerifyMode,
     ) -> ForemandResult<VerifyResult> {
-        self.load_repo(repo).await?;
+        let merges = self.default_merges(repo).await?;
         let rows = self.core.list_all_lanes_for_repo(repo).await?;
-        let issues: HashSet<_> = rows
+        let unsettled: HashSet<_> = rows
             .iter()
             .filter(|lane| !matches!(lane.state, LaneState::Merged | LaneState::Retired))
             .map(|lane| lane.issue)
             .collect();
-        let mut closed = HashMap::new();
-        for issue in issues {
-            if self
-                .core
-                .store
-                .get_issue(repo, issue)
-                .await?
-                .is_some_and(|row| row.state.eq_ignore_ascii_case("closed"))
-            {
-                closed.insert(issue, ClosedIssuePulls::default());
-            }
+        let mut issues = HashMap::new();
+        for issue in unsettled {
+            let closed = self.issue_closed(repo, issue).await?;
+            issues.insert(issue, IssuePulls::new(closed));
         }
         let pulls = self.core.store.list_pulls(repo, None).await?;
         let mode = if matches!(mode, VerifyMode::ApplyAndPublish)
@@ -562,7 +601,7 @@ impl LaneLifecycle {
         } else {
             mode
         };
-        let scope = VerifyScope::for_repo(&pulls, closed);
+        let scope = VerifyScope::for_repo(&pulls, issues, &merges);
         let now = self.core.clock.now_unix();
         let candidates: Vec<(PathBuf, LaneAccount)> = rows
             .iter()
@@ -579,6 +618,45 @@ impl LaneLifecycle {
             dry_run: matches!(mode, VerifyMode::Preview),
             verified,
         })
+    }
+
+    pub(super) async fn default_merges(&self, repo: &str) -> ForemandResult<DefaultMerges> {
+        Ok(DefaultMerges {
+            default_branch: self.load_repo(repo).await?.default_branch,
+            merged: self.core.store.merged_pulls(repo).await?,
+        })
+    }
+
+    pub(super) async fn issue_closed(&self, repo: &str, issue: u64) -> ForemandResult<bool> {
+        let issue = self.core.store.get_issue(repo, issue).await?;
+        Ok(issue.is_some_and(|row| row.state.eq_ignore_ascii_case("closed")))
+    }
+
+    /// Settles an exited lane as merged if its recorded pull request has merged. An exit records
+    /// only a merge that settles the lane. The caller holds the attempt lock.
+    pub(super) async fn settle_exit_after_merge(
+        &self,
+        attempt_id: &str,
+    ) -> ForemandResult<LaneState> {
+        let lane = self.require_lane(attempt_id).await?;
+        let Some(number) = lane.pr_number.filter(|_| lane.state == LaneState::Exited) else {
+            return Ok(lane.state);
+        };
+        let Some(pr) = self.core.store.get_pull(&lane.repo, number).await? else {
+            return Ok(lane.state);
+        };
+        let Some(pull @ TerminalPull::Merged { .. }) = TerminalPull::from_record(&pr) else {
+            return Ok(lane.state);
+        };
+        let now = self.core.clock.now_unix();
+        let check = LaneVerification {
+            transition: pull.transition(&lane, now),
+            workspace_exists: lane.workspace_path.is_some(),
+            pull: Some(pull),
+            lane,
+        };
+        let settled = self.apply_verification(check, false, now, None).await?;
+        Ok(settled.new_state)
     }
 
     /// Retires lanes bound to a closed, unmerged pull request observed by ingress.

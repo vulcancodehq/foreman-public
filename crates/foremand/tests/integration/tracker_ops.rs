@@ -506,7 +506,7 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
             &sample_body(),
         )
         .await;
-        seed_lane(&core, (repo, issue), LaneState::Running, clock.get(), None).await;
+        let lane = seed_lane(&core, (repo, issue), LaneState::Running, clock.get(), None).await;
         seed_pull(
             &core,
             Some(&writer),
@@ -559,6 +559,8 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
                 &json!({"pullRequestId": format!("PR_{repo}#{pr}"), "expectedHeadOid": head, "mergeMethod": "SQUASH"})
             );
         }
+        let bound = core.store.get_lane(&lane).await.unwrap().unwrap().pr_number;
+        assert_eq!(bound, (exit == EXIT_OK).then_some(pr), "{case}");
         let after = core.store.get_pull(repo, pr).await.unwrap().unwrap();
         if exit == EXIT_OK {
             assert_eq!(result.results[0].action, RearmAction::Armed);
@@ -2104,7 +2106,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
         &sample_body(),
     )
     .await;
-    let _lane12 = seed_lane(
+    let lane12 = seed_lane(
         &core,
         ("acme/app", 12),
         LaneState::Running,
@@ -2176,6 +2178,8 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
     .unwrap();
     assert_eq!(rearm.exit_code, EXIT_OK);
     assert_eq!(rearm.results[0].action, RearmAction::Armed);
+    let armed = core.store.get_lane(&lane12).await.unwrap().unwrap();
+    assert_eq!(armed.pr_number, Some(20));
 
     let _lane11 = seed_lane(
         &core,

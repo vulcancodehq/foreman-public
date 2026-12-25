@@ -10,6 +10,7 @@ use foreman_protocol::{
     RearmResult,
 };
 use foreman_store::{IssueRecord, IssueRelation, LaneRecord, PullRecord, RepoRecord};
+use tracing::warn;
 
 use crate::core::{DaemonCore, LoadedRepoState};
 use crate::error::ForemandResult;
@@ -208,8 +209,19 @@ impl RearmSweep<'_> {
                     ));
                 }
             }
+            bind_armed_pull(core, plan.lane, number).await;
         }
         Ok((entry, false))
+    }
+}
+
+async fn bind_armed_pull(core: &DaemonCore, lane: &LaneRecord, number: u64) {
+    if lane.pr_number.is_some() {
+        return;
+    }
+    let bound = core.store.bind_armed_lane_pr(&lane.attempt_id, number);
+    if let Err(error) = bound.await {
+        warn!(attempt_id = %lane.attempt_id, number, %error, "could not bind the armed PR to its lane");
     }
 }
 

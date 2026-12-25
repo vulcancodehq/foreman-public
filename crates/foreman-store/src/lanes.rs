@@ -605,6 +605,21 @@ impl Store {
         .await
     }
 
+    /// Records the PR that was armed or merged for an attempt that has no recorded PR.
+    pub async fn bind_armed_lane_pr(&self, attempt_id: &str, pr_number: u64) -> StoreResult<bool> {
+        let attempt_id = attempt_id.to_owned();
+        let pr_number = u64_to_sql(pr_number, "lanes.pr_number")?;
+        self.write_tx(move |tx| {
+            Ok(tx.execute(
+                "UPDATE lanes SET pr_number = ?2
+                 WHERE attempt_id = ?1 AND pr_number IS NULL
+                   AND state IN ('running', 'resuming', 'parked_armed', 'exited')",
+                params![attempt_id, pr_number],
+            )? > 0)
+        })
+        .await
+    }
+
     /// Atomically validates and applies a [`LaneTransition`] to `attempt_id`, returning
     /// the updated [`LaneRecord`].
     ///

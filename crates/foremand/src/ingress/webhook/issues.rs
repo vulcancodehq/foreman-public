@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use foreman_git::RepoSlug;
-use foreman_protocol::IssueRelationKind;
+use foreman_protocol::{IssueRelationKind, LaneState};
 use foreman_store::{IssueRecord, IssueRelation};
 use serde_json::{Value, json};
 
@@ -99,14 +99,35 @@ pub(super) async fn handle_issues(
     repo: &str,
     ev: WhPayload,
 ) -> ForemandResult<Value> {
-    let removed = matches!(ev.action.0.as_deref(), Some("deleted" | "transferred"));
+    let action = ev.action.0.as_deref();
+    let removed = matches!(action, Some("deleted" | "transferred"));
+    let closes = removed || action == Some("closed");
     let Some(payload) = ev.issue.0 else {
         return skip("missing_issue");
     };
     match store_payload(ctx, repo, payload, removed).await? {
-        Ok(issue) => Ok(json!({ "issue": issue.number, "state": issue.state })),
+        Ok(issue) => {
+            if closes && issue.state.eq_ignore_ascii_case("closed") {
+                settle_closed_issue(ctx, repo, issue.number).await;
+            }
+            Ok(json!({ "issue": issue.number, "state": issue.state }))
+        }
         Err(reason) => skip(reason),
     }
+}
+
+async fn settle_closed_issue(ctx: &SyncContext, repo: &str, issue: u64) {
+    let settled = async {
+        let lanes = ctx.core.store.list_lanes_for_issue(repo, issue).await?;
+        if lanes
+            .iter()
+            .any(|lane| !matches!(lane.state, LaneState::Merged | LaneState::Retired))
+        {
+            ctx.lifecycle.verify_ingested_pulls(repo).await?;
+        }
+        ForemandResult::Ok(())
+    };
+    ctx.or_recover_later(repo, "settling lanes of a closed issue", settled.await);
 }
 
 pub(super) async fn handle_issue_comment(

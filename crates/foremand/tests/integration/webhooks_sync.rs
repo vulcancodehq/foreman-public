@@ -3923,6 +3923,109 @@ async fn merge_events_settle_lanes_whatever_foremand_recorded_after_the_merge() 
 }
 
 #[tokio::test]
+async fn unbound_lanes_settle_whether_the_merge_or_the_issue_closure_arrives_first() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start_ingress_test(&tmp, Arc::new(MockDeltaClient::new())).await;
+    let store = &daemon.core().store;
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let (head, base) = ("a".repeat(40), "b".repeat(40));
+    let merged_at = BOOT_NOW + 10;
+    let event = |action: &str, pr: u64, base_ref: &str, body: &str, at: i64| {
+        let merged = action == "closed";
+        let branch = format!("fix/{pr}-synthetic");
+        let mut event = dated(pr_ev(action, pr, (&head, &base), &branch, merged), at);
+        event["pull_request"]["base"]["ref"] = json!(base_ref);
+        event["pull_request"]["body"] = json!(body);
+        event
+    };
+    let (running, exited) = (LaneState::Running, LaneState::Exited);
+    let (merged, retired) = (LaneState::Merged, LaneState::Retired);
+    let early = BOOT_NOW;
+    let late = merged_at + 5;
+    let mut lanes = Vec::new();
+    for (issue, state, opened, base_ref, verb, started_at, after_merge, after_closure) in [
+        (60, running, true, "main", "Closes", late, running, None),
+        (61, running, true, "main", "Closes", early, merged, None),
+        (62, exited, true, "main", "Closes", early, merged, None),
+        (
+            63,
+            running,
+            true,
+            "release/1",
+            "Closes",
+            early,
+            running,
+            None,
+        ),
+        (64, exited, true, "release/1", "Closes", early, exited, None),
+        (65, running, true, "main", "Refs", early, running, None),
+        (
+            66,
+            running,
+            false,
+            "main",
+            "Closes",
+            early,
+            running,
+            Some(merged),
+        ),
+        (
+            67,
+            exited,
+            false,
+            "main",
+            "Refs",
+            early,
+            exited,
+            Some(merged),
+        ),
+        (68, exited, true, "", "", early, exited, Some(retired)),
+    ] {
+        store
+            .upsert_issue(make_issue("acme/app", issue, "open"))
+            .await
+            .unwrap();
+        let body = format!("{verb} #{issue}");
+        let has_pull = !base_ref.is_empty();
+        if has_pull && opened {
+            let opened = event("opened", issue, base_ref, &body, BOOT_NOW + 1);
+            wh.ok("pull_request", &format!("opened-{issue}"), opened)
+                .await;
+        }
+        let id = Uuid::new_v4().to_string();
+        let lane = LaneRecord {
+            state,
+            started_at,
+            ..starting_lane(&id, "acme/app", issue, 1)
+        };
+        store.insert_lane(lane).await.unwrap();
+        if has_pull {
+            for (delivery, at) in [("merged", merged_at), ("edited-later", late + 5)] {
+                let closed = event("closed", issue, base_ref, &body, at);
+                wh.ok("pull_request", &format!("{delivery}-{issue}"), closed)
+                    .await;
+            }
+        }
+        lanes.push((issue, id, after_merge, after_closure));
+    }
+    for (issue, id, expected, _) in &lanes {
+        assert_eq!(lane_state(&daemon, id).await, *expected, "issue {issue}");
+    }
+
+    for (issue, id, _, expected) in lanes {
+        let Some(expected) = expected else { continue };
+        let closed = IssueRecord {
+            updated_at: BOOT_NOW + 100,
+            ..make_issue("acme/app", issue, "closed")
+        };
+        let closed = issue_event("closed", &closed);
+        wh.ok("issues", &format!("closed-{issue}"), closed).await;
+        assert_eq!(lane_state(&daemon, &id).await, expected, "issue {issue}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn closed_events_retire_lanes_after_foremand_closes_the_pull() {
     let rig = PullOrderingRig::start().await;
     let closed_at = BOOT_NOW + 100;

@@ -4,9 +4,9 @@ use std::{iter, mem};
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::health::{
     CheckIdentity, CheckPolicy, Classification, CommitHealthStatus, CompletedHealthStatus,
-    HealthPolicy, Incident, LastCompletedHealth, WatchCheck, WatchCommit, classify_commit,
-    classify_release, deciding_release, health_policy, incident_fingerprint, main_health,
-    proves_recovery, reported_checks,
+    HealthPolicy, Incident, LastCompletedHealth, ReleaseSource, WatchCheck, WatchCommit,
+    classify_commit, classify_release, deciding_release, health_policy, incident_fingerprint,
+    main_health, proves_recovery, reported_checks,
 };
 use foreman_contract::snapshot::MainCommit;
 use foreman_protocol::events::{HealthIncidentCheck, HealthIncidentSummary};
@@ -93,8 +93,12 @@ pub(super) struct HealthObservation {
 }
 
 impl HealthObservation {
-    pub(super) fn new(commits: Vec<MainCommit>, config: &ForemanConfig) -> Self {
-        let policy = health_policy(config, None);
+    pub(super) fn new(
+        commits: Vec<MainCommit>,
+        config: &ForemanConfig,
+        release: Option<&ReleaseSource>,
+    ) -> Self {
+        let policy = health_policy(config, release);
         Self {
             source_policy: CheckPolicy {
                 checks: policy.checks.clone(),
@@ -113,9 +117,9 @@ impl HealthObservation {
                             name: ck.name,
                             state: ck.state,
                             issuer: ck.issuer,
-                            run: None,
-                            job: None,
-                            url: None,
+                            run: ck.run,
+                            job: ck.job,
+                            url: ck.url,
                         })
                         .collect(),
                     pr: None,
@@ -471,6 +475,9 @@ fn release_event(
         pr,
         kind: completed.kind,
         recovered: completed.recovered,
+        incident: completed
+            .incident
+            .map(|incident| Box::new(incident_summary(incident))),
         ts_unix: signal.now,
     }
 }

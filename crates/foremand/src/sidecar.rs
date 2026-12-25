@@ -7,15 +7,18 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use foreman_contract::health::ReleaseSource;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_protocol::{
     BROKER_SOCKET, DIAG_SOCKET, QA_FOUNDER_SOCKET, QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET,
 };
 pub use foreman_protocol::{SidecarHealthState, SidecarProbe};
+use foreman_store::RepoRecord;
 pub use foreman_store::{
     MAX_CHECKS_PER_COMMIT, MAX_MAIN_HEALTH_COMMITS, PrAttentionTimestamp, StoredCommitCheck,
     StoredMainHealthCommit, StoredPrFiles,
 };
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 
 pub const DEFAULT_SIDECAR_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -92,6 +95,27 @@ pub async fn probe_all_sidecars(ep: &SidecarEndpoints, timeout: Duration) -> Vec
     vec![broker, relay, reviewer, qa_lane, qa_founder, diag]
 }
 
+/// The release source that a sync detected, with the commit and configuration it was read from.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredReleaseSource {
+    pub(crate) commit: String,
+    pub(crate) config_sha: Option<String>,
+    pub(crate) source: ReleaseSource,
+}
+
+impl StoredReleaseSource {
+    pub(crate) fn read(repo: &RepoRecord) -> Option<Self> {
+        serde_json::from_str(repo.release_source_json.as_deref()?).ok()
+    }
+}
+
+/// Ignores a source detected under another configuration, whose health checks it may contain.
+pub(crate) fn detected_release_source(repo: &RepoRecord) -> Option<ReleaseSource> {
+    StoredReleaseSource::read(repo)
+        .filter(|stored| stored.config_sha == repo.config_sha)
+        .map(|stored| stored.source)
+}
+
 pub(crate) fn main_commits_from_stored(commits: Vec<StoredMainHealthCommit>) -> Vec<MainCommit> {
     commits
         .into_iter()
@@ -104,6 +128,9 @@ pub(crate) fn main_commits_from_stored(commits: Vec<StoredMainHealthCommit>) -> 
                     name: chk.name,
                     state: chk.state,
                     issuer: chk.issuer,
+                    run: chk.run,
+                    job: chk.job,
+                    url: chk.url,
                 })
                 .collect(),
         })
@@ -122,6 +149,9 @@ pub(crate) fn main_commits_to_stored(commits: Vec<MainCommit>) -> Vec<StoredMain
                     name: chk.name,
                     state: chk.state,
                     issuer: chk.issuer,
+                    run: chk.run,
+                    job: chk.job,
+                    url: chk.url,
                 })
                 .collect(),
         })

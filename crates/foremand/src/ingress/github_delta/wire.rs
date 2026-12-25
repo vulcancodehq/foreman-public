@@ -1,10 +1,11 @@
 use chrono::DateTime;
+use foreman_contract::health::{CheckLocation, check_location};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::snapshot_builder::{extract_closing_issues, normalize_check_state};
 
-use super::{DeltaCheckRun, DeltaIssue, DeltaPull};
+use super::{DeltaIssue, DeltaPull, SnapshotCheck};
 
 #[derive(Deserialize)]
 pub(super) struct WireNamed {
@@ -105,6 +106,10 @@ pub(super) struct WireCheckRun {
     pub(super) conclusion: Option<String>,
     #[serde(default)]
     pub(super) app: Option<WireApp>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    details_url: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct WireCheckRuns {
@@ -117,7 +122,25 @@ pub(super) struct WireCommitStatusItem {
     pub(super) state: String,
     #[serde(default)]
     pub(super) creator: Option<WireLogin>,
+    #[serde(default)]
+    pub(super) target_url: Option<String>,
 }
+
+pub(super) fn wire_status_to_snapshot(repo: &str, status: WireCommitStatusItem) -> SnapshotCheck {
+    let login = status
+        .creator
+        .map(|creator| creator.login)
+        .filter(|login| !login.trim().is_empty());
+    SnapshotCheck {
+        name: status.context,
+        state: normalize_check_state(&status.state),
+        issuer: Some(format!("status:{}", login.as_deref().unwrap_or("github"))),
+        run: None,
+        job: None,
+        url: check_location(repo, [status.target_url.as_deref(), None]).url,
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct WireCombinedStatus {
     #[serde(default)]
@@ -144,7 +167,7 @@ pub(super) struct WireFileContent {
     pub(super) size: Option<u64>,
 }
 
-pub(super) fn wire_check_to_delta(run: WireCheckRun) -> DeltaCheckRun {
+pub(super) fn wire_check_to_snapshot(repo: &str, run: WireCheckRun) -> SnapshotCheck {
     fn non_empty(opt: &Option<String>) -> Option<&str> {
         opt.as_deref().filter(|s| !s.trim().is_empty())
     }
@@ -162,11 +185,15 @@ pub(super) fn wire_check_to_delta(run: WireCheckRun) -> DeltaCheckRun {
         .app
         .and_then(|a| a.slug.or(a.name))
         .filter(|s| !s.trim().is_empty());
-    DeltaCheckRun {
+    let urls = [run.html_url.as_deref(), run.details_url.as_deref()];
+    let CheckLocation { run: run_id, url } = check_location(repo, urls);
+    SnapshotCheck {
         name: run.name,
         state: normalize_check_state(raw_state),
         issuer,
-        id: run.id,
+        run: run_id,
+        job: run.id,
+        url,
     }
 }
 

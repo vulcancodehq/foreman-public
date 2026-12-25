@@ -533,6 +533,33 @@ fn all_9_schemas_compile_offline_and_validate_all_contract_examples() {
     }
 }
 
+#[test]
+fn lane_exited_accepts_only_the_outcomes_that_foremand_emits() {
+    let validate = |outcome: &str| {
+        validate_watch_event(&json!({
+            "type": "lane_exited", "repo": "acme/app", "issue": 4,
+            "attempt_id": "11111111-2222-4333-8444-555555555555",
+            "exit": {"outcome": "exited", "code": 0}, "outcome": outcome, "ts_unix": 1,
+        }))
+    };
+    for outcome in [
+        "completed",
+        "exited_with_pr",
+        "failed",
+        "hand_back",
+        "ask_user",
+        "not_actionable",
+        "killed",
+        "stopped",
+        "signaled",
+    ] {
+        validate(outcome).unwrap();
+    }
+    for outcome in ["in_review_armed", "merged", "not_logged_in", ""] {
+        assert!(validate(outcome).is_err(), "{outcome:?}");
+    }
+}
+
 fn protocol_json<T: DeserializeOwned + Serialize>(value: Value) -> Value {
     serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
 }

@@ -121,6 +121,7 @@ fn persisted_watch_state_keeps_recent_health_and_retained_pull_history() {
                 checks: Vec::new(),
             }],
             &config,
+            None,
         )),
         attention: None,
         disarmed_limit: None,
@@ -158,13 +159,14 @@ fn upgraded_health(rows: Rows, config: &ForemanConfig) -> HealthObservation {
             name: name.into(),
             state: state.into(),
             issuer: Some(issuer.into()),
+            ..SnapshotCheck::default()
         }
     };
     let commits = rows.iter().map(|(oid, checks)| MainCommit {
         oid: (*oid).into(),
         checks: checks.split_whitespace().map(check).collect(),
     });
-    HealthObservation::new(commits.collect(), config)
+    HealthObservation::new(commits.collect(), config, None)
 }
 
 /// Commit `a`'s failure as an older release saved it.

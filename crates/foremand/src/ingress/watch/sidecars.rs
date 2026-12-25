@@ -311,7 +311,7 @@ mod tests {
             checks: vec![SnapshotCheck {
                 name: DEFAULT_BRANCH_QA_CONTEXT.to_owned(),
                 state: "SUCCESS".to_owned(),
-                issuer: None,
+                ..SnapshotCheck::default()
             }],
         }]
     }

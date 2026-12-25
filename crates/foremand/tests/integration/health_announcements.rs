@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use foreman_contract::config::CheckEntry;
 use foreman_contract::health::{
-    CheckPolicy, WatchCheck, WatchCommit, build_incident, classify_commit,
+    CheckPolicy, WatchCheck, WatchCommit, WorkflowFile, build_incident, classify_commit,
 };
+use foreman_contract::schema::validate_watch_event;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_protocol::{HealthStatus, PressureLevel, ReleaseLifecycleState, WatchEvent};
@@ -15,8 +16,8 @@ use foreman_store::test_support::make_repo;
 use foreman_test_support::AtomicClock;
 use foremand::test_support::{WhClient, test_daemon_config};
 use foremand::{
-    DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandResult,
-    HydratedRelations, InMemoryBrokerClient, TrackerDeltaClient,
+    DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandError,
+    ForemandResult, HydratedRelations, InMemoryBrokerClient, TrackerDeltaClient,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -55,6 +56,7 @@ fn main_commits(window: Window) -> Vec<MainCommit> {
                         name: name.into(),
                         state: state.into(),
                         issuer: Some(ISSUER.into()),
+                        ..SnapshotCheck::default()
                     }
                 })
                 .collect(),
@@ -65,6 +67,9 @@ fn main_commits(window: Window) -> Vec<MainCommit> {
 #[derive(Default)]
 struct MainBranch {
     commits: Mutex<Vec<MainCommit>>,
+    head: Mutex<Option<String>>,
+    /// What the next reads of the workflows return, or `None` for a failed read.
+    workflow: Mutex<Option<&'static str>>,
     hold: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
@@ -107,7 +112,22 @@ impl TrackerDeltaClient for MainBranch {
         _: &'a RepoSlug,
         _: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async { Ok(self.head.lock().unwrap().clone()) })
+    }
+
+    fn fetch_workflow_files<'a>(
+        &'a self,
+        _: &'a RepoSlug,
+        _: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<WorkflowFile>>>> {
+        Box::pin(async {
+            let text = *self.workflow.lock().unwrap();
+            let text = text.ok_or_else(|| ForemandError::InvalidParams("unreadable".into()))?;
+            Ok(Some(vec![WorkflowFile {
+                path: ".github/workflows/ci.yml".into(),
+                text: text.into(),
+            }]))
+        })
     }
 
     fn fetch_issue_relations<'a>(
@@ -619,6 +639,55 @@ async fn a_release_ends_only_the_failures_whose_checks_succeed() {
 }
 
 #[tokio::test]
+async fn an_undeclared_release_that_fails_is_announced_once_with_its_incident() {
+    let dir = TempDir::new().unwrap();
+    let branch = Arc::new(MainBranch::default());
+    let daemon = start(dir.path(), branch.clone()).await;
+    let mut repo = make_repo(REPO);
+    repo.config_yaml = Some("contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\n".into());
+    daemon.core().store.upsert_repo(repo).await.unwrap();
+    *branch.workflow.lock().unwrap() = Some("on: push\njobs: {CI: {}, release: {}}");
+    *branch.head.lock().unwrap() = Some(sha('a'));
+    branch.set(&[('a', "CI:SUCCESS release:SUCCESS")]);
+    sync(&daemon).await;
+
+    *branch.workflow.lock().unwrap() = None;
+    *branch.head.lock().unwrap() = Some(sha('b'));
+    let mut commits = main_commits(&[
+        ('b', "CI:SUCCESS release:FAILURE"),
+        ('a', "CI:SUCCESS release:SUCCESS"),
+    ]);
+    let failed = &mut commits[0].checks[1];
+    let url = "https://github.com/Acme/App/actions/runs/7/job/70";
+    (failed.run, failed.job, failed.url) = (Some(7), Some(70), Some(url.into()));
+    *branch.commits.lock().unwrap() = commits;
+    sync(&daemon).await;
+    daemon.shutdown().await.unwrap();
+    let daemon = start(dir.path(), branch).await;
+    sync(&daemon).await;
+
+    let store = &daemon.core().store;
+    let rows = store.query_events_since(Some(REPO), 0, 100).await.unwrap();
+    let releases: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| row.payload_json.contains("release_changed"))
+        .map(|row| serde_json::from_str(&row.payload_json).unwrap())
+        .collect();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    validate_watch_event(&releases[0]).unwrap();
+    assert_eq!(releases[0]["status"], "failed");
+    assert_eq!(releases[0]["commit"], sha('b'));
+    assert_eq!(
+        releases[0]["incident"]["checks"],
+        json!([{
+            "name": "release", "issuer": ISSUER, "state": "FAILURE",
+            "run": 7, "job": 70, "url": url,
+        }])
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_upgrade_reads_the_failed_checks_from_the_commits_it_replaces() {
     let jobs = |failed: &str| -> Vec<SnapshotCheck> {
         (1..=16)
@@ -626,6 +695,7 @@ async fn an_upgrade_reads_the_failed_checks_from_the_commits_it_replaces() {
                 name: format!("job-{job}"),
                 state: if job % 2 == 0 { failed } else { "SUCCESS" }.into(),
                 issuer: Some(ISSUER.into()),
+                ..SnapshotCheck::default()
             })
             .collect()
     };
@@ -844,6 +914,9 @@ async fn stored(daemon: &ForemandDaemon) -> Vec<MainCommit> {
                     name: check.name,
                     state: check.state,
                     issuer: check.issuer,
+                    run: check.run,
+                    job: check.job,
+                    url: check.url,
                 })
                 .collect(),
         })

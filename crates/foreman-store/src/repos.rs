@@ -250,6 +250,19 @@ impl Store {
         .await
     }
 
+    /// Stores where the repository's release results come from, as JSON.
+    pub async fn set_repo_release_source(&self, repo: &str, source_json: &str) -> StoreResult<()> {
+        let (repo, source) = (repo.to_owned(), source_json.to_owned());
+        self.write_tx(move |tx| {
+            tx.execute(
+                "UPDATE repos SET release_source_json = ?1 WHERE repo = ?2",
+                params![source, repo],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Removes the stored configuration, unless it is no longer the blob `config_sha`.
     pub async fn clear_repo_config(&self, repo: &str, config_sha: &str) -> StoreResult<bool> {
         let (repo, sha) = (repo.to_owned(), config_sha.to_owned());

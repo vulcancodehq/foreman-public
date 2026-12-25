@@ -251,6 +251,8 @@ pub enum WatchEvent {
         kind: HealthFailureKind,
         #[serde(default)]
         recovered: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incident: Option<Box<HealthIncidentSummary>>,
         ts_unix: i64,
     },
     PrCheckStarted {

@@ -130,7 +130,7 @@ async fn seed_green_main(store: &Store) {
                 checks: vec![StoredCommitCheck {
                     name: "CI".to_owned(),
                     state: "success".to_owned(),
-                    issuer: None,
+                    ..StoredCommitCheck::default()
                 }],
             }],
         )
@@ -1123,6 +1123,67 @@ async fn events_batch_drains_replay_and_times_out_only_when_idle() {
     );
     assert_deadline(start, Duration::from_secs(1));
     tokio::time::resume();
+    h.shutdown().await.unwrap();
+}
+
+/// Records the fields of each warning.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{field}={value:?};"));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn replay_warns_about_an_unreadable_event_and_delivers_the_next() {
+    let tmp = TempDir::new().unwrap();
+    let h = start_core_daemon(tmp.path(), Arc::new(AtomicClock::new(2000))).await;
+    for i in 1..=3 {
+        h.core().emit_event(notice_ev("acme/app", i)).await.unwrap();
+    }
+    h.core()
+        .store
+        .write_tx(|tx| {
+            tx.execute("UPDATE events SET payload_json = '{}' WHERE seq = 2", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let warnings = Warnings::default();
+    let logging = tracing::subscriber::set_default(warnings.clone());
+    let mut sub = subscribe(&h, json!({"limit": 2})).await;
+    for seq in [1, 3] {
+        assert!(
+            matches!(frame(&mut sub).await, RpcPayload::StreamChunk{result} if result["seq"] == seq)
+        );
+    }
+    drop(logging);
+    let logged = warnings.0.lock().unwrap().clone();
+    let skipped: Vec<_> = logged.iter().filter(|w| w.contains("seq=2;")).collect();
+    assert!(
+        matches!(skipped.as_slice(), [warning] if warning.contains("error=")),
+        "{logged:?}"
+    );
     h.shutdown().await.unwrap();
 }
 
@@ -2283,7 +2344,7 @@ fn plan_treats_a_base_abbreviating_the_default_head_as_fresh() {
         checks: vec![SnapshotCheck {
             name: "CI".to_owned(),
             state: "success".to_owned(),
-            issuer: None,
+            ..SnapshotCheck::default()
         }],
     }];
     let (empty_files, empty_ts) = (HashMap::new(), HashMap::new());
@@ -2354,7 +2415,7 @@ fn plan_fails_closed_without_base_freshness_evidence_and_honors_base_comparisons
         checks: vec![SnapshotCheck {
             name: "CI".to_owned(),
             state: "success".to_owned(),
-            issuer: None,
+            ..SnapshotCheck::default()
         }],
     }];
     let (empty_files, empty_ts) = (HashMap::new(), HashMap::new());

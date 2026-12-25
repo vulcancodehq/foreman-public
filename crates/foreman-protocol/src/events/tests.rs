@@ -51,7 +51,7 @@ fn older_event_rows_decode_with_default_evidence() {
     } if commit.is_empty()));
     assert!(matches!(release, WatchEvent::ReleaseChanged {
         status: ReleaseLifecycleState::Failed, kind: HealthFailureKind::Release,
-        commit, pr: None, recovered: None, ..
+        commit, pr: None, recovered: None, incident: None, ..
     } if commit.is_empty()));
 }
 

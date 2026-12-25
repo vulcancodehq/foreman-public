@@ -23,7 +23,7 @@ use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::daemon::sidecar_events::SidecarObservations;
 use crate::error::{ForemandError, ForemandResult};
 use crate::scheduler::is_coding_lane_state;
-use crate::sidecar::main_commits_from_stored;
+use crate::sidecar::{detected_release_source, main_commits_from_stored};
 
 use self::attention::AttentionState;
 use self::health::{HealthObservation, HealthState};
@@ -126,7 +126,11 @@ impl SyncContext {
         if !store.has_repo_watch_state(repo).await? {
             return Ok(());
         }
-        let observed = HealthObservation::new(main_commits_from_stored(commits), &config);
+        let observed = HealthObservation::new(
+            main_commits_from_stored(commits),
+            &config,
+            detected_release_source(record).as_ref(),
+        );
         let now = self.core.clock.now_unix();
         let name = repo.to_owned();
         let complete = move |saved: Option<Option<RepoWatchState>>| {
@@ -303,9 +307,13 @@ impl SyncContext {
                 .filter(|_| !keep_readiness)
                 .map(|c| WorkState::new(&c.plan, idle)),
             attention: computed.map(|c| AttentionState::new(c.pr_attention)),
-            health: config
-                .as_ref()
-                .map(|cfg| HealthObservation::new(snapshot.main_commits.unwrap_or_default(), cfg)),
+            health: config.as_ref().map(|cfg| {
+                HealthObservation::new(
+                    snapshot.main_commits.unwrap_or_default(),
+                    cfg,
+                    detected_release_source(record).as_ref(),
+                )
+            }),
             disarmed_limit: config.map(|cfg| cfg.lanes.disarmed_alert_minutes),
             sidecars,
             default_qa,

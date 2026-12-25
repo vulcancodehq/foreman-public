@@ -1,3 +1,4 @@
+use foreman_contract::health::{CheckLocation, check_location};
 use foreman_git::validate_commit_sha;
 use foreman_store::{RepoRecord, StoredCommitCheck};
 use serde_json::{Value, json};
@@ -70,6 +71,10 @@ pub(super) async fn handle_check_run(
             issuer,
             head_sha: &head_sha,
         },
+        check_location(
+            &repo_rec.repo,
+            [obj.html_url.0.as_deref(), obj.details_url.0.as_deref()],
+        ),
         &prs,
     )
     .await
@@ -163,6 +168,10 @@ pub(super) async fn handle_commit_status(
             issuer: Some(&issuer),
             head_sha: &head_sha,
         },
+        CheckLocation {
+            run: None,
+            ..check_location(&repo_rec.repo, [ev.target_url.0.as_deref(), None])
+        },
         &prs,
     )
     .await
@@ -195,10 +204,11 @@ async fn process_check_update(
     ctx: &SyncContext,
     repo: &RepoRecord,
     check: CheckUpdate<'_>,
+    location: CheckLocation,
     pr_numbers: &[u64],
 ) -> ForemandResult<Value> {
     let name = &repo.repo;
-    record_commit_check(ctx, name, check).await?;
+    record_commit_check(ctx, name, check, location).await?;
     let tracker = ctx.tracker();
     let mut skipped_stale = Vec::new();
     let mut woken_total = Vec::new();
@@ -239,6 +249,7 @@ async fn record_commit_check(
     ctx: &SyncContext,
     repo: &str,
     check: CheckUpdate<'_>,
+    location: CheckLocation,
 ) -> ForemandResult<()> {
     let store = &ctx.core.store;
     let is_head = store
@@ -250,6 +261,9 @@ async fn record_commit_check(
         name: check.check_name.to_owned(),
         state: check.normalized_state.to_owned(),
         issuer: check.issuer.map(ToOwned::to_owned),
+        run: location.run,
+        job: check.id,
+        url: location.url,
     };
     let recorded = store
         .upsert_main_health_commit_check(repo, check.head_sha, entry, is_head)

@@ -104,7 +104,7 @@ async fn each_generation_is_logged_scrubbed_and_settled_with_its_own_facts() {
         (
             1,
             Some(GenerationExitCode::Zero),
-            Some(GenerationOutcome::Completed)
+            Some(GenerationOutcome::Failed)
         )
     );
     assert_eq!(first.capture_status, CaptureStatus::Complete);
@@ -732,7 +732,7 @@ async fn counts_that_cannot_be_stored_do_not_keep_a_lane_from_settling() {
         let outcome = if stored.is_some() {
             GenerationOutcome::HandBack
         } else {
-            GenerationOutcome::Completed
+            GenerationOutcome::Failed
         };
         assert_eq!(row.outcome, Some(outcome), "{content}");
         assert_eq!(get_lane(&h, &id).await.state, LaneState::Exited);

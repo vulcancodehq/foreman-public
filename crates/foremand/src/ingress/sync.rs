@@ -3,6 +3,8 @@ mod pulls;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use foreman_contract::config::parse_config;
+use foreman_contract::health::detect_release_source;
 use foreman_git::RepoSlug;
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
 use foreman_store::{IssueRecord, IssueRelation, PrFilesUpdate, PullRecord, RepoRecord};
@@ -11,7 +13,7 @@ use tracing::{info, warn};
 use crate::core::{DaemonCore, WeakLockMap};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{StoredIssue, store_issue_version};
-use crate::sidecar::{MAX_MAIN_HEALTH_COMMITS, main_commits_to_stored};
+use crate::sidecar::{MAX_MAIN_HEALTH_COMMITS, StoredReleaseSource, main_commits_to_stored};
 use crate::snapshot_builder::RelationCompleteness;
 
 use super::visual_qa::{DefaultHead, reconcile_default_visual_qa};
@@ -223,8 +225,50 @@ impl DeltaSyncer {
         observed: Option<String>,
     ) -> ForemandResult<()> {
         let current = self.refresh_default_branch(pass, record, observed).await?;
+        if let Some(head) = current.as_deref() {
+            let refreshed = self.refresh_release_source(pass, record, head).await;
+            let step = "reading the release workflows";
+            pass.ctx.or_recover_later(&record.repo, step, refreshed);
+        }
         let head = current.as_deref().map(DefaultHead::Observed);
         reconcile_default_visual_qa(pass.ctx, record, head).await;
+        Ok(())
+    }
+
+    /// Detects the release checks of a repository that declares none. A failed read keeps the
+    /// previous source.
+    async fn refresh_release_source(
+        &self,
+        pass: &SyncPass<'_>,
+        record: &RepoRecord,
+        head: &str,
+    ) -> ForemandResult<()> {
+        let config = record.config_yaml.as_deref().map(parse_config);
+        let Some(Ok(config)) = config else {
+            return Ok(());
+        };
+        if config.release.is_some() {
+            return Ok(());
+        }
+        let current = StoredReleaseSource::read(record)
+            .is_some_and(|stored| stored.commit == head && stored.config_sha == record.config_sha);
+        if current {
+            return Ok(());
+        }
+        let files = self.client.fetch_workflow_files(pass.slug, head).await?;
+        let Some(files) = files else {
+            return Ok(());
+        };
+        let detected = StoredReleaseSource {
+            commit: head.to_owned(),
+            config_sha: record.config_sha.clone(),
+            source: detect_release_source(&config, &record.default_branch, &files),
+        };
+        let json = serde_json::to_string(&detected)?;
+        let store = &pass.ctx.core.store;
+        store
+            .set_repo_release_source(pass.slug.as_str(), &json)
+            .await?;
         Ok(())
     }
 

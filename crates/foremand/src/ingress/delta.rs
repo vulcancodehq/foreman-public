@@ -1,3 +1,4 @@
+use foreman_contract::health::WorkflowFile;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_github::RateLimitGovernor;
@@ -90,12 +91,13 @@ pub struct DeltaCheckRun {
     pub id: Option<u64>,
 }
 
-impl From<DeltaCheckRun> for SnapshotCheck {
-    fn from(run: DeltaCheckRun) -> Self {
+impl From<SnapshotCheck> for DeltaCheckRun {
+    fn from(check: SnapshotCheck) -> Self {
         Self {
-            name: run.name,
-            state: run.state,
-            issuer: run.issuer,
+            name: check.name,
+            state: check.state,
+            issuer: check.issuer,
+            id: check.job,
         }
     }
 }
@@ -154,6 +156,15 @@ pub trait TrackerDeltaClient: Send + Sync {
         _default_branch: &'a str,
         _limit: usize,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<MainCommit>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reads the workflows at `commit`, or returns `None` if this client cannot read them.
+    fn fetch_workflow_files<'a>(
+        &'a self,
+        _slug: &'a RepoSlug,
+        _commit: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<WorkflowFile>>>> {
         Box::pin(async { Ok(None) })
     }
 

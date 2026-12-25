@@ -9,7 +9,7 @@
         "outcome": "exited",
         "code": 0
       },
-      "outcome": "in_review_armed",
+      "outcome": "exited_with_pr",
       "pr": 9,
       "ts_unix": 100
     },

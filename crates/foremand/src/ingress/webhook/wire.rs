@@ -123,6 +123,8 @@ pub(super) struct WhCheckObj {
     pub(super) name: Lenient<String>,
     pub(super) status: Lenient<String>,
     pub(super) conclusion: Lenient<String>,
+    pub(super) html_url: Lenient<String>,
+    pub(super) details_url: Lenient<String>,
     pub(super) app: Lenient<WhApp>,
     pub(super) pull_requests: Lenient<Vec<Lenient<WhNumber>>>,
 }
@@ -182,6 +184,7 @@ pub(super) struct WhPayload {
     pub(super) check_suite: Lenient<WhCheckObj>,
     pub(super) sha: Lenient<String>,
     pub(super) context: Lenient<String>,
+    pub(super) target_url: Lenient<String>,
     pub(super) state: Lenient<String>,
     pub(super) commit: Lenient<WhCommit>,
     pub(super) sender: Lenient<WhLogin>,

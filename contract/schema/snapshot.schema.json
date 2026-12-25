@@ -337,7 +337,10 @@
       "properties": {
         "name": { "type": "string" },
         "state": { "type": "string" },
-        "issuer": { "type": "string" }
+        "issuer": { "type": "string" },
+        "run": { "type": "integer", "minimum": 1 },
+        "job": { "type": "integer", "minimum": 1 },
+        "url": { "type": "string" }
       }
     },
     "pullRequest": {

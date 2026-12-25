@@ -1292,7 +1292,7 @@ async fn migration_0005_sidecar_tables_roundtrip_invariants_and_cascade_on_repo_
                 StoredCommitCheck {
                     name: "CI".into(),
                     state: "failure".into(),
-                    issuer: None,
+                    ..StoredCommitCheck::default()
                 },
                 false,
             )
@@ -1308,6 +1308,7 @@ async fn migration_0005_sidecar_tables_roundtrip_invariants_and_cascade_on_repo_
                     name: "CI".into(),
                     state: "failed".into(),
                     issuer: Some("gh".into()),
+                    ..StoredCommitCheck::default()
                 },
                 false,
             )
@@ -1328,7 +1329,7 @@ async fn migration_0005_sidecar_tables_roundtrip_invariants_and_cascade_on_repo_
                 checks: vec![StoredCommitCheck {
                     name: "CI".into(),
                     state: "passed".into(),
-                    issuer: None,
+                    ..StoredCommitCheck::default()
                 }],
             }],
         )

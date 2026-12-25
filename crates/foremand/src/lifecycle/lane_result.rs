@@ -228,7 +228,6 @@ impl ResolvedExit {
             _ if pr.is_some() => "exited_with_pr",
             _ => match exit {
                 LaneExitOutcome::Signaled { .. } => "signaled",
-                LaneExitOutcome::Exited { code: 0 } => "completed",
                 LaneExitOutcome::Exited { .. } | LaneExitOutcome::Unknown => "failed",
             },
         };
@@ -404,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_reports_fall_back_to_process_outcome_and_produce_notice() {
+    fn unreadable_reports_without_a_pull_request_fail_and_produce_notice() {
         for text in [
             "[]",
             "{}",
@@ -430,11 +429,12 @@ mod tests {
             LaneResultFile::Invalid(LaneResultFileError::Oversize),
         ] {
             let exit = ResolvedExit::resolve(file, EXITED, "exited(0)", None);
-            assert_eq!(exit.outcome, "completed");
+            assert_eq!(exit.outcome, "failed");
             assert_eq!(exit.disagreements.len(), 1);
             assert!(exit.notice_message(1).is_some());
         }
         let missing = ResolvedExit::resolve(LaneResultFile::Absent, EXITED, "exited(0)", None);
+        assert_eq!(missing.outcome, "failed");
         assert!(missing.disagreements.is_empty() && missing.notice_message(1).is_none());
     }
 

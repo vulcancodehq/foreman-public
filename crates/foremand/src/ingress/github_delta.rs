@@ -2,12 +2,14 @@ mod merge_state;
 mod pagination;
 mod relations;
 mod wire;
+mod workflows;
 
 use std::sync::Arc;
 
 use base64::Engine as _;
 use chrono::DateTime;
-use foreman_contract::snapshot::MainCommit;
+use foreman_contract::health::WorkflowFile;
+use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_github::{GitHubClient, GitHubError, RateLimitGovernor, RequestOptions};
 use foreman_runtime::BoxFuture;
@@ -19,7 +21,6 @@ use url::form_urlencoded;
 use crate::ControlPlaneTokenProvider;
 use crate::error::{ForemandError, ForemandResult};
 use crate::sidecar::MAX_MAIN_HEALTH_COMMITS;
-use crate::snapshot_builder::normalize_check_state;
 
 use self::pagination::DeltaPages;
 use self::wire::*;
@@ -97,6 +98,61 @@ impl GitHubDeltaClient {
                     .await
             })
             .await
+    }
+
+    async fn read_commit_checks(
+        &self,
+        slug: &RepoSlug,
+        head_sha: &str,
+    ) -> ForemandResult<Vec<SnapshotCheck>> {
+        let sha = sync_sha(head_sha, "check target")?;
+        let (o, n, ps_str) = (slug.owner(), slug.name(), self.page_size.to_string());
+        let base = format!("/repos/{o}/{n}/commits/{sha}/check-runs");
+        let mut checks = Vec::new();
+        let mut page = 1usize;
+        while page <= MAX_SYNC_PAGES {
+            let p = page.to_string();
+            let path = build_query_path(&base, &[("per_page", &ps_str), ("page", &p)]);
+            let env: WireCheckRuns = self.get(slug, &path).await?;
+            let count = env.check_runs.len();
+            checks.extend(
+                env.check_runs
+                    .into_iter()
+                    .map(|run| wire_check_to_snapshot(slug.as_str(), run)),
+            );
+            if count < self.page_size {
+                break;
+            }
+            page += 1;
+        }
+
+        checks.extend(self.read_commit_statuses(slug, &sha).await?);
+        Ok(checks)
+    }
+
+    async fn read_commit_statuses(
+        &self,
+        slug: &RepoSlug,
+        sha: &str,
+    ) -> ForemandResult<Vec<SnapshotCheck>> {
+        let path = format!(
+            "/repos/{}/{}/commits/{sha}/status",
+            slug.owner(),
+            slug.name()
+        );
+        match self.get::<WireCombinedStatus>(slug, &path).await {
+            Ok(combined) => {
+                let statuses = combined.statuses.into_iter();
+                Ok(statuses
+                    .map(|status| wire_status_to_snapshot(slug.as_str(), status))
+                    .collect())
+            }
+            Err(ForemandError::GitHub(err)) if err.status_code() == Some(404) => {
+                debug!(repo = %slug.as_str(), sha = %sha, error = %err, "commit has no readable statuses");
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -264,17 +320,19 @@ impl TrackerDeltaClient for GitHubDeltaClient {
             let mut out = Vec::with_capacity(raw.len());
             for item in raw {
                 let sha = sync_sha(&item.sha, "default branch commit")?;
-                let checks = self
-                    .fetch_pull_checks(slug, &sha)
-                    .await?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
+                let checks = self.read_commit_checks(slug, &sha).await?;
                 out.push(MainCommit { oid: sha, checks });
             }
             Ok(Some(out))
         })
+    }
+
+    fn fetch_workflow_files<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        commit: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<WorkflowFile>>>> {
+        Box::pin(async move { self.read_workflow_files(slug, commit).await.map(Some) })
     }
 
     fn fetch_pull_checks<'a>(
@@ -283,48 +341,8 @@ impl TrackerDeltaClient for GitHubDeltaClient {
         head_sha: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaCheckRun>>>> {
         Box::pin(async move {
-            let sha = sync_sha(head_sha, "check target")?;
-            let (o, n, ps_str) = (slug.owner(), slug.name(), self.page_size.to_string());
-            let base = format!("/repos/{o}/{n}/commits/{sha}/check-runs");
-            let mut checks = Vec::new();
-            let mut page = 1usize;
-            while page <= MAX_SYNC_PAGES {
-                let p = page.to_string();
-                let path = build_query_path(&base, &[("per_page", &ps_str), ("page", &p)]);
-                let env: WireCheckRuns = self.get(slug, &path).await?;
-                let count = env.check_runs.len();
-                checks.extend(env.check_runs.into_iter().map(wire_check_to_delta));
-                if count < self.page_size {
-                    break;
-                }
-                page += 1;
-            }
-
-            let status_path = format!("/repos/{o}/{n}/commits/{sha}/status");
-            match self.get::<WireCombinedStatus>(slug, &status_path).await {
-                Ok(combined) => {
-                    for s in combined.statuses {
-                        let issuer = match s.creator {
-                            Some(c) if !c.login.trim().is_empty() => {
-                                Some(format!("status:{}", c.login))
-                            }
-                            _ => Some("status:github".to_owned()),
-                        };
-                        checks.push(DeltaCheckRun {
-                            name: s.context,
-                            state: normalize_check_state(&s.state),
-                            issuer,
-                            id: None,
-                        });
-                    }
-                }
-                Err(ForemandError::GitHub(err)) if err.status_code() == Some(404) => {
-                    debug!(repo = %slug.as_str(), sha = %sha, error = %err, "commit has no readable statuses");
-                }
-                Err(err) => return Err(err),
-            }
-
-            Ok(Some(checks))
+            let checks = self.read_commit_checks(slug, head_sha).await?;
+            Ok(Some(checks.into_iter().map(Into::into).collect()))
         })
     }
 

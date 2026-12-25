@@ -25,7 +25,17 @@
           "type": "integer"
         },
         "outcome": {
-          "type": "string"
+          "enum": [
+            "completed",
+            "exited_with_pr",
+            "failed",
+            "hand_back",
+            "ask_user",
+            "not_actionable",
+            "killed",
+            "stopped",
+            "signaled"
+          ]
         },
         "pr": {
           "type": "integer",
@@ -921,6 +931,9 @@
         },
         "recovered": {
           "type": ["string", "null"]
+        },
+        "incident": {
+          "$ref": "#/$defs/health-incident"
         },
         "ts_unix": {
           "type": "integer"

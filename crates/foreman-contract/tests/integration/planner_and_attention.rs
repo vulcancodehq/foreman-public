@@ -1307,11 +1307,13 @@ fn health_and_release_classification_fingerprints_and_binding() {
                 name: "check".to_owned(),
                 state: "SUCCESS".to_owned(),
                 issuer: Some("github-actions".to_owned()),
+                ..SnapshotCheck::default()
             },
             SnapshotCheck {
                 name: "release".to_owned(),
                 state: "FAILURE".to_owned(),
                 issuer: Some("github-actions".to_owned()),
+                ..SnapshotCheck::default()
             },
         ],
     }]);

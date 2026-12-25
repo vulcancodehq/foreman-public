@@ -4,10 +4,11 @@ use std::time::Duration;
 use foreman_git::RepoSlug;
 use foreman_ipc::RpcConnection;
 use foreman_protocol::{EventsSubscribeParams, RpcError, RpcResponse, WatchEvent};
-use foreman_store::GLOBAL_EVENT_REPO;
+use foreman_store::{EventRecord, GLOBAL_EVENT_REPO};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, broadcast::error::RecvError, watch};
 use tokio::time::Instant;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::lane::CapabilityLifetime;
@@ -108,19 +109,12 @@ impl StreamCursor<'_> {
             };
             let fetched = batch.len();
             for row in batch {
-                let Ok(event) = serde_json::from_str::<WatchEvent>(&row.payload_json) else {
-                    self.last_seq = row.seq;
+                let seq = row.seq;
+                let Some(event) = readable_event(row) else {
+                    self.last_seq = seq;
                     continue;
                 };
-                self.send_item(
-                    conn,
-                    &PersistedWatchEvent {
-                        seq: row.seq,
-                        repo: row.repo,
-                        event,
-                    },
-                )
-                .await?;
+                self.send_item(conn, &event).await?;
             }
             if fetched < rem {
                 return ControlFlow::Continue(());
@@ -156,6 +150,19 @@ impl StreamCursor<'_> {
             }
         }
     }
+}
+
+fn readable_event(row: EventRecord) -> Option<PersistedWatchEvent> {
+    let event = serde_json::from_str(&row.payload_json)
+        .inspect_err(
+            |error| warn!(seq = row.seq, %error, "skipping an unreadable event during replay"),
+        )
+        .ok()?;
+    Some(PersistedWatchEvent {
+        seq: row.seq,
+        repo: row.repo,
+        event,
+    })
 }
 
 struct EventWait {

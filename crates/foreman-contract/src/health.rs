@@ -4,9 +4,11 @@
 use std::collections::BTreeSet;
 
 use foreman_protocol::HealthFailureKind;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::config::{CheckEntry, ForemanConfig};
+use crate::config::{CheckEntry, ForemanConfig, parse_yaml_to_json};
 use crate::sha256::sha256_hex;
 use crate::snapshot::{Issue, Snapshot};
 
@@ -62,7 +64,8 @@ pub struct HealthPolicy {
 }
 
 /// Workflow-detected or config-declared release source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "lowercase")]
 pub enum ReleaseSource {
     Config {
         checks: Vec<String>,
@@ -75,6 +78,13 @@ pub enum ReleaseSource {
     Unknown {
         reason: String,
     },
+}
+
+/// A file in `.github/workflows` on the default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowFile {
+    pub path: String,
+    pub text: String,
 }
 
 /// Health status of a single commit (`none | pending | missing | failed | passed`).
@@ -243,6 +253,169 @@ pub fn health_policy(config: &ForemanConfig, release: Option<&ReleaseSource>) ->
         pr_only,
         release: release_policy,
     }
+}
+
+fn is_release_name(name: &str) -> bool {
+    ["release", "publish", "publication"]
+        .iter()
+        .any(|word| name.eq_ignore_ascii_case(word))
+}
+
+/// Translates a GitHub Actions branch filter without its leading `!`. Unlike a file glob, `?` and
+/// `+` repeat what precedes them. Returns `None` for a filter that GitHub rejects.
+fn branch_filter(pattern: &str) -> Option<Regex> {
+    let mut atoms: Vec<String> = Vec::new();
+    let mut rest = pattern.chars().peekable();
+    let mut previous = None;
+    while let Some(next) = rest.next() {
+        let atom = match next {
+            '*' if rest.next_if_eq(&'*').is_some() => {
+                let whole_segment = matches!(previous, None | Some('/'));
+                if whole_segment && rest.next_if_eq(&'/').is_some() {
+                    previous = Some('/');
+                    atoms.push("(?:.+/)?".to_owned());
+                    continue;
+                }
+                ".*".to_owned()
+            }
+            '*' => "[^/]*".to_owned(),
+            '?' | '+' => format!("(?:{}){next}", atoms.pop()?),
+            '[' => character_class(&mut rest)?,
+            '\\' => regex::escape(rest.next()?.encode_utf8(&mut [0; 4])),
+            literal => regex::escape(literal.encode_utf8(&mut [0; 4])),
+        };
+        previous = Some(next);
+        atoms.push(atom);
+    }
+    Regex::new(&format!("^(?:{})$", atoms.concat())).ok()
+}
+
+/// Reads the listed characters and ranges up to the closing `]`.
+fn character_class(rest: &mut impl Iterator<Item = char>) -> Option<String> {
+    let mut class = String::from("[");
+    loop {
+        match rest.next()? {
+            ']' if class.len() == 1 => return None,
+            ']' => break,
+            '-' => class.push('-'),
+            '\\' => class.push_str(&format!("\\x{{{:x}}}", u32::from(rest.next()?))),
+            listed => class.push_str(&format!("\\x{{{:x}}}", u32::from(listed))),
+        }
+    }
+    class.push(']');
+    Some(class)
+}
+
+fn includes_branch(patterns: Option<&Value>, branch: &str) -> bool {
+    let patterns = match patterns {
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    let mut included = false;
+    for pattern in patterns.iter().filter_map(Value::as_str) {
+        let (filter, include) = match pattern.strip_prefix('!') {
+            Some(excluded) => (excluded, false),
+            None => (pattern, true),
+        };
+        if branch_filter(filter).is_some_and(|filter| filter.is_match(branch)) {
+            included = include;
+        }
+    }
+    included
+}
+
+fn pushes_to_branch(on: Option<&Value>, branch: &str) -> bool {
+    let push = match on {
+        Some(Value::String(event)) => return event == "push",
+        Some(Value::Array(events)) => return events.iter().any(|event| event == "push"),
+        Some(Value::Object(events)) => events.get("push"),
+        _ => None,
+    };
+    let Some(push) = push else {
+        return false;
+    };
+    let filter = |name| push.get(name).filter(|value| !value.is_null());
+    let (branches, ignored) = (filter("branches"), filter("branches-ignore"));
+    let only_tags = (filter("tags").is_some() || filter("tags-ignore").is_some())
+        && branches.is_none()
+        && ignored.is_none();
+    (branches.is_none() || includes_branch(branches, branch))
+        && !includes_branch(ignored, branch)
+        && !only_tags
+}
+
+/// The static check names of the workflow's release jobs that no other policy uses.
+fn release_checks(workflow: &Value, branch: &str, policy: &HealthPolicy) -> Vec<String> {
+    let Some(jobs) = workflow.get("jobs").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    if !pushes_to_branch(workflow.get("on"), branch) {
+        return Vec::new();
+    }
+    let jobs = || jobs.iter().filter(|(_, job)| job.is_object());
+    let is_release_job = |id: &str, job: &Value| {
+        is_release_name(id)
+            || job
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_release_name)
+    };
+    let any_release_job = jobs().any(|(id, job)| is_release_job(id, job));
+    let is_release_workflow = workflow
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(is_release_name);
+    let mut checks = Vec::new();
+    for (id, job) in jobs() {
+        let watched = if any_release_job {
+            is_release_job(id, job)
+        } else {
+            is_release_workflow
+        };
+        let name = match job.get("name") {
+            None | Some(Value::Null) => Some(id.as_str()),
+            Some(name) => name.as_str(),
+        };
+        let Some(name) = name.filter(|_| watched && job.get("uses").is_none()) else {
+            continue;
+        };
+        let used_elsewhere = policy.pr_only.iter().any(|check| check == name)
+            || policy.checks.iter().any(|check| check.name() == name);
+        if !name.contains("${{") && !used_elsewhere && !checks.iter().any(|check| check == name) {
+            checks.push(name.to_owned());
+        }
+    }
+    checks
+}
+
+/// Finds the repository's release checks: those it declares, otherwise the jobs of the first
+/// workflow in path order that releases from `branch`.
+pub fn detect_release_source(
+    config: &ForemanConfig,
+    branch: &str,
+    files: &[WorkflowFile],
+) -> ReleaseSource {
+    if let Some(release) = &config.release {
+        let checks = release.checks.iter().map(|check| check.name().to_owned());
+        return ReleaseSource::Config {
+            checks: checks.collect(),
+        };
+    }
+    let policy = health_policy(config, None);
+    let mut files: Vec<_> = files.iter().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+        .into_iter()
+        .find_map(|file| {
+            let workflow = parse_yaml_to_json(&file.text).ok()?;
+            let checks = release_checks(&workflow, branch, &policy);
+            (!checks.is_empty()).then(|| ReleaseSource::Workflows {
+                workflow: file.path.clone(),
+                checks,
+            })
+        })
+        .unwrap_or(ReleaseSource::None)
 }
 
 pub(crate) fn is_failure_state(state: &str) -> bool {
@@ -447,17 +620,18 @@ pub fn deciding_release<'a>(
 
 fn safe_url(value: Option<&str>, repo: &str) -> Option<String> {
     let raw = value?;
-    let expected_prefix = format!("https://github.com/{repo}/");
-    if !raw.starts_with(&expected_prefix) {
-        return None;
-    }
     let without_frag = raw.split('#').next().unwrap_or(raw);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
     let rest = without_query.strip_prefix("https://github.com/")?;
+    let in_repo = |path: &str| {
+        path.get(..repo.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(repo))
+            && path[repo.len()..].starts_with('/')
+    };
     if rest.contains('@')
         || rest.contains('\\')
         || rest.chars().any(char::is_whitespace)
-        || !rest.starts_with(&format!("{repo}/"))
+        || !in_repo(rest)
     {
         return None;
     }
@@ -470,10 +644,42 @@ fn safe_url(value: Option<&str>, repo: &str) -> Option<String> {
         }
     }
     let norm_path = normalized.join("/");
-    if !norm_path.starts_with(&format!("{repo}/")) {
+    in_repo(&norm_path).then(|| format!("https://github.com/{norm_path}"))
+}
+
+/// Where a check ran, from URLs that belong to its repository.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckLocation {
+    pub run: Option<u64>,
+    pub url: Option<String>,
+}
+
+/// Selects the first of `urls` that names a GitHub Actions run of `repo`, otherwise the first that
+/// belongs to `repo`.
+pub fn check_location(repo: &str, urls: [Option<&str>; 2]) -> CheckLocation {
+    let mut locations = urls.into_iter().filter_map(|url| {
+        let url = safe_url(url, repo)?;
+        let run = actions_run_id(&url, repo);
+        Some(CheckLocation {
+            run,
+            url: Some(url),
+        })
+    });
+    let first = locations.next().unwrap_or_default();
+    if first.run.is_some() {
+        return first;
+    }
+    locations.find(|other| other.run.is_some()).unwrap_or(first)
+}
+
+/// Reads the run from a URL that [`safe_url`] returned for `repo`.
+fn actions_run_id(url: &str, repo: &str) -> Option<u64> {
+    let path = url.get("https://github.com/".len() + repo.len()..)?;
+    let id = path.strip_prefix("/actions/runs/")?.split('/').next()?;
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    Some(format!("https://github.com/{norm_path}"))
+    id.parse().ok().filter(|&id| id > 0)
 }
 
 fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -531,7 +737,7 @@ pub fn build_incident(repo: &str, commit: &WatchCommit, result: &Classification)
                 name: c.name,
                 issuer: iss,
                 state: c.state,
-                run: c.run,
+                run: c.run.filter(|_| url.is_some()),
                 job: c.job,
                 url,
             }
@@ -859,4 +1065,235 @@ pub fn bind_incidents(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    const CONFIG: &str =
+        "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check, Pair review]\n";
+
+    fn detected(config: &str, branch: &str, workflows: &[&str]) -> Vec<String> {
+        let files: Vec<_> = workflows
+            .iter()
+            .enumerate()
+            .map(|(index, text)| WorkflowFile {
+                path: format!(".github/workflows/{index}.yml"),
+                text: (*text).to_owned(),
+            })
+            .rev()
+            .collect();
+        match detect_release_source(&parse_config(config).unwrap(), branch, &files) {
+            ReleaseSource::Workflows { checks, .. } | ReleaseSource::Config { checks } => checks,
+            ReleaseSource::None | ReleaseSource::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn release_checks_come_from_the_first_workflow_that_releases_from_the_branch() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "a release workflow supplies every static job",
+                &[
+                    "name: Release\non: {push: {branches: [main]}}\njobs: {ship: {}, tag: {name: Tag it}}",
+                ],
+                &["ship", "Tag it"],
+            ),
+            (
+                "matching jobs win over their workflow's other jobs",
+                &["name: Release\non: push\njobs: {test: {}, publish: {name: Ship}}"],
+                &["Ship"],
+            ),
+            (
+                "names match in any case",
+                &["on: [push]\njobs: {ship: {name: PUBLICATION}}"],
+                &["PUBLICATION"],
+            ),
+            (
+                "the first path with checks left wins",
+                &[
+                    "name: [invalid",
+                    "on: push\njobs: {release: {name: check}}",
+                    "on: push\njobs: {release: {}}",
+                    "on: push\njobs: {publish: {}}",
+                ],
+                &["release"],
+            ),
+            (
+                "excluded jobs",
+                &[
+                    "name: Release\non: push\njobs: {check: {}, pair: {name: Pair review}, reuse: {uses: o/r/.github/workflows/x.yml@main}, matrix: {name: 'ship ${{ matrix.os }}'}}",
+                ],
+                &[],
+            ),
+            ("no push", &["on: pull_request\njobs: {release: {}}"], &[]),
+            (
+                "tags only",
+                &["on: {push: {tags: ['v*']}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "another branch",
+                &["on: {push: {branches: [develop]}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "an excluded branch",
+                &["on: {push: {branches: ['*', '!main']}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "an ignored branch",
+                &["on: {push: {branches-ignore: [main]}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "a repeated class",
+                &["on: {push: {branches: ['mai[a-z]+']}}\njobs: {release: {}}"],
+                &["release"],
+            ),
+            (
+                "an optional character",
+                &["on: {push: {branches: ['mainx?']}}\njobs: {release: {}}"],
+                &["release"],
+            ),
+            (
+                "a branch included again",
+                &["on: {push: {branches: ['**', '!ma*', 'main']}}\njobs: {release: {}}"],
+                &["release"],
+            ),
+            (
+                "a branch excluded again",
+                &["on: {push: {branches: [main, '!mainx?']}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "an ignored branch with an optional character",
+                &["on: {push: {branches-ignore: ['mainx?']}}\njobs: {release: {}}"],
+                &[],
+            ),
+            (
+                "a single branch pattern beside tags",
+                &["on: {push: {branches: 'ma*', tags: ['v*']}}\njobs: {release: {}}"],
+                &["release"],
+            ),
+        ];
+        for (case, workflows, expected) in cases {
+            let mut checks = detected(CONFIG, "main", workflows);
+            checks.sort();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(checks, expected, "{case}");
+        }
+        let versions = "on: {push: {branches: ['release/[0-9]+']}}\njobs: {release: {}}";
+        assert_eq!(detected(CONFIG, "release/12", &[versions]), ["release"]);
+        for branch in ["release/", "release/1x", "release/1/2", "main"] {
+            assert!(detected(CONFIG, branch, &[versions]).is_empty(), "{branch}");
+        }
+        let declared = format!("{CONFIG}release:\n  checks: [deploy]\n");
+        let workflow = "on: push\njobs: {release: {}}";
+        assert_eq!(detected(&declared, "main", &[workflow]), ["deploy"]);
+    }
+
+    #[test]
+    fn branch_filters_follow_github_actions_syntax() {
+        for (filter, matching, other) in [
+            (
+                "feature/*",
+                &["feature/a", "feature/"][..],
+                &["feature/a/b"][..],
+            ),
+            ("feature/**", &["feature/a", "feature/a/b"], &["feature"]),
+            ("**", &["main", "a/b"], &[]),
+            ("**/fix", &["fix", "a/fix", "a/b/fix"], &["afix"]),
+            ("a**/b", &["a/b", "ax/y/b"], &["ab"]),
+            ("v[12].[0-9]+", &["v1.0", "v2.10"], &["v3.0", "v1.", "v1x0"]),
+            ("[a-c]?x", &["x", "ax"], &["dx", "abx"]),
+            ("*+", &["main", ""], &["a/b"]),
+            ("ab+?", &["a", "ab", "abb"], &["b"]),
+            (r"what\?", &["what?"], &["wha", "what"]),
+            (r"\!x", &["!x"], &["x"]),
+            (r"[\]^]", &["]", "^"], &["a", r"\"]),
+            ("a.b(c)|d$", &["a.b(c)|d$"], &["axb(c)|d$", "d"]),
+            ("é+", &["é", "éé"], &["e"]),
+            ("Main", &["Main"], &["main"]),
+            ("", &[""], &["main"]),
+        ] {
+            let filter_regex = branch_filter(filter).unwrap();
+            for branch in matching {
+                assert!(filter_regex.is_match(branch), "{filter} {branch}");
+            }
+            for branch in other {
+                assert!(!filter_regex.is_match(branch), "{filter} {branch}");
+            }
+        }
+        for rejected in ["+", "?a", "[", "[a", "[]", "[z-a]", r"a\"] {
+            assert!(branch_filter(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn a_check_location_prefers_an_actions_run_of_the_repository() {
+        const JOB: &str = "https://github.com/acme/app/runs/70";
+        const ACTIONS: &str = "https://github.com/acme/app/actions/runs/7/job/70";
+        const MIXED_CASE: &str = "https://github.com/Acme/App/actions/runs/7/job/70";
+        const OTHER_REPO: &str = "https://github.com/other/repo/actions/runs/7/job/70";
+        for (html, details, run, url) in [
+            (Some(JOB), Some(ACTIONS), Some(7), Some(ACTIONS)),
+            (Some(ACTIONS), Some(JOB), Some(7), Some(ACTIONS)),
+            (Some(MIXED_CASE), None, Some(7), Some(MIXED_CASE)),
+            (None, Some(ACTIONS), Some(7), Some(ACTIONS)),
+            (Some(JOB), Some("https://ci.example/7"), None, Some(JOB)),
+            (Some(JOB), Some(OTHER_REPO), None, Some(JOB)),
+            (Some(OTHER_REPO), Some(ACTIONS), Some(7), Some(ACTIONS)),
+            (Some(OTHER_REPO), None, None, None),
+            (Some(""), None, None, None),
+            (None, None, None, None),
+        ] {
+            let expected = CheckLocation {
+                run,
+                url: url.map(ToOwned::to_owned),
+            };
+            let location = check_location("acme/app", [html, details]);
+            assert_eq!(location, expected, "{html:?} {details:?}");
+        }
+        for path in [
+            "runs/70?next=/actions/runs/999",
+            "runs/70#/actions/runs/999",
+            "blob/main/actions/runs/999",
+            "actions/runs/0/job/70",
+            "actions/runs/+7",
+            "actions/runs/",
+            "actions/runs/7x",
+            "actions/runs/99999999999999999999",
+        ] {
+            let url = format!("https://github.com/acme/app/{path}");
+            let location = check_location("acme/app", [Some(&url), None]);
+            assert_eq!(location.run, None, "{path}");
+            assert!(location.url.is_some(), "{path}");
+        }
+        let run_url = "https://github.com/acme/app/actions/runs/7?pr=1";
+        assert_eq!(
+            check_location("acme/app", [Some(run_url), None]).run,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn incident_urls_match_the_repository_in_any_case() {
+        for (url, expected) in [
+            (
+                "https://github.com/Acme/App/runs/1?x=1#y",
+                Some("https://github.com/Acme/App/runs/1"),
+            ),
+            ("https://github.com/acme/application/runs/1", None),
+            ("https://github.com/acme/app/../other/runs/1", None),
+            ("https://example.com/acme/app/runs/1", None),
+        ] {
+            let safe = safe_url(Some(url), "acme/app");
+            assert_eq!(safe.as_deref(), expected, "{url}");
+        }
+    }
 }

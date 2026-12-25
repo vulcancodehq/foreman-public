@@ -372,7 +372,7 @@ async fn snapshots_resolve_sidecar_rows_for_a_mixed_case_repo() {
         checks: vec![StoredCommitCheck {
             name: "CI".into(),
             state: "SUCCESS".into(),
-            issuer: None,
+            ..StoredCommitCheck::default()
         }],
     }];
     store.upsert_pull(pull.clone()).await.unwrap();

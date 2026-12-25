@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use foreman_contract::health::WorkflowFile;
 use foreman_contract::schema::{
     validate_command_result, validate_watch_event, validate_watch_event_envelope,
 };
@@ -58,7 +59,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{
+    body_partial_json, body_string_contains, header, method, path, query_param,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_CFG_YAML: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 8\n  max_running: 8\n";
@@ -132,6 +135,8 @@ struct MockDeltaState {
     main_head: Option<String>,
     /// The file and its blob on GitHub, or `Some(None)` when GitHub has no such file.
     config: Option<Option<(&'static str, String)>>,
+    /// Reads the workflows instead of this mock.
+    workflows: Option<GitHubDeltaClient>,
 }
 struct MockDeltaClient(Mutex<MockDeltaState>);
 impl MockDeltaClient {
@@ -248,6 +253,19 @@ impl TrackerDeltaClient for MockDeltaClient {
         Box::pin(async {
             self.check_read("default branch")?;
             Ok(self.0.lock().unwrap().main_head.clone())
+        })
+    }
+    fn fetch_workflow_files<'a>(
+        &'a self,
+        slug: &'a RepoSlug,
+        commit: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<WorkflowFile>>>> {
+        Box::pin(async move {
+            let client = self.0.lock().unwrap().workflows.clone();
+            match client {
+                Some(client) => client.fetch_workflow_files(slug, commit).await,
+                None => Ok(None),
+            }
         })
     }
     fn fetch_repo_config<'a>(
@@ -469,6 +487,10 @@ async fn seed_parked_lane(
     (id, ws)
 }
 
+fn workflow_entry(name: &str, kind: &str, object: Value) -> Value {
+    json!({ "name": name, "type": kind, "object": object })
+}
+
 struct MockGh(MockServer);
 impl MockGh {
     async fn start() -> Self {
@@ -481,6 +503,26 @@ impl MockGh {
             .respond_with(r)
             .mount(&self.0)
             .await;
+    }
+    /// Answers one read of the workflows at `commit` with this Git tree.
+    async fn workflows_once(&self, commit: &str, tree: Value) {
+        let dir = json!({ "variables": { "dir": format!("{commit}:.github/workflows") } });
+        let body = json!({ "data": { "repository": { "object": tree } } });
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(dir))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&self.0)
+            .await;
+    }
+    fn delta_client(&self) -> GitHubDeltaClient {
+        let http = GitHubClient::builder()
+            .api_base_url(self.0.uri())
+            .graphql_url(format!("{}/graphql", self.0.uri()))
+            .build()
+            .unwrap();
+        GitHubDeltaClient::new(Arc::new(http), SecretString::from("fixture"))
     }
     async fn get_once(&self, p: &str, body: Value) {
         let r = ResponseTemplate::new(200).set_body_json(body);
@@ -7191,6 +7233,7 @@ async fn webhook_server_rejects_non_loopback_bind_and_helpers_work() {
         name: "CI".into(),
         state: "failure".into(),
         issuer: Some("gh".into()),
+        ..Default::default()
     };
     assert!(
         core.store
@@ -7704,6 +7747,7 @@ fn commit_check(name: &str, state: &str) -> SnapshotCheck {
         name: name.into(),
         state: state.into(),
         issuer: Some("status:github".into()),
+        ..SnapshotCheck::default()
     }
 }
 
@@ -7802,6 +7846,170 @@ async fn health_and_release_emit_terminal_transitions_with_merge_and_recovery_ev
         status: foreman_protocol::ReleaseLifecycleState::Passed, pr: Some(9), recovered: Some(fingerprint), ..
     } if fingerprint.starts_with("sha256:")));
     daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_check_run_webhook_names_its_run_job_and_url() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start_ingress_test(&tmp, Arc::new(MockDeltaClient::new())).await;
+    let commit = "b".repeat(40);
+    let store = &daemon.core().store;
+    store
+        .record_main_health_head_commit("acme/app", &commit)
+        .await
+        .unwrap();
+    sync_watch_repo(&daemon).await;
+    let url = "https://github.com/acme/app/actions/runs/7/job/70";
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let failed = json!({
+        "action": "completed", "repository": { "full_name": "acme/app" },
+        "check_run": {
+            "id": 70, "name": "CI", "head_sha": commit, "status": "completed",
+            "conclusion": "failure", "html_url": "https://github.com/acme/app/runs/70",
+            "details_url": url, "app": { "slug": "github-actions" }
+        }
+    });
+    wh.ok("check_run", "ci-failure", failed).await;
+    let events = ingress_events(&daemon).await;
+    let [
+        WatchEvent::HealthChanged {
+            incident: Some(incident),
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    let check = &incident.checks[0];
+    assert_eq!(
+        (check.run, check.job, check.url.as_deref()),
+        (Some(7), Some(70), Some(url))
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn github_supplies_workflows_and_where_each_main_check_ran() {
+    let gh = MockGh::start().await;
+    let commit = "b".repeat(40);
+    let actions = "https://github.com/acme/app/actions/runs/7/job/70";
+    let status = "https://github.com/acme/app/actions/runs/8";
+    gh.get("/repos/acme/app/commits", json!([{ "sha": commit }]))
+        .await;
+    gh.get(
+        &format!("/repos/acme/app/commits/{commit}/check-runs"),
+        json!({ "check_runs": [
+            { "id": 70, "name": "CI", "status": "completed", "conclusion": "failure",
+              "html_url": "https://github.com/acme/app/runs/70", "details_url": actions },
+            { "id": 71, "name": "lint", "status": "completed", "conclusion": "success",
+              "html_url": "https://github.com/other/repo/actions/runs/7/job/71" }
+        ] }),
+    )
+    .await;
+    gh.get(
+        &format!("/repos/acme/app/commits/{commit}/status"),
+        json!({ "statuses": [{ "context": "deploy", "state": "error", "target_url": status }] }),
+    )
+    .await;
+    let entries = json!([
+        workflow_entry(
+            "ci.yml",
+            "blob",
+            json!({ "text": "on: push", "isTruncated": false })
+        ),
+        workflow_entry(
+            "README.md",
+            "blob",
+            json!({ "text": "docs", "isTruncated": true })
+        ),
+        workflow_entry("nested.yml", "tree", json!({})),
+        workflow_entry("module.yml", "commit", Value::Null),
+    ]);
+    for object in [json!({ "entries": entries }), Value::Null] {
+        gh.workflows_once(&commit, object).await;
+    }
+    let client = gh.delta_client();
+    let slug = RepoSlug::parse("acme/app").unwrap();
+
+    let commits = client.fetch_default_branch_commits(&slug, "main", 5).await;
+    let located: Vec<_> = commits.unwrap().unwrap()[0]
+        .checks
+        .iter()
+        .map(|check| (check.run, check.job, check.url.clone()))
+        .collect();
+    assert_eq!(
+        located,
+        [
+            (Some(7), Some(70), Some(actions.to_owned())),
+            (None, Some(71), None),
+            (None, None, Some(status.to_owned())),
+        ]
+    );
+    let files = client.fetch_workflow_files(&slug, &commit).await;
+    let files = files.unwrap().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, ".github/workflows/ci.yml");
+    assert_eq!(files[0].text, "on: push");
+    let missing = client.fetch_workflow_files(&slug, &commit).await;
+    assert!(missing.unwrap().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_incomplete_workflow_keeps_the_release_source_and_owes_a_recovery() {
+    let rig = CatchupRig::start().await;
+    let gh = MockGh::start().await;
+    rig.delta.0.lock().unwrap().workflows = Some(gh.delta_client());
+    let workflow = |name, job: &str| {
+        let text = format!("on: push\njobs: {{{job}: {{}}}}");
+        workflow_entry(name, "blob", json!({ "text": text, "isTruncated": false }))
+    };
+    let source = async || {
+        let stored = rig.repo().await.release_source_json.unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        (stored["commit"].clone(), stored["source"]["checks"].clone())
+    };
+    let first = rig.remote.new_main_sha.clone();
+    let entries = json!([workflow("a.yml", "release")]);
+    gh.workflows_once(&first, json!({ "entries": entries }))
+        .await;
+    rig.advance(300);
+    assert_eq!(rig.tick().await, ["acme/app"]);
+    let before = (json!(first), json!(["release"]));
+    assert_eq!(source().await, before);
+
+    let moved = rig.remote.push_main("other.txt", "next");
+    rig.push_default(&moved).await;
+    rig.advance(300);
+    for incomplete in [
+        json!({ "text": "on: push", "isTruncated": true }),
+        json!({ "text": null, "isTruncated": false }),
+        Value::Null,
+    ] {
+        let entries = json!([
+            workflow_entry("a.yml", "blob", incomplete),
+            workflow("b.yml", "publish"),
+        ]);
+        gh.workflows_once(&moved, json!({ "entries": entries }))
+            .await;
+        assert_eq!(
+            rig.tick().await,
+            ["acme/app"],
+            "a webhook defers all but a recovery: {entries}"
+        );
+        assert_eq!(source().await, before, "{entries}");
+        rig.advance(300);
+        rig.unrelated_webhook().await;
+    }
+    let entries = json!([workflow("a.yml", "publication")]);
+    gh.workflows_once(&moved, json!({ "entries": entries }))
+        .await;
+    rig.unrelated_webhook().await;
+    assert_eq!(rig.tick().await, ["acme/app"]);
+    assert_eq!(source().await, (json!(moved), json!(["publication"])));
+    rig.advance(15);
+    rig.unrelated_webhook().await;
+    assert!(rig.tick().await.is_empty(), "nothing is owed any more");
+    rig.daemon.shutdown().await.unwrap();
 }
 
 const QA_REVIEWER_APP: u64 = 2001;
@@ -9831,12 +10039,21 @@ async fn strict_pr_behind_uses_matching_github_evidence_and_deduplicates_ingress
     .await;
     gh.get("/repos/acme/app/commits", json!([])).await;
 
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("ForemanWorkflowFiles"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"repository": {"object": null}}})),
+        )
+        .mount(&gh.0)
+        .await;
     for (state_head, status) in [
         (&head, "CLEAN"),
         (&"c".repeat(40), "BEHIND"),
         (&head, "BEHIND"),
     ] {
-        Mock::given(method("POST")).and(path("/graphql")).respond_with(
+        Mock::given(method("POST")).and(path("/graphql")).and(body_string_contains("pullRequests")).respond_with(
             ResponseTemplate::new(200).set_body_json(json!({
                 "data": {"repository": {"pullRequests": {
                     "nodes": [{

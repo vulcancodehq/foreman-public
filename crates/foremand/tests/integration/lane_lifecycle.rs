@@ -678,7 +678,7 @@ async fn set_main_ci(h: &ForemandDaemon, sha: &str, state: &str) {
     let c = StoredCommitCheck {
         name: "CI".into(),
         state: state.into(),
-        issuer: None,
+        ..StoredCommitCheck::default()
     };
     h.core()
         .store

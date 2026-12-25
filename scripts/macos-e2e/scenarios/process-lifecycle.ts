@@ -57,8 +57,8 @@ import {
 import { crashForemand, foremandLeaks } from "../lib/services.ts";
 import type { Check } from "../lib/summary.ts";
 
-const stat = async (format: string, path: string) =>
-  (await sudo(["/usr/bin/stat", "-f", format, path])).stdout.trim();
+const stat = async (format: string, ...paths: string[]) =>
+  (await sudo(["/usr/bin/stat", "-f", format, ...paths])).stdout.trim();
 
 async function groupsOf(pids: readonly number[]): Promise<number[]> {
   const groups: number[] = [];
@@ -112,14 +112,20 @@ async function checkCheckout(
   const device = await run("/bin/df", ["-P", base]);
   const mounts = await run("/sbin/mount", ["-t", "apfs"]);
   const volume = device.stdout.trim().split("\n").at(-1)?.split(/\s+/)[0] ?? "";
-  const siblings = await run("/bin/ls", ["-A", join(base, "..")]);
+  const record = `${base}.git.digest`;
+  const listing = await run("/bin/ls", ["-A", join(base, "..")]);
+  const siblings = listing.stdout.split("\n").filter(Boolean).sort();
+  const published = [headSha, `${headSha}.git`, `${headSha}.git.digest`];
   check(
-    "checkout: the published base tree is read-only on an APFS volume",
-    (await stat("%Su %Lp", base)) === `${host.founder} 555` &&
-      siblings.stdout.trim() === headSha &&
+    "checkout: the published base tree and Git snapshot are read-only on an APFS volume",
+    siblings.join() === published.join() &&
+      (await stat("%Su %Lp", base, `${base}.git`)) ===
+        `${host.founder} 555\n${host.founder} 555` &&
+      (await stat("%Su %HT %z", record)) ===
+        `${host.founder} Regular File 64` &&
       volume.startsWith("/dev/") &&
       mounts.stdout.includes(`${volume} on `),
-    { siblings: siblings.stdout, volume },
+    { siblings, volume },
   );
 
   const git = async (...args: string[]) => {
@@ -128,10 +134,8 @@ async function checkCheckout(
     return (await asUser(lane.user, command)).stdout.trim();
   };
 
-  const [head, changes] = [
-    await git("rev-parse", "HEAD"),
-    await git("status", "--porcelain", "--untracked-files=no"),
-  ];
+  const head = await git("rev-parse", "HEAD");
+  const changes = await git("status", "--porcelain", "--untracked-files=no");
   const owners = [await stat("%Su", mirror), await stat("%Su", lane.workspace)];
   check(
     "checkout: the lane fetched the commit from the founder-owned mirror",

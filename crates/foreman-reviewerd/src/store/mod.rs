@@ -1,6 +1,7 @@
 mod admission;
 mod discussions;
 mod history;
+mod panel;
 mod pending_replies;
 mod telemetry;
 mod triage;
@@ -21,6 +22,7 @@ pub use admission::{
 };
 pub use discussions::RoundPublication;
 pub(crate) use history::ReviewedJob;
+pub use panel::PanelHeadRecord;
 pub use pending_replies::JobWithPendingReplies;
 pub use telemetry::{JobFilter, JobPosition};
 pub use triage::ShadowTriageRecord;
@@ -59,6 +61,12 @@ const SHADOW_TRIAGE: Migration = Migration::from_static(
     include_str!("../../migrations/0104_shadow_triage.sql"),
 );
 
+const PANEL_AUTHORITY: Migration = Migration::from_static(
+    105,
+    "reviewerd_panel_authority",
+    include_str!("../../migrations/0105_panel_authority.sql"),
+);
+
 #[derive(Debug, Clone)]
 pub struct ReviewerStore {
     store: Store,
@@ -81,6 +89,7 @@ impl ReviewerStore {
                 JOB_ORIGIN,
                 JOB_OBSERVABILITY,
                 SHADOW_TRIAGE,
+                PANEL_AUTHORITY,
             ],
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };

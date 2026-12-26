@@ -259,6 +259,14 @@ const RECORDS: Readonly<Record<string, Field>> = {
     ...SHARED,
     ...each("issue attempt_num generation started_at_ms", count),
     ...each("pr rounds_reported followups_count bytes_captured", optionalCount),
+    ...each(
+      "peak_input_tokens context_window_tokens auto_compact_tokens compaction_count",
+      optionalCount,
+    ),
+    ...each(
+      "uncached_input_tokens cached_input_tokens cache_creation_input_tokens output_tokens",
+      optionalCount,
+    ),
     attempt_id: uuid,
     role: optional(oneOf("implementer designer")),
     skill: optional(oneOf("pair:implement pair:design custom")),

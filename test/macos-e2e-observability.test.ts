@@ -74,7 +74,7 @@ const telemetryRecords = () => ({
   },
   lane: {
     ...metadata(
-      `kind=lane_generation started_at_ms=2000 issue=6 attempt_id=${ID} attempt_num=1 generation=1 role=implementer skill=pair:implement route=primary account=primary current_lane_state=parked_armed outcome= exit_code= rounds_reported= followups_count= bytes_captured=10`,
+      `kind=lane_generation started_at_ms=2000 issue=6 attempt_id=${ID} attempt_num=1 generation=1 role=implementer skill=pair:implement route=primary account=primary current_lane_state=parked_armed outcome= exit_code= rounds_reported= followups_count= peak_input_tokens=90 context_window_tokens=200 auto_compact_tokens= compaction_count=0 uncached_input_tokens=10 cached_input_tokens=80 cache_creation_input_tokens= output_tokens=5 bytes_captured=10`,
     ),
     phases_ms: fields("provision_ms=1 spawn_ms= first_observed_pr_ms="),
   },
@@ -264,6 +264,7 @@ test("each telemetry field accepts only values of its own type", () => {
     for (const { field, set } of variantsOf(records[kind])) {
       const name = `${kind} ${field}`;
       assert.equal(isDocumented(set(null)), !required.has(field), name);
+      assert.ok(!isDocumented(set(undefined)), `${name} is missing`);
       const wrong = [
         true,
         -1,

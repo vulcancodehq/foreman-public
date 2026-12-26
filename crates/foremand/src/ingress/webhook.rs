@@ -493,6 +493,10 @@ async fn handle_push(
         syncer.refresh_pushed_config(ctx, &mut current).await;
     }
     let repo_rec = &current;
+    let mirrored = ctx
+        .lifecycle
+        .mirror_default_head(repo_rec, &after_sha)
+        .await;
     let forced = ev.forced.0.unwrap_or(false);
     let cur_default_sha = ctx
         .core
@@ -505,6 +509,7 @@ async fn handle_push(
         .is_some_and(|cur| cur.eq_ignore_ascii_case(&after_sha))
     {
         reconcile_default_visual_qa(ctx, repo_rec, Some(DefaultHead::Observed(&after_sha))).await;
+        mirrored?;
         return skip("no_op_same_sha");
     }
     if !forced
@@ -519,6 +524,7 @@ async fn handle_push(
     let recorded = store.record_main_health_head_commit(repo, &after_sha).await;
     ctx.or_recover_later(repo, "recording the main head commit", recorded);
     reconcile_default_visual_qa(ctx, repo_rec, Some(DefaultHead::Observed(&after_sha))).await;
+    mirrored?;
     let checks = ctx.run_conflict_check_for_repo(repo, &after_sha).await?;
     let conflicting: Vec<u64> = checks
         .iter()

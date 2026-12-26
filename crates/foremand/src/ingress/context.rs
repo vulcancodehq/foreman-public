@@ -218,6 +218,13 @@ impl SyncContext {
             .ok()
     }
 
+    /// Runs before `sha` is stored as the default head, because a reader of the stored head checks
+    /// it out from the mirror.
+    pub(super) async fn mirror_default_head(&self, repo: &RepoRecord, sha: &str) {
+        let mirrored = self.lifecycle.mirror_default_head(repo, sha).await;
+        self.or_recover_later(&repo.repo, "mirroring the default branch", mirrored);
+    }
+
     pub(super) fn tracker(&self) -> TrackerStateEngine<'_> {
         TrackerStateEngine::new(self)
     }

@@ -498,6 +498,9 @@ async fn observe_merge_commit(
     merge_sha: &str,
 ) -> ForemandResult<()> {
     let core = &ctx.core;
+    if let Some(record) = core.store.get_repo(repo).await? {
+        ctx.mirror_default_head(&record, merge_sha).await;
+    }
     let default = core.store.get_repo(repo).await?.and_then(|r| r.default_sha);
     if let Some(current) = default.as_deref()
         && is_stale_default_sha(ctx, repo, merge_sha, current).await?

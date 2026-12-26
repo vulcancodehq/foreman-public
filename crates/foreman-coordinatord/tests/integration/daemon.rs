@@ -247,6 +247,111 @@ fn a_draft_that_cannot_be_trusted_is_never_applied() {
 }
 
 #[test]
+fn a_draft_needs_no_refresh_time_but_every_other_lane_field_is_checked() {
+    let stamp = "  refreshed_at: \"2026-12-26T00:00:00Z\"\n";
+    let template = DRAFT.replace(stamp, "");
+    assert_ne!(template, DRAFT);
+    let touching = |path: &str| template.replace("web/server/listing.ts#readPage", path);
+    for (name, draft, alert) in [
+        ("template", template.clone(), None),
+        ("with a refresh time", DRAFT.to_owned(), None),
+        (
+            "acceptance input",
+            touching("e2e/seed-display.json"),
+            Some("ui_qa_required"),
+        ),
+        (
+            "migration",
+            touching("db/migrations/2.sql"),
+            Some("needs_decision"),
+        ),
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        let markdown = draft.clone();
+        world.answer(move |request| {
+            Ok(match request.role {
+                JudgeRole::Drafter => json!({"draft_markdown": markdown}),
+                _ => pass_verdict(),
+            })
+        });
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "{name}");
+        let applied: Vec<_> = world
+            .facts()
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "refine.apply")
+            .map(|(_, params)| (params["dry_run"].clone(), params["draft_body"].clone()))
+            .collect();
+        let expected = match alert {
+            None => vec![(json!(true), json!(draft)), (json!(false), json!(draft))],
+            Some(_) => vec![],
+        };
+        assert_eq!(applied, expected, "{name}");
+        assert_eq!(world.alerts(), Vec::from_iter(alert), "{name}");
+    }
+
+    for (name, draft, reason) in [
+        (
+            "unknown key",
+            template.replace("  reads: []", "  surprise: 1"),
+            "surprise",
+        ),
+        ("invalid base", template.replace("1111111", "main"), "base"),
+        (
+            "touches of another type",
+            template.replace("[\"web/server/listing.ts#readPage\"]", "[1]"),
+            "touches",
+        ),
+        (
+            "invalid refresh time",
+            DRAFT.replace("2026-12-26T00:00:00Z", "soon"),
+            "refreshed_at",
+        ),
+        (
+            "invalid YAML",
+            template.replace("  reads: []", "  reads: ["),
+            "line",
+        ),
+        (
+            "no lane",
+            "## Foreman\n\n```yaml\nnot_before: \"2026-12-26\"\n```\n".to_owned(),
+            "no `lane`",
+        ),
+        ("no fence", "## Foreman\n\nlane\n".to_owned(), "fence"),
+        ("no section", "## Choices made\n".to_owned(), "section"),
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        let (rejected, corrected) = (draft.clone(), template.clone());
+        world.answer(move |request| {
+            Ok(match request.role {
+                JudgeRole::Drafter if request.context["correction"].is_null() => {
+                    json!({"draft_markdown": rejected})
+                }
+                JudgeRole::Drafter => json!({"draft_markdown": corrected}),
+                _ => pass_verdict(),
+            })
+        });
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let asked = world.judge.asked.lock().unwrap();
+        let roles: Vec<_> = asked.iter().map(|(role, _)| *role).collect();
+        assert_eq!(
+            roles,
+            [JudgeRole::Drafter, JudgeRole::Drafter, JudgeRole::Verifier],
+            "{name}"
+        );
+        let correction = &asked[1].1["correction"];
+        assert_eq!(correction["draft_markdown"], draft, "{name}");
+        let evidence = correction["findings"][0]["evidence"].as_str().unwrap();
+        assert!(evidence.contains(reason), "{name}: {evidence}");
+    }
+}
+
+#[test]
 fn an_issue_that_changed_during_verification_keeps_its_text() {
     let world = World::new();
     world.facts().candidates = vec![ISSUE];

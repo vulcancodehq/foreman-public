@@ -396,6 +396,21 @@ fn declared_design(value: &Value) -> Option<u64> {
 
 /// Reads and validates an issue body's `## Foreman` block (contract §6.2).
 pub fn read_foreman_block(body: &str) -> ForemanBlockRead {
+    read_block(body, |_| {})
+}
+
+/// Like [`read_foreman_block`], for a draft: `lane.refreshed_at` may be absent, because applying
+/// the draft sets it. An absent one reads as the Unix epoch.
+pub fn read_draft_foreman_block(draft: &str) -> ForemanBlockRead {
+    read_block(draft, |value| {
+        if let Some(lane) = value.get_mut("lane").and_then(Value::as_object_mut) {
+            lane.entry("refreshed_at")
+                .or_insert_with(|| "1970-01-01T00:00:00Z".into());
+        }
+    })
+}
+
+fn read_block(body: &str, complete: impl FnOnce(&mut Value)) -> ForemanBlockRead {
     let Some(foreman) = section(body, "Foreman") else {
         return ForemanBlockRead::Absent {
             section: AbsentSection::Missing,
@@ -420,7 +435,7 @@ pub fn read_foreman_block(body: &str) -> ForemanBlockRead {
             };
         }
     };
-    let value = match yaml_to_json(raw) {
+    let mut value = match yaml_to_json(raw) {
         Ok(v) => v,
         Err(message) => {
             return ForemanBlockRead::Invalid {
@@ -430,6 +445,7 @@ pub fn read_foreman_block(body: &str) -> ForemanBlockRead {
             };
         }
     };
+    complete(&mut value);
     match validate_foreman_block(&value) {
         Ok(()) => match serde_json::from_value::<ForemanBlock>(value.clone()) {
             Ok(block) => ForemanBlockRead::Valid { fence, block },

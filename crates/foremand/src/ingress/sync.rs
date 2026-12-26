@@ -353,16 +353,24 @@ impl DeltaSyncer {
         self.refresh_main_health(pass.ctx, slug, &record.default_branch)
             .await?;
         let (repo, known) = (slug.as_str(), record.default_sha.as_deref());
-        if let Some(raw) = observed {
-            let observed = sync_sha(&raw, "default branch")?;
-            if !is_zero_sha(&observed)
-                && known != Some(observed.as_str())
-                && core
-                    .update_repo_default_sha_if_expected(repo, known, &observed)
-                    .await?
-            {
-                pass.found.add("default_branch_moved", 1);
-            }
+        let observed = observed
+            .map(|raw| sync_sha(&raw, "default branch"))
+            .transpose()?;
+        if let Some(head) = observed
+            .as_deref()
+            .or(known)
+            .filter(|sha| !is_zero_sha(sha))
+        {
+            pass.ctx.mirror_default_head(record, head).await;
+        }
+        if let Some(observed) = observed
+            && !is_zero_sha(&observed)
+            && known != Some(observed.as_str())
+            && core
+                .update_repo_default_sha_if_expected(repo, known, &observed)
+                .await?
+        {
+            pass.found.add("default_branch_moved", 1);
         }
         let stored = core.store.get_repo(repo).await?;
         Ok(stored.and_then(|repo| repo.default_sha))
@@ -654,4 +662,232 @@ async fn recheck_open_pulls(
     Ok(Some(
         checks.into_iter().map(|check| check.pr_number).collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use foreman_runtime::BoxFuture;
+    use foreman_store::test_support::make_repo;
+    use foreman_test_support::{TestGitRepo, git};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::ingress::{DeltaIssue, DeltaPull, HydratedRelations};
+    use crate::test_support::{InertDeltaClient, WhClient, test_daemon_config};
+    use crate::{ForemandBuilder, ForemandDaemon, InMemoryBrokerClient};
+
+    struct DefaultHeadOnGitHub(Mutex<String>);
+
+    impl TrackerDeltaClient for DefaultHeadOnGitHub {
+        fn fetch_issues_delta<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            since: Option<i64>,
+            etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaIssue>>>> {
+            InertDeltaClient.fetch_issues_delta(slug, since, etag)
+        }
+
+        fn fetch_pulls_delta<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            state: &'a str,
+            since: Option<i64>,
+            etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
+            InertDeltaClient.fetch_pulls_delta(slug, state, since, etag)
+        }
+
+        fn fetch_default_branch_sha<'a>(
+            &'a self,
+            _: &'a RepoSlug,
+            _: &'a str,
+        ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
+            Box::pin(async { Ok(Some(self.0.lock().unwrap().clone())) })
+        }
+
+        fn fetch_issue_relations<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            issues: &'a [u64],
+        ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
+            InertDeltaClient.fetch_issue_relations(slug, issues)
+        }
+    }
+
+    const REPO: &str = "acme/app";
+    const SECRET: &str = "default-head-test";
+
+    struct Rig {
+        tmp: tempfile::TempDir,
+        remote: TestGitRepo,
+        first: String,
+        github: Arc<DefaultHeadOnGitHub>,
+        daemon: ForemandDaemon,
+    }
+
+    impl Rig {
+        async fn start() -> Self {
+            let remote = TestGitRepo::empty();
+            let first = remote.commit_file("a.txt", b"0", "first");
+            remote.push_ref("main");
+            let tmp = tempfile::tempdir().unwrap();
+            let github = Arc::new(DefaultHeadOnGitHub(Mutex::new(first.clone())));
+            let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), Some(SECRET)))
+                .with_broker(Arc::new(InMemoryBrokerClient::new()))
+                .with_delta_client(github.clone())
+                .start()
+                .await
+                .unwrap();
+            let mut record = make_repo(REPO);
+            record.checkout_path = Some(remote.origin_url().to_owned());
+            record.default_sha = None;
+            daemon.core().store.upsert_repo(record).await.unwrap();
+            Self {
+                tmp,
+                remote,
+                first,
+                github,
+                daemon,
+            }
+        }
+
+        fn hooks(&self) -> WhClient {
+            WhClient::new(self.daemon.webhook_addr().unwrap(), Some(SECRET))
+        }
+
+        async fn sync(&self) {
+            let ctx = self.daemon.sync_context().unwrap();
+            let syncer = ctx.delta_syncer.as_ref().unwrap();
+            syncer.sync_repo(ctx, REPO).await.unwrap();
+        }
+
+        fn mirror(&self) -> std::path::PathBuf {
+            let root = &self.daemon.core().config.mirrors_root;
+            root.join("mirrors/acme/app.git")
+        }
+
+        async fn stored_head(&self) -> Option<String> {
+            let repo = self.daemon.core().store.get_repo(REPO).await;
+            repo.unwrap().unwrap().default_sha
+        }
+
+        fn owes_recovery(&self) -> bool {
+            let recovery = &self.daemon.sync_context().unwrap().recovery;
+            recovery.retry_times().contains_key(REPO)
+        }
+
+        async fn push(&self, delivery: &str, head: &str) -> (u16, Value) {
+            let push = push_of(head).to_string();
+            let hooks = self.hooks();
+            hooks
+                .raw(Some("push"), Some(delivery), None, push.as_bytes())
+                .await
+        }
+    }
+
+    fn push_of(head: &str) -> Value {
+        json!({"repository": {"full_name": REPO}, "ref": "refs/heads/main", "after": head})
+    }
+
+    #[tokio::test]
+    async fn a_default_head_that_the_remote_lacks_is_stored_and_owes_a_recovery() {
+        let rig = Rig::start().await;
+        rig.sync().await;
+        assert!(!rig.owes_recovery());
+        let absent = "d".repeat(40);
+        rig.github.0.lock().unwrap().clone_from(&absent);
+        rig.sync().await;
+        assert_eq!(rig.stored_head().await, Some(absent));
+        assert!(rig.owes_recovery());
+        rig.daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_push_fails_until_the_mirror_holds_its_head() {
+        let rig = Rig::start().await;
+        let store = &rig.daemon.core().store;
+        store
+            .update_repo_default_sha(REPO, &rig.first)
+            .await
+            .unwrap();
+        let second = rig.remote.commit_on_branch("main", "a.txt", b"1", "second");
+        let origin = std::path::Path::new(rig.remote.origin_url());
+        let away = origin.with_extension("away");
+        assert!(!rig.owes_recovery());
+
+        for (delivery, head) in [("same-head", &rig.first), ("new-head", &second)] {
+            std::fs::rename(origin, &away).unwrap();
+            if head == &second {
+                std::fs::remove_dir_all(rig.mirror()).unwrap();
+            }
+            for attempt in 1..=2 {
+                let (status, reply) = rig.push(delivery, head).await;
+                assert_ne!(status, 200, "{delivery} {attempt}: {reply}");
+                assert!(rig.owes_recovery(), "{delivery} {attempt}");
+                assert_eq!(rig.stored_head().await.as_ref(), Some(head), "{delivery}");
+            }
+            std::fs::rename(&away, origin).unwrap();
+            for delivery in [delivery.to_owned(), format!("{delivery}-again")] {
+                let (status, reply) = rig.push(&delivery, head).await;
+                assert_eq!(status, 200, "{delivery}: {reply}");
+                assert_eq!(reply["detail"]["skipped"], "no_op_same_sha", "{delivery}");
+            }
+        }
+        rig.daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_new_default_head_can_be_fetched_from_the_mirror() {
+        let rig = Rig::start().await;
+        let Rig {
+            tmp, remote, first, ..
+        } = &rig;
+        let hooks = rig.hooks();
+        let judge = tmp.path().join("judge");
+        std::fs::create_dir(&judge).unwrap();
+        git(&judge, &["init", "--quiet"]);
+        let mirror = rig.mirror();
+        assert!(!mirror.exists());
+
+        for (step, by) in ["first sync", "later sync", "push", "merge"]
+            .into_iter()
+            .enumerate()
+        {
+            let head = if step == 0 {
+                first.clone()
+            } else {
+                remote.commit_on_branch("main", "a.txt", by.as_bytes(), by)
+            };
+            match by {
+                "push" => {
+                    hooks.ok("push", by, push_of(&head)).await;
+                }
+                "merge" => {
+                    let merge = json!({
+                        "action": "closed", "repository": {"full_name": REPO},
+                        "pull_request": {
+                            "number": 7, "state": "closed", "merged": true, "draft": false,
+                            "merge_commit_sha": head, "body": "",
+                            "head": {"sha": first, "ref": "lane"},
+                            "base": {"sha": first, "ref": "main"},
+                        }
+                    });
+                    hooks.ok("pull_request", by, merge).await;
+                }
+                _ => {
+                    rig.github.0.lock().unwrap().clone_from(&head);
+                    rig.sync().await;
+                }
+            }
+            assert_eq!(rig.stored_head().await.as_ref(), Some(&head), "{by}");
+            let source = mirror.to_str().unwrap();
+            git(
+                &judge,
+                &["fetch", "--quiet", "--no-tags", "--", source, &head],
+            );
+            assert_eq!(git(&judge, &["rev-parse", "FETCH_HEAD"]), head, "{by}");
+        }
+        rig.daemon.shutdown().await.unwrap();
+    }
 }

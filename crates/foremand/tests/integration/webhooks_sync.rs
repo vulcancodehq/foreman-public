@@ -7103,6 +7103,8 @@ async fn a_commit_missing_from_the_mirror_owes_a_recovery_but_a_missing_mirror_d
         let rig = CatchupRig::start_on(&remote).await;
         if !remote_url {
             rig.execute("UPDATE repos SET checkout_path = NULL").await;
+            let mirrors = &rig.daemon.core().config.mirrors_root;
+            fs::remove_dir_all(mirrors.join("mirrors/acme/app.git")).unwrap();
         }
         let absent = "d".repeat(40);
         let shas = (&*absent, &*rig.remote.base_sha);

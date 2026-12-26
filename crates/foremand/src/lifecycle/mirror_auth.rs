@@ -447,6 +447,44 @@ impl LaneLifecycle {
         Ok(Some(mirror))
     }
 
+    /// Makes `repo`'s bare mirror hold `sha`, or fails. Without a `checkout_path` it uses GitHub if
+    /// there are credentials for it, else the origin of the mirror, and does nothing without both.
+    pub(crate) async fn mirror_default_head(
+        &self,
+        repo: &RepoRecord,
+        sha: &str,
+    ) -> ForemandResult<()> {
+        let slug = RepoSlug::parse(&repo.repo)?.canonical();
+        if self.has_mirror_commit(&slug, sha).await.unwrap_or(false) {
+            return Ok(());
+        }
+        let github = format!("https://github.com/{}.git", slug.as_str());
+        let remote = if let Some(url) = configured_mirror_url(repo.checkout_path.as_deref()) {
+            self.registered_mirror_remote(&slug, url).await?
+        } else {
+            let remote = self.mirror_remote(&slug, github).await?;
+            if remote.auth.is_some() {
+                remote
+            } else if self.mirrors.mirror_path(&slug).join("HEAD").is_file() {
+                let origin = self.mirrors.origin_url(&slug).await?;
+                self.mirror_remote(&slug, origin).await?
+            } else {
+                return Ok(());
+            }
+        };
+        self.ensure_mirror(&slug, &remote).await?;
+        run_mirror_operation(self.mirror_auth.as_ref(), &slug, &remote, |auth| {
+            let (slug, url) = (&slug, remote.url.as_str());
+            async move {
+                self.mirrors
+                    .ensure_commit_from_with_auth(slug, sha, Some(url), auth.as_ref())
+                    .await
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Returns whether `sha` is currently present in the bare mirror for `slug`.
     pub async fn has_mirror_commit(&self, slug: &RepoSlug, sha: &str) -> ForemandResult<bool> {
         Ok(self.mirrors.has_commit(slug, sha).await?)
@@ -725,6 +763,7 @@ impl LaneLifecycle {
 mod mirror_tests {
     use super::*;
     use std::fs;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command as StdCommand;
     use std::sync::Arc;
@@ -773,6 +812,8 @@ mod mirror_tests {
             let root = Path::new(&remote).parent().unwrap();
             check_authenticated_local_mirror(root, Path::new(&remote)).await;
             check_offline_local_mirrors(root, Path::new(&remote)).await;
+            check_default_head_without_checkout(root, Path::new(&remote)).await;
+            check_default_head_after_a_concurrent_clone(root, Path::new(&remote)).await;
             return;
         }
 
@@ -794,7 +835,19 @@ mod mirror_tests {
             r#"#!/bin/sh
 set -eu
 if /usr/bin/grep -Fq "$FOREMAN_TEST_STALE_MIRROR_HEADER" "${GIT_CONFIG_GLOBAL:-/dev/null}"; then
-    exec "$FOREMAN_TEST_REAL_GIT" -c "url.$FOREMAN_TEST_STALE_MIRROR_REMOTE.insteadOf=https://github.com/acme/app.git" "$@"
+    set -- -c "url.$FOREMAN_TEST_STALE_MIRROR_REMOTE.insteadOf=https://github.com/acme/app.git" "$@"
+    gate="${FOREMAN_TEST_STALE_MIRROR_REMOTE%/*}/clone-gate"
+    case " $* " in
+    *" clone "*)
+        if [ -d "$gate" ]; then
+            "$FOREMAN_TEST_REAL_GIT" "$@"
+            exec 3<"$gate/release"
+            echo cloned >"$gate/progress"
+            read -r _ <&3
+            exit 0
+        fi
+        ;;
+    esac
 fi
 exec "$FOREMAN_TEST_REAL_GIT" "$@"
 "#,
@@ -894,6 +947,124 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
             offline.mirrors.origin_url(&slug).await.unwrap(),
             GITHUB_REMOTE
         );
+    }
+
+    fn advance_main(remote: &Path, message: &str) -> String {
+        let tree = git(remote, &["rev-parse", "HEAD^{tree}"]);
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let commit = ["commit-tree", &tree, "-p", "HEAD", "-m", message];
+        let head = git(remote, &[&identity[..], &commit[..]].concat());
+        git(remote, &["update-ref", "refs/heads/main", &head]);
+        head
+    }
+
+    fn github_lifecycle(root: &Path) -> LaneLifecycle {
+        let secret = SecretString::from(GITHUB_CREDENTIAL);
+        let hosts = vec!["github.com".to_owned()];
+        test_lifecycle(
+            root,
+            EnvMirrorAuthProvider::with_secret_and_hosts(secret, hosts),
+        )
+    }
+
+    async fn check_default_head_without_checkout(root: &Path, remote: &Path) {
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let repo = make_repo(slug.as_str());
+        assert_eq!(repo.checkout_path, None);
+        let head = git(remote, &["rev-parse", "HEAD"]);
+        let checkout = root.join("checkout");
+        let checkout = checkout.to_str().unwrap();
+
+        let anonymous = test_lifecycle(
+            &root.join("anonymous"),
+            EnvMirrorAuthProvider::with_static_auth(None, vec!["github.com".into()]),
+        );
+        anonymous.mirror_default_head(&repo, &head).await.unwrap();
+        assert!(!anonymous.mirrors.mirror_path(&slug).exists());
+        let mirrors = &anonymous.mirrors;
+        mirrors.ensure_mirror(&slug, checkout).await.unwrap();
+        assert!(anonymous.mirror_default_head(&repo, &head).await.is_err());
+        assert_eq!(mirrors.origin_url(&slug).await.unwrap(), checkout);
+
+        let unattended = github_lifecycle(&root.join("unattended"));
+        let detached = github_lifecycle(&root.join("detached"));
+        let mirrors = &detached.mirrors;
+        mirrors.ensure_mirror(&slug, checkout).await.unwrap();
+        for (case, lifecycle) in [
+            ("no mirror", &unattended),
+            ("stale mirror", &unattended),
+            ("mirror of an old checkout", &detached),
+        ] {
+            let head = advance_main(remote, case);
+            let held = lifecycle.has_mirror_commit(&slug, &head).await;
+            assert!(!held.unwrap_or(false), "{case}");
+            lifecycle.mirror_default_head(&repo, &head).await.unwrap();
+            let held = lifecycle.has_mirror_commit(&slug, &head).await;
+            assert!(held.unwrap(), "{case}");
+            let origin = lifecycle.mirrors.origin_url(&slug).await.unwrap();
+            assert_eq!(origin, GITHUB_REMOTE, "{case}");
+        }
+
+        let absent = "d".repeat(40);
+        let error = unattended.mirror_default_head(&repo, &absent).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(&absent), "{error}");
+        assert!(!error.contains(GITHUB_CREDENTIAL), "{error}");
+    }
+
+    async fn check_default_head_after_a_concurrent_clone(root: &Path, remote: &Path) {
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let repo = make_repo(slug.as_str());
+        let lifecycle = Arc::new(github_lifecycle(&root.join("concurrent")));
+        let gate = root.join("clone-gate");
+        fs::create_dir(&gate).unwrap();
+        let paths = [gate.join("progress"), gate.join("release")];
+        let made = StdCommand::new("mkfifo").args(&paths).status().unwrap();
+        assert!(made.success());
+        // Opened for both directions, a FIFO never waits for its other end.
+        let [mut progress, mut release] = paths.map(|path| {
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        });
+
+        let first_head = advance_main(remote, "during the clone");
+        let first = tokio::spawn({
+            let (lifecycle, repo, head) = (lifecycle.clone(), repo.clone(), first_head.clone());
+            let call =
+                tokio::spawn(async move { lifecycle.mirror_default_head(&repo, &head).await });
+            let mut progress = progress.try_clone().unwrap();
+            async move {
+                let result = call.await;
+                progress.write_all(b"ended\n").unwrap();
+                result.unwrap()
+            }
+        });
+        let reached = tokio::task::spawn_blocking(move || {
+            let mut line = [0; 7];
+            let read = progress.read(&mut line).unwrap();
+            line[..read].to_vec()
+        });
+        if reached.await.unwrap() != b"cloned\n" {
+            panic!("the first call ended before its clone: {:?}", first.await);
+        }
+        let second_head = advance_main(remote, "after the clone");
+        assert!(!lifecycle.mirrors.mirror_path(&slug).exists());
+        let mut second = Box::pin(lifecycle.mirror_default_head(&repo, &second_head));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(second.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await, "the second call waits for the clone");
+        release.write_all(b"go\n").unwrap();
+
+        first.await.unwrap().unwrap();
+        second.await.unwrap();
+        for head in [&first_head, &second_head] {
+            assert!(lifecycle.has_mirror_commit(&slug, head).await.unwrap());
+        }
+        fs::remove_dir_all(&gate).unwrap();
     }
 
     async fn check_offline_local_mirrors(root: &Path, remote: &Path) {

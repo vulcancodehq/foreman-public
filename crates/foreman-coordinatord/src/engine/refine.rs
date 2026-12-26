@@ -1,4 +1,7 @@
-use foreman_contract::body::valid_foreman_block;
+use foreman_contract::body::{
+    AbsentSection, ForemanBlockProblem, ForemanBlockRead, ForemanLane, read_draft_foreman_block,
+    valid_foreman_block,
+};
 use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{
     RefineAction, RefineBriefAction, RefineBriefPayload, RefineDisposition, RefineResult,
@@ -57,6 +60,25 @@ fn finding(evidence: impl Into<String>, correction: &str) -> Finding {
         quote: String::new(),
         evidence: evidence.into(),
         correction: correction.to_owned(),
+    }
+}
+
+fn draft_lane(markdown: &str) -> Result<ForemanLane, String> {
+    match read_draft_foreman_block(markdown) {
+        ForemanBlockRead::Absent {
+            section: AbsentSection::Missing,
+        } => Err("The draft has no `## Foreman` section.".to_owned()),
+        ForemanBlockRead::Absent {
+            section: AbsentSection::WithoutFence,
+        } => Err("The `## Foreman` section has no complete `yaml` fence.".to_owned()),
+        ForemanBlockRead::Invalid {
+            problem:
+                ForemanBlockProblem::Yaml { message } | ForemanBlockProblem::Schema { message, .. },
+            ..
+        } => Err(format!("The `## Foreman` block is invalid: {message}")),
+        ForemanBlockRead::Valid { block, .. } => block
+            .lane
+            .ok_or_else(|| "The `## Foreman` block has no `lane`.".to_owned()),
     }
 }
 
@@ -226,9 +248,12 @@ impl Engine {
     }
 
     async fn review(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Review> {
-        let Some(lane) = valid_foreman_block(markdown).and_then(|block| block.lane) else {
-            let missing = "The draft has no valid `## Foreman` block with a lane.";
-            return Ok(Review::Rejected(vec![finding(missing, "Add it.")]));
+        let lane = match draft_lane(markdown) {
+            Ok(lane) => lane,
+            Err(problem) => {
+                let correction = "Correct the `## Foreman` block as `brief.template` shows.";
+                return Ok(Review::Rejected(vec![finding(problem, correction)]));
+            }
         };
         let sha256 = sha256_hex(markdown.as_bytes());
         let mut context = subject.context();

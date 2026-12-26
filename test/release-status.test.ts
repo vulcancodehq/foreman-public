@@ -286,16 +286,23 @@ test("an unrecorded build is matched by its tag, not by its place on main", asyn
   }
 });
 
-test("a held prerelease is reported while tracking another release", async () => {
-  const fake = new FakePipeline("promoted");
-  fake.releases.push(githubRelease("v1.2.1", { id: 5, prerelease: true }));
-  fake.records.set(
-    "candidates/v1.2.1.json",
-    candidateRecord("held_prerelease", "v1.2.1"),
-  );
-  const { host, out } = statusHost(fake);
-  assert.equal(await releaseStatus([TAG], host), 0);
-  assert.match(out.join("\n"), /held.*v1\.2\.1/);
+test("only holds that latest has not superseded are reported and selected", async () => {
+  for (const [latest, state, args, held] of [
+    ["v1.2.2", "promoted", [], [TAG]],
+    ["v1.2.10", "bypassed_latest", [], []],
+    ["v1.10.0", null, [], []],
+    ["v1.10.0", "promoted", [TAG], [TAG]],
+    ["v1.10.0", "held_prerelease", [], ["v1.10.0", TAG]],
+  ] as const) {
+    const fake = new FakePipeline("published");
+    fake.latest = latest;
+    fake.releases[1] = githubRelease(latest, { id: 6 });
+    const record = state && candidateRecord(state, latest);
+    if (record) fake.records.set(`candidates/${latest}.json`, record);
+    const { code, json } = await status(fake, [...args]);
+    const actual = [json.tag, json.held_prereleases, code];
+    assert.deepEqual(actual, [held[0] ?? latest, held, held.length ? 1 : 0]);
+  }
 });
 
 test("usage errors exit 2 before any GitHub read", async () => {

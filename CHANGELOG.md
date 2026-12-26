@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.329.0 — 2026-12-26
+
+### feat(release): speed up startup config sync, TTY watch, and held-release retries
+
+#### What changed
+
+- `SyncEngine::run_pass` in `crates/foremand/src/ingress/sync.rs` now fetches the default branch and `.github/foreman.yml` before paginating repository issues, populating `repo.config_yaml` promptly after daemon startup or upgrade.
+- `pnpm release:status --watch` and `pnpm release:cut --watch` now update in-place via ANSI escape codes when stdout is a TTY (with live ticking durations), keep append-only output for non-TTY logs and `--json`, report job-level durations for `release` and `publish` when available, and print the retry command when a release ends up `held`.
+- Added `pnpm release:retry [tag] [--dry-run] [--watch]` (`scripts/retry-release.ts`) to reauthorize a held prerelease via `release-binaries.yml` (`reauthorize_only=true`) and track the new verification run without rebuilding native binaries.
+- Lowered the default mirror CI/release poll interval in `scripts/mirror-ci.ts` from 15s to 5s.
+
+#### Why
+
+- After a post-upgrade `foremand` restart against a large repository, running `foreman config <repo> --explain` could race full issue pagination (~20s) and fail with `ConfigExplainStatus::Missing`.
+- Watching a release repeated the entire status block on every state change, displayed the outer 15-minute `release.yml` wrapper time on the `release` stage, and lacked a single-command way to retry verification on a held prerelease.
+
+#### Decisions
+
+- Kept `findRelease` full-page scanning unchanged to preserve draft discovery and duplicate-tag refusal invariants.
+- Modeled `afterRequestId` / `afterBinariesRunId` in `release-pipeline.ts` so `pnpm release:retry --watch` waits through the renewal workflow instead of immediately exiting on the superseded failed verification run.
+
+### ci(release): cancel superseded CI runs and cache public release builds
+
+#### What changed
+
+- A newer `ci.yml` run on `main` cancels the active one instead of waiting for it.
+- `build-binaries.yml` runs only from `workflow_dispatch` on the public `main`, checks out the release tag, and keeps a Rust cache per target.
+- `sync-release` finds its run by workflow, event, branch and tag title. It records the run commit as `mirror_run_head_sha`, and `download-release` checks it with `--expected-run-sha`.
+- `pnpm release:status` finds an unrecorded build by its tag title on `main`, then by tag branch for older releases.
+
+#### Why
+
+Superseded runs delayed the result of the newest commit. Builds that ran on a tag could not read the cache of an earlier release, so each release compiled every crate again.
+
+#### Decisions
+
+- The run commit is read from the discovered run, not before the dispatch, because a CI sync can move the public `main` between the two.
+- `queue: max` is removed from `ci.yml` because GitHub refuses it together with `cancel-in-progress: true`.
+- `mirror_run_head_sha` is optional in release records, so existing records stay valid.
+
 ## 0.328.0 — 2026-12-26
 
 - fix(review): fail closed on partial split failure and verify merge-plan evidence parity (#2077) ([5642213](https://github.com/vulcancodehq/foreman/commit/56422131c97711f52f7912077cbbd552fa710bee)).

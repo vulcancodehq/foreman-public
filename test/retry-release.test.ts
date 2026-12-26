@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reauthorizeTitle } from "../scripts/release-pipeline.ts";
+import { releaseStatus } from "../scripts/release-status.ts";
 import { retryRelease } from "../scripts/retry-release.ts";
 import type { Command } from "../scripts/release.ts";
 import {
@@ -8,8 +9,10 @@ import {
   FakePipeline,
   githubRelease,
   minute,
+  publisher,
   requestId,
   run,
+  status,
   statusHost,
   TAG,
   verifyRun,
@@ -130,8 +133,20 @@ test("retry exits 2 on usage errors and GitHub runtime failures", async () => {
   );
 });
 
+const addHold = (fake: FakePipeline, tag: string) => {
+  fake.releases.push(githubRelease(tag, { id: 5, prerelease: true }));
+  fake.records.set(`candidates/${tag}.json`, {
+    ...candidateRecord("held_prerelease", tag),
+    release_id: 5,
+    request_id: requestId(5),
+    publisher: { ...publisher("release", 90), event: "workflow_dispatch" },
+  });
+};
+
 const INELIGIBLE_CASES: [string, string[], (fake: FakePipeline) => void][] = [
   ["no held prerelease", [], () => {}],
+  ["only a superseded hold", [], (f) => addHold(f, "v1.2.1")],
+  ["superseded explicit tag", ["v1.2.1"], (f) => addHold(f, "v1.2.1")],
   ["unknown explicit tag", ["v9.9.9"], () => {}],
   ["promoted release", [TAG], () => {}],
   [
@@ -199,6 +214,71 @@ test("retry refuses ineligible and active releases with exit 1 and zero dispatch
     const { host, dispatched, err } = retryHost(fake);
     assert.equal(await retryRelease(args, "/repo", host), 1, label);
     assert.deepEqual([dispatched, err.length], [[], 1], label);
+  }
+});
+
+test("status warns about exactly the holds that retry accepts", async () => {
+  const unrecorded = (fake: FakePipeline) => fake.records.clear();
+
+  const byHand = (fake: FakePipeline) =>
+    fake.candidate({ status: "held_prerelease" });
+
+  const noLatest = (fake: FakePipeline) => {
+    Object.assign(fake, { latest: null, releases: [], records: new Map() });
+  };
+
+  for (const [label, tag, setup, accepted] of [
+    ["older", "v1.2.1", () => {}, false],
+    ["older than unrecorded", "v0.10.0", unrecorded, false],
+    ["older than edited by hand", "v1.2.1", byHand, true],
+    ["newer", "v1.2.10", () => {}, true],
+    ["no latest", "v1.2.1", noLatest, true],
+  ] as [string, string, (fake: FakePipeline) => void, boolean][]) {
+    const fake = new FakePipeline("promoted");
+    setup(fake);
+    addHold(fake, tag);
+    const { host, dispatched, out } = retryHost(fake);
+    await releaseStatus([], host);
+    const warning = /Warning: held prereleases: .*/.exec(out.join("\n"))?.[0];
+    assert.equal(warning?.includes(tag) ?? false, accepted, label);
+    assert.equal(await retryRelease([tag], "/repo", host), accepted ? 0 : 1);
+    assert.deepEqual(
+      dispatched.map((sent) => sent.includes(`tag=${tag}`)),
+      accepted ? [true] : [],
+      label,
+    );
+  }
+});
+
+test("an unrecorded prerelease is selected only while newer than latest", async () => {
+  for (const [tag, setup, selected, held] of [
+    ["v1.2.1", () => {}, TAG, []],
+    ["v1.2.4", () => {}, "v1.2.4", ["v1.2.4"]],
+    ["v1.2.10", (f) => addHold(f, "v1.2.4"), "v1.2.10", ["v1.2.10", "v1.2.4"]],
+  ] as [string, (fake: FakePipeline) => void, string, string[]][]) {
+    const fake = new FakePipeline("promoted");
+    setup(fake);
+    fake.releases.push(githubRelease(tag, { id: 8, prerelease: true }));
+    const { code, json } = await status(fake, []);
+    assert.deepEqual(
+      [json.tag, json.held_prereleases, code],
+      [selected, held, held.length ? 1 : 0],
+    );
+    const { host, dispatched } = retryHost(fake);
+    assert.equal(await retryRelease([], "/repo", host), 1);
+    assert.deepEqual(dispatched, []);
+  }
+});
+
+test("an active release run or draft is selected before a hold", async () => {
+  for (const [phase, selected, exit] of [
+    ["draft", TAG, 0],
+    ["dispatched", undefined, 2],
+  ] as const) {
+    const fake = new FakePipeline(phase);
+    addHold(fake, "v1.2.4");
+    const { code, json } = await status(fake, []);
+    assert.deepEqual([json.tag, code], [selected, exit], phase);
   }
 });
 

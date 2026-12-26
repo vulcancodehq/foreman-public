@@ -49,7 +49,9 @@ This command only reads from GitHub. It needs a `gh` login that can read `vulcan
 | `promote-release`  | The [`promote-release.yml`](#promotion-to-latest) run.                                       |
 | `artifacts`        | The sandbox run in the [artifact viewer](https://foreman-artifacts.vulcancode.dev/releases). |
 
-Without a tag, it picks the first of these that exists: the release of an active `release.yml` run or the newest draft intent, the newest held prerelease, the newest candidate record, the `latest` release. A new `release.yml` run has no tag until it records its draft intent. Until then the command exits 2 with a link to the run, unless a draft intent already exists. Every report also lists all held prereleases.
+Without a tag, it picks the first of these that exists: the release of an active `release.yml` run or the newest draft intent, the newest active held prerelease, the newest candidate record that is not older than `latest`, the `latest` release. A new `release.yml` run has no tag until it records its draft intent. Until then the command exits 2 with a link to the run, unless a draft intent already exists. Every report also lists the active held prereleases (`held_prereleases` with `--json`).
+
+A held prerelease is active until a newer release becomes `latest` and supersedes it. If the candidate record of `latest` is still `held_prerelease`, because someone edited the release by hand, it supersedes nothing. To see a superseded prerelease, pass its tag: the report shows it as `held` and lists it.
 
 The release state is one of:
 
@@ -73,7 +75,7 @@ When `verify-candidate` fails on a transient error or a request ID expires, you 
 pnpm release:retry [tag] [--dry-run] [--watch] [--interval-ms <ms>] [--timeout-ms <ms>]
 ```
 
-Without a tag, it picks the newest held prerelease. It refuses (exit 1) without dispatching if the tag is not a `held_prerelease`, is not a published prerelease on GitHub, or already has an active publication, verification or promotion workflow. Otherwise it dispatches `release-binaries.yml` with `reauthorize_only=true`, and with `--watch` it tracks the renewal through verification and promotion.
+Without a tag, it picks the newest active held prerelease. It refuses (exit 1) without dispatching if there is none, or if the tag is not a `held_prerelease`, is superseded by a newer `latest` release, is not a published prerelease on GitHub, or already has an active publication, verification or promotion workflow. Otherwise it dispatches `release-binaries.yml` with `reauthorize_only=true`, and with `--watch` it tracks the renewal through verification and promotion.
 
 ## Releases from the private fallback
 

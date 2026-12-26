@@ -8,6 +8,7 @@ import {
   githubReader,
   isActive,
   isAmbiguousBinariesRun,
+  isSupersededHold,
   matchesBinariesTag,
   readWorld,
   type Run,
@@ -86,6 +87,10 @@ function selectHeldTarget(
   refuse(
     candidate.status === "held_prerelease",
     `${tag} is ${candidate.status}, not a held prerelease`,
+  );
+  refuse(
+    !isSupersededHold(world, tag),
+    `${tag} is superseded by ${world.latest}`,
   );
   refuse(
     release?.tag === tag && !release.draft && release.prerelease,

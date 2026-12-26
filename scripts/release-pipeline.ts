@@ -92,6 +92,12 @@ export const compareTags = (a: string, b: string) =>
 export const isActive = (run: { status: StageStatus } | null | undefined) =>
   run?.status === "in_progress";
 
+/** A held prerelease older than a `latest` that was not published by hand is abandoned. */
+export const isSupersededHold = (
+  { supersededBy }: { supersededBy: string | null },
+  tag: string,
+) => supersededBy !== null && compareTags(supersededBy, tag) > 0;
+
 export function readWorld(github: Reader) {
   const records = readRecords(github);
   const latest = latestRelease(github.cmd)?.tag ?? null;
@@ -107,7 +113,13 @@ export function readWorld(github: Reader) {
     .filter((tag) => TAG_RE.test(tag));
   const open = new Set([...prereleases, ...(latest ? [latest] : [])]);
 
+  const supersededBy =
+    latest && records.candidate(latest)?.status !== "held_prerelease"
+      ? latest
+      : null;
+
   const isHeld = (tag: string) => {
+    if (isSupersededHold({ supersededBy }, tag)) return false;
     const candidate = records.candidate(tag);
 
     return candidate
@@ -118,6 +130,7 @@ export function readWorld(github: Reader) {
   return {
     records,
     latest,
+    supersededBy,
     held: [...open].filter(isHeld).sort((a, b) => compareTags(b, a)),
     releaseRuns: github.runs(DEFAULT_REPO, "release.yml", "&branch=main"),
   };
@@ -139,8 +152,8 @@ export function resolveTag(world: World): string {
     `${active?.url} has not recorded its tag yet: pass the tag, or retry shortly`,
   );
   const tag =
-    held.find((entry) => records.candidates.includes(entry)) ??
-    records.candidates[0] ??
+    held[0] ??
+    records.candidates.find((entry) => !isSupersededHold(world, entry)) ??
     latest;
   assert.ok(tag, "No release or active release run found");
 

@@ -76,6 +76,36 @@ fn build_slot_limit_defaults_to_three_and_accepts_positive_overrides() {
 }
 
 #[test]
+fn resume_thread_policy_defaults_to_reuse_and_round_trips() {
+    use ResumeThreadPolicy::{FreshOnCleanCheckpoint, ReuseCompatible};
+
+    for (yaml, expected) in [
+        ("{}", Some(ReuseCompatible)),
+        (
+            "resume_thread_policy: reuse_compatible",
+            Some(ReuseCompatible),
+        ),
+        (
+            "resume_thread_policy: fresh_on_clean_checkpoint",
+            Some(FreshOnCleanCheckpoint),
+        ),
+        ("resume_thread_policy: always_fresh", None),
+    ] {
+        let policy = DaemonConfig::from_yaml_str(yaml)
+            .ok()
+            .map(|cfg| cfg.resume_thread_policy);
+        assert_eq!(policy, expected, "{yaml}");
+    }
+    for policy in [ReuseCompatible, FreshOnCleanCheckpoint] {
+        let encoded = serde_json::to_string(&policy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ResumeThreadPolicy>(&encoded).unwrap(),
+            policy
+        );
+    }
+}
+
+#[test]
 fn validates_loopback_secrets_paths_lexical_parent_and_identities() {
     for raw in ["0.0.0.0:7432", "[::]:7432", "192.168.1.50:7432"] {
         let mut cfg = DaemonConfig::default();

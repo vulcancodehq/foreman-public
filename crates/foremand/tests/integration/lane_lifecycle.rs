@@ -7367,6 +7367,484 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
     }
 }
 
+const CHECKPOINT_PR: u64 = 54;
+const CHECKPOINT_THREAD: &str = "codex-thr-old";
+
+struct CheckpointLane {
+    tmp: TempDir,
+    _origin: TestGitRepo,
+    h: ForemandDaemon,
+    rt: Arc<GatedPosixRuntime>,
+    mirror_gate: Arc<MirrorPreparationGate>,
+    row: LaneRecord,
+    ws: PathBuf,
+}
+
+impl CheckpointLane {
+    async fn start(
+        port: u16,
+        policy: foremand::config::ResumeThreadPolicy,
+        pr_number: Option<u64>,
+        resources: &[&str],
+    ) -> Self {
+        use foreman_protocol::HarnessKind;
+
+        let tmp = TempDir::new().unwrap();
+        let origin = TestGitRepo::empty();
+        let base = origin.commit_file("migrations/0009_prev.sql", b"SELECT 1;\n", "base");
+        origin.push_ref("main");
+        let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::GitCow);
+        cfg.default_lane_program = None;
+        cfg.seatbelt_write_fence = false;
+        cfg.resume_thread_policy = policy;
+        write_roles_file(
+            &cfg.roles_file_path,
+            json!({"implementer": {
+                "codex": {"model": "gpt-6.2-sol", "effort": "high"},
+                "claude": {"model": "sonnet", "effort": "low"}
+            }}),
+        );
+        for harness in [HarnessKind::Codex, HarnessKind::Claude] {
+            cfg.harness_commands.insert(harness, "/usr/bin/true".into());
+        }
+        let rt = GatedPosixRuntime::new(port, 4, None);
+        let mirror_gate = Arc::new(MirrorPreparationGate(Mutex::new(None)));
+        let h = builder(tmp.path(), cfg, RecordingBroker::new(), Arc::clone(&rt), T0)
+            .with_mirror_auth(mirror_gate.clone())
+            .with_workspace_access(LaneCredentials::new(
+                tmp.path(),
+                Some(r#"{"CLAUDE_CODE_OAUTH_TOKEN":"lane-token"}"#),
+                None,
+            ))
+            .start()
+            .await
+            .unwrap();
+        let config = CFG_YAML.replace(
+            "name: db-migrate\n    paths: [migrations/*]",
+            "name: migrations\n    paths: [migrations/*.sql]\n    allocate: sequential",
+        );
+        register_repo(h.socket_path(), Some(origin.origin_url()), &base, &config).await;
+        put_issue(
+            &h,
+            ready_issue_with(7, &base, (&["src/a.rs"], &[]), resources, None),
+        )
+        .await;
+        if let Some(pr) = pr_number {
+            put_pull(
+                &h,
+                PullRecord {
+                    auto_merge: false,
+                    ..make_pull(pr, "open", &base, vec![7], MergeableLocal::Conflicting)
+                },
+            )
+            .await;
+            h.core()
+                .store
+                .set_pr_files(PrFilesUpdate {
+                    repo: "acme/app",
+                    pr_number: pr,
+                    head_sha: &base,
+                    files: sv(&["src/a.rs"]),
+                    updated_at: T0,
+                })
+                .await
+                .unwrap();
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let ws = h
+            .try_lifecycle()
+            .unwrap()
+            .workspaces_root()
+            .join(format!("primary/acme/app/issue-7-{id}"));
+        fs::create_dir_all(&ws).unwrap();
+        run_git(&ws, &["init", "--quiet"]);
+        for content in ["first\n", "published\n"] {
+            fs::write(ws.join("a.txt"), content).unwrap();
+            run_git(&ws, &["add", "a.txt"]);
+            run_git(&ws, &["commit", "--quiet", "-m", content]);
+        }
+        let mut row = lane_row(&id, 7, LaneState::Exited, Uuid::new_v4());
+        row.route = "codex".into();
+        row.workspace_path = Some(ws.display().to_string());
+        row.thread_id = Some(CHECKPOINT_THREAD.into());
+        row.pr_number = pr_number;
+        row.skill = Some("custom:skill".into());
+        Self {
+            tmp,
+            _origin: origin,
+            h,
+            rt,
+            mirror_gate,
+            row,
+            ws,
+        }
+    }
+
+    async fn store_row(&self) {
+        let store = &self.h.core().store;
+        store.insert_lane(self.row.clone()).await.unwrap();
+    }
+
+    async fn resume(&self, reason: &str) -> Value {
+        let mut events = self.h.core().subscribe_events();
+        let params = json!({"attempt_id": self.row.attempt_id, "reason": reason});
+        let resumed = rpc_ok(self.h.socket_path(), "resume", params).await;
+        wait_for_event(&mut events, |e| matches!(e, WatchEvent::LaneExited { .. })).await;
+        resumed
+    }
+
+    fn last_spawn(&self) -> SpawnSpec {
+        let specs = self.rt.captured_specs.lock().unwrap();
+        specs.last().unwrap().clone()
+    }
+
+    fn assert_thread(&self, reused: bool, case: &str) {
+        let spec = self.last_spawn();
+        assert_eq!(
+            spec.env_allowlist.contains_key("FOREMAN_RESUME_THREAD_ID"),
+            reused,
+            "{case}"
+        );
+        assert_eq!(
+            spec.args.iter().any(|arg| arg == CHECKPOINT_THREAD),
+            reused,
+            "{case}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CheckpointTree {
+    Clean,
+    Modified,
+    UntrackedHiddenByConfig,
+    UnreadableDirectory,
+    Rebasing,
+    Merging,
+    AssumeUnchanged,
+}
+
+impl CheckpointTree {
+    fn prepare(self, ws: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        match self {
+            Self::Clean => {}
+            Self::Modified => fs::write(ws.join("a.txt"), "interrupted\n").unwrap(),
+            Self::UntrackedHiddenByConfig => {
+                run_git(ws, &["config", "status.showUntrackedFiles", "no"]);
+                fs::write(ws.join("new.txt"), "interrupted\n").unwrap();
+            }
+            Self::UnreadableDirectory => {
+                let locked = ws.join("locked");
+                fs::create_dir(&locked).unwrap();
+                fs::write(locked.join("new.txt"), "interrupted\n").unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            Self::Rebasing => {
+                let editor = "sequence.editor=sed -i.bak s/^pick/edit/";
+                run_git(ws, &["-c", editor, "rebase", "--quiet", "-i", "HEAD~1"]);
+                assert!(ws.join(".git/rebase-merge").is_dir());
+            }
+            Self::Merging => {
+                run_git(ws, &["checkout", "--quiet", "-b", "other", "HEAD~1"]);
+                run_git(ws, &["commit", "--quiet", "--allow-empty", "-m", "other"]);
+                run_git(ws, &["checkout", "--quiet", "-"]);
+                run_git(ws, &["merge", "--quiet", "--no-ff", "--no-commit", "other"]);
+                assert!(ws.join(".git/MERGE_HEAD").is_file());
+            }
+            Self::AssumeUnchanged => {
+                run_git(ws, &["update-index", "--assume-unchanged", "a.txt"]);
+                fs::write(ws.join("a.txt"), "interrupted\n").unwrap();
+            }
+        }
+        if !matches!(
+            self,
+            Self::Modified | Self::UntrackedHiddenByConfig | Self::UnreadableDirectory
+        ) {
+            assert_eq!(run_git(ws, &["status", "--porcelain"]), "", "{self:?}");
+        }
+    }
+
+    fn clean_up(self, ws: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if matches!(self, Self::UnreadableDirectory) {
+            let locked = ws.join("locked");
+            fs::set_permissions(locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_resume_starts_a_fresh_conversation_only_on_a_clean_published_checkpoint() {
+    use CheckpointTree::{
+        AssumeUnchanged, Clean, Merging, Modified, Rebasing, UnreadableDirectory,
+        UntrackedHiddenByConfig,
+    };
+    use foremand::config::ResumeThreadPolicy::{self, FreshOnCleanCheckpoint, ReuseCompatible};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Expect {
+        Reused,
+        Fresh,
+        FreshOnClaude,
+    }
+    type Case = (
+        ResumeThreadPolicy,
+        &'static str,
+        Option<u64>,
+        CheckpointTree,
+        Expect,
+    );
+
+    async fn check(port: u16, case: Case) {
+        let (policy, reason, pr_number, tree, expect) = case;
+        let lane = CheckpointLane::start(port, policy, pr_number, &[]).await;
+        tree.prepare(&lane.ws);
+        lane.store_row().await;
+        if expect == Expect::FreshOnClaude {
+            rpc_ok(
+                lane.h.socket_path(),
+                "route.exhaust",
+                json!({"route": "codex", "reason": "quota", "retry_after_secs": 300}),
+            )
+            .await;
+        }
+        let resumed = lane.resume(reason).await;
+        tree.clean_up(&lane.ws);
+
+        let label = format!("{case:?}");
+        let reused = expect == Expect::Reused;
+        lane.assert_thread(reused, &label);
+        let args = lane.last_spawn().args;
+        assert_eq!(
+            args.iter().any(|arg| arg == "resume" || arg == "--resume"),
+            reused,
+            "{label}"
+        );
+        let prompt = args.iter().find(|arg| arg.contains("acme/app#7")).unwrap();
+        assert!(prompt.contains("custom:skill"), "{label}: {prompt}");
+        for command in [
+            "`gh pr view 54 --repo acme/app --json headRefOid,baseRefOid,reviewDecision,reviews,comments`",
+            "`gh pr checks 54 --repo acme/app`",
+            "`gh api --paginate repos/acme/app/pulls/54/comments`",
+            "`pair status-qa --repo acme/app --pr 54 --head <headRefOid> --base <baseRefOid> --json`",
+        ] {
+            assert_eq!(prompt.contains(command), !reused, "{label}: {prompt}");
+        }
+        let (row, after) = (&lane.row, get_lane(&lane.h, &lane.row.attempt_id).await);
+        assert_eq!(
+            after.thread_id.as_deref(),
+            reused.then_some(CHECKPOINT_THREAD),
+            "{label}"
+        );
+        assert_eq!(
+            (
+                after.account,
+                after.attempt_num,
+                after.pr_number,
+                &after.skill
+            ),
+            (row.account, row.attempt_num, row.pr_number, &row.skill),
+            "{label}"
+        );
+        assert_ne!(
+            Some(jstr(&resumed, "capability_id")),
+            row.capability_id,
+            "{label}"
+        );
+        lane.h.shutdown().await.unwrap();
+        drop(lane.tmp);
+    }
+
+    let pr = Some(CHECKPOINT_PR);
+    let cases: &[Case] = &[
+        (
+            ReuseCompatible,
+            "review_changes_requested",
+            pr,
+            Clean,
+            Expect::Reused,
+        ),
+        (ReuseCompatible, "conflict", pr, Clean, Expect::Reused),
+        (ReuseCompatible, "check_failed", pr, Clean, Expect::Reused),
+        (
+            ReuseCompatible,
+            "conflict",
+            pr,
+            Clean,
+            Expect::FreshOnClaude,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "review_changes_requested",
+            pr,
+            Clean,
+            Expect::Fresh,
+        ),
+        (FreshOnCleanCheckpoint, "conflict", pr, Clean, Expect::Fresh),
+        (
+            FreshOnCleanCheckpoint,
+            "check_failed",
+            pr,
+            Clean,
+            Expect::Fresh,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            Clean,
+            Expect::FreshOnClaude,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            Modified,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            UntrackedHiddenByConfig,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            UnreadableDirectory,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            Rebasing,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            Merging,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            pr,
+            AssumeUnchanged,
+            Expect::Reused,
+        ),
+        (
+            FreshOnCleanCheckpoint,
+            "conflict",
+            None,
+            Clean,
+            Expect::Reused,
+        ),
+        (FreshOnCleanCheckpoint, "retry", pr, Clean, Expect::Reused),
+        (FreshOnCleanCheckpoint, "manual", pr, Clean, Expect::Reused),
+        (FreshOnCleanCheckpoint, "stalled", pr, Clean, Expect::Reused),
+    ];
+    let mut checks = tokio::task::JoinSet::new();
+    for (port, case) in (53_000..).step_by(64).zip(cases) {
+        checks.spawn(check(port, *case));
+    }
+    while let Some(result) = checks.join_next().await {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_resume_keeps_the_thread_while_a_departing_process_can_still_write() {
+    use foremand::config::ResumeThreadPolicy::FreshOnCleanCheckpoint;
+
+    let lane =
+        CheckpointLane::start(54_300, FreshOnCleanCheckpoint, Some(CHECKPOINT_PR), &[]).await;
+    lane.store_row().await;
+    let (h, id) = (&lane.h, lane.row.attempt_id.as_str());
+    let exit = lane.rt.gate_next_successful_exit();
+    let params = json!({"attempt_id": id, "reason": "manual"});
+    rpc_ok(h.socket_path(), "resume", params).await;
+    park_ok(h.socket_path(), id, CHECKPOINT_PR).await;
+    assert_eq!(departing(h, id).await, 1);
+
+    lane.resume("conflict").await;
+    assert_eq!(departing(h, id).await, 1);
+    lane.assert_thread(true, "departing process");
+
+    exit.send(true).unwrap();
+    wait_until(|| async { departing(h, id).await == 0 }, "process departs").await;
+    lane.resume("conflict").await;
+    lane.assert_thread(false, "departed process");
+    lane.h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_resume_inspects_the_worktree_after_every_earlier_writer_and_wait() {
+    use foremand::config::ResumeThreadPolicy::FreshOnCleanCheckpoint;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Wait {
+        MirrorPreparation,
+        StoppingRecordedProcess,
+    }
+    for (port, wait, writes) in [
+        (54_400, Wait::MirrorPreparation, false),
+        (54_464, Wait::MirrorPreparation, true),
+        (54_528, Wait::StoppingRecordedProcess, false),
+        (54_592, Wait::StoppingRecordedProcess, true),
+    ] {
+        let case = format!("{wait:?}, writes: {writes}");
+        let resources: &[&str] = match wait {
+            Wait::MirrorPreparation => &["migrations"],
+            Wait::StoppingRecordedProcess => &[],
+        };
+        let pr = Some(CHECKPOINT_PR);
+        let mut lane = CheckpointLane::start(port, FreshOnCleanCheckpoint, pr, resources).await;
+        let GateControl { entered, release } = match wait {
+            Wait::MirrorPreparation => {
+                let (gate, control) = CallGate::new();
+                *lane.mirror_gate.0.lock().unwrap() = Some(gate);
+                control
+            }
+            Wait::StoppingRecordedProcess => {
+                let orphan = ProcessIdentity {
+                    pid: 88_201,
+                    pgid: 88_201,
+                    start_time_ns: 999_201,
+                };
+                lane.row.state = LaneState::Resuming;
+                lane.row.pid = Some(orphan.pid);
+                lane.row.start_time_ns = Some(orphan.start_time_ns as i64);
+                lane.row.spawn_attempted = true;
+                lane.rt.gate_stop(orphan)
+            }
+        };
+        lane.store_row().await;
+        {
+            let mut resume = Box::pin(lane.resume("conflict"));
+            tokio::select! {
+                result = entered => result.unwrap(),
+                result = &mut resume => panic!("{case}: resumed before the wait: {result:?}"),
+            }
+            if writes {
+                fs::write(lane.ws.join("late.txt"), "interrupted\n").unwrap();
+            }
+            release.send(()).unwrap();
+            resume.await;
+        }
+        lane.assert_thread(writes, &case);
+        lane.h.shutdown().await.unwrap();
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[ignore = "requires unsandboxed macOS host (Seatbelt cannot nest)"]
 #[tokio::test]

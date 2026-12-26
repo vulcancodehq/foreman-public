@@ -705,6 +705,23 @@ Troubleshooting:
 - **Lane tool fails with `Operation not permitted`:** ensure the tool honors `TMPDIR` or places caches inside the workspace.
 - **`foremand_socket` fails ownership/mode:** apply the `chown`/`chmod` remediation printed by `foreman doctor`.
 
+### Conversation reuse on resume
+
+`resume_thread_policy` in `foremand.yml` decides whether a resumed lane continues its recorded harness conversation. Restart `foremand` after changing it.
+
+```yaml
+resume_thread_policy: fresh_on_clean_checkpoint
+```
+
+- `reuse_compatible` (default) continues the conversation whenever the resume keeps the same route.
+- `fresh_on_clean_checkpoint` starts a new conversation when the resume reason is `conflict`, `check_failed` or `review_changes_requested`, the lane has a pull request, no earlier process of the lane is still running, and its worktree is clean. Every other resume follows `reuse_compatible`.
+
+A clean worktree has no uncommitted or untracked files and no unfinished rebase, merge, cherry-pick, revert or bisect. Ignored files do not count. A worktree is not clean if Git reports an error or a warning, for example about an unreadable directory, or if its index has a submodule or an `assume-unchanged` or `skip-worktree` entry, because those can hide changes.
+
+A new conversation keeps the lane's account, attempt, pull request and skill. As on every resume, the lane gets a new capability. Its prompt tells the harness to compare the worktree with the published head, keep and reconcile unpublished local commits, reread the issue, and check the review and CI state with `gh` and `pair status-qa`. A lane that changes route gets the same instructions under either policy if it has a pull request.
+
+The worktree check runs Git as the lane's own user. The setting does not apply to lanes that run an explicit command. `foremand` logs each choice as `resume_context_mode`: `reused_thread`, `fresh_clean_checkpoint` or `fresh_incompatible_route`.
+
 ### PR-only and backend-only hosts
 
 A host can prepare pull requests and leave every merge to the founder. It can also run without the Visual QA stack. Both settings are off by default.

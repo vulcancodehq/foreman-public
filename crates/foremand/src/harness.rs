@@ -1374,9 +1374,9 @@ pub fn compose_lane_prompt(
         ),
         LaneInvocationMode::Resume {
             reason,
+            thread_id,
             pr_number,
             conflicting_files,
-            ..
         } => {
             let mut prompt = format!(
                 "Foreman resumed {repo}#{issue} (reason: {}).",
@@ -1397,6 +1397,23 @@ pub fn compose_lane_prompt(
                     prompt.push_str(&files.join(", "));
                     prompt.push('.');
                 }
+            }
+            if let (None, Some(pr)) = (thread_id, pr_number) {
+                let _ = write!(
+                    prompt,
+                    " This is a new conversation on published work, so do not assume any memory of \
+                     earlier work. Before you change anything: (1) fetch the head of PR #{pr}, inspect \
+                     git status, and diff the local tree against that head. `pair push` creates commits \
+                     through the GitHub API, so reconcile the local branch with the published head and \
+                     keep any unpublished local commits. (2) Re-read the current body of issue #{issue}, \
+                     including its dated decisions. (3) Check the PR on GitHub: \
+                     `gh pr view {pr} --repo {repo} --json headRefOid,baseRefOid,reviewDecision,reviews,comments`, \
+                     `gh pr checks {pr} --repo {repo}` and \
+                     `gh api --paginate repos/{repo}/pulls/{pr}/comments` for findings that still need a fix or a \
+                     reply. Then read the Pair and QA gates with \
+                     `pair status-qa --repo {repo} --pr {pr} --head <headRefOid> --base <baseRefOid> --json`. \
+                     Use `pair status --job <id>` or `pair result --job <id>` only if you find a job ID."
+                );
             }
             prompt.push_str(&format!(
                 " Continue {skill}, resolve the issue, and write the Contract §7 JSON result to $FOREMAN_RESULT."

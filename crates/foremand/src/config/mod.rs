@@ -191,6 +191,17 @@ pub enum WakeHandlingMode {
     AutoSpawn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeThreadPolicy {
+    /// Continues the recorded conversation whenever the route is compatible.
+    #[default]
+    ReuseCompatible,
+    /// Starts a new conversation when a conflict, failed check or requested change wakes a lane
+    /// that has a pull request and no uncommitted work.
+    FreshOnCleanCheckpoint,
+}
+
 /// Whether this host runs `foreman-qad`, read from the boolean `disable_visual_qa`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(from = "bool")]
@@ -304,6 +315,8 @@ pub struct DaemonConfig {
     pub lane_identity: LaneIdentityPolicy,
     pub workspace_provisioning: WorkspaceProvisioningMode,
     pub wake_handling: WakeHandlingMode,
+    #[serde(default)]
+    pub resume_thread_policy: ResumeThreadPolicy,
     #[serde(rename = "sync_tick_secs", deserialize_with = "de_duration_secs")]
     pub sync_tick_interval: Duration,
     #[serde(
@@ -425,6 +438,7 @@ impl DaemonConfig {
             lane_identity: LaneIdentityPolicy::default(),
             workspace_provisioning: WorkspaceProvisioningMode::default(),
             wake_handling: WakeHandlingMode::default(),
+            resume_thread_policy: ResumeThreadPolicy::default(),
             sync_tick_interval: Duration::from_secs(DEFAULT_SYNC_TICK_SECS),
             revocation_retry_interval: Duration::from_secs(DEFAULT_REVOCATION_RETRY_SECS),
             max_rpc_connections: DEFAULT_MAX_RPC_CONNECTIONS,

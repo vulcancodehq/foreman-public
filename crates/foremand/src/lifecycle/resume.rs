@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use foreman_contract::goal::GoalInput;
 use foreman_git::RepoSlug;
@@ -10,7 +11,7 @@ use foreman_protocol::observability::StartFailureStage;
 use foreman_protocol::{
     LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind, WatchEvent,
 };
-use foreman_runtime::{PrivilegeStrategy, ProcessIdentity};
+use foreman_runtime::{PrivilegeStrategy, ProcessIdentity, SANDBOX_EXEC_BIN_PATH, SUDO_BIN_PATH};
 use foreman_store::lanes::{FieldUpdate, RoutePersistUpdate};
 use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
@@ -19,10 +20,12 @@ use foreman_store::{
 };
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::config::{DaemonConfig, WakeHandlingMode, WorkspaceProvisioningMode};
+use crate::config::{
+    DaemonConfig, ResumeThreadPolicy, WakeHandlingMode, WorkspaceProvisioningMode,
+};
 use crate::core::wakes::WakeCause;
 use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
@@ -32,7 +35,8 @@ use crate::harness::{
 };
 use crate::scheduler::ResolvedRoute;
 use crate::workspace_access::{
-    LaneFiles, PrepareFailure, PrepareStage, RestrictedResume, lane_tmp_prefix,
+    CommandOutput, CommandRunner, LaneFiles, OsCommandRunner, PrepareFailure, PrepareStage,
+    RestrictedResume, lane_tmp_prefix,
 };
 
 use super::admission::{
@@ -45,6 +49,27 @@ use super::{
     AutoParkedProcess, GenerationPhase, LaneLifecycle, LaneSelector, ParkArmedResult, ResumeResult,
     conflict, parse_attempt_uuid, parse_cap, persisted_identity, ws_err,
 };
+
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A filter in the lane's Git config can run during the inspection, so it must stay inside the fence.
+const CHECKPOINT_FENCE_PROFILE: &str = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
+/// Prints nothing if the worktree has no uncommitted work. Prints a line for each unfinished Git
+/// operation, for each index entry whose changes `git status` can miss (`assume-unchanged`,
+/// `skip-worktree` or a submodule), and for each change that it reports.
+const CHECKPOINT_SCRIPT: &str = r#"set -eu
+git() {
+  command git --no-optional-locks --git-dir=.git --work-tree=. \
+    -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.fileMode=true \
+    -c core.trustCtime=true -c core.checkStat=default "$@"
+}
+dir=$(git rev-parse --absolute-git-dir)
+for marker in rebase-merge rebase-apply sequencer MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD \
+  BISECT_START BISECT_LOG; do
+  if [ -e "$dir/$marker" ] || [ -L "$dir/$marker" ]; then printf '%s\n' "$marker"; fi
+done
+{ git ls-files -v -s -z || printf 'failed\0'; } | tr '\n\0' '?\n' | sed '/^H 1[02]0[0-7]* /d'
+git status --porcelain --untracked-files=normal --ignore-submodules=none
+"#;
 
 pub struct ResumeLaneRequest {
     pub selector: LaneSelector,
@@ -92,7 +117,10 @@ struct ResumeAdmission<'a> {
 
 enum ResumeProgram<'a> {
     Explicit(PathBuf),
-    Native(&'a ResumePairSource),
+    Native {
+        source: &'a ResumePairSource,
+        clean_checkpoint: bool,
+    },
 }
 
 struct ResumePairSource {
@@ -109,8 +137,57 @@ impl ResumePairSource {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ResumeTarget<'a> {
+    slug: &'a RepoSlug,
+    attempt_id: &'a str,
+    /// The recorded process of the lane that this resume has already stopped.
+    stopped: Option<ProcessIdentity>,
+}
+
+/// Keeps the attempt locked from the worktree inspection until the resume is planned.
+struct InspectedCheckpoint {
+    attempt: OwnedMutexGuard<()>,
+    clean_lane: Option<Box<LaneRecord>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeContextMode {
+    ReusedThread,
+    FreshCleanCheckpoint,
+    FreshIncompatibleRoute,
+}
+
+impl ResumeContextMode {
+    const fn select(compatible_route: bool, clean_checkpoint: bool) -> Self {
+        match (compatible_route, clean_checkpoint) {
+            (false, _) => Self::FreshIncompatibleRoute,
+            (true, true) => Self::FreshCleanCheckpoint,
+            (true, false) => Self::ReusedThread,
+        }
+    }
+
+    fn thread(self, lane: &LaneRecord) -> (Option<String>, FieldUpdate<String>) {
+        match (self, &lane.thread_id) {
+            (Self::ReusedThread, thread_id) => (thread_id.clone(), FieldUpdate::Keep),
+            (_, None) => (None, FieldUpdate::Keep),
+            (_, Some(_)) => (None, FieldUpdate::Clear),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReusedThread => "reused_thread",
+            Self::FreshCleanCheckpoint => "fresh_clean_checkpoint",
+            Self::FreshIncompatibleRoute => "fresh_incompatible_route",
+        }
+    }
+}
+
 struct ResumePlan {
     launch: PlannedIssueLaunch,
+    /// What happened to the recorded thread. `None` if the lane had none, or runs an explicit command.
+    context_mode: Option<ResumeContextMode>,
     thread_id: Option<String>,
     route_update: Option<RoutePersistUpdate>,
     conflicting_files: Vec<String>,
@@ -121,6 +198,7 @@ struct ResumeSession {
     reason: LaneResumeReason,
     conflicting_files: Vec<String>,
     privilege: PrivilegeStrategy,
+    clean_checkpoint: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -541,7 +619,15 @@ impl LaneLifecycle {
         let slug = RepoSlug::parse(&initial.repo)?.canonical();
         let attempt_id = parse_attempt_uuid(&initial.attempt_id)?;
         let admitted = self
-            .admit_resume_attempt(&slug, &initial.attempt_id, &request, scope)
+            .admit_resume_attempt(
+                ResumeTarget {
+                    slug: &slug,
+                    attempt_id: &initial.attempt_id,
+                    stopped: None,
+                },
+                &request,
+                scope,
+            )
             .await?;
         if request.dry_run {
             let lane = admitted.lane;
@@ -582,20 +668,47 @@ impl LaneLifecycle {
         }
     }
 
+    /// Locks admission and the attempt. An inspected attempt stays locked while this waits for
+    /// admission, which cannot deadlock because an admission holder only tries to lock an attempt.
+    async fn lock_inspected_attempt(
+        &self,
+        target: ResumeTarget<'_>,
+        inspected: Option<InspectedCheckpoint>,
+    ) -> ForemandResult<(
+        AdmissionGuard<'_>,
+        OwnedMutexGuard<()>,
+        Option<Option<Box<LaneRecord>>>,
+    )> {
+        let slug = target.slug.as_str();
+        let Some(done) = inspected else {
+            let (guard, attempt) = self.lock_resume_attempt(slug, target.attempt_id).await?;
+            return Ok((guard, attempt, None));
+        };
+        let guard = self.lock_admission(slug).await;
+        Ok((guard, done.attempt, Some(done.clean_lane)))
+    }
+
     async fn admit_resume_attempt(
         &self,
-        slug: &RepoSlug,
-        attempt_id: &str,
+        target: ResumeTarget<'_>,
         request: &ResumeLaneRequest,
         scope: ResumeScope<'_>,
     ) -> ForemandResult<ResumeAdmission<'_>> {
+        let ResumeTarget {
+            slug,
+            attempt_id,
+            stopped,
+        } = target;
         let explicit = request
             .command
             .clone()
             .or_else(|| self.core.config.default_lane_program.clone());
-        let mut prepared_pair: Option<ResumePairSource> = None;
+        let mut prepared_pair: Option<Box<ResumePairSource>> = None;
+        let mut inspected: Option<InspectedCheckpoint> = None;
         loop {
-            let (guard, attempt) = self.lock_resume_attempt(slug.as_str(), attempt_id).await?;
+            let (guard, attempt, inspection) = self
+                .lock_inspected_attempt(target, inspected.take())
+                .await?;
             let (repo, state) = self.load_admission_state(slug.as_str()).await?;
             let lane = state
                 .lanes
@@ -621,10 +734,21 @@ impl LaneLifecycle {
             let needs_tree = !request.dry_run
                 && explicit.is_none()
                 && context.needs_resource_tree(&[lane.issue])?;
-            let program = match (explicit.as_ref(), prepared_pair.as_ref()) {
+            let program = match (explicit.as_ref(), prepared_pair.as_deref()) {
                 (Some(program), _) => ResumeProgram::Explicit(program.clone()),
                 (None, Some(source)) if source.matches(&repo, needs_tree) => {
-                    ResumeProgram::Native(source)
+                    if inspection.is_none()
+                        && self.may_inspect_checkpoint(&lane, request, stopped).await
+                    {
+                        drop(guard);
+                        inspected =
+                            Some(Box::pin(self.inspect_checkpoint(attempt, Box::new(lane))).await);
+                        continue;
+                    }
+                    ResumeProgram::Native {
+                        source,
+                        clean_checkpoint: inspection.flatten().as_deref() == Some(&lane),
+                    }
                 }
                 _ => {
                     if needs_tree {
@@ -632,7 +756,8 @@ impl LaneLifecycle {
                     }
                     drop(attempt);
                     drop(guard);
-                    prepared_pair = Some(self.prepare_resume_pair(slug, repo, needs_tree).await?);
+                    let source = self.prepare_resume_pair(slug, repo, needs_tree).await?;
+                    prepared_pair = Some(Box::new(source));
                     continue;
                 }
             };
@@ -681,6 +806,54 @@ impl LaneLifecycle {
         })
     }
 
+    /// Whether a clean worktree would start a new conversation. A process of an earlier generation
+    /// can still write to the worktree, so `stopped` names the only recorded one that cannot.
+    async fn may_inspect_checkpoint(
+        &self,
+        lane: &LaneRecord,
+        request: &ResumeLaneRequest,
+        stopped: Option<ProcessIdentity>,
+    ) -> bool {
+        !request.dry_run
+            && may_start_fresh(self.core.config.resume_thread_policy, request.reason, lane)
+            && persisted_identity(lane).is_none_or(|identity| Some(identity) == stopped)
+            && self.departing_generation_count(&lane.attempt_id).await == 0
+    }
+
+    async fn inspect_checkpoint(
+        &self,
+        attempt: OwnedMutexGuard<()>,
+        lane: Box<LaneRecord>,
+    ) -> InspectedCheckpoint {
+        let clean = self.is_clean_checkpoint(&lane).await;
+        InspectedCheckpoint {
+            attempt,
+            clean_lane: clean.then_some(lane),
+        }
+    }
+
+    async fn is_clean_checkpoint(&self, lane: &LaneRecord) -> bool {
+        let cfg = &self.core.config;
+        let Ok(privilege) = cfg.lane_identity.resolve_privilege(lane.account) else {
+            return false;
+        };
+        let Some((program, args)) = lane.workspace_path.as_deref().and_then(|workspace| {
+            checkpoint_command(&privilege, workspace, cfg.seatbelt_write_fence)
+        }) else {
+            return false;
+        };
+        let mut runner = OsCommandRunner::with_timeout(CHECKPOINT_TIMEOUT);
+        if let PrivilegeStrategy::SudoOnce {
+            signal_authority, ..
+        } = privilege
+        {
+            runner = runner.with_signal_authority(signal_authority);
+        }
+        tokio::task::spawn_blocking(move || runner.run(program, &args))
+            .await
+            .is_ok_and(|output| output.is_ok_and(|output| reports_clean_checkpoint(&output)))
+    }
+
     async fn recheck_after_stopping<'a>(
         &'a self,
         slug: &RepoSlug,
@@ -707,7 +880,15 @@ impl LaneLifecycle {
         drop(attempt);
 
         match self
-            .admit_resume_attempt(slug, &lane.attempt_id, request, scope)
+            .admit_resume_attempt(
+                ResumeTarget {
+                    slug,
+                    attempt_id: &lane.attempt_id,
+                    stopped: Some(identity),
+                },
+                request,
+                scope,
+            )
             .await
         {
             Ok(fresh)
@@ -906,13 +1087,17 @@ impl LaneLifecycle {
                         privilege,
                         execution,
                     },
+                    context_mode: None,
                     thread_id: lane.thread_id.clone(),
                     route_update,
                     conflicting_files,
                     settled: None,
                 })
             }
-            ResumeProgram::Native(source) => {
+            ResumeProgram::Native {
+                source,
+                clean_checkpoint,
+            } => {
                 self.plan_harness_resume(
                     context,
                     lane,
@@ -921,6 +1106,7 @@ impl LaneLifecycle {
                         reason: request.reason,
                         conflicting_files,
                         privilege,
+                        clean_checkpoint,
                     },
                 )
                 .await
@@ -960,21 +1146,15 @@ impl LaneLifecycle {
         }
         .resolve()?;
         Self::evaluate_resume_admission(context, lane)?;
-        let reuse_thread = infer_route_harness(&lane.route, foreman_cfg) == Some(target.harness())
+        let compatible_route = infer_route_harness(&lane.route, foreman_cfg)
+            == Some(target.harness())
             && lane
                 .route
                 .trim()
                 .eq_ignore_ascii_case(&resolved_route.route);
-        let thread_id = lane.thread_id.clone().filter(|_| reuse_thread);
-        let route_update = resume_route_update(
-            lane,
-            &resolved_route,
-            if !reuse_thread && lane.thread_id.is_some() {
-                FieldUpdate::Clear
-            } else {
-                FieldUpdate::Keep
-            },
-        );
+        let context_mode = ResumeContextMode::select(compatible_route, session.clean_checkpoint);
+        let (thread_id, thread_update) = context_mode.thread(lane);
+        let route_update = resume_route_update(lane, &resolved_route, thread_update);
         let mode = LaneInvocationMode::Resume {
             reason: session.reason,
             thread_id: thread_id.clone(),
@@ -1008,6 +1188,7 @@ impl LaneLifecycle {
                 privilege: session.privilege,
                 execution: PreparedLaneExecution::NativeHarness(Box::new(inv)),
             },
+            context_mode: lane.thread_id.is_some().then_some(context_mode),
             thread_id,
             route_update,
             conflicting_files: session.conflicting_files,
@@ -1024,6 +1205,16 @@ impl LaneLifecycle {
     ) -> ForemandResult<ResumeResult> {
         let reason = request.reason;
         let previous_state = lane.state;
+        if let Some(mode) = plan.context_mode {
+            info!(
+                attempt_id = %lane.attempt_id,
+                repo = %lane.repo,
+                issue = lane.issue,
+                reason = reason.as_str(),
+                resume_context_mode = mode.as_str(),
+                "resuming lane"
+            );
+        }
         let env = resume_env(&self.core.config, &lane, request, &plan);
         let mut minted_cap = None;
         let preparing = Instant::now();
@@ -1282,6 +1473,58 @@ const fn may_succeed_later(error: &ForemandError) -> bool {
     )
 }
 
+fn may_start_fresh(
+    policy: ResumeThreadPolicy,
+    reason: LaneResumeReason,
+    lane: &LaneRecord,
+) -> bool {
+    policy == ResumeThreadPolicy::FreshOnCleanCheckpoint
+        && matches!(
+            reason,
+            LaneResumeReason::Conflict
+                | LaneResumeReason::CheckFailed
+                | LaneResumeReason::ReviewChangesRequested
+        )
+        && lane.pr_number.is_some()
+        && lane.thread_id.is_some()
+}
+
+/// Inspects the worktree as the lane's own user, because its Git config is lane-controlled.
+/// Returns `None` if that is not possible.
+fn checkpoint_command(
+    privilege: &PrivilegeStrategy,
+    workspace: &str,
+    write_fence: bool,
+) -> Option<(&'static str, Vec<String>)> {
+    const ENV_BIN: &str = "/usr/bin/env";
+    let (program, mut argv) = match privilege {
+        PrivilegeStrategy::CurrentUser => (ENV_BIN, Vec::new()),
+        PrivilegeStrategy::SudoOnce { target_user, .. } => {
+            (SUDO_BIN_PATH, vec!["-n", "-u", target_user, "--", ENV_BIN])
+        }
+        PrivilegeStrategy::DropUidGid { .. } => return None,
+    };
+    argv.extend([
+        "-C",
+        workspace,
+        "PATH=/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin",
+        "LC_ALL=C",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_TERMINAL_PROMPT=0",
+    ]);
+    if write_fence {
+        argv.extend([SANDBOX_EXEC_BIN_PATH, "-p", CHECKPOINT_FENCE_PROFILE]);
+    }
+    argv.extend(["/bin/sh", "-c", CHECKPOINT_SCRIPT]);
+    Some((program, argv.into_iter().map(str::to_owned).collect()))
+}
+
+/// Git skips what it cannot read with only a warning, so any diagnostic means "not clean".
+fn reports_clean_checkpoint(output: &CommandOutput) -> bool {
+    output.success && output.stdout.is_empty() && output.stderr.is_empty()
+}
+
 fn resume_route_update(
     lane: &LaneRecord,
     route: &ResolvedRoute,
@@ -1327,5 +1570,161 @@ pub(super) fn parked_event(lane: &LaneRecord, id: Uuid, pr_number: u64, now: i64
         attempt_id: id,
         pr_number,
         ts_unix: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foreman_test_support::git;
+
+    use super::*;
+
+    #[test]
+    fn checkpoint_inspection_finds_every_kind_of_unfinished_work() {
+        type Prepare = fn(&Path);
+        const HEAD_COPY: fn(&Path, &str) = |ws, name| {
+            git(ws, &["update-ref", name, "HEAD"]);
+        };
+        let cases: &[(&str, bool, Prepare)] = &[
+            ("published", true, |_| {}),
+            ("detached with ignored files", true, |ws| {
+                git(ws, &["checkout", "--quiet", "--detach"]);
+                fs::write(ws.join("build.log"), "output").unwrap();
+            }),
+            ("newline in a tracked name", true, |ws| {
+                fs::write(ws.join("odd\nname"), "x").unwrap();
+                git(ws, &["add", "."]);
+                git(ws, &["commit", "--quiet", "-m", "odd"]);
+            }),
+            ("modified", false, |ws| {
+                fs::write(ws.join("a.txt"), "new").unwrap()
+            }),
+            ("staged", false, |ws| {
+                fs::write(ws.join("a.txt"), "new").unwrap();
+                git(ws, &["add", "a.txt"]);
+            }),
+            ("mode change hidden by config", false, |ws| {
+                git(ws, &["config", "core.fileMode", "false"]);
+                fs::set_permissions(ws.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+            }),
+            ("assume-unchanged", false, |ws| {
+                git(ws, &["update-index", "--assume-unchanged", "a.txt"]);
+                fs::write(ws.join("a.txt"), "new").unwrap();
+            }),
+            ("skip-worktree", false, |ws| {
+                git(ws, &["update-index", "--skip-worktree", "a.txt"]);
+                fs::write(ws.join("a.txt"), "new").unwrap();
+            }),
+            ("submodule", false, |ws| {
+                let head = git(ws, &["rev-parse", "HEAD"]);
+                let entry = format!("160000,{head},sub");
+                git(ws, &["update-index", "--add", "--cacheinfo", &entry]);
+                git(ws, &["commit", "--quiet", "-m", "submodule"]);
+            }),
+            ("bisect", false, |ws| {
+                git(ws, &["bisect", "start"]);
+            }),
+            ("cherry-pick", false, |ws| HEAD_COPY(ws, "CHERRY_PICK_HEAD")),
+            ("revert", false, |ws| HEAD_COPY(ws, "REVERT_HEAD")),
+            ("sequencer", false, |ws| {
+                fs::create_dir(ws.join(".git/sequencer")).unwrap();
+            }),
+            ("am or apply rebase", false, |ws| {
+                fs::create_dir(ws.join(".git/rebase-apply")).unwrap();
+            }),
+            ("unchanged file with a warning", false, |ws| {
+                git(
+                    ws,
+                    &["config", "filter.warn.clean", "cat; echo warning >&2"],
+                );
+                fs::write(ws.join(".git/info/attributes"), "a.txt filter=warn\n").unwrap();
+                fs::write(ws.join("a.txt"), "old").unwrap();
+                let file = fs::File::options()
+                    .write(true)
+                    .open(ws.join("a.txt"))
+                    .unwrap();
+                file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            }),
+            ("corrupt index", false, |ws| {
+                fs::write(ws.join(".git/index"), "broken").unwrap();
+            }),
+            ("no repository", false, |ws| {
+                fs::remove_dir_all(ws.join(".git")).unwrap()
+            }),
+        ];
+        for (name, clean, prepare) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path();
+            git(ws, &["init", "--quiet"]);
+            fs::write(ws.join("a.txt"), "old").unwrap();
+            fs::write(ws.join(".gitignore"), "*.log\n").unwrap();
+            git(ws, &["add", "."]);
+            git(ws, &["commit", "--quiet", "-m", "published"]);
+            prepare(ws);
+            let (program, args) =
+                checkpoint_command(&PrivilegeStrategy::CurrentUser, ws.to_str().unwrap(), false)
+                    .unwrap();
+            let output = OsCommandRunner::default().run(program, &args).unwrap();
+            assert_eq!(
+                reports_clean_checkpoint(&output),
+                *clean,
+                "{name}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_is_clean_only_after_a_silent_success() {
+        for (success, stdout, stderr, clean) in [
+            (true, "", "", true),
+            (
+                true,
+                "",
+                "warning: could not open directory 'locked/'\n",
+                false,
+            ),
+            (true, "?? new.txt\n", "", false),
+            (false, "", "", false),
+        ] {
+            let output = CommandOutput {
+                success,
+                exit_code: Some(i32::from(!success)),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            assert_eq!(reports_clean_checkpoint(&output), clean, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_inspection_never_runs_lane_git_config_with_daemon_privileges() {
+        let restricted = PrivilegeStrategy::SudoOnce {
+            target_user: "foreman-lane".into(),
+            wrapper_path: None,
+            signal_authority: Default::default(),
+        };
+        let (program, args) = checkpoint_command(&restricted, "/ws/issue-1", true).unwrap();
+        assert_eq!(program, SUDO_BIN_PATH);
+        assert_eq!(
+            args[..7],
+            [
+                "-n",
+                "-u",
+                "foreman-lane",
+                "--",
+                "/usr/bin/env",
+                "-C",
+                "/ws/issue-1"
+            ]
+        );
+        let position = |name: &str| args.iter().position(|arg| arg == name).unwrap();
+        assert!(position(SANDBOX_EXEC_BIN_PATH) < position("/bin/sh"));
+
+        let dropped = PrivilegeStrategy::DropUidGid {
+            uid: 501,
+            gid: 20,
+            supplementary_gids: Vec::new(),
+        };
+        assert!(checkpoint_command(&dropped, "/ws/issue-1", false).is_none());
     }
 }

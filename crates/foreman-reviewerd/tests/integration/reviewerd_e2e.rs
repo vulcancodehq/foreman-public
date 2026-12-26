@@ -45,6 +45,7 @@ use foreman_reviewerd::store::{
     ReviewRoundRecord, ReviewScope, ReviewVerdict, ReviewerStore, SettledFinding,
     VerifiedCandidate,
 };
+use foreman_reviewerd::triage::{RiskFloor, ShadowTier};
 use foreman_reviewerd::workspace::ReviewerWorkspaceManager;
 use foreman_test_support::{
     AtomicClock, FakeCapabilityBroker, SwitchPeerAuth, TestGitRepo, UID_BROKER, UID_DIAGNOSTIC,
@@ -2930,6 +2931,92 @@ async fn a_docs_only_pr_too_large_to_show_stays_single() {
         json!({ "mode": "single", "by": "docs", "lines": 901 })
     );
     h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shadow_triage_records_each_head_locally_and_changes_no_review() {
+    let repo = TestGitRepo::with_pr_branch(
+        "acme",
+        "loop",
+        "feat/review",
+        &[("contract/CONTRACT.md", b"start\n")],
+        &[("contract/CONTRACT.md", b"changed\n")],
+    );
+    let h = LoopHarness::configured(repo, |cfg| cfg.review_mode = ReviewMode::Auto).await;
+    h.labels.lock().unwrap().push("complexity: low");
+    let request_changes = |finding: &str| {
+        let findings = vec![blocking(finding)];
+        Some(reviewed(ReviewVerdict::RequestChanges, "s", findings))
+    };
+    let first = h.review("full", request_changes("First")).await;
+    assert_eq!(first["review_mode"]["by"], "label");
+    assert_eq!(first["review_mode"]["mode"], "single");
+    let store = h.svc.store();
+    let rows = store.list_shadow_triage("Acme/Loop", 5).await.unwrap();
+    let [row] = &rows[..] else {
+        panic!("one record per head: {rows:?}")
+    };
+    let (head, base) = h.pull.lock().unwrap().clone();
+    assert_eq!((&row.head_sha, &row.merge_base_sha), (&head, &base));
+    assert_eq!(row.scope, ReviewScope::Full);
+    assert_eq!(first["job_id"], row.job_id);
+    assert_eq!(
+        serde_json::to_value(&row.assessment).unwrap(),
+        json!({
+            "policy_version": 1, "tier": "medium", "recommended_arm": "two_singles_or_second_read",
+            "risk_floors": ["contract"], "changed_files_count": 1, "changed_lines": 2,
+            "changed_crates_count": 1, "docs_only": true, "paths_truncated": false,
+            "human_complexity_label": "complexity: low", "live_strategy": "single"
+        })
+    );
+
+    let again = h.review("new_loop", request_changes("Second")).await;
+    let rows = store.list_shadow_triage("acme/loop", 5).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(again["job_id"], rows[0].job_id);
+    assert_eq!(rows[0].scope, ReviewScope::NewLoop);
+
+    h.respond(&again, "1.1", "resolved").await;
+    h.clock.set(1_700_000_100);
+    let pushed =
+        h.repo
+            .commit_on_branch("feat/review", "crates/foreman-ipc/src/a.rs", b"a\n", "more");
+    h.pull.lock().unwrap().0 = pushed.clone();
+    let approve = || reviewed(ReviewVerdict::Approve, "s", vec![]);
+    let later = h.review("follow_up", Some(approve())).await;
+    assert_eq!(later["state"], "completed");
+    let rows = store.list_shadow_triage("acme/loop", 5).await.unwrap();
+    let heads: Vec<_> = rows.iter().map(|row| &row.head_sha).collect();
+    assert_eq!(heads, [&head, &pushed]);
+    assert_eq!(
+        rows[1].assessment.risk_floors,
+        [RiskFloor::Contract, RiskFloor::SecurityIsolation]
+    );
+    assert_eq!(rows[1].assessment.tier, ShadowTier::High);
+    assert!(!rows[1].assessment.docs_only);
+
+    rusqlite::Connection::open(h.svc.config().db_path())
+        .unwrap()
+        .execute_batch("DROP TABLE review_shadow_triage")
+        .unwrap();
+    let unrecorded = h.review("new_loop", Some(approve())).await;
+    assert_eq!(unrecorded["state"], "completed");
+    assert_eq!(unrecorded["verdict"], "approve");
+    assert_eq!(unrecorded["review_mode"]["by"], "label");
+
+    for request in h.gh_mock.received_requests().await.unwrap() {
+        let (path, body) = (request.url.path(), String::from_utf8_lossy(&request.body));
+        assert!(
+            path == "/graphql"
+                || request.method.as_str() == "GET"
+                || path.ends_with("/reviews")
+                || path.contains("/check-runs"),
+            "{} {path}",
+            request.method
+        );
+        assert!(!body.contains("shadow") && !body.contains("second_read"));
+    }
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -67,6 +67,14 @@ pub struct DiffSummary {
     pub truncated: bool,
 }
 
+/// The files that a PR changes. A rename counts as both its old and its new path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedPaths {
+    pub paths: Vec<String>,
+    /// Whether `paths` misses files, because the list was cut or a path is not UTF-8.
+    pub truncated: bool,
+}
+
 pub(crate) struct TrackedFiles {
     pub paths: Vec<String>,
     pub truncated: bool,
@@ -381,6 +389,28 @@ impl ReviewerWorkspaceManager {
         Ok(changes(&[]).await? && !changes(instructions).await? && !changes(not_docs).await?)
     }
 
+    pub async fn changed_paths(
+        &self,
+        mirror_path: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<ChangedPaths, WorkspaceError> {
+        let (stdout, truncated) = MirrorManager::diff_tree(
+            mirror_path,
+            base_sha,
+            head_sha,
+            DiffTreeOptions {
+                extra_args: &["-r", "-z", "--no-renames", "--name-only"],
+                pathspecs: &[],
+                max_stdout_bytes: MAX_TRACKED_FILE_OUTPUT_BYTES,
+                timeout: DEFAULT_GIT_DIFF_TIMEOUT,
+            },
+        )
+        .await?;
+        let TrackedFiles { paths, truncated } = TrackedFiles::from_git_output(&stdout, truncated);
+        Ok(ChangedPaths { paths, truncated })
+    }
+
     pub async fn compute_diff_summary(
         &self,
         mirror_path: &Path,
@@ -525,6 +555,57 @@ mod tests {
             manager.list_tracked_files(&repo.bare_dir, "HEAD").await,
             Err(WorkspaceError::Git(GitError::InvalidSha { .. }))
         ));
+        let _ = manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changed_paths_keep_the_old_path_of_a_rename_and_report_a_cut_list() {
+        let (repo, base, head) = TestGitRepo::with_pr_branch(
+            "acme",
+            "app",
+            "next",
+            &[("contract/a.md", b"same\n")],
+            &[("src/目录/b\nc.rs", b"new\n")],
+        );
+        repo.checkout("next");
+        repo.git(&["mv", "contract/a.md", "moved.md"]);
+        let renamed = repo.commit_all("rename");
+        let blob = repo.git(&["rev-parse", &format!("{renamed}:moved.md")]);
+        for batch in 0..4 {
+            let entries: Vec<_> = (0..100)
+                .map(|file| format!("100644,{blob},{}/{batch}-{file}", "d".repeat(3000)))
+                .collect();
+            let mut args = vec!["update-index", "--add"];
+            for entry in &entries {
+                args.extend(["--cacheinfo", entry]);
+            }
+            repo.git(&args);
+        }
+        repo.git(&["commit", "-m", "many"]);
+        let many = repo.git(&["rev-parse", "HEAD"]);
+        repo.push_ref("next");
+
+        let manager =
+            ReviewerWorkspaceManager::start(&repo.root().join("state"), repo.git_base_url.clone())
+                .unwrap();
+        let changed = async |from: &str, to: &str| {
+            let changed = manager.changed_paths(&repo.bare_dir, from, to).await;
+            changed.map(|changed| (changed.paths, changed.truncated))
+        };
+        assert_eq!(
+            changed(&base, &renamed).await.unwrap(),
+            (
+                vec![
+                    "contract/a.md".to_owned(),
+                    "moved.md".to_owned(),
+                    "src/目录/b\nc.rs".to_owned()
+                ],
+                false
+            )
+        );
+        assert_eq!(changed(&head, &head).await.unwrap(), (vec![], false));
+        assert!(changed(&base, &many).await.unwrap().1);
+        assert!(changed(&base, "HEAD").await.is_err());
         let _ = manager.shutdown().await;
     }
 

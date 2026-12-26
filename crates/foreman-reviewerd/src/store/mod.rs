@@ -3,6 +3,7 @@ mod discussions;
 mod history;
 mod pending_replies;
 mod telemetry;
+mod triage;
 
 use std::path::Path;
 use std::time::Duration;
@@ -22,6 +23,7 @@ pub use discussions::RoundPublication;
 pub(crate) use history::ReviewedJob;
 pub use pending_replies::JobWithPendingReplies;
 pub use telemetry::{JobFilter, JobPosition};
+pub use triage::ShadowTriageRecord;
 
 pub const REVIEWERD_MIGRATION_VERSION: i64 = 100;
 pub(crate) const DAEMON_RESTARTED: &str = "daemon_restarted";
@@ -51,6 +53,12 @@ const JOB_OBSERVABILITY: Migration = Migration::from_static(
     include_str!("../../migrations/0103_review_job_observability.sql"),
 );
 
+const SHADOW_TRIAGE: Migration = Migration::from_static(
+    104,
+    "reviewerd_shadow_triage",
+    include_str!("../../migrations/0104_shadow_triage.sql"),
+);
+
 #[derive(Debug, Clone)]
 pub struct ReviewerStore {
     store: Store,
@@ -67,7 +75,13 @@ pub(crate) struct OrphanedCheck {
 impl ReviewerStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let cfg = StoreConfig {
-            extra_migrations: vec![INITIAL_SCHEMA, REVIEW_TRACKS, JOB_ORIGIN, JOB_OBSERVABILITY],
+            extra_migrations: vec![
+                INITIAL_SCHEMA,
+                REVIEW_TRACKS,
+                JOB_ORIGIN,
+                JOB_OBSERVABILITY,
+                SHADOW_TRIAGE,
+            ],
             ..StoreConfig::default().with_schema_profile(SchemaProfile::Reviewerd)
         };
         Ok(Self {

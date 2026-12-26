@@ -6,18 +6,19 @@ use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
 
+use foreman_protocol::wire_enum;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ReviewMode;
 use crate::store::{CandidateDecision, ReviewFinding, VerifiedCandidate};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ReviewStrategy {
-    Single,
-    Split,
-}
+wire_enum!(
+    "snake_case",
+    pub enum ReviewStrategy {
+        Single,
+        Split,
+    }
+);
 
 /// How a review of the whole PR runs, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,12 @@ const COMPLEXITY_LABELS: [(&str, ReviewStrategy); 4] = [
     ("complexity: low", ReviewStrategy::Single),
 ];
 
+pub(crate) fn complexity_label(labels: &[String]) -> Option<(&'static str, ReviewStrategy)> {
+    COMPLEXITY_LABELS
+        .into_iter()
+        .find(|(name, _)| labels.iter().any(|label| label == name))
+}
+
 impl ModeSelection {
     pub const fn later_review(lines: u64) -> Self {
         Self {
@@ -75,9 +82,7 @@ impl ModeSelection {
             ReviewMode::Single => (ReviewStrategy::Single, SelectedBy::Config),
             ReviewMode::Split => (ReviewStrategy::Split, SelectedBy::Config),
             ReviewMode::Auto => {
-                let label = COMPLEXITY_LABELS
-                    .into_iter()
-                    .find(|(name, _)| labels.iter().any(|label| label == name));
+                let label = complexity_label(labels);
                 match label {
                     Some((label, mode)) => (
                         mode,

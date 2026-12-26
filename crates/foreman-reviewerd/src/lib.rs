@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod service;
 pub mod split;
 pub mod store;
+pub mod triage;
 pub mod workspace;
 
 pub use backend::{
@@ -54,4 +55,4 @@ pub use store::{
     ReviewRoundRecord, ReviewScope, ReviewVerdict, ReviewerStore, SettledFinding, SpentReviews,
     StoredPerformanceDecision,
 };
-pub use workspace::{DiffSummary, ProvisionedJobWorkspace, ReviewerWorkspaceManager};
+pub use workspace::{ChangedPaths, DiffSummary, ProvisionedJobWorkspace, ReviewerWorkspaceManager};

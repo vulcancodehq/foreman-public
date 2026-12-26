@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
@@ -27,10 +28,12 @@ use crate::prompt::{
 use crate::rpc::{
     ERR_BROKER_ERROR, ERR_INTERNAL, ERR_SCOPE_MISMATCH, ERR_WORKSPACE_ERROR, ReviewParams,
 };
-use crate::split::{Concern, ModeSelection};
+use crate::split::{Concern, ModeSelection, ReviewStrategy};
 use crate::store::{
     AdmittedReviewJob, LoopHistory, PRIMARY_REVIEWER, ReviewScope, ReviewTrackKey, ReviewVerdict,
+    ShadowTriageRecord,
 };
+use crate::triage::{ShadowTriageAssessment, ShadowTriageInput};
 use crate::workspace::{
     DEFAULT_GIT_DIFF_TIMEOUT, DEFAULT_MAX_DIFF_BYTES, DiffSummary, ProvisionedJobWorkspace,
     TrackedFiles, WorkspaceError,
@@ -226,6 +229,7 @@ impl ReviewRun<'_> {
             .map_err(workspace_failed)?;
         let scope = self.params.scope;
         let first = matches!(scope, ReviewScope::Full | ReviewScope::NewLoop);
+        let mut docs_only = None;
         let mode = if !first || earlier.is_some() {
             ModeSelection::later_review(lines)
         } else if let Some((_, mode)) = history
@@ -241,6 +245,7 @@ impl ReviewRun<'_> {
                 .docs_only(&workspace.mirror_path, base, head)
                 .await
                 .map_err(workspace_failed)?;
+            docs_only = Some(docs);
             let config = &self.svc.config;
             ModeSelection::select(
                 config.review_mode,
@@ -250,13 +255,79 @@ impl ReviewRun<'_> {
                 lines,
             )
         };
+        let diff = self
+            .diff(setup, (base, head), DEFAULT_MAX_DIFF_BYTES)
+            .await?;
+        self.shadow_triage(setup, docs_only, lines, mode.mode).await;
         Ok(ReviewTask::Whole {
-            diff: self
-                .diff(setup, (base, head), DEFAULT_MAX_DIFF_BYTES)
-                .await?,
+            diff,
             earlier,
             mode,
         })
+    }
+
+    async fn shadow_triage(
+        &self,
+        setup: &PreparedReview,
+        docs_only: Option<bool>,
+        lines: u64,
+        live: ReviewStrategy,
+    ) {
+        let recorded = self.record_shadow_triage(setup, docs_only, lines, live);
+        if let Err(error) = recorded.await {
+            tracing::warn!(job_id = %self.job.job_id, %error, "could not record shadow triage");
+        }
+    }
+
+    async fn record_shadow_triage(
+        &self,
+        setup: &PreparedReview,
+        docs_only: Option<bool>,
+        changed_lines: u64,
+        live_strategy: ReviewStrategy,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (workspaces, mirror) = (&self.svc.workspaces, &setup.workspace.mirror_path);
+        let (base, head) = (&setup.anchor.merge_base_sha, &setup.anchor.head_sha);
+        let changed = workspaces.changed_paths(mirror, base, head).await?;
+        let docs_only = match docs_only {
+            Some(docs_only) => docs_only,
+            None => workspaces.docs_only(mirror, base, head).await?,
+        };
+        let record = ShadowTriageRecord {
+            repo: self.params.repo.clone(),
+            pr_number: self.params.pr,
+            head_sha: head.clone(),
+            merge_base_sha: base.clone(),
+            job_id: self.job.job_id.clone(),
+            scope: self.params.scope,
+            assessment: ShadowTriageAssessment::assess(&ShadowTriageInput {
+                paths: &changed.paths,
+                paths_truncated: changed.truncated,
+                docs_only,
+                changed_lines,
+                labels: &setup.labels,
+                live_strategy,
+            }),
+            recorded_at: self.svc.clock.now_unix(),
+        };
+        self.svc.store.record_shadow_triage(&record).await?;
+        let assessment = &record.assessment;
+        tracing::info!(
+            target: "foreman_reviewerd::triage",
+            repo = %record.repo,
+            pr = record.pr_number,
+            head_sha = %record.head_sha,
+            scope = record.scope.as_str(),
+            live_strategy = live_strategy.as_str(),
+            shadow_tier = assessment.tier.as_str(),
+            recommended_arm = assessment.recommended_arm.as_str(),
+            risk_floors_count = assessment.risk_floors.len(),
+            changed_files_count = assessment.changed_files_count,
+            changed_lines,
+            paths_truncated = assessment.paths_truncated,
+            "shadow triage"
+        );
+        Ok(())
     }
 
     async fn earlier_rounds<'a>(

@@ -167,7 +167,7 @@ Six streams can run at once: one of events, one lane log and four other transcri
 
 ## Pane bridge
 
-`foreman-pane-bridge` shows running lanes in read-only panes of `hc`, `herdr` or both. It works on any host with Foreman, changes nothing in Foreman and acknowledges no notice. The native tarball has it as `bin/foreman-pane-bridge`, and the Homebrew formula installs it. `foreman upgrade` does not install it yet. Run it as the founder:
+`foreman-pane-bridge` shows running lanes in read-only panes of `hc`, `herdr` or both. It works on any host with Foreman, changes nothing in Foreman and acknowledges no notice. The native tarball has it as `bin/foreman-pane-bridge`, and `foreman upgrade` and the Homebrew formula install it. Run it as the founder:
 
 ```sh
 foreman-pane-bridge run --backend hc --backend herdr --parent "$HC_TERMINAL_ID"

@@ -47,7 +47,7 @@ use services::{ServiceTarget, discover_services, user_service_manifest_path};
 pub(crate) use services::{foremand_launchagent, sidecar_launchd_manifests};
 
 pub(crate) const DEFAULT_RELEASE_REPO: &str = "vulcancodehq/foreman";
-pub(crate) const NATIVE_BINARIES: [&str; 9] = [
+pub(crate) const NATIVE_BINARIES: [&str; 10] = [
     "foreman",
     "pair",
     "foremand",
@@ -56,10 +56,13 @@ pub(crate) const NATIVE_BINARIES: [&str; 9] = [
     "foreman-reviewerd",
     "foreman-qad",
     COORDINATORD_BINARY,
+    PANE_BRIDGE_BINARY,
     "foreman-diagd",
 ];
-/// Absent from releases that predate the supervisor, which `foreman upgrade --release` still installs.
-pub(crate) const COORDINATORD_BINARY: &str = "foreman-coordinatord";
+const COORDINATORD_BINARY: &str = "foreman-coordinatord";
+const PANE_BRIDGE_BINARY: &str = "foreman-pane-bridge";
+/// Absent from releases that predate them, which `foreman upgrade --release` still installs.
+const LATER_BINARIES: [&str; 2] = [COORDINATORD_BINARY, PANE_BRIDGE_BINARY];
 
 #[derive(Debug, Args)]
 pub(crate) struct UpgradeArgs {

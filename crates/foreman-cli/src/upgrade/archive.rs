@@ -7,7 +7,7 @@ use foreman_ipc::current_euid;
 use serde::Deserialize;
 
 use super::paths::{is_safe_env_base_dir, parse_semver_triple};
-use super::{COORDINATORD_BINARY, NATIVE_BINARIES, UpgradeOps, UpgradeRun, UpgradeStep, progress};
+use super::{LATER_BINARIES, NATIVE_BINARIES, UpgradeOps, UpgradeRun, UpgradeStep, progress};
 
 mod checksum;
 
@@ -199,9 +199,9 @@ pub(super) fn verify_extracted_native_bundle(bundle_root: &Path) -> Result<(), S
     verify_native_owner(bundle_root, current_euid())
 }
 
-/// Whether the bundle is from a release that had no supervisor yet.
-pub(super) fn is_absent_coordinatord(bin_dir: &Path, binary: &str) -> bool {
-    binary == COORDINATORD_BINARY
+/// Whether the bundle is from a release that predates `binary`.
+fn is_absent_later_binary(bin_dir: &Path, binary: &str) -> bool {
+    LATER_BINARIES.contains(&binary)
         && matches!(
             fs::symlink_metadata(bin_dir.join(binary)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -226,7 +226,7 @@ pub(super) fn verify_native_owner(bundle_root: &Path, owner: u32) -> Result<(), 
     let bin_dir = bundle_root.join("bin");
     for bin in NATIVE_BINARIES {
         let p = bin_dir.join(bin);
-        if is_absent_coordinatord(&bin_dir, bin) {
+        if is_absent_later_binary(&bin_dir, bin) {
             continue;
         }
         let meta = fs::symlink_metadata(&p)
@@ -441,10 +441,14 @@ mod older_release_tests {
     use super::*;
 
     #[test]
-    fn a_release_without_the_supervisor_still_installs() {
+    fn a_release_that_predates_a_later_binary_still_installs() {
         let tmp = tempfile::TempDir::new().unwrap();
         foreman_protocol::fs::trust_process_temp_dir().unwrap();
-        for (missing, valid) in [("foreman-coordinatord", true), ("foreman-diagd", false)] {
+        for (missing, valid) in [
+            ("foreman-coordinatord", true),
+            ("foreman-pane-bridge", true),
+            ("foreman-diagd", false),
+        ] {
             let bundle = tmp.path().join(missing);
             fs::create_dir_all(bundle.join("bin")).unwrap();
             fs::create_dir_all(bundle.join("share/foreman")).unwrap();
@@ -461,6 +465,69 @@ mod older_release_tests {
             let installed = super::super::install::install_native_writable(&bundle, &prefix);
             assert_eq!(installed.is_ok(), valid, "{missing}: {installed:?}");
             assert!(!prefix.join("bin").join(missing).exists());
+            if valid {
+                for bin in NATIVE_BINARIES.into_iter().filter(|bin| *bin != missing) {
+                    assert_eq!(
+                        fs::read_to_string(prefix.join("bin").join(bin)).unwrap(),
+                        bin
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bundle_with_the_pane_bridge_installs_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        foreman_protocol::fs::trust_process_temp_dir().unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(bundle.join("bin")).unwrap();
+        fs::create_dir_all(bundle.join("share/foreman")).unwrap();
+        for bin in NATIVE_BINARIES {
+            fs::write(bundle.join("bin").join(bin), bin).unwrap();
+        }
+        fs::write(bundle.join("bin/foreman-pane-bridge"), "pane bridge").unwrap();
+        verify_extracted_native_bundle(&bundle).unwrap();
+        let prefix = tmp.path().join("prefix");
+        super::super::install::install_native_writable(&bundle, &prefix).unwrap();
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/foreman-pane-bridge")).unwrap(),
+            "pane bridge"
+        );
+    }
+
+    #[test]
+    fn a_later_binary_that_is_present_must_be_a_regular_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        foreman_protocol::fs::trust_process_temp_dir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "outside").unwrap();
+        for linked in ["foreman-coordinatord", "foreman-pane-bridge"] {
+            for (case, target) in [
+                ("live", outside.clone()),
+                ("dangling", tmp.path().join("gone")),
+            ] {
+                let bundle = tmp.path().join(format!("{linked}-{case}"));
+                fs::create_dir_all(bundle.join("bin")).unwrap();
+                fs::create_dir_all(bundle.join("share/foreman")).unwrap();
+                for bin in NATIVE_BINARIES.into_iter().filter(|bin| *bin != linked) {
+                    fs::write(bundle.join("bin").join(bin), bin).unwrap();
+                }
+                std::os::unix::fs::symlink(&target, bundle.join("bin").join(linked)).unwrap();
+                assert!(
+                    verify_extracted_native_bundle(&bundle).is_err(),
+                    "{linked} {case}"
+                );
+                let prefix = tmp.path().join(format!("prefix-{linked}-{case}"));
+                let installed = super::super::install::install_native_writable(&bundle, &prefix);
+                assert!(installed.is_err(), "{linked} {case}");
+                for bin in NATIVE_BINARIES {
+                    assert!(
+                        fs::symlink_metadata(prefix.join("bin").join(bin)).is_err(),
+                        "{linked} {case}: {bin}"
+                    );
+                }
+            }
         }
     }
 }

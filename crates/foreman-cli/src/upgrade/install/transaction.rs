@@ -41,7 +41,7 @@ impl InstallTransaction {
         let mut binaries = PendingDirectory::new(bin)?;
         let mut shared_files = PendingDirectory::new(share)?;
         for binary in super::super::NATIVE_BINARIES {
-            if binary == super::super::COORDINATORD_BINARY
+            if super::super::LATER_BINARIES.contains(&binary)
                 && !source_bin
                     .contains(OsStr::new(binary))
                     .map_err(|e| format!("invalid native bundle: {e}"))?

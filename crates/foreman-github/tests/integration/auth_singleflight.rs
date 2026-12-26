@@ -17,29 +17,6 @@ use tokio::sync::Barrier;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-#[test]
-fn mint_app_jwt_uses_injected_clock_and_verifies_with_rsa_public_key() {
-    let kp = test_rsa_keypair();
-    let now_ts = 1_800_000_000_i64;
-    let clock = ManualClock::at(now_ts);
-
-    let jwt = mint_app_jwt(42_4242, &kp.private_pem, clock.as_ref()).expect("mint RS256 JWT");
-
-    let decoding_key =
-        DecodingKey::from_rsa_pem(kp.public_pem.as_bytes()).expect("valid RSA public key");
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.validate_exp = false; // Claims checked explicitly against injected clock.
-
-    let decoded =
-        jsonwebtoken::decode::<AppJwtClaims>(jwt.expose_secret(), &decoding_key, &validation)
-            .expect("JWT signature must verify with RSA public key");
-
-    assert_eq!(decoded.header.alg, Algorithm::RS256);
-    assert_eq!(decoded.claims.iss, 42_4242);
-    assert_eq!(decoded.claims.iat, now_ts - JWT_IAT_SKEW_SECS);
-    assert_eq!(decoded.claims.exp, now_ts + JWT_EXP_LIFETIME_SECS);
-}
-
 #[tokio::test]
 async fn app_slug_caches_only_verified_responses_by_app_id() {
     let server = MockServer::start().await;

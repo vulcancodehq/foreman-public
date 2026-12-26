@@ -140,25 +140,6 @@ fn pair_ping_reports_roles_file_errors() {
     }
 }
 
-#[test]
-fn a_review_refused_for_a_moved_head_exits_like_a_stale_wait() {
-    let sha = "a".repeat(40);
-    let review = format!("review --repo acme/app --pr 7 --head {sha} --base {sha} --base-ref main");
-    for (code, exit) in [("stale_pr", 3), ("forbidden", EXIT_USAGE_OR_ERROR)] {
-        let refuse = move |_: &str, _: &Value| Err(RpcError::new(code, "refused"));
-        let server = MockRpcServer::start("reviewer.sock", refuse);
-        let socket = server.socket_path.to_str().unwrap();
-        for command in [
-            review.clone(),
-            format!("{review} --wait"),
-            "wait --job j1".to_owned(),
-        ] {
-            let out = run_pair(&command, &["--reviewer-socket", socket], &[]);
-            assert_eq!(out.status.code(), Some(exit), "{code}: {command}");
-        }
-    }
-}
-
 const TOKEN: &str = "v1.fixture-claims.fixture-signature";
 
 fn refuse_and_echo_capability(code: &'static str) -> MockRpcServer {

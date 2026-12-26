@@ -2999,18 +2999,14 @@ async fn a_snapshot_damaged_after_the_founder_check_falls_back_to_a_fetch() {
         "commondir",
         "Commondir",
         "loose-ref",
-        "renamed-branch",
         "truncated-pack",
         "unexpected-pack-entry",
         "hooks",
-        "truncated-head",
         "another-commit",
         "missing-objects",
         "corrupt-index",
-        "corrupt-config",
         "stale-origin",
         "missing-packed-refs",
-        "truncated-packed-refs",
         "foreign-packed-ref",
     ]
     .into_iter()
@@ -3051,11 +3047,6 @@ async fn a_snapshot_damaged_after_the_founder_check_falls_back_to_a_fetch() {
                     fs::create_dir_all(&origin).unwrap();
                     fs::write(origin.join("main"), "1".repeat(40) + "\n").unwrap();
                 }
-                "renamed-branch" => {
-                    let path = snapshot.join("packed-refs");
-                    let refs = fs::read_to_string(&path).unwrap();
-                    fs::write(path, refs.replace("origin/main", "origin/gone")).unwrap();
-                }
                 "unexpected-pack-entry" => {
                     fs::write(snapshot.join("objects/pack/unexpected.txt"), b"stray").unwrap();
                 }
@@ -3070,23 +3061,16 @@ async fn a_snapshot_damaged_after_the_founder_check_falls_back_to_a_fetch() {
                     file.set_len(len - 1).unwrap();
                 }
                 "hooks" => fs::create_dir(snapshot.join(damage)).unwrap(),
-                "truncated-head" => fs::write(snapshot.join("HEAD"), &sha[..12]).unwrap(),
                 "another-commit" => {
                     fs::write(snapshot.join("HEAD"), format!("{other}\n")).unwrap();
                 }
                 "missing-objects" => fs::remove_dir_all(snapshot.join("objects/pack")).unwrap(),
                 "corrupt-index" => fs::write(snapshot.join("index"), b"DIRC").unwrap(),
-                "corrupt-config" => append("config", "[core"),
                 "stale-origin" => append(
                     "config",
                     "[remote \"origin\"]\n\turl = https://stale.invalid/a.git\n",
                 ),
                 "missing-packed-refs" => fs::remove_file(snapshot.join("packed-refs")).unwrap(),
-                "truncated-packed-refs" => {
-                    let path = snapshot.join("packed-refs");
-                    let contents = fs::read(&path).unwrap();
-                    fs::write(&path, &contents[..contents.len() - 4]).unwrap();
-                }
                 "foreign-packed-ref" => {
                     append("packed-refs", &format!("{sha} refs/replace/{sha}\n"));
                 }

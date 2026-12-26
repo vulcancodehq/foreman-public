@@ -553,6 +553,7 @@ mod tests {
     use std::time::Duration;
 
     use foreman_protocol::{ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_USAGE_OR_ERROR, RpcError};
+    use foreman_test_support::{HANG_GUARD, wait_for_condition};
     use tempfile::TempDir;
 
     use super::*;
@@ -862,6 +863,9 @@ mod tests {
         ));
         assert!(!is_absent(&impostor));
         drop(listener);
-        assert!(is_absent(&connect(current_euid())));
+        let closed = wait_for_condition(HANG_GUARD, || {
+            RpcClient::connect_with_uid(&socket, current_euid(), timeout, timeout).err()
+        });
+        assert!(is_absent(&closed.unwrap()));
     }
 }

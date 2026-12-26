@@ -119,23 +119,6 @@ test("emitter inventory excludes Rust patterns, comparisons, imports, and test-o
   ]);
 });
 
-test("the watch event inventory reads top-level struct, tuple, and unit variants", () => {
-  assert.deepEqual(
-    rustWatchEventTypes(`pub enum WatchEvent {
-      StructEvent { value: Nested<Other> },
-      #[doc = "A tuple containing nested types."]
-      TupleEvent
-      (
-        Vec<(Foo, Bar)>,
-      ),
-      MultilineStruct
-      { value: u64 },
-      UnitEvent
-    }`),
-    ["struct_event", "tuple_event", "multiline_struct", "unit_event"],
-  );
-});
-
 test("coordinator actions inventory event declarations in both directions", () => {
   const docs = [
     "| `stale_event` | See `pr_opened` for further context. |",

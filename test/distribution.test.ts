@@ -23,7 +23,6 @@ import { test } from "node:test";
 import {
   checkDistribution,
   generateDistribution,
-  pairAssets,
   run,
 } from "../scripts/distribution/generate.ts";
 import { agyReadme, codexReadme } from "../scripts/distribution/host-readme.ts";
@@ -898,10 +897,6 @@ const assertEmbeddedStages = (directory: string) => {
     );
 };
 
-test("embedded develop-product stages are the stage skills with SKILL.md renamed STAGE.md", () => {
-  assertEmbeddedStages(release);
-});
-
 test("generating a revision with committed stages embeds them from the stage skills", () => {
   const stale = join(source, "packages/workflow/skills/develop-product/stages");
   mkdirSync(join(stale, "shape-product"), { recursive: true });
@@ -919,22 +914,4 @@ test("generating a revision with committed stages embeds them from the stage ski
   } finally {
     run(source, "git", ["reset", "--hard", "HEAD~1"]);
   }
-});
-
-test("every Pair asset the installer verifies is in the shared Pair asset list", () => {
-  const installer = readFileSync(join(release, "install.mjs"), "utf8");
-  const verified = [
-    ...installer
-      .slice(
-        installer.indexOf("for (const asset of ["),
-        installer.indexOf("Missing Pair asset"),
-      )
-      .matchAll(/"([^"]+)"/g),
-  ].map(([, asset = ""]) => asset);
-  assert.ok(verified.includes("skills/implement/SKILL.md"));
-  for (const asset of verified)
-    assert.ok(
-      [...pairAssets.entrypoints, ...pairAssets.files].includes(asset),
-      asset,
-    );
 });

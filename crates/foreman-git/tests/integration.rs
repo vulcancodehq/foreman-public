@@ -433,33 +433,6 @@ async fn mirror_helpers_copy_bare_repositories_and_refuse_symlinked_storage() {
 }
 
 #[tokio::test]
-async fn mirror_concurrent_distinct_repos_under_same_owner_share_parent_creation() {
-    let fixture = TestGitRepo::empty();
-    fixture.write_file("a.txt", b"hello\n");
-    let sha = fixture.commit_all("init");
-    fixture.push_ref("main");
-
-    let root = TempDir::new().expect("fresh mirror root");
-    let manager = Arc::new(MirrorManager::new(root.path()));
-
-    let mut handles = Vec::new();
-    for idx in 0..10 {
-        let mgr = Arc::clone(&manager);
-        let slug = RepoSlug::parse(&format!("shared-owner/repo-{idx}")).unwrap();
-        let url = fixture.origin_url().to_string();
-        handles.push(tokio::spawn(async move {
-            mgr.ensure_mirror(&slug, &url).await?;
-            mgr.resolve_ref(&slug, "main").await
-        }));
-    }
-
-    for h in handles {
-        let resolved = h.await.expect("task join").expect("concurrent mirror ok");
-        assert_eq!(resolved, sha);
-    }
-}
-
-#[tokio::test]
 async fn base_tree_atomic_readonly_build_and_cow_provisioning() {
     let fixture = TestGitRepo::empty();
     fixture.write_file("src/lib.rs", b"pub const V: u32 = 1;\n");

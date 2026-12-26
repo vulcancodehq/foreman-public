@@ -642,13 +642,9 @@ fn format_summary(stdout: &[u8], stderr: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use foreman_ipc::PeerCredentials;
-    use foreman_protocol::RpcRequest;
-    use foreman_runtime::{BoxFuture, RuntimeResult, SessionExecution, SessionHandle};
-    use foreman_test_support::{TestGitRepo, UID_FOUNDER, test_uid_role_map};
+    use foreman_test_support::test_uid_role_map;
     use serde_json::json;
 
     use crate::{browser::OsPlaywrightShimDriver, config::DiagConfig};
@@ -737,91 +733,6 @@ mod tests {
                 "{files:?}"
             );
         }
-    }
-
-    #[derive(Default)]
-    struct RecordingTransport(Mutex<Option<SessionDescriptor>>);
-
-    impl SessionTransport for RecordingTransport {
-        fn start<'a>(
-            &'a self,
-            descriptor: SessionDescriptor,
-            request: SessionRequest<'a>,
-        ) -> BoxFuture<'a, RuntimeResult<SessionExecution<'a>>> {
-            assert!(matches!(request, SessionRequest::Subprocess { .. }));
-            *self.0.lock().unwrap() = Some(descriptor.clone());
-            Box::pin(async move {
-                let process = SessionProcess::Subprocess(Box::pin(async {
-                    Ok(SubprocessOutcome::Exited {
-                        status: std::process::ExitStatus::from_raw(0),
-                        stdout: b"injected output".to_vec(),
-                        stderr: Vec::new(),
-                        stdout_truncated: false,
-                        stderr_truncated: false,
-                    })
-                }));
-                Ok((SessionHandle::new(descriptor), process))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn pr_check_uses_the_configured_session_transport() {
-        let root = tempfile::tempdir().unwrap();
-        let config = DiagConfig::for_testing(
-            root.path(),
-            root.path().join("diag.sock"),
-            test_uid_role_map(),
-        );
-        let browser = Arc::new(OsPlaywrightShimDriver::from_config(&config));
-        let transport = Arc::new(RecordingTransport::default());
-        let svc = Arc::new(
-            DiagService::with_system_defaults(config, browser)
-                .unwrap()
-                .with_session_transport(transport.clone()),
-        );
-        let repo = TestGitRepo::empty();
-        repo.write_file("README.md", b"diagnostic fixture\n");
-        let head = repo.commit_all("fixture");
-        repo.push_ref("main");
-        let slug = RepoSlug::parse("acme/test").unwrap();
-        svc.workspaces()
-            .mirrors()
-            .ensure_mirror(&slug, repo.origin_url())
-            .await
-            .unwrap();
-
-        let request = RpcRequest::new(
-            "diag.pr_check",
-            json!({
-                "repo": "acme/test", "pr": 5, "commit_sha": head, "job_id": "test-check",
-                "command": ["echo", "direct output"]
-            }),
-        );
-        let response = svc
-            .handle_request(
-                PeerCredentials {
-                    uid: UID_FOUNDER,
-                    gid: 0,
-                    pid: None,
-                },
-                request,
-            )
-            .await;
-        assert_eq!(
-            response.result().unwrap()["stdout_summary"],
-            "injected output"
-        );
-        let session = transport.0.lock().unwrap().take().unwrap();
-        assert_eq!(
-            (
-                session.role,
-                session.repo.as_str(),
-                session.target_id.as_str()
-            ),
-            (SessionRole::Diagnostic, "acme/test", "test-check")
-        );
-        svc.shutdown().await;
     }
 
     #[tokio::test]

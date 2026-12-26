@@ -17,17 +17,22 @@ use foreman_protocol::{
     ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV, PeerRole,
     PrAttentionReason, RpcError, WatchEvent,
 };
+use foreman_qad::foreman_github::{GitHubClient, GovernorConfig};
 use foreman_reviewerd::backend::{
     BackendError, BoxFuture as BackendBoxFuture, Question, ReviewBackend, ReviewBackendOutput,
     ReviewBackendRequest, ReviewerAnswer,
 };
 use foreman_reviewerd::broker::UnixReviewerBrokerClient;
 use foreman_reviewerd::config::{PairConfigLayer, ReviewerConfig};
-use foreman_reviewerd::peer::{OsPeerAuthenticator, UidRoleMap};
-use foreman_reviewerd::service::{ReviewerServer, ReviewerService};
+use foreman_reviewerd::peer::{OsPeerAuthenticator, SystemClock, UidRoleMap};
+use foreman_reviewerd::service::{
+    ReviewerDependencies, ReviewerServer, ReviewerServerLimits, ReviewerService,
+};
 use foreman_reviewerd::store::{
     FindingCategory, FindingDisposition, FindingSeverity, ReviewFinding, ReviewVerdict,
+    ReviewerStore,
 };
+use foreman_reviewerd::workspace::ReviewerWorkspaceManager;
 use foreman_test_support::{
     FifoRendezvous, MockUnixRpcServer as MockRpcServer, TestGitRepo, wait_for_condition,
 };
@@ -261,10 +266,32 @@ impl InProcessReviewer {
             uid_map.insert(current_euid(), PeerRole::Founder).unwrap();
             cfg.uid_map = uid_map;
             let broker = Arc::new(UnixReviewerBrokerClient::new(broker_sock));
-            let svc = Arc::new(
-                ReviewerService::with_system_defaults(cfg, broker, Arc::clone(&backend) as _)
+            let store = ReviewerStore::open(cfg.db_path()).unwrap();
+            let workspaces = Arc::new(
+                ReviewerWorkspaceManager::start(&cfg.state_dir, cfg.git_base_url.clone()).unwrap(),
+            );
+            let reviewer_github = Arc::new(
+                GitHubClient::builder()
+                    .api_base_url(cfg.api_base_url.as_str())
+                    .governor_config(GovernorConfig {
+                        mutation_spacing: Duration::ZERO,
+                        ..GovernorConfig::default()
+                    })
+                    .build()
                     .unwrap(),
             );
+            let svc = Arc::new(ReviewerService::new(
+                cfg,
+                store,
+                ReviewerDependencies {
+                    broker,
+                    github: reviewer_github,
+                    workspaces,
+                    backend: Arc::clone(&backend) as _,
+                    clock: Arc::new(SystemClock),
+                },
+                ReviewerServerLimits::default(),
+            ));
             let srv = ReviewerServer::bind(&socket_path, svc, Arc::new(OsPeerAuthenticator), 0o600)
                 .unwrap();
             (srv, github_http)

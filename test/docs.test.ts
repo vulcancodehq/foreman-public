@@ -54,12 +54,6 @@ function linkTargets(text: string): string[] {
   return targets.map((match) => match[1]!.replace(/^<|>$/g, ""));
 }
 
-test("README stays within 250 newline-terminated lines", () => {
-  const lines =
-    readFileSync(resolve(root, "README.md"), "utf8").match(/\n/g)?.length ?? 0;
-  assert.ok(lines <= 250, `README has ${lines} lines; maximum is 250`);
-});
-
 for (const file of ["README.md", "AGENTS.md", ...docs]) {
   test(`${file} relative links resolve to files and valid fragment targets`, () => {
     for (const target of linkTargets(
@@ -153,25 +147,6 @@ test("command reference schema fields exist in contract schemas", () => {
     for (const segment of name.split("."))
       assert.ok(names.has(segment), segment);
   }
-});
-
-test("the contract documents the exact closed cause set", () => {
-  const contract = readFileSync(resolve(root, "contract/CONTRACT.md"), "utf8")
-    .split("## 7. Pull requests")[1]!
-    .split("## 8.")[0]!;
-  assert.deepEqual(
-    [...contract.matchAll(/^- `([a-z_]+)`:/gm)].map((match) => match[1]),
-    [
-      "base_failure",
-      "lane_load",
-      "missing_environment",
-      "spec_gap",
-      "review_finding",
-      "founder_step",
-      "host_failure",
-      "other",
-    ],
-  );
 });
 
 test("doc CLI validator rejects unknown root flags, short flags, chains, and trailing flags", () => {

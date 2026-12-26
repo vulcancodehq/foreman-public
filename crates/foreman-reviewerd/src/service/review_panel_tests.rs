@@ -60,6 +60,8 @@ async fn busy_backend_slots_wait_and_wake_for_cancellation_or_capacity() {
     let config = ReviewerConfig::from_layers(
         PairConfigLayer {
             max_concurrent_sessions: Some(1),
+            api_base_url: Some("https://api.invalid".to_owned()),
+            git_base_url: Some("https://git.invalid".to_owned()),
             ..PairConfigLayer::default()
         },
         None,
@@ -73,6 +75,12 @@ async fn busy_backend_slots_wait_and_wake_for_cancellation_or_capacity() {
     let svc = Arc::new(
         ReviewerService::with_system_defaults(config, broker, Arc::new(GatedBackend(started)))
             .unwrap(),
+    );
+    assert_eq!(svc.github.api_base_url().host_str(), Some("api.invalid"));
+    let slug = foreman_git::RepoSlug::parse("acme/app").unwrap();
+    assert_eq!(
+        svc.workspaces.remote_url_for(&slug),
+        "https://git.invalid/acme/app.git"
     );
     let profile = svc.config().select_reviewer(None).unwrap();
     let track = ReviewTrack::new(&profile, "acme/app", 1);

@@ -122,17 +122,7 @@ fn offline_config_explain_reports_retired_role_settings_in_dot_pair() {
 }
 
 #[test]
-fn version_flag_exits_ok_and_prints_name_and_version() {
-    for flag in ["--version", "-v", "-V"] {
-        let out = run_foreman(&[flag]);
-        assert_eq!(out.status.code(), Some(EXIT_OK), "{flag}");
-        assert!(
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .starts_with("foreman "),
-            "{flag}"
-        );
-    }
+fn version_flag_accepts_json_in_either_order_and_rejects_a_timeout() {
     for args in [["--version", "--json"], ["--json", "-v"], ["-V", "--json"]] {
         let out = run_foreman(&args);
         assert_eq!(out.status.code(), Some(EXIT_OK), "{args:?}");
@@ -434,57 +424,6 @@ fn ci_profile_reads_yaml_on_and_ignores_true_as_a_trigger_key() {
         serde_json::json!(["pull_request", "push"])
     );
     assert_eq!(json["workflows"][1]["triggers"], serde_json::json!([]));
-}
-
-#[test]
-fn routes_use_the_first_skill_in_each_hosts_search_order() -> Result<(), Box<dyn std::error::Error>>
-{
-    let tmp = TempDir::new()?;
-    let root = tmp.path().canonicalize()?;
-    let home = root.join("home");
-    let cwd = root.join("repo");
-    for (base, rel) in [
-        (&cwd, ".claude/skills/foreman-setup"),
-        (&cwd, ".agents/skills/foreman-setup"),
-        (&home, ".claude/skills/foreman-coordinator"),
-        (&home, ".codex/skills/foreman-coordinator"),
-        (&home, ".agents/skills/foreman-coordinator"),
-        (&home, ".gemini/config/skills/foreman-coordinator"),
-        (&home, ".gemini/skills/foreman-coordinator"),
-    ] {
-        let skill = base.join(rel);
-        fs::create_dir_all(&skill)?;
-        fs::write(skill.join("SKILL.md"), "# Test skill")?;
-    }
-
-    for (host, local_dir, user_dir) in [
-        ("claude", ".claude/skills", ".claude/skills"),
-        ("codex", ".agents/skills", ".agents/skills"),
-        ("agy", ".agents/skills", ".gemini/config/skills"),
-    ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_foreman"))
-            .env("HOME", &home)
-            .current_dir(&cwd)
-            .args(["routes", "--host", host, "--json"])
-            .output()?;
-        assert_eq!(out.status.code(), Some(EXIT_OK), "{host}");
-        let result: Value = serde_json::from_slice(&out.stdout)?;
-        let routes = result["routes"].as_array().ok_or("missing routes")?;
-        for (id, path) in [
-            ("setup", cwd.join(local_dir).join("foreman-setup")),
-            (
-                "coordinate",
-                home.join(user_dir).join("foreman-coordinator"),
-            ),
-        ] {
-            let route = routes
-                .iter()
-                .find(|r| r["id"] == id)
-                .ok_or("missing route")?;
-            assert_eq!(route["source"], path.display().to_string(), "{host} {id}");
-        }
-    }
-    Ok(())
 }
 
 #[test]

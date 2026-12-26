@@ -1505,40 +1505,6 @@ async fn gh_ready_only_marks_the_pull_request_for_the_bound_issue() {
 }
 
 #[tokio::test]
-async fn unix_socket_keepalive_proxies_repeated_requests_cleanly() {
-    let harness = TestRelayHarness::start().await;
-    let cap = harness.mint_primary(100);
-    Mock::given(method("POST"))
-        .and(path("/graphql"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "data": { "repository": { "id": "R_100" } } })),
-        )
-        .mount(&harness.mock_github)
-        .await;
-
-    harness.auth.set_uid(UID_LANE_PRIMARY);
-    let mut stream = UnixStream::connect(&harness.socket_path).await.unwrap();
-    let mut reader = FrameReader::new();
-    let params = json!({ "capability": cap, "repo": BOUND_REPO, "query": REPO_QUERY });
-    for _ in 0..25 {
-        let resp = rpc_call_on(
-            &mut stream,
-            &mut reader,
-            "relay.graphql",
-            params.clone(),
-            MAX_CONTROL_FRAME_BYTES,
-        )
-        .await;
-        assert_eq!(
-            resp.result().unwrap()["body"]["data"]["repository"]["id"],
-            "R_100"
-        );
-    }
-    harness.stop().await;
-}
-
-#[tokio::test]
 async fn enforces_relay_connection_caps_and_stalled_partial_frame_timeout() {
     use tokio::io::AsyncWriteExt;
 

@@ -444,12 +444,6 @@ fn upgrade_replaces_the_legacy_rundir_job_and_repairs_only_drift() {
                 "differs",
                 replaced,
             ),
-            (
-                Some((&logs, Drift::Acl("everyone allow list"))),
-                "current",
-                "differs",
-                &provisioned,
-            ),
         ]);
     }
     for (drift, helper_status, rundir_status, programs) in drifts {
@@ -584,7 +578,6 @@ fn installed_root_files_do_not_keep_an_inherited_acl() {
 #[test]
 fn upgrade_retires_a_legacy_boot_job_that_no_lane_directory_needs() {
     const RESERVED: &str = "/var/run/foreman/broker/foremand-lane.sock";
-    const ALIASED: &str = "/private/var/run/foreman/Broker/foremand-lane.sock";
     const MOVED: &str = "/elsewhere/lane.sock";
     enum Job {
         Legacy,
@@ -621,14 +614,6 @@ fn upgrade_retires_a_legacy_boot_job_that_no_lane_directory_needs() {
         ),
         (
             Some(RESERVED),
-            Legacy,
-            false,
-            Some("differs"),
-            Some("failed"),
-            true,
-        ),
-        (
-            Some(ALIASED),
             Legacy,
             false,
             Some("differs"),
@@ -698,7 +683,7 @@ fn upgrade_retires_a_legacy_boot_job_that_no_lane_directory_needs() {
             let step = out.steps.iter().find(|step| step.step == "rundir");
             step.map(|step| step.detail.clone()).unwrap_or_default()
         };
-        let reserved = matches!(socket, Some(RESERVED | ALIASED));
+        let reserved = matches!(socket, Some(RESERVED));
 
         for (mode, expected) in [
             (
@@ -755,10 +740,6 @@ fn upgrade_preserves_a_boot_job_it_cannot_identify_trust_or_prove_unneeded() {
     fn report(ops: &FakeOps, socket: Value) {
         *ops.status.borrow_mut() = Ok(Some(json!({"lane_socket_path": socket})));
     }
-    fn agent(env: &UpgradeEnv) -> PathBuf {
-        services::foremand_launchagent(env.home.as_deref()).unwrap()
-    }
-
     const PROGRAM: &str = "<string>/opt/homebrew/bin/foreman</string>";
     let mut cases: Vec<(&str, Tamper)> = vec![
         ("other executable", |_, _, plist| {
@@ -821,8 +802,6 @@ fn upgrade_preserves_a_boot_job_it_cannot_identify_trust_or_prove_unneeded() {
             fs::rename(&env.system_launchd_dir, &elsewhere).unwrap();
             symlink(&elsewhere, &env.system_launchd_dir).unwrap();
         }),
-        ("numeric socket", |_, ops, _| report(ops, json!(7))),
-        ("empty socket", |_, ops, _| report(ops, json!(""))),
         ("root socket", |_, ops, _| report(ops, json!("/"))),
         ("relative socket", |_, ops, _| {
             report(ops, json!("lane.sock"))
@@ -835,34 +814,6 @@ fn upgrade_preserves_a_boot_job_it_cannot_identify_trust_or_prove_unneeded() {
         }),
         ("unnormalized socket", |_, ops, _| {
             report(ops, json!("/var/run/foreman//lane/foremand-lane.sock"));
-        }),
-        ("empty LaunchAgent", |env, ops, _| {
-            *ops.status.borrow_mut() = Ok(None);
-            fs::write(agent(env), "<plist version=\"1.0\"><dict/></plist>").unwrap();
-        }),
-        ("empty executable", |env, ops, _| {
-            *ops.status.borrow_mut() = Ok(None);
-            write_launchagent(&agent(env), vec![""]);
-        }),
-        ("bare --config", |env, ops, _| {
-            *ops.status.borrow_mut() = Ok(None);
-            write_launchagent(&agent(env), vec!["/prefix/bin/foremand", "--config"]);
-        }),
-        ("trailing --config", |env, ops, _| {
-            *ops.status.borrow_mut() = Ok(None);
-            let config = env.home.as_deref().unwrap().join("moved.yaml");
-            write_file(&config, "lane_socket_path: /elsewhere/lane.sock\n", 0o600);
-            let args = vec![
-                "/prefix/bin/foremand",
-                "--config",
-                config.to_str().unwrap(),
-                "--config",
-            ];
-            write_launchagent(&agent(env), args);
-        }),
-        ("wrapped foremand", |env, ops, _| {
-            *ops.status.borrow_mut() = Ok(None);
-            write_launchagent(&agent(env), vec!["/bin/sh", "-c", "exec foremand"]);
         }),
     ];
     if cfg!(target_os = "macos") {

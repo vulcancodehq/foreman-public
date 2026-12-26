@@ -1,6 +1,7 @@
 use foreman_ipc::transcript::{CapturedOutput, CapturedStream, OutputEnd};
 use foreman_protocol::observability::{ERR_PAGE_TOO_SMALL, MIN_OBSERVABILITY_RESPONSE_BYTES};
 use foreman_protocol::{ERR_FORBIDDEN, ERR_NOT_FOUND};
+use foreman_test_support::HANG_GUARD;
 
 use super::*;
 
@@ -372,9 +373,24 @@ async fn a_job_that_was_cut_off_never_claims_a_complete_transcript() {
         if state == "cancelled" {
             let reason = format!("stop {STUB_OPENAI_KEY}");
             let cancel = json!({"job_id": job, "reason": reason});
-            h.call("reviewer.cancel", cancel).await;
+            let reply = h.call("reviewer.cancel", cancel);
+            if output.is_some() {
+                let mut stop = h.calls.lock().unwrap().last().unwrap().cancel.clone();
+                tokio::time::timeout(HANG_GUARD, async {
+                    tokio::join!(reply, async {
+                        stop.wait_for(Option::is_some).await.unwrap();
+                        release.send(()).unwrap();
+                    })
+                })
+                .await
+                .expect("cancellation should wake the gated backend");
+            } else {
+                assert_eq!(reply.await["state"], "cancelling");
+                release.send(()).unwrap();
+            }
+        } else {
+            release.send(()).unwrap();
         }
-        release.send(()).unwrap();
         h.call("reviewer.wait", json!({"job_id": job})).await;
 
         let summary = h.summary(&job).await;

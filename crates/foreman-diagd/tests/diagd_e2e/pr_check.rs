@@ -4,6 +4,7 @@ use foreman_runtime::{
     DirectPipeTransport, RuntimeResult, SessionDescriptor, SessionExecution, SessionHandle,
     SessionProcess, SessionRequest, SessionTransport,
 };
+use foreman_test_support::{HANG_GUARD, wait_for_condition};
 
 #[tokio::test]
 async fn founder_imports_a_commit_from_a_separate_bare_mirror_before_running_checks() {
@@ -584,13 +585,14 @@ setInterval(() => {}, 60000);"#;
     .await;
     assert_eq!((can.cancelled, can.state), (true, DiagJobState::Running));
     assert_eq!(err_code(job.await.unwrap()).as_deref(), Some(ERR_CANCELLED));
-    assert!(
+    wait_for_condition(HANG_GUARD, || {
         matches!(
             process_live_start_time_ns(gpid as u32),
             Err(RuntimeError::ProcessNotFound { .. })
-        ),
-        "grandchild survived PGID cancel"
-    );
+        )
+        .then_some(())
+    })
+    .expect("grandchild survived PGID cancel");
 
     let pid_file = env.tmp.path().join("orphan.pid");
     let pf_s = serde_json::to_string(&pid_file).unwrap();
@@ -604,19 +606,33 @@ setInterval(() => {}, 60000);"#;
         .trim()
         .parse()
         .unwrap();
-    assert!(
+    wait_for_condition(HANG_GUARD, || {
         matches!(
             process_live_start_time_ns(orphan_pid as u32),
             Err(RuntimeError::ProcessNotFound { .. })
-        ),
-        "orphaned grandchild survived normal leader exit"
-    );
+        )
+        .then_some(())
+    })
+    .expect("orphaned grandchild survived normal leader exit");
 
-    // The RPC accepts whole seconds and rejects zero.
+    let gate_path = env.tmp.path().join("timeout.sock");
+    let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
+    let gate_s = serde_json::to_string(&gate_path).unwrap();
     let to_req = j(&format!(
-        r#"{{"job_id":"t-1","repo":"vulcancodehq/cancel-app","commit_sha":"{sha}","command":["node","-e","setInterval(() => {{}}, 60000)"],"timeout_secs":1}}"#
+        r#"{{"job_id":"t-1","repo":"vulcancodehq/cancel-app","commit_sha":"{sha}","command":["node","-e","require('node:net').connect(process.argv[1]); setInterval(() => {{}}, 60000)",{gate_s}],"timeout_secs":45}}"#
     ));
-    let timed: PrCheckResponse = rpc_ok(&env.sock, "diag.pr_check", to_req).await;
+    let sock_t = env.sock.clone();
+    let mut job = tokio::spawn(async move { rpc(&sock_t, "diag.pr_check", to_req).await });
+    let _running = tokio::select! {
+        res = &mut job => panic!("diag.pr_check exited before the command connected: {res:?}"),
+        connection = gate.accept() => connection.unwrap(),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(46)).await;
+    tokio::time::resume();
+    let response = job.await.unwrap();
+    let timed: PrCheckResponse =
+        serde_json::from_value(response.result().unwrap().clone()).unwrap();
     assert_eq!((timed.timed_out, timed.exit_code), (true, -1));
     env.stop().await;
 }

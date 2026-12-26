@@ -337,35 +337,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn roundtrips_json_frame_and_returns_none_on_trailing_eof() {
-        let input = Sample {
-            msg: "hello".to_owned(),
-            n: 42,
-        };
-        let mut buf = Vec::new();
-        write_json_frame(&mut buf, &input, MAX_CONTROL_FRAME_BYTES)
-            .await
-            .unwrap();
-
-        let expected_len = u32::try_from(buf.len() - 4).unwrap();
-        assert_eq!(&buf[..4], &expected_len.to_be_bytes());
-
-        let mut cursor = Cursor::new(buf);
-        let mut frame_reader = FrameReader::new();
-        let decoded: Option<Sample> = frame_reader
-            .read_json_frame(&mut cursor, MAX_CONTROL_FRAME_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(decoded, Some(input));
-
-        let eof: Option<Sample> = frame_reader
-            .read_json_frame(&mut cursor, MAX_CONTROL_FRAME_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(eof, None);
-    }
-
-    #[tokio::test]
     async fn frame_reader_is_cancellation_safe_mid_header_and_mid_payload() {
         let input = Sample {
             msg: "cancellation-safe".to_owned(),

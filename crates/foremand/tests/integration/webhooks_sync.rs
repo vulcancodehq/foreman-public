@@ -6638,7 +6638,7 @@ async fn sleep_wake_detector_and_per_repo_catchup_silence_isolation() {
 
 struct CatchupRig {
     tmp: TempDir,
-    remote: TestGitRemote,
+    remote: Arc<TestGitRemote>,
     clock: Arc<AtomicClock>,
     time: Arc<FakeTimeSource>,
     probe: Arc<StaticPressureProbe>,
@@ -6648,8 +6648,12 @@ struct CatchupRig {
 }
 
 impl CatchupRig {
-    /// Registers `acme/app` and completes its first sync.
     async fn start() -> Self {
+        Self::start_on(&Arc::new(TestGitRemote::create())).await
+    }
+
+    /// Registers `acme/app` and completes its first sync.
+    async fn start_on(remote: &Arc<TestGitRemote>) -> Self {
         let tmp = TempDir::new().unwrap();
         let clock = Arc::new(AtomicClock::new(BOOT_NOW));
         let time = Arc::new(FakeTimeSource::new(1_000, BOOT_NOW));
@@ -6658,7 +6662,7 @@ impl CatchupRig {
         let daemon = Self::boot(&tmp, &clock, &time, &probe, &delta).await;
         let rig = Self {
             tmp,
-            remote: TestGitRemote::create(),
+            remote: Arc::clone(remote),
             clock,
             time,
             probe,
@@ -6803,6 +6807,7 @@ async fn failed_deliveries_and_syncs_are_recovered_on_a_backoff_while_webhooks_a
     let refuse_claim = "CREATE TRIGGER refuse BEFORE INSERT ON webhook_deliveries
          BEGIN SELECT RAISE(ABORT, 'injected'); END";
     let allow = "DROP TRIGGER refuse";
+    let remote = Arc::new(TestGitRemote::create());
     for (event, fault, status, attempts) in [
         ("pull_request", Read("files"), 200, LONG),
         ("check_suite", Read("checks"), 200, LONG),
@@ -6821,7 +6826,7 @@ async fn failed_deliveries_and_syncs_are_recovered_on_a_backoff_while_webhooks_a
         ("sync", Read("merge states"), 200, LONG),
         ("sync", Read("checks"), 200, LONG),
     ] {
-        let rig = CatchupRig::start().await;
+        let rig = CatchupRig::start_on(&remote).await;
         let (head, base) = (&rig.remote.clean_head, &rig.remote.base_sha);
         seed_open_pull(&rig.daemon, 20, head, base, Some("clean.txt")).await;
         let known_checks = r#"[{"name":"status","state":"SUCCESS"}]"#;
@@ -6907,8 +6912,9 @@ async fn a_slow_sync_holds_up_no_other_repository_and_settles_no_later_failure()
 
 #[tokio::test]
 async fn recovery_and_restart_finish_cut_short_work_when_github_shows_no_change() {
+    let remote = Arc::new(TestGitRemote::create());
     for restart in [false, true] {
-        let mut rig = CatchupRig::start().await;
+        let mut rig = CatchupRig::start_on(&remote).await;
         let (base, conflicting) = (&rig.remote.base_sha, &rig.remote.conflict_head);
         seed_open_pull(&rig.daemon, 21, conflicting, base, Some("shared.txt")).await;
         let (lane, _) = seed_parked_lane(&rig.daemon, "acme/app", 20, 20).await;
@@ -6981,8 +6987,9 @@ async fn recovery_and_restart_finish_cut_short_work_when_github_shows_no_change(
 
 #[tokio::test]
 async fn a_sync_that_cannot_settle_a_lane_is_repeated_on_the_backoff() {
+    let remote = Arc::new(TestGitRemote::create());
     for (refused, merges) in [("UPDATE ON lanes", true), ("INSERT ON notices", false)] {
-        let rig = CatchupRig::start().await;
+        let rig = CatchupRig::start_on(&remote).await;
         let (base, conflicting) = (&rig.remote.base_sha, &rig.remote.conflict_head);
         seed_open_pull(&rig.daemon, 20, conflicting, base, Some("shared.txt")).await;
         let (lane, _) = seed_parked_lane(&rig.daemon, "acme/app", 20, 20).await;
@@ -7053,11 +7060,12 @@ async fn a_recovery_checks_a_new_pull_against_a_push_that_landed_during_it() {
 
 #[tokio::test]
 async fn a_conflict_check_owes_a_recovery_only_if_the_default_branch_moved_under_it() {
+    let remote = Arc::new(TestGitRemote::create());
     for (branch_moved, recovered, mergeable) in [
         (true, &["acme/app"][..], MergeableLocal::Conflicting),
         (false, &[], MergeableLocal::Unknown),
     ] {
-        let rig = CatchupRig::start().await;
+        let rig = CatchupRig::start_on(&remote).await;
         let (clean, conflicting) = (&rig.remote.clean_head, &rig.remote.conflict_head);
         let base = &rig.remote.base_sha;
         seed_open_pull(&rig.daemon, 20, conflicting, base, None).await;
@@ -7090,8 +7098,9 @@ async fn a_conflict_check_owes_a_recovery_only_if_the_default_branch_moved_under
 
 #[tokio::test]
 async fn a_commit_missing_from_the_mirror_owes_a_recovery_but_a_missing_mirror_does_not() {
+    let remote = Arc::new(TestGitRemote::create());
     for (remote_url, recovered) in [(true, &["acme/app"][..]), (false, &[])] {
-        let rig = CatchupRig::start().await;
+        let rig = CatchupRig::start_on(&remote).await;
         if !remote_url {
             rig.execute("UPDATE repos SET checkout_path = NULL").await;
         }

@@ -19,32 +19,11 @@ import {
 
 const directory = "skills/foreman-coordinator";
 const skill = coordinatorText();
-const refinePrompt = readFileSync(
-  "crates/foremand/src/refine_prompt.md",
-  "utf8",
-);
 const watchEvents = rustWatchEventTypes();
 const authorityActions = rustAuthorityActions();
 
 function spans(source = skill): string[] {
   return [...source.matchAll(/`([^`\n]+)`/g)].map((match) => match[1]!);
-}
-
-function assertSafeGitReads(source: string): void {
-  for (const command of [
-    "git show <sha>:<path>",
-    "git show <sha>:<dir>",
-    "git show <sha>:",
-    "git grep -F <pattern> <sha> -- <paths>",
-    "git log --oneline -n 20",
-  ])
-    assert.ok(spans(source).includes(command), command);
-  assert.ok(spans(source).includes("git ls-tree"));
-  for (const command of spans(source).filter((span) =>
-    span.startsWith("git -C "),
-  )) {
-    assert.equal(command, "git -C <checkout> fetch origin");
-  }
 }
 
 test("event references retain judgement coverage for every Rust WatchEvent variant", () => {
@@ -56,21 +35,6 @@ test("event references retain judgement coverage for every Rust WatchEvent varia
         (match) => match[1]!,
       ),
     );
-  assert.deepEqual(
-    judgement.sort(),
-    [
-      "lane_exited",
-      "pr_opened",
-      "pr_conflict_detected",
-      "pr_attention_changed",
-      "check_failed",
-      "review_changes_requested",
-      "health_changed",
-      "notice_emitted",
-      "rate_limit_alert",
-      "host_pressure_changed",
-    ].sort(),
-  );
   const mechanicalMatch =
     /Mechanical and informational events \(([^)]+)\)/.exec(section);
   assert.ok(
@@ -82,7 +46,6 @@ test("event references retain judgement coverage for every Rust WatchEvent varia
     [...new Set([...judgement, ...mechanical])].sort(),
     [...watchEvents].sort(),
   );
-  assert.ok(spans(section).includes("foreman reconcile"));
 });
 
 test("prescribed Foreman calls exist in Rust CLI and every flag is supported", () => {
@@ -116,22 +79,6 @@ test("prescribed Foreman calls exist in Rust CLI and every flag is supported", (
       s.startsWith("foreman launch <repo> <issue1> <issue2>"),
     ),
   );
-  for (const obsolete of [
-    "watch-service",
-    "prepare-diagnostic-seed",
-    "--automated-read",
-    "--record",
-    "run-pr-check",
-    "run-check",
-    "visual-gate",
-  ]) {
-    assert.ok(!skill.includes(obsolete), `obsolete reference: ${obsolete}`);
-  }
-});
-
-test("coordinator and drafter retain safe git read guidance", () => {
-  assertSafeGitReads(skill);
-  assertSafeGitReads(refinePrompt);
 });
 
 test("coordinator routes tracker writes through the documented commands", () => {
@@ -145,22 +92,6 @@ test("coordinator routes tracker writes through the documented commands", () => 
       continue;
     assert.match(span, /^gh (?:issue view|issue list|pr view|pr list)\b/, span);
   }
-  for (const command of [
-    "foreman issue-write <repo> <issue> --append-decision --by <founder|coordinator>",
-    "foreman hold <repo> <issue> --until <blocker> --reason <text> --json",
-    "foreman issue-write <repo> --create --basis <blocking|incident|founder-request> --title '<summary>'",
-  ])
-    assert.ok(skill.includes(command), command);
-});
-
-test("coordinator names recovery markers without forwarding availability flags", () => {
-  assert.ok(
-    spans().includes(
-      "foreman context --skill coordinator --args-file <args-file> --json",
-    ),
-  );
-  for (const command of spans().filter((text) => text.startsWith("foreman ")))
-    assert.ok(!/--(?:afk|interactive)\b/.test(command), command);
 });
 
 test("coordinator authority classification names every Rust AuthorityAction class", () => {

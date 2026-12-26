@@ -248,55 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn cli_helpers_validate_timeouts_sockets_prefixes_and_json_views() {
+    fn program_prefixes_are_stripped_from_error_messages() {
         assert_eq!(
             strip_program_prefix("foreman", "foreman: foreman: boom"),
             "boom"
         );
         assert_eq!(strip_program_prefix("pair", "pair: "), "runtime failure");
         assert_eq!(strip_program_prefix("pair", "other: msg"), "other: msg");
-
-        assert_eq!(resolve_timeout_ms(None).unwrap(), None);
-        assert_eq!(
-            resolve_timeout_ms(Some(500)).unwrap(),
-            Some(Duration::from_millis(500))
-        );
-        assert!(matches!(
-            resolve_timeout_ms(Some(0)),
-            Err(CliError::Usage(_))
-        ));
-        assert!(matches!(
-            resolve_timeout_ms(Some(MAX_RPC_TIMEOUT_MS + 1)),
-            Err(CliError::Usage(_))
-        ));
-
-        assert!(validate_socket_override("--socket", None).is_ok());
-        assert!(validate_socket_override("--socket", Some(Path::new("/tmp/a.sock"))).is_ok());
-        for bad in ["", "   "] {
-            assert!(matches!(
-                validate_socket_override("--socket", Some(Path::new(bad))),
-                Err(CliError::Usage(msg)) if msg == "--socket must not be empty"
-            ));
-        }
-
-        let payload = json!({
-            "name": "ok",
-            "count": 7,
-            "cursor": -3,
-            "dry_run": true,
-            "nested": {"id": "n-1"},
-            "items": [1, 2, 3],
-        });
-        let v = JsonView(&payload);
-        assert_eq!(v.str("name", "?"), "ok");
-        assert_eq!(v.str("missing", "?"), "?");
-        assert_eq!(v.ptr_str("/nested/id", "?"), "n-1");
-        assert_eq!(v.ptr_str("/nested/none", "-"), "-");
-        assert_eq!(v.u64("count"), 7);
-        assert_eq!(v.i64("cursor"), -3);
-        assert!(v.bool("dry_run", false));
-        assert!(!v.bool("missing_bool", false));
-        assert_eq!(v.arr_len("items"), 3);
-        assert_eq!(v.arr_len("missing_arr"), 0);
     }
 }

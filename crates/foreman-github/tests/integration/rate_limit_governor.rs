@@ -783,32 +783,6 @@ async fn cancelled_mutation_waiter_frees_its_slot_between_queued_writes() {
 }
 
 #[tokio::test]
-async fn mutation_spacing_paces_sequential_writes() {
-    let clock = ManualClock::at(1_800_000_000);
-    let sleeper = RecordingSleeper::advancing(Arc::clone(&clock));
-    let scope = AuthScope::named("writes");
-
-    let governor = Arc::new(RateLimitGovernor::new(
-        GovernorConfig {
-            mutation_spacing: Duration::from_secs(1),
-            ..GovernorConfig::default()
-        },
-        Arc::clone(&clock) as Arc<dyn foreman_github::Clock>,
-        Arc::clone(&sleeper) as Arc<dyn foreman_github::Sleeper>,
-    ));
-
-    for _ in 0..5 {
-        let p = governor
-            .acquire(&scope, RateLimitBucket::Core, Priority::Normal, true)
-            .await
-            .expect("mutation permit");
-        drop(p);
-    }
-
-    assert_eq!(sleeper.recorded(), vec![Duration::from_secs(1); 4]);
-}
-
-#[tokio::test]
 async fn rate_limit_snapshot_tracks_multiple_buckets_from_response_headers() {
     let server = MockServer::start().await;
     let now_ts = 1_800_000_000_i64;

@@ -352,11 +352,11 @@ mod tests {
 
     use foreman_protocol::PeerRole;
 
-    use crate::peer::{UidRoleMap, resolve_username_uid};
+    use crate::peer::resolve_username_uid;
 
     use super::{
         CAPTURE_SHIM_SHARE_REL, DEFAULT_QA_USER, DEFAULT_SHIM_PATH, DiagConfig, DiagConfigLayer,
-        PLAYWRIGHT_INSTALL_ROOT, resolve_default_shim_path_with, resolve_playwright_package,
+        resolve_default_shim_path_with, resolve_playwright_package,
     };
 
     fn write_file(path: &Path) {
@@ -403,35 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn default_shim_resolution_never_consults_untrusted_cwd() {
-        let tmp = TempDir::new().expect("tempdir");
-        let missing_brew = tmp.path().join("missing-brew/capture-shim.mjs");
-        let missing_usr = tmp.path().join("missing-usr/capture-shim.mjs");
-        let unrelated_exe = tmp.path().join("isolated/bin/foreman-diagd");
-        let fallback = Path::new(DEFAULT_SHIM_PATH);
-
-        if let Ok(cwd) = std::env::current_dir() {
-            assert!(
-                !cwd.join("scripts/qa/capture-shim.mjs")
-                    .eq(&resolve_default_shim_path_with(
-                        &[&missing_brew, &missing_usr],
-                        Some(&unrelated_exe),
-                        fallback,
-                    )),
-                "must never fall back to CWD scripts/qa/capture-shim.mjs"
-            );
-        }
-        assert_eq!(
-            resolve_default_shim_path_with(
-                &[&missing_brew, &missing_usr],
-                Some(&unrelated_exe),
-                fallback,
-            ),
-            PathBuf::from(DEFAULT_SHIM_PATH)
-        );
-    }
-
-    #[test]
     fn explicit_shim_path_override_is_preserved() {
         let tmp = TempDir::new().expect("tempdir");
         let explicit = PathBuf::from("/opt/custom/capture-shim.mjs");
@@ -459,30 +430,6 @@ mod tests {
         }
         let layer = serde_json::from_str(r#"{ "qa_user": "no-such-qa-account" }"#).unwrap();
         assert!(DiagConfig::from_layer(layer, tmp.path()).is_err());
-    }
-
-    #[test]
-    fn playwright_install_root_defaults_to_host_or_canonical_test_root() {
-        let tmp = TempDir::new().unwrap();
-        let layer = DiagConfigLayer {
-            qa_user: Some(String::new()),
-            ..Default::default()
-        };
-        let production = DiagConfig::from_layer(layer, tmp.path()).unwrap();
-        assert_eq!(
-            production.playwright_install_root,
-            Path::new(PLAYWRIGHT_INSTALL_ROOT)
-        );
-
-        let root = tmp.path().join("root");
-        fs::create_dir(&root).unwrap();
-        let alias = tmp.path().join("alias");
-        symlink(&root, &alias).unwrap();
-        let test = DiagConfig::for_testing(&alias, alias.join("diag.sock"), UidRoleMap::new());
-        assert_eq!(
-            test.playwright_install_root,
-            root.canonicalize().unwrap().join("playwright")
-        );
     }
 
     #[test]

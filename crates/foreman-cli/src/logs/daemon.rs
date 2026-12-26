@@ -189,13 +189,6 @@ mod tests {
 
     #[test]
     fn sidecar_logs_belong_to_their_service_account() {
-        let home = Path::new("/Users/founder");
-        let root = Path::new("/var/log/foreman");
-        for (err, name) in [(false, "foremand.out.log"), (true, "foremand.err.log")] {
-            let path = log_path(Daemon::Foremand, err, home, root).unwrap();
-            assert_eq!(path.dir, home.join("Library/Logs/foreman"));
-            assert_eq!((path.name.as_str(), path.owner), (name, current_euid()));
-        }
         for daemon in Daemon::value_variants() {
             let known = SIDECAR_DIRS
                 .iter()

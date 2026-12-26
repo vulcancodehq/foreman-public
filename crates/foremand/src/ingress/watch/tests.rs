@@ -661,6 +661,7 @@ async fn malformed_repo_watch_state_reseeds_without_historical_events() {
     let repo = "org/repo";
     let now = 1_700_000_000;
     for malformed in [
+        "{",
         r#"{"wrong":"shape"}"#,
         r#"{"pulls":{"wrong":"shape"},"gates":{}}"#,
     ] {

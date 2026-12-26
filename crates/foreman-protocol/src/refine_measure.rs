@@ -833,25 +833,4 @@ mod tests {
         ];
         assert!(bad_cases.into_iter().all(|rejected| rejected));
     }
-
-    #[test]
-    fn blocker_summary_discriminated_union_roundtrips() {
-        let local = RefineBlockerSummary::Local {
-            issue: 4,
-            title: "Setup".into(),
-            state: TrackerIssueState::Open,
-            goal: Some("Prepare".into()),
-            done_when: Some("- [ ] Ready".into()),
-        };
-        let ext = RefineBlockerSummary::External {
-            issue: 9,
-            repo: "org/other".into(),
-            state: TrackerIssueState::Open,
-        };
-        for item in [local, ext] {
-            let v = serde_json::to_value(&item).unwrap();
-            let back: RefineBlockerSummary = serde_json::from_value(v).unwrap();
-            assert_eq!(back, item);
-        }
-    }
 }

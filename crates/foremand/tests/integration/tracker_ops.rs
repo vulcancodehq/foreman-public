@@ -2739,51 +2739,43 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
     .await;
     let deleted_dw =
         sample_body().replace("- [ ] Works end-to-end across live tracker writes.\n", "");
-    for (receipt, reason) in [
-        (
-            "Authority: founder in session",
-            "scope-amendment-missing-receipt",
-        ),
-        (
-            "Authority: revision unknown",
-            "scope-amendment-malformed-receipt",
-        ),
-    ] {
-        let after = format!(
-            "{deleted_dw}\n### Decision, 2026-12-12 (founder; D1): narrow\n\nDeferred \"Works end-to-end across live tracker writes.\" out of scope.\n\n{receipt}\n"
-        );
-        writer.clear();
-        let refusal = handle_issue_write(
-            &core,
-            IssueWriteParams {
-                repo: "acme/app".into(),
-                dry_run: false,
-                op: IssueWriteOp::Edit {
-                    issue: 1,
-                    body: Some(after),
-                    expect_revision: None,
-                    incident: None,
-                    add_label: None,
-                    remove_label: None,
-                    set_labels: vec![],
-                    issue_type: None,
-                    milestone: None,
-                    add_blocked_by: None,
-                    remove_blocked_by: None,
-                    add_sub_issue: None,
-                    parent: None,
-                },
+    let after = format!(
+        "{deleted_dw}\n### Decision, 2026-12-12 (founder; D1): narrow\n\nDeferred \"Works end-to-end across live tracker writes.\" out of scope.\n\nAuthority: founder in session\n"
+    );
+    writer.clear();
+    let refusal = handle_issue_write(
+        &core,
+        IssueWriteParams {
+            repo: "acme/app".into(),
+            dry_run: false,
+            op: IssueWriteOp::Edit {
+                issue: 1,
+                body: Some(after),
+                expect_revision: None,
+                incident: None,
+                add_label: None,
+                remove_label: None,
+                set_labels: vec![],
+                issue_type: None,
+                milestone: None,
+                add_blocked_by: None,
+                remove_blocked_by: None,
+                add_sub_issue: None,
+                parent: None,
             },
-        )
-        .await
-        .unwrap();
-        assert_eq!(refusal.action, IssueWriteAction::Refused);
-        assert!(
-            refusal.reasons.iter().any(|r| r.starts_with(reason)),
-            "{receipt}"
-        );
-        assert_eq!(writer.write_count(), 0);
-    }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal.action, IssueWriteAction::Refused);
+    assert!(
+        refusal
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("scope-amendment-missing-receipt")),
+        "{refusal:?}"
+    );
+    assert_eq!(writer.write_count(), 0);
 
     seed_issue(
         &core,

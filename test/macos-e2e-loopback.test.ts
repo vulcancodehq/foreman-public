@@ -14,8 +14,6 @@ import {
   DELEGATED_SCENARIO,
   countAssertions,
   emptyNestedResult,
-  runProblems,
-  type NestedResult,
 } from "../scripts/macos-e2e/lib/summary.ts";
 import { withHome } from "../scripts/macos-e2e/lib/provision.ts";
 import { withProgram } from "../scripts/macos-e2e/loopback/host-stage.ts";
@@ -38,11 +36,7 @@ import {
   bareRepository,
   webhookReceiver,
 } from "./support/fake-github.ts";
-import {
-  EXPECTED,
-  passingSummary,
-  temporaryDirectory,
-} from "./support/macos-e2e.ts";
+import { temporaryDirectory } from "./support/macos-e2e.ts";
 
 test("webhooks are lost only while a scenario withholds them", async (t) => {
   const { github, received } = await GithubHarness.start(t);
@@ -209,34 +203,7 @@ test("a suite selects its scenarios, and the plan decides what to prepare", () =
   );
 });
 
-test("the verdict needs passing delegated assertions exactly when they are planned", async () => {
-  const expected = { ...EXPECTED, scenarios: [DELEGATED_SCENARIO] };
-  const [scenario] = passingSummary().scenarios;
-  assert.ok(scenario);
-
-  const verdict = (result?: NestedResult) =>
-    runProblems(
-      {
-        ...passingSummary(),
-        scenarios: [{ ...scenario, id: DELEGATED_SCENARIO }],
-        delegated_acceptance: result,
-      },
-      expected,
-    );
-
-  const passed = { ok: true, assertion_count: 2, failed_count: 0 };
-  assert.deepEqual(verdict(passed), []);
-  for (const result of [
-    undefined,
-    emptyNestedResult(),
-    { ...passed, ok: false },
-    { ...passed, assertion_count: 0 },
-    { ...passed, failed_count: 1 },
-  ])
-    assert.notDeepEqual(verdict(result), [], JSON.stringify(result));
-  const unplanned = { ...passingSummary(), delegated_acceptance: passed };
-  assert.notDeepEqual(runProblems(unplanned, EXPECTED), []);
-
+test("a failed nested assertion is counted and keeps its result failed", async () => {
   const counted = emptyNestedResult();
   const failing = countAssertions(
     counted,

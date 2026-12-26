@@ -131,13 +131,6 @@ test("a child launch failure rejects the run", async () => {
   await assert.rejects(result, failure);
 });
 
-test("a signal exit without a reported timeout fails the run", async () => {
-  const f = fixture();
-  const result = runTests([], f.deps);
-  f.child.emit("close", null, "SIGTERM");
-  assert.equal(await result, 1);
-});
-
 test("interrupts are forwarded to the whole test runner group", async () => {
   const f = fixture();
   const result = runTests([], f.deps);

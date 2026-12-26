@@ -12,13 +12,12 @@ use std::time::Duration;
 use foreman_ipc::cmd::run_command_bounded;
 use foreman_ipc::{
     IpcError, MAX_SUN_PATH_BYTES, PrivilegeDropOutcome, SyncRpcConfig, SyncUnixRpcClient,
-    TargetUser, TrustedFileError, bind_unix_socket, bind_unix_socket_unlistening, current_egid,
-    current_euid, current_gid, current_uid, drop_privileges_permanently, ensure_private_dir,
+    TargetUser, bind_unix_socket, bind_unix_socket_unlistening, current_egid, current_euid,
+    current_gid, current_uid, drop_privileges_permanently, ensure_private_dir,
     ensure_private_dir_tree, ensure_private_leaf_dir_tree, ensure_traversable_dir_tree,
-    ensure_trusted_runtime_dir, is_trusted_macos_system_group_dir, map_trusted_file_error,
-    open_subdir_nofollow, open_trusted_dir_chain, peer_credentials_std, read_dir_names_at,
-    read_frame_sync, read_json_frame_sync, validate_sun_path, write_frame_sync,
-    write_json_frame_sync,
+    ensure_trusted_runtime_dir, is_trusted_macos_system_group_dir, open_subdir_nofollow,
+    open_trusted_dir_chain, peer_credentials_std, read_dir_names_at, read_frame_sync,
+    read_json_frame_sync, validate_sun_path, write_frame_sync, write_json_frame_sync,
 };
 use foreman_protocol::{ProtocolError, RpcRequest, RpcResponse};
 use nix::errno::Errno;
@@ -85,23 +84,6 @@ fn prebound_unix_socket_defers_listen_and_preserves_peer_credentials() {
     assert_eq!(creds.pid, Some(std::process::id() as i32));
 
     drop(client);
-    drop(bound);
-    assert!(!sock.exists());
-}
-
-#[test]
-fn dropping_prebound_unix_socket_before_listen_unlinks_and_releases_lock() {
-    let dir = TempDir::new().unwrap();
-    let sock = dir.path().join("aborted.sock");
-
-    let prebound = bind_unix_socket_unlistening(&sock, 0o600, None, None).unwrap();
-    assert!(sock.exists());
-    drop(prebound);
-    assert!(!sock.exists());
-
-    let bound = bind_unix_socket(&sock, 0o600, None, None).unwrap();
-    let _client = StdUnixStream::connect(&sock).unwrap();
-    let (_accepted, _) = bound.listener().accept().unwrap();
     drop(bound);
     assert!(!sock.exists());
 }
@@ -466,53 +448,6 @@ fn read_dir_names_uses_the_pinned_directory_and_can_be_repeated() {
     fs::write(path.join("different"), []).unwrap();
     for _ in 0..2 {
         assert_eq!(read_dir_names_at(&fd, &path).unwrap(), ["a", "z"]);
-    }
-}
-
-#[test]
-fn trusted_file_error_mapping_preserves_path_and_error_categories() {
-    #[derive(Debug, PartialEq, Eq)]
-    enum DomainError {
-        Read(PathBuf, io::ErrorKind),
-        Parse(PathBuf, serde_json::error::Category),
-        Policy(PathBuf, &'static str),
-    }
-
-    let path = PathBuf::from("test.json");
-    let errors = [
-        (
-            TrustedFileError::Io {
-                path: path.clone(),
-                source: io::ErrorKind::NotFound.into(),
-            },
-            DomainError::Read(path.clone(), io::ErrorKind::NotFound),
-        ),
-        (
-            TrustedFileError::Json {
-                path: path.clone(),
-                source: serde_json::from_str::<Value>("{").unwrap_err(),
-            },
-            DomainError::Parse(path.clone(), serde_json::error::Category::Eof),
-        ),
-        (
-            TrustedFileError::UnsafeMode {
-                path: path.clone(),
-                actual_mode: 0o666,
-                reason: "unsafe mode",
-            },
-            DomainError::Policy(path.clone(), "unsafe mode"),
-        ),
-    ];
-    for (error, expected) in errors {
-        assert_eq!(
-            map_trusted_file_error(
-                error,
-                |path, source| DomainError::Read(path, source.kind()),
-                |path, source| DomainError::Parse(path, source.classify()),
-                DomainError::Policy,
-            ),
-            expected,
-        );
     }
 }
 

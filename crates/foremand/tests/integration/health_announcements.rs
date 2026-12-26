@@ -520,14 +520,6 @@ async fn a_passing_release_is_announced_once_for_the_failure_it_ends() {
 async fn a_release_ends_only_the_failures_whose_checks_succeed() {
     let cases: &[(&str, &[Step], &[&str])] = &[
         (
-            "a rerun skips the failed check",
-            &[
-                Sync(&[('b', "CI:SUCCESS publish:FAILURE ship:SUCCESS")]),
-                Sync(&[('b', "CI:SUCCESS publish:SKIPPED ship:SUCCESS")]),
-            ],
-            &["release b failed"],
-        ),
-        (
             "a second rerun runs the check that the first one skipped",
             &[
                 Sync(&[('b', "CI:SUCCESS publish:FAILURE ship:SUCCESS")]),

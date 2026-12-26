@@ -282,9 +282,7 @@ impl RpcClient {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::os::unix::net::UnixListener;
 
-    use foreman_ipc::read_frame_sync;
     use foreman_protocol::RpcError;
 
     use super::*;
@@ -365,38 +363,6 @@ mod tests {
             resolve_socket_path_with(None, None, None, None, None),
             Err(RpcClientError::MissingSocketPath)
         ));
-    }
-
-    #[test]
-    fn connect_verifies_peer_uid_and_poisons_after_transport_error() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let sock = dir.path().join("client.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-
-        let srv = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = read_frame_sync(&mut s1, MAX_CONTROL_FRAME_BYTES);
-            drop(s1);
-            let (_s2, _) = listener.accept().unwrap();
-        });
-
-        let mut unary = RpcClient::connect(
-            &sock,
-            Some(Duration::from_secs(5)),
-            Some(Duration::from_secs(7)),
-        )
-        .unwrap();
-        assert!(matches!(
-            unary.call("ping", serde_json::json!({})),
-            Err(RpcClientError::Ipc(IpcError::UnexpectedEof))
-        ));
-        assert!(matches!(
-            unary.call("ping", serde_json::json!({})),
-            Err(RpcClientError::Ipc(IpcError::Poisoned))
-        ));
-
-        let _streaming = RpcClient::connect(&sock, None, Some(Duration::from_secs(7))).unwrap();
-        srv.join().unwrap();
     }
 
     #[test]

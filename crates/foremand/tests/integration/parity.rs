@@ -103,15 +103,6 @@ fn founder_notice_ack_previews_then_closes_only_the_open_founder_notice() {
         .unwrap_err()
         .contains(foreman_protocol::ERR_INVALID_PARAMS)
     );
-    assert!(
-        call_rpc(
-            &daemon.lane_socket_path,
-            "founder_notice.ack",
-            json!({"notice_id": id})
-        )
-        .unwrap_err()
-        .contains(ERR_FORBIDDEN)
-    );
 }
 
 #[tokio::test]

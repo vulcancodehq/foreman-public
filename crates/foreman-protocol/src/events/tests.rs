@@ -56,38 +56,33 @@ fn older_event_rows_decode_with_default_evidence() {
 }
 
 #[test]
-fn health_status_failed_requires_structured_kind_and_detail() {
-    let failed = HealthStatus::Failed {
-        kind: HealthFailureKind::Release,
-        detail: "release job failed".to_owned(),
-    };
-    let encoded = serde_json::to_value(&failed).unwrap();
-    assert_eq!(
-        encoded,
-        json!({
+fn failed_health_rows_preserve_structured_fields_and_reject_incomplete_payloads() {
+    let row = json!({
+        "type": "health_changed", "repo": "org/repo",
+        "status": {
             "state": "failed",
             "kind": "release",
             "detail": "release job failed"
-        })
-    );
+        },
+        "ts_unix": 100
+    });
+    let event: WatchEvent = serde_json::from_value(row.clone()).unwrap();
+    assert!(matches!(
+        &event,
+        WatchEvent::HealthChanged {
+            status: HealthStatus::Failed {
+                kind: HealthFailureKind::Release,
+                detail,
+            },
+            ..
+        } if detail == "release job failed"
+    ));
     assert_eq!(
-        serde_json::from_value::<HealthStatus>(encoded).unwrap(),
-        failed
+        serde_json::to_value(&event).unwrap()["status"],
+        row["status"]
     );
     assert!(serde_json::from_value::<HealthStatus>(json!({ "state": "failed" })).is_err());
     assert!(serde_json::from_value::<HealthStatus>(json!({ "state": "unknown" })).is_err());
-
-    for outcome in [
-        LaneExitOutcome::Exited { code: 1 },
-        LaneExitOutcome::Signaled { signal: 15 },
-        LaneExitOutcome::Unknown,
-    ] {
-        let val = serde_json::to_value(outcome).unwrap();
-        assert_eq!(
-            serde_json::from_value::<LaneExitOutcome>(val).unwrap(),
-            outcome
-        );
-    }
     assert!(serde_json::from_value::<LaneExitOutcome>(json!({ "outcome": "exited" })).is_err());
 }
 

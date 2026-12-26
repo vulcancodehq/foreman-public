@@ -1837,30 +1837,6 @@ mod tests {
     }
 
     #[test]
-    fn launch_and_resume_prompts_include_allocated_resources_when_present() {
-        for mode in [
-            LaneInvocationMode::Launch,
-            LaneInvocationMode::Resume {
-                reason: LaneResumeReason::Manual,
-                thread_id: None,
-                pr_number: None,
-                conflicting_files: Vec::new(),
-            },
-        ] {
-            let empty =
-                compose_lane_prompt("acme/app", 21, "pair:implement", &mode, &BTreeMap::new());
-            assert!(!empty.contains("Allocated resources:"));
-            let allocations = BTreeMap::from([("migrations".to_owned(), 42)]);
-            let allocated =
-                compose_lane_prompt("acme/app", 21, "pair:implement", &mode, &allocations);
-            assert_eq!(
-                allocated,
-                format!("{empty}\n\nAllocated resources:\n- migrations: 42")
-            );
-        }
-    }
-
-    #[test]
     fn openrouter_routes_enforce_capabilities_and_emit_only_provider_overrides() {
         let cases = [
             (

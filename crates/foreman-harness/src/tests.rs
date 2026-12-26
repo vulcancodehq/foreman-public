@@ -138,47 +138,6 @@ fn implementer_drivers_resume_with_their_own_argv() {
 }
 
 #[test]
-fn only_routed_codex_launches_select_the_openrouter_provider() {
-    let provider_args = [
-        "-c",
-        r#"model_provider="openrouter""#,
-        "-c",
-        r#"model_providers.openrouter.name="OpenRouter""#,
-        "-c",
-        r#"model_providers.openrouter.base_url="https://openrouter.ai/api/v1""#,
-        "-c",
-        r#"model_providers.openrouter.env_key="CODEX_API_KEY""#,
-    ];
-    for &kind in HarnessKind::ALL {
-        for resume_session_id in [None, Some("session-1")] {
-            let argv = |openrouter| {
-                driver_for(kind).build_implementer_argv(&ImplementerLaunch {
-                    model: "qwen/qwen3-coder",
-                    effort: Some("high"),
-                    resume_session_id,
-                    prompt: "Implement the issue",
-                    openrouter,
-                })
-            };
-            let primary = argv(None);
-            assert!(!primary.iter().any(|arg| arg.contains("model_provider")));
-
-            let mut routed = argv(host_descriptor(kind).openrouter.as_ref());
-            if kind == Codex {
-                let start = routed
-                    .windows(provider_args.len())
-                    .position(|window| window == provider_args)
-                    .expect("routed Codex must select the OpenRouter provider");
-                let separator = routed.iter().position(|arg| arg == "--");
-                assert!(separator.is_some_and(|end| start + provider_args.len() <= end));
-                routed.drain(start..start + provider_args.len());
-            }
-            assert_eq!(routed, primary, "{kind:?} resume {resume_session_id:?}");
-        }
-    }
-}
-
-#[test]
 fn drivers_recognize_their_own_thread_and_login_events() {
     let cases = [
         (

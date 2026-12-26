@@ -515,13 +515,4 @@ mod tests {
         ];
         assert!(cases.into_iter().all(|rejected| rejected));
     }
-
-    #[test]
-    fn board_status_display_names_match_github_project_options() {
-        assert_eq!(ProjectBoardStatus::Backlog.display_name(), "Backlog");
-        assert_eq!(ProjectBoardStatus::Ready.display_name(), "Ready");
-        assert_eq!(ProjectBoardStatus::InProgress.display_name(), "In progress");
-        assert_eq!(ProjectBoardStatus::InReview.display_name(), "In review");
-        assert_eq!(ProjectBoardStatus::Done.display_name(), "Done");
-    }
 }

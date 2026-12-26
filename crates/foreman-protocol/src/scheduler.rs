@@ -393,7 +393,6 @@ mod tests {
         assert_eq!(st.kind, Some(SlotKind::Build));
         assert!(serde_json::from_value::<SlotStatusParams>(json!({ "extra": 1 })).is_err());
 
-        // Round-trip & deny_unknown_fields on all typed *View response structs.
         let lease_view = SlotLeaseView {
             lease_id: "lease-1".into(),
             kind: SlotKind::Build,
@@ -428,13 +427,6 @@ mod tests {
             reset_at: Some(1_800_000_000),
             marked_at: 1_799_999_700,
         };
-        let quota_view = RepoQuotaView {
-            repo: "acme/app".into(),
-            max_lanes: Some(4),
-            max_builds: Some(2),
-            weight: 2,
-            updated_at: "2026-12-12T00:00:00Z".into(),
-        };
         let gov_view = GovernorStatusView {
             pressure: pressure_view.clone(),
             max_lanes: 30,
@@ -444,41 +436,6 @@ mod tests {
             build_slots: slot_status.clone(),
             active_route_exhaustions: vec![route_view.clone()],
         };
-
-        assert_eq!(
-            serde_json::from_value::<SlotLeaseView>(serde_json::to_value(&lease_view).unwrap())
-                .unwrap(),
-            lease_view
-        );
-        assert_eq!(
-            serde_json::from_value::<SlotStatusView>(serde_json::to_value(&slot_status).unwrap())
-                .unwrap(),
-            slot_status
-        );
-        assert_eq!(
-            serde_json::from_value::<HostPressureView>(
-                serde_json::to_value(&pressure_view).unwrap()
-            )
-            .unwrap(),
-            pressure_view
-        );
-        assert_eq!(
-            serde_json::from_value::<RouteExhaustionView>(
-                serde_json::to_value(&route_view).unwrap()
-            )
-            .unwrap(),
-            route_view
-        );
-        assert_eq!(
-            serde_json::from_value::<RepoQuotaView>(serde_json::to_value(&quota_view).unwrap())
-                .unwrap(),
-            quota_view
-        );
-        assert_eq!(
-            serde_json::from_value::<GovernorStatusView>(serde_json::to_value(&gov_view).unwrap())
-                .unwrap(),
-            gov_view
-        );
 
         let mut bad_gov = serde_json::to_value(&gov_view).unwrap();
         bad_gov

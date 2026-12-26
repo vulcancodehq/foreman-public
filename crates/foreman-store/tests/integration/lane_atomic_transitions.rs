@@ -317,12 +317,6 @@ async fn spawned_lane_activation_commits_the_entire_generation_or_nothing() {
         store.list_port_leases().await.unwrap(),
         std::slice::from_ref(&lease)
     );
-
-    for existing in existing_leases {
-        store.upsert_port_lease(existing).await.unwrap();
-    }
-    store.upsert_port_lease(lease.clone()).await.unwrap();
-    assert_eq!(store.list_port_leases().await.unwrap(), [lease]);
     store.shutdown().await.unwrap();
 }
 

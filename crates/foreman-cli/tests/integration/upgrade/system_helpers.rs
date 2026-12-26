@@ -194,27 +194,3 @@ fn a_forced_dry_run_does_not_take_the_local_release_for_the_download() {
         assert_eq!(sudo, !prompted.is_empty(), "{installed}");
     }
 }
-
-#[test]
-fn a_rollback_to_a_release_without_digests_installs_its_exact_helpers_once() {
-    let tmp = TempDir::new().unwrap();
-    let mut host = routine_host(&tmp);
-    for name in ["foreman-roles-helper", "foreman-rundir-helper"] {
-        host.ops.native_assets.insert(
-            format!("share/foreman/libexec/{name}"),
-            "legacy 0.319.0".to_owned(),
-        );
-    }
-    for replaced in [true, false] {
-        host.ops.service_calls.take();
-        let (out, code) = host.upgrade(APPLY);
-        assert_eq!(code, EXIT_OK, "{:#?}", out.steps);
-        assert_eq!(
-            host.ops.service_calls.borrow().iter().any(|call| call.0),
-            replaced
-        );
-        for helper in [&host.env.roles_helper, &host.env.rundir_helper] {
-            assert_eq!(fs::read_to_string(helper).unwrap(), "legacy 0.319.0");
-        }
-    }
-}

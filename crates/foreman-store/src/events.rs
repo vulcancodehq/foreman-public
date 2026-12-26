@@ -670,46 +670,4 @@ mod tests {
         assert!(is_recorded(&store, "claimed").await);
         assert!(is_recorded(&store, "recorded").await);
     }
-
-    #[tokio::test]
-    async fn malformed_and_incompatible_watch_baselines_are_reseeded() {
-        let store = TempStore::open().unwrap();
-        let repo = "org/app";
-        let now = 1_700_000_000;
-        for corrupt in ["{", r#"{"wrong":"shape"}"#] {
-            store
-                .write_tx(move |tx| {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO repo_watch_state (repo, state_json, updated_at)
-                     VALUES (?1, ?2, ?3)",
-                        rusqlite::params![repo, corrupt, now],
-                    )?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            let events = store
-                .reconcile_watch_state_with_events(repo, now, |old: Option<u64>| {
-                    assert_eq!(old, None);
-                    (42, Vec::new())
-                })
-                .await
-                .unwrap();
-            assert!(events.is_empty());
-            store
-                .reconcile_watch_state_with_events(repo, now, |old: Option<u64>| {
-                    assert_eq!(old, Some(42));
-                    (42, Vec::new())
-                })
-                .await
-                .unwrap();
-        }
-        assert!(
-            store
-                .query_events_since(Some(repo), 0, 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
 }

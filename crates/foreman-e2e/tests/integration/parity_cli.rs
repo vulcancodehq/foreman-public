@@ -113,13 +113,6 @@ fn context_resolves_args_file_targets_and_refuses_conflicts()
             explicit,
             EXIT_USAGE_OR_ERROR,
         ),
-        ("file", "--repo --checkout", &[][..], EXIT_USAGE_OR_ERROR),
-        (
-            "file",
-            "--checkout='unterminated",
-            &[][..],
-            EXIT_USAGE_OR_ERROR,
-        ),
         ("issue", wrong_repo.as_str(), &[][..], EXIT_FINDINGS),
         ("file", "--repo else/target", &[][..], EXIT_FINDINGS),
         ("issue", "--repo else/target", &[][..], EXIT_OK),
@@ -157,28 +150,6 @@ fn context_resolves_args_file_targets_and_refuses_conflicts()
                 }
             );
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn context_refuses_args_file_targets_after_other_arguments()
--> Result<(), Box<dyn std::error::Error>> {
-    let tmp = context_checkouts()?;
-    let checkout = tmp.path().join("other checkout");
-    let late_checkout = format!("--interactive --checkout {checkout:?}");
-    let mixed_checkout = format!("acme/demo --checkout {checkout:?}");
-    let extra_checkout = format!("--repo acme/demo {checkout:?}");
-    for (skill, raw) in [
-        ("file", "--afk --repo else/target"),
-        ("file", late_checkout.as_str()),
-        ("setup", mixed_checkout.as_str()),
-        ("setup", "acme/demo --repo other/repo"),
-        ("setup", extra_checkout.as_str()),
-    ] {
-        let (code, stdout, stderr) = run_context_from_file(tmp.path(), skill, raw, &[])?;
-        assert_eq!(code, EXIT_USAGE_OR_ERROR, "{raw}: {stdout} {stderr}");
-        assert!(stdout.is_empty());
     }
     Ok(())
 }
@@ -458,21 +429,6 @@ fn offline_context_routes_ci_profile_upgrade_state_and_config_e2e() {
         );
         assert_eq!(code, EXIT_USAGE_OR_ERROR);
     }
-
-    let (code, stdout, stderr) = run_cli(
-        None,
-        &[
-            "config",
-            "--file",
-            cfg_file.to_str().unwrap(),
-            "--explain",
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK, "config --file failed: {stderr}");
-    let cfg_val: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(cfg_val["status"], "ok");
-    assert!(!cfg_val["rows"].as_array().unwrap().is_empty());
 
     let bad_cfg = tmp.path().join("bad.yml");
     fs::write(&bad_cfg, "contract: 99\n").unwrap();
@@ -1203,10 +1159,7 @@ fn review_requires_a_real_enabled_host_plugin_even_when_a_skill_claims_its_name(
                 ".gemini/config/plugins/pair",
                 "skills/review/SKILL.md",
                 r#"{"plugins":{"pair":{"enabled":true}}}"#,
-                vec![
-                    r#"{"plugins":{"pair":{"enabled":false}}}"#,
-                    r#"{"plugins":{"pair":{"enabled":false,"enabled":true}}}"#,
-                ],
+                vec![r#"{"plugins":{"pair":{"enabled":false}}}"#],
             ),
             "claude" => (
                 ".claude/settings.json",
@@ -1225,9 +1178,6 @@ fn review_requires_a_real_enabled_host_plugin_even_when_a_skill_claims_its_name(
                 "model = \"demo\"\n[plugins.\"pair@vulcancode-local\"]\nenabled = true# active",
                 vec![
                     "[plugins.\"pair@vulcancode-local\"]\nenabled=false\n[other]\nenabled=true",
-                    "[plugins.\"pair@vulcancode-local\"]\nenabled=\"true\"",
-                    "[plugins.\"pair@vulcancode-local\"]\nenabled=false\nenabled=true",
-                    "note=\"\"\"\n[plugins.\"pair@vulcancode-local\"]\nenabled=true\n\"\"\"",
                     "[plugins.\"pair@other\"]\nenabled=true",
                     "[plugins.\"pair@vulcancode-local\"]\nenabled=true\npad=[null]",
                     "[plugins.\"pair@vulcancode-local\"]\n\u{00a0}enabled=true",

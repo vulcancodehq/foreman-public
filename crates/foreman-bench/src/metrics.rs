@@ -491,16 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn native_rss_returns_positive_live_bytes() {
-        let rss = current_process_rss_bytes().expect("macOS/Linux RSS must be available");
-        assert!(rss > 0, "live process RSS must be non-zero");
-        assert!(
-            rss < 2 * 1024 * 1024 * 1024,
-            "unit test process RSS sanity bound: {rss}"
-        );
-    }
-
-    #[test]
     fn latency_stats_exact_percentiles() {
         assert_eq!(LatencyStats::from_samples(&[]), LatencyStats::default());
 

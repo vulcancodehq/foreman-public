@@ -68,6 +68,15 @@ async fn qad_broker_client_talks_to_real_brokerd_with_caching_and_role_isolation
     assert_eq!(ping.generation, expected_gen);
     assert_eq!(ping.role, "qa");
 
+    let wrong_uid = my_uid.wrapping_add(1);
+    let mismatched =
+        UnixQaBrokerClient::with_options(broker_sock, Duration::from_secs(10), Some(wrong_uid));
+    assert!(matches!(
+        mismatched.ping().await,
+        Err(BrokerClientError::PeerUidMismatch { expected, actual })
+            if expected == wrong_uid && actual == my_uid
+    ));
+
     let t1 = client.qa_token(APP_REPO).await.unwrap();
     assert!(!t1.cached);
     assert!(t1.token.expose_secret().starts_with("ghs_broker_app103_"));

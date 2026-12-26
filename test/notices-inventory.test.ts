@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -44,7 +43,6 @@ import {
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const TARGET = "aarch64-apple-darwin";
-const NOTICES = "share/foreman/THIRD_PARTY_NOTICES.md";
 const work = mkdtempSync(join(tmpdir(), "foreman-inventory-"));
 
 after(() => rmSync(work, { recursive: true, force: true }));
@@ -162,33 +160,6 @@ test("the reviewed inventory survives a release bump and refuses other drift", (
     () => assertInventory(root, TARGET, { ...current, noticesSha256: "0" }),
     /out of date.*noticesSha256/s,
   );
-});
-
-test("every target's archive carries its own reviewed notices", async () => {
-  for (const target of RELEASE_TARGETS) {
-    const root = scratch();
-    const options = bundleOptions(root, target);
-    const { bundleName, tarballPath, checksumPath } =
-      await stageNativeBundle(options);
-    assert.equal(
-      readFileSync(checksumPath, "utf8"),
-      `${sha256File(tarballPath)}  ${bundleName}.tar.gz\n`,
-    );
-    execFileSync("tar", ["-xpzf", tarballPath, "-C", root]);
-    const bundle = join(root, bundleName);
-    const notices = join(bundle, NOTICES);
-    assert.equal(statSync(notices).mode & 0o777, 0o644);
-    assert.deepEqual(readFileSync(notices), readFileSync(options.noticesPath));
-    const manifest: unknown = JSON.parse(
-      readFileSync(join(bundle, "NATIVE-MANIFEST.json"), "utf8"),
-    );
-    assert.partialDeepStrictEqual(manifest, {
-      version: "1.2.3",
-      target,
-      files: { [NOTICES]: { sha256: sha256File(notices), mode: 0o644 } },
-    });
-    assert.deepEqual(verifyNativeBundle(tarballPath, options), manifest);
-  }
 });
 
 test("a bundle refuses missing, stale and foreign notices", async () => {

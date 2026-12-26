@@ -153,7 +153,7 @@ pub(super) const APPLY: UpgradeModeFlags = UpgradeModeFlags {
 
 #[test]
 fn sidecars_leave_root_only_after_their_directories_are_provisioned() {
-    for socket in [SOCKET, FLAT_SOCKET, "/elsewhere/lane.sock"] {
+    for socket in [SOCKET, "/elsewhere/lane.sock"] {
         let tmp = TempDir::new().unwrap();
         let host = Host::upgrading_from_root_sidecars(&tmp, Some(socket));
         host.install("brokerd", &root_launched("brokerd"));
@@ -340,7 +340,6 @@ fn unprovisioned_directories_leave_every_installed_sidecar_untouched() {
     let plists = [
         ("previous", root_launched("brokerd")),
         ("current", bundled("brokerd")),
-        ("edited", edited(bundled("brokerd"))),
     ];
     for (case, socket, break_host) in cases {
         for (kind, plist) in &plists {

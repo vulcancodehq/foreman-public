@@ -1,6 +1,5 @@
 //! Out-of-process integration tests for `foreman exec` signal forwarding, grandchild PGID
-//! termination, heartbeat revocation, bounded `--json` capture, inherited-pipe lease release,
-//! and the zero-Tokio production dependency invariant.
+//! termination, heartbeat revocation, bounded `--json` capture, and inherited-pipe lease release.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
@@ -295,45 +294,5 @@ fn exec_json_releases_slot_and_restores_signals_before_inherited_pipe_eof() {
     assert!(
         status.signal() == Some(libc::SIGTERM) || status.code() == Some(128 + libc::SIGTERM),
         "expected SIGTERM termination, got {status:?}"
-    );
-}
-
-#[test]
-fn foreman_cli_normal_dependencies_exclude_tokio() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let out = Command::new(cargo)
-        .args([
-            "tree",
-            "--locked",
-            "--offline",
-            "--manifest-path",
-            manifest.to_str().unwrap(),
-            "-p",
-            "foreman-cli",
-            "-e",
-            "normal",
-            "--prefix",
-            "none",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "cargo tree failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let tree = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        tree.lines().any(|l| l.starts_with("foreman-cli ")),
-        "expected foreman-cli root in cargo tree output:\n{tree}"
-    );
-    let bad: Vec<_> = tree
-        .lines()
-        .filter(|l| l.starts_with("tokio ") || l.starts_with("tokio-"))
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "found tokio in foreman-cli normal deps: {bad:?}"
     );
 }

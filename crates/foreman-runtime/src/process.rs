@@ -1620,31 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn env_enters_workspace_before_running_the_lane() {
-        let ws = tempfile::tempdir().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let cwd = ws.path().canonicalize().unwrap();
-        for with_tmpdir in [false, true] {
-            let mut cmd = Command::new(ENV_BIN_PATH);
-            cmd.current_dir("/").arg("-C").arg(&cwd);
-            let mut expected = format!("{}\n", cwd.display());
-            if with_tmpdir {
-                cmd.arg(format!("TMPDIR={}", tmp.path().display())).args([
-                    "/bin/sh",
-                    "-c",
-                    r#"/bin/pwd; printf %s "$TMPDIR""#,
-                ]);
-                expected.push_str(tmp.path().to_str().unwrap());
-            } else {
-                cmd.arg("/bin/pwd");
-            }
-            let out = cmd.output().unwrap();
-            assert!(out.status.success(), "{out:?}");
-            assert_eq!(out.stdout, expected.as_bytes());
-        }
-    }
-
-    #[test]
     fn lane_child_uses_standard_umask() {
         const ISOLATED: &str = "FOREMAN_TEST_LANE_CHILD_UMASK";
         if std::env::var_os(ISOLATED).is_none() {

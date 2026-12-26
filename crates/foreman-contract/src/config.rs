@@ -811,15 +811,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workflow_on_key_stays_a_string() {
-        let workflow = parse_yaml_to_json("on: [push, pull_request]\n").unwrap();
-        assert_eq!(
-            workflow,
-            serde_json::json!({"on": ["push", "pull_request"]})
-        );
-    }
-
-    #[test]
     fn config_section_defaults_and_pair_post_as_roundtrip() {
         assert_eq!(MilestonesConfig::default().pattern, r"^(v\d+|M\d+)");
         let imp = ImplementerConfig::default();

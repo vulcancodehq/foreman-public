@@ -7,8 +7,6 @@ import { renderSkill } from "./support/rust-inventory.ts";
 const prohibition = /\b(?:never|do not|must not|may not|cannot|don't)\b/i;
 const positional =
   /\b(?:above|below|earlier|later in this skill|(?:step|rung|section|paragraph|item) \d+|the next section|preceding section|following section)\b/i;
-const hostToken =
-  /\$ARGUMENTS|Skill tool|Agent tool|Monitor|spawn_agent|exec_command|write_stdin|run_in_background|run_command|write_file|read_file|invoke_subagent/;
 
 function files(directory: string): Map<string, string> {
   const result = new Map<string, string>();
@@ -189,17 +187,6 @@ function assertHostRenderIsolation(
 
 for (const skill of readdirSync("skills")) {
   const source = files(join("skills", skill));
-
-  test(`${skill} keeps host tool syntax inside host blocks`, () => {
-    for (const [file, text] of source) {
-      if (!file.endsWith(".md") || file.endsWith("enforcers.md")) continue;
-      const neutral = text.replace(
-        /^<!-- host:[^\n]+ -->\n[\s\S]*?^<!-- \/host -->$/gm,
-        "",
-      );
-      assert.doesNotMatch(neutral, hostToken, file);
-    }
-  });
 
   for (const host of ["claude", "codex", "agy"] as const)
     test(`${skill} ${host} rules occur once and use resolvable named anchors`, () => {

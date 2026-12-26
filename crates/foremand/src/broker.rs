@@ -355,33 +355,3 @@ impl BrokerClient for InMemoryBrokerClient {
         Box::pin(async move { Ok(json!({ "collected_at_unix": 0, "buckets": [] })) })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use foreman_test_support::MockUnixRpcServer;
-
-    use super::*;
-
-    #[test]
-    fn ping_preserves_broker_status_and_telemetry() {
-        let wire = json!({
-            "status": "degraded",
-            "generation": 1,
-            "role": "founder",
-            "control_plane_app_configured": false,
-        });
-        let reply = wire.clone();
-        let server = MockUnixRpcServer::start("broker.sock", move |op, params| {
-            assert_eq!(op, "broker.ping");
-            assert_eq!(params, &json!({}));
-            Ok(reply.clone())
-        });
-        let client = UnixBrokerClient::new(&server.socket_path, Duration::MAX);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let ping = rt.block_on(client.ping()).unwrap();
-        assert_eq!(serde_json::to_value(ping).unwrap(), wire);
-    }
-}

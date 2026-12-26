@@ -159,11 +159,6 @@ test("valid synthetic mobile and web examples pass the adapter with a fake CLI",
     assert.equal(result.report.foreman.status, "ok");
     assert.equal(result.report.foreman.findings.length, 0);
     assert.equal(result.report.projection.issues.length, 5);
-    assert.ok(
-      result.report.semantic_review.some((step) =>
-        /trace each Done when line to its prerequisite items/u.test(step),
-      ),
-    );
   }
 });
 

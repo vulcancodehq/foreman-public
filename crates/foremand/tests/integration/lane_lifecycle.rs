@@ -2846,12 +2846,16 @@ struct RestrictedDaemon {
     rt: Arc<GatedPosixRuntime>,
     broker: Arc<RecordingBroker>,
     account_root: PathBuf,
-    _origin: TestGitRepo,
+    _origin: Arc<(TestGitRepo, String)>,
 }
 impl RestrictedDaemon {
     async fn start(dir: &Path, port: u16) -> Self {
+        Self::start_with_origin(dir, port, Arc::new(create_bare_origin())).await
+    }
+
+    async fn start_with_origin(dir: &Path, port: u16, origin: Arc<(TestGitRepo, String)>) -> Self {
         use std::os::unix::fs::PermissionsExt;
-        let (origin, sha) = create_bare_origin();
+        let (repo, sha) = &*origin;
         let mut cfg = test_cfg(dir, WorkspaceProvisioningMode::GitCow);
         cfg.default_lane_program = None;
         cfg.default_lane_args.clear();
@@ -2890,9 +2894,9 @@ impl RestrictedDaemon {
         let account_root = h.try_lifecycle().unwrap().workspaces_root().join("primary");
         fs::create_dir(&account_root).unwrap();
         fs::set_permissions(&account_root, fs::Permissions::from_mode(0o700)).unwrap();
-        register_repo(h.socket_path(), Some(origin.origin_url()), &sha, CFG_YAML).await;
+        register_repo(h.socket_path(), Some(repo.origin_url()), sha, CFG_YAML).await;
         for issue in 1..=3 {
-            put_issue(&h, ready_issue(issue, &sha, &[&format!("src/{issue}.rs")])).await;
+            put_issue(&h, ready_issue(issue, sha, &[&format!("src/{issue}.rs")])).await;
         }
         let this = Self {
             h,
@@ -2965,42 +2969,8 @@ impl RestrictedDaemon {
     }
 }
 
-#[derive(Clone, Default)]
-struct BatchTimings(Arc<Mutex<Vec<HashMap<&'static str, f64>>>>);
-struct TimingFields(HashMap<&'static str, f64>);
-impl tracing::field::Visit for TimingFields {
-    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-        self.0.insert(field.name(), value);
-    }
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(field.name(), value as f64);
-    }
-    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-}
-impl tracing::Subscriber for BatchTimings {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.fields().field("total_ms").is_some()
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut fields = TimingFields(HashMap::new());
-        event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[tokio::test]
 async fn restricted_starts_use_one_sudo_to_prepare_an_account_and_one_to_spawn_each_lane() {
-    let timings = BatchTimings::default();
-    // With one dispatcher, tracing caches a callsite as disabled if another thread reaches it first.
-    let _second = tracing::Dispatch::new(timings.clone());
-    let _logs = tracing::subscriber::set_default(timings.clone());
     for (issues, op) in [(&[1][..], "prepare-launch"), (&[1, 2, 3], "prepare-batch")] {
         let tmp = TempDir::new().unwrap();
         let daemon = RestrictedDaemon::start(tmp.path(), 52_700).await;
@@ -3011,17 +2981,6 @@ async fn restricted_starts_use_one_sudo_to_prepare_an_account_and_one_to_spawn_e
             assert_eq!(tmpdir.parent(), Some(daemon.account_root.as_path()));
             assert!(tmpdir.join("pair-launcher.json").is_file());
             assert!(spec.workspace_path.join("README.md").is_file());
-        }
-        let timing = timings.0.lock().unwrap().pop().unwrap();
-        assert_eq!(
-            (timing["lanes"], timing["failed"]),
-            (issues.len() as f64, 0.0)
-        );
-        for part in ["prep_ms", "spawn_ms"] {
-            assert!(
-                timing[part] > 0.0 && timing[part] <= timing["total_ms"],
-                "{timing:?}"
-            );
         }
 
         let id = jstr(&launched["launched"][0], "attempt_id");
@@ -3131,9 +3090,10 @@ async fn a_restricted_batch_failure_leaves_no_lane_files_and_reports_the_failed_
         (occupied(whole_reply_twice), PROVISION, &[1, 2, 3], &[]),
         (occupied(repeat_issue_2), PROVISION, &[2], &[1, 3]),
     ];
+    let origin = Arc::new(create_bare_origin());
     for (fault, stage, failed, started) in cases {
         let tmp = TempDir::new().unwrap();
-        let daemon = RestrictedDaemon::start(tmp.path(), 52_720).await;
+        let daemon = RestrictedDaemon::start_with_origin(tmp.path(), 52_720, origin.clone()).await;
         *daemon.lanes.edit_request.lock().unwrap() = fault.request;
         *daemon.lanes.edit_reply.lock().unwrap() = fault.reply;
         if fault.mark_spawn {

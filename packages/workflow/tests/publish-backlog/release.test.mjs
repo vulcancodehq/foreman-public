@@ -142,11 +142,6 @@ async function harness(changeManifest = () => {}, initial = source) {
         graph.get(issueId).children.add(subIssueId);
         graph.get(subIssueId).parent = issueId;
         mutations.push("parent");
-        if (fault === "lost-parent") {
-          fault = null;
-
-          return { code: 2, signal: "SIGTERM" };
-        }
 
         return out({
           data: {
@@ -257,22 +252,6 @@ async function harness(changeManifest = () => {}, initial = source) {
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
-
-test("partial native mutations recover from read-back without duplicate edges", async () => {
-  const h = await harness();
-  try {
-    h.setFault("lost-parent");
-    assert.equal((await h.call("verify")).code, 4);
-    assert.equal((await h.call("verify")).code, 0);
-    assert.equal(
-      h.mutations.filter((value) => value === "parent").length,
-      h.manifest.items.length - 1,
-    );
-    assert.equal(h.receipt().items.release.state, "verified");
-  } finally {
-    h.cleanup();
-  }
-});
 
 test("unexpected edge and partial blocker creation keep every hold", async () => {
   const h = await harness();

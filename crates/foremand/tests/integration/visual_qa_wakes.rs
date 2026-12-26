@@ -408,14 +408,46 @@ fn with_rig<F: Future<Output = ()>>(changed_file: &'static str, test: impl FnOnc
     with_changes(vec![changed_file], test);
 }
 
+struct Origin {
+    repo: TestGitRepo,
+    pin: String,
+    base: String,
+    heads: [String; 2],
+}
+
+impl Origin {
+    fn create() -> Self {
+        let repo = TestGitRepo::named("acme", "app");
+        let pin = repo.commit_file("recipe.txt", b"reviewed recipe", "recipe");
+        let base = repo.commit_file("ui/header.ts", b"base", "base");
+        let heads = [b"one", b"two"].map(|text| repo.commit_file("ui/header.ts", text, "pull"));
+        repo.push_ref("main");
+        Self {
+            repo,
+            pin,
+            base,
+            heads,
+        }
+    }
+}
+
 fn with_changes<F: Future<Output = ()>>(
     changed_files: Vec<&'static str>,
     test: impl FnOnce(Rig) -> F,
 ) {
-    with_host(false, changed_files, test);
+    with_host_at(&Origin::create(), false, changed_files, test);
 }
 
-fn with_host<F: Future<Output = ()>>(
+fn with_changes_at<F: Future<Output = ()>>(
+    origin: &Origin,
+    changed_files: Vec<&'static str>,
+    test: impl FnOnce(Rig) -> F,
+) {
+    with_host_at(origin, false, changed_files, test);
+}
+
+fn with_host_at<F: Future<Output = ()>>(
+    origin: &Origin,
     pr_only: bool,
     changed_files: Vec<&'static str>,
     test: impl FnOnce(Rig) -> F,
@@ -425,11 +457,11 @@ fn with_host<F: Future<Output = ()>>(
         .enable_all()
         .build()
         .unwrap();
-    let origin = TestGitRepo::named("acme", "app");
-    let pin = origin.commit_file("recipe.txt", b"reviewed recipe", "recipe");
-    let base = origin.commit_file("ui/header.ts", b"base", "base");
-    let heads = [b"one", b"two"].map(|text| origin.commit_file("ui/header.ts", text, "pull"));
-    origin.push_ref("main");
+    let (pin, base, heads) = (
+        origin.pin.clone(),
+        origin.base.clone(),
+        origin.heads.clone(),
+    );
 
     let tmp = TempDir::new().unwrap();
     let mut config = test_daemon_config(tmp.path(), Some(SECRET));
@@ -475,7 +507,7 @@ fn with_host<F: Future<Output = ()>>(
             let daemon = builder.start().await.unwrap();
             finish_boot_wakes_before_any_repo_exists(&daemon).await;
             let mut repo = make_repo(REPO);
-            repo.checkout_path = Some(origin.origin_url().into());
+            repo.checkout_path = Some(origin.repo.origin_url().into());
             repo.config_yaml = Some(CONFIG.into());
             repo.default_sha = Some(base.clone());
             daemon.core().store.upsert_repo(repo).await.unwrap();
@@ -1403,32 +1435,11 @@ async fn insert_lane(rig: &Rig, number: u32, state: LaneState) -> String {
 }
 
 #[test]
-fn a_retried_pass_arms_a_delegated_acceptance_pull_and_parks_its_lane() {
-    with_rig("recipes/screen/checks.json", async |mut rig: Rig| {
-        let head = rig.heads[0].clone();
-        let attempt = delegate_acceptance(&rig).await;
-        rig.publish_head(&head, true);
-        rig.script.lock().unwrap().qa_refuses = qa_restarting();
-        let review = rig.github.state().check_runs[0].clone();
-        rig.deliver_review(review).await;
-        assert_eq!(rig.next_due().await, 15);
-        let store = &rig.daemon.core().store;
-        let state = || async { store.get_lane(&attempt).await.unwrap().unwrap().state };
-        assert_eq!(state().await, LaneState::Running);
-
-        rig.script.lock().unwrap().qa_refuses = None;
-        rig.tick_after(15).await;
-        assert_eq!(state().await, LaneState::ParkedArmed);
-        assert!(store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge);
-        rig.daemon.shutdown().await.unwrap();
-    });
-}
-
-#[test]
 fn a_retried_visual_qa_pass_arms_or_merges_only_outside_pr_only_mode() {
+    let origin = Origin::create();
     for (pr_only, clean) in [(false, false), (false, true), (true, false), (true, true)] {
         let changed = vec!["recipes/screen/checks.json"];
-        with_host(pr_only, changed, async |rig: Rig| {
+        with_host_at(&origin, pr_only, changed, async |mut rig: Rig| {
             let case = format!("PR-only {pr_only}, clean {clean}");
             let head = rig.heads[0].clone();
             let attempt = delegate_acceptance(&rig).await;
@@ -1440,6 +1451,8 @@ fn a_retried_visual_qa_pass_arms_or_merges_only_outside_pr_only_mode() {
             }
             let review = rig.github.state().check_runs[0].clone();
             rig.deliver_review(review.clone()).await;
+            assert_eq!(rig.next_due().await, 15, "{case}");
+            assert_eq!(rig.lane_state(&attempt).await, LaneState::Running, "{case}");
             assert!(rig.checks("Visual QA").is_empty(), "{case}");
             assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 0, "{case}");
 
@@ -1462,6 +1475,21 @@ fn a_retried_visual_qa_pass_arms_or_merges_only_outside_pr_only_mode() {
                 assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 0, "{case}");
                 assert_eq!(rig.mutations(DIRECT_MERGE), 0, "{case}");
                 assert_eq!(rig.lane_state(&attempt).await, LaneState::Running, "{case}");
+            } else {
+                assert_eq!(
+                    rig.lane_state(&attempt).await,
+                    LaneState::ParkedArmed,
+                    "{case}"
+                );
+                let pull = rig
+                    .daemon
+                    .core()
+                    .store
+                    .get_pull(REPO, PR)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pull.auto_merge, !clean, "{case}");
             }
             rig.daemon.shutdown().await.unwrap();
         });
@@ -2459,12 +2487,16 @@ fn the_search_for_a_merged_pull_stops_after_three_misses_until_a_merge_reopens_i
 const ACCEPTANCE_INPUTS: [&str; 2] = ["recipes/screen/checks.json", "generated.json"];
 const DESIGN_INPUTS: [&str; 1] = ["qa/designs/7-demo/header.json"];
 
-fn with_acceptance<F: Future<Output = ()>>(action: AuthorityAction, test: impl FnOnce(Rig) -> F) {
+fn with_acceptance<F: Future<Output = ()>>(
+    origin: &Origin,
+    action: AuthorityAction,
+    test: impl FnOnce(Rig) -> F,
+) {
     let changed = match action {
         AuthorityAction::DesignApproval => DESIGN_INPUTS.to_vec(),
         _ => ACCEPTANCE_INPUTS.to_vec(),
     };
-    with_changes(changed, async |rig: Rig| {
+    with_changes_at(origin, changed, async |rig: Rig| {
         {
             let live = &mut rig.script.lock().unwrap().live;
             let head = &rig.heads[0];
@@ -2545,6 +2577,7 @@ fn each_authority_change_reruns_visual_qa_for_the_pulls_in_its_scope() {
     let grant = "authority.grant";
     let set = "authority.role.set";
     let clear = "authority.role.clear";
+    let origin = Origin::create();
     for (action, (gives, given), (takes, taken)) in [
         (
             AcceptanceChange,
@@ -2572,7 +2605,7 @@ fn each_authority_change_reruns_visual_qa_for_the_pulls_in_its_scope() {
             (clear, unscoped("acme")),
         ),
     ] {
-        with_acceptance(action, async |rig: Rig| {
+        with_acceptance(&origin, action, async |rig: Rig| {
             let case = format!("{action}: {gives} {given}, {takes} {taken}");
             let attempt = propose_acceptance(&rig, action, LaneState::Running).await;
             let head = rig.heads[0].clone();
@@ -2665,6 +2698,7 @@ fn authority_lost_before_the_gate_is_asked_leaves_no_delegated_pass() {
     use Lost::{Expired, Nothing, Revoked};
     use Publishing::{ReadingEvidence, WritingClassification};
 
+    let origin = Origin::create();
     for (granted_first, step, cases) in [
         (
             true,
@@ -2687,7 +2721,7 @@ fn authority_lost_before_the_gate_is_asked_leaves_no_delegated_pass() {
         ),
     ] {
         for &(action, lost) in cases {
-            with_acceptance(action, async |rig: Rig| {
+            with_acceptance(&origin, action, async |rig: Rig| {
                 let case = format!("{action} {lost:?} {step:?}, granted first: {granted_first}");
                 propose_acceptance(&rig, action, LaneState::Running).await;
                 let grant = async || {
@@ -2737,12 +2771,13 @@ fn authority_lost_before_the_gate_is_asked_leaves_no_delegated_pass() {
 fn authority_lost_while_a_prior_pass_is_replaced_is_withdrawn_even_if_qa_stops() {
     const REVOKE: &str = "qa.revoke_non_ui_gate";
     let action = AuthorityAction::AcceptanceChange;
+    let origin = Origin::create();
     for (prior, expires_during, answered, delegations) in [
         ("non_ui_classification", REVOKE, 1, 0),
         ("non_ui_classification", CLASSIFICATION, 1, 1),
         ("delegated_acceptance_only", CLASSIFICATION, 0, 1),
     ] {
-        with_acceptance(action, async |rig: Rig| {
+        with_acceptance(&origin, action, async |rig: Rig| {
             let case = format!("{prior}, expires during {expires_during}");
             propose_acceptance(&rig, action, LaneState::Exited).await;
             let grant = acceptance_grant(action);
@@ -2803,6 +2838,7 @@ fn a_delegated_pass_arms_or_merges_only_while_its_authority_lasts() {
     use AuthorityAction::{AcceptanceChange, DesignApproval};
     use Lost::{Expired, Nothing, Revoked};
 
+    let origin = Origin::create();
     for (step, cases) in [
         (
             Triggered,
@@ -2827,7 +2863,7 @@ fn a_delegated_pass_arms_or_merges_only_while_its_authority_lasts() {
         ),
     ] {
         for &(action, lost) in cases {
-            with_acceptance(action, async |rig: Rig| {
+            with_acceptance(&origin, action, async |rig: Rig| {
                 let case = format!("{action} {lost:?} {step:?}");
                 propose_acceptance(&rig, action, LaneState::Exited).await;
                 let grant = acceptance_grant(action);

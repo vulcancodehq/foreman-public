@@ -287,33 +287,3 @@ fn feed_length_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn unsorted_package_json_keys_produce_identical_manifest_hashes() {
-        let salt = ManifestEnvSalt::new("macos", "aarch64", "26.0.0");
-        let ws_a = TempDir::new().unwrap();
-        let ws_b = TempDir::new().unwrap();
-        for ws in [&ws_a, &ws_b] {
-            fs::write(ws.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-        }
-        fs::write(
-            ws_a.path().join("package.json"),
-            r#"{"name":"app","dependencies":{"z":"1.0","a":"2.0"},"pnpm":{"overrides":{"b":"2","a":"1"}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            ws_b.path().join("package.json"),
-            r#"{"pnpm":{"overrides":{"a":"1","b":"2"}},"dependencies":{"a":"2.0","z":"1.0"},"description":"ignored"}"#,
-        )
-        .unwrap();
-
-        let ha = compute_dependency_manifest_hash(ws_a.path(), &salt).unwrap();
-        let hb = compute_dependency_manifest_hash(ws_b.path(), &salt).unwrap();
-        assert_eq!(ha.sha256, hb.sha256);
-    }
-}

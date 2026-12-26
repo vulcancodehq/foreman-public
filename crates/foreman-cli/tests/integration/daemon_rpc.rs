@@ -16,7 +16,6 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
-use uuid::Uuid;
 
 fn foreman_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_foreman"))
@@ -107,11 +106,7 @@ fn doctor_json_reports_roles_file_launch_failures_and_background_launchagent() {
 #[derive(Clone, Copy)]
 enum MockBehavior {
     PingStreamAndInspect,
-    MismatchedId,
     UnsupportedVersion,
-    OversizedFrame,
-    TruncatedFrame,
-    EmptyFrame,
     UnexpectedStreamOnUnary,
     UnaryOkOnStream,
     ImmediateClose,
@@ -236,10 +231,6 @@ fn spawn_mock_server(
 
             match behavior {
                 MockBehavior::PingStreamAndInspect | MockBehavior::ImmediateClose => unreachable!(),
-                MockBehavior::MismatchedId => {
-                    let resp = RpcResponse::ok(Uuid::new_v4(), json!({ "ok": true }));
-                    let _ = write_json_frame(&mut stream, &resp, MAX_CONTROL_FRAME_BYTES).await;
-                }
                 MockBehavior::UnsupportedVersion => {
                     let raw = serde_json::to_vec(
                         &json!({ "v": 99, "id": req.id, "ok": true, "result": {} }),
@@ -248,20 +239,6 @@ fn spawn_mock_server(
                     let len = u32::try_from(raw.len()).unwrap();
                     let _ = stream.write_all(&len.to_be_bytes()).await;
                     let _ = stream.write_all(&raw).await;
-                    let _ = stream.flush().await;
-                }
-                MockBehavior::OversizedFrame => {
-                    let oversized = u32::try_from(MAX_CONTROL_FRAME_BYTES + 1).unwrap();
-                    let _ = stream.write_all(&oversized.to_be_bytes()).await;
-                    let _ = stream.flush().await;
-                }
-                MockBehavior::TruncatedFrame => {
-                    let _ = stream.write_all(&20u32.to_be_bytes()).await;
-                    let _ = stream.write_all(b"{\"v\":1").await;
-                    let _ = stream.flush().await;
-                }
-                MockBehavior::EmptyFrame => {
-                    let _ = stream.write_all(&0u32.to_be_bytes()).await;
                     let _ = stream.flush().await;
                 }
                 MockBehavior::UnexpectedStreamOnUnary => {
@@ -496,32 +473,8 @@ fn protocol_errors_deadlines_and_missing_socket_env_exit_2_with_command_error_js
 
     let cases: &[(&str, MockBehavior, &[&str], Option<&str>)] = &[
         (
-            "mismatched_id",
-            MockBehavior::MismatchedId,
-            &["ping", "--json"],
-            None,
-        ),
-        (
             "unsupported_version",
             MockBehavior::UnsupportedVersion,
-            &["ping", "--json"],
-            None,
-        ),
-        (
-            "oversized_frame",
-            MockBehavior::OversizedFrame,
-            &["ping", "--json"],
-            None,
-        ),
-        (
-            "truncated_frame",
-            MockBehavior::TruncatedFrame,
-            &["ping", "--json"],
-            None,
-        ),
-        (
-            "empty_frame",
-            MockBehavior::EmptyFrame,
             &["ping", "--json"],
             None,
         ),

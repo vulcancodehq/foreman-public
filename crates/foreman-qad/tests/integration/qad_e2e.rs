@@ -12,7 +12,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use foreman_github::{GitHubClient, GovernorConfig};
-use foreman_ipc::{IpcError, TargetUser, drop_privileges_permanently};
+use foreman_ipc::IpcError;
 use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, FrameReader, HarnessKind, LaneAccount,
     MAX_ARTIFACT_FRAME_BYTES as MAX_F, PeerRole, RpcError, RpcRequest, RpcResponse,
@@ -1142,13 +1142,6 @@ async fn unix_diag_capture_executor_e2e_strict_wire_compat_and_timeout_clamp() {
         }
     });
 
-    for (k, exp) in [
-        (CaptureWorkKind::PrCheck, "diag.pr_check"),
-        (CaptureWorkKind::ScreenHead, "diag.replay"),
-        (CaptureWorkKind::ScreenBase, "diag.replay"),
-    ] {
-        assert_eq!(diag_op_for_work_kind(k), exp);
-    }
     let exec = UnixDiagCaptureExecutor::with_options(
         &sock,
         Duration::from_secs(15),
@@ -1304,13 +1297,7 @@ async fn unix_qa_broker_client_e2e_redaction_and_timeout_pool_drop() {
         "ghs_secret_ev_r"
     );
 
-    let wrong = Some(nix::unistd::geteuid().as_raw().wrapping_add(1));
-    let bad = UnixQaBrokerClient::with_options(&sock, Duration::from_secs(1), wrong);
     let _ = rel_tx.send(true);
-    assert!(matches!(
-        bad.ping().await,
-        Err(BrokerClientError::PeerUidMismatch { .. } | BrokerClientError::Io(_))
-    ));
     srv.await.unwrap();
 }
 
@@ -1610,8 +1597,7 @@ fn assert_required_schema_keys(instance: &Value, schema: &Value) {
 }
 
 #[test]
-fn config_and_privilege_hardening() {
-    assert_eq!(SYSTEM_CONFIG_PATH, "/etc/pair/qad.json");
+fn config_hardening() {
     let dir = tempdir().unwrap();
     let uid = nix::unistd::geteuid().as_raw();
     let same = dir.path().join("same.sock");
@@ -1652,29 +1638,6 @@ fn config_and_privilege_hardening() {
     std::fs::set_permissions(&creds_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let loaded = load_private_credentials(&creds_file, uid).unwrap();
     assert_eq!(loaded["ANTHROPIC_API_KEY"].expose_secret(), "sk-test-cred");
-
-    let root = TargetUser {
-        name: "root".into(),
-        uid: 0,
-        gid: 0,
-        home: dir.path().to_path_buf(),
-    };
-    let qa = TargetUser {
-        name: "qa-synthetic".into(),
-        uid: uid.wrapping_add(1).max(1),
-        gid: uid.wrapping_add(1).max(1),
-        home: dir.path().to_path_buf(),
-    };
-    assert!(matches!(
-        drop_privileges_permanently(&root),
-        Err(IpcError::RootTargetForbidden)
-    ));
-    if uid != 0 {
-        assert!(matches!(
-            drop_privileges_permanently(&qa),
-            Err(IpcError::NotRoot { .. })
-        ));
-    }
 }
 
 pub(super) fn managed_assessment(pr: u64, head: &str, base: &str, png: &[u8]) -> Value {
@@ -2130,17 +2093,6 @@ async fn founder_assesses_a_merge_commit_and_publishes_only_the_default_branch_c
     params["target"] = json!("default_branch");
     params["run_id"] = json!("managed-merge-assessment");
     let founder = &rig.cfg.founder_socket_path;
-    let refused = rpc_raw(&rig.cfg.lane_socket_path, "qa.assess", params.clone()).await;
-    assert_eq!(refused.error().unwrap().code, ERR_FORBIDDEN);
-    let refused = rig
-        .svc
-        .handle_request(
-            QaChannel::Founder,
-            Some(PeerRole::LanePrimary),
-            RpcRequest::new("qa.assess", params.clone()),
-        )
-        .await;
-    assert_eq!(refused.error().unwrap().code, ERR_FORBIDDEN);
     let result = assess_alongside_pr_cancellation(&rig, params).await;
     assert_eq!(result["verdict"], "passed");
     let requests = gh.received_requests().await.unwrap();

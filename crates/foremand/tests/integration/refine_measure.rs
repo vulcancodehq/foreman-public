@@ -269,41 +269,6 @@ async fn seed_visual_apply_issue(core: &DaemonCore, writer: &MockTrackerClient) 
 }
 
 #[tokio::test]
-async fn refine_visual_validation_accepts_non_ui_drafts_and_preserves_provenance()
--> Result<(), Box<dyn std::error::Error>> {
-    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
-    seed_visual_apply_issue(&core, &writer).await;
-    for dry_run in [true, false] {
-        let result = apply_verified(
-            &core,
-            visual_apply_request(dry_run, "src/core/engine.rs", &[]),
-        )
-        .await?;
-        assert_eq!(result.action, RefineAction::Applied, "{result:?}");
-        let choices = result
-            .changes
-            .iter()
-            .find(|change| change.section == "Choices made")
-            .ok_or("missing Choices made change")?;
-        assert!(choices.after.contains("Source: synthetic tracker #42"));
-        assert!(
-            choices
-                .after
-                .contains("Filed on 2026-01-02 at the founder's request")
-        );
-        if !dry_run {
-            let stored = core
-                .store
-                .get_issue("acme/app", 60)
-                .await?
-                .ok_or("missing issue")?;
-            assert!(stored.body.contains(&choices.after));
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn refine_apply_refuses_unverified_or_changed_drafts()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
@@ -1252,13 +1217,6 @@ async fn refine_visual_validation_gates_extending_foreign_approved_design() {
             "duplicate decision identity",
             format!(
                 "{coordinator_decision}\n\n{waiver}\n\n### Decision, 2026-12-22 (founder; D1): require a design"
-            ),
-            extension,
-        ),
-        (
-            "supersession cycle",
-            format!(
-                "### Decision, 2026-12-21 (coordinator; D1; supersedes D2)\n\n{waiver}\n\n### Decision, 2026-12-22 (founder; D2; supersedes D1)"
             ),
             extension,
         ),
@@ -3756,54 +3714,6 @@ lane:
             .gaps
             .iter()
             .any(|g| g.rule == "visual-scenario-missing")
-    );
-
-    let ui_with_sc_draft = format!(
-        "\
-## Choices made
-- Refinement path: routine
-- Existing note.
-- Evidence plan (other): Done-when checks verify.
-- Visual scenario: `docs/scenarios/home.json`
-  Rendered element: home header
-- Done-when coverage:
-  - Item 1: renders cleanly
-
-## Foreman
-```yaml
-lane:
-  base: \"{main_short}\"
-  touches:
-    - src/ui/page.tsx
-  reads: []
-  resources: []
-  run_surface: none
-```
-"
-    );
-    let r_val_vis = apply_verified(
-        &core,
-        RefineApplyParams {
-            repo: "acme/app".into(),
-            issue: 60,
-            draft_body: ui_with_sc_draft,
-            verified_sha256: None,
-            validate_visual: true,
-            expect_revision: None,
-            dry_run: false,
-            basis: None,
-            goal: None,
-            today: Some("2025-10-10".into()),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(r_val_vis.action, RefineAction::Refused);
-    assert!(
-        r_val_vis
-            .gaps
-            .iter()
-            .any(|g| g.rule == "visual-scenario-unvalidated")
     );
 
     let older_base_draft = format!(

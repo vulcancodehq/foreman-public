@@ -14,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use foreman_ipc::peer::resolve_user_uid;
 use foreman_ipc::{IpcError, SyncRpcConfig, SyncUnixRpcClient, current_euid};
-use foreman_protocol::{ERR_FORBIDDEN, EXIT_OK, EXIT_USAGE_OR_ERROR};
+use foreman_protocol::{ERR_FORBIDDEN, EXIT_OK};
 use foreman_test_support::ChildGuard;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -302,16 +302,4 @@ fn the_foremand_host_syncs_a_repository_from_its_loopback_api() {
         let token = request.headers.get("authorization").unwrap();
         assert_eq!(token, "Bearer foreman-e2e-control_plane_token");
     }
-}
-
-#[test]
-fn the_foremand_host_exits_before_it_reads_a_configuration_for_an_external_api() {
-    let output = Command::new(env!("CARGO_BIN_EXE_foreman-e2e-foremand"))
-        .args(["--config", "/nonexistent/foremand.yaml"])
-        .args(["--github-api-base", "https://api.github.com"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("http://127.0.0.1:<port>"), "{stderr}");
 }

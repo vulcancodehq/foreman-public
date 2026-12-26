@@ -178,6 +178,31 @@ for (const packageName of ["publish-backlog", "develop-product"])
         assert.equal(verified.code, 0, JSON.stringify(verified.report));
         assert.equal((await h.call("release")).code, 0);
         checkFinal(h);
+        if (packageName === "publish-backlog" && process.env.FOREMAN_BIN) {
+          const binary = process.env.FOREMAN_BIN;
+          const probe = await probeForeman(binary);
+          assert.equal(probe.status, "ok", probe.message);
+          const snapshot = h.adapter.snapshot();
+          const snapshotPath = join(h.dir, "final-snapshot.json");
+          const configPath = join(h.dir, "foreman.json");
+          writeFileSync(snapshotPath, JSON.stringify(snapshot));
+          writeFileSync(configPath, snapshot.config);
+          const lint = await runFile(binary, [
+            "lint",
+            "--snapshot",
+            snapshotPath,
+            "--config",
+            configPath,
+            "--json",
+          ]);
+          assert.equal(lint.code, 0, `${name}: ${lint.stderr} ${lint.stdout}`);
+          assert.deepEqual(
+            JSON.parse(lint.stdout).findings.filter(
+              (finding) => finding.severity === "error",
+            ),
+            [],
+          );
+        }
         const count = h.adapter.mutations.length;
         for (const step of ["apply", "verify", "release"]) await h.call(step);
         assert.equal(h.adapter.mutations.length, count);
@@ -265,44 +290,6 @@ test("human content edit refuses verification and release without removing holds
   }
 });
 
-test("intentional hold survives release; both package previews agree", async () => {
-  const standalone = await harness("mobile", "publish-backlog");
-  const guided = await harness("mobile", "develop-product");
-  try {
-    for (const h of [standalone, guided]) {
-      h.manifest.items
-        .find((item) => item.key === "purchase")
-        .labels.push("foreman: hold");
-      writeFileSync(h.manifestPath, JSON.stringify(h.manifest));
-    }
-    const first = await standalone.call("preview");
-    const second = await guided.call("preview");
-    assert.equal(first.code, 0, JSON.stringify(first.report));
-    assert.deepEqual(second, first);
-    for (const h of [standalone, guided])
-      writeFileSync(h.reportPath, JSON.stringify(first.report));
-    for (const step of ["apply", "verify", "release"]) {
-      const one = await standalone.call(step);
-      const two = await guided.call(step);
-      assert.equal(one.code, 0, JSON.stringify(one.report));
-      assert.deepEqual(two, one);
-    }
-    checkFinal(standalone);
-    checkFinal(guided);
-    const purchase = [...standalone.adapter.issues.values()].find(
-      (issue) => issue.title === "Offer and restore optional purchase",
-    );
-    assert.ok(purchase.labels.some((label) => label.name === "foreman: hold"));
-    assert.equal(
-      standalone.adapter.mutations.filter((m) => m.kind === "release").length,
-      standalone.manifest.items.length - 1,
-    );
-  } finally {
-    standalone.cleanup();
-    guided.cleanup();
-  }
-});
-
 test("recorded Foreman contract agrees with documented package", async () => {
   const skill = readFileSync(
     join(root, "skills/publish-backlog/SKILL.md"),
@@ -316,51 +303,3 @@ test("recorded Foreman contract agrees with documented package", async () => {
   ])
     assert.ok(skill.includes(value), value);
 });
-
-test(
-  "installed Foreman validates final offline snapshots when FOREMAN_BIN is set",
-  {
-    skip:
-      !process.env.FOREMAN_BIN &&
-      "FOREMAN_BIN not set; real CLI contract verification unavailable",
-  },
-  async () => {
-    const binary = process.env.FOREMAN_BIN;
-    const probe = await probeForeman(binary);
-    assert.equal(probe.status, "ok", probe.message);
-    for (const name of ["mobile", "web-b2b"]) {
-      const h = await harness(name, "publish-backlog");
-      try {
-        writeFileSync(
-          h.reportPath,
-          JSON.stringify((await h.call("preview")).report),
-        );
-        assert.equal((await h.call("apply")).code, 0);
-        assert.equal((await h.call("verify")).code, 0);
-        assert.equal((await h.call("release")).code, 0);
-        const snapshot = h.adapter.snapshot();
-        const snapshotPath = join(h.dir, "final-snapshot.json");
-        const configPath = join(h.dir, "foreman.json");
-        writeFileSync(snapshotPath, JSON.stringify(snapshot));
-        writeFileSync(configPath, snapshot.config);
-        const lint = await runFile(binary, [
-          "lint",
-          "--snapshot",
-          snapshotPath,
-          "--config",
-          configPath,
-          "--json",
-        ]);
-        assert.equal(lint.code, 0, `${name}: ${lint.stderr} ${lint.stdout}`);
-        assert.deepEqual(
-          JSON.parse(lint.stdout).findings.filter(
-            (finding) => finding.severity === "error",
-          ),
-          [],
-        );
-      } finally {
-        h.cleanup();
-      }
-    }
-  },
-);

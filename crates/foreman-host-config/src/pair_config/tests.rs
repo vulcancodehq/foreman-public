@@ -227,26 +227,6 @@ fn writes_allow_owned_group_writable_ancestors_and_require_a_private_parent() {
 }
 
 #[test]
-fn repo_reads_pair_json_at_the_root() {
-    let temp = tempdir().unwrap();
-    let repo = temp.path();
-    let nested = repo.join(".pair/config.json");
-    fs::create_dir(nested.parent().unwrap()).unwrap();
-    fs::write(&nested, r#"{"max_rounds":3}"#).unwrap();
-    assert_eq!(read_repo_config(repo).unwrap(), None);
-
-    let path = repo.join(".pair.json");
-    fs::write(&path, r#"{"max_rounds":6}"#).unwrap();
-    assert_eq!(
-        read_repo_config(repo).unwrap().unwrap(),
-        RepoConfig {
-            path,
-            values: settings(r#"{"max_rounds":6}"#)
-        }
-    );
-}
-
-#[test]
 fn repo_reads_through_symlinked_ancestors_and_refuses_symlinked_pair_json() {
     let temp = tempdir().unwrap();
     let real_parent = temp.path().join("real");

@@ -97,10 +97,6 @@ Imported on 2026-10-14 from [vulcancodehq/skills](https://github.com/vulcancodeh
 | `packages/workflow/tests/publish-backlog/fixtures/decisions-snapshot.json` | `Foreman #351 (local)` | `bed625c0a970292e65f5e40cf873f0c165b3676c` | adapted | |
 
 | `packages/workflow/skills/create-verification-recipe/references/recipe-maintenance.md` | `Foreman #362 (local)` | `b485a444ea309e07df944da08fa61a60e86a48e8` | adapted | |
-| `packages/workflow/tests/create-verification-recipe/fixtures/broken/drive-wrong-port.mjs` | `Foreman #362 (local)` | `44629373d309448563f233ddf0d46a49ad8d0c41` | adapted | |
-| `packages/workflow/tests/create-verification-recipe/fixtures/drift/stale-list-notes.md` | `Foreman #362 (local)` | `ff1d21ce1a5aeb41e13d9cb3091da78811632c15` | adapted | |
-| `packages/workflow/tests/create-verification-recipe/fixtures/drift/extended-app/server.mjs` | `Foreman #362 (local)` | `10e3ebb59942a5e883ced19476a77a01ab0e109f` | adapted | |
-| `packages/workflow/tests/create-verification-recipe/fixtures/drift/regressed-app/server.mjs` | `Foreman #362 (local)` | `3b3b553ce0224047d5214de5e9ba1ea8e72c95df` | adapted | |
 
 | `packages/workflow/tests/hermetic/hermetic.test.mjs` | `Foreman #418 (local)` | `eaf5874174843b380dfab91291d681d90f68d0cc` | adapted | |
 
@@ -135,7 +131,7 @@ Foreman #359 adds the original audit-comments skill, its deterministic helpers a
 
 Foreman #363 adapts learn-from-failures with ordered structural enforcement and synthetic cases. It adapts ideas from cursor/plugins pstack `correct` and `encode-lessons` (MIT, Copyright (c) 2026 Lauren Tan). Wording is original; no sentences copied and no NOTICE required.
 
-Foreman #362 adds recipe maintenance guidance and fixture scenarios, adapting the recipe skill and exercise test. Rows marked `Foreman #362 (local)` record introduction blob IDs for the new reference and fixtures.
+Foreman #362 adds recipe maintenance guidance, adapting the recipe skill. The row marked `Foreman #362 (local)` records the introduction blob ID for the new reference.
 
 - New local files: `tests/hermetic.mjs` isolates the test environment from host configuration.
 

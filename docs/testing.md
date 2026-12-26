@@ -102,6 +102,22 @@ Evaluate a Git range with `--base <ref> --head <ref>`. Range mode reads the mani
 
 Evaluation with `--json` returns the per-path `files`, the ordered `floor_suites`, the `skip_e2e` flag, `unmapped_files`, and `ignored_release_metadata`. Success exits `0`. Usage and execution errors exit `2`.
 
+## Tests that caught real regressions
+
+These tests failed in CI between 2026-12-10 and 2026-12-26 because the product was wrong, or because a change to a CLI interface merged without its callers. Keep them when you remove tests.
+
+| Test                                                                            | What it caught                                                      |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `concurrent_store_open_serializes_initial_migrations_cleanly`                   | `SQLITE_BUSY` when several processes open the store (#1560)         |
+| `graceful_shutdown_drains_in_flight_writes_and_rejects_post_shutdown_ops`       | Writes lost when they queue behind shutdown (#1639)                 |
+| `founder_policy_and_safe_socket_bind`                                           | A socket lock that outlived its guard (#1665)                       |
+| `dual_socket_channel_peer_isolation_and_lane_saturation_cannot_starve_founder`  | IPC permits released after the connection closed (#1713)            |
+| `events_subscribe_replays_streams_live_recovers_lag_and_releases_permit_on_eof` | The same permit ordering, on event streams (#1713)                  |
+| `opened_non_ui_pull_publishes_visual_classification`                            | A Visual QA gate revoked after a missing file listing (#1888)       |
+| `output_is_logged_scrubbed_and_accounted_for`                                   | A lane log still open after its capture reported completion (#2033) |
+| `land_cursor_anchoring_typed_events_and_lane_socket_against_real_foremand`      | A `pair land --park-armed` exit status that changed (#1803)         |
+| `entry_routes_resolve_in_host_order_and_keep_raw_workflow_queries`              | A field moved out of the route listing (#1853)                      |
+
 ## Remove obsolete coverage with the change
 
 Delete or rewrite tests of removed behaviour, superseded wording or repeated cases in the same PR, and list them in its body. Never delete or weaken a test of a critical path's current behaviour to make a change pass. Existing tests that this change does not make obsolete stay outside that cleanup.

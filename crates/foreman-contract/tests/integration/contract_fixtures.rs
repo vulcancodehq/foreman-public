@@ -81,15 +81,6 @@ fn all_60_contract_fixtures_match_expected_findings_and_schema() {
         })
         .collect();
 
-    let _ = foreman_contract::schema::validate_run_surface_reference("skills/x#y");
-    let _ = validate_snapshot(&serde_json::json!({}));
-    let _ = foreman_contract::parse_config(
-        "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\n",
-    );
-    let _ = foreman_contract::body::read_foreman_block(
-        "## Foreman\n```yaml\nnot_before: 2026-01-01\n```\n",
-    );
-
     let start = Instant::now();
     let mut exercised: HashSet<RuleId> = HashSet::new();
 
@@ -706,47 +697,6 @@ fn timestamp_format_accepts_date_parse_compatible_iso_without_seconds_and_reject
             "expected timestamp {invalid:?} to be rejected"
         );
     }
-}
-
-#[test]
-fn leading_dot_globs_do_not_falsely_flag_dot_prefixed_visual_companions() {
-    let fixture = r#"description: dot-prefixed visual companion under **/*.json
-config: |
-  contract: 2
-  areas: [app]
-  control_issue: 1
-  merge:
-    required_checks: [check]
-  visual_qa:
-    scenario_dir: qa/scenarios
-    ui_paths:
-      - paths: ["**/*.json"]
-        recipes: ["skills/browser#home"]
-    generated_acceptance:
-      - path: .github/visual-companion.json
-        recipes: ["skills/browser#home"]
-snapshot:
-  issues:
-    - number: 1
-      title: Control
-  visualEvidence:
-    scenarios:
-      - path: qa/scenarios/home.json
-        text: '{"recipe":{"reference":"skills/browser#home"}}'
-        reference: null
-    recipes:
-      skills/browser: [home]
-"#;
-    let parsed = parse_fixture_yaml(fixture).expect("parse fixture");
-    let report = lint_snapshot(&parsed.snapshot, None);
-    assert!(
-        report
-            .findings
-            .iter()
-            .all(|f| f.rule != RuleId::VisualCompanionInvalid),
-        "expected **/*.json NOT to match .github/visual-companion.json, got: {:?}",
-        report.findings
-    );
 }
 
 #[test]

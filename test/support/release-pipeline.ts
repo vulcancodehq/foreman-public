@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { jsonRecord } from "../../scripts/distribution/json.ts";
+import { mirrorBuildTitle } from "../../scripts/mirror-ci-poll.ts";
 import { rows, type Fields } from "../../scripts/packaging/json-fields.ts";
 import { RELEASE_TARGETS } from "../../scripts/packaging/homebrew.ts";
 import type { PromotionRecord } from "../../scripts/packaging/promotion-record.ts";
@@ -65,16 +66,14 @@ export const run = (
   ...fields,
 });
 
-interface Verification {
-  tag?: string;
-  request?: string;
-  conclusion?: Conclusion;
-}
+type VerificationFields = Partial<
+  Record<"tag" | "request", string> & { conclusion: Conclusion }
+>;
 
 export const verifyRun = (
   id: number,
   times: readonly [number, number],
-  { tag = TAG, request = requestId(1), conclusion }: Verification = {},
+  { tag = TAG, request = requestId(1), conclusion }: VerificationFields = {},
 ) =>
   run(id, times, {
     conclusion,
@@ -259,7 +258,8 @@ export class FakePipeline {
   }
 
   built(conclusion: Conclusion) {
-    this.runs["build-binaries.yml"] = [run(IDS.build, [2, 10], { conclusion })];
+    const fields = { conclusion, display_title: mirrorBuildTitle(TAG) };
+    this.runs["build-binaries.yml"] = [run(IDS.build, [2, 10], fields)];
     this.jobs[IDS.build] = targets(conclusion);
   }
 
@@ -319,9 +319,8 @@ export class FakePipeline {
   }
 
   promoted(route: PromotionRecord["route"] = "live_run") {
-    this.verified("success", route === "exemption" ? "skipped" : "success");
-    const done = run(IDS.promote, [20, 21], { conclusion: "success" });
-    this.runs["promote-release.yml"] = [done];
+    this.promoting("success");
+    if (route === "exemption") this.verified("success", "skipped");
     this.records.set(`candidates/${TAG}.json`, candidateRecord("promoted"));
     this.records.set(`promotions/${requestId(1)}.json`, promotionRecord(route));
     this.releases[0] = githubRelease(TAG);
@@ -351,11 +350,16 @@ export class FakePipeline {
   };
 
   read(endpoint: string, jq = ""): unknown {
-    const [resource = ""] = endpoint.split("?");
+    const [resource = "", query] = endpoint.split("?");
     const workflow = /actions\/workflows\/(.+)\/runs$/.exec(resource)?.[1];
-    if (workflow) return { workflow_runs: this.runs[workflow] ?? [] };
-    const [, id, list] =
-      /actions\/runs\/(\d+)(?:\/(\w+))?$/.exec(resource) ?? [];
+    const branch = new URLSearchParams(query).get("branch");
+
+    const isListed = ({ head_branch = "main" }: Fields) =>
+      !branch || head_branch === branch;
+
+    if (workflow)
+      return { workflow_runs: (this.runs[workflow] ?? []).filter(isListed) };
+    const [, id, list] = /\/runs\/(\d+)(?:\/(\w+))?$/.exec(resource) ?? [];
     if (id) return this.readRun(Number(id), list);
     const state = resource.split("/git/")[1];
 

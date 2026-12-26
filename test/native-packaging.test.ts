@@ -222,23 +222,20 @@ const fallbackInput = { type: "boolean", required: false, default: false };
 test("the public build workflow runs the hosted matrix with no secrets and pinned actions", () => {
   const yaml = readFileSync(join(WORKFLOWS, "build-binaries.yml"), "utf8");
   const workflow = verifyBuildWorkflow(yaml, "build-binaries.yml");
-  assert.doesNotMatch(
-    yaml,
-    /environment:|secrets|create-github-app-token|rust-cache/,
-  );
+  assert.doesNotMatch(yaml, /environment:|secrets|create-github-app-token/);
   const jobs = workflow.get("jobs");
   assert.ok(isMap(jobs));
   assert.equal(jobs.items.length, 1);
+  const { on } = jsonRecord(workflow.toJS());
+  assert.deepEqual(Object.keys(jsonRecord(on)), ["workflow_dispatch"]);
   assert.partialDeepStrictEqual(workflow.toJS(), {
     on: {
-      push: { tags: ["v*"] },
       workflow_dispatch: {
         inputs: { tag: { type: "string", required: true } },
       },
     },
     concurrency: {
-      group:
-        "foreman-mirror-build-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}",
+      group: "foreman-mirror-build-${{ inputs.tag }}",
       "cancel-in-progress": false,
     },
     jobs: {
@@ -320,7 +317,9 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
       },
     },
   });
+  assert.equal(ci.getIn(["concurrency", "queue"]), undefined);
   assert.partialDeepStrictEqual(ci.toJS(), {
+    concurrency: { "cancel-in-progress": true },
     jobs: {
       "mirror-ci": {
         if: "${{ github.repository == 'vulcancodehq/foreman' && vars.MIRROR_CI_ENABLED != 'false' && inputs.local_fallback != true }}",

@@ -1,8 +1,7 @@
 name: Build Native Binaries
+run-name: Build Native Binaries ${{ inputs.tag }}
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -14,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: foreman-mirror-build-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  group: foreman-mirror-build-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -40,7 +39,7 @@ jobs:
         id: release
         shell: bash
         env:
-          tag: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          tag: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
@@ -68,6 +67,10 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+          cache-on-failure: false
       - name: Build native release binaries
         shell: bash
         env:

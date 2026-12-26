@@ -14,11 +14,9 @@ on:
 permissions:
   contents: read
 
-# Shared runners must not start another run's files during the serial group.
 concurrency:
   group: foreman-ci-tests
-  cancel-in-progress: false
-  queue: max
+  cancel-in-progress: true
 
 jobs:
   mirror-ci:

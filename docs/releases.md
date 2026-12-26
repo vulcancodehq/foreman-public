@@ -116,17 +116,23 @@ During publication from the signed tag, the job verifies the tag and release dif
 
 Each checksum contains `<sha256>  <asset-name>`. The archive has one top-level `foreman-distribution-X.Y.Z/` directory. All assets are uploaded with `--clobber` while the release is a draft; a refreshed release lookup must show exactly those three names before finalization. Both the initial lookup and refreshed reconciliation start at page 1 of the REST releases listing using the release App credentials, so interrupted drafts remain visible. Each subprocess requests one page of 100 releases and projects only the unfiltered page count and each matching release's identity, publication state and asset metadata before returning output. Lookup continues through pages without a match and past the first match until a short page (including an empty page after a full final page), refusing duplicate tags on any page. Historical release notes never enter the captured output. Missing or stray assets stop finalization. A retry completes the same tag without version drift or duplicate names; archive bytes may differ on retry, and the archive and checksum are replaced together. The verified draft updates the draft intent with its release ID and asset digests. The release script skips published releases and older tags.
 
-`release.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. A repair checks that the existing mirror tag has the same tree and dispatches a fresh build. The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles, each with a `share/foreman/THIRD_PARTY_NOTICES.md` generated offline from the target's crates, and retains the three target artifacts for one day.
+`release.yml` calls `release-binaries.yml` with the signed private tag. The private `mirror-build` job uses `MIRROR_PUSH_TOKEN` to copy the tagged tree to `vulcancodehq/foreman-public` under the same tag name. For an existing mirror tag, it checks that the tag has the same tree. It then dispatches a build with the tag as input.
+
+The public [build-binaries.yml workflow](../.github/workflows/build-binaries.yml) compiles and smoke-checks the native binaries on `macos-15`, `ubuntu-24.04`, and `ubuntu-24.04-arm`. It stages deterministic `.tar.gz` bundles, each with a `share/foreman/THIRD_PARTY_NOTICES.md` generated offline from the target's crates, and retains the three target artifacts for one day.
+
+The build runs only from `workflow_dispatch` on the public `main`, and checks out the mirror tag. GitHub lets a run read only the caches of its own ref and the default branch, so a run on a tag could not reuse the cache of an earlier release. On `main`, each release reads and updates one `Swatinem/rust-cache` entry per target.
+
+The run's commit is therefore the public `main` commit at dispatch, not the tag commit. `mirror-build` finds the run by workflow, event, branch and its title, `Build Native Binaries <tag>`, and records its commit as `mirror_run_head_sha`. The title separates the builds of two tags that run on the same `main` commit.
 
 The private `publish` job runs only from `main`. It checks out `main`, fetches the requested tag as Git data, and verifies the signed tag against the release key pinned on `main`. It never runs scripts from the tag or trusts a key that the tag supplies. It also requires the tag on GitHub to be the verified tag object, and checks that again immediately before it publishes.
 
 Before it uses a public build, the job checks that:
 
 - The public tag resolves to the expected commit, and that commit has the same tree as the signed private tag.
-- The run used `build-binaries.yml` with the expected commit and event, and its first attempt succeeded. GitHub lists artifacts per run, so a re-run could mix attempts. Start a new build instead of re-running one.
-- The run has exactly one unexpired `native-<target>` artifact with a SHA-256 digest for each target.
+- The run used `build-binaries.yml` with the recorded `main` commit, the expected event and the title of this tag, and its first attempt succeeded. GitHub lists artifacts per run, so a re-run could mix attempts. Start a new build instead of re-running one.
+- The run has exactly one unexpired `native-<target>` artifact with a SHA-256 digest for each target, from that run and commit.
 
-It downloads each artifact by ID, compares the ZIP with its digest, and extracts only the expected archive and checksum. It records the run, artifact IDs and digests as build provenance.
+It downloads each artifact by ID, compares the ZIP with its digest, and extracts only the expected archive and checksum. It records the run, its commit, the tag commit, artifact IDs and digests as build provenance.
 
 To build in the private repository, set `MIRROR_CI_ENABLED=false` or dispatch `release-binaries.yml` with `local_fallback=true`. Use the fallback for repairs of drafts whose tags were cut before the public build workflow was added. The private matrix retains `CI_MACOS_RUNS_ON`, `CI_RUNS_ON`, and `CI_LINUX_ARM_RUNS_ON` routing for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` respectively.
 

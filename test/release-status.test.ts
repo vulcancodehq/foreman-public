@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { jsonRecord } from "../scripts/distribution/json.ts";
 import { rows, text, type Fields } from "../scripts/packaging/json-fields.ts";
+import { mirrorBuildTitle } from "../scripts/mirror-ci-poll.ts";
 import { releaseStatus, type ReleaseState } from "../scripts/release-status.ts";
 import {
   candidateRecord,
@@ -76,7 +77,9 @@ const inProgress: [string, Phase, Change][] = [
     "building",
     (f) => {
       f.failRelease("release-binaries / mirror-build");
-      f.runs["build-binaries.yml"] = [run(201, [15, 16])];
+      f.runs["build-binaries.yml"] = [
+        run(201, [15, 16], { display_title: mirrorBuildTitle(TAG) }),
+      ];
     },
   ],
   [
@@ -256,6 +259,30 @@ test("a stage reports its own jobs, not those of other stages", async () => {
     change(fake);
     const { json } = await status(fake);
     assert.equal(stageOf(json, name).status, expected);
+  }
+});
+
+test("an unrecorded build is matched by its tag, not by its place on main", async () => {
+  const own = { display_title: mirrorBuildTitle(TAG) };
+  const other = { display_title: mirrorBuildTitle("v1.2.30") };
+  const legacy = { head_branch: TAG, display_title: "chore(mirror): release" };
+  for (const [name, runs, expected] of [
+    ["only another tag on main", [run(202, [3, 4], other)], null],
+    [
+      "below another tag",
+      [run(202, [3, 4], other), run(201, [2, 3], own)],
+      201,
+    ],
+    ["newest of a repair", [run(203, [3, 4], own), run(201, [2, 3], own)], 203],
+    ["tag ref", [run(202, [3, 4], other), run(204, [2, 3], legacy)], 204],
+  ] as const) {
+    const fake = new FakePipeline("building");
+    fake.runs["build-binaries.yml"] = [...runs];
+    const { json } = await status(fake);
+    const url =
+      expected &&
+      `https://github.com/vulcancodehq/foreman-public/actions/runs/${expected}`;
+    assert.equal(stageOf(json, "build-binaries").url, url, name);
   }
 });
 

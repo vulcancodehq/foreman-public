@@ -4,6 +4,7 @@ import {
   nativeArtifacts,
   nativeFiles,
   repo,
+  runSha,
   sha,
   source,
   tag,
@@ -19,8 +20,9 @@ export const downloadOptions = [
   `--run-id=${completed.id}`,
   `--expected-attempt=${completed.run_attempt}`,
   `--expected-sha=${sha}`,
+  `--expected-run-sha=${runSha}`,
   `--expected-tree=${tree}`,
-  "--expected-event=push",
+  "--expected-event=workflow_dispatch",
 ];
 
 export const provenance = {
@@ -29,8 +31,9 @@ export const provenance = {
   mirror_workflow: ".github/workflows/build-binaries.yml",
   mirror_run_id: 42,
   mirror_run_attempt: 1,
-  mirror_event: "push",
+  mirror_event: "workflow_dispatch",
   mirror_tag_sha: sha,
+  mirror_run_head_sha: runSha,
   mirror_tree_sha: tree,
   artifacts: nativeArtifacts.map(({ name, id, digest }) => ({
     name,
@@ -57,17 +60,46 @@ const repacked = (entries: (ZipEntry | undefined)[]): Scenario => {
 export const acceptedBuilds: Record<string, Scenario> = {
   "lightweight tag": {},
   "annotated tag": { ref: annotated },
-  "repair run": { run: { event: "workflow_dispatch" } },
   "unrelated artifact": {
     artifacts: [{ ...first, name: "build-log" }, ...nativeArtifacts],
   },
-  "no artifact run identity": {
-    artifacts: nativeArtifacts.map((item) => ({
-      ...item,
-      workflow_run: undefined,
-    })),
-  },
 };
+
+export const tagPushBuild: Scenario = {
+  run: {
+    event: "push",
+    head_sha: sha,
+    display_title: "chore(mirror): release",
+  },
+  artifacts: nativeArtifacts.map((item) => ({
+    ...item,
+    workflow_run: { id: completed.id, head_sha: sha },
+  })),
+};
+
+const foreignRuns: Record<string, unknown> = {
+  "no run": undefined,
+  "a null run": null,
+  "a malformed run": "malformed",
+  "a run without an ID": { head_sha: runSha },
+  "a run without a commit": { id: completed.id },
+  "another run": { id: 41, head_sha: runSha },
+  "another commit": { id: completed.id, head_sha: source },
+  "the tag commit": { id: completed.id, head_sha: sha },
+};
+
+/** Builds in which one required artifact does not prove that the verified run made it. */
+export const foreignArtifactBuilds = Object.entries(foreignRuns).flatMap(
+  ([name, workflow_run]) =>
+    nativeArtifacts.map((artifact, index): [string, Scenario] => [
+      `${artifact.name} of ${name}`,
+      {
+        artifacts: nativeArtifacts.map((item, i) =>
+          i === index ? { ...artifact, workflow_run } : item,
+        ),
+      },
+    ]),
+);
 
 export const refusedBuilds: Record<string, Scenario> = {
   "wrong tag SHA": { ref: { type: "commit", sha: source } },
@@ -76,7 +108,14 @@ export const refusedBuilds: Record<string, Scenario> = {
     peeled: { type: "commit", sha: source },
   },
   "wrong tag tree": { taggedTree: source },
+  "answer for another run": { run: { id: 41 } },
   "wrong run SHA": { run: { head_sha: source } },
+  "run on the tag commit": { run: { head_sha: sha } },
+  "run for another tag": {
+    run: { display_title: "Build Native Binaries v1.2.4" },
+  },
+  "run without a title": { run: { display_title: undefined } },
+  "tag push run": { run: { event: "push" } },
   "wrong workflow path": { run: { path: ".github/workflows/ci.yml" } },
   "pull request run": { run: { event: "pull_request" } },
   "ongoing run": { run: { status: "in_progress" } },
@@ -95,18 +134,6 @@ export const refusedBuilds: Record<string, Scenario> = {
   },
   "missing artifact digest": {
     artifacts: [{ ...first, digest: undefined }, ...others],
-  },
-  "artifact of another run": {
-    artifacts: [
-      { ...first, workflow_run: { id: 41, head_sha: sha } },
-      ...others,
-    ],
-  },
-  "artifact of another commit": {
-    artifacts: [
-      { ...first, workflow_run: { id: 42, head_sha: source } },
-      ...others,
-    ],
   },
   "ZIP digest mismatch": { zip: zipArchive([...files].reverse()) },
   "not a ZIP": {

@@ -17,7 +17,11 @@ import {
   type MirrorRuntime,
 } from "./mirror-ci-lib.ts";
 import { downloadBuild, type ExpectedBuild } from "./mirror-ci-download.ts";
-import { verifyMirrorRun, type PollOptions } from "./mirror-ci-poll.ts";
+import {
+  mirrorBuildTitle,
+  verifyMirrorRun,
+  type PollOptions,
+} from "./mirror-ci-poll.ts";
 import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
 
@@ -29,6 +33,7 @@ const buildOptions = {
   "run-id": { type: "string" },
   "expected-attempt": { type: "string" },
   "expected-sha": { type: "string" },
+  "expected-run-sha": { type: "string" },
   "expected-tree": { type: "string" },
   "expected-event": { type: "string" },
 } as const;
@@ -190,7 +195,8 @@ async function syncCi(
   );
 }
 
-function syncTag(mirror: Mirror, tag: string) {
+/** Ensures the mirror tag holds the source tree and returns the commit it names. */
+function syncTag(mirror: Mirror, tag: string): string {
   const ref = `refs/tags/${tag}`;
   const source = commitSha(mirror, ref);
   const sourceTree = git(mirror, ["rev-parse", `${ref}^{tree}`]);
@@ -206,10 +212,7 @@ function syncTag(mirror: Mirror, tag: string) {
       remoteGit(checkout, ["fetch", "--depth=1", "--no-tags", "origin", ref]);
       checkMirrorTree(checkout, "FETCH_HEAD", sourceTree);
 
-      return {
-        sha: commitSha(mirror, "FETCH_HEAD", checkout.path),
-        event: "workflow_dispatch",
-      } as const;
+      return commitSha(mirror, "FETCH_HEAD", checkout.path);
     }
     git(mirror, ["checkout", "--detach", "HEAD"], checkout.path);
     stageSnapshot(checkout, ref);
@@ -222,7 +225,7 @@ function syncTag(mirror: Mirror, tag: string) {
     const sha = commitSha(mirror, "HEAD", checkout.path);
     pushTag(checkout, tag);
 
-    return { sha, event: "push" } as const;
+    return sha;
   });
 }
 
@@ -247,13 +250,21 @@ async function syncRelease(
     env,
     runtime,
   );
-  const synced = syncTag(mirror, tag);
-  const { id, attempt } = await verifyMirrorRun(
+  const tagSha = syncTag(mirror, tag);
+  const event = "workflow_dispatch";
+  // A run can read only the Actions caches of its own ref and the default branch.
+  const branch = "main";
+  const { id, attempt, headSha } = await verifyMirrorRun(
     mirror,
-    { workflow: RELEASE_WORKFLOW, ...synced },
+    {
+      workflow: RELEASE_WORKFLOW,
+      event,
+      branch,
+      title: mirrorBuildTitle(tag),
+    },
     {
       ...wait,
-      ref: `refs/tags/${tag}`,
+      ref: branch,
       fields: ["-f", `tag=${tag}`],
       jobs: RELEASE_TARGETS.map((target) => `build (${target})`),
     },
@@ -264,15 +275,16 @@ async function syncRelease(
   if (output)
     appendFileSync(
       output,
-      `mirror_run_id=${id}\nmirror_run_attempt=${attempt}\nmirror_tag_sha=${synced.sha}\nmirror_expected_event=${synced.event}\n`,
+      `mirror_run_id=${id}\nmirror_run_attempt=${attempt}\nmirror_tag_sha=${tagSha}\nmirror_run_head_sha=${headSha}\nmirror_expected_event=${event}\n`,
     );
 }
 
 function expectedBuild(
   values: Partial<Record<keyof typeof buildOptions, string>>,
 ): ExpectedBuild {
-  const object = (name: "expected-sha" | "expected-tree") =>
-    validated(values[name], GIT_SHA_RE, `--${name}`);
+  const object = (
+    name: "expected-sha" | "expected-run-sha" | "expected-tree",
+  ) => validated(values[name], GIT_SHA_RE, `--${name}`);
 
   validated(values["expected-attempt"], /^1$/, "--expected-attempt");
 
@@ -280,6 +292,9 @@ function expectedBuild(
     tag: validated(values.tag, /^v[0-9]+\.[0-9]+\.[0-9]+$/, "--tag"),
     id: Number(validated(values["run-id"], /^[1-9]\d{0,14}$/, "--run-id")),
     sha: object("expected-sha"),
+    ...(values["expected-run-sha"] !== undefined && {
+      runSha: object("expected-run-sha"),
+    }),
     tree: object("expected-tree"),
     event: eventName(values["expected-event"]),
   };

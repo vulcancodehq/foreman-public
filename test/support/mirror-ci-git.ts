@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -81,7 +87,10 @@ function verifyAskpass(askpass: string, env: NodeJS.ProcessEnv) {
   }
 }
 
-function fakeGitHub(jobs: ReturnType<typeof successfulJob>[]) {
+function fakeGitHub(
+  { bare, git }: ReturnType<typeof localRepos>,
+  jobs: ReturnType<typeof successfulJob>[],
+) {
   let dispatches = 0;
 
   const run: MirrorRuntime["run"] = ({ args }) => {
@@ -103,7 +112,7 @@ function fakeGitHub(jobs: ReturnType<typeof successfulJob>[]) {
     assert.ok(workflow, path);
     const query = new URL(path, "https://api.github.com/").searchParams;
     const event = query.get("event");
-    const head_sha = query.get("head_sha");
+    const head_sha = query.get("head_sha") ?? git(bare, "rev-parse", main);
     const workflow_runs =
       event === "workflow_dispatch" && dispatches === 0
         ? []
@@ -127,7 +136,7 @@ async function syncLocalMirror(
   args: string[],
   jobs: ReturnType<typeof successfulJob>[],
 ) {
-  const gh = fakeGitHub(jobs);
+  const gh = fakeGitHub(fixture, jobs);
   let askpass: string | undefined;
   await runMirrorCi([...args, "--mirror-repo", repo], fixture.env, {
     ...systemRuntime,
@@ -162,7 +171,7 @@ async function syncLocalMirror(
 
 export async function verifyLocalMirror(t: TestContext) {
   const fixture = localRepos(t);
-  const { bare, source, git, commit } = fixture;
+  const { bare, source, env, git, commit } = fixture;
   const syncCi = ["sync-ci", "--event=push"];
   commit("checked tree");
   assert.equal(await syncLocalMirror(fixture, syncCi, ciJobs), 0);
@@ -178,8 +187,13 @@ export async function verifyLocalMirror(t: TestContext) {
   git(source, "tag", tag);
   assert.equal(
     await syncLocalMirror(fixture, ["sync-release", "--tag", tag], releaseJobs),
-    0,
+    1,
   );
+  const tagSha = git(bare, "rev-parse", tagRef);
+  assert.notEqual(tagSha, publicMain);
+  const output = readFileSync(env.GITHUB_OUTPUT, "utf8").split("\n");
+  assert.ok(output.includes(`mirror_tag_sha=${tagSha}`));
+  assert.ok(output.includes(`mirror_run_head_sha=${publicMain}`));
   assert.equal(
     git(bare, "rev-parse", `${tagRef}^{tree}`),
     git(source, "rev-parse", `${tagRef}^{tree}`),

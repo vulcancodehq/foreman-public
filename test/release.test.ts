@@ -31,6 +31,7 @@ import {
   verifyVersionTag,
   type Command,
 } from "../scripts/release.ts";
+import { mirrorBuildTitle } from "../scripts/mirror-ci-poll.ts";
 import {
   buildProvenance,
   type PublicationResult,
@@ -38,6 +39,7 @@ import {
 } from "../scripts/packaging/publish-release.ts";
 import { resolveBaseline } from "../scripts/packaging/release-baseline.ts";
 import {
+  parseBuildProvenance,
   parseCandidatePublication,
   parseDraftIntent,
   publisherFromEnv,
@@ -1318,6 +1320,8 @@ test("release records refuse unknown fields, foreign identities and inconsistent
     { build_provenance: build },
     { build_provenance: { ...provenance, artifacts: [] } },
     { build_provenance: { ...provenance, mirror_run_attempt: 2 } },
+    { build_provenance: { ...provenance, mirror_run_head_sha: "beef" } },
+    { build_provenance: { ...provenance, mirror_run_head_sha: null } },
     { baseline_transition: { ...baseline, assets: [] } },
     { baseline_transition: { ...baseline, assets: baseline.assets.slice(1) } },
     { baseline_transition: { ...baseline, mode: "immutable" } },
@@ -1337,6 +1341,31 @@ test("release records refuse unknown fields, foreign identities and inconsistent
       () => parseDraftIntent({ ...draft, ...change }),
       JSON.stringify(change),
     );
+});
+
+test("release records keep the optional commit of the public build run", async () => {
+  const { provenance, setup } = await sharedLab();
+  const p = setup();
+  p.publish();
+  const candidate = parseCandidatePublication(p.candidate());
+  const pending = {
+    ...p.draft,
+    status: "publish_pending",
+    bypassed: false,
+    assets: candidate.assets,
+    baseline_transition: candidate.baseline_transition,
+  };
+  for (const build_provenance of [
+    provenance,
+    { ...provenance, mirror_run_head_sha: "f".repeat(40) },
+  ]) {
+    assert.deepEqual(parseBuildProvenance(build_provenance), build_provenance);
+    for (const [parse, record] of [
+      [parseCandidatePublication, { ...candidate, build_provenance }],
+      [parseDraftIntent, { ...pending, build_provenance }],
+    ] as const)
+      assert.deepEqual(parse(record), record);
+  }
 });
 
 test("publication evidence refuses incomplete or malformed snapshots", async () => {
@@ -1397,6 +1426,58 @@ function stepArguments(script: string, env: NodeJS.ProcessEnv): string[] {
 
   return result.stdout.trim().split("\n");
 }
+
+test("the public build is titled by its tag, checks it out and caches each target", () => {
+  const path = new URL(
+    "../.github/workflows/build-binaries.yml",
+    import.meta.url,
+  );
+  const workflow = parseDocument(readFileSync(path, "utf8"));
+  assert.partialDeepStrictEqual(workflow.toJS(), {
+    "run-name": mirrorBuildTitle("${{ inputs.tag }}"),
+    jobs: {
+      build: {
+        steps: [
+          { id: "release", env: { tag: "${{ inputs.tag }}" } },
+          { with: { "persist-credentials": false } },
+          {
+            uses: "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+            with: {
+              key: "release-${{ matrix.target }}",
+              "cache-on-failure": false,
+            },
+          },
+        ],
+      },
+    },
+  });
+});
+
+test("the download of a public build expects the commit of the synced run", () => {
+  const path = new URL(
+    "../.github/workflows/release-binaries.yml",
+    import.meta.url,
+  );
+  const workflow = parseDocument(readFileSync(path, "utf8"));
+  const name = "Download verified mirror artifacts";
+  const step = stepNames(workflow, "publish").indexOf(name);
+  assert.equal(
+    workflow.getIn(["jobs", "mirror-build", "outputs", "mirror_run_head_sha"]),
+    "${{ steps.sync.outputs.mirror_run_head_sha }}",
+  );
+  assert.equal(
+    workflow.getIn(
+      `jobs.publish.steps.${step}.env.MIRROR_RUN_HEAD_SHA`.split("."),
+    ),
+    "${{ needs.mirror-build.outputs.mirror_run_head_sha }}",
+  );
+  const args = stepArguments(
+    workflowStep("release-binaries.yml", "publish", name),
+    { MIRROR_TAG_SHA: "tag-sha", MIRROR_RUN_HEAD_SHA: "run-sha" },
+  );
+  assert.equal(args[args.indexOf("--expected-sha") + 1], "tag-sha");
+  assert.equal(args[args.indexOf("--expected-run-sha") + 1], "run-sha");
+});
 
 type JobResult = "success" | "failure" | "cancelled" | "skipped";
 

@@ -109,6 +109,8 @@ export type BuildProvenance =
       mirror_run_attempt: 1;
       mirror_event: (typeof RELEASE_EVENTS)[number];
       mirror_tag_sha: string;
+      /** Absent from records of builds that ran on the tag itself. */
+      mirror_run_head_sha?: string;
       mirror_tree_sha: string;
       artifacts: BuildArtifact[];
     }
@@ -341,6 +343,7 @@ function parseProvenanceFields(fields: Fields): BuildProvenance {
     RELEASE_TARGETS.map((target) => `native-${target}`),
     "Invalid artifacts inventory",
   );
+  const runHead = "mirror_run_head_sha";
 
   return {
     mode,
@@ -350,6 +353,7 @@ function parseProvenanceFields(fields: Fields): BuildProvenance {
     mirror_run_attempt: oneOf(fields, "mirror_run_attempt", [1]),
     mirror_event: oneOf(fields, "mirror_event", RELEASE_EVENTS),
     mirror_tag_sha: sha(fields, "mirror_tag_sha"),
+    ...(fields[runHead] !== undefined && { [runHead]: sha(fields, runHead) }),
     mirror_tree_sha: sha(fields, "mirror_tree_sha"),
     artifacts,
   };

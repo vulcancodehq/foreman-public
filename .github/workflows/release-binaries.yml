@@ -71,6 +71,7 @@ jobs:
       mirror_run_id: ${{ steps.sync.outputs.mirror_run_id }}
       mirror_run_attempt: ${{ steps.sync.outputs.mirror_run_attempt }}
       mirror_tag_sha: ${{ steps.sync.outputs.mirror_tag_sha }}
+      mirror_run_head_sha: ${{ steps.sync.outputs.mirror_run_head_sha }}
       mirror_expected_event: ${{ steps.sync.outputs.mirror_expected_event }}
     steps:
       - name: Resolve release tag
@@ -266,12 +267,14 @@ jobs:
           MIRROR_RUN_ID: ${{ needs.mirror-build.outputs.mirror_run_id }}
           MIRROR_RUN_ATTEMPT: ${{ needs.mirror-build.outputs.mirror_run_attempt }}
           MIRROR_TAG_SHA: ${{ needs.mirror-build.outputs.mirror_tag_sha }}
+          MIRROR_RUN_HEAD_SHA: ${{ needs.mirror-build.outputs.mirror_run_head_sha }}
           MIRROR_EXPECTED_EVENT: ${{ needs.mirror-build.outputs.mirror_expected_event }}
           TREE_SHA: ${{ steps.tag.outputs.tree_sha }}
         run: |
           node scripts/mirror-ci.ts download-release --tag "$TAG" \
             --run-id "$MIRROR_RUN_ID" --expected-attempt "$MIRROR_RUN_ATTEMPT" \
             --expected-sha "$MIRROR_TAG_SHA" --expected-tree "$TREE_SHA" \
+            --expected-run-sha "$MIRROR_RUN_HEAD_SHA" \
             --expected-event "$MIRROR_EXPECTED_EVENT" --out-dir dist-native \
             --provenance-out "$RUNNER_TEMP/build-provenance.json"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

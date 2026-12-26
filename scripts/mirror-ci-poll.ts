@@ -7,12 +7,27 @@ import {
   type MirrorEvent,
   type RELEASE_WORKFLOW,
 } from "./mirror-ci-lib.ts";
-import { positiveInteger } from "./packaging/json-fields.ts";
+import { GIT_SHA_RE } from "./packaging/github-api.ts";
+import { matching, positiveInteger } from "./packaging/json-fields.ts";
 
-interface ExpectedRun {
-  workflow: "ci.yml" | typeof RELEASE_WORKFLOW;
-  sha: string;
-  event: MirrorEvent;
+/** The `run-name` that build-binaries.yml gives the build of one tag. */
+export const mirrorBuildTitle = (tag: string) => `Build Native Binaries ${tag}`;
+
+/** A run on a known commit, or a titled dispatch whose commit is known only once it exists. */
+type ExpectedRun =
+  | { workflow: "ci.yml"; event: MirrorEvent; sha: string }
+  | {
+      workflow: typeof RELEASE_WORKFLOW;
+      event: "workflow_dispatch";
+      branch: string;
+      title: string;
+      sha?: string;
+    };
+
+interface VerifiedRun {
+  id: number;
+  attempt: number;
+  headSha: string;
 }
 
 export interface PollOptions {
@@ -40,16 +55,27 @@ export function apiList(
 }
 
 function hasIdentity(run: Record<string, unknown>, expected: ExpectedRun) {
+  const isExpectedSource =
+    expected.workflow === "ci.yml"
+      ? run.head_sha === expected.sha
+      : run.head_branch === expected.branch &&
+        run.display_title === expected.title &&
+        (expected.sha === undefined || run.head_sha === expected.sha);
+
   return (
-    run.head_sha === expected.sha &&
+    isExpectedSource &&
     run.event === expected.event &&
     run.path === `.github/workflows/${expected.workflow}`
   );
 }
 
 function matchingRuns(mirror: Mirror, expected: ExpectedRun) {
-  const { workflow, sha, event } = expected;
-  const path = `actions/workflows/${workflow}/runs?head_sha=${sha}&event=${event}&per_page=20`;
+  const { workflow, event } = expected;
+  const source =
+    expected.workflow === "ci.yml"
+      ? `head_sha=${expected.sha}`
+      : `branch=${expected.branch}`;
+  const path = `actions/workflows/${workflow}/runs?${source}&event=${event}&per_page=20`;
 
   return apiList(mirror, path, "workflow_runs").filter((run) =>
     hasIdentity(run, expected),
@@ -141,7 +167,7 @@ async function discoverRun(
     mirror,
     {
       ...startup,
-      label: `${expected.workflow} ${expected.event} run for ${expected.sha}`,
+      label: `${expected.workflow} ${expected.event} run for ${expected.workflow === "ci.yml" ? expected.sha : expected.title}`,
     },
     () =>
       runs().find((run) => {
@@ -168,7 +194,7 @@ async function verifyJobs(
   mirror: Mirror,
   run: Record<string, unknown>,
   options: RunOptions,
-): Promise<{ id: number; attempt: number }> {
+): Promise<VerifiedRun> {
   const id = runId(run);
   const attempt = positiveInteger(run, "run_attempt");
   mirror.runtime.log(`Public workflow run: ${logText(run.html_url)}`);
@@ -204,23 +230,24 @@ async function verifyJobs(
       `Mirror run ${id} concluded ${logText(run.conclusion)}; jobs without success: ${missing.join(", ") || "none"}`,
     );
 
-  return { id, attempt };
+  return { id, attempt, headSha: matching(run, "head_sha", GIT_SHA_RE) };
 }
 
 export async function verifyMirrorRun(
   mirror: Mirror,
   expected: ExpectedRun,
   options: RunOptions,
-): Promise<{ id: number; attempt: number }> {
+): Promise<VerifiedRun> {
   const initial = await discoverRun(mirror, expected, options);
   const id = runId(initial);
+  const bound = { ...expected, sha: matching(initial, "head_sha", GIT_SHA_RE) };
   const finished =
     initial.status === "completed"
       ? initial
       : await poll(
           mirror,
           { ...options, label: `completion of mirror run ${id}` },
-          () => completedRun(mirror, id, expected),
+          () => completedRun(mirror, id, bound),
         );
 
   return verifyJobs(mirror, finished, options);

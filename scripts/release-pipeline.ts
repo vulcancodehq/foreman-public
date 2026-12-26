@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { jsonRecord } from "./distribution/json.ts";
+import { mirrorBuildTitle } from "./mirror-ci-poll.ts";
 import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import {
   findRelease,
@@ -203,6 +204,17 @@ const targetJobs = (jobs: Job[]) =>
     RELEASE_TARGETS.some((target) => name.endsWith(`build (${target})`)),
   );
 
+function findUnrecordedBuild(github: Reader, tag: string): Run | null {
+  const runs = (branch: string) =>
+    github.runs(MIRROR_REPO, "build-binaries.yml", `&branch=${branch}`);
+
+  const title = mirrorBuildTitle(tag);
+
+  return (
+    runs("main").find((run) => run.title === title) ?? runs(tag)[0] ?? null
+  );
+}
+
 function findBuild(
   github: Reader,
   tag: string,
@@ -215,9 +227,7 @@ function findBuild(
   const local = provenance?.mode === "local_fallback";
   const repo = local ? DEFAULT_REPO : MIRROR_REPO;
   const id = local ? provenance.run_id : provenance?.mirror_run_id;
-  const run = id
-    ? github.run(repo, id)
-    : (github.runs(repo, "build-binaries.yml", `&branch=${tag}`)[0] ?? null);
+  const run = id ? github.run(repo, id) : findUnrecordedBuild(github, tag);
 
   return { local, run, jobs: targetJobs(github.jobs(repo, run)) };
 }

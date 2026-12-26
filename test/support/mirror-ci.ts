@@ -22,21 +22,31 @@ export const repo = "fixture/mirror";
 export const source = "a".repeat(40);
 export const tree = "b".repeat(40);
 export const sha = "c".repeat(40);
+/** Public main at dispatch, after the release was cloned from `sha`. */
+export const runSha = "e".repeat(40);
 export const tag = "v1.2.3";
 export const tagRef = `refs/tags/${tag}`;
 export const annotatedSha = "d".repeat(40);
 const buildPath = ".github/workflows/build-binaries.yml";
 export const completed = {
   id: 42,
-  event: "push",
-  head_sha: sha,
+  event: "workflow_dispatch",
+  head_branch: "main",
+  head_sha: runSha,
+  display_title: `Build Native Binaries ${tag}`,
   status: "completed",
   conclusion: "success",
   run_attempt: 1,
   html_url: `https://github.com/${repo}/actions/runs/42`,
   path: buildPath,
 };
-export const completedCi = { ...completed, path: ".github/workflows/ci.yml" };
+export const completedCi = {
+  ...completed,
+  event: "push",
+  head_sha: sha,
+  display_title: "chore(mirror): sync aaaaaaa",
+  path: ".github/workflows/ci.yml",
+};
 
 export const zipDigest = (zip: Buffer | undefined) =>
   `sha256:${createHash("sha256")
@@ -70,7 +80,7 @@ export const nativeArtifacts = RELEASE_TARGETS.map((target, index) => ({
   name: `native-${target}`,
   digest: zipDigest(nativeZips[index]),
   expired: false,
-  workflow_run: { id: completed.id, head_sha: sha },
+  workflow_run: { id: completed.id, head_sha: runSha },
 }));
 
 type Command = Parameters<MirrorRuntime["run"]>[0];
@@ -140,7 +150,7 @@ export const refusedCiRuns: Record<string, Refusal> = {
     lastRead: "run",
   },
   "run of another workflow": {
-    scenario: { polls: [[completed]] },
+    scenario: { polls: [[{ ...completedCi, path: buildPath }]] },
     lastRead: "runs",
   },
   "run without a workflow path": {
@@ -148,14 +158,48 @@ export const refusedCiRuns: Record<string, Refusal> = {
     lastRead: "runs",
   },
   "completed run of another workflow": {
-    scenario: { polls: [[running]], run: { path: buildPath } },
+    scenario: { polls: [[running]], run: { ...completedCi, path: buildPath } },
     lastRead: "run",
   },
   "completed run without a workflow path": {
-    scenario: { polls: [[running]], run: { path: undefined } },
+    scenario: { polls: [[running]], run: { ...completedCi, path: undefined } },
     lastRead: "run",
   },
 };
+
+const discovered = (run: object): Scenario => ({
+  jobs: releaseJobs,
+  polls: [[], [{ ...completed, ...run }]],
+});
+
+/** Public builds that `sync-release` must refuse, with the last read about them. */
+export const refusedReleaseBuilds: [string, Scenario, Read | undefined][] = [
+  [
+    "mismatched existing tag",
+    { tagExists: true, mirrorTree: source },
+    undefined,
+  ],
+  [
+    "missing target job",
+    { ...discovered({}), jobs: releaseJobs.slice(1) },
+    "jobs",
+  ],
+  ["re-run build", discovered({ run_attempt: 2 }), "jobs"],
+  ["run of another workflow", discovered({ path: completedCi.path }), "runs"],
+  [
+    "run for another tag",
+    discovered({ display_title: "Build Native Binaries v1.2.4" }),
+    "runs",
+  ],
+  ["run on another ref", discovered({ head_branch: tag }), "runs"],
+  ["push run", discovered({ event: "push" }), "runs"],
+  ["malformed run SHA", discovered({ head_sha: "beef" }), "runs"],
+  [
+    "run whose SHA changes before it completes",
+    { ...discovered({ status: "queued" }), run: { head_sha: source } },
+    "run",
+  ],
+];
 
 function gitArgs({ args }: Command): string[] {
   let first = 0;

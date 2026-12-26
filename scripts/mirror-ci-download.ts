@@ -14,7 +14,7 @@ import {
   type Mirror,
   type MirrorEvent,
 } from "./mirror-ci-lib.ts";
-import { apiList } from "./mirror-ci-poll.ts";
+import { apiList, mirrorBuildTitle } from "./mirror-ci-poll.ts";
 import { readZip } from "./packaging/artifact-zip.ts";
 import { peeledTagCommit } from "./packaging/github-api.ts";
 import { RELEASE_TARGETS } from "./packaging/homebrew.ts";
@@ -29,12 +29,17 @@ import { sha256 } from "./packaging/reviewed-notices.ts";
 export interface ExpectedBuild {
   tag: string;
   id: number;
+  /** The commit of the mirror tag. */
   sha: string;
+  /** The commit of the ref that the run was dispatched on. Defaults to `sha`. */
+  runSha?: string;
   tree: string;
   event: MirrorEvent;
 }
 
-function verifySource(mirror: Mirror, { tag, sha, tree }: ExpectedBuild): void {
+type ResolvedBuild = Required<ExpectedBuild>;
+
+function verifySource(mirror: Mirror, { tag, sha, tree }: ResolvedBuild): void {
   if (peeledTagCommit((path) => api(mirror, path), tag) !== sha)
     throw new Error(`Mirror tag ${tag} does not resolve to ${sha}`);
   if (jsonRecord(api(mirror, `git/commits/${sha}`).tree).sha !== tree)
@@ -42,14 +47,18 @@ function verifySource(mirror: Mirror, { tag, sha, tree }: ExpectedBuild): void {
 }
 
 // GitHub lists artifacts per run, not per attempt, so only a first attempt can own them all.
-function verifyRun(mirror: Mirror, { id, sha, event }: ExpectedBuild): void {
+function verifyRun(mirror: Mirror, build: ResolvedBuild): void {
+  const { tag, id, sha, runSha, event } = build;
+  const isTitled = event === "workflow_dispatch" || runSha !== sha;
   const expected = {
+    id,
     path: MIRROR_BUILD_PATH,
-    head_sha: sha,
+    head_sha: runSha,
     event,
     status: "completed",
     conclusion: "success",
     run_attempt: 1,
+    ...(isTitled ? { display_title: mirrorBuildTitle(tag) } : {}),
   };
   const run = api(mirror, `actions/runs/${id}`);
   for (const [field, value] of Object.entries(expected))
@@ -57,7 +66,7 @@ function verifyRun(mirror: Mirror, { id, sha, event }: ExpectedBuild): void {
       throw new Error(`Mirror run ${id} does not have ${field} ${value}`);
 }
 
-function listArtifacts(mirror: Mirror, { id, sha }: ExpectedBuild) {
+function listArtifacts(mirror: Mirror, { id, runSha }: ResolvedBuild) {
   const listing = apiList(
     mirror,
     `actions/runs/${id}/artifacts?per_page=100`,
@@ -71,7 +80,7 @@ function listArtifacts(mirror: Mirror, { id, sha }: ExpectedBuild) {
     if (artifact?.expired !== false || others.length)
       throw new Error(`Mirror run ${id} needs one unexpired ${name} artifact`);
     const { workflow_run: run } = artifact;
-    if (isRecord(run) && (run.id !== id || run.head_sha !== sha))
+    if (!isRecord(run) || run.id !== id || run.head_sha !== runSha)
       throw new Error(`Artifact ${name} belongs to another workflow run`);
 
     return { name, id: artifact.id, digest: artifact.digest };
@@ -96,9 +105,10 @@ export function downloadArtifact(
 /** Writes the native files of one verified first-attempt build and returns its provenance. */
 export function downloadBuild(
   mirror: Mirror,
-  expected: ExpectedBuild,
+  build: ExpectedBuild,
   outDir: string,
 ): BuildProvenance {
+  const expected = { ...build, runSha: build.runSha ?? build.sha };
   verifySource(mirror, expected);
   verifyRun(mirror, expected);
   const provenance = parseBuildProvenance({
@@ -109,6 +119,7 @@ export function downloadBuild(
     mirror_run_attempt: 1,
     mirror_event: expected.event,
     mirror_tag_sha: expected.sha,
+    mirror_run_head_sha: expected.runSha,
     mirror_tree_sha: expected.tree,
     artifacts: listArtifacts(mirror, expected),
   });

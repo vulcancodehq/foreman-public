@@ -8,7 +8,7 @@ use foreman_ipc::cli::CliError;
 
 pub(crate) use attribution::{AttributionArgs, run_attribution};
 pub(crate) use comment_check::{CommentCheckArgs, run_comment_check};
-pub(crate) use config_cmd::{PairConfigArgs, run_pair_config};
+pub(crate) use config_cmd::{PairConfigArgs, launcher_limits, run_pair_config};
 
 pub(crate) fn effective_evidence_repeat() -> Result<Option<String>, CliError> {
     let resolved = config_cmd::resolve_pair_config(None, None)?;

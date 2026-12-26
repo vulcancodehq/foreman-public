@@ -511,6 +511,7 @@ impl LaneLifecycle {
         let attempt_uuid = parse_attempt_uuid(&lane.attempt_id)?;
         if lane.state == LaneState::Resuming
             && let Some(pr_number) = lane.pr_number
+            && !self.core.config.disable_auto_merge
         {
             let event = parked_event(lane, attempt_uuid, pr_number, now);
             let recorded_port = lane.port_base.filter(|_| lane.pid.is_some());
@@ -549,11 +550,14 @@ impl LaneLifecycle {
             }
         } else {
             LaneTransition::Exited {
-                exit_cause: Some(cause),
+                exit_cause: Some(resolved.exit_cause(cause, self.core.config.disable_auto_merge)),
                 ended_at: now,
                 pr_number: resolved.pr(),
             }
         };
+        if !is_unspawned(lane) {
+            self.hand_to_founder(&subject, &resolved).await;
+        }
         let event = resolved.event(&subject, exit, now);
         let updated = self
             .commit_lane_transition(&lane.attempt_id, tr.ending(exits), Some(event), leases)

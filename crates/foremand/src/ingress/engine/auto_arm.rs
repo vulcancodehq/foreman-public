@@ -45,7 +45,7 @@ impl TrackerStateEngine<'_> {
         expected_head: &str,
     ) -> ForemandResult<ArmOutcome> {
         let core = &self.ctx.core;
-        if core.tracker_write().is_none() {
+        if core.tracker_write().is_none() || core.config.disable_auto_merge {
             return Ok(ArmOutcome::NotNeeded);
         }
         let github = GitHubGateway::for_repo(core, name)?;

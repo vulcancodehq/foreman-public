@@ -20,6 +20,8 @@ pub const ERR_GITHUB_ERROR: &str = "github_error";
 /// GitHub's quota is exhausted. The error's `retry_at` says when it resets.
 pub const ERR_RATE_LIMITED: &str = "rate_limited";
 pub const ERR_OUTSIDE_GOAL: &str = "outside_goal";
+/// Refused because the daemon runs with `disable_auto_merge`.
+pub const ERR_PR_ONLY: &str = "pr_only";
 
 /// Empty strict parameter object rejecting any unexpected fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

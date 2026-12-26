@@ -2,11 +2,12 @@ use std::collections::HashSet;
 
 use clap::Args;
 use foreman_ipc::cli::{CliError, JsonView, emit_json_or};
+use foreman_protocol::ERR_PR_ONLY;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::call_operation;
-use crate::local::effective_evidence_repeat;
+use crate::local::{effective_evidence_repeat, launcher_limits};
 use crate::{
     GlobalRpcConfig, validate_git_ref, validate_repo_pr, validate_sha40, validate_sha256_hex,
 };
@@ -67,7 +68,14 @@ pub fn run_merge_plan(cfg: &GlobalRpcConfig<'_>, args: &MergePlanArgs) -> Result
     if let Some(repeat) = effective_evidence_repeat()? {
         params.insert("evidence_repeat".into(), json!(repeat));
     }
-    let res = call_operation(cfg, "reviewer.merge_plan", params)?;
+    let mut res = call_operation(cfg, "reviewer.merge_plan", params)?;
+    if launcher_limits()?.pr_only {
+        res["arm"] = json!(false);
+        match res["reasons"].as_array_mut() {
+            Some(reasons) => reasons.push(json!(ERR_PR_ONLY)),
+            None => res["reasons"] = json!([ERR_PR_ONLY]),
+        }
+    }
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
         let arm = v.bool("arm", false);
@@ -202,6 +210,106 @@ mod tests {
                 assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{stderr}");
                 assert!(stderr.contains("evidence_repeat"), "{stderr}");
                 assert!(calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_pr_only_launcher_never_arms_or_parks_and_disables_visual_qa() {
+        const CHILD: &str = "PAIR_TEST_LAUNCHER_LIMITS";
+        if let Ok(command) = std::env::var(CHILD) {
+            std::process::exit(crate::run_from(command.split_whitespace()));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockUnixRpcServer::start("reviewer.sock", |_, _| {
+            Ok(json!({ "arm": true, "reasons": [], "state": "parked_armed" }))
+        });
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(64));
+        let plan = format!(
+            "pair --json merge-plan --repo acme/app --pr 7 --head {a} --base {b} --base-ref main --default-branch main --declaration-identity {c}"
+        );
+        let park = "pair --json land --repo acme/app --pr 7 --park-armed --issue 42".to_owned();
+        let status = format!("pair --json status-qa --repo acme/app --pr 7 --head {a} --base {b}");
+        let limited = json!({ "config": { "auto_merge": "off", "pr_only": true }, "visual_qa_disabled": true });
+        let manual = json!({ "config": { "auto_merge": "off" } });
+        let open = json!({ "config": { "auto_merge": "squash" } });
+        for (command, launcher, exit, calls, expected) in [
+            (
+                &plan,
+                &limited,
+                EXIT_OK,
+                1,
+                json!({ "arm": false, "reasons": ["pr_only"] }),
+            ),
+            (
+                &plan,
+                &open,
+                EXIT_OK,
+                1,
+                json!({ "arm": true, "reasons": [] }),
+            ),
+            (
+                &plan,
+                &manual,
+                EXIT_OK,
+                1,
+                json!({ "arm": true, "reasons": [] }),
+            ),
+            (
+                &park,
+                &manual,
+                EXIT_OK,
+                1,
+                json!({ "state": "parked_armed" }),
+            ),
+            (
+                &park,
+                &limited,
+                EXIT_OK,
+                0,
+                json!({ "outcome": "hand_back", "cause": "founder_step", "exit": 0 }),
+            ),
+            (&park, &open, EXIT_OK, 1, json!({ "state": "parked_armed" })),
+            (
+                &status,
+                &limited,
+                EXIT_OK,
+                0,
+                json!({ "state": "disabled", "advisory": true, "head_sha": a }),
+            ),
+            (&status, &open, EXIT_USAGE_OR_ERROR, 0, json!({})),
+        ] {
+            let path = dir.path().join("launcher.json");
+            fs::write(&path, launcher.to_string()).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "reviewer_ops::merge_plan::tests::a_pr_only_launcher_never_arms_or_parks_and_disables_visual_qa"])
+                .env_clear()
+                .env(CHILD, command)
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("PAIR_TEST_SYSTEM_CONFIG", dir.path().join("system.json"))
+                .env("PAIR_LAUNCHER_FILE", &path)
+                .env("PAIR_REVIEWER_SOCKET", &server.socket_path)
+                .env(PAIR_REVIEWER_UID_ENV, current_euid().to_string())
+                .env("FOREMAN_SOCKET", &server.socket_path)
+                .env("FOREMAN_DAEMON_UID", current_euid().to_string())
+                .env("PAIR_QA_LANE_SOCKET", dir.path().join("no-qa.sock"))
+                .env(foreman_protocol::FOREMAN_LANE_CAP_ENV, "fixture-capability")
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(exit), "{command}: {stderr}");
+            assert_eq!(
+                std::mem::take(&mut *server.captured.lock().unwrap()).len(),
+                calls,
+                "{command}"
+            );
+            let answer = stdout.find('{').map_or(json!({}), |start| {
+                serde_json::from_str(stdout[start..].trim()).unwrap()
+            });
+            for (field, value) in expected.as_object().unwrap() {
+                assert_eq!(&answer[field], value, "{command}: {field}");
             }
         }
     }

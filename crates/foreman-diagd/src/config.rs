@@ -9,7 +9,7 @@ use foreman_protocol::{DIAG_SOCKET, PeerRole};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::peer::{PeerMapError, UidRoleMap};
+use crate::peer::{PeerMapError, UidRoleMap, resolve_username_uid};
 
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/foreman/diagd.json";
 pub const DEFAULT_QA_USER: &str = "vulcan-qa";
@@ -159,12 +159,15 @@ impl DiagConfig {
         let qa_user = match l.qa_user {
             Some(ref s) if s.is_empty() => None,
             Some(s) => Some(s),
-            None => Some(DEFAULT_QA_USER.into()),
+            None => match resolve_username_uid(DEFAULT_QA_USER) {
+                Err(PeerMapError::UserNotFound { .. }) => None,
+                _ => Some(DEFAULT_QA_USER.into()),
+            },
         };
         let founder_user = l.founder_user.filter(|s| !s.is_empty());
         let founder_uid = founder_user
             .as_deref()
-            .map(crate::peer::resolve_username_uid)
+            .map(resolve_username_uid)
             .transpose()?;
         let mut uid_map = build_uid_role_map([(qa_user.as_deref(), PeerRole::Qa)])?;
         if let Some(uid) = founder_uid {
@@ -347,10 +350,12 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::peer::UidRoleMap;
+    use foreman_protocol::PeerRole;
+
+    use crate::peer::{UidRoleMap, resolve_username_uid};
 
     use super::{
-        CAPTURE_SHIM_SHARE_REL, DEFAULT_SHIM_PATH, DiagConfig, DiagConfigLayer,
+        CAPTURE_SHIM_SHARE_REL, DEFAULT_QA_USER, DEFAULT_SHIM_PATH, DiagConfig, DiagConfigLayer,
         PLAYWRIGHT_INSTALL_ROOT, resolve_default_shim_path_with, resolve_playwright_package,
     };
 
@@ -437,6 +442,23 @@ mod tests {
         };
         let cfg = DiagConfig::from_layer(layer, tmp.path()).expect("valid config");
         assert_eq!(cfg.shim_path, explicit);
+    }
+
+    #[test]
+    fn a_host_without_visual_qa_needs_no_qa_account() {
+        let tmp = TempDir::new().unwrap();
+        for json in [r#"{ "qa_user": "" }"#, "{}"] {
+            let layer = serde_json::from_str(json).unwrap();
+            let config = DiagConfig::from_layer(layer, tmp.path()).unwrap();
+            let account = resolve_username_uid(DEFAULT_QA_USER).ok();
+            let expected = account.filter(|_| json == "{}");
+            assert_eq!(config.qa_user.is_some(), expected.is_some(), "{json}");
+            if let Some(uid) = expected {
+                assert_eq!(config.uid_map.resolve(uid), Some(PeerRole::Qa));
+            }
+        }
+        let layer = serde_json::from_str(r#"{ "qa_user": "no-such-qa-account" }"#).unwrap();
+        assert!(DiagConfig::from_layer(layer, tmp.path()).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use foreman_protocol::FOREMAN_LANE_CAP_ENV;
+use foreman_protocol::{ERR_PR_ONLY, EXIT_OK, FOREMAN_LANE_CAP_ENV};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -9,6 +9,7 @@ use super::{
     EXIT_TIMEOUT, LandArgs, LandOutcome, PrWatchArgs, PrWatchCtx, WaitChecksArgs, WatchMode,
     evaluate_pr_chunk,
 };
+use crate::local::launcher_limits;
 use crate::rpc_client::{SocketKind, StreamControl, map_rpc_error, trim_secret};
 use crate::{
     CliError, GlobalRpcConfig, JsonView, emit_json_or, validate_git_ref, validate_repo_pr,
@@ -182,6 +183,22 @@ fn run_park_armed(cfg: &GlobalRpcConfig<'_>, args: &LandArgs) -> Result<i32, Cli
             ));
         }
     };
+    if launcher_limits()?.pr_only {
+        let left = json!({
+            "outcome": "hand_back",
+            "cause": "founder_step",
+            "exit": EXIT_OK,
+            "repo": t.repo,
+            "pr": t.pr,
+            "reason": ERR_PR_ONLY,
+        });
+        return emit_json_or(cfg.json, &left, || {
+            format!(
+                "not parked {}#{}: the host is PR-only, so hand back with cause founder_step",
+                t.repo, t.pr
+            )
+        });
+    }
     let res = call_foremand_unary(cfg, "lane.park_armed", map, cap.as_ref())?;
     emit_json_or(cfg.json, &res, || {
         format!(

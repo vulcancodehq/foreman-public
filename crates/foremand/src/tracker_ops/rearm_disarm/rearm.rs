@@ -305,6 +305,13 @@ impl<'a> ArmingGates<'a> {
         body: Option<&str>,
         mode: ArmingMode<'_>,
     ) -> ForemandResult<Result<ArmingPlan<'a>, ArmingRefusal>> {
+        if let Err(refusal) = core.refuse_pr_only("arming auto-merge") {
+            return Ok(Err(ArmingRefusal {
+                issue: None,
+                action: RearmAction::Refused,
+                reason: refusal.to_string(),
+            }));
+        }
         let plan = self.plan(pull, body, mode);
         if let Ok(plan) = &plan
             && let Some(issue) = self.issue(plan.lane.issue)

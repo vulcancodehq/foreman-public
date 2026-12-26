@@ -238,6 +238,10 @@
       "minimum": 1,
       "maximum": 9007199254740991,
       "description": "Launcher-only Foreman App issuer for performance decisions; refused in saved Pair configuration and CLI overrides."
+    },
+    "pr_only": {
+      "type": "boolean",
+      "description": "Launcher-only: the Foreman host never merges a pull request or arms auto-merge, so merge-plan never arms and land --park-armed hands back instead of parking. Refused in saved Pair configuration and CLI overrides. Omitted: false."
     }
   },
   "allOf": [

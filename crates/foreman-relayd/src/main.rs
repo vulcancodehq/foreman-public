@@ -11,7 +11,7 @@ use foreman_ipc::{
 };
 use foreman_protocol::{EXIT_OK, EXIT_USAGE_OR_ERROR, RELAY_SOCKET};
 use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient};
-use foreman_relayd::config::{RelayConfig, default_config_path};
+use foreman_relayd::config::{RelayConfig, RelayFileConfig, default_config_path};
 use foreman_relayd::server::{RelayServer, RelayService};
 
 const LAUNCHD_SPEC: LaunchdSpec<'static> = LaunchdSpec {
@@ -48,6 +48,11 @@ struct Cli {
     /// Override the broker Unix domain socket path from relayd.json.
     #[arg(long)]
     broker_socket: Option<PathBuf>,
+
+    /// Refuse every lane request that merges a pull request or arms auto-merge, even if
+    /// relayd.json does not set `pr_only`.
+    #[arg(long)]
+    pr_only: bool,
 
     #[command(flatten)]
     common: DaemonCommonArgs,
@@ -94,7 +99,10 @@ fn run_sync(cli: Cli) -> Result<(), String> {
         .config
         .unwrap_or_else(|| default_config_path(&effective_home));
 
-    let mut config = RelayConfig::load_from_file(&config_path, None)
+    let file = RelayFileConfig::load(&config_path, None)
+        .map_err(|e| format!("failed to load relay configuration: {e}"))?;
+    let pr_only = cli.pr_only || file.pr_only;
+    let mut config = RelayConfig::from_file_config(file)
         .map_err(|e| format!("failed to load relay configuration: {e}"))?;
     config.apply_cli_overrides(cli.socket, cli.broker_socket);
     let broker_uid = config.resolve_broker_uid().map_err(|e| e.to_string())?;
@@ -116,7 +124,8 @@ fn run_sync(cli: Cli) -> Result<(), String> {
 
         let service = Arc::new(
             RelayService::with_system_clock(config, None, broker_client)
-                .map_err(|e| format!("failed to initialize relay service: {e}"))?,
+                .map_err(|e| format!("failed to initialize relay service: {e}"))?
+                .with_pr_only(pr_only),
         );
         service.sync_from_broker().await.map_err(|e| {
             format!("failed to sync initial capability secret from foreman-brokerd: {e}")
@@ -135,6 +144,7 @@ fn run_sync(cli: Cli) -> Result<(), String> {
         tracing::info!(
             socket = %server.socket_path().display(),
             broker_socket = %broker_socket_path.display(),
+            pr_only,
             "foreman-relayd listening"
         );
         server

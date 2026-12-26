@@ -412,6 +412,14 @@ fn with_changes<F: Future<Output = ()>>(
     changed_files: Vec<&'static str>,
     test: impl FnOnce(Rig) -> F,
 ) {
+    with_host(false, changed_files, test);
+}
+
+fn with_host<F: Future<Output = ()>>(
+    pr_only: bool,
+    changed_files: Vec<&'static str>,
+    test: impl FnOnce(Rig) -> F,
+) {
     let (log, scheduled) = mpsc::unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -424,7 +432,8 @@ fn with_changes<F: Future<Output = ()>>(
     origin.push_ref("main");
 
     let tmp = TempDir::new().unwrap();
-    let config = test_daemon_config(tmp.path(), Some(SECRET));
+    let mut config = test_daemon_config(tmp.path(), Some(SECRET));
+    config.disable_auto_merge = pr_only;
     std::fs::create_dir_all(&config.mirrors_root).unwrap();
     let github = Arc::new(MockTrackerClient::new(1));
     let clock = AtomicClock::arc(NOW);
@@ -1413,6 +1422,50 @@ fn a_retried_pass_arms_a_delegated_acceptance_pull_and_parks_its_lane() {
         assert!(store.get_pull(REPO, PR).await.unwrap().unwrap().auto_merge);
         rig.daemon.shutdown().await.unwrap();
     });
+}
+
+#[test]
+fn a_retried_visual_qa_pass_arms_or_merges_only_outside_pr_only_mode() {
+    for (pr_only, clean) in [(false, false), (false, true), (true, false), (true, true)] {
+        let changed = vec!["recipes/screen/checks.json"];
+        with_host(pr_only, changed, async |rig: Rig| {
+            let case = format!("PR-only {pr_only}, clean {clean}");
+            let head = rig.heads[0].clone();
+            let attempt = delegate_acceptance(&rig).await;
+            rig.publish_head(&head, true);
+            {
+                let mut script = rig.script.lock().unwrap();
+                script.already_clean = clean;
+                script.qa_refuses = qa_restarting();
+            }
+            let review = rig.github.state().check_runs[0].clone();
+            rig.deliver_review(review.clone()).await;
+            assert!(rig.checks("Visual QA").is_empty(), "{case}");
+            assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 0, "{case}");
+
+            rig.script.lock().unwrap().qa_refuses = None;
+            rig.tick_after(15).await;
+            let gate = rig.checks("Visual QA").pop().unwrap();
+            assert_eq!(gate["conclusion"], "success", "{case}");
+            let merges = usize::from(clean && !pr_only);
+            assert_eq!(
+                (
+                    rig.mutations(ENABLE_AUTO_MERGE),
+                    rig.mutations(DIRECT_MERGE)
+                ),
+                (usize::from(!pr_only), merges),
+                "{case}"
+            );
+            if pr_only {
+                rig.deliver_review(review).await;
+                rig.sync().await;
+                assert_eq!(rig.mutations(ENABLE_AUTO_MERGE), 0, "{case}");
+                assert_eq!(rig.mutations(DIRECT_MERGE), 0, "{case}");
+                assert_eq!(rig.lane_state(&attempt).await, LaneState::Running, "{case}");
+            }
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
 }
 
 #[test]

@@ -507,7 +507,7 @@ pub fn is_required_check(repo: &RepoRecord, name: &str) -> bool {
     check_required(&required_checks(repo), name)
 }
 
-pub(in crate::ingress) fn required_checks(repo: &RepoRecord) -> Vec<String> {
+pub(crate) fn required_checks(repo: &RepoRecord) -> Vec<String> {
     repo.config_yaml
         .as_deref()
         .and_then(|raw| parse_config(raw).ok())
@@ -544,7 +544,7 @@ pub(super) fn wake_still_applies(
     }
 }
 
-pub(super) fn verification_blocks_parking(pull: &PullRecord, required: &[String]) -> bool {
+pub(crate) fn verification_blocks_parking(pull: &PullRecord, required: &[String]) -> bool {
     has_failed_required_check(&parse_stored_checks(&pull.checks_json), required)
         || summarize_reviews(&pull.reviews_json).has_active_changes_requested
 }

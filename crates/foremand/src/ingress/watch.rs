@@ -7,6 +7,7 @@ mod sidecars;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use foreman_contract::config::parse_config;
 use foreman_contract::planner::{Plan, RefinementPlan};
 use foreman_contract::pr_attention::is_gate_label;
@@ -312,6 +313,7 @@ impl SyncContext {
     ) -> ForemandResult<Vec<&'static str>> {
         let core = &self.core;
         let repo = record.repo.as_str();
+        let notices = core.pr_only_notices(repo).await?;
         let (rows, compared) = self.load_watch_rows(record, readiness).await?;
         let now = rows.now_utc.timestamp();
         let config = record
@@ -319,10 +321,14 @@ impl SyncContext {
             .as_deref()
             .and_then(|yaml| parse_config(yaml).ok());
         let snapshot = rows.build_snapshot_with_config(record, config.as_ref());
-        let computed = config
+        let mut computed = config
             .as_ref()
             .map(|_| rows.plan(record, None, None))
             .transpose()?;
+        let findings = computed.as_mut().map(|plan| &mut plan.pr_attention);
+        core.settle_pr_only(record, &notices, &rows, findings)
+            .await?;
+        self.lifecycle.halt_armed_lanes(Some(repo)).await?;
         let next_timed_change = computed.as_ref().and_then(|c| c.next_timed_change);
         let unverified = !compared || computed.as_ref().is_some_and(|c| c.freshness_unavailable);
         let keep_readiness = matches!(readiness, Readiness::RequireFreshness) && unverified;
@@ -334,6 +340,7 @@ impl SyncContext {
         let default_qa = config
             .as_ref()
             .and_then(|cfg| cfg.visual_qa.as_ref())
+            .filter(|_| !core.config.visual_qa.is_disabled())
             .map(|_| snapshot.main_commits.clone().unwrap_or_default());
         let observed = Observation {
             repo: repo.to_owned(),
@@ -372,7 +379,17 @@ impl SyncContext {
         })
         .await?;
         self.clear_saved_merges(repo, &merge_commits);
-        if let Some(change) = next_timed_change {
+        self.wake_at_change(repo, next_timed_change);
+        if keep_readiness {
+            return Err(ForemandError::Plan(
+                "readiness not projected: a lane base comparison is unavailable".to_owned(),
+            ));
+        }
+        Ok(kinds.await.unwrap_or_default())
+    }
+
+    fn wake_at_change(&self, repo: &str, change: Option<DateTime<Utc>>) {
+        if let Some(change) = change {
             let key = WakeKey::Watch {
                 repo: repo.to_owned(),
             };
@@ -380,14 +397,8 @@ impl SyncContext {
                 at: change.timestamp(),
                 cause: WakeCause::ThresholdAhead,
             };
-            core.wakes.raise(&key, wake);
+            self.core.wakes.raise(&key, wake);
         }
-        if keep_readiness {
-            return Err(ForemandError::Plan(
-                "readiness not projected: a lane base comparison is unavailable".to_owned(),
-            ));
-        }
-        Ok(kinds.await.unwrap_or_default())
     }
 
     fn visible_merge_commits(&self, repo: &str, pulls: &[PullRecord]) -> MergeCommits {

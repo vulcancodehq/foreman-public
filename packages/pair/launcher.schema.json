@@ -8,6 +8,10 @@
     "config": {
       "$ref": "config.schema.json"
     },
+    "visual_qa_disabled": {
+      "type": "boolean",
+      "description": "Whether the Foreman host runs without foreman-qad. The Visual QA commands then report disabled instead of calling it. Omitted: false."
+    },
     "implementer": {
       "type": "object",
       "additionalProperties": false,

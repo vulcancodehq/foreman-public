@@ -202,11 +202,21 @@ impl ForemandBuilder {
         self.config.ensure_directories()?;
         let bound = RpcListeners::bind(&self.config)?;
         let core = self.open_core()?;
+        for record in core.store.list_repos().await? {
+            let config = record.config_yaml.as_deref();
+            if let Err(error) = core.refuse_unmergeable_visual_qa(&record.repo, config) {
+                let _ = core.shutdown().await;
+                return Err(error);
+            }
+            core.report_unmergeable_visual_qa(&record.repo, config)
+                .await?;
+        }
         let lifecycle = self.build_lifecycle(&core)?;
         let (delta_syncer, sync_ctx) = self.build_sync(&core, lifecycle.as_ref());
         let webhook = self
             .prepare_runtime(&core, lifecycle.as_ref(), sync_ctx.as_ref())
             .await?;
+        core.watch_relay_policy().await?;
         let webhook_addr = webhook.as_ref().map(WebhookServer::local_addr);
         let webhook_deliveries = webhook.as_ref().map(WebhookServer::deliveries);
 
@@ -230,9 +240,7 @@ impl ForemandBuilder {
         let maintenance_task =
             spawn_maintenance_loop(Arc::clone(&core), lifecycle.clone(), stop.clone());
         let pressure_task = spawn_pressure_poll_loop(Arc::clone(&core), stop.clone());
-        let watch_tasks = Arc::new(super::watch_tasks::WatchTasks::new(
-            core.sidecar_endpoints(),
-        ));
+        let watch_tasks = Arc::new(super::watch_tasks::WatchTasks::new(&core));
         let watch_task = Arc::clone(&watch_tasks).spawn(
             Arc::clone(&core),
             sync_ctx.clone(),
@@ -396,6 +404,7 @@ impl ForemandBuilder {
             };
             if let Some(lifecycle) = lifecycle {
                 lifecycle.recover_persisted_lanes().await?;
+                lifecycle.halt_armed_lanes(None).await?;
             }
             Ok(webhook)
         }

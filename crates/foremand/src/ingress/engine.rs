@@ -20,9 +20,8 @@ pub(super) use self::pulls::{
 };
 pub use self::verification::is_required_check;
 use self::verification::wake_still_applies;
-pub(super) use self::verification::{
-    CheckUpdate, PrHydrationUpdate, VerificationResult, required_checks,
-};
+pub(super) use self::verification::{CheckUpdate, PrHydrationUpdate, VerificationResult};
+pub(crate) use self::verification::{required_checks, verification_blocks_parking};
 
 pub(super) struct TrackerStateEngine<'a> {
     ctx: &'a SyncContext,
@@ -141,7 +140,9 @@ impl<'a> TrackerStateEngine<'a> {
             return Ok(None);
         };
         let woken = match &owed.action {
-            PullFollowUp::WakeLanes(reason) => self.wake_lanes(repo, &owed, *reason).await?,
+            PullFollowUp::WakeLanes(reason) => {
+                Box::pin(self.wake_lanes(repo, &owed, *reason)).await?
+            }
             PullFollowUp::Arm { head_sha } => {
                 if self.arm_once(repo, &owed, head_sha).await? {
                     return Ok(Some(Vec::new()));
@@ -162,7 +163,7 @@ impl<'a> TrackerStateEngine<'a> {
         head_sha: &str,
     ) -> ForemandResult<bool> {
         let (arms, pr) = (&self.ctx.decided_arms, owed.pr);
-        if arms.decided_since(repo, pr, owed.id()) {
+        if self.ctx.core.config.disable_auto_merge || arms.decided_since(repo, pr, owed.id()) {
             return Ok(false);
         }
         let outcome = self.auto_arm_and_park_for_pr(repo, pr, head_sha).await?;

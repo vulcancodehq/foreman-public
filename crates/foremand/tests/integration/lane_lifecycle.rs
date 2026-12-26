@@ -32,6 +32,7 @@ use foreman_test_support::{
     AtomicClock, FifoRendezvous, FixedClock, MockUnixRpcServer, TestGitRepo, create_fifo,
     git as run_git, rpc_call as rpc, rpc_ok, wait_until_async,
 };
+use foremand::config::VisualQaMode;
 use foremand::test_support::{MockPull, MockTrackerClient, WhClient};
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, DaemonConfig,
@@ -48,6 +49,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use uuid::Uuid;
 
 mod observability;
+mod pr_only;
 
 const CFG_YAML: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 3\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
 const CFG_ONE: &str = "contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 1\nhotspots:\n  - src/hot/*\nserial_resources:\n  - name: db-migrate\n    paths: [migrations/*]\n";
@@ -779,19 +781,23 @@ async fn launch_revalidates_admission_after_mirror_preparation() {
     enum PreparationChange {
         Hold,
         MoveDefault,
+        RequireVisualQa,
         Cancel,
     }
     for change in [
         PreparationChange::Hold,
+        PreparationChange::RequireVisualQa,
         PreparationChange::MoveDefault,
         PreparationChange::Cancel,
     ] {
         let dir = TempDir::new().unwrap();
         let (origin, sha) = create_bare_origin();
         let (gate, GateControl { entered, release }) = CallGate::new();
+        let mut cfg = test_cfg(dir.path(), WorkspaceProvisioningMode::GitCow);
+        cfg.visual_qa = VisualQaMode::Disabled;
         let h = builder(
             dir.path(),
-            test_cfg(dir.path(), WorkspaceProvisioningMode::GitCow),
+            cfg,
             RecordingBroker::new(),
             GatedPosixRuntime::new(50_000, 2, None),
             T0,
@@ -813,6 +819,16 @@ async fn launch_revalidates_admission_after_mirror_preparation() {
             PreparationChange::Cancel => {
                 drop(launch);
                 assert!(release.is_closed());
+            }
+            PreparationChange::RequireVisualQa => {
+                let required = CFG_YAML.replace("[CI]", "[CI, Visual QA]");
+                let update = h.core().update_repo_config("acme/app", &required, &sha);
+                update.await.unwrap();
+                release.send(()).unwrap();
+                assert!(matches!(
+                    launch.await,
+                    Err(ForemandError::InvalidConfig { .. })
+                ));
             }
             change => {
                 if matches!(change, PreparationChange::Hold) {

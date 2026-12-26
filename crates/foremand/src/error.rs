@@ -7,7 +7,7 @@ use foreman_git::GitError;
 use foreman_github::GitHubError;
 pub use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_FOUND,
-    ERR_OUTSIDE_GOAL, ERR_UNKNOWN_OP,
+    ERR_OUTSIDE_GOAL, ERR_PR_ONLY, ERR_UNKNOWN_OP,
 };
 use foreman_protocol::{LaneState, ProtocolError, RepoSlugError, RpcError};
 use foreman_runtime::RuntimeError;
@@ -45,6 +45,9 @@ pub enum ForemandError {
     OutsideGoal(String),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// Refused because `disable_auto_merge` is set.
+    #[error("PR-only mode: {0}")]
+    PrOnly(String),
     #[error("concurrency limit: {message}")]
     ConcurrencyLimit {
         message: String,
@@ -113,6 +116,7 @@ impl ForemandError {
                 RpcError::new(ERR_CONFLICT, err.to_string())
             }
             Self::OutsideGoal(m) => RpcError::new(ERR_OUTSIDE_GOAL, m.clone()),
+            Self::PrOnly(m) => RpcError::new(ERR_PR_ONLY, m.clone()),
             Self::Forbidden(m) => RpcError::new(ERR_FORBIDDEN, m.clone()),
             Self::ConcurrencyLimit { message, retry_at } => match retry_at {
                 Some(ts) => RpcError::with_retry_at(ERR_CONCURRENCY_LIMIT, message.clone(), *ts),

@@ -2,21 +2,25 @@
 //! last lane upgrade checks that `foreman doctor` reads.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use foreman_host_config::hosts::{
     PAIR_MARKETPLACE as MARKETPLACE, PluginInstallLocation, host_descriptor,
 };
+use foreman_ipc::cli::CliError;
 use foreman_protocol::{HarnessKind, is_sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::posix::quote_posix_argv;
-use crate::upgrade::CmdOutput;
+use crate::upgrade::{CmdOutput, Platform, validate_absolute_path};
 
-/// Lane accounts cannot read the founder's home, where `--releases-dir` points by default.
-pub(crate) const LANE_RELEASES_DIR: &str = "/Users/Shared/vulcancode/releases";
+const MACOS_LANE_RELEASES_DIR: &str = "/Users/Shared/vulcancode/releases";
+const LINUX_LANE_RELEASES_DIR: &str = "/var/lib/foreman/releases";
+/// Replaces the default shared Pair release directory on Linux.
+pub(super) const LANE_RELEASES_ENV: &str = "FOREMAN_LANE_RELEASES_DIR";
 /// Lane commands read no input, so only a hung host reaches this limit.
 pub(crate) const LANE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Written to the state directory by `foreman upgrade`.
@@ -27,6 +31,19 @@ const MAX_RECEIPT_BYTES: usize = 1024 * 1024;
 const SHA256: &[&str] = &["/usr/bin/shasum", "-a", "256"];
 #[cfg(not(target_os = "macos"))]
 const SHA256: &[&str] = &["/usr/bin/sha256sum"];
+
+/// The Pair releases that lane accounts read. They cannot read the founder's home, where
+/// `--releases-dir` points by default.
+pub(super) fn lane_releases_dir(
+    platform: Platform,
+    configured: Option<OsString>,
+) -> Result<PathBuf, CliError> {
+    match (platform, configured.filter(|dir| !dir.is_empty())) {
+        (Platform::MacOs, _) => Ok(MACOS_LANE_RELEASES_DIR.into()),
+        (Platform::Linux, None) => Ok(LINUX_LANE_RELEASES_DIR.into()),
+        (Platform::Linux, Some(dir)) => validate_absolute_path(LANE_RELEASES_ENV, Path::new(&dir)),
+    }
+}
 
 /// Runs `/usr/bin/env <args>` as one lane account.
 pub(crate) type LaneRun<'a> = &'a dyn Fn(&[String]) -> Result<CmdOutput, String>;
@@ -471,3 +488,34 @@ pub(crate) mod testing;
 #[cfg(test)]
 #[path = "../../tests/integration/upgrade/lane_pair.rs"]
 mod tests;
+
+#[cfg(test)]
+mod releases_dir_tests {
+    use super::*;
+
+    #[test]
+    fn only_linux_reads_the_shared_release_directory_override() {
+        let dir = |platform, configured: Option<&str>| {
+            lane_releases_dir(platform, configured.map(OsString::from)).ok()
+        };
+        for (platform, configured, expected) in [
+            (Platform::MacOs, None, Some(MACOS_LANE_RELEASES_DIR)),
+            (
+                Platform::MacOs,
+                Some("/srv/pair"),
+                Some(MACOS_LANE_RELEASES_DIR),
+            ),
+            (Platform::Linux, None, Some(LINUX_LANE_RELEASES_DIR)),
+            (Platform::Linux, Some(""), Some(LINUX_LANE_RELEASES_DIR)),
+            (Platform::Linux, Some("/srv/pair"), Some("/srv/pair")),
+            (Platform::Linux, Some("srv/pair"), None),
+        ] {
+            let expected = expected.map(PathBuf::from);
+            assert_eq!(
+                dir(platform, configured),
+                expected,
+                "{platform:?} {configured:?}"
+            );
+        }
+    }
+}

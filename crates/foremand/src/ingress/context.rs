@@ -39,12 +39,13 @@ pub trait ConflictCanceller: Send + Sync {
 /// and `diag.cancel` RPCs over `foreman_ipc::UnixRpcPool`.
 pub struct UnixSidecarConflictCanceller {
     reviewer: UnixRpcPool,
-    qa_founder: UnixRpcPool,
+    qa_founder: Option<UnixRpcPool>,
     diag: UnixRpcPool,
 }
 
 impl UnixSidecarConflictCanceller {
-    pub fn new(endpoints: &SidecarEndpoints) -> Self {
+    /// Calls `foreman-qad` only with `visual_qa`.
+    pub fn new(endpoints: &SidecarEndpoints, visual_qa: bool) -> Self {
         let cfg = UnixRpcPoolConfig {
             max_idle: 2,
             timeout: CONFLICT_CANCEL_RPC_TIMEOUT,
@@ -52,7 +53,7 @@ impl UnixSidecarConflictCanceller {
         };
         Self {
             reviewer: UnixRpcPool::new(endpoints.reviewer.clone(), cfg),
-            qa_founder: UnixRpcPool::new(endpoints.qa_founder.clone(), cfg),
+            qa_founder: visual_qa.then(|| UnixRpcPool::new(endpoints.qa_founder.clone(), cfg)),
             diag: UnixRpcPool::new(endpoints.diag.clone(), cfg),
         }
     }
@@ -97,19 +98,18 @@ impl ConflictCanceller for UnixSidecarConflictCanceller {
                     pr_number,
                     params.clone(),
                 ),
-                cancel_sidecar_pr(
-                    &self.qa_founder,
-                    ("qad", "qa.cancel"),
-                    repo,
-                    pr_number,
-                    params.clone(),
-                ),
+                async {
+                    if let Some(qa) = &self.qa_founder {
+                        let sidecar = ("qad", "qa.cancel");
+                        cancel_sidecar_pr(qa, sidecar, repo, pr_number, params.clone()).await;
+                    }
+                },
                 cancel_sidecar_pr(
                     &self.diag,
                     ("diagd", "diag.cancel"),
                     repo,
                     pr_number,
-                    params
+                    params.clone()
                 ),
             );
         })
@@ -159,7 +159,10 @@ impl SyncContext {
         delta_syncer: Option<Arc<DeltaSyncer>>,
     ) -> Self {
         let conflict_canceller: Arc<dyn ConflictCanceller> =
-            Arc::new(UnixSidecarConflictCanceller::new(core.sidecar_endpoints()));
+            Arc::new(UnixSidecarConflictCanceller::new(
+                core.sidecar_endpoints(),
+                !core.config.visual_qa.is_disabled(),
+            ));
         let merge_planner = Arc::new(UnixSidecarMergePlanner::new(
             core.sidecar_endpoints().reviewer.clone(),
         ));

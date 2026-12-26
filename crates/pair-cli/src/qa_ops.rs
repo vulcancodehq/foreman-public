@@ -4,6 +4,7 @@ use clap::Args;
 use foreman_protocol::MAX_ARTIFACT_FRAME_BYTES;
 use serde_json::{Map, Value, json};
 
+use crate::local::launcher_limits;
 use crate::rpc_client::{SocketKind, lane_capability};
 use crate::{
     CliError, GlobalRpcConfig, JsonView, emit_json_or, read_bounded_utf8, validate_repo_pr,
@@ -89,6 +90,28 @@ fn call_operation(
     cfg.call_with_capability(kind, op, params, lane_capability())
 }
 
+/// Reports that the supervisor runs without Visual QA, instead of calling a socket that is absent
+/// on purpose. Returns `None` when Visual QA is on.
+fn report_disabled(
+    cfg: &GlobalRpcConfig<'_>,
+    op: &str,
+    mut report: Value,
+) -> Result<Option<i32>, CliError> {
+    if !launcher_limits()?.visual_qa_disabled {
+        return Ok(None);
+    }
+    for field in ["status", "state"] {
+        report[field] = json!("disabled");
+    }
+    report["advisory"] = json!(true);
+    report["outstanding"] = json!([]);
+    report["unavailable_reason"] = json!("visual_qa_disabled");
+    emit_json_or(cfg.json, &report, || {
+        format!("{op}: disabled (this Foreman host runs without Visual QA)")
+    })
+    .map(Some)
+}
+
 pub fn run_status_qa(cfg: &GlobalRpcConfig<'_>, args: &StatusQaArgs) -> Result<i32, CliError> {
     validate_repo_pr(&args.repo, args.pr)?;
     let head = validate_sha40("--head", &args.head)?;
@@ -99,6 +122,9 @@ pub fn run_status_qa(cfg: &GlobalRpcConfig<'_>, args: &StatusQaArgs) -> Result<i
         ("head_sha".into(), json!(head)),
         ("base_sha".into(), json!(base)),
     ]);
+    if let Some(exit) = report_disabled(cfg, "qa.status", Value::Object(params.clone()))? {
+        return Ok(exit);
+    }
     let res = call_operation(cfg, args.founder, "qa.status", params)?;
     emit_json_or(cfg.json, &res, || {
         let st = if res["unavailable_reason"] == "qa_app_unconfigured" {
@@ -115,6 +141,9 @@ pub fn run_status_qa(cfg: &GlobalRpcConfig<'_>, args: &StatusQaArgs) -> Result<i
 
 pub fn run_qa_ping(cfg: &GlobalRpcConfig<'_>, args: &QaPingArgs) -> Result<i32, CliError> {
     let kind = socket_kind(args.founder);
+    if let Some(exit) = report_disabled(cfg, "qa.ping", json!({}))? {
+        return Ok(exit);
+    }
     let res = cfg.call(kind, "qa.ping", json!({}))?;
     emit_json_or(cfg.json, &res, || {
         let v = JsonView(&res);
@@ -128,12 +157,18 @@ pub fn run_qa_ping(cfg: &GlobalRpcConfig<'_>, args: &QaPingArgs) -> Result<i32, 
 
 pub fn run_qa_publish(cfg: &GlobalRpcConfig<'_>, args: &QaPayloadArgs) -> Result<i32, CliError> {
     let params = read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?;
+    if let Some(exit) = report_disabled(cfg, "qa.publish", json!({}))? {
+        return Ok(exit);
+    }
     let res = call_operation(cfg, args.founder, "qa.publish", params)?;
     emit_qa_result("qa.publish", &res, cfg.json)
 }
 
 pub fn run_qa_gate(cfg: &GlobalRpcConfig<'_>, args: &QaPayloadArgs) -> Result<i32, CliError> {
     let params = read_qa_json_object(&args.input, MAX_QA_CONTROL_INPUT_BYTES)?;
+    if let Some(exit) = report_disabled(cfg, "qa.gate", json!({}))? {
+        return Ok(exit);
+    }
     let res = call_operation(cfg, args.founder, "qa.gate", params)?;
     emit_qa_result("qa.gate", &res, cfg.json)
 }
@@ -145,6 +180,9 @@ pub fn run_qa_assess(cfg: &GlobalRpcConfig<'_>, args: &QaAssessArgs) -> Result<i
         ));
     }
     let params = read_qa_json_object(&args.input, MAX_QA_ARTIFACT_INPUT_BYTES)?;
+    if let Some(exit) = report_disabled(cfg, "qa.assess", json!({}))? {
+        return Ok(exit);
+    }
     let res = call_operation(cfg, true, "qa.assess", params)?;
     emit_qa_result("qa.assess", &res, cfg.json)
 }

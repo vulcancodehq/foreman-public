@@ -66,7 +66,8 @@ async fn reconcile(
     head: &str,
     merged: bool,
 ) -> Option<i64> {
-    if ctx.core.tracker_write().is_none()
+    if ctx.core.config.visual_qa.is_disabled()
+        || ctx.core.tracker_write().is_none()
         || record
             .config_yaml
             .as_deref()

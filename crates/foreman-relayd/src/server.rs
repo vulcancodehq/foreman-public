@@ -1,7 +1,7 @@
 //! Unix-domain socket server and capability-enforced RPC dispatcher for `foreman-relayd`.
 //!
 //! Lane peers may invoke allowlisted GraphQL and GitHub CLI operations with valid capabilities.
-//! The founder peer may invoke only `relay.ping` and `relay.restart`.
+//! The founder peer may invoke only `relay.ping`, `relay.policy` and `relay.restart`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,12 +22,13 @@ use foreman_ipc::{
     RevocationPolicy,
 };
 use foreman_protocol::relay::{
-    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RelayGhResult,
+    GH_EXEC_TIMEOUT_SECS, MAX_GH_OUTPUT_BYTES, MAX_GH_STDIN_BYTES, RELAY_POLICY_OP, RelayGhResult,
+    RelayPolicy,
 };
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ExpectedBinding, LaneAccount,
     MAX_ARTIFACT_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PeerRole, RepoSlug, RestartAck, RpcError,
-    RpcRequest, RpcResponse, is_issue_branch,
+    RpcRequest, RpcResponse, is_issue_branch, parse_empty_params,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -171,6 +172,7 @@ pub struct RelayService {
     repo_ids: Mutex<HashMap<String, Arc<OnceCell<String>>>>,
     gh_runner: Arc<dyn GhRunner>,
     clock: Arc<dyn Clock>,
+    policy: RelayPolicy,
 }
 
 impl RelayService {
@@ -220,6 +222,7 @@ impl RelayService {
             repo_ids: Mutex::default(),
             gh_runner,
             clock,
+            policy: RelayPolicy::new(false),
         })
     }
 
@@ -242,6 +245,12 @@ impl RelayService {
 
     pub fn with_gh_runner(mut self, runner: Arc<dyn GhRunner>) -> Self {
         self.gh_runner = runner;
+        self
+    }
+
+    /// Whether to refuse every lane request that merges a pull request or arms auto-merge.
+    pub fn with_pr_only(mut self, pr_only: bool) -> Self {
+        self.policy = RelayPolicy::new(pr_only);
         self
     }
 
@@ -304,6 +313,9 @@ impl RelayService {
         if op_name == "relay.ping" {
             return self.handle_ping(req.id, role);
         }
+        if op_name == RELAY_POLICY_OP {
+            return self.handle_policy(req.id, role, req.params);
+        }
         if op_name == RESTART_OP {
             return match RestartAck::authorize(Some(role), RESTART_OP, req.params) {
                 Ok(ack) => RpcResponse::ok(req.id, json!(ack)),
@@ -351,6 +363,19 @@ impl RelayService {
         RpcResponse::ok(id, body)
     }
 
+    fn handle_policy(&self, id: Uuid, role: PeerRole, params: Value) -> RpcResponse {
+        if role != PeerRole::Founder {
+            return RpcResponse::err(
+                id,
+                RpcError::new(ERR_FORBIDDEN, "only the founder may read the relay policy"),
+            );
+        }
+        match parse_empty_params(params, RELAY_POLICY_OP) {
+            Ok(()) => RpcResponse::ok(id, json!(self.policy)),
+            Err(err) => RpcResponse::err(id, err),
+        }
+    }
+
     async fn fetch_lane_token(&self, repo: &str) -> Result<BrokerLaneToken, RpcError> {
         self.broker_client
             .fetch_lane_token(repo)
@@ -395,7 +420,7 @@ impl RelayService {
                 "invalid lane repository binding",
             )
         })?;
-        let command = gh_allowlist::validate(&parsed.argv, &repo)
+        let command = gh_allowlist::validate(&parsed.argv, &repo, self.policy.pr_only)
             .map_err(|error| RpcError::new(ERR_DISALLOWED_OPERATION, error))?;
         let stdin = decode_gh_stdin(parsed.stdin_b64.as_deref())?;
         let lane_token = self.fetch_lane_token(repo.as_str()).await?;
@@ -540,6 +565,13 @@ impl RelayService {
             };
             RpcError::new(code, err.to_string())
         })?;
+        if self.policy.pr_only && validated_gql.arms_auto_merge {
+            tracing::warn!(repo = %claims.repo, "relay refused to arm auto-merge in PR-only mode");
+            return Err(RpcError::new(
+                ERR_DISALLOWED_OPERATION,
+                "the relay is PR-only and refuses enablePullRequestAutoMerge",
+            ));
+        }
 
         let lane_token = self.fetch_lane_token(&claims.repo).await?;
         if let Some(requested_repo_id) = &validated_gql.create_ref_repo_id {

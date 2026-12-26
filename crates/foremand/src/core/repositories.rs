@@ -121,9 +121,14 @@ impl DaemonCore {
     ) -> ForemandResult<()> {
         let key = RepoSlug::parse(repo)?.canonical().as_str().to_owned();
         let sha = validate_commit_sha(config_sha)?;
-        self.store
+        if self
+            .store
             .update_repo_config(&key, config_yaml, &sha)
-            .await?;
+            .await?
+        {
+            self.report_unmergeable_visual_qa(&key, Some(config_yaml))
+                .await?;
+        }
         Ok(())
     }
 
@@ -159,7 +164,8 @@ impl DaemonCore {
             })
             .transpose()?;
 
-        Ok(self
+        self.refuse_unmergeable_visual_qa(&repo, input.config_yaml.as_deref())?;
+        let record = self
             .store
             .register_repo(RepoRegistration {
                 repo,
@@ -169,7 +175,10 @@ impl DaemonCore {
                 config_yaml: input.config_yaml,
                 config_sha,
             })
-            .await?)
+            .await?;
+        self.report_unmergeable_visual_qa(&record.repo, record.config_yaml.as_deref())
+            .await?;
+        Ok(record)
     }
 }
 

@@ -46,6 +46,7 @@ pub struct LandArgs {
     #[arg(long, value_name = "REF")]
     pub base_ref: Option<String>,
     /// Park the current lane as armed in `foremand` and exit 0 immediately (Decoupled Lane Exit).
+    /// With `pr_only` set in `PAIR_LAUNCHER_FILE`, park nothing and report a hand-back.
     #[arg(long)]
     pub park_armed: bool,
     #[arg(long, value_name = "UUID", conflicts_with = "issue")]

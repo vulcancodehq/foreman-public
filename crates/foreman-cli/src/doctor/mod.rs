@@ -25,7 +25,8 @@ use crate::upgrade::SYSTEM_LAUNCHDAEMONS_DIR;
 pub(crate) use command::{BoundedCmdOutput, run_command_bounded};
 use control::{
     discover_boot_rundir, probe_foremand_lane_socket, probe_foremand_socket, probe_github_sync,
-    probe_recent_launch_failures, probe_rundir, report_rundir_findings,
+    probe_host_profile, probe_recent_launch_failures, probe_rundir, report_rundir_findings,
+    visual_qa_disabled,
 };
 use lane_record::{probe_lane_record, read_lane_record};
 use sidecars::probe_run_dir;
@@ -276,6 +277,7 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     checks.push(foremand_check);
     checks.push(lane_check);
     checks.push(probe_github_sync(status_json.as_ref()));
+    checks.extend(probe_host_profile(status_json.as_ref()));
     checks.push(probe_recent_launch_failures(status_json.as_ref()));
     #[cfg(target_os = "macos")]
     checks.push(launchd::probe_launchd_process_type(euid, &opts.host_paths));
@@ -289,7 +291,8 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         &RundirRoots::system().log_dir,
         &SystemAccounts,
     ));
-    let sidecars: Vec<_> = sidecars::probe_sidecars(opts, euid).collect();
+    let visual_qa = !visual_qa_disabled(status_json.as_ref());
+    let sidecars: Vec<_> = sidecars::probe_sidecars(opts, euid, visual_qa).collect();
     let leftovers = roles::probe_leftover_role_keys(
         &opts.host_paths.pair_system_config_path,
         user_config_path(
@@ -303,6 +306,7 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     checks.push(roles::probe_roles_file(
         &opts.host_paths.roles_file_path,
         opts.host_paths.roles_file_owner_uid,
+        visual_qa,
     ));
     checks.push(leftovers);
 

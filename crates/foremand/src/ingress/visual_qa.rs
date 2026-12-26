@@ -117,7 +117,10 @@ async fn run_pull_pass(
     pass: PullPass<'_>,
     settlement: Option<&Settlement<'_>>,
 ) -> Option<String> {
-    if repo.config_yaml.is_none() || ctx.core.tracker_write().is_none() {
+    if repo.config_yaml.is_none()
+        || ctx.core.tracker_write().is_none()
+        || ctx.core.config.visual_qa.is_disabled()
+    {
         return None;
     }
     let repo = &repo.repo;
@@ -151,6 +154,9 @@ pub(super) async fn wake_pull_visual_qa(
     trigger: VisualQaTrigger,
 ) -> ForemandResult<WakeRun> {
     let mut run = WakeRun::default();
+    if ctx.core.config.visual_qa.is_disabled() {
+        return Ok(run);
+    }
     let Some(pull) = ctx.core.store.get_pull(&repo, pr).await? else {
         return Ok(run);
     };
@@ -189,6 +195,9 @@ fn attempt_key(repo: &str, pr: u64) -> WakeKey {
 }
 
 pub(super) async fn cancel_closed_visual_qa(ctx: &SyncContext, repo: &str, pr: u64) {
+    if ctx.core.config.visual_qa.is_disabled() {
+        return;
+    }
     let _guard = ctx
         .visual_qa_locks
         .get((repo.to_owned(), Target::Pull(pr)))
@@ -673,6 +682,9 @@ pub(super) async fn arming_authority(
             .any(|name| name == GATE_CHECK)
     {
         return Ok(ArmingAuthority::NotNeeded);
+    }
+    if ctx.core.config.visual_qa.is_disabled() {
+        return Ok(ArmingAuthority::Missing);
     }
     let revision = PullRevision {
         pr: request.pr,

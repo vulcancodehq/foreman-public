@@ -42,6 +42,7 @@ mod telemetry;
 mod verify;
 
 pub(crate) use lane_monitor::LaneMonitor;
+pub(crate) use linked_pulls::linked_pull;
 pub use log_dir::{LaneLogDir, LaneLogFile, LaneLogFiles, StoredLaneLog};
 pub use mirror_auth::{EnvMirrorAuthProvider, MirrorAuthProvider};
 pub use resume::ResumeLaneRequest;

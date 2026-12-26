@@ -171,7 +171,7 @@ For a Homebrew formula installation, `foreman upgrade` uses the share assets and
 
 On macOS, run the upgrade as the founder account if a sidecar LaunchDaemon is installed or `lane_socket_path` uses a direct child of `/var/run/foreman`, such as `/var/run/foreman/lane/foremand-lane.sock`. The `rundir-helper` step installs the root-owned `/usr/local/libexec/foreman/rundir-helper`. The `rundir` step runs it through `sudo` to provision the [runtime and log directories](#runtime-and-log-directories) and installs `/Library/LaunchDaemons/com.vulcancodehq.foreman.rundir.plist`. The one-shot LaunchDaemon runs the same helper at boot so `foremand` and the sidecars can start after macOS clears `/var/run`. An existing plist that runs `<prefix>/bin/foreman` as root is replaced automatically, or removed if the lane socket has moved elsewhere.
 
-The upgrade starts `foremand` if it is installed, unloaded and unreachable on macOS or Linux. It refreshes `foremand` status after a start or restart, checks each lane account's Pair plugins and `gh` wrapper, records the results in `lane-pair.json` and runs doctor last. Plugins use a verified copy under `/Users/Shared/vulcancode/releases/<version>/`. Keep that tree and `--releases-dir` owned by you or root and writable only by their owners. A failed lane update reports a `fix:` and exits `2` after checking the other accounts. See [`foreman upgrade`](commands.md#foreman-upgrade).
+The upgrade starts `foremand` if it is installed, unloaded and unreachable on macOS or Linux. It refreshes `foremand` status after a start or restart, checks each lane account's Pair plugins and `gh` wrapper, records the results in `lane-pair.json` and runs doctor last. Plugins use a verified copy under `/Users/Shared/vulcancode/releases/<version>/`, or `/var/lib/foreman/releases/<version>/` on Linux. Set an absolute `FOREMAN_LANE_RELEASES_DIR` to use another shared directory on Linux. Keep that tree and `--releases-dir` owned by you or root and writable only by their owners. A failed lane update reports a `fix:` and exits `2` after checking the other accounts. See [`foreman upgrade`](commands.md#foreman-upgrade).
 
 `foreman upgrade` refuses to run while `foremand` reports active `running`/`starting`/`resuming` lanes. Pass `--force` to override or to reinstall the current version.
 
@@ -704,6 +704,21 @@ Troubleshooting:
 - If `macos_seatbelt` fails, verify that `/usr/bin/sandbox-exec` is executable and inspect the check’s `detail` in `foreman doctor --json`.
 - **Lane tool fails with `Operation not permitted`:** ensure the tool honors `TMPDIR` or places caches inside the workspace.
 - **`foremand_socket` fails ownership/mode:** apply the `chown`/`chmod` remediation printed by `foreman doctor`.
+
+### PR-only and backend-only hosts
+
+A host can prepare pull requests and leave every merge to the founder. It can also run without the Visual QA stack. Both settings are off by default.
+
+**PR-only.** Set `disable_auto_merge: true` in `foremand.yml`, and start `foreman-relayd` with `--pr-only` or set `"pr_only": true` in `relayd.json`. Map the founder with `founder_user` in `relayd.json`, because only the founder can read the relay's policy. Restart both daemons.
+
+- Both daemons refuse on their own to merge a pull request or arm auto-merge. For lanes, the relay allows only `gh pr merge <pr> --disable-auto` and the GraphQL mutation `disablePullRequestAutoMerge`.
+- `foremand` asks the relay for its policy at startup, every few seconds, and before each launch and resume. If the relay is unreachable, too old or not PR-only, launches and resumes fail with `pr_only`, and one `action_required` notice in each repository says why.
+- A lane whose pull request passes Pair review exits unarmed, with the outcome `hand_back` and the cause `founder_step`. An `info` notice then marks that head as waiting for the founder. A new head, a conflict, a failed required check, a review change or a return to draft withdraws it. A draft is never handed back. Nothing is handed back either if the lane asks a question, its report disagrees with GitHub, it exits with an error, or several open pull requests name its issue and its report names none of them.
+- If someone arms a pull request on GitHub, `foremand` raises an `action_required` notice, stops the running lanes of that pull request, and refuses to launch or resume them until it is disarmed.
+
+**Without Visual QA.** Set `disable_visual_qa: true` in `foremand.yml` to run without the `vulcan-qa` account and `foreman-qad`. Set `"qa_user": ""` in `diagd.json`. If `qa_user` is omitted, `foreman-diagd` also accepts a host that has no `vulcan-qa` account. `foremand` then schedules, polls and publishes no Visual QA, and `pair status-qa` reports `disabled` in its lanes.
+
+`foremand` refuses to start with `disable_visual_qa` if a registered repository lists `Visual QA` in `merge.required_checks`, because auto-merge would wait forever. If a synced configuration adds the check later, launches and resumes in that repository fail, and an `action_required` notice says why. It accepts the setting together with `disable_auto_merge`. `foreman doctor` then notes that another host must publish the check.
 
 ## 13. Delegated authority
 

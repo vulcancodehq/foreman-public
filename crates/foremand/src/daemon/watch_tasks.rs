@@ -7,7 +7,6 @@ use tokio::task::JoinHandle;
 use crate::core::DaemonCore;
 use crate::error::ForemandResult;
 use crate::lifecycle::{LaneLifecycle, LaneMonitor};
-use crate::sidecar::SidecarEndpoints;
 use crate::sync::SyncContext;
 
 use super::runtime::{PeriodicTicks, report_maintenance_result};
@@ -21,10 +20,10 @@ pub(super) struct WatchTasks {
 }
 
 impl WatchTasks {
-    pub(super) fn new(endpoints: &SidecarEndpoints) -> Self {
+    pub(super) fn new(core: &DaemonCore) -> Self {
         Self {
             lanes: Mutex::default(),
-            sidecars: Mutex::new(SidecarWatcher::new(endpoints)),
+            sidecars: Mutex::new(SidecarWatcher::new(core)),
         }
     }
 
@@ -34,14 +33,21 @@ impl WatchTasks {
         sync: Option<&SyncContext>,
     ) -> ForemandResult<()> {
         let lane = async { self.lanes.lock().await.check_once(core).await };
+        let halt = async {
+            match sync {
+                Some(sync) => sync.lifecycle.halt_armed_lanes(None).await,
+                None => Ok(()),
+            }
+        };
         let sidecars = async {
             if let Some(sync) = sync {
                 Box::pin(self.sidecars.lock().await.check_once(sync)).await?;
             }
             Ok(())
         };
-        let (lane, sidecars): (_, ForemandResult<()>) = tokio::join!(lane, sidecars);
-        lane.and(sidecars)
+        let (lane, sidecars, relay, halt): (_, ForemandResult<()>, _, _) =
+            tokio::join!(lane, sidecars, core.watch_relay_policy(), halt);
+        lane.and(sidecars).and(relay).and(halt)
     }
 
     pub(super) fn spawn(

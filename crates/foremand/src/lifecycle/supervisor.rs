@@ -32,8 +32,8 @@ use crate::workspace_access::{
     LaneResultFile, LaneResultFileError, account_dir, is_lane_tmp_name, lane_tmp_prefix,
 };
 
-use super::lane_result::{ExitLane, ResolvedExit};
-use super::linked_pulls::linked_pull;
+use super::lane_result::{ExitLane, ReadReport, ResolvedExit};
+use super::linked_pulls::{infer_pull, linked_pull};
 use super::output_log::{CaptureEnd, EndReason, GenerationCapture};
 use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment};
 use super::verify::DefaultMerges;
@@ -883,7 +883,7 @@ impl LaneLifecycle {
         let cause = watched_exit_cause(outcome, login_failure);
         let resolved = self.resolve_exit(&subject, outcome, &cause, result).await;
         self.persist_lane_result(&subject, &resolved, now).await;
-        let cause = resolved.exit_cause(cause);
+        let cause = resolved.exit_cause(cause, self.core.config.disable_auto_merge);
         let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
         let pr_number = resolved.pr();
         let event = resolved.event(&subject, outcome, now);
@@ -923,6 +923,9 @@ impl LaneLifecycle {
     async fn persist_lane_result(&self, lane: &ExitLane<'_>, result: &ResolvedExit, now: i64) {
         self.persist_lane_findings(lane, result.findings(), now)
             .await;
+        if self.hand_to_founder(lane, result).await {
+            return;
+        }
         let Some(message) = result.notice_message(lane.issue) else {
             return;
         };
@@ -964,18 +967,76 @@ impl LaneLifecycle {
         cause: &str,
         file: LaneResultFile,
     ) -> ResolvedExit {
-        let pull = self.read_exit_pull(lane).await.unwrap_or_else(|error| {
+        let mut read = ReadReport::read(file);
+        let pull = self.read_exit_pull(lane, read.pr()).await.unwrap_or_else(|error| {
             warn!(repo = lane.repo, issue = lane.issue, %error, "could not read linked PR for lane exit");
+            Ok(None)
+        });
+        let pull = pull.unwrap_or_else(|candidates| {
+            read.dispute_pulls(lane.issue, &candidates);
             None
         });
-        ResolvedExit::resolve(file, exit, cause, pull.as_ref())
+        let ready = match &pull {
+            Some(pull) => self.core.awaits_founder(pull).await,
+            None => Ok(false),
+        };
+        let ready = ready.unwrap_or_else(|error| {
+            warn!(repo = lane.repo, issue = lane.issue, %error, "could not tell whether the PR awaits the founder");
+            false
+        });
+        ResolvedExit::resolve(read, exit, cause, pull.as_ref(), ready)
     }
 
-    async fn read_exit_pull(&self, lane: &ExitLane<'_>) -> ForemandResult<Option<PullRecord>> {
+    /// Records the pull request that an exit leaves to the founder, or withdraws an earlier hand-back
+    /// if it leaves none. Call it before committing the exit: a crash in between then settles the exit
+    /// again.
+    pub(super) async fn hand_to_founder(&self, lane: &ExitLane<'_>, result: &ResolvedExit) -> bool {
+        let hands_back = self.core.config.disable_auto_merge && result.hands_back();
+        let Some(pr) = result.pr().filter(|_| hands_back) else {
+            self.withdraw_handoffs(lane).await;
+            return false;
+        };
+        let notes = result.notes();
+        let recorded = self.core.record_handoff(lane.repo, pr, notes.as_deref());
+        recorded.await.unwrap_or_else(|error| {
+            warn!(attempt_id = %lane.id, pr, %error, "failed to record the hand-back to the founder");
+            false
+        })
+    }
+
+    async fn withdraw_handoffs(&self, lane: &ExitLane<'_>) {
+        let withdrawn = self.core.withdraw_handoffs(lane.repo, lane.issue, lane.pr);
+        if let Err(error) = withdrawn.await {
+            warn!(attempt_id = %lane.id, %error, "failed to withdraw an earlier hand-back");
+        }
+    }
+
+    async fn read_exit_pull(
+        &self,
+        lane: &ExitLane<'_>,
+        reported: Option<u64>,
+    ) -> ForemandResult<Result<Option<PullRecord>, Vec<u64>>> {
         let closed = self.issue_closed(lane.repo, lane.issue).await?;
         let merges = self.default_merges(lane.repo).await?;
-        let pulls = self.core.store.list_pulls(lane.repo, None).await?;
-        Ok(exit_pull(lane, pulls, closed, &merges))
+        let mut pulls = self.core.store.list_pulls(lane.repo, None).await?;
+        if !self.core.config.disable_auto_merge {
+            return Ok(Ok(exit_pull(lane, pulls, closed, &merges)));
+        }
+        let owned = match lane.pr {
+            Some(recorded) => Ok(Some(recorded)),
+            None => infer_pull(&pulls, lane.issue, reported),
+        };
+        pulls.retain(|pull| {
+            !pull.state.eq_ignore_ascii_case("open")
+                || owned
+                    .as_ref()
+                    .is_ok_and(|owned| *owned == Some(pull.number))
+        });
+        let pull = exit_pull(lane, pulls, closed, &merges);
+        Ok(match (pull, owned) {
+            (None, Err(candidates)) => Err(candidates),
+            (pull, _) => Ok(pull),
+        })
     }
 
     pub async fn stop_lane(
@@ -988,6 +1049,16 @@ impl LaneLifecycle {
         let lock = self.attempt_locks.get(initial.attempt_id.clone());
         let _guard = lock.lock().await;
         let lane = self.require_lane(&initial.attempt_id).await?;
+        self.stop_locked_lane(lane, action, dry_run).await
+    }
+
+    /// Stops `lane`. The caller holds its attempt lock.
+    async fn stop_locked_lane(
+        &self,
+        lane: LaneRecord,
+        action: StopAction,
+        dry_run: bool,
+    ) -> ForemandResult<StopResult> {
         let mut result = StopResult {
             attempt_id: lane.attempt_id.clone(),
             repo: lane.repo.clone(),
@@ -1030,6 +1101,56 @@ impl LaneLifecycle {
         Ok(result)
     }
 
+    /// In PR-only mode, stops each live lane whose pull request is armed on GitHub, in the
+    /// background. The next watch tick retries a lane that is busy or could not be stopped.
+    pub(crate) async fn halt_armed_lanes(
+        self: &Arc<Self>,
+        repo: Option<&str>,
+    ) -> ForemandResult<()> {
+        if !self.core.config.disable_auto_merge {
+            return Ok(());
+        }
+        for lane in self.core.store.list_active_lanes(repo).await? {
+            if !self.is_live_on_armed_pull(&lane).await? {
+                continue;
+            }
+            let lock = self.attempt_locks.get(lane.attempt_id.clone());
+            let Ok(guard) = lock.try_lock_owned() else {
+                continue;
+            };
+            let lifecycle = Arc::clone(self);
+            let mut tasks = self.exit_tasks.lock().await;
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(async move {
+                let _attempt = guard;
+                if let Err(error) = lifecycle.halt_armed_lane(&lane.attempt_id).await {
+                    warn!(attempt_id = lane.attempt_id, %error, "failed to stop a lane whose PR is armed");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn halt_armed_lane(&self, attempt_id: &str) -> ForemandResult<()> {
+        let lane = self.require_lane(attempt_id).await?;
+        if self.is_live_on_armed_pull(&lane).await? {
+            self.stop_locked_lane(lane, self.stop_grace(), false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn is_live_on_armed_pull(&self, lane: &LaneRecord) -> ForemandResult<bool> {
+        if !lane.state.is_live() {
+            return Ok(false);
+        }
+        let pulls = self.core.store.list_pulls(&lane.repo, Some("open")).await?;
+        let admitted = self
+            .core
+            .refuse_armed_pull(&pulls, lane.issue, lane.pr_number);
+        Ok(admitted.is_err())
+    }
+
     /// Retires a lane while holding the attempt lock through process teardown and the state commit.
     pub async fn retire_lane(
         &self,
@@ -1052,6 +1173,9 @@ impl LaneLifecycle {
             let resolved = self
                 .resolve_exit(&subject, exit, "stopped", LaneResultFile::Absent)
                 .await;
+            if !is_unspawned(&lane) {
+                self.withdraw_handoffs(&subject).await;
+            }
             let result = resolved.telemetry(&subject, "stopped");
             (Some(resolved.event(&subject, exit, now)), Some(result))
         } else {
@@ -1350,6 +1474,9 @@ impl LaneLifecycle {
         } else {
             (resolved.pr(), Some(resolved.event(&subject, exit, now)))
         };
+        if !is_unspawned(lane) {
+            self.withdraw_handoffs(&subject).await;
+        }
         let transition = if is_unspawned(lane) {
             LaneTransition::RetiredWithoutProcess {
                 exit_cause: cause,

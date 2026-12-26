@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::telemetry::GenerationResult;
+use crate::core::pr_only::FOUNDER_HAND_BACK;
 use crate::harness::NOT_LOGGED_IN_CAUSE;
 use crate::workspace_access::LaneResultFile;
 
@@ -183,30 +184,14 @@ fn questions(value: &Value) -> Option<Vec<LaneResultQuestion>> {
     })
 }
 
-pub(super) struct ResolvedExit {
-    outcome: &'static str,
-    pr: Option<u64>,
-    cause: Option<&'static str>,
+/// The report that a lane left, with what in it was unreadable.
+pub(super) struct ReadReport {
     report: Option<LaneReport>,
     disagreements: Vec<String>,
 }
 
-impl ResolvedExit {
-    pub(super) fn resolve(
-        file: LaneResultFile,
-        exit: LaneExitOutcome,
-        process_cause: &str,
-        pull: Option<&PullRecord>,
-    ) -> Self {
-        let pr = pull.map(|p| p.number);
-        let merged = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("merged"));
-        let foreman_cause = match exit {
-            LaneExitOutcome::Signaled { signal } if signal == libc::SIGKILL => Some("killed"),
-            _ if process_cause == "stopped" => Some("stopped"),
-            _ if process_cause.contains(NOT_LOGGED_IN_CAUSE) => Some(NOT_LOGGED_IN_CAUSE),
-            _ => None,
-        };
-        let armed = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("open") && p.auto_merge);
+impl ReadReport {
+    pub(super) fn read(file: LaneResultFile) -> Self {
         let mut disagreements = Vec::new();
         let report = match file {
             LaneResultFile::Absent => None,
@@ -218,11 +203,88 @@ impl ResolvedExit {
                 .map_err(|field| disagreements.push(format!("invalid {field} in lane result")))
                 .ok(),
         };
+        Self {
+            report,
+            disagreements,
+        }
+    }
+
+    pub(super) fn pr(&self) -> Option<u64> {
+        self.report.as_ref()?.pr
+    }
+
+    pub(super) fn dispute_pulls(&mut self, issue: u64, candidates: &[u64]) {
+        let numbers: Vec<_> = candidates.iter().map(|pr| format!("#{pr}")).collect();
+        self.disagreements.push(format!(
+            "several open PRs name issue #{issue} and the lane recorded none: {}",
+            numbers.join(", ")
+        ));
+    }
+}
+
+pub(super) struct ResolvedExit {
+    outcome: &'static str,
+    pr: Option<u64>,
+    cause: Option<&'static str>,
+    report: Option<LaneReport>,
+    disagreements: Vec<String>,
+    ended_cleanly: bool,
+}
+
+fn observed_cause(exit: LaneExitOutcome, process_cause: &str) -> Option<&'static str> {
+    match exit {
+        LaneExitOutcome::Signaled { signal } if signal == libc::SIGKILL => Some("killed"),
+        _ if process_cause == "stopped" => Some("stopped"),
+        _ if process_cause.contains(NOT_LOGGED_IN_CAUSE) => Some(NOT_LOGGED_IN_CAUSE),
+        _ => None,
+    }
+}
+
+fn reported_cause(
+    report: Option<&LaneReport>,
+    outcome: &str,
+    left_to_founder: bool,
+) -> Option<&'static str> {
+    let reported = report.and_then(|r| r.cause);
+    if !left_to_founder || outcome != "hand_back" {
+        return reported;
+    }
+    reported
+        .filter(|_| report.is_some_and(|r| r.outcome == outcome))
+        .or(Some("founder_step"))
+}
+
+fn escape_markers(text: &str) -> String {
+    text.replace("<!-- foreman-", "&lt;!-- foreman-")
+}
+
+impl ResolvedExit {
+    pub(super) fn resolve(
+        read: ReadReport,
+        exit: LaneExitOutcome,
+        process_cause: &str,
+        pull: Option<&PullRecord>,
+        ready_for_founder: bool,
+    ) -> Self {
+        let pr = pull.map(|p| p.number);
+        let merged = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("merged"));
+        let foreman_cause = observed_cause(exit, process_cause);
+        let armed = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("open") && p.auto_merge);
+        let ReadReport {
+            report,
+            mut disagreements,
+        } = read;
+        let ended_cleanly = matches!(
+            exit,
+            LaneExitOutcome::Exited { code: 0 } | LaneExitOutcome::Unknown
+        );
+        let left_to_founder = ready_for_founder && ended_cleanly;
         let outcome = match (foreman_cause, report.as_ref().map(|r| r.outcome)) {
             _ if merged => "completed",
             (Some(NOT_LOGGED_IN_CAUSE), _) => "failed",
             (Some(cause), _) => cause,
             _ if armed => "exited_with_pr",
+            (_, None | Some("merged")) if left_to_founder => "hand_back",
             (_, Some("merged")) if pr.is_none() => "failed",
             (_, Some(outcome)) if outcome != "merged" => outcome,
             _ if pr.is_some() => "exited_with_pr",
@@ -234,7 +296,7 @@ impl ResolvedExit {
         let cause = if merged {
             None
         } else {
-            foreman_cause.or_else(|| report.as_ref().and_then(|r| r.cause))
+            foreman_cause.or_else(|| reported_cause(report.as_ref(), outcome, left_to_founder))
         };
         if let Some(report) = &report {
             let merge_report_compatible = merged || (armed && outcome == "exited_with_pr");
@@ -246,6 +308,7 @@ impl ResolvedExit {
             cause,
             report,
             disagreements,
+            ended_cleanly,
         }
     }
 
@@ -265,7 +328,11 @@ impl ResolvedExit {
         }
     }
 
-    pub(super) fn exit_cause(&self, process_cause: String) -> String {
+    /// The cause to store. In PR-only mode it says whether the lane [hands back](Self::hands_back).
+    pub(super) fn exit_cause(&self, process_cause: String, pr_only: bool) -> String {
+        if pr_only && self.hands_back() {
+            return format!("{process_cause}: {FOUNDER_HAND_BACK}");
+        }
         if self
             .report
             .as_ref()
@@ -281,15 +348,35 @@ impl ResolvedExit {
         }
     }
 
+    /// Whether the lane left nothing but a merge to the founder: it ended cleanly, asked nothing, and
+    /// GitHub confirms what it reported.
+    pub(super) fn hands_back(&self) -> bool {
+        self.outcome == "hand_back"
+            && self.cause == Some("founder_step")
+            && self.ended_cleanly
+            && self.disagreements.is_empty()
+            && self.questions().is_empty()
+    }
+
+    fn questions(&self) -> &[LaneResultQuestion] {
+        let report = self.report.as_ref();
+        report
+            .and_then(|r| r.questions.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn notes(&self) -> Option<String> {
+        let notes = self.report.as_ref()?.notes.as_deref()?;
+        Some(escape_markers(notes))
+    }
+
     pub(super) fn findings(&self) -> &[String] {
         self.report.as_ref().map_or(&[], |r| &r.findings)
     }
 
     pub(super) fn notice_message(&self, issue: u64) -> Option<String> {
         let report = self.report.as_ref();
-        let questions = report
-            .and_then(|r| r.questions.as_deref())
-            .unwrap_or_default();
+        let questions = self.questions();
         let failed_with_details = report
             .is_some_and(|r| r.outcome == "failed" && (r.cause.is_some() || r.notes.is_some()));
         if questions.is_empty()
@@ -316,11 +403,7 @@ impl ResolvedExit {
                 .iter()
                 .map(|reason| format!("Disagreement: {reason}")),
         );
-        Some(
-            lines
-                .join("\n")
-                .replace("<!-- foreman-", "&lt;!-- foreman-"),
-        )
+        Some(escape_markers(&lines.join("\n")))
     }
 
     pub(super) fn event(self, lane: &ExitLane<'_>, exit: LaneExitOutcome, now: i64) -> WatchEvent {
@@ -428,14 +511,125 @@ mod tests {
             LaneResultFile::Present("{".to_owned()),
             LaneResultFile::Invalid(LaneResultFileError::Oversize),
         ] {
-            let exit = ResolvedExit::resolve(file, EXITED, "exited(0)", None);
+            let exit =
+                ResolvedExit::resolve(ReadReport::read(file), EXITED, "exited(0)", None, false);
             assert_eq!(exit.outcome, "failed");
             assert_eq!(exit.disagreements.len(), 1);
             assert!(exit.notice_message(1).is_some());
         }
-        let missing = ResolvedExit::resolve(LaneResultFile::Absent, EXITED, "exited(0)", None);
+        let missing = ResolvedExit::resolve(
+            ReadReport::read(LaneResultFile::Absent),
+            EXITED,
+            "exited(0)",
+            None,
+            false,
+        );
         assert_eq!(missing.outcome, "failed");
         assert!(missing.disagreements.is_empty() && missing.notice_message(1).is_none());
+    }
+
+    #[test]
+    fn an_approved_unarmed_pull_defaults_to_a_founder_hand_back() {
+        let pull = make_pull("acme/app", 1, "head", "base");
+        let failed = LaneExitOutcome::Exited { code: 1 };
+        for (report, exit, cause, outcome, resolved, hands_back) in [
+            (
+                None,
+                EXITED,
+                "exited(0)",
+                "hand_back",
+                Some("founder_step"),
+                true,
+            ),
+            (
+                None,
+                LaneExitOutcome::Unknown,
+                "exited_during_restart",
+                "hand_back",
+                Some("founder_step"),
+                true,
+            ),
+            (
+                Some(json!({"outcome": "hand_back"})),
+                EXITED,
+                "exited(0)",
+                "hand_back",
+                Some("founder_step"),
+                true,
+            ),
+            (
+                Some(json!({"outcome": "merged", "cause": "other"})),
+                EXITED,
+                "exited(0)",
+                "hand_back",
+                Some("founder_step"),
+                false,
+            ),
+            (
+                Some(json!({"outcome": "hand_back", "cause": "spec_gap"})),
+                EXITED,
+                "exited(0)",
+                "hand_back",
+                Some("spec_gap"),
+                false,
+            ),
+            (
+                Some(json!({"outcome": "ask_user"})),
+                EXITED,
+                "exited(0)",
+                "ask_user",
+                None,
+                false,
+            ),
+            (None, failed, "exited(1)", "exited_with_pr", None, false),
+            (
+                None,
+                LaneExitOutcome::Unknown,
+                "stopped",
+                "stopped",
+                Some("stopped"),
+                false,
+            ),
+            (
+                Some(json!({"outcome": "ask_user", "cause": "founder_step"})),
+                EXITED,
+                "exited(0)",
+                "ask_user",
+                Some("founder_step"),
+                false,
+            ),
+            (
+                Some(json!({"outcome": "hand_back", "cause": "founder_step"})),
+                failed,
+                "exited(1)",
+                "hand_back",
+                Some("founder_step"),
+                false,
+            ),
+            (
+                Some(json!({"outcome": "hand_back", "cause": "founder_step", "pr": 2})),
+                EXITED,
+                "exited(0)",
+                "hand_back",
+                Some("founder_step"),
+                false,
+            ),
+        ] {
+            let file = report.as_ref().map_or(LaneResultFile::Absent, |report| {
+                LaneResultFile::Present(report.to_string())
+            });
+            let end = ResolvedExit::resolve(ReadReport::read(file), exit, cause, Some(&pull), true);
+            assert_eq!(
+                (end.outcome, end.cause),
+                (outcome, resolved),
+                "{report:?} {cause}"
+            );
+            assert_eq!(end.hands_back(), hands_back, "{report:?} {cause}");
+            for (pr_only, marked) in [(true, hands_back), (false, false)] {
+                let stored = end.exit_cause(cause.to_owned(), pr_only);
+                assert_eq!(stored.ends_with(FOUNDER_HAND_BACK), marked, "{stored}");
+            }
+        }
     }
 
     #[test]
@@ -461,7 +655,8 @@ mod tests {
             let file = LaneResultFile::Present(
                 json!({"outcome": reported, "cause": "spec_gap"}).to_string(),
             );
-            let exit = ResolvedExit::resolve(file, EXITED, "exited(0)", pull);
+            let exit =
+                ResolvedExit::resolve(ReadReport::read(file), EXITED, "exited(0)", pull, false);
             assert_eq!(exit.outcome, outcome);
             assert_eq!(exit.cause, (outcome != "completed").then_some("spec_gap"));
             assert_eq!(exit.disagreements.len(), usize::from(conflicts));
@@ -482,12 +677,21 @@ mod tests {
             let report = r#"{"outcome":"ask_user","cause":"spec_gap","pr":2}"#;
             for pull in [None, Some(&armed)] {
                 let file = LaneResultFile::Present(report.to_owned());
-                let exit = ResolvedExit::resolve(file, process, process_cause, pull);
+                let exit = ResolvedExit::resolve(
+                    ReadReport::read(file),
+                    process,
+                    process_cause,
+                    pull,
+                    false,
+                );
                 assert_eq!(
                     (exit.outcome, exit.cause, exit.pr),
                     (outcome, Some(cause), pull.map(|p| p.number))
                 );
-                assert_eq!(exit.exit_cause(process_cause.to_owned()), process_cause);
+                assert_eq!(
+                    exit.exit_cause(process_cause.to_owned(), true),
+                    process_cause
+                );
                 assert!(
                     exit.disagreements
                         .iter()

@@ -322,6 +322,7 @@ impl LaneLifecycle {
         pr_number: u64,
         auth: Option<&ParkArmedAuthorization>,
     ) -> ForemandResult<ParkArmedResult> {
+        self.core.refuse_pr_only("lane.park_armed")?;
         let lock = self.attempt_locks.get(attempt.to_owned());
         let guard = lock.lock_owned().await;
         let lane = self.require_lane(attempt).await?;
@@ -358,6 +359,7 @@ impl LaneLifecycle {
         pr_number: u64,
         arm: impl AsyncFnOnce() -> ForemandResult<()>,
     ) -> ForemandResult<Option<AutoParkedProcess>> {
+        self.core.refuse_pr_only("parking an armed lane")?;
         let lock = self.attempt_locks.get(expected.attempt_id.clone());
         let guard = lock.lock_owned().await;
         let lane = self.require_lane(&expected.attempt_id).await?;
@@ -606,6 +608,11 @@ impl LaneLifecycle {
                 })?;
             let context = AdmissionContext::new(&repo, state);
             context.check_goal(request.goal.as_ref(), &[lane.issue])?;
+            self.core.require_relay_policy().await?;
+            self.core
+                .refuse_unmergeable_visual_qa(slug.as_str(), repo.config_yaml.as_deref())?;
+            self.core
+                .refuse_armed_pull(&context.state.pulls, lane.issue, lane.pr_number)?;
             self.check_resume_lane(&lane, scope).await?;
             self.core
                 .governor
@@ -1099,7 +1106,9 @@ impl LaneLifecycle {
             self.revoke_cap(cap, Some(expiry)).await;
         }
         if lane.state == LaneState::ParkedArmed
-            || (lane.state == LaneState::Resuming && lane.pr_number.is_some())
+            || (lane.state == LaneState::Resuming
+                && lane.pr_number.is_some()
+                && !self.core.config.disable_auto_merge)
         {
             self.restore_parked_after_resume(lane, failure.stage(tag))
                 .await;
@@ -1269,6 +1278,7 @@ const fn may_succeed_later(error: &ForemandError) -> bool {
             | ForemandError::Io(_)
             | ForemandError::IoPath { .. }
             | ForemandError::TaskJoin(_)
+            | ForemandError::PrOnly(_)
     )
 }
 

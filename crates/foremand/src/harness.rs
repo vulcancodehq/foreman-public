@@ -399,6 +399,8 @@ pub struct PairLauncherFile {
     pub config: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub implementer: Option<PairLauncherImplementer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visual_qa_disabled: bool,
 }
 
 /// Complete spawn parameters produced for a native AI harness invocation.
@@ -1055,6 +1057,7 @@ pub fn infer_route_harness(route: &str, foreman_cfg: &ForemanConfig) -> Option<H
 
 /// Carries the lane role choices and default-branch Pair policy into the launcher.
 pub fn build_launcher_file(
+    daemon_cfg: &DaemonConfig,
     foreman_cfg: &ForemanConfig,
     layers: &ResolvedPairLayers,
     role: LaneRole,
@@ -1063,7 +1066,15 @@ pub fn build_launcher_file(
     let mut config = launcher_foreman_overrides(foreman_cfg);
     config.extend(layers.launcher_roles.clone());
     let expected = expected_pair_config(foreman_cfg);
-    config.insert("auto_merge".to_owned(), json!(expected.auto_merge.as_str()));
+    let auto_merge = if daemon_cfg.disable_auto_merge {
+        "off"
+    } else {
+        expected.auto_merge.as_str()
+    };
+    config.insert("auto_merge".to_owned(), json!(auto_merge));
+    if daemon_cfg.disable_auto_merge {
+        config.insert("pr_only".to_owned(), json!(true));
+    }
     if let Some(post_as) = expected.post_as {
         config.insert("post_as".to_owned(), json!(post_as.as_str()));
     }
@@ -1102,6 +1113,7 @@ pub fn build_launcher_file(
     PairLauncherFile {
         config,
         implementer: Some(implementer),
+        visual_qa_disabled: daemon_cfg.visual_qa.is_disabled(),
     }
 }
 
@@ -1469,7 +1481,7 @@ impl NativeInvocationRequest<'_> {
         )
         .map_err(cfg_err)?;
 
-        let launcher_file = build_launcher_file(foreman_cfg, layers, role, &target);
+        let launcher_file = build_launcher_file(daemon_cfg, foreman_cfg, layers, role, &target);
         let route_env = build_route_env(&target);
 
         Ok(NativeHarnessInvocation {

@@ -36,7 +36,7 @@ pub fn validate_repo_slug(repo: &str) -> Result<(String, String), AllowlistError
 const ALLOWED_GRAPHQL_MUTATIONS: &[&str] = &[
     "createCommitOnBranch",
     "createRef",
-    "enablePullRequestAutoMerge",
+    ENABLE_AUTO_MERGE,
     "disablePullRequestAutoMerge",
     "markPullRequestReadyForReview",
     "addPullRequestReviewThreadReply",
@@ -44,6 +44,8 @@ const ALLOWED_GRAPHQL_MUTATIONS: &[&str] = &[
     "unresolveReviewThread",
     "addComment",
 ];
+
+const ENABLE_AUTO_MERGE: &str = "enablePullRequestAutoMerge";
 
 /// Maximum allowed GraphQL document byte length checked before parsing (256 KiB).
 pub const MAX_GRAPHQL_QUERY_BYTES: usize = 256 * 1024;
@@ -66,6 +68,7 @@ enum GqlArgValue {
 pub struct ValidatedGraphqlRequest {
     /// `true` when the validated GraphQL operation is a `mutation` (even after leading fragments).
     pub is_mutation: bool,
+    pub arms_auto_merge: bool,
     pub create_ref_repo_id: Option<String>,
 }
 
@@ -87,6 +90,7 @@ pub fn validate_graphql_request(
     };
 
     let mut selection_count = 0usize;
+    let mut arms_auto_merge = false;
     let mut create_ref_repo_id = None;
     for sel in root_set.selections() {
         let (field, name_node) = root_field(sel)?;
@@ -118,6 +122,7 @@ pub fn validate_graphql_request(
                         ));
                     }
                 }
+                ENABLE_AUTO_MERGE => arms_auto_merge = true,
                 _ => {}
             }
         } else {
@@ -144,6 +149,7 @@ pub fn validate_graphql_request(
 
     Ok(ValidatedGraphqlRequest {
         is_mutation,
+        arms_auto_merge,
         create_ref_repo_id,
     })
 }

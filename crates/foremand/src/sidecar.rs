@@ -83,16 +83,33 @@ pub async fn probe_sidecar_socket(name: &str, path: &Path, timeout: Duration) ->
     }
 }
 
-pub async fn probe_all_sidecars(ep: &SidecarEndpoints, timeout: Duration) -> Vec<SidecarProbe> {
-    let (broker, relay, reviewer, qa_lane, qa_founder, diag) = tokio::join!(
+/// Probes every sidecar, and the two Visual QA sockets only with `visual_qa`.
+pub async fn probe_all_sidecars(
+    ep: &SidecarEndpoints,
+    timeout: Duration,
+    visual_qa: bool,
+) -> Vec<SidecarProbe> {
+    let qa = async {
+        if !visual_qa {
+            return Vec::new();
+        }
+        let (lane, founder) = tokio::join!(
+            probe_sidecar_socket("qa-lane", &ep.qa_lane, timeout),
+            probe_sidecar_socket("qa-founder", &ep.qa_founder, timeout),
+        );
+        vec![lane, founder]
+    };
+    let (broker, relay, reviewer, qa, diag) = tokio::join!(
         probe_sidecar_socket("broker", &ep.broker, timeout),
         probe_sidecar_socket("relay", &ep.relay, timeout),
         probe_sidecar_socket("reviewer", &ep.reviewer, timeout),
-        probe_sidecar_socket("qa-lane", &ep.qa_lane, timeout),
-        probe_sidecar_socket("qa-founder", &ep.qa_founder, timeout),
+        qa,
         probe_sidecar_socket("diag", &ep.diag, timeout),
     );
-    vec![broker, relay, reviewer, qa_lane, qa_founder, diag]
+    let mut probes = vec![broker, relay, reviewer];
+    probes.extend(qa);
+    probes.push(diag);
+    probes
 }
 
 /// The release source that a sync detected, with the commit and configuration it was read from.

@@ -289,6 +289,73 @@ pub(super) fn probe_github_sync(status_json: Option<&Value>) -> DoctorCheck {
     check("control_plane", "github_sync", status, detail, remediation)
 }
 
+pub(super) fn visual_qa_disabled(status: Option<&Value>) -> bool {
+    status.is_some_and(|status| status["disable_visual_qa"] == true)
+}
+
+/// Checks PR-only mode and the backend-only profile, each only while `foremand` runs with it.
+pub(super) fn probe_host_profile(status: Option<&Value>) -> Vec<DoctorCheck> {
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    let pr_only = status["disable_auto_merge"] == true;
+    let mut checks = Vec::new();
+    if pr_only {
+        let (result, detail, fix) = match status.get("relay_policy_error") {
+            Some(Value::Null) => (
+                CheckStatus::Pass,
+                "foremand and foreman-relayd both refuse to merge or arm auto-merge".to_owned(),
+                None,
+            ),
+            error => (
+                CheckStatus::Fail,
+                error
+                    .and_then(Value::as_str)
+                    .unwrap_or("foremand did not report the relay policy")
+                    .to_owned(),
+                Some("start the installed foreman-relayd with --pr-only, or set pr_only in relayd.json".to_owned()),
+            ),
+        };
+        checks.push(check("control_plane", "pr_only", result, detail, fix));
+    }
+    if visual_qa_disabled(Some(status)) {
+        let required = status["visual_qa_required_by"].as_array();
+        let required: Vec<_> = required
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let repos = required.join(", ");
+        let (result, detail, fix) = if required.is_empty() {
+            (
+                CheckStatus::Pass,
+                "Visual QA is intentionally disabled".to_owned(),
+                None,
+            )
+        } else if pr_only {
+            (
+                CheckStatus::Pass,
+                format!(
+                    "Visual QA is intentionally disabled. Note: {repos} requires it to merge, so another host must publish it before the founder merges"
+                ),
+                None,
+            )
+        } else {
+            (
+                CheckStatus::Fail,
+                format!(
+                    "Visual QA is disabled, but {repos} requires it to merge, so auto-merge waits forever"
+                ),
+                Some(
+                    "set disable_auto_merge too, or stop requiring the Visual QA check".to_owned(),
+                ),
+            )
+        };
+        checks.push(check("control_plane", "visual_qa", result, detail, fix));
+    }
+    checks
+}
+
 pub(super) fn probe_recent_launch_failures(status_json: Option<&Value>) -> DoctorCheck {
     let summary = status_json.and_then(|s| s.get("recent_launch_failures"));
     let (status, detail, remediation) = match summary
@@ -550,4 +617,51 @@ fn ping_and_status(path: &Path, config: SyncRpcConfig) -> Result<(Value, Value),
     };
 
     Ok((ping, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_profile_fails_only_what_would_merge_or_wait_forever() {
+        use CheckStatus::{Fail, Pass};
+        let qa = |pr_only: bool, required: &[&str]| {
+            json!({
+                "disable_auto_merge": pr_only, "relay_policy_error": null,
+                "disable_visual_qa": true, "visual_qa_required_by": required
+            })
+        };
+        for (status, expected) in [
+            (json!({}), vec![]),
+            (
+                json!({ "disable_auto_merge": true, "relay_policy_error": null }),
+                vec![("pr_only", Pass)],
+            ),
+            (
+                json!({ "disable_auto_merge": true, "relay_policy_error": "no relay" }),
+                vec![("pr_only", Fail)],
+            ),
+            (
+                json!({ "disable_auto_merge": true }),
+                vec![("pr_only", Fail)],
+            ),
+            (qa(false, &[]), vec![("visual_qa", Pass)]),
+            (qa(false, &["acme/app"]), vec![("visual_qa", Fail)]),
+            (
+                qa(true, &["acme/app"]),
+                vec![("pr_only", Pass), ("visual_qa", Pass)],
+            ),
+        ] {
+            let checks = probe_host_profile(Some(&status));
+            let found: Vec<_> = checks
+                .iter()
+                .map(|check| (check.name.as_str(), check.status))
+                .collect();
+            assert_eq!(found, expected, "{status}");
+        }
+        let advisory = probe_host_profile(Some(&qa(true, &["acme/app"])));
+        assert!(advisory[1].detail.contains("acme/app"));
+        assert!(probe_host_profile(None).is_empty());
+    }
 }

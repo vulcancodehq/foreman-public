@@ -191,6 +191,31 @@ pub enum WakeHandlingMode {
     AutoSpawn,
 }
 
+/// Whether this host runs `foreman-qad`, read from the boolean `disable_visual_qa`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(from = "bool")]
+pub enum VisualQaMode {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+impl From<bool> for VisualQaMode {
+    fn from(disabled: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
+impl VisualQaMode {
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebhookConfig {
@@ -339,6 +364,13 @@ pub struct DaemonConfig {
     /// write-fence limiting filesystem writes to the lane's workspace and private `tmpdir`.
     #[serde(default)]
     pub seatbelt_write_fence: bool,
+    /// PR-only mode: never merges a pull request or arms auto-merge, and starts lanes only while
+    /// `foreman-relayd` confirms that it runs with `--pr-only`.
+    #[serde(default)]
+    pub disable_auto_merge: bool,
+    /// Runs without `foreman-qad`: schedules, polls and publishes no Visual QA.
+    #[serde(default, rename = "disable_visual_qa")]
+    pub visual_qa: VisualQaMode,
     /// Global resource governor, build semaphore, and cross-repo quota router settings.
     pub governor: GovernorConfig,
 }
@@ -414,6 +446,8 @@ impl DaemonConfig {
             harness_commands: BTreeMap::new(),
             stop_running_lanes_on_shutdown: false,
             seatbelt_write_fence: false,
+            disable_auto_merge: false,
+            visual_qa: VisualQaMode::default(),
             governor: GovernorConfig::default(),
         }
     }

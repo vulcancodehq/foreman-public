@@ -11,13 +11,15 @@ use serde_json::Value;
 
 use super::{CheckStatus, DoctorCheck, check};
 
-pub(super) fn probe_roles_file(path: &Path, owner_uid: u32) -> DoctorCheck {
+/// Checks the role choices that the daemons need, without the QA role unless `visual_qa`.
+pub(super) fn probe_roles_file(path: &Path, owner_uid: u32, visual_qa: bool) -> DoctorCheck {
     let (status, detail) = match read_roles(path, owner_uid) {
         Err(err @ RolesError::Missing { .. }) => (CheckStatus::Warn, err.to_string()),
         Err(err) => (CheckStatus::Fail, err.to_string()),
         Ok(file) => {
             let incomplete: Vec<_> = Role::DAEMON_ROLES
                 .into_iter()
+                .filter(|&role| visual_qa || role != Role::Qa)
                 .filter(|&role| match role {
                     Role::Implementer => file.implementer_choices().is_err(),
                     _ => file.choice(role).is_err(),
@@ -46,6 +48,14 @@ pub(super) fn probe_roles_file(path: &Path, owner_uid: u32) -> DoctorCheck {
     check("roles", "roles_file", status, detail, remediation)
 }
 
+fn reads_role_keys(check: &DoctorCheck) -> bool {
+    check.status != CheckStatus::Skip
+        && matches!(
+            check.name.as_str(),
+            "sidecar_reviewer" | "sidecar_qa_lane" | "sidecar_qa_founder"
+        )
+}
+
 pub(super) fn probe_leftover_role_keys(
     system_path: &Path,
     user_path: Result<Option<PathBuf>, PairConfigError>,
@@ -55,12 +65,7 @@ pub(super) fn probe_leftover_role_keys(
     let mut keys = BTreeSet::new();
     let mut problems = Vec::new();
     let mut unavailable = Vec::new();
-    for (check, ping) in sidecars.iter().filter(|(check, _)| {
-        matches!(
-            check.name.as_str(),
-            "sidecar_reviewer" | "sidecar_qa_lane" | "sidecar_qa_founder"
-        )
-    }) {
+    for (check, ping) in sidecars.iter().filter(|(check, _)| reads_role_keys(check)) {
         let Some(ping) = ping else {
             unavailable.push(check.name.as_str());
             continue;
@@ -213,7 +218,7 @@ mod tests {
     fn roles_file_probe_reports_missing_untrusted_invalid_and_incomplete_choices() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("roles.json");
-        let probe = || probe_roles_file(&path, current_euid());
+        let probe = || probe_roles_file(&path, current_euid(), true);
         assert_eq!(probe().status, CheckStatus::Warn);
 
         fs::write(&path, "{").unwrap();
@@ -246,5 +251,20 @@ mod tests {
         for role in ["designer", "reviewer"] {
             assert!(report.detail.contains(role));
         }
+
+        file["roles"] = json!({
+            "implementer":{"model":"sonnet","effort":"high"},
+            "designer":{"model":"haiku"},
+            "reviewer":{"model":"sonnet","effort":"medium"}
+        });
+        fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(probe().status, CheckStatus::Warn);
+        let backend_only = probe_roles_file(&path, current_euid(), false);
+        assert_eq!(
+            backend_only.status,
+            CheckStatus::Pass,
+            "{}",
+            backend_only.detail
+        );
     }
 }

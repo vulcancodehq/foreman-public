@@ -9,7 +9,7 @@ use foreman_host_config::roles::{ROLES_FILE_PATH, RoleChoice, RolesError};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason};
 use foreman_runtime::{OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile};
 use foremand::ForemandError;
-use foremand::config::{DaemonConfig, GovernorConfig};
+use foremand::config::{DaemonConfig, GovernorConfig, VisualQaMode};
 use foremand::harness::{
     AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, LaneInvocationMode, LaneRole, LaneRouteTarget,
     NativeInvocationRequest, NativeLaneEnvPaths, NativeRouteRequest, PAIR_LAUNCHER_ENV,
@@ -127,6 +127,7 @@ fn layered_pair_config_precedence_and_fail_closed_validation() {
         Some("once-per-pr")
     );
     let launcher_no_yaml_er = build_launcher_file(
+        &DaemonConfig::default(),
         &cfg,
         &repo_layers,
         LaneRole::Implementer,
@@ -141,6 +142,29 @@ fn layered_pair_config_precedence_and_fail_closed_validation() {
         "Contract §2: .pair.json evidence_repeat must never be promoted into PAIR_LAUNCHER_FILE"
     );
 
+    let backend_only = DaemonConfig {
+        disable_auto_merge: true,
+        visual_qa: VisualQaMode::Disabled,
+        ..DaemonConfig::default()
+    };
+    for (daemon_cfg, auto_merge, limited) in [
+        (DaemonConfig::default(), "squash", None),
+        (backend_only, "off", Some(true)),
+    ] {
+        let target = LaneRouteTarget::Primary {
+            harness: HarnessKind::Agy,
+            model: "gemini-4-neon".into(),
+            effort: Some("xhigh".into()),
+        };
+        let role = LaneRole::Implementer;
+        let launcher = build_launcher_file(&daemon_cfg, &cfg, &repo_layers, role, &target);
+        let launcher = serde_json::to_value(launcher).unwrap();
+        assert_eq!(launcher["config"]["auto_merge"], auto_merge);
+        let limited = limited.map(Value::Bool);
+        assert_eq!(launcher["config"].get("pr_only"), limited.as_ref());
+        assert_eq!(launcher.get("visual_qa_disabled"), limited.as_ref());
+    }
+
     let mut yaml_effort_only =
         sample_foreman_cfg("pair:\n  implementer_effort: high\n  evidence_repeat: once-per-pr\n");
     yaml_effort_only.pair.as_mut().unwrap().extra.extend([
@@ -154,6 +178,7 @@ fn layered_pair_config_precedence_and_fail_closed_validation() {
     let eo_layers =
         resolve_pair_config_layers(&sys_path, Some(&user_path), None, &yaml_effort_only).unwrap();
     let eo_launcher = build_launcher_file(
+        &DaemonConfig::default(),
         &yaml_effort_only,
         &eo_layers,
         LaneRole::Implementer,

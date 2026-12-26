@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::core::DaemonCore;
 use crate::error::ForemandResult;
 use crate::ingress::{FaultKind, Sidecar, hold_reason};
-use crate::sidecar::SidecarEndpoints;
 use crate::sync::SyncContext;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(250);
@@ -117,15 +117,17 @@ struct ObservedIds {
 
 pub(super) struct SidecarWatcher {
     diagnostic: SidecarFeed,
-    qa: SidecarFeed,
+    qa: Option<SidecarFeed>,
     observed: BTreeMap<String, ObservedIds>,
 }
 
 impl SidecarWatcher {
-    pub(super) fn new(endpoints: &SidecarEndpoints) -> Self {
+    pub(super) fn new(core: &DaemonCore) -> Self {
+        let endpoints = core.sidecar_endpoints();
         Self {
             diagnostic: SidecarFeed::new(&endpoints.diag, SocketEndpoint::Diag),
-            qa: SidecarFeed::new(&endpoints.qa_founder, SocketEndpoint::QaFounder),
+            qa: (!core.config.visual_qa.is_disabled())
+                .then(|| SidecarFeed::new(&endpoints.qa_founder, SocketEndpoint::QaFounder)),
             observed: BTreeMap::new(),
         }
     }
@@ -136,7 +138,12 @@ impl SidecarWatcher {
         let (mut diagnostic, mut qa) = tokio::join!(
             self.diagnostic
                 .poll("diag.watch_events", Sidecar::Diagnostic),
-            self.qa.poll("qa.watch_events", Sidecar::Qa),
+            async {
+                match &mut self.qa {
+                    Some(feed) => feed.poll("qa.watch_events", Sidecar::Qa).await,
+                    None => None,
+                }
+            },
         );
         if diagnostic.is_none() && qa.is_none() {
             return Ok(());

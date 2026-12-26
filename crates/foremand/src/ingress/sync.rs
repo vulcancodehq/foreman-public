@@ -307,6 +307,7 @@ impl DeltaSyncer {
                 if !core.store.clear_repo_config(name, sha).await? {
                     return Ok(None);
                 }
+                core.report_unmergeable_visual_qa(name, None).await?;
                 (None, Some("config_deleted"))
             }
         };

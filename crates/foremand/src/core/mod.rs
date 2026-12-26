@@ -28,6 +28,7 @@ use crate::tracker_write::TrackerWriteClient;
 mod auth;
 mod base_comparisons;
 mod planning;
+pub(crate) mod pr_only;
 pub(crate) mod reconcile_guide;
 mod repositories;
 pub(crate) mod wakes;
@@ -327,7 +328,12 @@ impl DaemonCore {
     }
 
     pub async fn probe_sidecars(&self) -> Vec<SidecarProbe> {
-        probe_all_sidecars(&self.sidecar_endpoints, DEFAULT_SIDECAR_PROBE_TIMEOUT).await
+        probe_all_sidecars(
+            &self.sidecar_endpoints,
+            DEFAULT_SIDECAR_PROBE_TIMEOUT,
+            !self.config.visual_qa.is_disabled(),
+        )
+        .await
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<PersistedWatchEvent> {

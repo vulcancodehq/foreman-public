@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::{fs, io};
 
@@ -13,6 +13,7 @@ use base64::{
 };
 use foreman_github::{GovernorConfig, RateLimitGovernor};
 use foreman_ipc::{CapabilityBroker, IpcError};
+use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
     FrameReader, LaneAccount, MAX_CONTROL_FRAME_BYTES, PeerRole, RpcRequest, RpcResponse,
@@ -180,6 +181,14 @@ impl TestRelayHarness {
     }
 
     async fn start_with(limits: RelayServerLimits, verify_revocation: bool) -> Self {
+        Self::start_service(limits, verify_revocation, |service| service).await
+    }
+
+    async fn start_service(
+        limits: RelayServerLimits,
+        verify_revocation: bool,
+        configure: impl FnOnce(RelayService) -> RelayService,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let socket_path = dir.path().join("relay.sock");
         let mock_github = MockServer::start().await;
@@ -224,6 +233,7 @@ impl TestRelayHarness {
                 clock.clone(),
                 (limits, governor),
             )
+            .map(configure)
             .unwrap(),
         );
         let server =
@@ -657,6 +667,99 @@ async fn rejects_disallowed_graphql_operations_fail_closed() {
     assert_eq!(harness.broker.token_fetch_count(), 0);
 
     harness.stop().await;
+}
+
+#[tokio::test]
+async fn pr_only_relay_advertises_its_policy_and_forwards_no_merge_or_arming_request() {
+    const ENABLE: &str = "mutation { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
+    const DISABLE: &str = "mutation { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
+    for pr_only in [false, true] {
+        let gh_calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = {
+            let calls = Arc::clone(&gh_calls);
+            FakeGhRunner(move |argv: &[String], _, _: &SecretString| {
+                calls.lock().unwrap().push(argv.to_vec());
+                GhOutput {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }
+            })
+        };
+        let harness =
+            TestRelayHarness::start_service(RelayServerLimits::default(), true, |service| {
+                service
+                    .with_pr_only(pr_only)
+                    .with_gh_runner(Arc::new(runner))
+            })
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {} })))
+            .mount(&harness.mock_github)
+            .await;
+        let cap = harness.mint_primary(55);
+
+        let policy = harness
+            .call_as(UID_FOUNDER, RELAY_POLICY_OP, Value::Null)
+            .await;
+        assert_eq!(
+            policy.result().unwrap(),
+            &json!({ "policy_version": RELAY_POLICY_VERSION, "pr_only": pr_only })
+        );
+        let lane = harness
+            .call_as(UID_LANE_PRIMARY, RELAY_POLICY_OP, Value::Null)
+            .await;
+        assert_eq!(lane.error().unwrap().code, ERR_FORBIDDEN);
+
+        let armed = harness.graphql(&cap, ENABLE, Value::Null).await;
+        assert_eq!(armed.is_ok(), !pr_only);
+        for smuggled in [
+            "mutation { ok: enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+            "mutation { a: disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } b: enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+            "mutation A { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } } mutation B { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+            "mutation { ...F } fragment F on Mutation { enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+            "mutation { mergePullRequest(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }",
+        ] {
+            let refused = harness.graphql(&cap, smuggled, Value::Null).await;
+            assert_eq!(
+                refused.error().unwrap().code,
+                ERR_DISALLOWED_OPERATION,
+                "{smuggled}"
+            );
+        }
+        let batched = "mutation { disablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } enablePullRequestAutoMerge(input: { pullRequestId: \"PR_1\" }) { clientMutationId } }";
+        let batched = harness.graphql(&cap, batched, Value::Null).await;
+        assert_eq!(batched.is_ok(), !pr_only);
+        assert!(harness.graphql(&cap, DISABLE, Value::Null).await.is_ok());
+
+        let gh = async |args: &[&str]| {
+            let params = json!({ "capability": cap, "repo": BOUND_REPO, "argv": args });
+            harness.call_as(UID_LANE_PRIMARY, "relay.gh", params).await
+        };
+        for args in [
+            &["pr", "merge", "5", "--auto", "--squash"][..],
+            &["pr", "merge", "5", "--squash"],
+            &["pr", "merge", "5", "--disable-auto", "--squash"],
+            &["pr", "merge", "5", "--disable-auto=false"],
+        ] {
+            assert_eq!(gh(args).await.is_ok(), !pr_only, "{args:?}");
+        }
+        assert!(gh(&["pr", "merge", "5", "--disable-auto"]).await.is_ok());
+
+        let requests = harness.mock_github.received_requests().await.unwrap();
+        let armed = requests
+            .iter()
+            .filter(|request| {
+                String::from_utf8_lossy(&request.body).contains("enablePullRequestAutoMerge")
+            })
+            .count();
+        assert_eq!(armed, if pr_only { 0 } else { 2 });
+        let ran = std::mem::take(&mut *gh_calls.lock().unwrap());
+        assert_eq!(ran.len(), if pr_only { 1 } else { 5 });
+        assert!(ran.last().unwrap().contains(&"--disable-auto".to_owned()));
+        harness.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -1909,6 +2012,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
             &protected,
         ),
         Ok(ValidatedGraphqlRequest {
+            arms_auto_merge: false,
             is_mutation: false,
             create_ref_repo_id: None,
         }),
@@ -1937,6 +2041,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
             &protected,
         ),
         Ok(ValidatedGraphqlRequest {
+            arms_auto_merge: false,
             is_mutation: false,
             create_ref_repo_id: None,
         }),

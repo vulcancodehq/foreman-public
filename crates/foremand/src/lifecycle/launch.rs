@@ -370,6 +370,7 @@ impl LaneLifecycle {
             ));
         }
         validate_launch_issues(&req.issues)?;
+        self.core.require_relay_policy().await?;
         let goal = parse_goal_param(req.goal.as_ref())?;
         let cfg = &self.core.config;
         let execution = match req
@@ -429,6 +430,9 @@ impl LaneLifecycle {
         let (repo, state) = self.load_admission_state(slug.as_str()).await?;
         let context = AdmissionContext::new(&repo, state);
         context.check_goal(goal.as_ref(), &req.issues)?;
+        self.core
+            .refuse_unmergeable_visual_qa(&repo.repo, repo.config_yaml.as_deref())?;
+        self.refuse_armed_pulls(&context, &req.issues)?;
         let base_sha = match req.base_sha.as_deref() {
             Some(sha) => Some(validate_commit_sha(sha)?),
             None => repo
@@ -456,6 +460,12 @@ impl LaneLifecycle {
         }
         Self::evaluate_launch_admission(&admitted.context, &req.issues)?;
         Ok(admitted)
+    }
+
+    fn refuse_armed_pulls(&self, ctx: &AdmissionContext, issues: &[u64]) -> ForemandResult<()> {
+        issues
+            .iter()
+            .try_for_each(|&issue| self.core.refuse_armed_pull(&ctx.state.pulls, issue, None))
     }
 
     fn launch_needs_resource_tree(
@@ -532,6 +542,10 @@ impl LaneLifecycle {
             .check_launch_admission(repo, req.issues.len())
             .await?;
         let changed = admitted.context.refresh(&fresh_repo, state);
+        self.core.require_relay_policy().await?;
+        self.core
+            .refuse_unmergeable_visual_qa(repo, fresh_repo.config_yaml.as_deref())?;
+        self.refuse_armed_pulls(&admitted.context, &req.issues)?;
         let cow_pair = prepared
             .cow_ctx
             .as_ref()

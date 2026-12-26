@@ -54,7 +54,7 @@ async fn automatic_arming_refusal(
 }
 
 /// The stored checks belong to the stored head, and a head change discards them.
-fn approved_at_head(pull: &PullRecord) -> bool {
+pub(crate) fn approved_at_head(pull: &PullRecord) -> bool {
     let reviews = pull.reviews_json.trim();
     if !reviews.is_empty() && serde_json::from_str::<Vec<StoredReview>>(reviews).is_err() {
         return false;
@@ -260,6 +260,11 @@ pub(crate) async fn change_auto_merge_while<'a>(
     change: AutoMerge,
     allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
 ) -> ForemandResult<Result<AutoMergeOutcome, AutoMergeFailure>> {
+    if matches!(change, AutoMerge::Enable(_))
+        && let Err(refusal) = core.refuse_pr_only("arming or merging a pull request")
+    {
+        return Ok(Err(AutoMergeFailure::Refused(refusal)));
+    }
     let github = GitHubGateway::for_repo(core, &pull.repo)?;
     let result = match change {
         AutoMerge::Enable(method) => enable_or_merge(&github, pull, method, allowed).await,

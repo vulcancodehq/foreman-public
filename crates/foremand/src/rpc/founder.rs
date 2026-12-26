@@ -317,7 +317,7 @@ async fn wake_registered(core: &DaemonCore, repos: &[String]) {
 /// Reruns Visual QA for the open pull requests of a repository, or of an organization's
 /// registered ones. A grant or role keeps its scope for life, so this covers its old one too.
 async fn wake_visual_qa_in(core: &DaemonCore, scope: &str) -> ForemandResult<()> {
-    if core.tracker_write().is_none() {
+    if core.tracker_write().is_none() || core.config.visual_qa.is_disabled() {
         return Ok(());
     }
     let wake = Wake {
@@ -615,7 +615,9 @@ async fn load_bootstrap(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult
         )
         .await?;
     let state = core.prepare_repo_state(&repo_rec, plan, pr_timestamps);
-    let computed = state.plan(&repo_rec, goal.as_ref(), p.today.as_deref())?;
+    let mut computed = state.plan(&repo_rec, goal.as_ref(), p.today.as_deref())?;
+    core.silence_handed_back(&repo_rec, &state.pulls, &mut computed.pr_attention)
+        .await?;
     Ok(BootstrapData {
         repo: repo_rec,
         state,
@@ -858,6 +860,15 @@ async fn handle_status(core: &DaemonCore, p: StatusParams) -> ForemandResult<Val
     });
     if let Some(dir) = &core.config.caches_root {
         status["caches_dir"] = json!(dir);
+    }
+    if core.config.disable_auto_merge {
+        let relay = core.require_relay_policy().await;
+        status["disable_auto_merge"] = json!(true);
+        status["relay_policy_error"] = json!(relay.err().map(|error| error.to_string()));
+    }
+    if core.config.visual_qa.is_disabled() {
+        status["disable_visual_qa"] = json!(true);
+        status["visual_qa_required_by"] = json!(core.repos_requiring_visual_qa().await?);
     }
     Ok(status)
 }

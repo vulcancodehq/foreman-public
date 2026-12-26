@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: 2d460579ad1390862a4ac940a05bab4e31e977ed
+sync_commit: 84a083a1b7db033dc344c79ede5b031801961388
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -40,21 +40,21 @@ covered_files:
   crates/foreman-store/src/lanes.rs: "508cfbbe519cbac1c721e335f742adca78e41458"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
   crates/foreman-store/src/sidecar.rs: "942fb5e014040a6aa34faa66c64d28a6eddb4a8d"
-  crates/foremand/src/config/mod.rs: "af80bce525fe3d9b5405bac1630dfed89c0561f6"
+  crates/foremand/src/config/mod.rs: "acd9b8d7952f4b50ededfca000ee253d29543e21"
   crates/foremand/src/daemon/catchup.rs: "f589282208c0630f744ea0fe5920b7286e9234d9"
-  crates/foremand/src/lifecycle/mod.rs: "2c23af3bc276f3643b8240ecef3b466715d9540c"
-  crates/foremand/src/lifecycle/launch.rs: "ee2295d6d0923fca90fdc8dacf241641fcb35b9e"
-  crates/foremand/src/lifecycle/resume.rs: "c5a994c6e5fc85c7c4682f6d6ba522652c191c27"
-  crates/foremand/src/lifecycle/supervisor.rs: "910a02b42570d11d83bd2944e63fc4ac9a2be0f1"
-  crates/foremand/src/lifecycle/verify.rs: "ddc78ac5c271ab6aade3ebdbbebecc2e1cc201dc"
+  crates/foremand/src/lifecycle/mod.rs: "3b01f0a02e5093a6c3e58b7e3bb91e5e73375b17"
+  crates/foremand/src/lifecycle/launch.rs: "a5aa29128eddfe83d9784e5b155f31ef9b3c277e"
+  crates/foremand/src/lifecycle/resume.rs: "c1a344c579aa2fd22e3ef91342672f9d62df559f"
+  crates/foremand/src/lifecycle/supervisor.rs: "a5543a9bfcceed400e79fe9b023a77d8ab2ce185"
+  crates/foremand/src/lifecycle/verify.rs: "3f64222c368be23b7f1bbf1cc730249d984c9065"
   crates/foremand/src/github_gateway/pulls.rs: "75ff34cfdb4b06c41baff90800e8554d74f25ec9"
-  crates/foremand/src/ingress/engine.rs: "52a34c19baaed2bf51c87d7389acc836f34f1e08"
+  crates/foremand/src/ingress/engine.rs: "c30a2a1ba736f20414d3fd51f499080405dc353c"
   crates/foremand/src/ingress/engine/decided_arms.rs: "da23dab3ee8611903ecdabd0c1c0ef15d5a76a29"
-  crates/foremand/src/ingress/engine/verification.rs: "75f506c9373ed7abf66f3ce083891bdad198dddc"
+  crates/foremand/src/ingress/engine/verification.rs: "e93524504749942ec94fc378020109f0c2b7a5b3"
   crates/foremand/src/ingress/visual_qa/settlement.rs: "73215e86cb7bf3cee8c9f7e785f62f65bff3351e"
-  crates/foremand/src/ingress/engine/auto_arm.rs: "b7d4abff7281efdce6d79fe5977ab901bde1d1d3"
-  crates/foremand/src/tracker_ops/rearm_disarm.rs: "56e0d2bb4e11d3f3ce3f5282bfcedc9678cf4195"
-  crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "ff96746cc71c4ead763a59a10afa5736f3fad3d2"
+  crates/foremand/src/ingress/engine/auto_arm.rs: "316011910a433fc029058f3f5a89ea4c6db82511"
+  crates/foremand/src/tracker_ops/rearm_disarm.rs: "1cd22ffaa2219e06a32f684a29e87591f0506ac6"
+  crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "9b72c3b8ce8824e63bc8495e6fc25082b31ded1b"
   crates/foremand/src/rpc/lane.rs: "7fe279aa8c54481c302738a0185003ef6b56884c"
   crates/foremand/src/core/auth.rs: "70e7299e92f801ebac7a03bb6851be4d2db25116"
   crates/foreman-brokerd/src/capability.rs: "b1acf7327196cb897cf66bb0f765333296cad976"

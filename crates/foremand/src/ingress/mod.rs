@@ -26,6 +26,7 @@ pub use self::delta::{
     HydratedRelations, RepoConfigRead, TrackerDeltaClient,
 };
 pub use self::engine::is_required_check;
+pub(crate) use self::engine::{required_checks, verification_blocks_parking};
 pub use self::github_delta::{DEFAULT_SYNC_PAGE_SIZE, GitHubDeltaClient};
 pub use self::merge_plan::{
     MergePlanDecision, MergePlanEvaluator, MergePlanIssue, MergePlanRequest,

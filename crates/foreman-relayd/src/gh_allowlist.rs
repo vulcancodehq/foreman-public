@@ -52,7 +52,22 @@ pub(crate) struct GhCommand {
     pub ready_selector: Option<String>,
 }
 
-pub(crate) fn validate(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'static str> {
+pub(crate) fn validate(
+    argv: &[String],
+    repo: &RepoSlug,
+    pr_only: bool,
+) -> Result<GhCommand, &'static str> {
+    if pr_only
+        && let [group, name, args @ ..] = argv
+        && (group.as_str(), name.as_str()) == ("pr", "merge")
+        && !is_plain_disarm(args)
+    {
+        return Err("the relay is PR-only and allows only `gh pr merge <pr> --disable-auto`");
+    }
+    scope_command(argv, repo)
+}
+
+fn scope_command(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'static str> {
     if !(1..=MAX_ARGS).contains(&argv.len())
         || argv.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
         || argv.iter().any(|arg| arg.contains('\0'))
@@ -135,6 +150,31 @@ pub(crate) fn validate(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'
         argv: command,
         ready_selector: selector.filter(|_| ready).map(str::to_owned),
     })
+}
+
+/// Whether the arguments of `gh pr merge` are one PR number, one bare `--disable-auto` and at most
+/// one `--repo`. Any other form could still merge.
+fn is_plain_disarm(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    let (mut number, mut disarm, mut repo) = (0, 0, 0);
+    while let Some(arg) = args.next() {
+        if arg == "--disable-auto" {
+            disarm += 1;
+        } else if arg == "--repo" {
+            repo += 1;
+            args.next();
+        } else if arg.starts_with("--repo=") {
+            repo += 1;
+        } else if !arg.starts_with('0')
+            && !arg.is_empty()
+            && arg.bytes().all(|b| b.is_ascii_digit())
+        {
+            number += 1;
+        } else {
+            return false;
+        }
+    }
+    number == 1 && disarm == 1 && repo <= 1
 }
 
 fn scoped_selector<'a>(
@@ -383,7 +423,63 @@ mod tests {
         validate(
             &args.iter().copied().map(str::to_owned).collect::<Vec<_>>(),
             &RepoSlug::parse("acme/app").unwrap(),
+            false,
         )
+    }
+
+    #[test]
+    fn pr_only_allows_no_merge_command_except_the_plain_disarm() {
+        let check = |args: &[&str]| {
+            let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
+            validate(&args, &RepoSlug::parse("acme/app").unwrap(), true).map(|command| command.argv)
+        };
+        let disarm = ["pr", "merge", "5", "--disable-auto", "--repo", "acme/app"];
+        for args in [
+            &["pr", "merge", "5", "--disable-auto"][..],
+            &["pr", "merge", "--disable-auto", "5"],
+            &["pr", "merge", "5", "--disable-auto", "--repo", "acme/app"],
+            &["pr", "merge", "5", "--repo=acme/app", "--disable-auto"],
+        ] {
+            let mut argv = check(args).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            let mut expected = disarm.map(str::to_owned);
+            argv.sort();
+            expected.sort();
+            assert_eq!(argv, expected, "{args:?}");
+        }
+        for tail in [
+            &["5"][..],
+            &["--disable-auto"],
+            &["5", "6", "--disable-auto"],
+            &["05", "--disable-auto"],
+            &["feat/5-work", "--disable-auto"],
+            &["https://github.com/acme/app/pull/5", "--disable-auto"],
+            &["5", "--auto"],
+            &["5", "--squash"],
+            &["5", "--auto", "--squash"],
+            &["5", "--disable-auto=false"],
+            &["5", "--disable-auto=true"],
+            &["5", "--disable-auto", "--disable-auto=false"],
+            &["5", "--disable-auto", "--disable-auto"],
+            &["5", "--disable-auto", "--auto"],
+            &["5", "--disable-auto", "--squash"],
+            &["5", "--disable-auto", "--merge"],
+            &["5", "--disable-auto", "--rebase"],
+            &["5", "--disable-auto", "--admin"],
+            &["5", "--disable-auto", "-s"],
+            &["5", "--disable-auto", "--delete-branch"],
+            &["5", "--disable-auto", "--match-head-commit", "abc"],
+            &["5", "--disable-auto", "--subject=x"],
+            &["5", "--disable-auto", "--help"],
+            &["5", "--disable-auto", "--"],
+            &["5", "--disable-auto", "--repo"],
+            &["5", "--disable-auto", "--repo", "acme/other"],
+            &["5", "--disable-auto", "--repo=acme/app", "--repo=acme/app"],
+        ] {
+            let args: Vec<_> = ["pr", "merge"].iter().chain(tail).copied().collect();
+            assert!(check(&args).is_err(), "allowed {args:?}");
+        }
+        assert!(check(&["pr", "view", "5"]).is_ok());
+        assert!(check(&["api", "repos/acme/app/pulls/5/merge", "-XPUT"]).is_err());
     }
 
     #[test]

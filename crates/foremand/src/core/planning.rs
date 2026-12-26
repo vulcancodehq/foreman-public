@@ -242,6 +242,8 @@ impl DaemonCore {
             .load_repo_state_with_freshness(&repo_rec, true, None)
             .await?;
         let mut computed = loaded.plan(&repo_rec, goal, today)?;
+        self.silence_handed_back(&repo_rec, &loaded.pulls, &mut computed.pr_attention)
+            .await?;
         if let Some(goal) = goal {
             let snapshot = loaded.build_snapshot(&repo_rec);
             let verification = goal_verification(&loaded.lanes);

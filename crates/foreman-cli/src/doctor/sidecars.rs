@@ -299,9 +299,11 @@ pub(super) struct Sidecar {
     pub daemon_name: &'static str,
 }
 
+/// Probes every sidecar, but skips the `foreman-qad` sockets without `visual_qa`.
 pub(super) fn probe_sidecars(
     opts: &DoctorOptions,
     euid: u32,
+    visual_qa: bool,
 ) -> impl Iterator<Item = (DoctorCheck, Option<serde_json::Value>)> + '_ {
     [
         (
@@ -349,6 +351,11 @@ pub(super) fn probe_sidecars(
             ping_op,
             daemon_name,
         };
+        if !visual_qa && matches!(endpoint, SocketEndpoint::QaLane | SocketEndpoint::QaFounder) {
+            let detail = "not needed because disable_visual_qa is set in foremand";
+            let skipped = check("sidecars", name, CheckStatus::Skip, detail, None);
+            return (skipped, None);
+        }
         probe_sidecar_socket(
             spec,
             &endpoint.sidecar_path_in(&opts.run_dir),

@@ -48,6 +48,9 @@ pub struct RelayFileConfig {
     pub api_base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gh_bin: Option<PathBuf>,
+    /// Refuses every lane request that merges a pull request or arms auto-merge.
+    #[serde(default)]
+    pub pr_only: bool,
     #[serde(default, rename = "git_base_url", skip_serializing)]
     _legacy_git_base_url: Option<String>,
     #[serde(default = "default_protected_branches")]
@@ -115,18 +118,15 @@ pub struct RelayConfig {
     pub verify_revocation_with_broker: bool,
 }
 
-impl RelayConfig {
+impl RelayFileConfig {
     /// Loads a private mode-0600/0400 `relayd.json` file with descriptor-pinned parent-chain
     /// validation and `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
-    pub fn load_from_file(
-        path: &Path,
-        expected_uid: Option<u32>,
-    ) -> Result<Self, RelayConfigError> {
+    pub fn load(path: &Path, expected_uid: Option<u32>) -> Result<Self, RelayConfigError> {
         let expected = expected_uid.unwrap_or_else(current_euid);
         let policy = TrustedFilePolicy::private_user(expected)
             .allow_root_owner(true)
             .max_bytes(1024 * 1024);
-        let parsed: RelayFileConfig = read_trusted_json(path, &policy)
+        read_trusted_json(path, &policy)
             .map_err(|error| {
                 map_trusted_file_error(
                     error,
@@ -137,10 +137,11 @@ impl RelayConfig {
             })?
             .ok_or_else(|| {
                 RelayConfigError::Invalid("mandatory relay config is missing".to_owned())
-            })?;
-        Self::from_file_config(parsed)
+            })
     }
+}
 
+impl RelayConfig {
     pub fn from_file_config(file: RelayFileConfig) -> Result<Self, RelayConfigError> {
         let uid_map = build_uid_role_map([
             (Some(file.lane_user.as_str()), PeerRole::LanePrimary),
@@ -233,6 +234,7 @@ mod tests {
             let file: RelayFileConfig = serde_json::from_value(json).unwrap();
             let serialized = serde_json::to_value(&file).unwrap();
             assert!(serialized.get("git_base_url").is_none());
+            assert!(!file.pr_only);
             let config = RelayConfig::from_file_config(file).unwrap();
             assert_eq!(
                 config.api_base_url,

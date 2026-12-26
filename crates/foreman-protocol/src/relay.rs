@@ -4,6 +4,28 @@ pub const MAX_GH_STDIN_BYTES: usize = 1024 * 1024;
 pub const MAX_GH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const GH_EXEC_TIMEOUT_SECS: u64 = 60;
 
+/// Founder-only operation that answers with the running relay's [`RelayPolicy`].
+pub const RELAY_POLICY_OP: &str = "relay.policy";
+/// Changes whenever `pr_only` starts to promise something else.
+pub const RELAY_POLICY_VERSION: u32 = 1;
+
+/// What the running relay enforces for every lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RelayPolicy {
+    pub policy_version: u32,
+    /// The relay refuses every request that merges a pull request or arms auto-merge.
+    pub pr_only: bool,
+}
+
+impl RelayPolicy {
+    pub const fn new(pr_only: bool) -> Self {
+        Self {
+            policy_version: RELAY_POLICY_VERSION,
+            pr_only,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct RelayGhResult {
     pub exit_code: i32,

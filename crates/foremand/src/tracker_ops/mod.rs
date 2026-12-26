@@ -42,7 +42,7 @@ pub use hold::handle_hold;
 pub use intake::handle_issue_intake;
 pub use pr::{handle_pr_close, handle_pr_ready};
 pub(crate) use rearm_disarm::{
-    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, change_auto_merge_while,
+    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, approved_at_head, change_auto_merge_while,
 };
 pub use rearm_disarm::{handle_disarm, handle_rearm};
 pub use retire::handle_retire;

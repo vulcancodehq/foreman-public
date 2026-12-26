@@ -82,9 +82,30 @@ fn pair_roles_source() -> (PathBuf, u32) {
     (PathBuf::from(ROLES_FILE_PATH), 0)
 }
 
+/// What the supervisor that started this lane does not want from it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LauncherLimits {
+    /// The host never merges or arms, whatever the repository sets as `auto_merge`.
+    pub(crate) pr_only: bool,
+    pub(crate) visual_qa_disabled: bool,
+}
+
+pub(crate) fn launcher_limits() -> Result<LauncherLimits, CliError> {
+    Ok(
+        read_launcher_file_optional()?.map_or_else(LauncherLimits::default, |launcher| {
+            LauncherLimits {
+                pr_only: launcher.pr_only,
+                visual_qa_disabled: launcher.visual_qa_disabled,
+            }
+        }),
+    )
+}
+
 struct LauncherFileData {
     source: String,
     config: Map<String, Value>,
+    pr_only: bool,
+    visual_qa_disabled: bool,
     implementer: Option<LauncherImplementer>,
 }
 
@@ -103,11 +124,12 @@ fn read_launcher_file_optional() -> Result<Option<LauncherFileData>, CliError> {
         ))
     })?;
     let obj = pair_config::parse_config("PAIR_LAUNCHER_FILE", &bytes).map_err(config_usage)?;
-    let cfg_map = obj
+    let mut cfg_map = obj
         .get("config")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let pr_only = cfg_map.remove("pr_only") == Some(Value::Bool(true));
     let implementer = obj
         .get("implementer")
         .and_then(Value::as_object)
@@ -135,6 +157,8 @@ fn read_launcher_file_optional() -> Result<Option<LauncherFileData>, CliError> {
     Ok(Some(LauncherFileData {
         source: format!("launcher (PAIR_LAUNCHER_FILE={})", path.display()),
         config: cfg_map,
+        pr_only,
+        visual_qa_disabled: obj.get("visual_qa_disabled") == Some(&Value::Bool(true)),
         implementer,
     }))
 }

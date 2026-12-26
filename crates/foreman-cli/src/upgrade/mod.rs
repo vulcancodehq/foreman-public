@@ -168,10 +168,12 @@ struct UpgradeEnv {
 }
 
 impl UpgradeEnv {
-    fn from_host() -> Self {
-        Self {
+    fn from_host() -> Result<Self, CliError> {
+        let platform = Platform::from_os(std::env::consts::OS);
+        let lane_releases = std::env::var_os(lane_pair::LANE_RELEASES_ENV);
+        Ok(Self {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
-            platform: Platform::from_os(std::env::consts::OS),
+            platform,
             host_os: std::env::consts::OS.to_owned(),
             host_arch: std::env::consts::ARCH.to_owned(),
             uid: current_euid(),
@@ -188,8 +190,8 @@ impl UpgradeEnv {
             rundir_roots: RundirRoots::system(),
             system_launchd_dir: PathBuf::from(SYSTEM_LAUNCHDAEMONS_DIR),
             system_systemd_dir: PathBuf::from("/etc/systemd/system"),
-            lane_releases_dir: PathBuf::from(lane_pair::LANE_RELEASES_DIR),
-        }
+            lane_releases_dir: lane_pair::lane_releases_dir(platform, lane_releases)?,
+        })
     }
 }
 
@@ -241,7 +243,7 @@ fn format_human_summary(output: &UpgradeOutput) -> String {
 }
 
 pub(crate) fn run_upgrade(rpc: RpcOptions<'_>, args: UpgradeArgs) -> Result<i32, CliError> {
-    let env = UpgradeEnv::from_host();
+    let env = UpgradeEnv::from_host()?;
     let ops = RealUpgradeOps;
     let (output, exit_code) = execute_upgrade(rpc, args, &env, &ops)?;
     emit_upgrade_output(rpc.json, &output, exit_code)

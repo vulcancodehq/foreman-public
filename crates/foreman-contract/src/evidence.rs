@@ -43,7 +43,8 @@ struct CommandResults<'a> {
     passes: Vec<&'a str>,
 }
 
-/// Returns one reason per unresolved evidence command in command order (§7).
+/// Returns one reason per unresolved evidence command in command order, then the
+/// [`self_probe_reasons`] (§7).
 pub fn failure_reasons(body: Option<&str>, head: &str, repeat: EvidenceRepeat) -> Vec<String> {
     let Some(body) = body else {
         return Vec::new();
@@ -74,7 +75,63 @@ pub fn failure_reasons(body: Option<&str>, head: &str, repeat: EvidenceRepeat) -
             matches!(result.latest, Some((_, Outcome::Fail))) && !covered.contains(command)
         })
         .map(|(command, _)| format!("evidence result failed: {command}"))
+        .chain(self_probe_reasons(Some(body)))
         .collect()
+}
+
+pub const MAX_SELF_PROBES: usize = 3;
+
+/// A failure path that the author reports having probed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfProbe {
+    pub invariant: String,
+    pub interruption: String,
+    pub observed: String,
+}
+
+/// Returns the optional `Self-probe:` entries (§7), or why they are refused.
+pub fn parse_self_probes(body: Option<&str>) -> Result<Vec<SelfProbe>, Vec<String>> {
+    let lines = visible_lines(body.unwrap_or_default());
+    let entries: Vec<_> = checks_section(&lines)
+        .iter()
+        .filter_map(|line| line.strip_prefix("Self-probe:"))
+        .map(str::trim)
+        .collect();
+    let mut probes = Vec::new();
+    let mut reasons = Vec::new();
+    for entry in &entries {
+        let parts: Vec<_> = entry.split("->").map(str::trim).collect();
+        match parts[..] {
+            [invariant, interruption, observed]
+                if ![invariant, interruption, observed].contains(&"") =>
+            {
+                probes.push(SelfProbe {
+                    invariant: invariant.to_owned(),
+                    interruption: interruption.to_owned(),
+                    observed: observed.to_owned(),
+                });
+            }
+            _ => reasons.push(format!(
+                "self-probe malformed: expected exactly `<invariant> -> <test and interruption point> -> <observed result>`, got `{entry}`"
+            )),
+        }
+    }
+    if entries.len() > MAX_SELF_PROBES {
+        reasons.push(format!(
+            "self-probe limit exceeded: {} `Self-probe:` lines, at most {MAX_SELF_PROBES} allowed",
+            entries.len()
+        ));
+    }
+    if reasons.is_empty() {
+        Ok(probes)
+    } else {
+        Err(reasons)
+    }
+}
+
+/// Returns why the `Self-probe:` entries are refused; a body without entries has no reasons.
+pub fn self_probe_reasons(body: Option<&str>) -> Vec<String> {
+    parse_self_probes(body).err().unwrap_or_default()
 }
 
 /// A pull request commit, as the red-commit gate reads it.
@@ -612,6 +669,49 @@ mod tests {
             ),
             &expected,
             &expected,
+        );
+    }
+
+    #[test]
+    fn self_probes_are_optional_bounded_and_have_three_parts() {
+        let probe = "Self-probe: one owner -> lease test, killed before commit -> lease released";
+        let bad = "self-probe malformed:";
+        let limit = "self-probe limit exceeded:";
+        let probes = |count| vec![probe; count].join("\n");
+        for (checks, valid, refusals) in [
+            ("Tests passed".to_owned(), 0, vec![]),
+            (probes(1), 1, vec![]),
+            (probes(3), 3, vec![]),
+            (probes(4), 0, vec![limit]),
+            ("Self-probe:".to_owned(), 0, vec![bad]),
+            ("Self-probe: a -> b".to_owned(), 0, vec![bad]),
+            ("Self-probe: -> b -> c".to_owned(), 0, vec![bad]),
+            ("Self-probe: a ->  -> c".to_owned(), 0, vec![bad]),
+            ("Self-probe: a -> b ->".to_owned(), 0, vec![bad]),
+            ("Self-probe: a -> b -> c -> d".to_owned(), 0, vec![bad]),
+            (format!("{probe}\nSelf-probe: a"), 0, vec![bad]),
+            (format!("{}\nSelf-probe: a", probes(3)), 0, vec![bad, limit]),
+            ("```\nSelf-probe: a\n```".to_owned(), 0, vec![]),
+            ("<!--\nSelf-probe: a\n-->".to_owned(), 0, vec![]),
+            ("- Self-probe: a".to_owned(), 0, vec![]),
+            ("## Notes\nSelf-probe: a".to_owned(), 0, vec![]),
+        ] {
+            let body = format!("## Checks\n{checks}");
+            let parsed = parse_self_probes(Some(&body)).unwrap_or_default();
+            assert_eq!(parsed.len(), valid, "{body}");
+            let reasons = failure_reasons(Some(&body), HEAD, EvidenceRepeat::default());
+            assert_eq!(reasons.len(), refusals.len(), "{body}: {reasons:?}");
+            for (reason, prefix) in reasons.iter().zip(refusals) {
+                assert!(reason.starts_with(prefix), "{body}: {reason}");
+            }
+        }
+        assert_eq!(
+            parse_self_probes(Some(&format!("## Checks\n{probe}"))),
+            Ok(vec![SelfProbe {
+                invariant: "one owner".to_owned(),
+                interruption: "lease test, killed before commit".to_owned(),
+                observed: "lease released".to_owned(),
+            }])
         );
     }
 

@@ -173,6 +173,18 @@ impl ReviewContext {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_description(description: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn description(&self) -> &str {
+        &self.description
+    }
+
     /// The JSON the reviewer model reads, with long fields shortened until it fits
     /// [`MAX_CONTEXT_BYTES`].
     pub fn render(&self) -> String {

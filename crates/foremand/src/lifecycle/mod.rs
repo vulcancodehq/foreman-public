@@ -25,7 +25,7 @@ use crate::workspace_access::{
 };
 
 use output_log::LaneLogs;
-use telemetry::BoundGeneration;
+use telemetry::{BoundGeneration, MetricsFeed};
 
 mod admission;
 mod lane_monitor;
@@ -141,6 +141,7 @@ struct GenerationHandle {
     tmpdir: Option<PathBuf>,
     watch_generation: u64,
     bound: Option<BoundGeneration>,
+    metrics: Option<MetricsFeed>,
     phase: GenerationPhase,
 }
 

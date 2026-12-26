@@ -573,8 +573,47 @@ async fn migration_0019_keeps_existing_lanes_without_inventing_generations() {
 }
 
 #[tokio::test]
+async fn migration_0021_leaves_the_metrics_of_existing_generations_unmeasured() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        configure_writer_connection(&conn).unwrap();
+        let migrations = SchemaProfile::Foremand.builtin_migrations();
+        let cutoff = migrations.partition_point(|migration| migration.version <= 19);
+        run_migrations(&mut conn, &migrations[..cutoff], 100).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repos (repo, default_branch) VALUES ('org/app', 'main');
+             INSERT INTO lanes (attempt_id, repo, issue, attempt_num, state, route, account,
+                                started_at)
+             VALUES ('legacy', 'org/app', 7, 1, 'exited', 'default', 'primary', 100);
+             INSERT INTO lane_generations (attempt_id, generation, route, account, pid,
+                                           started_at_ms, duration_ms, exit_code, capture_status)
+             VALUES ('legacy', 1, 'primary', 'primary', 42, 100000, 5, 'zero', 'complete');",
+        )
+        .unwrap();
+    }
+    let store = Store::open_with_config(
+        &db_path,
+        StoreConfig::default().with_schema_profile(SchemaProfile::Foremand),
+    )
+    .unwrap();
+    let (_, items) = store
+        .lane_detail("legacy", None, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let [foreman_store::LaneDetailItem::Generation(row)] = items.as_slice() else {
+        panic!("{items:?}");
+    };
+    assert_eq!((row.duration_ms, row.auto_compact_tokens), (Some(5), None));
+    assert_eq!(row.metrics, Default::default());
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 20)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 21)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1429,7 +1468,9 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
         .collect();
     assert_eq!(
         foremand_versions,
-        vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19]
+        vec![
+            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21
+        ]
     );
     foremand_store.shutdown().await.unwrap();
 
@@ -1451,7 +1492,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
         ]
     );
 

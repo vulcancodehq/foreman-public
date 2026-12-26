@@ -1453,6 +1453,7 @@ impl LaneLifecycle {
                 attempt_spent,
             }),
             active_harness: harness,
+            previous_thread: activated.lane.thread_id.clone(),
             expected_route: activated.lane.route.clone(),
             expected_capability_id: minted.cap_id.to_string(),
         }
@@ -1846,6 +1847,11 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         PreparedLaneExecution::NativeHarness(inv) => Some(&inv.target),
         PreparedLaneExecution::ExplicitCommand { .. } => None,
     };
+    let fallback = match target {
+        Some(LaneRouteTarget::RoutedFallback { fallback }) => Some(fallback),
+        _ => None,
+    };
+    let limit = |tokens: Option<u64>| tokens.filter(|&tokens| i64::try_from(tokens).is_ok());
     NewLaneGeneration {
         role: target.map(|_| planned.role.generation_role()),
         route: match account {
@@ -1860,6 +1866,10 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         started_at_ms: 0,
         provision_ms: None,
         spawn_ms: None,
+        context_window_tokens: limit(fallback.and_then(|fallback| fallback.context_window_tokens)),
+        auto_compact_tokens: limit(
+            fallback.and_then(|fallback| fallback.auto_compact_window_tokens),
+        ),
     }
 }
 

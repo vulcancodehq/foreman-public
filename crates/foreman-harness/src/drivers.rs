@@ -8,10 +8,10 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 
 use crate::agy::{build_agy_readonly_settings, workspace_scope};
-use crate::stream::output_lines;
+use crate::stream::{BilledTokens, output_lines, token_count, token_count_or_zero};
 use crate::{
     AGY_SEATBELT_SETTINGS_JSON, CapturedOutput, HarnessDriver, ImplementerLaunch, ReadonlyRequest,
-    ReadonlyTools, StructuredOutput, parse,
+    ReadonlyTools, StructuredOutput, UsageTally, parse,
 };
 
 pub struct ClaudeDriver;
@@ -80,6 +80,60 @@ fn session_id(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn claude_call(message: &Value, tally: &mut UsageTally) {
+    if message["usage"].is_null() {
+        return;
+    }
+    match (message["id"].as_str(), claude_tokens(&message["usage"])) {
+        (Some(id), Some(tokens)) => tally.call(id, tokens),
+        _ => tally.miss_measurement(),
+    }
+}
+
+/// `output_tokens` of a Claude message is a placeholder. Only a result reports the real number:
+/// <https://code.claude.com/docs/en/agent-sdk/cost-tracking#read-output-tokens-from-the-result-message>
+fn claude_tokens(usage: &Value) -> Option<BilledTokens> {
+    Some(BilledTokens {
+        uncached: token_count(&usage["input_tokens"])?,
+        cached: token_count_or_zero(&usage["cache_read_input_tokens"])?,
+        cache_creation: Some(token_count_or_zero(&usage["cache_creation_input_tokens"])?),
+        output: None,
+    })
+}
+
+fn claude_context_window(models: &Value, main: Option<&str>) -> Option<u64> {
+    let models = models.as_object()?;
+    let model = match main.and_then(|main| models.get(main)) {
+        Some(model) => model,
+        None if models.len() == 1 => models.values().next()?,
+        None => return None,
+    };
+    token_count(&model["contextWindow"]).filter(|&window| window > 0)
+}
+
+/// Codex adds up the calls of a turn, and its input includes the cached tokens.
+fn codex_tokens(usage: &Value) -> Option<BilledTokens> {
+    let cached = token_count_or_zero(&usage["cached_input_tokens"])?;
+    let uncached = token_count(&usage["input_tokens"])?.checked_sub(cached)?;
+    BilledTokens {
+        uncached,
+        cached,
+        cache_creation: None,
+        output: Some(token_count(&usage["output_tokens"])?),
+    }
+    .reported()
+}
+
+/// Antigravity's input leaves out the cached tokens: <https://antigravity.google/docs/cli/headless>
+fn agy_tokens(usage: &Value) -> Option<BilledTokens> {
+    Some(BilledTokens {
+        uncached: token_count(&usage["input_tokens"])?,
+        cached: token_count(&usage["cache_read_tokens"])?,
+        cache_creation: None,
+        output: Some(token_count(&usage["output_tokens"])?),
+    })
+}
+
 impl HarnessDriver for ClaudeDriver {
     fn kind(&self) -> HarnessKind {
         HarnessKind::Claude
@@ -115,6 +169,38 @@ impl HarnessDriver for ClaudeDriver {
             }
             _ => None,
         }
+    }
+
+    fn observe_usage(&self, event: &Value, tally: &mut UsageTally) {
+        let main_thread = event["parent_tool_use_id"].is_null();
+        match (event["type"].as_str(), event["subtype"].as_str()) {
+            (Some("system"), Some("init")) => {
+                tally.begin_turn();
+                tally.observe_compactions();
+                tally.model = event["model"].as_str().map(str::to_owned);
+            }
+            (Some("system"), Some("compact_boundary")) if main_thread => tally.compacted(),
+            (Some("assistant"), _) if main_thread => claude_call(&event["message"], tally),
+            (Some("stream_event"), _)
+                if main_thread && event["event"]["type"] == "message_start" =>
+            {
+                claude_call(&event["event"]["message"], tally);
+            }
+            (Some("result"), _) => {
+                let window = claude_context_window(&event["modelUsage"], tally.model.as_deref());
+                tally.context_window = window.or(tally.context_window);
+                let total = claude_tokens(&event["usage"]).and_then(|tokens| {
+                    let output = Some(token_count(&event["usage"]["output_tokens"])?);
+                    BilledTokens { output, ..tokens }.reported()
+                });
+                tally.settle_turn(total);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_usage_free(&self, prefix: &[u8]) -> bool {
+        prefix.starts_with(br#"{"type":"user""#)
     }
 
     fn detect_login_failure(&self, line: &str) -> bool {
@@ -223,6 +309,26 @@ impl HarnessDriver for CodexDriver {
             return session_id(&event["thread_id"]);
         }
         None
+    }
+
+    fn observe_usage(&self, event: &Value, tally: &mut UsageTally) {
+        match event["type"].as_str() {
+            Some("turn.started") => {
+                tally.begin_turn();
+                tally.await_total();
+            }
+            Some("turn.failed") => tally.cannot_bill(),
+            Some("turn.completed") => {
+                tally.span_sessions();
+                tally.settle_turn(codex_tokens(&event["usage"]));
+            }
+            Some("context_compacted" | "compaction") => tally.compacted(),
+            _ => {}
+        }
+    }
+
+    fn is_usage_free(&self, prefix: &[u8]) -> bool {
+        prefix.starts_with(br#"{"type":"item."#)
     }
 
     fn detect_login_failure(&self, line: &str) -> bool {
@@ -337,6 +443,30 @@ impl HarnessDriver for AgyDriver {
             Some("result") => session_id(&event["result"]["conversation_id"])
                 .or_else(|| session_id(&event["conversation_id"])),
             _ => None,
+        }
+    }
+
+    fn observe_usage(&self, event: &Value, tally: &mut UsageTally) {
+        match event["event"].as_str() {
+            Some("step_update") => {
+                tally.await_total();
+                let step = &event["step_update"];
+                if step["usage"].is_null()
+                    || step["step_type"] != "agent_response"
+                    || !step["subagent_info"].is_null()
+                {
+                    return;
+                }
+                match agy_tokens(&step["usage"]).and_then(BilledTokens::input) {
+                    Some(input) => tally.occupied(input),
+                    None => tally.miss_measurement(),
+                }
+            }
+            Some("result") => {
+                let total = agy_tokens(&event["result"]["usage"]);
+                tally.settle_session(total.and_then(BilledTokens::reported));
+            }
+            _ => {}
         }
     }
 

@@ -858,6 +858,8 @@ mod tests {
                 started_at_ms: TS_MS,
                 provision_ms: None,
                 spawn_ms: None,
+                context_window_tokens: None,
+                auto_compact_tokens: None,
             },
             pruned_through,
             secrets: Arc::new(SecretScrubber::new([SECRET])),

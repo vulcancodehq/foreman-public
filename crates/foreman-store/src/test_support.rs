@@ -167,6 +167,8 @@ pub fn new_generation(started_at_ms: i64) -> NewLaneGeneration {
         started_at_ms,
         provision_ms: Some(118),
         spawn_ms: Some(16),
+        context_window_tokens: None,
+        auto_compact_tokens: None,
     }
 }
 

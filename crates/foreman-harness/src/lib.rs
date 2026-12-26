@@ -21,7 +21,9 @@ pub use implementer::{
     encode_agy_stream_json_prompt,
 };
 pub use parse::{CapturedOutput, FromObject, StructuredOutput};
-pub use stream::{ThreadIdStreamScanner, ended_not_logged_in, parse_stream_thread_id_line};
+pub use stream::{
+    ThreadIdStreamScanner, UsageTally, ended_not_logged_in, parse_stream_thread_id_line,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -93,6 +95,14 @@ pub trait HarnessDriver: Send + Sync {
     }
 
     fn extract_thread_id_from_event(&self, event: &Value) -> Option<String>;
+
+    /// Adds what a stdout event reports about tokens and compaction to `tally`.
+    fn observe_usage(&self, event: &Value, tally: &mut UsageTally);
+
+    /// Whether a stdout line that starts with `prefix` is an event without usage or compaction.
+    fn is_usage_free(&self, _prefix: &[u8]) -> bool {
+        false
+    }
 
     fn detect_login_failure(&self, line: &str) -> bool;
 

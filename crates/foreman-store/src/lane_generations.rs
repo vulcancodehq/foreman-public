@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use foreman_protocol::observability::{
     CaptureStatus, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute,
     GenerationSummary, LaneAttemptSummary, LaneFinding, LaneNotice, StartFailureStage,
-    lane_log_file_name,
+    StreamMetrics, lane_log_file_name,
 };
 use foreman_protocol::{HarnessKind, LaneAccount, LaneState};
 use rusqlite::{Connection, Row, Transaction, params};
@@ -20,7 +20,10 @@ SELECT g.attempt_id, g.generation, l.repo, l.issue, l.pr_number, l.attempt_num, 
        g.role, g.route, g.account, g.harness, g.model, g.effort,
        g.started_at_ms, g.ended_at_ms, g.duration_ms, g.provision_ms, g.spawn_ms,
        g.first_observed_pr_ms, g.outcome, g.exit_code, g.exit_cause, g.rounds_reported,
-       g.followups_count, g.capture_status, g.bytes_captured, g.bytes_dropped
+       g.followups_count, g.capture_status, g.bytes_captured, g.bytes_dropped,
+       g.auto_compact_tokens, g.peak_input_tokens, g.context_window_tokens, g.compaction_count,
+       g.uncached_input_tokens, g.cached_input_tokens, g.cache_creation_input_tokens,
+       g.output_tokens
 FROM lane_generations g JOIN lanes l ON l.attempt_id = g.attempt_id";
 
 /// What a process executes, recorded when it becomes a generation of its lane.
@@ -35,6 +38,9 @@ pub struct NewLaneGeneration {
     pub started_at_ms: i64,
     pub provision_ms: Option<u64>,
     pub spawn_ms: Option<u64>,
+    /// Configured context limits.
+    pub context_window_tokens: Option<u64>,
+    pub auto_compact_tokens: Option<u64>,
 }
 
 /// How a generation ended. Unmeasured and unresolved facts stay `None`.
@@ -49,6 +55,8 @@ pub struct GenerationExit {
     pub exit_cause: Option<String>,
     pub rounds_reported: Option<u64>,
     pub followups_count: Option<u64>,
+    /// A context window reported here is stored only if none was configured.
+    pub metrics: StreamMetrics,
 }
 
 /// Telemetry committed together with a lane transition.
@@ -159,6 +167,17 @@ fn summary_from_row(row: &Row<'_>) -> StoreResult<GenerationSummary> {
         exit_cause: row.get(22)?,
         rounds_reported: row.get_opt_u64(23, "lane_generations.rounds_reported")?,
         followups_count: row.get_opt_u64(24, "lane_generations.followups_count")?,
+        auto_compact_tokens: row.get_opt_u64(28, "lane_generations.auto_compact_tokens")?,
+        metrics: StreamMetrics {
+            peak_input_tokens: row.get_opt_u64(29, "lane_generations.peak_input_tokens")?,
+            context_window_tokens: row.get_opt_u64(30, "lane_generations.context_window_tokens")?,
+            compaction_count: row.get_opt_u64(31, "lane_generations.compaction_count")?,
+            uncached_input_tokens: row.get_opt_u64(32, "lane_generations.uncached_input_tokens")?,
+            cached_input_tokens: row.get_opt_u64(33, "lane_generations.cached_input_tokens")?,
+            cache_creation_input_tokens: row
+                .get_opt_u64(34, "lane_generations.cache_creation_input_tokens")?,
+            output_tokens: row.get_opt_u64(35, "lane_generations.output_tokens")?,
+        },
         capture_status,
         bytes_captured: row.get_opt_u64(26, "lane_generations.bytes_captured")?,
         bytes_dropped: row.get_opt_u64(27, "lane_generations.bytes_dropped")?,
@@ -183,8 +202,9 @@ pub(crate) fn insert_generation_on(
     tx.execute(
         "INSERT INTO lane_generations (
              attempt_id, generation, role, route, account, harness, model, effort,
-             pid, start_time_ns, started_at_ms, provision_ms, spawn_ms, capture_status
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             pid, start_time_ns, started_at_ms, provision_ms, spawn_ms, capture_status,
+             context_window_tokens, auto_compact_tokens
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             attempt_id,
             generation,
@@ -200,6 +220,14 @@ pub(crate) fn insert_generation_on(
             opt_u64_to_sql(new.provision_ms, "lane_generations.provision_ms")?,
             opt_u64_to_sql(new.spawn_ms, "lane_generations.spawn_ms")?,
             CaptureStatus::Active.as_str(),
+            opt_u64_to_sql(
+                new.context_window_tokens,
+                "lane_generations.context_window_tokens"
+            )?,
+            opt_u64_to_sql(
+                new.auto_compact_tokens,
+                "lane_generations.auto_compact_tokens"
+            )?,
         ],
     )?;
     Ok(generation)
@@ -245,10 +273,16 @@ pub(crate) fn settle_generations_on<'a>(
     exits: impl IntoIterator<Item = &'a GenerationExit>,
 ) -> StoreResult<()> {
     for exit in exits {
+        let metrics = &exit.metrics;
         tx.execute(
             "UPDATE lane_generations
              SET exit_code = ?3, ended_at_ms = ?4, duration_ms = ?5, first_observed_pr_ms = ?6,
-                 outcome = ?7, exit_cause = ?8, rounds_reported = ?9, followups_count = ?10
+                 outcome = ?7, exit_cause = ?8, rounds_reported = ?9, followups_count = ?10,
+                 peak_input_tokens = ?11,
+                 context_window_tokens = COALESCE(context_window_tokens, ?12),
+                 compaction_count = ?13, uncached_input_tokens = ?14,
+                 cached_input_tokens = ?15, cache_creation_input_tokens = ?16,
+                 output_tokens = ?17
              WHERE attempt_id = ?1 AND generation = ?2 AND exit_code IS NULL",
             params![
                 attempt_id,
@@ -264,6 +298,31 @@ pub(crate) fn settle_generations_on<'a>(
                 exit.exit_cause,
                 opt_u64_to_sql(exit.rounds_reported, "lane_generations.rounds_reported")?,
                 opt_u64_to_sql(exit.followups_count, "lane_generations.followups_count")?,
+                opt_u64_to_sql(
+                    metrics.peak_input_tokens,
+                    "lane_generations.peak_input_tokens"
+                )?,
+                opt_u64_to_sql(
+                    metrics.context_window_tokens,
+                    "lane_generations.context_window_tokens"
+                )?,
+                opt_u64_to_sql(
+                    metrics.compaction_count,
+                    "lane_generations.compaction_count"
+                )?,
+                opt_u64_to_sql(
+                    metrics.uncached_input_tokens,
+                    "lane_generations.uncached_input_tokens"
+                )?,
+                opt_u64_to_sql(
+                    metrics.cached_input_tokens,
+                    "lane_generations.cached_input_tokens"
+                )?,
+                opt_u64_to_sql(
+                    metrics.cache_creation_input_tokens,
+                    "lane_generations.cache_creation_input_tokens"
+                )?,
+                opt_u64_to_sql(metrics.output_tokens, "lane_generations.output_tokens")?,
             ],
         )?;
     }

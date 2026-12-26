@@ -171,6 +171,28 @@ pub struct ListGenerationsParams {
     pub max_response_bytes: Option<usize>,
 }
 
+/// Token use and context occupancy that a harness reported for one generation. A value that the
+/// harness did not report, or that lost output may have changed, is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamMetrics {
+    /// Largest input of a single model call, cached tokens included.
+    #[serde(default)]
+    pub peak_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
+    #[serde(default)]
+    pub compaction_count: Option<u64>,
+    /// Input tokens that were neither read from nor, if reported apart, written to the cache.
+    #[serde(default)]
+    pub uncached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+}
+
 /// One activated generation of a lane attempt. Unmeasured and unknown values are `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationSummary {
@@ -199,6 +221,11 @@ pub struct GenerationSummary {
     pub exit_cause: Option<String>,
     pub rounds_reported: Option<u64>,
     pub followups_count: Option<u64>,
+    /// Configured input size at which the harness compacts its context.
+    #[serde(default)]
+    pub auto_compact_tokens: Option<u64>,
+    #[serde(flatten)]
+    pub metrics: StreamMetrics,
     pub capture_status: CaptureStatus,
     /// Raw output bytes that the log represents.
     pub bytes_captured: Option<u64>,

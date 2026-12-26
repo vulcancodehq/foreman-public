@@ -5,7 +5,7 @@ use std::sync::Condvar;
 use foreman_protocol::observability::{
     CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationExitCode, GenerationOutcome, GenerationRole,
     GenerationRoute, GenerationSummary, LANE_LOG_DIR, LaneDetailResult, ListGenerationsResult,
-    MIN_OBSERVABILITY_RESPONSE_BYTES, StartFailureStage,
+    MIN_OBSERVABILITY_RESPONSE_BYTES, StartFailureStage, StreamMetrics,
 };
 use foreman_protocol::{ERR_INTERNAL, HarnessKind, MAX_CONTROL_FRAME_BYTES};
 use foremand::lifecycle::{LaneLogDir, LaneLogFile, LaneLogFiles, StoredLaneLog};
@@ -183,10 +183,258 @@ pub(super) async fn assert_native_generations(sock: &Path, reported: &str, route
     ]
     .map(|(harness, model)| (harness, model.to_owned(), role, LaneAccount::Routed));
     assert_eq!(executed, expected);
-    assert_eq!(
-        settled(sock, routed).await[0].route,
-        GenerationRoute::Fallback
-    );
+    let rows = settled(sock, routed).await;
+    assert_eq!(rows[0].route, GenerationRoute::Fallback);
+    let windows = [&rows[0], &rows[1]].map(|row| row.metrics.context_window_tokens);
+    assert_eq!(windows, [None, Some(128_000)]);
+    assert_eq!(rows[1].auto_compact_tokens, None);
+}
+
+#[tokio::test]
+async fn usage_after_the_thread_id_is_settled_for_ended_and_stopped_lanes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("fake-claude");
+    let body = r#"#!/bin/sh
+init() { echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$1\"}"; }
+usage='"usage":{"input_tokens":5,"cache_creation_input_tokens":7,"cache_read_input_tokens":11,"output_tokens":13}'
+call="{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",$usage}}"
+case "$*" in
+  *"--resume s-1"*) printf '%s\n%s\n' "$(init s-2)" "$call"; exec sleep 600 ;;
+esac
+init s-1
+echo "$call"
+echo "{\"type\":\"result\",\"session_id\":\"s-1\",$usage,\"modelUsage\":{\"m\":{\"contextWindow\":200000}}}"
+"#;
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = logged_cfg(tmp.path());
+    cfg.default_lane_program = None;
+    for &harness in HarnessKind::ALL {
+        cfg.harness_commands.insert(harness, script.clone());
+    }
+    let rt = GatedPosixRuntime::new(64_100, 4, None);
+    let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, T0)
+        .start()
+        .await
+        .unwrap();
+    let sock = h.socket_path();
+    let sha = "a".repeat(40);
+    let config = format!("{CFG_YAML}design:\n  skill: pair:design\n");
+    register_repo(sock, None, &sha, &config).await;
+    let mut design = ready_issue(3, &sha, &["docs/design.md"]);
+    design.body = design
+        .body
+        .replace("```yaml\n", "```yaml\ndesign: {for: 2}\n");
+    put_issue(&h, design).await;
+    let id = jstr(&launch_one(sock, 3).await, "attempt_id");
+    let ended = StreamMetrics {
+        peak_input_tokens: Some(23),
+        context_window_tokens: Some(200_000),
+        compaction_count: Some(0),
+        uncached_input_tokens: Some(5),
+        cached_input_tokens: Some(11),
+        cache_creation_input_tokens: Some(7),
+        output_tokens: Some(13),
+    };
+    assert_eq!(settled(sock, &id).await[0].metrics, ended);
+
+    let resume = json!({"attempt_id": id, "reason": "manual"});
+    rpc_ok(sock, "resume", resume).await;
+    let store = &h.core().store;
+    wait_until(
+        || async {
+            let lane = store.get_lane(&id).await.unwrap().unwrap();
+            lane.thread_id.as_deref() == Some("s-2")
+        },
+        "second thread ID stored",
+    )
+    .await;
+    rpc_ok(sock, "stop", json!({"attempt_id": id, "action": "kill"})).await;
+    let rows = settled(sock, &id).await;
+    let stopped = StreamMetrics {
+        context_window_tokens: None,
+        output_tokens: None,
+        ..ended
+    };
+    assert_eq!([rows[0].metrics, rows[1].metrics], [stopped, ended]);
+    h.shutdown().await.unwrap();
+}
+
+/// Keeps the output tail of the last spawned lane.
+struct TailRuntime {
+    inner: Arc<GatedPosixRuntime>,
+    tail: Mutex<Option<foreman_runtime::OutputTailBuffer>>,
+}
+
+impl LaneRuntime for TailRuntime {
+    fn spawn(&self, spec: SpawnSpec) -> BoxFuture<'_, Result<SpawnedLane, RuntimeError>> {
+        Box::pin(async move {
+            let spawned = self.inner.spawn(spec).await?;
+            *self.tail.lock().unwrap() = Some(spawned.output_tail.clone());
+            Ok(spawned)
+        })
+    }
+
+    fn stop(
+        &self,
+        id: ProcessIdentity,
+        action: StopAction,
+    ) -> BoxFuture<'_, Result<LaneExitOutcome, RuntimeError>> {
+        self.inner.stop(id, action)
+    }
+
+    fn watch_existing(
+        &self,
+        id: ProcessIdentity,
+    ) -> BoxFuture<'_, Result<oneshot::Receiver<LaneExitOutcome>, RuntimeError>> {
+        self.inner.watch_existing(id)
+    }
+
+    fn register_signal_authority(
+        &self,
+        id: ProcessIdentity,
+        authority: SignalAuthority,
+    ) -> Result<(), RuntimeError> {
+        self.inner.register_signal_authority(id, authority)
+    }
+
+    fn port_allocator(&self) -> &PortAllocator {
+        self.inner.port_allocator()
+    }
+}
+
+#[tokio::test]
+async fn a_burst_that_overflows_the_pipe_leaves_only_covered_metrics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let usage = json!({
+        "input_tokens": 5, "cache_creation_input_tokens": 7, "cache_read_input_tokens": 11,
+        "output_tokens": 13,
+    });
+    let init = json!({"type": "system", "subtype": "init", "session_id": "s-1"});
+    let call = json!({"type": "assistant", "message": {"id": "m1", "usage": usage}});
+    let result = json!({
+        "type": "result", "session_id": "s-1", "usage": usage,
+        "modelUsage": {"m": {"contextWindow": 200_000}},
+    });
+    let agy_init = json!({"event": "init", "conversation_id": "s-1"});
+    let agy_result = json!({"event": "result", "result": {"conversation_id": "s-1", "usage": {
+        "input_tokens": 5, "output_tokens": 13, "cache_read_tokens": 11,
+    }}});
+    let filler = format!(r#"{{"type":"user","text":"{}"}}"#, "x".repeat(1000));
+    let flood = format!("{filler}\n").repeat(4000);
+    let window = StreamMetrics {
+        context_window_tokens: Some(200_000),
+        ..StreamMetrics::default()
+    };
+    let billed = StreamMetrics {
+        uncached_input_tokens: Some(5),
+        cached_input_tokens: Some(11),
+        output_tokens: Some(13),
+        ..StreamMetrics::default()
+    };
+    for (name, route, model, burst, rest, expected) in [
+        (
+            "dropped at the end",
+            "claude",
+            "sonnet",
+            format!("{init}\n{call}\n{result}\n{flood}"),
+            String::new(),
+            window,
+        ),
+        (
+            "dropped before a session total",
+            "agy",
+            "gemini-4-neon",
+            format!("{agy_init}\n{flood}"),
+            format!("{filler}\n{agy_result}\n"),
+            billed,
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let mut start = FifoRendezvous::open(path("start.fifo")).unwrap();
+        let mut end = FifoRendezvous::open(path("end.fifo")).unwrap();
+        fs::write(path("burst"), &burst).unwrap();
+        fs::write(path("rest"), &rest).unwrap();
+        let script = path("fake-harness");
+        let dir = tmp.path().display();
+        let wait = if rest.is_empty() {
+            String::new()
+        } else {
+            format!("read _ < '{dir}/end.fifo'\n")
+        };
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nread _ < '{dir}/start.fifo'\ncat '{dir}/burst'\n{wait}cat '{dir}/rest'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = logged_cfg(tmp.path());
+        cfg.default_lane_program = None;
+        for &harness in HarnessKind::ALL {
+            cfg.harness_commands.insert(harness, script.clone());
+        }
+        write_roles_file(
+            &cfg.roles_file_path,
+            json!({"implementer": {"model": model, "effort": "high"}}),
+        );
+        let gated = GatedPosixRuntime::new(64_200, 4, None);
+        let rt = Arc::new(TailRuntime {
+            inner: Arc::clone(&gated),
+            tail: Mutex::default(),
+        });
+        let h = builder(tmp.path(), cfg, RecordingBroker::new(), gated, T0)
+            .with_runtime(rt.clone())
+            .start()
+            .await
+            .unwrap();
+        let sock = h.socket_path();
+        let sha = "a".repeat(40);
+        register_repo(sock, None, &sha, CFG_YAML).await;
+        put_issue(&h, ready_issue(1, &sha, &["src/a.rs"])).await;
+        let request = json!({"repo": "acme/app", "issues": [1], "route": route});
+        let launched = rpc_ok(sock, "launch", request).await;
+        let id = jstr(&launched["launched"][0], "attempt_id");
+
+        let (held, holding) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let core = Arc::clone(h.core());
+        let writer = tokio::spawn(async move {
+            let hold = core.store.write_tx(move |_| {
+                held.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            });
+            hold.await.unwrap();
+        });
+        holding.await.unwrap();
+        start.signal().unwrap();
+        let tail = rt.tail.lock().unwrap().clone().unwrap();
+        wait_until(
+            || async { tail.stats().stdout_total_bytes == burst.len() as u64 },
+            "burst read",
+        )
+        .await;
+        assert!(tail.stats().dropped_chunks > 0, "{name}");
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        wait_until(
+            || async { get_lane(&h, &id).await.thread_id.as_deref() == Some("s-1") },
+            "thread ID stored",
+        )
+        .await;
+        if !rest.is_empty() {
+            end.signal().unwrap();
+        }
+        let row = settled(sock, &id).await.remove(0);
+        assert_eq!(row.capture_status, CaptureStatus::Partial, "{name}");
+        assert!(row.bytes_dropped.unwrap() > 0, "{name}");
+        assert_eq!(row.metrics, expected, "{name}");
+        h.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -402,6 +650,7 @@ async fn a_restart_keeps_the_ordinal_and_reports_only_what_was_observed() {
             (reattached.ended_at_ms, reattached.duration_ms),
             (None, None)
         );
+        assert_eq!(reattached.metrics, StreamMetrics::default());
         if dies_unwatched {
             assert_eq!(
                 reattached.exit_code,

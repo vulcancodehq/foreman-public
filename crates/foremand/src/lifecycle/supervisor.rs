@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use foreman_protocol::observability::StreamMetrics;
 use foreman_protocol::{HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind};
 use foreman_runtime::{
     OutputChunk, OutputStream, OutputTailBuffer, PortLease, ProcessIdentity, RuntimeError,
@@ -35,7 +36,7 @@ use crate::workspace_access::{
 use super::lane_result::{ExitLane, ReadReport, ResolvedExit};
 use super::linked_pulls::{infer_pull, linked_pull};
 use super::output_log::{CaptureEnd, EndReason, GenerationCapture};
-use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment};
+use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment, MetricsFeed};
 use super::verify::DefaultMerges;
 use super::{
     AutoParkedProcess, GenerationHandle, GenerationPhase, LaneLifecycle, LaneSelector,
@@ -43,6 +44,7 @@ use super::{
     persisted_identity,
 };
 
+const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 const SHUTDOWN_KILL_WINDOW: Duration = Duration::from_secs(1);
 const SHUTDOWN_SETTLEMENT_WINDOW: Duration = Duration::from_millis(250);
@@ -174,8 +176,7 @@ struct ExitWatcher {
 /// The running output pump of a generation, and the log it feeds.
 struct WatchedOutput {
     pump: JoinSet<()>,
-    /// Resolves once the thread ID scan needs no more output.
-    scanned: oneshot::Receiver<()>,
+    metrics: MetricsFeed,
     capture: Arc<GenerationCapture>,
     tail: OutputTailBuffer,
     generation: u32,
@@ -183,13 +184,13 @@ struct WatchedOutput {
 
 impl ExitWatcher {
     async fn drain_output(&mut self) -> Option<bool> {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + OUTPUT_DRAIN;
         let login_failure = match self.login_check.take() {
             Some(check) => check.login_failure(deadline).await,
             None => None,
         };
         if let Some(output) = &mut self.output {
-            let _ = timeout_at(deadline, &mut output.scanned).await;
+            let _ = timeout_at(deadline, output.metrics.wait_for(Option::is_some)).await;
         }
         login_failure
     }
@@ -201,6 +202,7 @@ pub(super) struct OutputPumpConfig {
     pub(super) capture: GenerationCapture,
     pub(super) login_check: Option<LoginCheck>,
     pub(super) active_harness: Option<HarnessKind>,
+    pub(super) previous_thread: Option<String>,
     pub(super) expected_route: String,
     pub(super) expected_capability_id: String,
 }
@@ -574,6 +576,7 @@ impl LaneLifecycle {
         } = attachment;
         let attempt_key = target.attempt_id.to_string();
         let generation = self.next_watch_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (scan_done, metrics) = watch::channel(None);
         let handle = GenerationHandle {
             identity,
             port_lease,
@@ -582,6 +585,7 @@ impl LaneLifecycle {
             tmpdir,
             watch_generation: generation,
             bound,
+            metrics: output_pump.is_some().then(|| metrics.clone()),
             phase: target.phase,
         };
         self.active_lanes
@@ -601,16 +605,18 @@ impl LaneLifecycle {
                     capability_id: pump.expected_capability_id,
                 };
                 let capture = Arc::new(pump.capture);
-                let (scan_done, scanned) = oneshot::channel();
+                let tail = pump.tail.clone();
+                let scanner = ThreadIdStreamScanner::new(pump.active_harness)
+                    .after_thread(pump.previous_thread);
                 let mut tasks = JoinSet::new();
                 let (lc, feed) = (Arc::clone(self), Arc::clone(&capture));
                 tasks.spawn(async move {
-                    let scan = (target, pump.active_harness, scan_done);
-                    lc.pump_output(scan, &feed, pump.output_rx).await;
+                    let scan = (target, scanner, scan_done);
+                    lc.pump_output(scan, &feed, (pump.output_rx, tail)).await;
                 });
                 let output = WatchedOutput {
                     pump: tasks,
-                    scanned,
+                    metrics,
                     capture,
                     tail: pump.tail,
                     generation: bound.generation,
@@ -637,28 +643,34 @@ impl LaneLifecycle {
         });
     }
 
-    /// Scans the output for the thread ID and feeds every chunk to the log.
+    /// Scans the output for the thread ID and metrics, and feeds every chunk to the log.
     async fn pump_output(
         &self,
-        (target, harness, scan_done): (ThreadIdTarget, Option<HarnessKind>, oneshot::Sender<()>),
+        (target, mut scanner, scan_done): (
+            ThreadIdTarget,
+            ThreadIdStreamScanner,
+            watch::Sender<Option<StreamMetrics>>,
+        ),
         capture: &GenerationCapture,
-        mut output: mpsc::Receiver<OutputChunk>,
+        (mut output, tail): (mpsc::Receiver<OutputChunk>, OutputTailBuffer),
     ) {
-        let mut scan = Some((ThreadIdStreamScanner::new(harness), scan_done));
+        let (mut next_seq, mut skipped) = (0, 0);
         while let Some(chunk) = output.recv().await {
-            if let Some((scanner, _)) = &mut scan
-                && let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
-                && self.persist_generation_thread_id(&target, tid).await
-            {
-                scan = None;
+            skipped += chunk.seq.saturating_sub(next_seq);
+            next_seq = chunk.seq + 1;
+            if let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated) {
+                self.persist_generation_thread_id(&target, tid).await;
             }
             capture.offer(chunk, self.now_ms());
         }
-        if let Some((mut scanner, _scan_done)) = scan
-            && let Some(tid) = scanner.finish()
-        {
+        let dropped_at_end = tail.stats().dropped_chunks > skipped;
+        if dropped_at_end {
+            scanner.push_chunk(OutputStream::Stdout, &[], true);
+        }
+        if let Some(tid) = scanner.finish() {
             self.persist_generation_thread_id(&target, tid).await;
         }
+        scan_done.send_replace(Some(scanner.metrics()));
     }
 
     /// Ends the generation's log outside the attempt lock, within `lane_log_drain`.
@@ -777,7 +789,8 @@ impl LaneLifecycle {
     ) -> Option<ExitedGeneration> {
         let attempt_key = target.attempt_id.to_string();
         let (removed, replacement) = self.take_generation(&attempt_key, generation).await;
-        let removed = removed?;
+        let mut removed = removed?;
+        let exit = removed.exit(outcome, ended, Instant::now()).await;
         let lane = self.core.store.get_lane(&attempt_key).await;
         let unreadable = lane.is_err();
         let lane = lane.inspect_err(|err| warn!(attempt_id = %attempt_key, error = %err, "failed to load lane for exit settlement"))
@@ -826,7 +839,7 @@ impl LaneLifecycle {
         }
         let ended = EndedGenerations {
             leases: removed.port_lease.into_iter().collect(),
-            live: removed.bound.map(|bound| bound.exit(outcome, ended)),
+            live: exit,
             departed: Vec::new(),
         };
         if !settle_exit {
@@ -1393,8 +1406,12 @@ impl LaneLifecycle {
             progress.ended.live = bound.map(|bound| bound.exit(outcome, ended));
             return;
         };
-        if let (Some(removed), _) = self.take_generation(&lane.attempt_id, generation).await {
-            let exit = removed.bound.map(|bound| bound.exit(outcome, ended));
+        if let (Some(mut removed), _) = self.take_generation(&lane.attempt_id, generation).await {
+            let deadline = match teardown {
+                Teardown::Normal { .. } => Instant::now() + OUTPUT_DRAIN,
+                Teardown::Shutdown { .. } => Instant::now(),
+            };
+            let exit = removed.exit(outcome, ended, deadline).await;
             if removed.phase.is_departing() {
                 progress.ended.departed.extend(exit);
             } else {

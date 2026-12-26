@@ -1,14 +1,15 @@
 //! Facts about ended generations, on their way to the commit that settles them.
 
 use foreman_protocol::LaneExitOutcome;
-use foreman_protocol::observability::{GenerationExitCode, GenerationOutcome};
+use foreman_protocol::observability::{GenerationExitCode, GenerationOutcome, StreamMetrics};
 use foreman_runtime::PortLease;
 use foreman_store::{GenerationExit, LaneRecord};
-use tokio::time::Instant;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use tracing::warn;
 
 use super::supervisor::format_exit_outcome;
-use super::{LaneLifecycle, persisted_identity};
+use super::{GenerationHandle, LaneLifecycle, persisted_identity};
 use crate::harness::NOT_LOGGED_IN_CAUSE;
 
 /// The durable generation that a watched process runs as.
@@ -19,6 +20,9 @@ pub(super) struct BoundGeneration {
     pub(super) started: Option<Instant>,
     pub(super) first_observed_pr_ms: Option<u64>,
 }
+
+/// Resolves with the metrics of a generation once its whole output has been scanned.
+pub(super) type MetricsFeed = watch::Receiver<Option<StreamMetrics>>;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExitMoment {
@@ -51,6 +55,24 @@ impl BoundGeneration {
     }
 }
 
+impl GenerationHandle {
+    /// Describes the exit. Output that is still open at `deadline` leaves the metrics unmeasured.
+    pub(super) async fn exit(
+        &mut self,
+        outcome: LaneExitOutcome,
+        ended: ExitMoment,
+        deadline: Instant,
+    ) -> Option<GenerationExit> {
+        let mut exit = self.bound?.exit(outcome, ended);
+        if let Some(feed) = &mut self.metrics
+            && let Ok(Ok(metrics)) = timeout_at(deadline, feed.wait_for(Option::is_some)).await
+        {
+            exit.metrics = metrics.unwrap_or_default();
+        }
+        Some(exit)
+    }
+}
+
 fn unobserved_exit(
     generation: u32,
     exit_code: GenerationExitCode,
@@ -66,6 +88,7 @@ fn unobserved_exit(
         exit_cause: Some(exit_cause),
         rounds_reported: None,
         followups_count: None,
+        metrics: StreamMetrics::default(),
     }
 }
 

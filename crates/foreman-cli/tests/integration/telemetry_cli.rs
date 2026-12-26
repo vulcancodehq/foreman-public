@@ -204,7 +204,12 @@ fn stored_text_never_leaves_the_host() {
 fn records_have_the_documented_fields_only() {
     let host = host(
         vec![
-            generation(json!({"started_at_ms": 2_000, "harness": null, "model": null})),
+            generation(json!({
+                "started_at_ms": 2_000, "harness": null, "model": null,
+                "peak_input_tokens": 1, "context_window_tokens": 2, "auto_compact_tokens": 3,
+                "compaction_count": 0, "uncached_input_tokens": 5, "cached_input_tokens": 6,
+                "cache_creation_input_tokens": 7, "output_tokens": 8,
+            })),
             generation(json!({"provision_ms": 118, "rounds_reported": 0, "skill": null})),
         ],
         vec![job(
@@ -223,10 +228,25 @@ fn records_have_the_documented_fields_only() {
         "duration_ms": null,
         "phases_ms": {"provision_ms": 118, "spawn_ms": null, "first_observed_pr_ms": null},
         "current_lane_state": "exited", "outcome": "completed", "exit_code": "zero",
-        "rounds_reported": 0, "followups_count": null, "capture_status": "complete",
+        "rounds_reported": 0, "followups_count": null, "peak_input_tokens": null,
+        "context_window_tokens": null, "auto_compact_tokens": null, "compaction_count": null,
+        "uncached_input_tokens": null, "cached_input_tokens": null,
+        "cache_creation_input_tokens": null, "output_tokens": null, "capture_status": "complete",
         "bytes_captured": null, "bytes_dropped": null,
     });
     assert_eq!(rows[1], lane);
+    let measured = [
+        "peak_input_tokens",
+        "context_window_tokens",
+        "auto_compact_tokens",
+        "compaction_count",
+        "uncached_input_tokens",
+        "cached_input_tokens",
+        "cache_creation_input_tokens",
+        "output_tokens",
+    ]
+    .map(|name| rows[0][name].as_u64());
+    assert_eq!(measured, [1, 2, 3, 0, 5, 6, 7, 8].map(Some));
     let review = &rows[3];
     assert_eq!(review["ended_at_ms"], 2_000);
     assert_eq!(

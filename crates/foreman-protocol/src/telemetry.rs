@@ -15,7 +15,8 @@ use crate::models::HarnessKind;
 use crate::observability::{
     AssessmentStatus, AssessmentSummary, AssessmentTargetKind, CaptureStatus, CorrelationSource,
     DispositionCounts, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute,
-    GenerationSummary, QaPhases, ReviewJobSummary, ReviewPhases, SeverityCounts, VerifierCounts,
+    GenerationSummary, QaPhases, ReviewJobSummary, ReviewPhases, SeverityCounts, StreamMetrics,
+    VerifierCounts,
 };
 use crate::types::LaneState;
 use crate::wire_enum;
@@ -205,6 +206,9 @@ struct LaneGenerationRecord {
     exit_code: Option<GenerationExitCode>,
     rounds_reported: Option<u64>,
     followups_count: Option<u64>,
+    auto_compact_tokens: Option<u64>,
+    #[serde(flatten)]
+    metrics: StreamMetrics,
     capture_status: CaptureStatus,
     bytes_captured: Option<u64>,
     bytes_dropped: Option<u64>,
@@ -359,6 +363,8 @@ impl TelemetryExporter {
             exit_code: row.exit_code,
             rounds_reported: row.rounds_reported,
             followups_count: row.followups_count,
+            auto_compact_tokens: row.auto_compact_tokens,
+            metrics: row.metrics,
             capture_status: row.capture_status,
             bytes_captured: row.bytes_captured,
             bytes_dropped: row.bytes_dropped,

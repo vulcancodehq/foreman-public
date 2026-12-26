@@ -1,6 +1,6 @@
 use foreman_protocol::observability::{
     CaptureStatus, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationSummary,
-    StartFailureStage,
+    StartFailureStage, StreamMetrics,
 };
 use foreman_protocol::{LaneState, NoticeKind};
 use foreman_store::lanes::{LaneCapability, SpawnedLaneActivation};
@@ -62,6 +62,7 @@ fn exit(generation: u32, ended_at_ms: i64) -> GenerationExit {
         exit_cause: Some("exited(0)".into()),
         rounds_reported: Some(0),
         followups_count: None,
+        metrics: StreamMetrics::default(),
     }
 }
 
@@ -205,6 +206,45 @@ async fn a_restart_interrupts_open_captures_and_finds_the_running_generation() {
     ] {
         let found = store.generation_of_process("a1", pid, start).await;
         assert_eq!(found.unwrap(), expected, "{pid} {start:?}");
+    }
+}
+
+#[tokio::test]
+async fn metrics_are_settled_once_and_keep_a_configured_window() {
+    let measured = StreamMetrics {
+        peak_input_tokens: Some(1),
+        context_window_tokens: Some(200_000),
+        compaction_count: Some(0),
+        uncached_input_tokens: Some(3),
+        cached_input_tokens: Some(4),
+        cache_creation_input_tokens: Some(5),
+        output_tokens: Some(i64::MAX as u64),
+    };
+    for (configured, stored) in [(None, 200_000), (Some(128_000), 128_000)] {
+        let store = store_with_lanes(&["a1"]).await;
+        let mut new = new_generation(T0_MS);
+        new.context_window_tokens = configured;
+        new.auto_compact_tokens = configured.map(|window| window / 2);
+        let activation = activation("a1", 1, new);
+        store.activate_spawned_lane(activation).await.unwrap();
+        let running = &generations(&store, "a1").await[0];
+        let limits = StreamMetrics {
+            context_window_tokens: configured,
+            ..StreamMetrics::default()
+        };
+        assert_eq!(running.metrics, limits);
+
+        let mut first = exit(1, T0_MS + 5);
+        first.metrics = measured;
+        let again = exit(1, T0_MS + 9);
+        park(&store, "a1", vec![first, again]).await;
+        let settled = &generations(&store, "a1").await[0];
+        let expected = StreamMetrics {
+            context_window_tokens: Some(stored),
+            ..measured
+        };
+        assert_eq!(settled.metrics, expected);
+        assert_eq!(settled.auto_compact_tokens, configured.map(|w| w / 2));
     }
 }
 

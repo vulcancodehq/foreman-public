@@ -493,6 +493,7 @@ mod tests {
             exit_cause: None,
             rounds_reported: None,
             followups_count: None,
+            metrics: Default::default(),
         };
         let parked = LaneTransition::ParkedArmed { pr_number: Some(5) }.ending(vec![exit]);
         store.transition_lane("a1", parked).await.unwrap();

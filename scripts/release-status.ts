@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { DEFAULT_REPO, RELEASE_TARGETS } from "./packaging/homebrew.ts";
 import {
@@ -21,51 +20,35 @@ import {
   type Run,
   type StageStatus,
 } from "./release-pipeline.ts";
-import { run as runCommand, type Command } from "./release.ts";
+import {
+  createStatusPrinter,
+  errorMessage,
+  LIVE_HOST,
+  parseTimers,
+  stageDuration,
+  TIMER_OPTIONS,
+  type ReleaseState,
+  type ReleaseStatus,
+  type Stage,
+  type StatusHost,
+} from "./release-display.ts";
+
+export {
+  errorMessage,
+  LIVE_HOST,
+  parseTimers,
+  TIMER_OPTIONS,
+  type ReleaseState,
+  type ReleaseStatus,
+  type Stage,
+  type StatusHost,
+};
 
 const ARTIFACTS_URL = "https://foreman-artifacts.vulcancode.dev";
 const AUTHORIZATION_MS = 48 * 60 * 60_000;
 /** How long the next workflow may take to appear before the release counts as stopped. */
 const HANDOFF_MS = 10 * 60_000;
-const MAX_TIMER_MS = 2 ** 31 - 1;
-
-export type ReleaseState =
-  "in_progress" | "promoted" | "bypassed" | "held" | "failed";
-
-export interface Stage {
-  name: string;
-  status: StageStatus;
-  detail: string;
-  url: string | null;
-  duration_ms: number | null;
-}
-
-export interface ReleaseStatus {
-  tag: string;
-  state: ReleaseState;
-  reason: string;
-  held_prereleases: string[];
-  latest_tag: string | null;
-  updated_at: string;
-  stages: Stage[];
-  artifacts_url: string;
-}
-
-export interface StatusHost {
-  cmd: Command;
-  now: () => number;
-  sleep: (ms: number) => Promise<unknown>;
-  out: (line: string) => void;
-  err: (line: string) => void;
-}
-
-export const LIVE_HOST: StatusHost = {
-  cmd: runCommand,
-  now: Date.now,
-  sleep: (ms) => delay(ms),
-  out: console.log,
-  err: console.error,
-};
+const REAUTHORIZE_VISIBILITY_MS = 60_000;
 
 type Verdict = Pick<ReleaseStatus, "state" | "reason">;
 
@@ -75,10 +58,12 @@ const verdict = (state: ReleaseState, reason: string): Verdict => ({
 });
 
 function unverifiedVerdict(
-  { publication: { run } }: Evidence,
+  { publication: { run }, reauthorizeRun }: Evidence,
   candidate: CandidatePublicationRecord,
   now: number,
 ): Verdict {
+  if (reauthorizeRun?.status === "failed")
+    return verdict("failed", "reauthorization workflow failed after renewal");
   const requested = Math.max(
     Date.parse(candidate.published_at),
     Date.parse(candidate.expires_at) - AUTHORIZATION_MS,
@@ -86,9 +71,25 @@ function unverifiedVerdict(
   if (run?.status === "failed" && run.updated > requested)
     return verdict("failed", "publishing workflow failed after publication");
 
-  return isActive(run) || now - requested < HANDOFF_MS
+  return isActive(reauthorizeRun) ||
+    isActive(run) ||
+    now - requested < HANDOFF_MS
     ? verdict("in_progress", "waiting for verify-candidate to start")
     : verdict("held", "no verify-candidate run found for this request");
+}
+
+function reauthorizeVerdict(reauthorizeRun: Run | null, now: number): Verdict {
+  if (reauthorizeRun?.status === "failed")
+    return verdict("failed", "reauthorization workflow failed");
+  if (reauthorizeRun && !isActive(reauthorizeRun))
+    return now - reauthorizeRun.updated < REAUTHORIZE_VISIBILITY_MS
+      ? verdict("in_progress", "waiting for renewed request record")
+      : verdict(
+          "held",
+          "reauthorization completed without renewing the request",
+        );
+
+  return verdict("in_progress", "waiting for reauthorization");
 }
 
 function heldVerdict(
@@ -131,13 +132,24 @@ function unpublishedVerdict(evidence: Evidence, now: number): Verdict {
     : verdict("failed", "the release stopped before publication");
 }
 
+function candidateVerdict(
+  evidence: Evidence,
+  candidate: CandidatePublicationRecord,
+  now: number,
+): Verdict {
+  if (evidence.reauthorizePending)
+    return reauthorizeVerdict(evidence.reauthorizeRun, now);
+  if (candidate.status === "promoted")
+    return verdict("promoted", "promotion recorded");
+  if (candidate.status === "bypassed_latest")
+    return verdict("bypassed", "published with the promotion gate off");
+
+  return heldVerdict(evidence, candidate, now);
+}
+
 function decide(evidence: Evidence, now: number): Verdict {
   const { candidate, draft, release } = evidence;
-  if (candidate?.status === "promoted")
-    return verdict("promoted", "promotion recorded");
-  if (candidate?.status === "bypassed_latest")
-    return verdict("bypassed", "published with the promotion gate off");
-  if (candidate) return heldVerdict(evidence, candidate, now);
+  if (candidate) return candidateVerdict(evidence, candidate, now);
   if (draft || !release || release.draft)
     return unpublishedVerdict(evidence, now);
 
@@ -152,6 +164,7 @@ interface Description {
   status: StageStatus;
   detail: string;
   run?: Run | null;
+  job?: Job | null;
   url?: string | null;
 }
 
@@ -168,9 +181,25 @@ function describeRelease(context: Context): Description {
   const { releaseRun: run, publication } = context;
   if (!run)
     return { status: absent(context), detail: "no release.yml run found" };
+  const releaseJob =
+    run === publication.run
+      ? (publication.jobs.find(({ name }) => name === "release") ?? null)
+      : null;
   const current = publication.jobs.filter(
     ({ status }) => status === run.status && status !== "success",
   );
+  if (releaseJob) {
+    const downstream = current
+      .filter(({ name }) => name !== "release")
+      .map(({ name }) => name)
+      .join(", ");
+    const detail =
+      releaseJob.status === "success" && downstream
+        ? `release succeeded; ${downstream} ${run.status}`
+        : releaseJob.status;
+
+    return { status: releaseJob.status, detail, run, job: releaseJob };
+  }
   const names = current.map(({ name }) => name).join(", ");
   const detail = run === publication.run && names ? names : run.status;
 
@@ -213,19 +242,27 @@ function publicationLabel({ candidate, release }: Context): string {
     : "promoted";
 }
 
+function publishJob({ jobs }: Evidence["publication"]): Job | null {
+  return jobs.find(({ name }) => /\bpublish$/.test(name)) ?? null;
+}
+
 function publishJobStatus(
-  { run, jobs }: Evidence["publication"],
+  publication: Evidence["publication"],
   state: ReleaseState,
 ): StageStatus {
-  const job = jobs.find(({ name }) => /\bpublish$/.test(name));
+  const job = publishJob(publication);
 
-  return job?.status ?? (state === "failed" && !run ? "failed" : "waiting");
+  return (
+    job?.status ??
+    (state === "failed" && !publication.run ? "failed" : "waiting")
+  );
 }
 
 function describePublish(context: Context): Description {
   const { candidate, draft, release, tag, state, publication } = context;
   const { native, distribution } = releaseAssetNames(tag.slice(1));
   const total = native.length + distribution.length;
+  const job = publishJob(publication);
   const pending = publishJobStatus(publication, state);
   const recorded = draft ? [draft.status] : [];
   const label = publicationLabel(context);
@@ -233,6 +270,7 @@ function describePublish(context: Context): Description {
     return {
       status: candidate ? "success" : pending,
       detail: [label, ...recorded].join(", "),
+      job,
     };
   const published = !release.draft && !draft;
   const assets = `${release.assets.length}/${total} assets`;
@@ -241,6 +279,7 @@ function describePublish(context: Context): Description {
   return {
     status: published ? "success" : pending,
     detail: [assets, label, mutability, ...recorded].join(", "),
+    job,
     url: `https://github.com/${DEFAULT_REPO}/releases/tag/${tag}`,
   };
 }
@@ -324,39 +363,18 @@ function snapshot(
     latest_tag: world.latest,
     updated_at: new Date(now).toISOString(),
     stages: Object.entries(STAGES).map(([name, describe]) => {
-      const { status, detail, run = null, url } = describe(context);
-      const end = run && isActive(run) ? now : run?.updated;
+      const { status, detail, run = null, job = null, url } = describe(context);
 
       return {
         name,
         status,
         detail,
         url: url ?? run?.url ?? null,
-        duration_ms: run && end ? end - run.started : null,
+        duration_ms: stageDuration(run, job, now),
       };
     }),
     artifacts_url: viewerUrl(evidence),
   };
-}
-
-function duration(ms: number | null): string {
-  if (ms === null) return "";
-  const seconds = Math.max(0, Math.round(ms / 1000));
-
-  return ` (${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s)`;
-}
-
-function render(status: ReleaseStatus, timed = true): string {
-  const { tag, state, reason, held_prereleases: held, latest_tag } = status;
-
-  return [
-    `${tag}: ${state} (${reason}); latest is ${latest_tag ?? "none"}`,
-    ...status.stages.flatMap((entry) => [
-      `  ${entry.name.padEnd(17)}${entry.status.padEnd(12)}${entry.detail}${duration(timed ? entry.duration_ms : null)}`,
-      ...(entry.url ? [`  ${" ".repeat(17)}${entry.url}`] : []),
-    ]),
-    ...(held.length ? [`Warning: held prereleases: ${held.join(", ")}`] : []),
-  ].join("\n");
 }
 
 export interface TrackOptions extends Partial<ReleaseQuery> {
@@ -381,24 +399,19 @@ async function track(
   const { json, watch, intervalMs, timeoutMs } = options;
   const github = githubReader(host.cmd);
   const deadline = host.now() + timeoutMs;
+  const print = createStatusPrinter(host, { json, watch });
   let query: Partial<ReleaseQuery> = options;
-  let printed = "";
   for (;;) {
     const status = snapshot(github, query, host.now());
     query = { ...query, tag: status.tag };
     const done = !watch || status.state !== "in_progress";
-    const key = render(status, false);
-    if (!json && key !== printed) host.out(render(status));
-    printed = key;
+    print(status);
     if (!done && (await pause(host, deadline, intervalMs))) continue;
     if (json) host.out(JSON.stringify(status, null, 2));
     if (done) return ["held", "failed"].includes(status.state) ? 1 : 0;
     throw new Error(`Timed out after ${timeoutMs} ms: ${status.reason}`);
   }
 }
-
-export const errorMessage = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
 
 /** Tracks one release and turns every error into exit status 2. */
 export async function trackRelease(
@@ -412,27 +425,6 @@ export async function trackRelease(
 
     return 2;
   }
-}
-
-export const TIMER_OPTIONS = {
-  "interval-ms": { type: "string", default: "15000" },
-  "timeout-ms": { type: "string", default: String(45 * 60_000) },
-} as const;
-
-export function parseTimers(
-  values: Record<keyof typeof TIMER_OPTIONS, string>,
-): Pick<TrackOptions, "intervalMs" | "timeoutMs"> {
-  const read = (key: keyof typeof TIMER_OPTIONS) => {
-    const value = values[key];
-    assert.ok(
-      /^[1-9]\d*$/.test(value) && Number(value) <= MAX_TIMER_MS,
-      `--${key} must be a positive integer up to ${MAX_TIMER_MS}`,
-    );
-
-    return Number(value);
-  };
-
-  return { intervalMs: read("interval-ms"), timeoutMs: read("timeout-ms") };
 }
 
 function parseOptions(args: string[]): TrackOptions {

@@ -39,10 +39,15 @@ const outcome = (conclusion: Conclusion) => ({
   conclusion: conclusion ?? null,
 });
 
-export const job = (name: string, conclusion?: Conclusion, started = 0) => ({
+export const job = (
+  name: string,
+  conclusion?: Conclusion,
+  times: number | readonly [number, number] = 0,
+) => ({
   name,
   ...outcome(conclusion),
-  started_at: iso(started),
+  started_at: iso(typeof times === "number" ? times : times[0]),
+  completed_at: typeof times === "number" ? null : iso(times[1]),
 });
 
 export const run = (
@@ -238,19 +243,18 @@ export class FakePipeline {
   }
 
   publishPending(fields: object = {}) {
-    const record = { ...draftRecord("publish_pending"), ...fields };
-    this.records.set(`drafts/${TAG}.json`, record);
+    const rec = { ...draftRecord("publish_pending"), ...fields };
+    this.records.set(`drafts/${TAG}.json`, rec);
   }
 
   candidate(fields: object) {
-    const record = { ...candidateRecord("held_prerelease"), ...fields };
-    this.records.set(`candidates/${TAG}.json`, record);
+    const rec = { ...candidateRecord("held_prerelease"), ...fields };
+    this.records.set(`candidates/${TAG}.json`, rec);
   }
 
   failRelease(name: string) {
-    this.runs["release.yml"] = [
-      run(IDS.release, [0, 13], { conclusion: "failure" }),
-    ];
+    const failed = run(IDS.release, [0, 13], { conclusion: "failure" });
+    this.runs["release.yml"] = [failed];
     this.jobs[IDS.release] = [job(name, "failure")];
   }
 
@@ -276,8 +280,8 @@ export class FakePipeline {
     ];
     this.built("success");
     this.jobs[IDS.release] = [
-      job("release", "success"),
-      job("release-binaries / publish", "success"),
+      job("release", "success", [0, 1]),
+      job("release-binaries / publish", "success", [10, 12]),
     ];
   }
 
@@ -316,12 +320,10 @@ export class FakePipeline {
 
   promoted(route: PromotionRecord["route"] = "live_run") {
     this.verified("success", route === "exemption" ? "skipped" : "success");
-    this.runs["promote-release.yml"] = [
-      run(IDS.promote, [20, 21], { conclusion: "success" }),
-    ];
+    const done = run(IDS.promote, [20, 21], { conclusion: "success" });
+    this.runs["promote-release.yml"] = [done];
     this.records.set(`candidates/${TAG}.json`, candidateRecord("promoted"));
-    const receipt = `promotions/${requestId(1)}.json`;
-    this.records.set(receipt, promotionRecord(route));
+    this.records.set(`promotions/${requestId(1)}.json`, promotionRecord(route));
     this.releases[0] = githubRelease(TAG);
     this.latest = TAG;
   }
@@ -413,8 +415,7 @@ export class FakePipeline {
           sha: sha("blob", value),
         })),
       };
-    const [, record] =
-      files.find(([, value]) => sha("blob", value) === id) ?? [];
+    const [, record] = files.find(([, v]) => sha("blob", v) === id) ?? [];
     assert.ok(kind === "blobs" && record, `Unexpected read ${path}`);
 
     return {
@@ -426,9 +427,7 @@ export class FakePipeline {
 
 /** A status host whose sleep advances the fake clock and then runs `tick`. */
 export function statusHost(fake: FakePipeline, tick = (_slept: number) => {}) {
-  const out: string[] = [];
-  const err: string[] = [];
-  const sleeps: number[] = [];
+  const [out, err, sleeps]: [string[], string[], number[]] = [[], [], []];
   const host: StatusHost = {
     cmd: fake.cmd,
     now: () => fake.now,
@@ -448,9 +447,8 @@ export async function status(fake: FakePipeline, args: string[] = [TAG]) {
   const { host, out, err } = statusHost(fake);
   const code = await releaseStatus([...args, "--json"], host);
   assert.equal(out.length, code === 2 ? 0 : 1);
-  const json = jsonRecord(JSON.parse(out[0] ?? "{}"));
 
-  return { code, err, json };
+  return { code, err, json: jsonRecord(JSON.parse(out[0] ?? "{}")) };
 }
 
 export const stageOf = (json: Fields, name: string) =>

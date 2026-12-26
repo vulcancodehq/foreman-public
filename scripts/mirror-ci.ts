@@ -72,7 +72,7 @@ function pollOptions(
   values: Partial<Record<keyof typeof waitOptions, string>>,
 ): PollOptions {
   return {
-    intervalMs: seconds(values["poll-interval-secs"], 15, "poll-interval-secs"),
+    intervalMs: seconds(values["poll-interval-secs"], 5, "poll-interval-secs"),
     startupMs: seconds(
       values["startup-timeout-secs"],
       180,

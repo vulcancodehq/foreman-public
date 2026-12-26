@@ -59,11 +59,21 @@ The release state is one of:
 - `held`: the release is still a prerelease and nothing is running to promote it.
 - `failed`: the release, build, publication or promotion failed or stopped.
 
-`--watch` polls until the state is no longer `in_progress`, and prints each change. With `--json` it prints only the last report. The exit status is:
+`--watch` polls until the state is no longer `in_progress`. On an interactive TTY it updates the status block in-place with live elapsed timers; when stdout is not a TTY it prints each state change. With `--json` it prints only the last report. The exit status is:
 
 - `0`: `promoted` or `bypassed`, or `in_progress` without `--watch`.
 - `1`: `held` or `failed`.
 - `2`: a usage error, a failed GitHub request, a release that cannot be found, or a `--watch` timeout.
+
+## Retrying verification for a held prerelease
+
+When `verify-candidate` fails on a transient error or a request ID expires, you do not need to cut a new release or rebuild native binaries. Reauthorize the held prerelease and dispatch a fresh verification run:
+
+```sh
+pnpm release:retry [tag] [--dry-run] [--watch] [--interval-ms <ms>] [--timeout-ms <ms>]
+```
+
+Without a tag, it picks the newest held prerelease. It refuses (exit 1) without dispatching if the tag is not a `held_prerelease`, is not a published prerelease on GitHub, or already has an active publication, verification or promotion workflow. Otherwise it dispatches `release-binaries.yml` with `reauthorize_only=true`, and with `--watch` it tracks the renewal through verification and promotion.
 
 ## Releases from the private fallback
 
@@ -144,7 +154,7 @@ If `MIRROR_CI_ENABLED` is `false`, `ci.yml` validates only in the private reposi
 
 `pnpm release:cut` does not dispatch this recovery, because the release commit has no unreleased changes. The script fetches tags and finishes pending publication before planning a new version. Re-run `dispatch-verification` if the dispatch request fails. A private repository on the current organisation plan cannot use `actions/attest-build-provenance`; asset verification relies on the signed commit and tag and release SHA-256 checksums.
 
-A request ID expires 48 hours after it is issued. To renew it for a held prerelease, dispatch `release-binaries.yml` with `reauthorize_only=true`:
+A request ID expires 48 hours after it is issued. To renew it for a held prerelease, run `pnpm release:retry vX.Y.Z --watch` or dispatch `release-binaries.yml` with `reauthorize_only=true`:
 
 ```sh
 gh workflow run release-binaries.yml -R vulcancodehq/foreman --ref main -f tag=vX.Y.Z -f reauthorize_only=true

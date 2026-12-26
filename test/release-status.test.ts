@@ -146,14 +146,14 @@ test("a promoted release links and times every stage", async () => {
       duration_ms,
     ]),
     [
-      ["release", "success", `${github}/foreman/actions/runs/100`, 720_000],
+      ["release", "success", `${github}/foreman/actions/runs/100`, 60_000],
       [
         "build-binaries",
         "success",
         `${github}/foreman-public/actions/runs/200`,
         480_000,
       ],
-      ["publish", "success", `${github}/foreman/releases/tag/${TAG}`, null],
+      ["publish", "success", `${github}/foreman/releases/tag/${TAG}`, 120_000],
       [
         "verify-candidate",
         "success",

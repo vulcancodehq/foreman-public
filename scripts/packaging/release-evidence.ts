@@ -1,12 +1,39 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import type { Release } from "./github-release.ts";
 import {
+  parseBuildProvenance,
   releaseAssetNames,
+  type BuildProvenance,
+  type CandidatePublisher,
   type DraftIntentRecord,
   type ReleaseAssetRecord,
   type ReleaseIdentity,
 } from "./release-records.ts";
 import type { TagState } from "./release-state.ts";
+
+export function buildProvenance(
+  { workflow, run_id, run_attempt }: CandidatePublisher,
+  path: string | undefined,
+  localFallback: boolean,
+): BuildProvenance {
+  assert.ok(
+    (path !== undefined) !== localFallback,
+    "Expected exactly one of --provenance and --local-fallback",
+  );
+  if (path === undefined)
+    return { mode: "local_fallback", workflow, run_id, run_attempt };
+  const provenance = parseBuildProvenance(
+    JSON.parse(readFileSync(path, "utf8")),
+  );
+  assert.equal(
+    provenance.mode,
+    "mirror",
+    "--provenance requires a mirror build",
+  );
+
+  return provenance;
+}
 
 export type TrustedDraft = Exclude<
   DraftIntentRecord,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { REPOSITORY, ROOT, run, type Command } from "../release.ts";
@@ -18,21 +18,24 @@ import { assertBaseline, resolveBaseline } from "./release-baseline.ts";
 import {
   assertDistribution,
   assertDraftUnchanged,
+  buildProvenance,
   trustedDraft,
   type PendingDraft,
 } from "./release-evidence.ts";
 import {
   assertProvenanceTree,
-  parseBuildProvenance,
   publisherFromEnv,
   recordHeader,
   releaseAssetNames,
+  UUID_V4_RE,
   type BuildProvenance,
   type CandidatePublicationRecord,
   type CandidatePublisher,
   type ReleaseAssetRecord,
   type ReleaseIdentity,
 } from "./release-records.ts";
+
+export { buildProvenance };
 import {
   releaseStateStore,
   type ReleaseStateStore,
@@ -45,7 +48,7 @@ const AUTHORIZATION_MS = 48 * 60 * 60 * 1000;
 
 export type PublicationSource =
   | { mode: "build"; dir: string; provenance: BuildProvenance }
-  | { mode: "reauthorize" };
+  | { mode: "reauthorize"; expectedRequestId?: string | undefined };
 
 export interface PublicationOptions {
   tag: string;
@@ -303,6 +306,7 @@ function reconcilePublished(
 function reauthorize(
   publication: Publication,
   release: Release,
+  expectedRequestId?: string,
 ): PublicationResult {
   const { tag, cmd, identity, store } = publication;
   assert.equal(release.draft, false, `${tag} is still a draft`);
@@ -310,6 +314,12 @@ function reauthorize(
   const assets = measureRelease(cmd, release);
   const { candidate } = store.update(tag, (live) => {
     assert.ok(live.candidate, `${tag} has no candidate record`);
+    if (expectedRequestId !== undefined)
+      assert.equal(
+        live.candidate.request_id,
+        expectedRequestId,
+        `${tag} request ID changed from ${expectedRequestId} to ${live.candidate.request_id}`,
+      );
 
     return {
       ...live,
@@ -331,7 +341,8 @@ export function publishRelease(options: PublicationOptions): PublicationResult {
   };
   const release = findRelease(cmd, tag);
   assert.ok(release, `No GitHub release exists for ${tag}`);
-  if (source.mode === "reauthorize") return reauthorize(publication, release);
+  if (source.mode === "reauthorize")
+    return reauthorize(publication, release, source.expectedRequestId);
   const { dir, provenance } = source;
   assertProvenanceTree(provenance, identity.tree_sha);
   const { native } = releaseAssetNames(tag.slice(1));
@@ -348,35 +359,13 @@ export function publishRelease(options: PublicationOptions): PublicationResult {
     : reconcilePublished(publication, build, release);
 }
 
-export function buildProvenance(
-  { workflow, run_id, run_attempt }: CandidatePublisher,
-  path: string | undefined,
-  localFallback: boolean,
-): BuildProvenance {
-  assert.ok(
-    (path !== undefined) !== localFallback,
-    "Expected exactly one of --provenance and --local-fallback",
-  );
-  if (path === undefined)
-    return { mode: "local_fallback", workflow, run_id, run_attempt };
-  const provenance = parseBuildProvenance(
-    JSON.parse(readFileSync(path, "utf8")),
-  );
-  assert.equal(
-    provenance.mode,
-    "mirror",
-    "--provenance requires a mirror build",
-  );
-
-  return provenance;
-}
-
 const cliOptions = {
   tag: { type: "string" },
   dir: { type: "string" },
   provenance: { type: "string" },
   "local-fallback": { type: "boolean", default: false },
   reauthorize: { type: "boolean", default: false },
+  "expected-request-id": { type: "string" },
 } as const;
 
 function publicationSource(
@@ -386,14 +375,25 @@ function publicationSource(
   publisher: CandidatePublisher,
 ): PublicationSource {
   const { dir, provenance, "local-fallback": localFallback } = values;
+  const expectedRequestId = values["expected-request-id"];
   if (values.reauthorize) {
     assert.ok(
       !dir && !provenance && !localFallback,
       "--reauthorize accepts no build",
     );
+    if (expectedRequestId !== undefined)
+      assert.match(
+        expectedRequestId,
+        UUID_V4_RE,
+        "Invalid --expected-request-id",
+      );
 
-    return { mode: "reauthorize" };
+    return { mode: "reauthorize", expectedRequestId };
   }
+  assert.ok(
+    expectedRequestId === undefined,
+    "--expected-request-id requires --reauthorize",
+  );
   assert.ok(dir, "Expected --dir");
 
   return {

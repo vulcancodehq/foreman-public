@@ -1,4 +1,8 @@
 name: Release Native Binaries
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('Release Native Binaries {0}{1}{2}', inputs.tag, inputs.reauthorize_only == true && ' (reauthorize)' || '', inputs.retry_id != '' && format(' retry={0}', inputs.retry_id) || '')
+      || 'Release Native Binaries' }}
 
 on:
   workflow_call:
@@ -38,6 +42,16 @@ on:
         type: boolean
         required: false
         default: false
+      expected_request_id:
+        description: Optional prior request ID required before reauthorizing
+        type: string
+        required: false
+        default: ""
+      retry_id:
+        description: Optional caller correlation token for reauthorization tracking
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -301,12 +315,16 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
           MIRROR_BUILD: ${{ needs.mirror-build.result }}
           REAUTHORIZE_ONLY: ${{ inputs.reauthorize_only }}
+          EXPECTED_REQUEST_ID: ${{ inputs.expected_request_id }}
           RELEASE_PROMOTION_GATE: ${{ vars.RELEASE_PROMOTION_GATE }}
         run: |
           set -euo pipefail
           source=(--dir dist-native --local-fallback)
           if [[ "$REAUTHORIZE_ONLY" == true ]]; then
             source=(--reauthorize)
+            if [[ -n "${EXPECTED_REQUEST_ID:-}" ]]; then
+              source+=(--expected-request-id "$EXPECTED_REQUEST_ID")
+            fi
           elif [[ "$MIRROR_BUILD" == success ]]; then
             source=(--dir dist-native --provenance "$RUNNER_TEMP/build-provenance.json")
           fi

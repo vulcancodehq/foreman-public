@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
 import { jsonRecord } from "./distribution/json.ts";
-import { GIT_SHA_RE, hasHttpStatus } from "./packaging/github-api.ts";
+import { GIT_SHA_RE } from "./packaging/github-api.ts";
 import {
   findRelease,
   latestRelease,
   releaseById,
 } from "./packaging/github-release.ts";
 import { DEFAULT_REPO, RELEASE_TARGETS } from "./packaging/homebrew.ts";
-import {
-  matching,
-  nonNegativeInteger,
-  optionalText,
-  positiveInteger,
-  rows,
-  text,
-  type Fields,
-} from "./packaging/json-fields.ts";
+import { matching, rows, text, type Fields } from "./packaging/json-fields.ts";
 import {
   parsePromotionRecord,
   type PromotionRecord,
@@ -27,130 +19,22 @@ import {
   type CandidatePublicationRecord,
   type DraftIntentRecord,
 } from "./packaging/release-records.ts";
-import type { Command } from "./release.ts";
+import {
+  githubReader,
+  ifPresent,
+  type Job,
+  type Reader,
+  type Run,
+  type StageStatus,
+} from "./release-github.ts";
+
+export { githubReader, type Job, type Reader, type Run, type StageStatus };
 
 const MIRROR_REPO = "vulcancodehq/foreman-public";
 const SANDBOX_REPO = "vulcancodehq/foreman-sandbox";
 const BINARIES_WORKFLOW = ".github/workflows/release-binaries.yml";
 /** How long after a verification ends its promotion run may still be created. */
 const DISPATCH_MS = 60_000;
-const RUN_JQ =
-  "{id, status, conclusion, created_at, run_started_at, updated_at, head_sha, display_title}";
-const JOBS_JQ =
-  "{total_count, jobs: [.jobs[] | {name, status, conclusion, started_at}]}";
-
-export type StageStatus =
-  "waiting" | "in_progress" | "success" | "failed" | "skipped";
-
-export interface Job {
-  name: string;
-  status: StageStatus;
-  started: number | null;
-}
-
-export interface Run {
-  id: number;
-  status: StageStatus;
-  url: string;
-  title: string;
-  head: string;
-  created: number;
-  started: number;
-  updated: number;
-}
-
-function conclude(fields: Fields): StageStatus {
-  if (text(fields, "status") !== "completed") return "in_progress";
-  const conclusion = text(fields, "conclusion");
-  if (conclusion === "skipped") return "skipped";
-
-  return ["success", "neutral"].includes(conclusion) ? "success" : "failed";
-}
-
-function time(fields: Fields, key: string): number {
-  const value = Date.parse(text(fields, key));
-  assert.ok(!Number.isNaN(value), `Invalid ${key}`);
-
-  return value;
-}
-
-function parseRun(repo: string, fields: Fields): Run {
-  const id = positiveInteger(fields, "id");
-
-  return {
-    id,
-    status: conclude(fields),
-    url: `https://github.com/${repo}/actions/runs/${id}`,
-    title: optionalText(fields, "display_title") ?? "",
-    head: matching(fields, "head_sha", GIT_SHA_RE),
-    created: time(fields, "created_at"),
-    started: time(
-      fields,
-      fields.run_started_at ? "run_started_at" : "created_at",
-    ),
-    updated: time(fields, "updated_at"),
-  };
-}
-
-function ifPresent<T>(read: () => T): T | null {
-  try {
-    return read();
-  } catch (error) {
-    if (hasHttpStatus(error, 404)) return null;
-    throw error;
-  }
-}
-
-export function githubReader(cmd: Command) {
-  const objects = new Map<string, Fields>();
-
-  const get = (repo: string, path: string, jq = "."): Fields =>
-    jsonRecord(
-      JSON.parse(cmd("gh", ["api", `repos/${repo}/${path}`, "--jq", jq])),
-    );
-
-  const object = (path: string): Fields => {
-    const found = objects.get(path) ?? get(DEFAULT_REPO, path);
-    objects.set(path, found);
-
-    return found;
-  };
-
-  return {
-    cmd,
-    get,
-    object,
-    runs: (repo: string, workflow: string, query = ""): Run[] =>
-      rows(
-        get(
-          repo,
-          `actions/workflows/${workflow}/runs?per_page=100${query}`,
-          `{workflow_runs: [.workflow_runs[] | ${RUN_JQ}]}`,
-        ),
-        "workflow_runs",
-      ).map((fields) => parseRun(repo, fields)),
-    run: (repo: string, id: number) =>
-      ifPresent(() => parseRun(repo, get(repo, `actions/runs/${id}`, RUN_JQ))),
-    jobs(repo: string, run: Run | null): Job[] {
-      if (!run) return [];
-      const path = `actions/runs/${run.id}/jobs?per_page=100`;
-      const page = get(repo, path, JOBS_JQ);
-      const jobs = rows(page, "jobs");
-      assert.ok(
-        nonNegativeInteger(page, "total_count") <= jobs.length,
-        `Job listing of ${run.url} is truncated`,
-      );
-
-      return jobs.map((job) => ({
-        name: text(job, "name"),
-        status: conclude(job),
-        started: job.started_at ? time(job, "started_at") : null,
-      }));
-    },
-  };
-}
-
-export type Reader = ReturnType<typeof githubReader>;
 
 function readRecords(github: Reader) {
   const ref = ifPresent(() =>
@@ -183,12 +67,10 @@ function readRecords(github: Reader) {
     return parse(JSON.parse(Buffer.from(content, "base64").toString("utf8")));
   };
 
-  const newestTags = (directory: string) =>
+  const newestTags = (dir: string) =>
     [...files.keys()]
-      .filter(
-        (path) => path.startsWith(`${directory}/`) && path.endsWith(".json"),
-      )
-      .map((path) => path.slice(directory.length + 1, -".json".length))
+      .filter((p) => p.startsWith(`${dir}/`) && p.endsWith(".json"))
+      .map((p) => p.slice(dir.length + 1, -5))
       .filter((tag) => TAG_RE.test(tag))
       .sort((a, b) => compareTags(b, a));
 
@@ -224,18 +106,18 @@ export function readWorld(github: Reader) {
     .filter((tag) => TAG_RE.test(tag));
   const open = new Set([...prereleases, ...(latest ? [latest] : [])]);
 
+  const isHeld = (tag: string) => {
+    const candidate = records.candidate(tag);
+
+    return candidate
+      ? candidate.status === "held_prerelease"
+      : tag !== latest && !records.drafts.includes(tag);
+  };
+
   return {
     records,
     latest,
-    held: [...open]
-      .filter((tag) => {
-        const candidate = records.candidate(tag);
-
-        return candidate
-          ? candidate.status === "held_prerelease"
-          : tag !== latest && !records.drafts.includes(tag);
-      })
-      .sort((a, b) => compareTags(b, a)),
+    held: [...open].filter(isHeld).sort((a, b) => compareTags(b, a)),
     releaseRuns: github.runs(DEFAULT_REPO, "release.yml", "&branch=main"),
   };
 }
@@ -268,6 +150,12 @@ export interface ReleaseQuery {
   tag: string;
   /** Set after a dispatch: the first later release.yml run belongs to the tag. */
   afterRunId?: number | undefined;
+  /** Set after a reauthorization dispatch: ignore the superseded request ID until renewed. */
+  afterRequestId?: string | undefined;
+  /** Set with `afterRequestId`: the first later release-binaries.yml run owns the renewal. */
+  afterBinariesRunId?: number | undefined;
+  /** Set with `afterBinariesRunId`: binds tracking to this caller's exact reauthorization dispatch. */
+  retryId?: string | undefined;
 }
 
 type TagRecord = CandidatePublicationRecord | DraftIntentRecord | null;
@@ -380,42 +268,105 @@ function findPromotionRun(
   if (promotion) return github.run(DEFAULT_REPO, promotion.promoter.run_id);
   const from = jobs.find(({ name }) => name === "evidence")?.started;
   if (run?.status !== "success" || !from) return null;
-  const others = runs.filter(
-    ({ id, title }) =>
-      id !== run.id && /^Verify \S+ promote=true(?:\s|$)/.test(title),
-  );
   const until = run.updated + DISPATCH_MS;
-  if (others.some((other) => mayPromoteWithin(other, [from, until])))
-    return null;
-  const matches = github
-    .runs(DEFAULT_REPO, "promote-release.yml", "&branch=main")
-    .filter(({ created }) => created >= from && created <= until);
+  const overlaps = runs.some(
+    (other) =>
+      other.id !== run.id &&
+      /^Verify \S+ promote=true(?:\s|$)/.test(other.title) &&
+      mayPromoteWithin(other, [from, until]),
+  );
+  if (overlaps) return null;
 
-  return onlyOne(matches);
+  return onlyOne(
+    github
+      .runs(DEFAULT_REPO, "promote-release.yml", "&branch=main")
+      .filter(({ created }) => created >= from && created <= until),
+  );
 }
 
 function findViewerRun(github: Reader, run: Run | null): string | null {
   if (!run) return null;
-  const path = `actions/runs/${run.id}/artifacts?per_page=100`;
-  const jq = "{artifacts: [.artifacts[] | {name}]}";
-  const page = github.get(SANDBOX_REPO, path, jq);
-  const ids = rows(page, "artifacts").map(
-    (artifact) =>
-      /^(e2e-run-[\w-]+?)(?:-triage)?$/.exec(text(artifact, "name"))?.[1],
+  const page = github.get(
+    SANDBOX_REPO,
+    `actions/runs/${run.id}/artifacts?per_page=100`,
+    "{artifacts: [.artifacts[] | {name}]}",
+  );
+  for (const artifact of rows(page, "artifacts")) {
+    const id = /^(e2e-run-[\w-]+?)(?:-triage)?$/.exec(
+      text(artifact, "name"),
+    )?.[1];
+    if (id) return id;
+  }
+
+  return null;
+}
+
+export const reauthorizeTitle = (tag: string, retryId?: string) =>
+  `Release Native Binaries ${tag} (reauthorize)${retryId ? ` retry=${retryId}` : ""}`;
+
+export const matchesBinariesTag = (run: Run, tag: string) =>
+  run.title === `Release Native Binaries ${tag}` ||
+  run.title === reauthorizeTitle(tag) ||
+  run.title.startsWith(`${reauthorizeTitle(tag)} retry=`);
+
+export const isAmbiguousBinariesRun = (run: Run) =>
+  !/^Release Native Binaries v[0-9]+\.[0-9]+\.[0-9]+(?: \(reauthorize\)(?: retry=\S+)?)?$/.test(
+    run.title,
   );
 
-  return ids.find((id) => id !== undefined) ?? null;
+function findReauthorizeRun(
+  github: Reader,
+  query: Pick<ReleaseQuery, "tag" | "afterBinariesRunId" | "retryId">,
+): Run | null {
+  const { tag, afterBinariesRunId, retryId } = query;
+  if (afterBinariesRunId === undefined) return null;
+  const title = reauthorizeTitle(tag, retryId);
+
+  return (
+    github
+      .runs(DEFAULT_REPO, "release-binaries.yml", "&branch=main")
+      .findLast((run) => run.id > afterBinariesRunId && run.title === title) ??
+    null
+  );
+}
+
+function resolveRenewal(
+  github: Reader,
+  candidate: CandidatePublicationRecord | null,
+  query: Pick<
+    ReleaseQuery,
+    "tag" | "afterRequestId" | "afterBinariesRunId" | "retryId"
+  >,
+) {
+  const { tag, afterRequestId, retryId } = query;
+  const run = findReauthorizeRun(github, query);
+  if (afterRequestId === undefined)
+    return { candidate, reauthorizePending: false, reauthorizeRun: run };
+  let current = candidate;
+
+  const unchanged = () => current?.request_id === afterRequestId;
+
+  if (unchanged() && run?.status === "success") {
+    const refreshed = readRecords(github).candidate(tag);
+    if (refreshed && refreshed.request_id !== afterRequestId)
+      current = refreshed;
+  }
+  const reauthorizePending =
+    unchanged() || (retryId !== undefined && run?.status !== "success");
+
+  return { candidate: current, reauthorizePending, reauthorizeRun: run };
 }
 
 /** Reads every hop of one release. Throws when nothing exists for the tag. */
-export function correlate(
-  github: Reader,
-  world: World,
-  { tag, afterRunId }: ReleaseQuery,
-) {
+export function correlate(github: Reader, world: World, query: ReleaseQuery) {
+  const { tag, afterRunId } = query;
   const { records, latest } = world;
   const draft = records.draft(tag);
-  const candidate = records.candidate(tag);
+  const { candidate, reauthorizePending, reauthorizeRun } = resolveRenewal(
+    github,
+    records.candidate(tag),
+    query,
+  );
   const promotion = candidate && records.promotion(candidate.request_id);
   const record = candidate ?? draft;
   const releaseId = record?.release_id;
@@ -423,13 +374,12 @@ export function correlate(
     ? ifPresent(() => releaseById(github.cmd, releaseId))
     : findRelease(github.cmd, tag);
   const dispatched = afterRunId !== undefined;
-  assert.ok(
-    record !== null || release !== null || dispatched,
-    `No release found for ${tag}`,
-  );
+  assert.ok(record ?? release ?? dispatched, `No release found for ${tag}`);
   const releaseRun = findReleaseRun(github, world, { record, afterRunId });
   const publication = readPublication(github, record, releaseRun);
-  const verification = findVerification(github, tag, { candidate, promotion });
+  const verification = reauthorizePending
+    ? { run: null, runs: [] }
+    : findVerification(github, tag, { candidate, promotion });
   const verify = {
     ...verification,
     jobs: github.jobs(SANDBOX_REPO, verification.run),
@@ -438,6 +388,8 @@ export function correlate(
   return {
     tag,
     dispatched,
+    reauthorizePending,
+    reauthorizeRun,
     latest,
     draft,
     candidate,

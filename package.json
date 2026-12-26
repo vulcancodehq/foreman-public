@@ -14,6 +14,7 @@
   },
   "scripts": {
     "release:cut": "node scripts/dispatch-release.ts",
+    "release:retry": "node scripts/retry-release.ts",
     "release:status": "node scripts/release-status.ts",
     "release:preview": "node scripts/release.ts --preview",
     "measure:coordinator": "node scripts/measure-coordinator.ts",

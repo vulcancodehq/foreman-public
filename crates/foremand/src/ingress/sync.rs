@@ -162,12 +162,12 @@ impl DeltaSyncer {
 
         let mut record = self.load_repo(ctx, name).await?;
         let sync_watermark = core.clock.now_unix().saturating_sub(1);
-        let issues = self.sync_issues(pass, &record).await?;
         let branch = self
             .client
             .fetch_default_branch_sha(pass.slug, &record.default_branch)
             .await;
         self.sync_config(pass, &mut record, branch.is_ok()).await;
+        let issues = self.sync_issues(pass, &record).await?;
 
         let pulls = self.sync_pulls(pass, &record).await?;
         let open = observe_open_pulls(core, name).await?;
@@ -889,5 +889,102 @@ mod tests {
             assert_eq!(git(&judge, &["rev-parse", "FETCH_HEAD"]), head, "{by}");
         }
         rig.daemon.shutdown().await.unwrap();
+    }
+
+    struct BlockingIssuesDeltaClient {
+        issues_entered: Arc<tokio::sync::Notify>,
+        release_issues: Arc<tokio::sync::Notify>,
+        config_yaml: String,
+    }
+
+    impl TrackerDeltaClient for BlockingIssuesDeltaClient {
+        fn fetch_issues_delta<'a>(
+            &'a self,
+            _slug: &'a RepoSlug,
+            _since: Option<i64>,
+            _etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaIssue>>>> {
+            Box::pin(async {
+                self.issues_entered.notify_one();
+                self.release_issues.notified().await;
+                Ok(DeltaFetchOutcome::NotModified)
+            })
+        }
+
+        fn fetch_pulls_delta<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            state: &'a str,
+            since: Option<i64>,
+            etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
+            InertDeltaClient.fetch_pulls_delta(slug, state, since, etag)
+        }
+
+        fn fetch_default_branch_sha<'a>(
+            &'a self,
+            _slug: &'a RepoSlug,
+            _branch: &'a str,
+        ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
+            Box::pin(async { Ok(Some("a".repeat(40))) })
+        }
+
+        fn fetch_repo_config<'a>(
+            &'a self,
+            _slug: &'a RepoSlug,
+            _branch: &'a str,
+            _current_sha: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<RepoConfigRead>> {
+            let yaml = self.config_yaml.clone();
+            Box::pin(async move {
+                Ok(RepoConfigRead::Updated {
+                    yaml,
+                    sha: "b".repeat(40),
+                })
+            })
+        }
+
+        fn fetch_issue_relations<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            issues: &'a [u64],
+        ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
+            InertDeltaClient.fetch_issue_relations(slug, issues)
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_populates_repo_config_before_issue_pagination_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let issues_entered = Arc::new(tokio::sync::Notify::new());
+        let release_issues = Arc::new(tokio::sync::Notify::new());
+        let expected_yaml = "contract: 2\nareas: [core]\n".to_owned();
+        let client = Arc::new(BlockingIssuesDeltaClient {
+            issues_entered: Arc::clone(&issues_entered),
+            release_issues: Arc::clone(&release_issues),
+            config_yaml: expected_yaml.clone(),
+        });
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), Some(SECRET)))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_delta_client(client)
+            .start()
+            .await
+            .unwrap();
+        let mut record = make_repo(REPO);
+        record.config_yaml = None;
+        record.config_sha = None;
+        daemon.core().store.upsert_repo(record).await.unwrap();
+
+        let ctx = daemon.sync_context().unwrap().clone();
+        let syncer = ctx.delta_syncer.as_ref().unwrap().clone();
+        let task = tokio::spawn(async move { syncer.sync_repo(&ctx, REPO).await });
+
+        issues_entered.notified().await;
+        let stored = daemon.core().store.get_repo(REPO).await.unwrap().unwrap();
+        assert_eq!(stored.config_yaml.as_deref(), Some(expected_yaml.as_str()));
+
+        release_issues.notify_one();
+        task.await.unwrap().unwrap();
+        daemon.shutdown().await.unwrap();
     }
 }

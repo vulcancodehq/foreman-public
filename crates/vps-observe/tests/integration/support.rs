@@ -22,12 +22,13 @@ pub const UNIT_LOGS: &str = r#"{"verb":"unit-logs","unit":"foreman-tier4-viewer.
 
 /// Longer than any test runs, for limits that a test must not reach.
 const NEVER: Duration = Duration::from_secs(600);
+const GRACE: Duration = Duration::from_secs(15);
 
 /// Prints a line, then stays silent until `SIGTERM`, which it records in `ended`.
 pub fn silent_source(line: &str) -> String {
     format!(
-        "trap 'echo ended >> \"$dir/ended\"; exit 0' TERM\nprintf '%s\\n' '{line}'\n\
-         while :; do sleep 600 >/dev/null 2>&1 & wait; done"
+        "exec /usr/bin/perl '{}/tests/integration/fixtures/silent.pl' \"$dir\" '{line}'",
+        env!("CARGO_MANIFEST_DIR")
     )
 }
 
@@ -72,7 +73,7 @@ impl Host {
         limits.summary_deadline = NEVER;
         limits.write_stall = NEVER;
         limits.stop_deadline = NEVER;
-        limits.kill_grace = NEVER;
+        limits.kill_grace = GRACE;
         limits.policy_interval = Duration::from_millis(5);
         limits.admission_interval = Duration::ZERO;
         limits.stream_interval = Duration::ZERO;

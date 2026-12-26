@@ -6,8 +6,9 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use vps_observe::{ObserveError, RuntimeConfig, Streams, Tools, run, watch_signals};
@@ -16,10 +17,13 @@ const TOOL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/integration/fixtures/tool.sh"
 );
-const SOURCE: &str = r#"echo $$ > "$dir/pid"
-trap 'echo ended >> "$dir/ended"; exit 0' TERM
-echo '{"seq":1,"repo":"vulcancodehq/prospector","event":{"type":"paused","repo":"vulcancodehq/prospector"}}'
-while :; do sleep 600 >/dev/null 2>&1 & wait; done"#;
+const SOURCE: &str = concat!(
+    "exec /usr/bin/perl '",
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/integration/fixtures/silent.pl' \"$dir\" ",
+    r#"'{"seq":1,"repo":"vulcancodehq/prospector","event":{"type":"paused","repo":"vulcancodehq/prospector"}}'"#
+);
+const GRACE: Duration = Duration::from_secs(15);
 
 /// Observes events in `root`, and reports through the exit status.
 fn observe(root: &Path) -> Result<(), ObserveError> {
@@ -34,7 +38,7 @@ fn observe(root: &Path) -> Result<(), ObserveError> {
         },
         ..RuntimeConfig::default()
     };
-    config.limits.kill_grace = Duration::from_secs(600);
+    config.limits.kill_grace = GRACE;
     config.limits.stream_interval = Duration::ZERO;
     let stop = watch_signals()?;
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
@@ -66,6 +70,14 @@ fn end_with(mut observer: Child, signal: Signal) -> Option<i32> {
     observer.wait().unwrap().code()
 }
 
+/// Kills the group of a source that lost its observer. The group can already be gone.
+fn kill_orphan(group: Pid) {
+    match killpg(group, Signal::SIGKILL) {
+        Ok(()) | Err(Errno::ESRCH) => {}
+        Err(error) => panic!("kill the orphaned source {group}: {error}"),
+    }
+}
+
 fn main() {
     if let Some(root) = std::env::var_os("OBSERVE_IN") {
         let code = match observe(Path::new(&root)) {
@@ -81,36 +93,42 @@ fn main() {
         symlink(TOOL, root.join(tool)).unwrap();
         fs::write(root.join(format!("{tool}.body")), body).unwrap();
     }
-    for (count, signal) in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(end_with(start(&root), signal), Some(40), "{signal}");
-        let ended = fs::read_to_string(root.join("ended")).unwrap();
-        assert_eq!(ended.lines().count(), count + 1, "{signal}");
-        let calls = fs::read_to_string(root.join("calls")).unwrap();
-        let last = calls.lines().last().unwrap();
-        assert!(last.starts_with("systemctl -M prospector-foreman stop vps-obs-"));
-    }
-
-    let killed = start(&root);
-    assert_eq!(start(&root).wait().unwrap().code(), Some(41));
-    assert_eq!(end_with(killed, Signal::SIGKILL), None);
     let ended = || {
         fs::read_to_string(root.join("ended"))
             .unwrap()
             .lines()
             .count()
     };
-    while cfg!(target_os = "linux") && ended() < 4 {
-        std::thread::yield_now();
+    for (count, signal) in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(end_with(start(&root), signal), Some(40), "{signal}");
+        assert_eq!(ended(), count + 1, "{signal}");
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        let last = calls.lines().last().unwrap();
+        assert!(last.starts_with("systemctl -M prospector-foreman stop vps-obs-"));
     }
+
+    let killed = start(&root);
     let orphan = fs::read_to_string(root.join("pid")).unwrap();
-    killpg(
-        Pid::from_raw(orphan.trim().parse().unwrap()),
-        Signal::SIGKILL,
-    )
-    .unwrap();
+    let orphan = Pid::from_raw(orphan.trim().parse().unwrap());
+    assert_eq!(start(&root).wait().unwrap().code(), Some(41));
+    assert_eq!(end_with(killed, Signal::SIGKILL), None);
+    if cfg!(target_os = "linux") {
+        let deadline = Instant::now() + GRACE;
+        while ended() < 4 {
+            if Instant::now() >= deadline {
+                kill_orphan(orphan);
+                panic!("the source outlived its observer");
+            }
+            std::thread::yield_now();
+        }
+    } else {
+        kill_orphan(orphan);
+    }
+    let before = ended();
     assert_eq!(end_with(start(&root), Signal::SIGTERM), Some(40));
+    assert_eq!(ended(), before + 1);
     println!("signals: ok");
 }

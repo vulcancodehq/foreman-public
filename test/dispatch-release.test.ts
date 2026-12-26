@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import {
+  cutAndWatch,
   dispatchRelease,
   verifyCiPassedForCommit,
   verifyServerReleaseGate,
 } from "../scripts/dispatch-release.ts";
 import type { Fields } from "../scripts/packaging/json-fields.ts";
 import { releaseMain, run, type Command } from "../scripts/release.ts";
+import {
+  FakePipeline,
+  run as workflowRun,
+  statusHost,
+} from "./support/release-pipeline.ts";
 import { fixture } from "./support/release-repo.ts";
 
 const SHA = "a".repeat(40);
@@ -302,7 +308,7 @@ function lab(t: TestContext) {
 
     const attempt = () => dispatchRelease(args, env, { cwd: f.source, cmd });
 
-    return { attempt, dispatched, queries };
+    return { attempt, cmd, dispatched, queries };
   };
 
   return { f, cut };
@@ -376,4 +382,52 @@ test("a local cut refuses a releasable commit behind the main tip", async (t) =>
   });
   assert.throws(attempt);
   assert.deepEqual([dispatched, queries], [[], []]);
+});
+
+test("a watched cut dispatches once and follows only its own run", async (t) => {
+  const { f, cut } = lab(t);
+  const { cmd, dispatched } = cut([]);
+  const old = workflowRun(90, [0, 1], { conclusion: "failure" });
+  const fake = new FakePipeline("dispatched");
+  Object.assign(fake, { releases: [], latest: null });
+  fake.runs["release.yml"] = [old];
+  const { host, out, sleeps } = statusHost(fake, (tick) => {
+    const conclusion = tick === 2 ? "failure" : null;
+    fake.runs["release.yml"] = [workflowRun(100, [2, 3], { conclusion }), old];
+  });
+
+  const release =
+    /^repos\/(?!vulcancodehq\/foreman\/actions\/(?:workflows\/ci\.yml|runs\/1\/))/;
+
+  const route: Command = (file, args, cwd) =>
+    (release.test(args.at(1) ?? "") || args.includes("--paginate")
+      ? fake.cmd
+      : cmd)(file, args, cwd);
+
+  const code = await cutAndWatch(["--watch"], f.source, {
+    ...host,
+    cmd: route,
+  });
+  assert.equal(code, 1);
+  assert.equal(dispatched.length, 1);
+  assert.equal(sleeps.length, 2);
+  assert.match(out[0] ?? "", /^Tag: v0\.1\.0/);
+  assert.match(out.at(-1) ?? "", /v0\.1\.0: failed.*runs\/100/);
+});
+
+test("a watched cut refuses bad usage with 2 before it reads or dispatches", async (t) => {
+  const { f } = lab(t);
+  for (const args of [
+    ["--watch", "--dry-run"],
+    ["--watch", "--timeout-ms", "0"],
+    ["--watch", "--unknown"],
+  ]) {
+    const fake = new FakePipeline("dispatched");
+    const { host, err } = statusHost(fake);
+    assert.equal(await cutAndWatch(args, f.source, host), 2, args.join(" "));
+    assert.deepEqual([fake.calls, err.length], [[], 1], args.join(" "));
+  }
+  const { attempt, dispatched } = lab(t).cut(["--verify-server", "--watch"]);
+  assert.throws(attempt);
+  assert.deepEqual(dispatched, []);
 });

@@ -10,6 +10,15 @@ import {
   run as runCommand,
   type Command,
 } from "./release.ts";
+import { githubReader } from "./release-pipeline.ts";
+import {
+  errorMessage,
+  LIVE_HOST,
+  parseTimers,
+  TIMER_OPTIONS,
+  trackRelease,
+  type StatusHost,
+} from "./release-status.ts";
 
 const PAGE_SIZE = 100;
 const CI_WORKFLOW = ".github/workflows/ci.yml";
@@ -191,7 +200,7 @@ interface CutOptions {
 function cutRelease(
   { ref, dryRun, localFallback, allowFallback }: CutOptions,
   host: Host,
-): string {
+) {
   const { cwd, cmd } = host;
   const tip = mainTip(host);
   const sha = ref === undefined ? tip : resolveCommit(ref, host);
@@ -217,7 +226,7 @@ function cutRelease(
   ];
   if (!dryRun) cmd("gh", dispatch, cwd);
 
-  return [
+  const summary = [
     `Tag: ${plan.tag}`,
     `Version: ${plan.version}`,
     `Type: ${plan.type}`,
@@ -234,6 +243,36 @@ function cutRelease(
           `Watch it with: gh run list --repo ${REPOSITORY} --workflow release.yml`,
         ]),
   ].join("\n");
+
+  return { tag: plan.tag, summary };
+}
+
+function parseCut(args: string[]) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      "dry-run": { type: "boolean", default: false },
+      "local-fallback": { type: "boolean", default: false },
+      "allow-fallback-release": { type: "boolean", default: false },
+      watch: { type: "boolean", default: false },
+      ...TIMER_OPTIONS,
+    },
+  });
+  const [ref, ...extra] = positionals;
+  assert.ok(extra.length === 0, "Expected at most one commit");
+  assert.ok(
+    !(values.watch && values["dry-run"]),
+    "--watch cannot be combined with --dry-run",
+  );
+
+  return {
+    ref,
+    dryRun: values["dry-run"],
+    localFallback: values["local-fallback"],
+    allowFallback: values["allow-fallback-release"],
+    timers: parseTimers(values),
+  };
 }
 
 export function dispatchRelease(
@@ -246,34 +285,45 @@ export function dispatchRelease(
 
     return verifyServerReleaseGate(env, host);
   }
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      "dry-run": { type: "boolean", default: false },
-      "local-fallback": { type: "boolean", default: false },
-      "allow-fallback-release": { type: "boolean", default: false },
-    },
-  });
-  const [ref, ...extra] = positionals;
-  assert.ok(extra.length === 0, "Expected at most one commit");
 
-  return cutRelease(
-    {
-      ref,
-      dryRun: values["dry-run"],
-      localFallback: values["local-fallback"],
-      allowFallback: values["allow-fallback-release"],
-    },
-    host,
-  );
+  return cutRelease(parseCut(args), host).summary;
+}
+
+/** Dispatches a release, then tracks it to a terminal state. */
+export async function cutAndWatch(
+  args: string[],
+  cwd: string,
+  host: StatusHost,
+): Promise<0 | 1 | 2> {
+  let refusal: 1 | 2 = 2;
+  try {
+    const { timers, ...cut } = parseCut(args);
+    refusal = 1;
+    const [newest] = githubReader(host.cmd).runs(REPOSITORY, "release.yml");
+    const { tag, summary } = cutRelease(cut, { cwd, cmd: host.cmd });
+    host.out(summary);
+    const afterRunId = newest?.id ?? 0;
+
+    return await trackRelease(
+      () => ({ tag, afterRunId, json: false, watch: true, ...timers }),
+      host,
+    );
+  } catch (error) {
+    host.err(errorMessage(error));
+
+    return refusal;
+  }
 }
 
 if (import.meta.main) {
-  try {
-    console.log(dispatchRelease(process.argv.slice(2)));
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  }
+  const args = process.argv.slice(2);
+  if (args.includes("--watch") && !args.includes("--verify-server"))
+    process.exitCode = await cutAndWatch(args, ROOT, LIVE_HOST);
+  else
+    try {
+      console.log(dispatchRelease(args));
+    } catch (error) {
+      console.error(errorMessage(error));
+      process.exitCode = 1;
+    }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.326.1 — 2026-12-25
+
+- fix(tests): eliminate visual\_qa\_wakes boot wake race and relayd gh\_exec ETXTBSY flake (#2061) ([ef8fd01](https://github.com/vulcancodehq/foreman/commit/ef8fd0152cd65602d5ad9d442adce6a177fe26b0)).
+- fix(pair): clarify that pair push returns a new remote oid distinct from local HEAD (#2059) ([f1104d2](https://github.com/vulcancodehq/foreman/commit/f1104d247c05134f827fd5159c84554f0c7cb90b)).
+- perf(git,doctor): compare snapshot packed-refs in-process and check caches and worktrees for Spotlight (#2058) ([77ced15](https://github.com/vulcancodehq/foreman/commit/77ced157bc555d56053b9bcb197109a0cf27d612)).
+- fix(pair): clarify pair push lane binding flags and attempt mismatch error (#2057) ([2d38718](https://github.com/vulcancodehq/foreman/commit/2d387180abb02d40b1f9069a36d7ea7323ae2d59)).
+
 ## 0.326.0 — 2026-12-25
 
 ### feat(qa): add bounded retention and pruning for Visual QA baselines

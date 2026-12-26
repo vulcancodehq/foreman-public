@@ -24,8 +24,46 @@ Otherwise it prints the planned tag, version, bump type, source commit, CI run I
 | `--dry-run`                | Run every check and print the dispatch command without running it.                          |
 | `--local-fallback`         | Build the native binaries in the private repository.                                        |
 | `--allow-fallback-release` | Accept a commit that only [private validation](#releases-from-the-private-fallback) passed. |
+| `--watch`                  | Dispatch, then [track the release](#tracking-a-release) until it finishes.                  |
+| `--interval-ms <ms>`       | Time between polls with `--watch`. The default is 15000.                                    |
+| `--timeout-ms <ms>`        | Time limit for `--watch`. The default is 2700000 (45 minutes).                              |
+
+`--watch` cannot be combined with `--dry-run`. A usage error with `--watch` exits 2 and a refused cut exits 1, both without dispatching anything. After the dispatch, the exit status is the one that `pnpm release:status` gives.
 
 A dispatch from the GitHub UI cannot skip these CI checks. Before the `release` job configures signing or runs `scripts/release.ts`, it checks that `commit_sha` is a full lowercase SHA, is the commit that was dispatched, and is still the `origin/main` tip. It then repeats the CI check. If `main` moves first, the job fails: wait for CI on the new tip and dispatch again.
+
+## Tracking a release
+
+```sh
+pnpm release:status [tag] [--json] [--watch] [--interval-ms <ms>] [--timeout-ms <ms>]
+```
+
+This command only reads from GitHub. It needs a `gh` login that can read `vulcancodehq/foreman`, `vulcancodehq/foreman-public` and `vulcancodehq/foreman-sandbox`. It reports six stages, each with a status, a detail and a link:
+
+| Stage              | Source                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------- |
+| `release`          | The `release.yml` run.                                                                       |
+| `build-binaries`   | The public build and its three targets, or the private build with `local_fallback`.          |
+| `publish`          | The GitHub Release, its assets and its [state records](#release-state-records).              |
+| `verify-candidate` | The sandbox run for the current request ID and its jobs, including a docs-only exemption.    |
+| `promote-release`  | The [`promote-release.yml`](#promotion-to-latest) run.                                       |
+| `artifacts`        | The sandbox run in the [artifact viewer](https://foreman-artifacts.vulcancode.dev/releases). |
+
+Without a tag, it picks the first of these that exists: the release of an active `release.yml` run or the newest draft intent, the newest held prerelease, the newest candidate record, the `latest` release. A new `release.yml` run has no tag until it records its draft intent. Until then the command exits 2 with a link to the run, unless a draft intent already exists. Every report also lists all held prereleases.
+
+The release state is one of:
+
+- `in_progress`: a workflow is running, or the previous one finished less than 10 minutes ago and the next has not started.
+- `promoted`: the release passed promotion, or was published before the state records existed.
+- `bypassed`: the release was published with the [promotion gate](#release-promotion-gate) off.
+- `held`: the release is still a prerelease and nothing is running to promote it.
+- `failed`: the release, build, publication or promotion failed or stopped.
+
+`--watch` polls until the state is no longer `in_progress`, and prints each change. With `--json` it prints only the last report. The exit status is:
+
+- `0`: `promoted` or `bypassed`, or `in_progress` without `--watch`.
+- `1`: `held` or `failed`.
+- `2`: a usage error, a failed GitHub request, a release that cannot be found, or a `--watch` timeout.
 
 ## Releases from the private fallback
 

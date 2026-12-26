@@ -1,0 +1,619 @@
+//! The state machine between Foreman and the panes. It is pure: inputs carry the time, and
+//! every action is returned as an [`Effect`].
+
+mod entry;
+mod follow;
+mod health;
+
+use std::collections::{BTreeMap, VecDeque};
+
+use foreman_protocol::LaneState;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub use entry::{Entry, Gate, Phase, Warning};
+use follow::Follows;
+
+use crate::model::{
+    AgentId, AgentView, CoordinatorHealth, LaneRow, LogLine, LogRecord, ObserverEvent,
+    SequencedEvent, StatusSnapshot,
+};
+use crate::source::{LogEnd, Query};
+
+const MAX_RETAINED: usize = 10;
+const MAX_HISTORY: usize = 50;
+const MAX_ENDED: usize = 64;
+const MAX_UNRESOLVED: usize = 64;
+/// How long a warning waits for the attempt that it names.
+const UNRESOLVED_MS: i64 = 5_000;
+/// How long missed events may take to arrive before the next snapshot counts.
+const SETTLE_MS: i64 = 2_000;
+const RECHECK_MS: i64 = 1_000;
+const CONFIRM_MS: i64 = 5_000;
+const STABLE_MS: i64 = 30_000;
+const MAX_BACKOFF_MS: i64 = 30_000;
+
+/// Doubles from one second up to 30 seconds.
+fn backoff_ms(attempts: u32) -> i64 {
+    (1_000_i64 << attempts.min(5)).min(MAX_BACKOFF_MS)
+}
+
+#[derive(Debug, Clone)]
+pub struct ObserverConfig {
+    /// Only this repository is shown.
+    pub repo: Option<String>,
+    /// The coordinator whose health is read, with the interval.
+    pub coordinator: Option<(AgentId, i64)>,
+    pub reconcile_ms: i64,
+}
+
+/// A retained pane that had to make room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evicted {
+    pub id: AgentId,
+    pub slug: String,
+    pub state: crate::model::AgentState,
+    pub message: String,
+    pub evicted_at_ms: i64,
+}
+
+/// The part of the state that survives a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    pub last_applied_seq: Option<i64>,
+    pub entries: BTreeMap<AgentId, Entry>,
+    pub history: VecDeque<Evicted>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Input {
+    Tick,
+    Status(Option<StatusSnapshot>),
+    Lanes(String, Option<Vec<LaneRow>>),
+    Health(Option<CoordinatorHealth>),
+    Event(u64, SequencedEvent),
+    EventsEnded(u64),
+    Log(u64, LogRecord),
+    LogEnded(u64, LogEnd),
+    /// The founder closed every pane of an ended lane.
+    Dismissed(AgentId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Ask(Query),
+    /// Replaces the event stream.
+    Subscribe {
+        token: u64,
+        since: i64,
+    },
+    Follow {
+        token: u64,
+        repo: String,
+        attempt: Uuid,
+    },
+    Unfollow {
+        token: u64,
+    },
+    Show(AgentId, LogLine),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Down {
+        retry_at: i64,
+    },
+    Connecting,
+    Up {
+        token: u64,
+        since_ms: i64,
+        /// Events up to this cursor were missed, not seen live.
+        boundary: i64,
+    },
+}
+
+struct Unresolved {
+    repo: String,
+    issue: u64,
+    attempt_num: u32,
+    warning: Warning,
+    deadline: i64,
+}
+
+/// When the next snapshot is due, and what was applied when the pending one was asked for.
+#[derive(Default)]
+struct Snapshots {
+    due_at: i64,
+    asked_at_seq: Option<Option<i64>>,
+}
+
+pub struct Observer {
+    config: ObserverConfig,
+    ledger: Ledger,
+    link: Link,
+    failures: u32,
+    snapshots: Snapshots,
+    follows: Follows,
+    unresolved: Vec<Unresolved>,
+    /// Attempts whose end was seen, so that an older answer cannot bring them back.
+    ended: VecDeque<Uuid>,
+    asked_lanes: Vec<String>,
+    health: Option<CoordinatorHealth>,
+    health_due_at: Option<i64>,
+    next_token: u64,
+    effects: Vec<Effect>,
+}
+
+impl Observer {
+    /// Continues from `ledger`, without the lanes of repositories that are not wanted now.
+    pub fn new(config: ObserverConfig, ledger: Ledger) -> Self {
+        let mut observer = Self {
+            health_due_at: config.coordinator.as_ref().map(|_| 0),
+            config,
+            ledger,
+            link: Link::Down { retry_at: 0 },
+            failures: 0,
+            snapshots: Snapshots::default(),
+            follows: Follows::default(),
+            unresolved: Vec::new(),
+            ended: VecDeque::new(),
+            asked_lanes: Vec::new(),
+            health: None,
+            next_token: 0,
+            effects: Vec::new(),
+        };
+        let mut entries = std::mem::take(&mut observer.ledger.entries);
+        entries.retain(|_, entry| observer.wants(&entry.repo));
+        observer.ledger.entries = entries;
+        observer
+    }
+
+    pub const fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Everything that should have a pane now.
+    pub fn views(&self, now_ms: i64) -> BTreeMap<AgentId, AgentView> {
+        let lanes = self.ledger.entries.values().map(Entry::view);
+        let coordinator = self.health.as_ref().zip(self.config.coordinator.as_ref());
+        let coordinator = coordinator.map(|(health, (id, _))| {
+            let repo = id.as_str().trim_start_matches("coord:");
+            health::view(id.clone(), repo, health, now_ms / 1000)
+        });
+        lanes
+            .chain(coordinator)
+            .map(|view| (view.id.clone(), view))
+            .collect()
+    }
+
+    pub fn handle(&mut self, input: Input, now: i64) -> Vec<Effect> {
+        self.unresolved.retain(|warning| warning.deadline > now);
+        match input {
+            Input::Tick => {}
+            Input::Status(snapshot) => self.on_status(snapshot, now),
+            Input::Lanes(repo, rows) => self.on_lanes(&repo, rows, now),
+            Input::Health(health) => {
+                self.health = health.or(self.health.take());
+                let interval = self.config.coordinator.as_ref().map(|(_, every)| *every);
+                self.health_due_at = interval.map(|every| now + every);
+            }
+            Input::Event(token, event) => self.on_event(token, event, now),
+            Input::EventsEnded(token) => self.on_events_ended(token, now),
+            Input::Log(token, record) => self.on_log(token, record),
+            Input::LogEnded(token, end) => {
+                let id = self.follows.id(token);
+                let live = id.and_then(|id| self.ledger.entries.get(id));
+                let live = live.is_some_and(Entry::is_live);
+                self.effects
+                    .extend(self.follows.on_end(token, end, live, now));
+            }
+            Input::Dismissed(id) => {
+                if self.ledger.entries.get(&id).is_some_and(|e| !e.is_live()) {
+                    self.forget(&id);
+                }
+            }
+        }
+        self.settle(now);
+        std::mem::take(&mut self.effects)
+    }
+
+    fn token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    fn wants(&self, repo: &str) -> bool {
+        let wanted = self.config.repo.as_deref();
+        wanted.is_none_or(|wanted| wanted.eq_ignore_ascii_case(repo))
+    }
+
+    /// Runs everything whose time has come.
+    fn settle(&mut self, now: i64) {
+        self.expire(now);
+        self.evict(now);
+        let connect = match self.link {
+            Link::Down { retry_at } => retry_at <= now,
+            Link::Connecting => false,
+            Link::Up { .. } => self.snapshots.due_at <= now,
+        };
+        if connect && self.snapshots.asked_at_seq.is_none() {
+            if matches!(self.link, Link::Down { .. }) {
+                self.link = Link::Connecting;
+            }
+            self.snapshots.asked_at_seq = Some(self.ledger.last_applied_seq);
+            self.effects.push(Effect::Ask(Query::Status));
+        }
+        if self.health_due_at.is_some_and(|due| due <= now) {
+            self.health_due_at = None;
+            self.effects.push(Effect::Ask(Query::Health));
+        }
+        self.follow_entries(now);
+    }
+
+    fn follow_entries(&mut self, now: i64) {
+        let missing: Vec<_> = self
+            .ledger
+            .entries
+            .iter()
+            .filter(|(id, _)| self.follows.wants_start(id, now))
+            .map(|(id, entry)| (id.clone(), entry.repo.clone(), entry.attempt))
+            .collect();
+        for (id, repo, attempt) in missing {
+            let token = self.token();
+            self.follows.start(&id, token);
+            self.effects.push(Effect::Follow {
+                token,
+                repo,
+                attempt,
+            });
+        }
+    }
+
+    fn expire(&mut self, now: i64) {
+        let entries = &self.ledger.entries;
+        let expired: Vec<_> = entries
+            .values()
+            .filter(|entry| entry.expires_at().is_some_and(|at| at <= now))
+            .map(Entry::id)
+            .collect();
+        for id in expired {
+            self.forget(&id);
+        }
+    }
+
+    /// Makes room for new panes. The notices of Foreman stay open.
+    fn evict(&mut self, now: i64) {
+        loop {
+            let retained = self.ledger.entries.values().filter(|e| !e.is_live());
+            if retained.clone().count() <= MAX_RETAINED {
+                return;
+            }
+            let Some(view) = retained.min_by_key(|e| e.retained_at).map(Entry::view) else {
+                return;
+            };
+            self.forget(&view.id);
+            self.ledger.history.push_back(Evicted {
+                id: view.id,
+                slug: view.slug,
+                state: view.state,
+                message: view.message,
+                evicted_at_ms: now,
+            });
+            while self.ledger.history.len() > MAX_HISTORY {
+                self.ledger.history.pop_front();
+            }
+        }
+    }
+
+    fn forget(&mut self, id: &AgentId) {
+        self.ledger.entries.remove(id);
+        self.effects.extend(self.follows.remove(id));
+    }
+
+    fn on_status(&mut self, snapshot: Option<StatusSnapshot>, now: i64) {
+        let asked_at = self.snapshots.asked_at_seq.take().flatten();
+        let connecting = self.link == Link::Connecting;
+        let Some(snapshot) = snapshot else {
+            self.snapshots.due_at = now + self.config.reconcile_ms;
+            if connecting {
+                self.disconnect(now);
+            }
+            return;
+        };
+        let cursor = snapshot.event_cursor;
+        let first = self.ledger.last_applied_seq.is_none();
+        let reset = asked_at.is_some_and(|asked_at| cursor < asked_at);
+        if reset {
+            self.ended.clear();
+            self.unresolved.clear();
+            for entry in self.ledger.entries.values_mut().filter(|e| e.is_live()) {
+                entry.attempt_num = None;
+            }
+        }
+        if first || reset {
+            self.ledger.last_applied_seq = Some(cursor);
+        }
+        let applied = self.ledger.last_applied_seq.unwrap_or(cursor);
+        if connecting || reset {
+            self.connect(applied, cursor, now);
+            if applied < cursor {
+                self.snapshots.due_at = now + SETTLE_MS;
+                return;
+            }
+        } else if applied > cursor {
+            self.snapshots.due_at = now + RECHECK_MS;
+            return;
+        }
+        self.reconcile(&snapshot, first, now);
+    }
+
+    fn connect(&mut self, applied: i64, cursor: i64, now: i64) {
+        let token = self.token();
+        self.link = Link::Up {
+            token,
+            since_ms: now,
+            boundary: cursor,
+        };
+        self.effects.push(Effect::Subscribe {
+            token,
+            since: applied,
+        });
+    }
+
+    fn disconnect(&mut self, now: i64) {
+        let wait = self.failures.checked_sub(1).map_or(0, backoff_ms);
+        self.link = Link::Down {
+            retry_at: now + wait,
+        };
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn on_events_ended(&mut self, ended: u64, now: i64) {
+        if let Link::Up {
+            token, since_ms, ..
+        } = self.link
+            && token == ended
+        {
+            if now - since_ms >= STABLE_MS {
+                self.failures = 0;
+            }
+            self.disconnect(now);
+        }
+    }
+
+    /// Compares the tracked lanes with a snapshot that is not older than the applied events.
+    fn reconcile(&mut self, snapshot: &StatusSnapshot, first: bool, now: i64) {
+        self.snapshots.due_at = now + self.config.reconcile_ms;
+        for row in &snapshot.lanes {
+            self.adopt(row, first, now);
+            self.follows.retry(&AgentId::lane(row.attempt));
+        }
+        if !snapshot.complete {
+            return;
+        }
+        for entry in self.ledger.entries.values_mut().filter(|e| e.is_live()) {
+            if snapshot
+                .lanes
+                .iter()
+                .any(|row| row.attempt == entry.attempt)
+            {
+                entry.missing = 0;
+                continue;
+            }
+            entry.missing += 1;
+            if entry.missing > 1 {
+                entry.end(Phase::Unknown, now);
+            } else {
+                self.snapshots.due_at = now + CONFIRM_MS.min(self.config.reconcile_ms);
+            }
+        }
+        self.resolve();
+    }
+
+    /// Updates a lane from an active row, or starts to track it.
+    fn adopt(&mut self, row: &LaneRow, first: bool, now: i64) {
+        let id = AgentId::lane(row.attempt);
+        let live = row.state.is_live();
+        if !self.wants(&row.repo) || self.ended.contains(&row.attempt) {
+            return;
+        }
+        let parked = first && row.state == LaneState::ParkedArmed;
+        if !self.ledger.entries.contains_key(&id) && !live && !parked {
+            return;
+        }
+        let entry = self
+            .ledger
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| Entry::new(row.attempt, &row.repo, row.issue));
+        entry.enrich(row);
+        if live && !entry.is_live() {
+            entry.resume(None);
+            self.effects.extend(self.follows.restart(&id));
+        } else if !live && entry.is_live() {
+            entry.end_as(row, now);
+        }
+    }
+
+    fn on_lanes(&mut self, repo: &str, rows: Option<Vec<LaneRow>>, now: i64) {
+        self.asked_lanes.retain(|asked| asked != repo);
+        for row in rows.iter().flatten() {
+            self.adopt(row, false, now);
+        }
+        self.resolve();
+    }
+
+    fn ask_lanes(&mut self, repo: &str) {
+        if !self.asked_lanes.iter().any(|asked| asked == repo) {
+            self.asked_lanes.push(repo.to_owned());
+            self.effects
+                .push(Effect::Ask(Query::Lanes(repo.to_owned())));
+        }
+    }
+
+    fn on_log(&mut self, token: u64, record: LogRecord) {
+        let Some(id) = self.follows.accept(token, &record) else {
+            return;
+        };
+        if let Some(entry) = self.ledger.entries.get_mut(&id) {
+            entry.designer |= record.designer;
+            entry.model = record.model.or(entry.model.take());
+            self.effects.push(Effect::Show(id, record.line));
+        }
+    }
+
+    fn on_event(&mut self, from: u64, event: SequencedEvent, now: i64) {
+        let Link::Up {
+            token, boundary, ..
+        } = self.link
+        else {
+            return;
+        };
+        let applied = self.ledger.last_applied_seq;
+        if token != from || applied.is_some_and(|applied| event.seq <= applied) {
+            return;
+        }
+        self.ledger.last_applied_seq = Some(event.seq);
+        if event.seq == boundary {
+            self.snapshots.due_at = now;
+        }
+        if self.wants(&event.repo) {
+            let is_missed = event.seq <= boundary;
+            self.apply(&event.repo, event.event, is_missed, now);
+        }
+    }
+
+    fn apply(&mut self, repo: &str, event: ObserverEvent, is_missed: bool, now: i64) {
+        match event {
+            ObserverEvent::LaneStarted { attempt, issue } => {
+                self.run(repo, (attempt, issue), None, is_missed);
+            }
+            ObserverEvent::LaneResumed {
+                attempt,
+                issue,
+                reason,
+            } => {
+                let reason = reason.unwrap_or_else(|| "resumed".to_owned());
+                self.run(repo, (attempt, issue), Some(reason), is_missed);
+            }
+            ObserverEvent::LaneExited {
+                attempt,
+                outcome,
+                cause,
+                pr,
+            } => self.finish(attempt, now, |entry| {
+                entry.pr = pr.or(entry.pr);
+                match Phase::exited(outcome.as_deref(), cause.as_deref(), entry.pr) {
+                    Phase::PrOpen if entry.phase == Phase::Merged => Phase::Merged,
+                    Phase::PrOpen if entry.armed => Phase::PrArmed,
+                    phase => phase,
+                }
+            }),
+            ObserverEvent::LaneParked { attempt, pr } => self.finish(attempt, now, |entry| {
+                entry.pr = pr.or(entry.pr);
+                entry.armed = true;
+                Phase::PrArmed
+            }),
+            ObserverEvent::LaneWarning {
+                issue,
+                attempt_num,
+                kind,
+                minutes,
+            } => self.warn(Unresolved {
+                repo: repo.to_owned(),
+                issue,
+                attempt_num,
+                warning: Warning { kind, minutes },
+                deadline: now + UNRESOLVED_MS,
+            }),
+            event => self.on_pull_request(repo, event, now),
+        }
+    }
+
+    /// Handles a start or a resume. A missed event creates no pane.
+    fn run(
+        &mut self,
+        repo: &str,
+        (attempt, issue): (Uuid, u64),
+        resumed: Option<String>,
+        is_missed: bool,
+    ) {
+        let id = AgentId::lane(attempt);
+        self.ended.retain(|ended| *ended != attempt);
+        self.ask_lanes(repo);
+        if is_missed && !self.ledger.entries.contains_key(&id) {
+            return;
+        }
+        let entry = self
+            .ledger
+            .entries
+            .entry(id.clone())
+            .or_insert_with(|| Entry::new(attempt, repo, issue));
+        if resumed.is_some() {
+            self.effects.extend(self.follows.restart(&id));
+        }
+        entry.resume(resumed);
+    }
+
+    fn finish(&mut self, attempt: Uuid, now: i64, phase: impl FnOnce(&mut Entry) -> Phase) {
+        self.ended.push_back(attempt);
+        if self.ended.len() > MAX_ENDED {
+            self.ended.pop_front();
+        }
+        if let Some(entry) = self.ledger.entries.get_mut(&AgentId::lane(attempt)) {
+            let phase = phase(entry);
+            entry.end(phase, now);
+        }
+    }
+
+    fn warn(&mut self, warning: Unresolved) {
+        let repo = warning.repo.clone();
+        self.unresolved.push(warning);
+        if self.unresolved.len() > MAX_UNRESOLVED {
+            self.unresolved.remove(0);
+        }
+        if self.resolve() {
+            self.ask_lanes(&repo);
+        }
+    }
+
+    /// Joins warnings with running attempts by repository, issue and attempt number. Tells
+    /// whether some warning still waits.
+    fn resolve(&mut self) -> bool {
+        let entries = &mut self.ledger.entries;
+        self.unresolved.retain(|waiting| {
+            let entry = entries.values_mut().find(|entry| {
+                entry.is_live()
+                    && entry.repo.eq_ignore_ascii_case(&waiting.repo)
+                    && entry.issue == waiting.issue
+                    && entry.attempt_num == Some(waiting.attempt_num)
+            });
+            let Some(entry) = entry else { return true };
+            entry.warning = Some(waiting.warning.clone());
+            false
+        });
+        !self.unresolved.is_empty()
+    }
+
+    fn on_pull_request(&mut self, repo: &str, event: ObserverEvent, now: i64) {
+        let entries = self.ledger.entries.values_mut();
+        let mut entries: Vec<_> = entries
+            .filter(|entry| entry.repo.eq_ignore_ascii_case(repo))
+            .collect();
+        let mut running = BTreeMap::<u64, usize>::new();
+        for entry in entries.iter().filter(|entry| entry.is_live()) {
+            *running.entry(entry.issue).or_default() += 1;
+        }
+        for entry in &mut entries {
+            let is_sole = entry.is_live() && running.get(&entry.issue) == Some(&1);
+            let before = entry.state();
+            entry.on_pull_request(&event, is_sole);
+            if !entry.is_live() && entry.state() != before {
+                entry.retained_at = Some(now);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -115,7 +115,7 @@ export function assertProductionBundle(
       ...ROOT_HELPERS.map((name) => `share/foreman/libexec/${name}`),
     ].sort(),
   );
-  assert.equal(programs.length, 12);
+  assert.equal(programs.length, 13);
   const paths = [...Object.keys(manifest.files), ...entries];
   assert.deepEqual(
     paths.filter((path) => TEST_ONLY_RE.test(path)),

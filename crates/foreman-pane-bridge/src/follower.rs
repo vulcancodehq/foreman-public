@@ -1,0 +1,189 @@
+//! The program inside a mirrored pane. It shows what the bridge sends and never reads input.
+
+use std::fs;
+use std::io::{self, Read as _, Write};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use foreman_ipc::{IpcError, current_euid, verify_peer_uid_std};
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+use crate::backend::BackendKind;
+use crate::model::{AgentId, LogLine, LogStream};
+use crate::osc;
+use crate::text::{MAX_DISPLAY_BYTES, clean};
+use crate::wire::{Decoder, Frame, Hello, encode};
+
+#[derive(Debug, thiserror::Error)]
+pub enum FollowerError {
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Ipc(#[from] IpcError),
+    #[error("the bridge socket is not a private socket of this user")]
+    UnsafeSocket,
+}
+
+/// The only writer of the terminal. Each frame is one write, so that sequences never mix.
+struct Screen<W> {
+    out: W,
+    backend: BackendKind,
+}
+
+impl<W: Write> Screen<W> {
+    fn show(&mut self, frame: &Frame) -> io::Result<()> {
+        let bytes = match (frame, self.backend) {
+            (Frame::LogLine(line), _) => printed(line),
+            (Frame::StateUpdate(update), BackendKind::Hc) => osc::status(
+                update.state,
+                update.kind,
+                &update.title,
+                &update.message,
+                update.progress,
+            ),
+            (Frame::Clear | Frame::Shutdown, BackendKind::Hc) => osc::clear(),
+            (_, BackendKind::Herdr) => return Ok(()),
+        };
+        self.out.write_all(bytes.as_bytes())?;
+        self.out.flush()
+    }
+}
+
+fn printed(line: &LogLine) -> String {
+    let mark = match line.stream {
+        LogStream::Stdout | LogStream::Meta => "",
+        LogStream::Stderr => "! ",
+    };
+    format!("{mark}{}\n", clean(&line.text, MAX_DISPLAY_BYTES))
+}
+
+fn connect(socket: &Path) -> Result<UnixStream, FollowerError> {
+    let private = |path: &Path| -> io::Result<fs::Metadata> {
+        let meta = fs::symlink_metadata(path)?;
+        let is_ours = meta.uid() == current_euid() && meta.mode() & 0o077 == 0;
+        is_ours
+            .then_some(meta)
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    };
+    let dir = socket.parent().ok_or(FollowerError::UnsafeSocket)?;
+    let is_private = private(dir)?.is_dir() && private(socket)?.file_type().is_socket();
+    if !socket.is_absolute() || !is_private {
+        return Err(FollowerError::UnsafeSocket);
+    }
+    let stream = UnixStream::connect(socket)?;
+    verify_peer_uid_std(&stream, current_euid())?;
+    Ok(stream)
+}
+
+/// Shows frames until the bridge says so or leaves, `stop` becomes readable or the terminal ends.
+pub fn run(
+    backend: BackendKind,
+    socket: &Path,
+    id: AgentId,
+    nonce: String,
+    stop: impl std::os::fd::AsFd,
+) -> Result<(), FollowerError> {
+    let mut stream = connect(socket)?;
+    let pid = std::process::id();
+    stream.write_all(&encode(&Hello { id, nonce, pid })?)?;
+    let mut screen = Screen {
+        out: io::stdout().lock(),
+        backend,
+    };
+    match follow(&mut stream, &mut screen, stop) {
+        Err(FollowerError::Io(error)) if is_hangup(&error) => Ok(()),
+        ended => ended,
+    }
+}
+
+/// `EIO` is how a write to a terminal without a master side fails.
+fn is_hangup(error: &io::Error) -> bool {
+    let kinds = [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset];
+    kinds.contains(&error.kind()) || error.raw_os_error() == Some(Errno::EIO as i32)
+}
+
+fn follow(
+    stream: &mut UnixStream,
+    screen: &mut Screen<impl Write>,
+    stop: impl std::os::fd::AsFd,
+) -> Result<(), FollowerError> {
+    let mut decoder = Decoder::default();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let mut fds = [
+            PollFd::new(stop.as_fd(), PollFlags::POLLIN),
+            PollFd::new(stream.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, PollTimeout::NONE) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        let stopped = fds[0].any().unwrap_or(true);
+        let count = if stopped {
+            0
+        } else {
+            stream.read(&mut buffer)?
+        };
+        if count == 0 {
+            screen.show(&Frame::Clear)?;
+            return Ok(());
+        }
+        decoder.push(&buffer[..count]);
+        while let Some(frame) = decoder.take::<Frame>()? {
+            screen.show(&frame)?;
+            if frame == Frame::Shutdown {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentState;
+    use crate::wire::StateUpdate;
+
+    fn shown(backend: BackendKind, frames: &[Frame]) -> String {
+        let out = Vec::new();
+        let mut screen = Screen { out, backend };
+        for frame in frames {
+            screen.show(frame).unwrap();
+        }
+        String::from_utf8(screen.out).unwrap()
+    }
+
+    #[test]
+    fn untrusted_lines_cannot_forge_a_sequence() {
+        let line = |stream, text: &str| {
+            Frame::LogLine(LogLine {
+                stream,
+                text: text.to_owned(),
+            })
+        };
+        let frames = [
+            line(LogStream::Stdout, "a\x1b]7501;state=error\x07\r\nb"),
+            Frame::StateUpdate(StateUpdate {
+                state: AgentState::Working,
+                kind: None,
+                title: String::new(),
+                message: String::new(),
+                progress: None,
+            }),
+            line(LogStream::Stderr, "\u{9d}52;c;QQ=="),
+            Frame::Clear,
+        ];
+        let lines = ["a␛]7501;state=error␇␍␊b\n", "! \u{fffd}52;c;QQ==\n"];
+        assert_eq!(shown(BackendKind::Herdr, &frames), lines.concat());
+        let status = "\x1b]7501;state=working:app=foreman\x1b\\";
+        let clear = "\x1b]7501;state=clear\x1b\\";
+        assert_eq!(
+            shown(BackendKind::Hc, &frames),
+            [lines[0], status, lines[1], clear].concat()
+        );
+    }
+}

@@ -69,7 +69,7 @@ Verify the installed CLI version and contract support any time with `foreman --v
 
 Tagged [GitHub Releases](https://github.com/vulcancodehq/foreman/releases) publish multi-architecture native bundles (`foreman-<ver>-aarch64-apple-darwin.tar.gz`, `foreman-<ver>-x86_64-unknown-linux-gnu.tar.gz`, `foreman-<ver>-aarch64-unknown-linux-gnu.tar.gz`), per-archive `.sha256` files, a combined `SHA256SUMS`, and a rendered Homebrew formula (`foreman.rb`).
 
-Each bundle installs all 9 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-coordinatord`, `foreman-diagd`) into `bin/` and share assets (`scripts/qa/*.mjs`, `launchd/*.plist`, `contract/`, `skills/`, `libexec/foreman-roles-helper`, and `libexec/foreman-rundir-helper`) under `share/foreman/`. Install the roles helper as root during initial setup, as the [roles file](#roles-file) section describes. Subsequent upgrades refresh the installed copy. On macOS, `foreman upgrade` installs the [rundir helper](#runtime-and-log-directories) itself.
+Each bundle installs all 10 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-coordinatord`, `foreman-diagd`, `foreman-pane-bridge`) into `bin/` and share assets (`scripts/qa/*.mjs`, `launchd/*.plist`, `contract/`, `skills/`, `libexec/foreman-roles-helper`, and `libexec/foreman-rundir-helper`) under `share/foreman/`. Install the roles helper as root during initial setup, as the [roles file](#roles-file) section describes. Subsequent upgrades refresh the installed copy. On macOS, `foreman upgrade` installs the [rundir helper](#runtime-and-log-directories) itself.
 
 **Option A — Native tarball:**
 

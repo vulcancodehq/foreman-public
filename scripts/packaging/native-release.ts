@@ -52,6 +52,7 @@ export const NATIVE_BINARIES = [
   "foreman-qad",
   "foreman-diagd",
   "foreman-coordinatord",
+  "foreman-pane-bridge",
 ] as const;
 
 const ROOT_HELPERS = [

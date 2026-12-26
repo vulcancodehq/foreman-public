@@ -3,7 +3,7 @@
   "thirdPartyLockSha256": "d7ac584c3154df8fc1ecfb57f519cc6580ea41a118ef603db1cb5e6e11714b91",
   "targets": {
     "aarch64-apple-darwin": {
-      "noticesSha256": "d76766238ce09f76db3534e39aa9b1962397fdd88955ebe71a5d24d65f8b8d51",
+      "noticesSha256": "5ef446109098bfc325b60db781f85f8180669a64d58298738bddefe05f1949d6",
       "crateCount": 232,
       "sqliteVersion": "3.54.1",
       "crates": [
@@ -242,7 +242,7 @@
       ]
     },
     "x86_64-unknown-linux-gnu": {
-      "noticesSha256": "116afa4df8ad90b8ed9eeeb994ef57048c6f29643084f5ed1e22160c6f1efa11",
+      "noticesSha256": "4f522f083ad37e02b1e8b810f0c84bee19aba8c2dc1823427c94c6173434aca1",
       "crateCount": 233,
       "sqliteVersion": "3.54.1",
       "crates": [
@@ -482,7 +482,7 @@
       ]
     },
     "aarch64-unknown-linux-gnu": {
-      "noticesSha256": "b99320c0d2d290660b33431f4f2254c800bfb21ff306d6270c62d2765af124cd",
+      "noticesSha256": "74407a5d81f70140c4949edfb8dec3297a83718256f296926cbe2978baf59f75",
       "crateCount": 233,
       "sqliteVersion": "3.54.1",
       "crates": [

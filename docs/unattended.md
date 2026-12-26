@@ -164,3 +164,43 @@ The last three verbs print transcripts and are refused until `/etc/vps-observe/p
 `docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
 
 Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input or produce a summary. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
+
+## Pane bridge
+
+`foreman-pane-bridge` shows running lanes in read-only panes of `hc`, `herdr` or both. It works on any host with Foreman, changes nothing in Foreman and acknowledges no notice. The native tarball has it as `bin/foreman-pane-bridge`, and the Homebrew formula installs it. `foreman upgrade` does not install it yet. Run it as the founder:
+
+```sh
+foreman-pane-bridge run --backend hc --backend herdr --parent "$HC_TERMINAL_ID"
+```
+
+On an unattended host, the observer account reads through `vps-observe` instead. A pane then also shows the last reported health of `foreman-coordinatord`:
+
+```sh
+foreman-pane-bridge run --source vps-observe
+```
+
+| Flag                                                         | Meaning                                                                                                                                                                                     |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--source`                                                   | `local` (default) or `vps-observe`                                                                                                                                                          |
+| `--repo`                                                     | Show only this repository. `vps-observe` always reads `vulcancodehq/prospector`                                                                                                             |
+| `--backend`                                                  | `hc` (default) or `herdr`; repeat it for both                                                                                                                                               |
+| `--state-dir`                                                | Private directory for one bridge (default `$XDG_STATE_HOME/foreman-pane-bridge` or `~/.local/state/foreman-pane-bridge`)                                                                    |
+| `--parent`                                                   | `hc` terminal to nest the panes under                                                                                                                                                       |
+| `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
+| `--coord-health-file`                                        | Read the coordinator's `health.json` directly; needs `--repo`                                                                                                                               |
+| `--coord-health-interval-secs`, `--reconcile-interval-secs`  | Seconds between reads of the health (`12`) and of the lanes (`60`)                                                                                                                          |
+| `--foreman-bin`, `--hc-bin`, `--herdr-bin`, `--follower-bin` | Absolute paths. By default the bridge looks beside itself, then in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`, never in `PATH`. The follower is the bridge itself |
+| `--sudo-bin`, `--vps-observe-bin`                            | Absolute paths (`/usr/bin/sudo`, `/usr/local/libexec/vps-observe`)                                                                                                                          |
+
+The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the state of its lane:
+
+- A pane of a finished lane stays for 30 minutes. A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes stay; `state.json` keeps a summary of the last 50 that had to go.
+- `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
+- Lines are free of terminal controls and cut to 4 KiB. A slow pane loses old lines and says how many.
+- `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
+
+After a restart with the same `--source` and `--repo`, the bridge shows the lanes it still tracks again. With another source or repository it starts without them.
+
+In `hc`, the bridge removes only terminals whose labels prove that they are its own. In `herdr`, the follower replaces the shell of a new pane, and `herdr` removes the pane when the follower ends: when the lane expires, when the bridge stops or if you press Ctrl-C. The bridge never closes a `herdr` pane itself, and after a restart it creates new ones. If a follower does not start, or `herdr` gives no usable answer about a new pane, the pane can stay open as a shell that you can close. After three such attempts in a row, the bridge creates no more for that lane until it restarts.
+
+It exits with status `0` on `SIGTERM`, `SIGINT` or `SIGHUP`, and with `2` on a failure.

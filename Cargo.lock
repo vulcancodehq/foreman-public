@@ -864,6 +864,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "foreman-pane-bridge"
+version = "0.327.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "fastrand",
+ "foreman-ipc",
+ "foreman-protocol",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "foreman-protocol"
 version = "0.327.0"
 dependencies = [

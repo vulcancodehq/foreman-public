@@ -97,11 +97,8 @@ test("stageNativeBundle packs deterministic layout, manifest, tarball and sha256
     );
     const entries = await listTarEntries(result.tarballPath);
     assert.ok(entries.includes(`${result.bundleName}/NATIVE-MANIFEST.json`));
-    assert.ok(entries.includes(`${result.bundleName}/bin/foreman`));
-    assert.ok(entries.includes(`${result.bundleName}/bin/foreman-diagd`));
-    assert.ok(
-      entries.includes(`${result.bundleName}/bin/foreman-coordinatord`),
-    );
+    for (const name of ["", "-diagd", "-coordinatord", "-pane-bridge"])
+      assert.ok(entries.includes(`${result.bundleName}/bin/foreman${name}`));
     assertProductionBundle(result.manifest, entries);
     assert.equal(
       writeSha256Sums([result.tarballPath], join(options.outDir, "SHA256SUMS")),

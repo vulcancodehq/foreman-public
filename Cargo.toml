@@ -17,6 +17,7 @@ members = [
     "crates/foreman-qad",
     "crates/foreman-diagd",
     "crates/foreman-coordinatord",
+    "crates/foreman-pane-bridge",
     "crates/vps-observe",
     "crates/foremand",
     "crates/foreman-cli",

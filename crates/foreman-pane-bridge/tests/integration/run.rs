@@ -1,0 +1,293 @@
+use std::fs;
+use std::process::Command;
+
+use nix::sys::signal::{Signal, kill};
+use nix::sys::stat::Mode;
+use nix::unistd::mkfifo;
+
+use serde_json::{Value, json};
+
+use crate::support::{ATTEMPT, BRIDGE, Bridge, Host, REPO, lane, send};
+
+const BOTH: [&str; 4] = ["--backend", "hc", "--backend", "herdr"];
+
+fn asks_founder(seq: i64) -> Value {
+    json!({"seq": seq, "repo": REPO, "event": {"type": "lane_exited", "repo": REPO,
+        "issue": 3576, "attempt_id": ATTEMPT, "exit": {"outcome": "exited", "code": 0},
+        "outcome": "ask_user", "notes": "\u{1b}]52;c;QQ==\u{7}", "ts_unix": 1}})
+}
+
+fn count(calls: &[String], start: &str) -> usize {
+    calls.iter().filter(|call| call.starts_with(start)).count()
+}
+
+/// Shows the running lane in both multiplexers and returns the calls up to that point.
+fn show_lane(host: &mut Host) -> (Bridge, Vec<String>) {
+    let bridge = host.start(&BOTH);
+    host.hc.until("state=working");
+    let calls = host.calls.call("herdr pane report-metadata");
+    (bridge, calls)
+}
+
+#[test]
+fn the_version_names_the_program() {
+    let output = Command::new(BRIDGE).arg("--version").output().unwrap();
+    let version = concat!("foreman-pane-bridge ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), version);
+}
+
+#[test]
+fn one_reader_feeds_both_multiplexers() {
+    let mut host = Host::new();
+    let long = format!("{}\u{1b}]7501;state=error\u{7}", "é".repeat(20_000));
+    let record = |seq: u32, text: &str| json!({"v": 1, "gen": 1, "seq": seq, "ts_ms": 1, "stream": "stdout", "text": text});
+    let log = format!("{}\n{}\n", record(1, &long), record(2, "\u{1b}[2Jlast"));
+    host.write("log.jsonl", &log);
+    let (bridge, mut calls) = show_lane(&mut host);
+    let shown = format!("{}\n", "é".repeat(2048));
+    for screen in [&mut host.hc, &mut host.herdr] {
+        let text = screen.until("␛[2Jlast\n");
+        assert!(text.contains(&shown), "{} bytes", text.len());
+        assert!(!text.contains("state=error"));
+    }
+
+    let mut feed = host.feed();
+    host.snapshot(11, &json!([]));
+    send(&mut feed, &asks_founder(11));
+    let status = host.hc.until("kind=question");
+    assert!(status.contains("\u{1b}]7501;state=blocked:app=foreman:"));
+    calls.extend(host.calls.call("herdr pane report-agent"));
+    let report = calls.last().unwrap();
+    let expected = "--state blocked --message needs founder decision --seq ";
+    assert!(report.contains(expected), "{report}");
+    assert!(
+        report.starts_with("herdr pane report-agent w1:p2 "),
+        "{report}"
+    );
+
+    assert_eq!(count(&calls, "foreman logs lane"), 1, "{calls:#?}");
+    assert_eq!(count(&calls, "foreman events --since 10 --json"), 1);
+    let run = calls
+        .iter()
+        .find(|call| call.starts_with("hc run"))
+        .unwrap();
+    let expected = "hc run --bg --no-notify --outlive-parent --no-parent \
+        --name fm-pros-3576-a1b2c3 --label foreman_mirror=1 --label foreman_id=lane:";
+    assert!(run.starts_with(expected), "{run}");
+    let split = calls
+        .iter()
+        .position(|call| call == "herdr pane split --direction down --no-focus");
+    let typed = calls
+        .iter()
+        .position(|call| call.starts_with("herdr pane run w1:p2 exec /"));
+    assert!(split.unwrap() < typed.unwrap());
+
+    bridge.stop();
+    host.calls.all_calls(&[
+        "hc.screen exit 0",
+        "herdr.screen exit 0",
+        "herdr pane release-agent",
+    ]);
+    assert!(host.hc.until("state=clear\u{1b}\\").contains("7501"));
+}
+
+#[test]
+fn a_restart_shows_retained_lanes_again_and_touches_only_its_own_panes() {
+    let mut host = Host::new();
+    let foreign = format!("foreman_mirror=1\nforeman_id=lane:{ATTEMPT}\nforeman_nonce=ffff\n");
+    host.terminal("t1", "where=mine\n");
+    host.terminal("t2", &foreign);
+    let (bridge, _) = show_lane(&mut host);
+    host.snapshot(11, &json!([]));
+    let mut feed = host.feed();
+    send(&mut feed, &asks_founder(11));
+    host.hc.until("kind=question");
+    host.calls.call("herdr pane report-agent");
+    let old = host.owned_terminal();
+    bridge.stop();
+    host.calls
+        .all_calls(&["hc.screen exit 0", "herdr.screen exit 0"]);
+    host.write("panes/w1:p2", "");
+
+    let bridge = host.start(&BOTH);
+    host.hc.until("kind=question");
+    let calls = host.calls.call("herdr pane report-metadata");
+    assert!(!host.has_terminal(&old));
+    assert_eq!(count(&calls, "herdr pane split"), 1, "{calls:#?}");
+    assert_eq!(count(&calls, "herdr pane run w1:p3"), 1, "{calls:#?}");
+    assert_eq!(count(&calls, "herdr pane run w1:p2"), 0, "{calls:#?}");
+    assert!(host.has_pane("w1:p2"));
+    bridge.stop();
+
+    let old = host.owned_terminal();
+    host.calls.call("hc.screen exit 0");
+    fs::write(host.state_dir().join("state.json"), "{").unwrap();
+    let bridge = host.start(&["--backend", "hc"]);
+    let removed = host.calls.call("hc rm");
+    assert_eq!(removed.last().unwrap(), &format!("hc rm {old}"));
+    bridge.stop();
+    assert!(host.has_terminal("t1") && host.has_terminal("t2"));
+}
+
+#[test]
+fn a_lost_event_stream_resumes_after_the_last_applied_event() {
+    let mut host = Host::new();
+    let bridge = host.start(&["--backend", "hc"]);
+    host.hc.until("state=working");
+    let mut feed = host.feed();
+    let ready = json!({"seq": 12, "repo": REPO, "event": {"type": "from_the_future"}});
+    send(&mut feed, &ready);
+    host.snapshot(13, &json!([lane()]));
+    drop(feed);
+    host.calls.call("foreman events --since 12 --json");
+    let mut feed = host.feed();
+    send(&mut feed, &asks_founder(13));
+    host.hc.until("kind=question");
+    bridge.stop();
+}
+
+#[test]
+fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
+    let mut host = Host::new();
+    let health = json!({"loop_heartbeat_at": 1, "daemon_sync_age": 5,
+        "oldest_undelivered_alert_age": null, "draining": false, "emergency_stopped": true,
+        "wakes_today": 3, "open_judges": 0, "open_lanes": 1, "undelivered_alerts": 0,
+        "uncertain_alerts": 0, "oldest_undelivered_at": null});
+    host.write("health.json", &health.to_string());
+    let bridge = host.start(&["--source", "vps-observe"]);
+    let shown = host.hc.until("transcript disabled by host policy\n");
+    let shown = if shown.contains("state=error") {
+        shown
+    } else {
+        host.hc.until("state=error")
+    };
+    assert!(shown.contains("app=foreman") || shown.ends_with("state=error"));
+    let row = json!({"seq": 11, "repo": REPO, "event_type": "lane_exited",
+        "attempt_id": ATTEMPT, "issue": 3576, "attempt": null, "pr_number": 9,
+        "outcome": "hand_back", "cause": "founder_step", "route": null, "reason": null});
+    let mut feed = host.feed();
+    send(&mut feed, &row);
+    host.hc.until("kind=question");
+    bridge.stop();
+
+    let calls = host.calls.call("hc.screen exit 0");
+    let helper = "sudo -n /usr/local/libexec/vps-observe";
+    for request in [
+        r#"{"verb":"foreman-status"}"#.to_owned(),
+        r#"{"since":10,"verb":"foreman-events"}"#.to_owned(),
+        format!(r#"{{"attempt_id":"{ATTEMPT}","verb":"foreman-log-lane"}}"#),
+        r#"{"verb":"coord-health"}"#.to_owned(),
+    ] {
+        let call = format!("{helper} {request}");
+        assert_eq!(count(&calls, &call), 1, "{call} in {calls:#?}");
+    }
+}
+
+const HERDR: [&str; 2] = ["--backend", "herdr"];
+
+#[test]
+fn an_expired_herdr_pane_of_an_earlier_run_is_left_open() {
+    let mut host = Host::new();
+    let bridge = host.start(&HERDR);
+    host.calls.call("herdr pane report-metadata");
+    bridge.stop();
+    let calls = host.calls.call("herdr.screen exit 0");
+    assert_eq!(count(&calls, "herdr pane release-agent"), 1, "{calls:#?}");
+    host.write("panes/w1:p2", "");
+
+    let path = host.state_dir().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let id = format!("lane:{ATTEMPT}");
+    assert_eq!(state["panes"]["herdr"][&id]["target"]["pane_id"], "w1:p2");
+    state["ledger"]["entries"][&id]["retained_at"] = json!(1);
+    fs::write(&path, state.to_string()).unwrap();
+    host.snapshot(10, &json!([]));
+    let bridge = host.start(&HERDR);
+    let mut calls = host.calls.call("herdr pane release-agent");
+    bridge.stop();
+    calls.extend(host.rest_of_calls());
+    for call in ["herdr pane run", "herdr pane split"] {
+        assert_eq!(count(&calls, call), 0, "{calls:#?}");
+    }
+    assert!(host.has_pane("w1:p2"));
+}
+
+/// Makes the lane of a running bridge expire.
+fn expire_lane(host: &Host) {
+    let mut feed = host.feed();
+    let mut ended = lane();
+    ended["state"] = json!("exited");
+    ended["ended_at"] = json!(1);
+    host.snapshot(11, &json!([ended]));
+    let resumed = json!({"seq": 11, "repo": REPO, "event": {"type": "lane_resumed", "repo": REPO,
+        "issue": 3576, "attempt_id": ATTEMPT, "reason": "conflict", "ts_unix": 1}});
+    send(&mut feed, &resumed);
+}
+
+#[test]
+fn an_expired_herdr_pane_goes_away_with_its_follower() {
+    let mut host = Host::new();
+    let bridge = host.start(&HERDR);
+    host.calls.call("herdr pane report-metadata");
+    expire_lane(&host);
+    let calls = host.calls.call("herdr.screen exit 0");
+    assert_eq!(count(&calls, "herdr pane release-agent"), 1, "{calls:#?}");
+    assert!(!host.has_pane("w1:p2"));
+    bridge.stop();
+}
+
+#[test]
+fn a_follower_that_ends_during_the_release_changes_nothing() {
+    let mut host = Host::new();
+    let gate = host.root.join("gate");
+    mkfifo(&gate, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let bridge = host.start(&HERDR);
+    host.calls.call("herdr pane report-metadata");
+    expire_lane(&host);
+    host.calls.call("herdr pane release-agent");
+    kill(host.herdr_follower(), Signal::SIGINT).unwrap();
+    host.calls.call("herdr.screen exit 0");
+    host.write("panes/w1:p2", "");
+    fs::write(&gate, "go\n").unwrap();
+    bridge.stop();
+    assert_eq!(host.rest_of_calls(), ["end"]);
+    assert!(host.has_pane("w1:p2"));
+}
+
+#[test]
+fn a_running_lane_gets_a_new_herdr_pane_if_its_follower_ends() {
+    let mut host = Host::new();
+    let bridge = host.start(&HERDR);
+    host.calls.call("herdr pane report-metadata");
+    kill(host.herdr_follower(), Signal::SIGINT).unwrap();
+    host.calls.call("herdr pane run w1:p3 exec /");
+    assert!(!host.has_pane("w1:p2"));
+    bridge.stop();
+}
+
+#[test]
+fn another_repository_shows_and_follows_nothing_of_the_first() {
+    let mut host = Host::new();
+    let start = |host: &Host, repo| host.start(&["--backend", "hc", "--repo", repo]);
+    let bridge = start(&host, REPO);
+    host.hc.until("state=working");
+    host.snapshot(11, &json!([]));
+    let mut feed = host.feed();
+    send(&mut feed, &asks_founder(11));
+    host.hc.until("kind=question");
+    bridge.stop();
+    drop(feed);
+
+    let bridge = start(&host, REPO);
+    host.hc.until("kind=question");
+    bridge.stop();
+    host.rest_of_calls();
+
+    let bridge = start(&host, "acme/b");
+    drop(host.feed());
+    bridge.stop();
+    let calls = host.rest_of_calls();
+    for call in ["hc run", "foreman logs"] {
+        assert_eq!(count(&calls, call), 0, "{calls:#?}");
+    }
+}

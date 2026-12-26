@@ -228,6 +228,13 @@ const describeChecks = (checks: readonly Fields[]) =>
     )
     .join(", ");
 
+/** The required checks that did not pass. A check that the doctor did not report has no status. */
+const unmetChecks = (checks: readonly Fields[]): Fields[] =>
+  DOCTOR_CHECKS.filter(
+    (name) =>
+      !checks.some((entry) => entry.name === name && entry.status === "pass"),
+  ).map((name) => checks.find((entry) => entry.name === name) ?? { name });
+
 interface DoctorReport {
   passed: boolean;
   checks: Fields[];
@@ -254,20 +261,17 @@ async function runDoctor(
     passed: code === 0 && output.ok === true && output.strict === true,
     checks,
     findings,
-    reason: describeChecks(findings),
+    reason: describeChecks([...new Set([...findings, ...unmetChecks(checks)])]),
   };
 }
 
-const unmetChecks = ({ checks }: DoctorReport) =>
-  DOCTOR_CHECKS.filter(
-    (name) =>
-      !checks.some((entry) => entry.name === name && entry.status === "pass"),
+/** Critical pressure can starve the Spotlight probe past its timeout, which the doctor reports as a skip. */
+const onlyPressure = ({ checks, findings }: DoctorReport) =>
+  findings.length > 0 &&
+  findings.every(({ name }) => name === "host_pressure_and_governor") &&
+  unmetChecks(checks).every(
+    ({ name, status }) => name === "spotlight_indexing" && status === "skip",
   );
-
-const onlyPressure = (report: DoctorReport) =>
-  unmetChecks(report).length === 0 &&
-  report.findings.length > 0 &&
-  report.findings.every(({ name }) => name === "host_pressure_and_governor");
 
 /** Adds `reason` to the public message of a failed check, but not to its assertion ID. */
 function checkWithReason(
@@ -297,7 +301,8 @@ export async function checkDoctor(
   let error: string | undefined;
   let ended: string | undefined;
 
-  const isPassing = () => report.passed && unmetChecks(report).length === 0;
+  const isPassing = () =>
+    report.passed && unmetChecks(report.checks).length === 0;
 
   const attempt = async (timeoutMs: number) => {
     try {
@@ -338,15 +343,11 @@ export async function checkDoctor(
     detail: { ended, error, findings },
     reason,
   });
-  const unmet = unmetChecks(report);
+  const unmet = unmetChecks(checks);
   checkWithReason(check, `${phase}: the doctor ran every macOS check`, {
     ok: unmet.length === 0,
-    detail: { ended, error, unmet },
-    reason: describeChecks(
-      unmet.map(
-        (name) => checks.find((entry) => entry.name === name) ?? { name },
-      ),
-    ),
+    detail: { ended, error, unmet: unmet.map(({ name }) => name) },
+    reason: describeChecks(unmet),
   });
 }
 

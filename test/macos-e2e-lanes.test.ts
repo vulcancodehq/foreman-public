@@ -33,7 +33,7 @@ const REQUIRED = [
   "macos_seatbelt",
 ];
 
-/** One `foreman doctor --strict` run in which every required check passes, except as given. */
+/** One `foreman doctor --strict` run in which every required check passes, except as given. An `unknown` one is not reported. */
 function doctorRun(
   statuses: Record<string, string> = {},
   report: Record<string, unknown> = {},
@@ -41,7 +41,9 @@ function doctorRun(
   const checks = Object.entries({
     ...Object.fromEntries(REQUIRED.map((name) => [name, "pass"])),
     ...statuses,
-  }).map(([name, status]) => ({ name, status, detail: "private /path 7.0" }));
+  })
+    .filter(([, status]) => status !== "unknown")
+    .map(([name, status]) => ({ name, status, detail: "private /path 7.0" }));
   const ok = checks.every(({ status }) => ["pass", "skip"].includes(status));
   const output = { ok, strict: true, checks, ...report };
 
@@ -172,76 +174,77 @@ test("an attempt without a report hides no earlier finding, however late it star
 });
 
 test("a doctor that never passes fails with public names and statuses only", async () => {
-  for (const [run, id, reason] of [
-    [
-      doctorRun({ host_pressure_and_governor: "warn", lane_pair: "fail" }),
-      STRICT,
-      "lane_pair=fail, host_pressure_and_governor=warn",
-    ],
-    [doctorRun({ ghp_name: "ghp_status" }), STRICT, "unknown=unknown"],
-    [commandExit(1, "ghp_output"), STRICT, "doctor-command-failed"],
-    [HANGS, STRICT, "doctor-command-failed"],
-    [doctorRun({}, { strict: false }), STRICT, undefined],
-    [{ ...doctorRun(), status: 1 }, STRICT, undefined],
-    [
-      doctorRun({ spotlight_indexing: "skip" }),
-      EVERY,
-      "spotlight_indexing=skip",
-    ],
-    [
-      doctorRun({}, { checks: [] }),
-      EVERY,
-      REQUIRED.map((name) => `${name}=unknown`).join(", "),
-    ],
+  for (const [run, suffix] of [
+    [doctorRun({ ghp_name: "ghp_status" }), " (unknown=unknown)"],
+    [commandExit(1, "ghp_output"), " (doctor-command-failed)"],
+    [HANGS, " (doctor-command-failed)"],
+    [doctorRun({}, { strict: false }), ""],
+    [{ ...doctorRun(), status: 1 }, ""],
   ] as const) {
     const { status, assertions, startedAt, purgedAt, message, elapsedMs } =
       await pollDoctor([run]);
     assert.deepEqual([status, purgedAt], ["failed", []]);
     assert.equal(elapsedMs, POLLING_MS);
-    assert.deepEqual(assertions.at(-1), { id, ok: false });
+    assert.deepEqual(assertions.at(-1), { id: STRICT, ok: false });
     assert.ok(startedAt.length > 1);
     assert.ok(
-      message.startsWith(
-        `synthetic failed: ${id}${reason === undefined ? "" : ` (${reason})`}`,
-      ),
+      message.startsWith(`synthetic failed: ${STRICT}${suffix}`),
       message,
     );
     assert.doesNotMatch(message, /ghp|private|7\.0/);
   }
 });
 
+/** The run whose failure `checkDoctor` describes as `reason`. */
+const runOf = (reason: string) =>
+  doctorRun(
+    Object.fromEntries(new URLSearchParams(reason.replaceAll(", ", "&"))),
+  );
+
+const PRESSURE = "host_pressure_and_governor=fail";
+const STARVED = `${PRESSURE}, spotlight_indexing=skip`;
+
 test("the doctor waits longer, and purges once, only while host pressure is all that fails", async () => {
-  const pressure = doctorRun({ host_pressure_and_governor: "fail" });
-  const early = Array.from({ length: 182 }, () => pressure);
-  for (const purged of [
-    PURGED,
-    commandExit(1),
-    { ...PURGED, status: "timeout" },
+  for (const [first, during, purged] of [
+    [PRESSURE, PRESSURE, PURGED],
+    [PRESSURE, STARVED, commandExit(1)],
+    [STARVED, STARVED, { ...PURGED, status: "timeout" }],
   ] as const) {
-    const polled = await pollDoctor([...early, doctorRun()], purged);
+    const early = Array.from({ length: 181 }, () => runOf(first));
+    const runs = [...early, runOf(during), runOf(first), doctorRun()];
+    const polled = await pollDoctor(runs, purged);
     assert.equal(polled.status, "passed");
     assert.deepEqual(polled.purgedAt, [POLLING_MS]);
-    assert.equal(polled.elapsedMs, POLLING_MS + 10_000);
+    assert.equal(polled.elapsedMs, POLLING_MS + 15_000);
+    const stuck = await pollDoctor([runOf(during)]);
+    assert.equal(stuck.elapsedMs, 225_000);
+    assert.deepEqual(stuck.purgedAt, [POLLING_MS]);
+    assert.ok(stuck.message.includes(`${STRICT} (${during})`), stuck.message);
   }
-  const stuck = await pollDoctor([pressure]);
-  assert.deepEqual([stuck.elapsedMs, stuck.purgedAt], [225_000, [POLLING_MS]]);
-  assert.ok(stuck.message.includes("(host_pressure_and_governor=fail)"));
 });
 
-test("the longer doctor wait ends at the first report of any other failure", async () => {
-  const pressure = { host_pressure_and_governor: "fail" };
-  const early = Array.from({ length: 180 }, () => doctorRun(pressure));
-  for (const [other, reason] of [
-    [{ macos_seatbelt: "fail" }, "macos_seatbelt=fail"],
-    [{ ...pressure, lane_pair: "fail" }, "lane_pair=fail"],
-    [{ spotlight_indexing: "skip" }, "spotlight_indexing=skip"],
+test("the longer doctor wait never starts, or ends, at a report of any other failure", async () => {
+  const early = Array.from({ length: 180 }, () => runOf(PRESSURE));
+  for (const [id, reason] of [
+    [STRICT, "macos_seatbelt=fail"],
+    [STRICT, `lane_pair=fail, ${PRESSURE}`],
+    [STRICT, `${PRESSURE}, lane_pair=skip`],
+    [STRICT, `spotlight_indexing=fail, ${PRESSURE}`],
+    [STRICT, `${PRESSURE}, spotlight_indexing=unknown`],
+    [EVERY, "spotlight_indexing=skip"],
+    [EVERY, REQUIRED.map((name) => `${name}=unknown`).join(", ")],
   ] as const) {
-    const runs = [...early, HANGS, doctorRun(pressure), doctorRun(other)];
+    const runs = [...early, HANGS, runOf(PRESSURE), runOf(reason)];
     const polled = await pollDoctor([...runs, doctorRun()]);
-    assert.equal(polled.status, "failed", reason);
     assert.deepEqual(polled.purgedAt, [POLLING_MS]);
     assert.equal(polled.startedAt.length, runs.length, reason);
-    assert.ok(polled.message.includes(` (${reason}`), polled.message);
+    const stuck = await pollDoctor([runOf(reason)]);
+    assert.deepEqual([stuck.elapsedMs, stuck.purgedAt], [POLLING_MS, []]);
+    for (const { status, message } of [polled, stuck]) {
+      assert.equal(status, "failed", reason);
+      assert.ok(message.includes(`${id} (${reason})`), message);
+      assert.doesNotMatch(message, /private|7\.0/);
+    }
   }
 });
 

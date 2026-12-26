@@ -4,7 +4,7 @@ pub use foreman_ipc::CancelTarget;
 
 use std::collections::HashSet;
 
-use foreman_contract::evidence::EvidenceRepeat;
+use foreman_contract::evidence::{EvidenceRepeat, ScreensRequirement};
 use foreman_git::{RepoSlug, validate_commit_sha, validate_git_ref};
 pub use foreman_protocol::{
     CancelParams, ERR_BROKER_ERROR, ERR_CAPABILITY_REVOKED, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN,
@@ -40,6 +40,7 @@ pub const MAX_INLINE_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 pub const MAX_MERGE_PLAN_ISSUES: usize = 64;
+pub const MAX_MERGE_PLAN_SCENARIOS: usize = 200;
 
 const FORBIDDEN_OVERRIDE_KEYS: &[&str] = &[
     "reviewer_model",
@@ -236,6 +237,10 @@ pub struct MergePlanParams {
     pub issues: Vec<PerformanceIssueDeclaration>,
     #[serde(default)]
     pub evidence_repeat: Option<EvidenceRepeat>,
+    #[serde(default)]
+    pub red_commit_required: bool,
+    #[serde(default)]
+    pub screens: ScreensRequirement,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +520,19 @@ pub fn parse_merge_plan_params(params: Value) -> Result<(MergePlanParams, RepoSl
                 "`block_digest` must be 64-char lowercase hex SHA-256",
             ));
         }
+    }
+    if let ScreensRequirement::RegressionOnly(ref paths) = p.screens
+        && (!(1..=MAX_MERGE_PLAN_SCENARIOS).contains(&paths.len())
+            || paths
+                .iter()
+                .any(|path| path.is_empty() || path.contains(char::is_whitespace)))
+    {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!(
+                "regression-only `screens` must list 1 to {MAX_MERGE_PLAN_SCENARIOS} scenario paths without whitespace"
+            ),
+        ));
     }
     p.repo = slug.canonical().as_str().to_owned();
     Ok((p, slug))

@@ -326,9 +326,8 @@ impl ReviewRun<'_> {
         let SplitResponses {
             summaries,
             candidates,
-            failures,
         } = SplitResponses::aggregate(&self.job.job_id, results)?;
-        let (mut summary, findings, verification, session_id) = if candidates.is_empty() {
+        let (summary, findings, verification, session_id) = if candidates.is_empty() {
             self.telemetry
                 .job_scope()
                 .event("verifier_skipped", json!({"reason": "no_candidates"}));
@@ -352,16 +351,6 @@ impl ReviewRun<'_> {
                 .map_err(|error| JobFailure::failed(ERR_BACKEND_ERROR, error))?;
             (summary, findings, verification, out.session_id)
         };
-        if !failures.is_empty() {
-            let failed = failures
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            summary = format!(
-                "These concerns were not reviewed, because their reviewers failed: {failed}.\n\n{summary}"
-            );
-        }
         let answer = ReviewerAnswer::Review {
             verdict: ReviewVerdict::Comment,
             summary,
@@ -416,7 +405,6 @@ impl ReviewRun<'_> {
 struct SplitResponses {
     summaries: Vec<String>,
     candidates: Vec<split::Candidate>,
-    failures: Vec<Concern>,
 }
 
 impl SplitResponses {
@@ -446,8 +434,12 @@ impl SplitResponses {
                 }
             }
         }
-        if summaries.is_empty() {
-            let first = &failures.first().ok_or_else(wrong_answer)?.1;
+        if let Some((_, first)) = failures.first() {
+            let scope = if summaries.is_empty() {
+                "every split reviewer failed"
+            } else {
+                "a required split reviewer failed"
+            };
             let details = failures
                 .iter()
                 .map(|(concern, failure)| {
@@ -461,15 +453,13 @@ impl SplitResponses {
                 .join(", ");
             let (_, first) = failures.swap_remove(0);
             return Err(JobFailure {
-                message: format!("every split reviewer failed: {details}"),
+                message: format!("{scope}: {details}"),
                 ..first
             });
         }
-        let failures = failures.into_iter().map(|(concern, _)| concern).collect();
         Ok(Self {
             summaries,
             candidates: split::candidates(finds),
-            failures,
         })
     }
 }

@@ -1,6 +1,10 @@
-use foreman_contract::evidence::failure_reasons;
-use foreman_git::RepoSlug;
-use foreman_github::RequestOptions;
+use std::path::{Path, PathBuf};
+
+use foreman_contract::evidence::{
+    PrCommit, failure_reasons, red_commit, red_commit_reasons, screens_reasons,
+};
+use foreman_git::{DiffTreeOptions, MirrorManager, RepoSlug};
+use foreman_github::{PaginatedGetRequest, RequestOptions};
 use foreman_protocol::{RpcError, RpcResponse};
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,6 +21,11 @@ use crate::rpc::{
     MergePlanResponse, parse_merge_plan_params,
 };
 use crate::store::{ReviewRoundRecord, ReviewVerdict, StoredPerformanceDecision};
+use crate::workspace::DEFAULT_GIT_DIFF_TIMEOUT;
+
+/// GitHub lists at most this many commits of a pull request and does not report a cut.
+const GITHUB_PR_COMMITS_CAP: usize = 250;
+const MAX_COMMIT_PATH_BYTES: usize = 4 * 1024 * 1024;
 
 impl ReviewerService {
     pub(super) async fn handle_merge_plan(
@@ -68,6 +77,25 @@ impl ReviewerService {
             &parsed.head_sha,
             parsed.evidence_repeat.unwrap_or_default(),
         ));
+        match red_commit(body.as_deref(), parsed.red_commit_required) {
+            Ok(Some(red)) => {
+                let history = self
+                    .fetch_red_commit_history(&parsed, &slug, &red)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(repo = %parsed.repo, pr = parsed.pr, %error, "could not read the PR commit history");
+                    })
+                    .ok();
+                reasons.extend(red_commit_reasons(&red, history.as_deref()));
+            }
+            Ok(None) => {}
+            Err(reason) => reasons.push(reason),
+        }
+        reasons.extend(screens_reasons(
+            body.as_deref(),
+            &parsed.repo,
+            &parsed.screens,
+        ));
 
         serialize_result(
             id,
@@ -116,6 +144,74 @@ impl ReviewerService {
             ));
         }
         Ok(pull.body)
+    }
+
+    /// The PR's commits from base to head, with the paths of every non-merge commit up to `red`.
+    async fn fetch_red_commit_history(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        red: &str,
+    ) -> Result<Vec<PrCommit>, String> {
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+            parents: Vec<Parent>,
+        }
+        #[derive(Deserialize)]
+        struct Parent {
+            sha: String,
+        }
+        let token = self
+            .broker
+            .reviewer_token(&parsed.repo)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (commits, truncated) = self
+            .github
+            .get_paginated::<Commit>(
+                &token.token,
+                PaginatedGetRequest {
+                    base_path: &format!("/repos/{}/pulls/{}/commits", parsed.repo, parsed.pr),
+                    per_page: 100,
+                    max_pages: GITHUB_PR_COMMITS_CAP.div_ceil(100),
+                    options: RequestOptions::default(),
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if truncated || commits.len() >= GITHUB_PR_COMMITS_CAP {
+            return Err("the commit list may be truncated".to_owned());
+        }
+        if commits.last().map(|commit| commit.sha.as_str()) != Some(parsed.head_sha.as_str()) {
+            return Err("the commit list does not end at the PR head".to_owned());
+        }
+        let named = commits
+            .iter()
+            .position(|commit| commit.sha.starts_with(red));
+        let mirror = match named {
+            Some(_) => self
+                .workspaces
+                .ensure_commit_in_mirror(slug, parsed.pr, &parsed.head_sha, Some(&token.token))
+                .await
+                .map_err(|error| error.to_string())?,
+            None => PathBuf::new(),
+        };
+        let mut history = Vec::with_capacity(commits.len());
+        for (index, commit) in commits.into_iter().enumerate() {
+            let paths = match commit.parents.as_slice() {
+                [parent] if named.is_some_and(|named| index <= named) => {
+                    Some(changed_paths(&mirror, &parent.sha, &commit.sha).await?)
+                }
+                _ => None,
+            };
+            history.push(PrCommit {
+                parent_count: commit.parents.len(),
+                sha: commit.sha,
+                paths,
+            });
+        }
+        Ok(history)
     }
 
     async fn performance_for_merge(
@@ -233,4 +329,27 @@ impl ReviewerService {
             Err(_) => Some("review-comparison-unverified"),
         }
     }
+}
+
+async fn changed_paths(mirror: &Path, parent: &str, sha: &str) -> Result<Vec<String>, String> {
+    let (names, truncated) = MirrorManager::diff_tree(
+        mirror,
+        parent,
+        sha,
+        DiffTreeOptions {
+            extra_args: &["-r", "-z", "--no-renames", "--name-only"],
+            pathspecs: &[],
+            max_stdout_bytes: MAX_COMMIT_PATH_BYTES,
+            timeout: DEFAULT_GIT_DIFF_TIMEOUT,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if truncated {
+        return Err(format!("the changed paths of {sha} are truncated"));
+    }
+    Ok(String::from_utf8_lossy(&names)
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
 }

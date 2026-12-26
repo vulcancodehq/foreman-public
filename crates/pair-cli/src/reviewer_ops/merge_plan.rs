@@ -32,6 +32,15 @@ pub struct MergePlanArgs {
     pub declaration_identity: String,
     #[arg(long = "issue", value_name = "NUM[:SHA256[:no-bullet]|unreadable]")]
     pub issues: Vec<String>,
+    /// Refuse to arm unless `## Checks` names a test-only red commit before every non-test commit.
+    #[arg(long)]
+    pub red_commit_required: bool,
+    /// Refuse to arm unless `## Screens` holds a labelled author image.
+    #[arg(long, conflicts_with = "regression_scenarios")]
+    pub screens_required: bool,
+    /// Declared scenario of a regression-only UI change; repeat for each one.
+    #[arg(long = "regression-scenario", value_name = "PATH")]
+    pub regression_scenarios: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -67,6 +76,17 @@ pub fn run_merge_plan(cfg: &GlobalRpcConfig<'_>, args: &MergePlanArgs) -> Result
     ]);
     if let Some(repeat) = effective_evidence_repeat()? {
         params.insert("evidence_repeat".into(), json!(repeat));
+    }
+    if args.red_commit_required {
+        params.insert("red_commit_required".into(), json!(true));
+    }
+    if args.screens_required {
+        params.insert("screens".into(), json!("required"));
+    } else if !args.regression_scenarios.is_empty() {
+        params.insert(
+            "screens".into(),
+            json!({ "regression-only": args.regression_scenarios }),
+        );
     }
     let mut res = call_operation(cfg, "reviewer.merge_plan", params)?;
     if launcher_limits()?.pr_only {
@@ -151,16 +171,17 @@ mod tests {
     use crate::rpc_client::PAIR_REVIEWER_UID_ENV;
 
     #[test]
-    fn merge_plan_forwards_effective_evidence_repeat() {
+    fn merge_plan_forwards_effective_evidence_repeat_and_requested_gates() {
         const CHILD: &str = "PAIR_TEST_EVIDENCE_REPEAT_RPC";
-        if std::env::var_os(CHILD).is_some() {
+        if let Ok(gates) = std::env::var(CHILD) {
             std::process::exit(crate::run_from(
                 "pair --timeout-ms 2000 merge-plan --repo acme/app --pr 7
                  --head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
                  --base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
                  --base-ref main --default-branch main
                  --declaration-identity cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                    .split_whitespace(),
+                    .split_whitespace()
+                    .chain(gates.split_whitespace()),
             ));
         }
 
@@ -168,11 +189,23 @@ mod tests {
         let server = MockUnixRpcServer::start("reviewer.sock", |_, _| {
             Ok(json!({ "arm": true, "reasons": [] }))
         });
-        for (repo, launcher, expected) in [
-            ("once-per-pr", None, Some("once-per-pr")),
-            ("every-head", Some("once-per-pr"), Some("once-per-pr")),
-            ("once-per-pr", Some("every-head"), Some("every-head")),
-            ("once-per-pr", Some("invalid"), None),
+        let red = json!(true);
+        let screens = json!({ "regression-only": ["qa/a.json", "qa/b.json"] });
+        for (repo, launcher, gates, expected) in [
+            ("once-per-pr", None, "", Some(("once-per-pr", None, None))),
+            (
+                "every-head",
+                Some("once-per-pr"),
+                "--red-commit-required --screens-required",
+                Some(("once-per-pr", Some(&red), Some(&json!("required")))),
+            ),
+            (
+                "once-per-pr",
+                Some("every-head"),
+                "--regression-scenario qa/a.json --regression-scenario qa/b.json",
+                Some(("every-head", None, Some(&screens))),
+            ),
+            ("once-per-pr", Some("invalid"), "", None),
         ] {
             fs::write(
                 dir.path().join(".pair.json"),
@@ -181,9 +214,9 @@ mod tests {
             .unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
-                .args(["--exact", "reviewer_ops::merge_plan::tests::merge_plan_forwards_effective_evidence_repeat"])
+                .args(["--exact", "reviewer_ops::merge_plan::tests::merge_plan_forwards_effective_evidence_repeat_and_requested_gates"])
                 .env_clear()
-                .env(CHILD, "1")
+                .env(CHILD, gates)
                 .env("XDG_CONFIG_HOME", dir.path())
                 .env("PAIR_TEST_SYSTEM_CONFIG", dir.path().join("system.json"))
                 .env("PAIR_REVIEWER_SOCKET", &server.socket_path)
@@ -201,11 +234,13 @@ mod tests {
             let output = command.output().unwrap();
             let calls = std::mem::take(&mut *server.captured.lock().unwrap());
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if let Some(repeat) = expected {
+            if let Some((repeat, red, screens)) = expected {
                 assert_eq!(output.status.code(), Some(EXIT_OK), "{stderr}");
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].0, "reviewer.merge_plan");
                 assert_eq!(calls[0].1["evidence_repeat"], repeat);
+                assert_eq!(calls[0].1.get("red_commit_required"), red);
+                assert_eq!(calls[0].1.get("screens"), screens);
             } else {
                 assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{stderr}");
                 assert!(stderr.contains("evidence_repeat"), "{stderr}");

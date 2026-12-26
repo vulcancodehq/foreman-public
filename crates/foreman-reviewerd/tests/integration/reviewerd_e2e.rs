@@ -2364,17 +2364,16 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
     };
     let changes = ReviewVerdict::RequestChanges;
     let security = vec![blocking("Write lost"), blocking("Token in log")];
-    let leaked = BackendError::NonZeroExit {
-        status: Some(1),
-        stderr: "ghs_secret".into(),
-    };
     h.roles.lock().unwrap().extend([
         (
             "correctness",
             Ok(reviewed(changes, "c", vec![blocking("Lost write")])),
         ),
         ("security", Ok(reviewed(changes, "s", security))),
-        ("compatibility", Err(leaked)),
+        (
+            "compatibility",
+            Ok(reviewed(ReviewVerdict::Approve, "fine", vec![])),
+        ),
         ("verifier", Ok(verified)),
     ]);
     let first = h.review("full", None);
@@ -2402,8 +2401,6 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
             { "id": "security.2", "decision": "rejected", "reason": "security.2 checked", "merged_into": null },
         ])
     );
-    let summary = first["summary"].as_str().unwrap();
-    assert!(summary.contains("compatibility") && !summary.contains("ghs_secret"));
 
     let calls = h.calls.lock().unwrap().split_off(0);
     for call in &calls {
@@ -2583,24 +2580,39 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
     let fine =
         |summary: &str| -> Scripted { Ok(reviewed(ReviewVerdict::Approve, summary, vec![])) };
     let long = "x".repeat(33_000);
-    h.roles.lock().unwrap().extend([
-        ("correctness", fine(&long)),
-        ("security", failed("security subprocess diagnostic", "")),
-        ("compatibility", fine(&long)),
-    ]);
-    assert_eq!(h.review("full", None).await["verdict"], "approve");
-    let posted = h.gh_mock.received_requests().await.unwrap();
-    let body = h.last_review_body(&posted);
-    assert!(body.contains("their reviewers failed: security."));
-    assert!(!body.contains("security subprocess diagnostic"));
-    assert!(!body.contains("ghs_fixture"));
-
     let changes = reviewed(
         ReviewVerdict::RequestChanges,
         "c",
         vec![blocking("Lost write")],
     );
     let failures = [
+        (
+            "a required split reviewer failed: security",
+            vec![
+                ("correctness", fine(&long)),
+                ("security", failed("security subprocess diagnostic", "")),
+                ("compatibility", fine(&long)),
+            ],
+            &["security subprocess diagnostic"][..],
+        ),
+        (
+            "a required split reviewer failed: correctness",
+            vec![
+                (
+                    "correctness",
+                    failed("correctness subprocess diagnostic", ""),
+                ),
+                ("security", Ok(changes.clone())),
+                (
+                    "compatibility",
+                    failed("compatibility subprocess diagnostic", ""),
+                ),
+            ],
+            &[
+                "correctness subprocess diagnostic",
+                "compatibility subprocess diagnostic",
+            ],
+        ),
         (
             "verifier",
             vec![
@@ -2662,8 +2674,65 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
         let updates = h.check_updates(&done["check_run_id"]).await;
         let summary = updates[0]["output"]["summary"].as_str().unwrap();
         assert!(diagnostics.iter().all(|detail| !summary.contains(detail)));
+        assert!(
+            updates
+                .iter()
+                .all(|update| update["conclusion"] != "success"),
+            "{name}"
+        );
+        assert!(h.posted("/pulls/5/reviews").await.is_empty(), "{name}");
+        let plan = h.merge_plan().await;
+        assert_eq!(plan["arm"], false, "{name}: {plan}");
+        assert_eq!(plan["reasons"], json!(["review-missing"]), "{name}");
     }
     h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_split_review_cancelled_after_a_concern_failed_posts_no_review() {
+    let (started, mut sessions) = unbounded_channel();
+    let h = LoopHarness::with_backend_gate(
+        create_pr_repo("acme", "loop"),
+        |cfg| cfg.review_mode = ReviewMode::Split,
+        move |req| {
+            let (release, wait) = oneshot::channel();
+            started.send((req.job_id.clone(), release)).unwrap();
+            async move {
+                let _ = wait.await;
+            }
+        },
+    )
+    .await;
+    let fine = || Ok(reviewed(ReviewVerdict::Approve, "fine", vec![]));
+    h.roles.lock().unwrap().extend([
+        ("correctness", fine()),
+        ("security", Err(BackendError::Cancelled)),
+        ("compatibility", fine()),
+    ]);
+    let (head, base) = h.pull.lock().unwrap().clone();
+    let job = h
+        .call(
+            "reviewer.review",
+            json!({
+                "repo": "acme/loop", "pr": 5, "scope": "full",
+                "head_sha": head, "base_sha": base, "base_ref_name": "main"
+            }),
+        )
+        .await;
+    let mut running = Vec::new();
+    for _ in 0..3 {
+        running.push(sessions.recv().await.unwrap().1);
+    }
+    let id = json!({ "job_id": job["job_id"] });
+    h.call("reviewer.cancel", id.clone()).await;
+    for release in running {
+        let _ = release.send(());
+    }
+    let done = h.call("reviewer.wait", id).await;
+    assert_eq!(done["state"], "cancelled", "{done}");
+    assert!(h.posted("/pulls/5/reviews").await.is_empty());
+    assert!(!h.arms().await);
+    h.svc.shutdown().await;
 }
 
 #[tokio::test]
@@ -3344,6 +3413,213 @@ async fn merge_plan_requires_failed_pr_evidence_to_be_cleared() {
         merge_plan(params).await.error().unwrap().code,
         ERR_INVALID_PARAMS
     );
+    h.svc.store().shutdown().await.unwrap();
+}
+
+struct PlanEvidence {
+    body: Value,
+    commits: ResponseTemplate,
+}
+
+async fn harness_with_plan_evidence(
+    repo: (TestGitRepo, String, String),
+) -> (LoopHarness, Arc<Mutex<PlanEvidence>>) {
+    let h = LoopHarness::with_repo(repo).await;
+    let (head, base) = h.pull.lock().unwrap().clone();
+    seed_approved_round(&h.svc, ("acme/loop", 5), &head, &base, 1_700_000_000).await;
+    let evidence = Arc::new(Mutex::new(PlanEvidence {
+        body: Value::Null,
+        commits: ResponseTemplate::new(500),
+    }));
+    let shown = Arc::clone(&evidence);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/loop/pulls/5"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = shown.lock().unwrap().body.clone();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "head": { "sha": head }, "body": body }))
+        })
+        .with_priority(1)
+        .mount(&h.gh_mock)
+        .await;
+    let shown = Arc::clone(&evidence);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/loop/pulls/5/commits"))
+        .respond_with(move |_: &wiremock::Request| shown.lock().unwrap().commits.clone())
+        .mount(&h.gh_mock)
+        .await;
+    (h, evidence)
+}
+
+fn assert_plan(plan: &Value, expected: Option<&str>, name: &str) {
+    assert_eq!(plan["arm"], expected.is_none(), "{name}: {plan}");
+    let reasons = plan["reasons"].as_array().unwrap();
+    assert_eq!(
+        reasons.len(),
+        usize::from(expected.is_some()),
+        "{name}: {plan}"
+    );
+    if let Some(expected) = expected {
+        assert!(
+            reasons[0].as_str().unwrap().contains(expected),
+            "{name}: {plan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn merge_plan_verifies_the_red_commit_against_the_pr_history() {
+    let (repo, base, red) = TestGitRepo::with_pr_branch(
+        "acme",
+        "loop",
+        "feat/review",
+        &[("src/lib.rs", b"v1\n")],
+        &[("tests/bug.rs", b"fails\n")],
+    );
+    let fix = repo.commit_on_branch("feat/review", "src/lib.rs", b"v2\n", "fix");
+    repo.git(&["mv", "src/lib.rs", "tests/lib.rs"]);
+    let moved = repo.commit_all("move code into tests");
+    let late = repo.commit_on_branch("feat/review", "tests/late.rs", b"late\n", "late test");
+    let (h, evidence) = harness_with_plan_evidence((repo, base.clone(), late.clone())).await;
+
+    let history = [(&red, &base), (&fix, &red), (&moved, &fix), (&late, &moved)]
+        .map(|(sha, parent)| json!({ "sha": sha, "parents": [{ "sha": parent }] }));
+    let complete = ResponseTemplate::new(200).set_body_json(&history);
+    let names = |sha: &str| json!(format!("## Checks\nRed commit: {sha}"));
+    let unreadable = Some("could not read the complete PR commit history");
+    for (name, required, body, commits, expected) in [
+        ("red first", true, names(&red), &complete, None),
+        ("short red", false, names(&red[..10]), &complete, None),
+        (
+            "test commit after the fix",
+            false,
+            names(&late),
+            &complete,
+            Some("a commit before the red commit touches a non-test path"),
+        ),
+        (
+            "fix named as red",
+            true,
+            names(&fix),
+            &complete,
+            Some("red commit touches a non-test path"),
+        ),
+        (
+            "commit outside the PR",
+            true,
+            names(&base),
+            &complete,
+            Some("absent from PR history"),
+        ),
+        ("not required", false, Value::Null, &complete, None),
+        (
+            "missing marker",
+            true,
+            Value::Null,
+            &complete,
+            Some("no `Red commit:` line"),
+        ),
+        (
+            "unreadable history",
+            true,
+            names(&red),
+            &ResponseTemplate::new(404),
+            unreadable,
+        ),
+        (
+            "history that ends before the head",
+            true,
+            names(&red),
+            &ResponseTemplate::new(200).set_body_json(&history[..2]),
+            unreadable,
+        ),
+        (
+            "history that never ends",
+            true,
+            names(&red),
+            &ResponseTemplate::new(200).set_body_json(vec![&history[0]; 100]),
+            unreadable,
+        ),
+        (
+            "parent missing from the mirror",
+            true,
+            names(&red),
+            &ResponseTemplate::new(200).set_body_json([
+                json!({ "sha": red, "parents": [{ "sha": "9".repeat(40) }] }),
+                history[3].clone(),
+            ]),
+            unreadable,
+        ),
+    ] {
+        *evidence.lock().unwrap() = PlanEvidence {
+            body,
+            commits: commits.clone(),
+        };
+        let mut params = h.merge_plan_params();
+        if required {
+            params["red_commit_required"] = json!(true);
+        }
+        let plan = h.call("reviewer.merge_plan", params).await;
+        assert_plan(&plan, expected, name);
+    }
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn merge_plan_verifies_screens_when_the_caller_requires_them() {
+    let (h, evidence) = harness_with_plan_evidence(create_pr_repo("acme", "loop")).await;
+    let screen = |label: &str| {
+        json!(format!(
+            "## Screens\n{label}\n![Home](https://github.com/Acme/Loop/blob/{}/fix/home.png?raw=true)",
+            "a".repeat(40)
+        ))
+    };
+    let before = screen("**Before** · main · 1440 px");
+    let regression = json!({ "regression-only": ["qa/home.json"] });
+    for (name, screens, body, expected) in [
+        ("omitted", Value::Null, Value::Null, None),
+        ("not required", json!("not-required"), Value::Null, None),
+        ("labelled image", json!("required"), before.clone(), None),
+        (
+            "missing section",
+            json!("required"),
+            Value::Null,
+            Some("https://github.com/acme/loop/blob/<40-hex commit sha>"),
+        ),
+        (
+            "optional regression image",
+            regression.clone(),
+            Value::Null,
+            None,
+        ),
+        (
+            "regression image",
+            regression.clone(),
+            screen("**Regression check** · qa/home.json · 1440 px"),
+            None,
+        ),
+        (
+            "regression image labelled Before",
+            regression,
+            before,
+            Some("starting **Regression check**"),
+        ),
+    ] {
+        evidence.lock().unwrap().body = body;
+        let mut params = h.merge_plan_params();
+        if !screens.is_null() {
+            params["screens"] = screens;
+        }
+        let plan = h.call("reviewer.merge_plan", params).await;
+        assert_plan(&plan, expected, name);
+    }
+    for paths in [json!([]), json!(["qa/a b.json"]), json!([""])] {
+        let mut params = h.merge_plan_params();
+        params["screens"] = json!({ "regression-only": paths });
+        let request = RpcRequest::new("reviewer.merge_plan", params);
+        let refused = h.svc.handle_request(Some(PeerRole::Founder), request).await;
+        assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS);
+    }
     h.svc.store().shutdown().await.unwrap();
 }
 

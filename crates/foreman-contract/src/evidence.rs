@@ -48,11 +48,7 @@ pub fn failure_reasons(body: Option<&str>, head: &str, repeat: EvidenceRepeat) -
     let Some(body) = body else {
         return Vec::new();
     };
-    let mut fences = FenceScanner::new(FenceIndent::CommonMark);
-    let lines: Vec<_> = normalize_lines(body)
-        .into_iter()
-        .filter(|line| !fences.is_fenced(line))
-        .collect();
+    let lines = visible_lines(body);
     let section = checks_section(&lines);
     let mut results = BTreeMap::<_, CommandResults<'_>>::new();
     for (index, line) in section.iter().enumerate() {
@@ -81,24 +77,267 @@ pub fn failure_reasons(body: Option<&str>, head: &str, repeat: EvidenceRepeat) -
         .collect()
 }
 
-fn checks_section(lines: &[String]) -> &[String] {
-    let Some(start) = lines
+/// A pull request commit, as the red-commit gate reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCommit {
+    pub sha: String,
+    pub parent_count: usize,
+    /// The paths changed from the only parent, or `None` when they were not read.
+    pub paths: Option<Vec<String>>,
+}
+
+/// Returns the lowercase, possibly abbreviated SHA of the first `Red commit:` marker (§7).
+///
+/// `Ok(None)` means that nothing needs verification. `Err` is a refusal reason.
+pub fn red_commit(body: Option<&str>, required: bool) -> Result<Option<String>, String> {
+    let lines = visible_lines(body.unwrap_or_default());
+    let marker = static_regex!(r"(?i)^Red commit:(.*)$");
+    let Some(value) = checks_section(&lines)
         .iter()
-        .position(|line| line.trim_end() == "## Checks")
-        .or_else(|| {
-            lines
-                .iter()
-                .position(|line| line.trim_end() == "## Verification")
-        })
+        .find_map(|line| Some(marker.captures(line)?.get(1)?.as_str().trim()))
     else {
-        return &[];
+        return if required {
+            Err("red commit required: no `Red commit:` line in the PR's `## Checks` section (legacy `## Verification` when Checks is absent)".to_owned())
+        } else {
+            Ok(None)
+        };
     };
+    if !static_regex!(r"(?i)^[0-9a-f]{7,40}$").is_match(value) {
+        return Err(
+            "red commit required: the first `Red commit:` line must hold only a 7 to 40 digit hex commit SHA"
+                .to_owned(),
+        );
+    }
+    Ok(Some(value.to_ascii_lowercase()))
+}
+
+/// Returns why `red`, from [`red_commit`], is not a test-only commit that precedes every
+/// non-test commit. `history` runs from base to head; `None` means it could not be read in full.
+pub fn red_commit_reasons(red: &str, history: Option<&[PrCommit]>) -> Vec<String> {
+    let refuse = |why: &str| vec![format!("red commit required: {why}")];
+    let Some(history) = history else {
+        return refuse("could not read the complete PR commit history");
+    };
+    let mut matches = history
+        .iter()
+        .enumerate()
+        .filter(|(_, commit)| commit.sha.starts_with(red));
+    let (Some((index, commit)), None) = (matches.next(), matches.next()) else {
+        return refuse("red commit is absent from PR history or cannot be resolved unambiguously");
+    };
+    if commit.parent_count > 1 {
+        return refuse("red commit is a merge commit");
+    }
+    let mut reasons = Vec::new();
+    match commit.paths.as_deref() {
+        None => return refuse("could not read the paths of the red commit"),
+        Some([]) => reasons.extend(refuse("red commit changes no files")),
+        Some(paths) if !only_test_paths(paths) => {
+            reasons.extend(refuse("red commit touches a non-test path"));
+        }
+        Some(_) => {}
+    }
+    for earlier in history[..index].iter().filter(|c| c.parent_count <= 1) {
+        match earlier.paths.as_deref() {
+            None => {
+                reasons.extend(refuse(
+                    "could not read the paths of a commit before the red commit",
+                ));
+                break;
+            }
+            Some(paths) if !only_test_paths(paths) => {
+                reasons.extend(refuse(
+                    "a commit before the red commit touches a non-test path",
+                ));
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    reasons
+}
+
+fn only_test_paths(paths: &[String]) -> bool {
+    paths.iter().all(|path| {
+        let mut directories = path.split('/');
+        let file = directories.next_back().unwrap_or_default();
+        directories.any(|directory| {
+            matches!(
+                directory,
+                "test" | "tests" | "__tests__" | "fixtures" | "__fixtures__" | "__mocks__"
+            )
+        }) || static_regex!(r"(?s)^(?:.*\.(?:test|spec)\..*|.*_tests?\..*|test_.*|tests\.rs)$")
+            .is_match(file)
+    })
+}
+
+/// What the `## Screens` section of a pull request must hold (§7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScreensRequirement {
+    #[default]
+    NotRequired,
+    Required,
+    /// Every closing issue's scenario is a regression check; the value lists their declared paths.
+    RegressionOnly(Vec<String>),
+}
+
+/// Returns why the `## Screens` section does not satisfy `requirement` for `repo` (§7).
+pub fn screens_reasons(
+    body: Option<&str>,
+    repo: &str,
+    requirement: &ScreensRequirement,
+) -> Vec<String> {
+    let scenarios = match requirement {
+        ScreensRequirement::NotRequired => return Vec::new(),
+        ScreensRequirement::Required => None,
+        ScreensRequirement::RegressionOnly(scenarios) => Some(scenarios),
+    };
+    let lines = visible_lines(body.unwrap_or_default());
+    let mut label = "";
+    let mut counted = false;
+    let mut reasons = Vec::new();
+    for line in section(&lines, "## Screens").unwrap_or_default() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let above = std::mem::replace(&mut label, label_text(line));
+        if let Some(image) = standalone_image(line).and_then(|url| counted_image(url, repo)) {
+            counted = true;
+            let (labelled, hint) = match scenarios {
+                None => (!above.is_empty(), ""),
+                Some(scenarios) => (
+                    names_regression_check(above, scenarios)
+                        && !above.contains("**Before**")
+                        && !above.contains("**After**"),
+                    " starting **Regression check**, followed by the scenario path and viewport, and no Before or After label",
+                ),
+            };
+            if !labelled {
+                reasons.push(format!(
+                    "UI PR `## Screens` image {image} needs a visible label line directly above it{hint}"
+                ));
+            }
+        } else if line.contains("![")
+            && let Some(image) = line
+                .split(|c: char| c.is_whitespace() || "()<>".contains(c))
+                .find_map(|word| counted_image(word, repo))
+        {
+            reasons.push(format!(
+                "UI PR `## Screens` image {image} must be the only text on its line, without indentation"
+            ));
+        }
+    }
+    if scenarios.is_none() && !counted {
+        return vec![format!(
+            "UI PR requires `## Screens` with at least one Markdown image, alone on its line, using https://github.com/{repo}/blob/<40-hex commit sha>/<branch>/<file>?raw=true"
+        )];
+    }
+    reasons
+}
+
+fn standalone_image(line: &str) -> Option<&str> {
+    let image = static_regex!(
+        r#"^!\[(?:[^\[\]`\\<]|`[^`]+`|\\.)*\]\([ \t]*([^\s()<>\\]+)(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*\)\s*$"#
+    );
+    Some(image.captures(line)?.get(1)?.as_str())
+}
+
+/// The text with which `line` labels an image below it, or an empty string.
+fn label_text(line: &str) -> &str {
+    let heading = static_regex!(r"^ {0,3}#{1,6}(?:\s|$)").is_match(line);
+    let text =
+        static_regex!(r"<[^<>]*>|&nbsp;|[\u{200B}-\u{200F}\u{2060}\u{FEFF}]").replace_all(line, "");
+    let structural = static_regex!(r"^(?:[-*_=|:+\s]*|[>\s]*)$").is_match(&text);
+    let splits_code_span = line.matches('`').count() % 2 == 1;
+    if heading || structural || splits_code_span || line.contains("![") {
+        ""
+    } else {
+        line.trim()
+    }
+}
+
+fn counted_image<'a>(destination: &'a str, repo: &str) -> Option<&'a str> {
+    let parts = static_regex!(
+        r"^https://github\.com/([^/]+/[^/]+)/blob/[0-9a-f]{40}/((?:(?:[A-Za-z0-9._~!$&'*+,;=:@-]|%[0-9A-Fa-f]{2})+/)+(?:[A-Za-z0-9._~!$&'*+,;=:@-]|%[0-9A-Fa-f]{2})+)\?raw=true$"
+    )
+    .captures(destination)?;
+    let path = parts.get(2)?.as_str();
+    let traverses = path.split('/').any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().replace("%2e", ".").as_str(),
+            "." | ".."
+        )
+    });
+    (parts[1].eq_ignore_ascii_case(repo) && !traverses).then_some(path)
+}
+
+fn names_regression_check(label: &str, scenarios: &[String]) -> bool {
+    let separated = |text: &str| {
+        text.starts_with([' ', '\t']).then(|| {
+            let text = text.trim_start();
+            text.strip_prefix(['·', '|', ':', '—', '-'])
+                .unwrap_or(text)
+                .trim()
+                .to_owned()
+        })
+    };
+    let Some(detail) = label
+        .strip_prefix("**Regression check**")
+        .and_then(separated)
+    else {
+        return false;
+    };
+    scenarios.iter().any(|path| {
+        [path.clone(), format!("`{path}`")].iter().any(|token| {
+            detail
+                .strip_prefix(token.as_str())
+                .and_then(separated)
+                .is_some_and(|viewport| !viewport.is_empty())
+        })
+    })
+}
+
+const FENCED: &str = "```";
+
+/// The body's lines, unchanged unless hidden: a line of a closed HTML comment that starts a line
+/// is empty, and a line of a fenced block is [`FENCED`].
+fn visible_lines(body: &str) -> Vec<String> {
+    let comment = static_regex!(r"^ {0,3}<!--");
+    let mut fences = FenceScanner::new(FenceIndent::CommonMark);
+    let mut lines = normalize_lines(body);
+    let last_close = lines.iter().rposition(|line| line.contains("-->"));
+    let mut index = 0;
+    while index < lines.len() {
+        if !fences.in_fence() && comment.is_match(&lines[index]) {
+            if last_close.is_some_and(|last| index <= last)
+                && let Some(length) = lines[index..].iter().position(|line| line.contains("-->"))
+            {
+                lines[index..=index + length].fill(String::new());
+                index += length;
+            }
+        } else if fences.is_fenced(&lines[index]) {
+            FENCED.clone_into(&mut lines[index]);
+        }
+        index += 1;
+    }
+    lines
+}
+
+fn checks_section(lines: &[String]) -> &[String] {
+    section(lines, "## Checks")
+        .or_else(|| section(lines, "## Verification"))
+        .unwrap_or_default()
+}
+
+fn section<'a>(lines: &'a [String], heading: &str) -> Option<&'a [String]> {
+    let start = lines.iter().position(|line| line.trim_end() == heading)?;
     let tail = &lines[start + 1..];
     let end = tail
         .iter()
         .position(|line| line.starts_with("## ") || line.starts_with("# "))
         .unwrap_or(tail.len());
-    &tail[..end]
+    Some(&tail[..end])
 }
 
 fn parse_result(line: &str) -> Option<(Outcome, &str, &str)> {
@@ -195,6 +434,28 @@ mod tests {
             ),
             (format!("## Checks\n- {fail}\n> {fail}\n`{fail}`"), false),
             ("## Checks\nTests passed".to_owned(), false),
+            (format!("## Checks\n<!--\n{fail}\n-->"), false),
+            (format!("## Checks\n{fail}\n<!--\n{pass}\n-->"), true),
+            (format!("## Checks\nQuotes `<!--`\n{fail}\n-->"), true),
+            (format!("## Checks\n<!-- open\n{fail}"), true),
+            (
+                format!("## Checks\n{fail}\n<!-- template\n{pass}\n<!-- end -->"),
+                true,
+            ),
+            (
+                format!("## Checks\n{fail}\n<!-- a -->\n<!-- b\n<!--\n{pass}\n-->\n<!-- open"),
+                true,
+            ),
+            (
+                format!("## Checks\n<!-- template\n{fail}\n<!-- end -->\n{pass}"),
+                false,
+            ),
+            (format!("## Checks\n<!-- a\n-->\n<!-- open\n{fail}"), true),
+            (format!("## What\n- ~~~\n\n## Checks\n{fail}"), true),
+            (
+                format!("## What\n<pre>\n<!--\n</pre>\n## Checks\n{fail}"),
+                true,
+            ),
         ] {
             let expected: &[_] = if fails { &[RED] } else { &[] };
             assert_eq!(
@@ -326,6 +587,19 @@ mod tests {
             assert_under_policies(&text, &[], &[]);
         }
 
+        let commented = format!(
+            "Evidence result: fail {HEAD} grep '<!--x-->' a\nEvidence result: pass {HEAD} grep '' a"
+        );
+        let expected = ["evidence result failed: grep '<!--x-->' a"];
+        assert_under_policies(&commented, &expected, &expected);
+        assert_under_policies(
+            &format!(
+                "{commented}\nEvidence result: pass {HEAD} all <!--y-->\nEvidence covers: {HEAD} all <!--y--> => grep '<!--x-->' a"
+            ),
+            &[],
+            &[],
+        );
+
         let ambiguous = format!(
             "Evidence result: fail {HEAD} test => red\nEvidence result: fail {HEAD} red\nEvidence result: pass {HEAD} after\nEvidence result: pass {HEAD} after => test\nEvidence covers: {HEAD} after => test => red"
         );
@@ -339,6 +613,343 @@ mod tests {
             &expected,
             &expected,
         );
+    }
+
+    #[test]
+    fn red_commit_reads_the_first_visible_marker() {
+        let missing = "no `Red commit:` line";
+        let malformed = "must hold only a 7 to 40 digit hex commit SHA";
+        for (body, optional, required) in [
+            ("", Ok(None), Err(missing)),
+            ("Red commit: abcdef0", Ok(None), Err(missing)),
+            ("## Checks\n- Red commit: abcdef0", Ok(None), Err(missing)),
+            (
+                "## Checks\n```md\nRed commit: abcdef0\n```",
+                Ok(None),
+                Err(missing),
+            ),
+            (
+                "## Checks\n## Verification\nRed commit: abcdef0",
+                Ok(None),
+                Err(missing),
+            ),
+            (
+                "## Verification\nRed commit: abcdef0",
+                Ok(Some("abcdef0")),
+                Ok(Some("abcdef0")),
+            ),
+            (
+                "## Checks\r\nRed commit: ABCDEF0  \r\nRed commit: 1234567",
+                Ok(Some("abcdef0")),
+                Ok(Some("abcdef0")),
+            ),
+            (
+                "## Checks\n<!--\nRed commit: <sha>\n-->\nRed commit: abcdef0",
+                Ok(Some("abcdef0")),
+                Ok(Some("abcdef0")),
+            ),
+            (
+                "## Checks\n<!-- template\nRed commit: 1234567\n<!-- end -->\nRed commit: abcdef0",
+                Ok(Some("abcdef0")),
+                Ok(Some("abcdef0")),
+            ),
+            (
+                "## Checks\n<!--\nRed commit: abcdef0\n-->",
+                Ok(None),
+                Err(missing),
+            ),
+            (
+                "## Checks\nQuotes `<!--` here\nRed commit: abcdef0\n<!-- meta -->",
+                Ok(Some("abcdef0")),
+                Ok(Some("abcdef0")),
+            ),
+            (
+                "## Checks\nRed commit: abcdef",
+                Err(malformed),
+                Err(malformed),
+            ),
+            (
+                "## Checks\nRed commit: pending\nRed commit: abcdef0",
+                Err(malformed),
+                Err(malformed),
+            ),
+        ] {
+            for (needed, expected) in [(false, optional), (true, required)] {
+                match (red_commit(Some(body), needed), expected) {
+                    (Ok(found), Ok(sha)) => assert_eq!(found.as_deref(), sha, "{body}"),
+                    (Err(reason), Err(part)) => assert!(reason.contains(part), "{body}: {reason}"),
+                    (found, _) => panic!("{body}: {found:?}"),
+                }
+            }
+        }
+        assert!(red_commit(None, true).is_err());
+    }
+
+    #[test]
+    fn red_commit_is_test_only_and_precedes_every_non_test_commit() {
+        const TEST: &[&str] = &["tests/a.rs"];
+        const CODE: &[&str] = &["src/lib.rs"];
+        let commit = |digit: &str, parent_count, paths: Option<&[&str]>| PrCommit {
+            sha: digit.repeat(40),
+            parent_count,
+            paths: paths.map(|paths| paths.iter().map(|&path| path.to_owned()).collect()),
+        };
+        let red = |paths: &[&str]| commit("a", 1, Some(paths));
+        let fix = commit("b", 1, Some(CODE));
+        let earlier = "a commit before the red commit touches a non-test path";
+        let absent = "absent from PR history or cannot be resolved unambiguously";
+        let non_test = "red commit touches a non-test path";
+        for (name, history, expected) in [
+            ("red then fix", vec![red(TEST), fix.clone()], None),
+            (
+                "earlier test commit",
+                vec![commit("c", 1, Some(TEST)), red(TEST), fix.clone()],
+                None,
+            ),
+            (
+                "merge before red",
+                vec![commit("c", 2, Some(CODE)), red(TEST), fix.clone()],
+                None,
+            ),
+            (
+                "merge between red and fix",
+                vec![red(TEST), commit("c", 2, None), fix.clone()],
+                None,
+            ),
+            (
+                "unread later commit",
+                vec![red(TEST), commit("b", 1, None)],
+                None,
+            ),
+            (
+                "fix before red",
+                vec![fix.clone(), red(TEST)],
+                Some(earlier),
+            ),
+            (
+                "fix inside red",
+                vec![red(&["tests/a.rs", "src/lib.rs"])],
+                Some(non_test),
+            ),
+            ("empty red", vec![red(&[])], Some("changes no files")),
+            (
+                "merge as red",
+                vec![commit("a", 2, Some(TEST))],
+                Some("is a merge commit"),
+            ),
+            ("unknown red", vec![fix.clone()], Some(absent)),
+            ("ambiguous red", vec![red(TEST), red(TEST)], Some(absent)),
+            (
+                "unread red",
+                vec![commit("a", 1, None)],
+                Some("could not read the paths of the red commit"),
+            ),
+            (
+                "unread earlier commit",
+                vec![commit("c", 1, None), red(TEST)],
+                Some("could not read the paths of a commit before"),
+            ),
+        ] {
+            let reasons = red_commit_reasons("aaaaaaa", Some(&history));
+            assert_eq!(reasons.len(), usize::from(expected.is_some()), "{name}");
+            if let Some(expected) = expected {
+                assert!(reasons[0].contains(expected), "{name}: {reasons:?}");
+            }
+        }
+        assert_eq!(red_commit_reasons("aaaaaaa", None).len(), 1);
+
+        for (path, test_only) in [
+            ("crates/app/tests/data/a.bin", true),
+            ("web/__tests__/view.tsx", true),
+            ("src/view.spec.ts", true),
+            ("pkg/store_test.go", true),
+            ("src/service/panel_tests.rs", true),
+            ("src/scheduler/tests.rs", true),
+            ("tools/test_store.py", true),
+            ("tests", false),
+            ("src/contest.rs", false),
+            ("latest/view.ts", false),
+        ] {
+            let history = [red(&[path])];
+            let reasons = red_commit_reasons("aaaaaaa", Some(&history));
+            assert_eq!(reasons.is_empty(), test_only, "{path}");
+        }
+    }
+
+    #[test]
+    fn screens_count_only_pinned_labelled_images_of_the_repository() {
+        let sha = "a".repeat(40);
+        let url =
+            format!("https://github.com/acme/app/blob/{sha}/fix/x/before%20view.png?raw=true");
+        let image = format!("![Before]({url})");
+        let screens = |text: &str| format!("## Screens\n**Before** · main · 1440 px\n\n{text}");
+        let swapped = |from: &str, to: &str| screens(&image.replace(from, to));
+        let titled = |title: &str| image.replace("true)", &format!("true {title})"));
+        let labelled = |label: &str| format!("## Screens\n{label}\n\n{image}");
+        let form = "https://github.com/acme/app/blob/<40-hex commit sha>/<branch>/<file>?raw=true";
+        let alone = "must be the only text on its line";
+        let label = "image fix/x/before%20view.png needs a visible label line directly above it";
+        for (body, expected) in [
+            (screens(&image), None),
+            (swapped("acme/app", "ACME/App"), None),
+            (swapped("true)", "true \"Before view\")"), None),
+            (
+                screens(&format!("![Other](topic/a.png) {image}")),
+                Some(form),
+            ),
+            (String::new(), Some(form)),
+            ("## Screens\nPending".to_owned(), Some(form)),
+            (format!("## What\n{image}\n## Screens\n"), Some(form)),
+            (format!("## Screens\n## Notes\n{image}"), Some(form)),
+            (screens(&format!("```md\n{image}\n```")), Some(form)),
+            (format!("~~~\n{}\n~~~", screens(&image)), Some(form)),
+            (format!("<!--\n{}\n-->", screens(&image)), Some(form)),
+            (screens(&format!("<!-- {image}")), Some(form)),
+            (swapped("acme/app", "acme/other"), Some(form)),
+            (swapped(&sha, &"A".repeat(40)), Some(form)),
+            (swapped(&sha, "aaaaaaa"), Some(form)),
+            (swapped(&sha, "pr-pictures"), Some(form)),
+            (swapped("fix/x/", ""), Some(form)),
+            (swapped("fix/x/", "fix/%2E%2e/"), Some(form)),
+            (swapped("fix/x/", "fix//"), Some(form)),
+            (swapped("%20", " "), Some(form)),
+            (swapped("%20", "%2"), Some(form)),
+            (swapped("%20", "é"), Some(form)),
+            (swapped("?raw=true", ""), Some(form)),
+            (swapped("https:", "http:"), Some(form)),
+            (format!("## Screens\n{image}"), Some(label)),
+            (labelled("<!-- Before -->"), Some(label)),
+            (labelled("![Before](topic/a.png)"), Some(label)),
+            (format!("## Screens\n**Before** {image}"), Some(form)),
+            (screens(&format!("{image}\n{image}")), Some(label)),
+            (screens(&format!("{image} {image}")), Some(form)),
+            (
+                screens(&format!("{image}\n\n**After**\n{image} {image}")),
+                Some(alone),
+            ),
+            (
+                screens(&format!("![![x]({url})](https://example.com/a.png)")),
+                Some(form),
+            ),
+            (labelled("Before, main at 1440 px"), None),
+            (labelled("Shows `home` at 1440 px"), None),
+            (labelled("### Before"), Some(label)),
+            (labelled("📱 → 🖥️"), None),
+            (labelled("<b>→</b>"), None),
+            (labelled("---"), Some(label)),
+            (labelled("**Before**\n\n* * *"), Some(label)),
+            (labelled("___"), Some(label)),
+            (labelled("Before\n==="), Some(label)),
+            (labelled("| --- | :-: |"), Some(label)),
+            (labelled(">"), Some(label)),
+            (labelled("<br>"), Some(label)),
+            (labelled("<div>"), Some(label)),
+            (labelled("&nbsp;"), Some(label)),
+            (labelled("\u{200B}"), Some(label)),
+            (
+                format!("<!--\n{}\n<!-- end -->", screens(&image)),
+                Some(form),
+            ),
+            (
+                screens(&format!("{image}\n\n**After** · fix · 1440 px\n{image}")),
+                None,
+            ),
+            (screens(&titled("\"Home (1440 px)\"")), None),
+            (screens(&titled("'Home (1440 px)'")), None),
+            (screens(&titled("(Home)")), None),
+            (
+                screens(&format!("{}\n{image}", titled("\"Home (1440 px)\""))),
+                Some(label),
+            ),
+            (screens(&format!("{image} trailing")), Some(form)),
+            (
+                screens(&format!("![Other](topic/a(b.png) text\n{image}")),
+                Some(label),
+            ),
+            (screens(&titled("garbage")), Some(form)),
+            (screens(&titled("\"Home\" garbage")), Some(form)),
+            (screens(&titled("\"Home")), Some(form)),
+            (screens(&format!("`{image}`")), Some(form)),
+            (screens(&format!("``a ` {image}``")), Some(form)),
+            (screens(&format!("`open\n{image}\nclose`")), Some(label)),
+            (screens(&format!("` {image}")), Some(form)),
+            (screens(&format!("\\{image}")), Some(form)),
+            (screens(&format!("\\\\{image}")), Some(form)),
+            (screens(&format!("    {image}")), Some(form)),
+            (screens(&format!("> ~~~\n> {image}\n> ~~~")), Some(form)),
+            (screens(&format!("- ~~~\n  {image}\n  ~~~")), Some(form)),
+            (screens(&format!("- ~~~\n~~~md\n{image}")), Some(form)),
+            (screens(&format!("<div>\n{image}\n</div>")), Some(label)),
+            (screens(&format!("<pre>\n\n{image}\n</pre>")), Some(label)),
+            (
+                screens(&format!("<details>\n\n**After**\n{image}\n</details>")),
+                None,
+            ),
+            (labelled("**Before**\n```\ncode\n```"), Some(label)),
+            (labelled("**Before**\n~~~\ncode\n~~~"), Some(label)),
+            (labelled("**Before**\n\n---"), Some(label)),
+            (labelled("**Before**\n<!--\nnote\n-->"), None),
+            (
+                format!(
+                    "## What\nFix `<!--` marker handling.\n\n{}\n\n## Checks\n<!-- meta -->\n",
+                    screens(&image)
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "## What\nHandle <!-- in prose.\n\n```\n<!--\n```\n## Checks\n<!-- meta -->\n{}",
+                    screens(&image)
+                ),
+                None,
+            ),
+            (format!("<!-- open\n\n{}", screens(&image)), None),
+        ] {
+            let reasons = screens_reasons(Some(&body), "acme/app", &ScreensRequirement::Required);
+            assert_eq!(reasons.len(), usize::from(expected.is_some()), "{body}");
+            if let Some(expected) = expected {
+                assert!(reasons[0].contains(expected), "{body}: {reasons:?}");
+            }
+            assert!(
+                screens_reasons(Some(&body), "acme/app", &ScreensRequirement::NotRequired)
+                    .is_empty()
+            );
+        }
+
+        let regression = ScreensRequirement::RegressionOnly(vec!["qa/home.json".to_owned()]);
+        let valid = "**Regression check** · qa/home.json · 1440 px";
+        for (body, accepted) in [
+            (String::new(), true),
+            ("## Screens\n![Other](topic/a.png)".to_owned(), true),
+            (labelled(valid), true),
+            (
+                labelled("**Regression check** · `qa/home.json` · 1440 px"),
+                true,
+            ),
+            (labelled("**Before** · main · 1440 px"), false),
+            (labelled("**After** · main · 1440 px"), false),
+            (labelled(&format!("{valid} **Before**")), false),
+            (format!("## Screens\n{valid}\n**After** {image}"), false),
+            (labelled("**Regression check** · 1440 px"), false),
+            (labelled("**Regression check** · qa/home.json"), false),
+            (labelled("**Regression check** · qa/home.json ·"), false),
+            (
+                labelled("**Regression check** · qa/other.json · 1440 px"),
+                false,
+            ),
+            (
+                labelled("**Regression check** · qa/home.json5 · 1440 px"),
+                false,
+            ),
+            (format!("{}\n\n{image}", labelled(valid)), false),
+            (format!("{} {image}", labelled(valid)), false),
+            (format!("{}\n\n{valid}\n{image}", labelled(valid)), true),
+            (labelled(&format!("{valid}\n~~~\ncode\n~~~")), false),
+            (labelled(&format!("{valid}\n```\ncode\n```")), false),
+        ] {
+            let reasons = screens_reasons(Some(&body), "acme/app", &regression);
+            assert_eq!(reasons.is_empty(), accepted, "{body}: {reasons:?}");
+        }
     }
 
     fn assert_under_policies(text: &str, every: &[&str], once: &[&str]) {

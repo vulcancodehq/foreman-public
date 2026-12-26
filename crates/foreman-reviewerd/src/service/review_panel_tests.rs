@@ -4,8 +4,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::ReviewTrack;
-use super::ReviewerService;
+use super::{JobFailure, ReviewTrack, ReviewerService, SplitResponses};
 use crate::backend::{
     BackendError, BoxFuture, Question, ReviewBackend, ReviewBackendOutput, ReviewBackendRequest,
     ReviewerAnswer,
@@ -13,7 +12,9 @@ use crate::backend::{
 use crate::broker::UnixReviewerBrokerClient;
 use crate::config::{PairConfigLayer, ReviewerConfig};
 use crate::prompt::Blocks;
-use crate::store::ReviewVerdict;
+use crate::rpc::ERR_BACKEND_ERROR;
+use crate::split::Concern;
+use crate::store::{JobState, ReviewVerdict};
 
 struct GatedBackend(mpsc::UnboundedSender<oneshot::Sender<()>>);
 
@@ -137,4 +138,56 @@ async fn busy_backend_slots_wait_and_wake_for_cancellation_or_capacity() {
 
     drop((active, next));
     svc.shutdown().await;
+}
+
+#[test]
+fn any_failed_concern_fails_the_split() {
+    let [correctness, security, compatibility] = Concern::ALL;
+    for failed in [
+        &[][..],
+        &[correctness],
+        &[security],
+        &[compatibility],
+        &[correctness, security],
+        &[correctness, security, compatibility],
+    ] {
+        let results = Concern::ALL
+            .map(|concern| {
+                let result = if failed.contains(&concern) {
+                    Err(JobFailure::failed(
+                        ERR_BACKEND_ERROR,
+                        format!("{concern} diagnostic"),
+                    ))
+                } else {
+                    Ok(ReviewBackendOutput {
+                        answer: ReviewerAnswer::Review {
+                            verdict: ReviewVerdict::Approve,
+                            summary: "ok".to_owned(),
+                            findings: Vec::new(),
+                            resolutions: Vec::new(),
+                        },
+                        session_id: None,
+                    })
+                };
+                (concern, result)
+            })
+            .into();
+        match SplitResponses::aggregate("job", results) {
+            Ok(responses) => {
+                assert!(failed.is_empty(), "{failed:?}");
+                assert_eq!(responses.summaries.len(), 3);
+            }
+            Err(failure) => {
+                assert_eq!(failure.state, JobState::Failed);
+                for concern in Concern::ALL {
+                    assert_eq!(
+                        failure.message.contains(&concern.to_string()),
+                        failed.contains(&concern),
+                        "{failed:?}: {}",
+                        failure.message
+                    );
+                }
+            }
+        }
+    }
 }

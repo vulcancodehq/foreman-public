@@ -123,6 +123,7 @@ impl ReviewerService {
             RevocationPolicy::AskBroker,
         );
         let transcripts = Arc::new(TranscriptDir::new(config.state_dir.join("transcripts")));
+        let store = store.with_pr_job_allowance(config.pr_job_allowance);
         Self {
             config,
             limits,
@@ -367,6 +368,7 @@ impl ReviewerService {
                 },
                 "leftover_role_keys": self.config.leftover_role_keys,
                 "active_jobs": active,
+                "pr_job_allowance": self.config.pr_job_allowance,
                 "max_concurrent_per_repo": self.config.max_concurrent_per_repo,
                 "max_concurrent_total": self.config.max_concurrent_total,
                 "max_concurrent_sessions": self.config.max_concurrent_sessions,

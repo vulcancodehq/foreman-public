@@ -423,6 +423,12 @@ pub(super) fn map_admit_error<T>(outcome: AdmitOutcome<T>) -> RpcError {
             ERR_INVALID_PARAMS,
             format!("finding reached max_exchanges ({max_exchanges})"),
         ),
+        AdmitOutcome::PrAllowanceSpent { allowance } => RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!(
+                "the pull request spent its allowance of {allowance} reviews and discussions (pr_job_allowance)"
+            ),
+        ),
         AdmitOutcome::ApprovalRequired => RpcError::new(
             ERR_INVALID_PARAMS,
             "this scope follows an approval, and the loop's latest review is not one; use scope `full`",

@@ -288,6 +288,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         roles_owner_uid: my_uid,
         max_rounds: 3,
         max_exchanges: 3,
+        pr_job_allowance: None,
         max_concurrent_per_repo: active_limit as usize + 1,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,

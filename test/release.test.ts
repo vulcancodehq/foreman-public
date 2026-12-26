@@ -1708,7 +1708,7 @@ test("syncCargoWorkspaceVersion updates workspace members in Cargo.toml and Carg
     cpSync(join(repoRoot, "Cargo.lock"), join(work, "Cargo.lock"));
     const beforeToml = readFileSync(join(work, "Cargo.toml"), "utf8");
     const members = extractWorkspaceMembers(beforeToml);
-    assert.equal(members.length, 23);
+    assert.equal(members.length, 24);
     assert.ok(members.includes("crates/foreman-host-config"));
     assert.ok(members.includes("crates/foreman-harness"));
     assert.ok(members.includes("crates/foreman-roles-helper"));

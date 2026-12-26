@@ -72,6 +72,9 @@ pub struct PairConfigLayer {
     pub max_rounds: Option<u32>,
     #[serde(default)]
     pub max_exchanges: Option<u32>,
+    /// Caps the reviews and discussions of one pull request, over every loop and reviewer.
+    #[serde(default)]
+    pub pr_job_allowance: Option<u32>,
     #[serde(default)]
     pub max_concurrent_per_repo: Option<usize>,
     #[serde(default)]
@@ -174,6 +177,7 @@ pub struct ReviewerConfig {
     pub roles_owner_uid: u32,
     pub max_rounds: u32,
     pub max_exchanges: u32,
+    pub pr_job_allowance: Option<u32>,
     pub max_concurrent_per_repo: usize,
     pub max_concurrent_total: usize,
     pub max_concurrent_sessions: usize,
@@ -306,6 +310,7 @@ impl ReviewerConfig {
             roles_owner_uid: current_euid(),
             max_rounds: usr.max_rounds.or(sys.max_rounds).unwrap_or(5),
             max_exchanges: usr.max_exchanges.or(sys.max_exchanges).unwrap_or(3),
+            pr_job_allowance: sys.pr_job_allowance,
             max_concurrent_per_repo: usr
                 .max_concurrent_per_repo
                 .or(sys.max_concurrent_per_repo)
@@ -387,6 +392,7 @@ impl ReviewerConfig {
         }
         if self.max_rounds == 0
             || self.max_exchanges == 0
+            || self.pr_job_allowance == Some(0)
             || self.max_concurrent_per_repo == 0
             || self.max_concurrent_total == 0
             || self.max_concurrent_sessions == 0

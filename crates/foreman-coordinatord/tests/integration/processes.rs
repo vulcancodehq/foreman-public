@@ -1,0 +1,305 @@
+use std::fs::Permissions;
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use foreman_coordinatord::config::{CoordinatorConfig, JudgeConfig};
+use foreman_coordinatord::control::{self, ControlOp};
+use foreman_coordinatord::judge::{JudgeError, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge};
+use foreman_coordinatord::scope::GoalPolicy;
+use foreman_coordinatord::services::{Events, Services};
+use foreman_coordinatord::state::Reservation;
+use foreman_protocol::{
+    FrameReader, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse, write_json_frame,
+};
+use foreman_runtime::{ProcessIdentity, list_live_pgid_members, process_start_time_ns};
+use foreman_test_support::{HANG_GUARD, TestGitRepo, create_fifo};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::UnixListener;
+use tokio::sync::{Notify, watch};
+
+use crate::support::{NOW, World};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/integration/fixtures")
+        .join(name)
+}
+
+/// One judge with its own exchange directory, whose hanging jobs block on a FIFO there.
+struct Host {
+    exchange: TempDir,
+    repo: TestGitRepo,
+    commit: String,
+    spawned: Arc<Mutex<Option<ProcessIdentity>>>,
+    ready: Arc<Notify>,
+    overdue: Arc<Notify>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let exchange = TempDir::new().unwrap();
+        create_fifo(&exchange.path().join("gate")).unwrap();
+        let repo = TestGitRepo::empty();
+        let commit = repo.commit_file("file.txt", b"first", "one");
+        repo.commit_file("file.txt", b"second", "two");
+        Self {
+            exchange,
+            repo,
+            commit,
+            spawned: Arc::default(),
+            ready: Arc::default(),
+            overdue: Arc::default(),
+        }
+    }
+
+    /// Links a fixture below the exchange directory, and returns the link.
+    fn link(&self, name: &str, to: &str) -> PathBuf {
+        let link = self.exchange.path().join(to);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(fixture(name), &link).unwrap();
+        link
+    }
+
+    fn judge(&self, command: PathBuf) -> Arc<SudoJudge> {
+        let config = JudgeConfig {
+            user: "foreman-judge".into(),
+            home: "/home/foreman-judge".into(),
+            harness: HarnessKind::Claude,
+            model: "opus".into(),
+            effort: None,
+            command: Some(command),
+            exchange_dir: self.exchange.path().to_path_buf(),
+        };
+        let sudo = self.link("sudo.sh", "sudo");
+        let overdue = Arc::clone(&self.overdue);
+        let judge =
+            SudoJudge::with_sudo(sudo, config, HANG_GUARD).with_expiry(Arc::new(move || {
+                let overdue = Arc::clone(&overdue);
+                Box::pin(async move { overdue.notified().await })
+            }));
+        Arc::new(judge)
+    }
+
+    async fn run(&self, judge: &SudoJudge, text: &str) -> Result<Value, JudgeError> {
+        let (spawned, ready) = (Arc::clone(&self.spawned), Arc::clone(&self.ready));
+        let request = JudgeRequest {
+            role: JudgeRole::Drafter,
+            context: json!({ "text": text }),
+            commit: self.commit.clone(),
+            on_spawn: Arc::new(move |process| {
+                *spawned.lock().unwrap() = Some(process);
+                ready.notify_one();
+                Box::pin(async {})
+            }),
+        };
+        judge.run(request, self.repo.root().join("work")).await
+    }
+
+    fn expected_answer(&self) -> String {
+        format!("{}|/home/foreman-judge|none|first", self.commit)
+    }
+
+    fn live_processes(&self) -> usize {
+        let process = self.spawned.lock().unwrap().unwrap();
+        list_live_pgid_members(process.pgid, process.start_time_ns)
+            .unwrap()
+            .len()
+    }
+}
+
+#[tokio::test]
+async fn a_judge_reads_the_pinned_commit_whatever_its_path_holds() {
+    for path in ["bin/claude.sh", "bin=1/claude.sh"] {
+        let host = Host::new();
+        let judge = host.judge(host.link("claude.sh", path));
+        let answer = host.run(&judge, "answer").await.unwrap();
+        assert_eq!(answer["draft_markdown"], host.expected_answer(), "{path}");
+        assert_eq!(host.live_processes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_judge_dies_with_its_whole_group_on_a_stop_and_on_a_timeout() {
+    for (stops, refuses_first_kill) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let host = Host::new();
+        let judge = host.judge(fixture("claude.sh"));
+        let refusal = host.exchange.path().join("refuse-kill");
+        if refuses_first_kill {
+            std::fs::write(&refusal, "").unwrap();
+        }
+        let interrupt = async {
+            host.ready.notified().await;
+            assert!(host.live_processes() > 0);
+            if stops {
+                judge.stop().await.unwrap();
+            } else {
+                host.overdue.notify_one();
+            }
+        };
+        let (ended, ()) = tokio::join!(host.run(&judge, "hang-forever"), interrupt);
+        match ended {
+            Err(JudgeError::Stopped) => assert!(stops),
+            Err(JudgeError::TimedOut) => assert!(!stops),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(host.live_processes(), 0);
+        assert!(!refusal.exists(), "the first signal was refused");
+        let again = host.run(&judge, "answer").await;
+        assert_eq!(matches!(again, Err(JudgeError::Stopped)), stops);
+    }
+}
+
+/// Answers one subscription with `responses` and then closes the connection.
+async fn events_after(responses: fn(&RpcRequest) -> Vec<RpcResponse>) -> Result<Events, String> {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let mut config = world.config();
+    config.foremand_socket = world.dir.path().join("stream.sock");
+    let listener = UnixListener::bind(&config.foremand_socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request: RpcRequest = FrameReader::new()
+            .read_json_frame(&mut stream, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.params["since_seq"], 5);
+        for response in responses(&request) {
+            write_json_frame(&mut stream, &response, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap();
+        }
+    });
+    let services = Services::new(&config, json!({}));
+    let events = services.wait_for_events(5, HANG_GUARD).await;
+    server.await.unwrap();
+    tokio::task::spawn_blocking(move || drop(world))
+        .await
+        .unwrap();
+    events.map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn events_end_a_wait_and_a_broken_stream_is_an_error() {
+    let received = events_after(|request| {
+        vec![
+            RpcResponse::stream_chunk(request.id, json!({"seq": 6})),
+            RpcResponse::stream_chunk(request.id, json!({"seq": 8})),
+            RpcResponse::stream_done(request.id, json!({})),
+        ]
+    });
+    assert_eq!(received.await, Ok(Events::Received { last_seq: 8 }));
+    let idle = events_after(|request| vec![RpcResponse::stream_done(request.id, json!({}))]);
+    assert_eq!(idle.await, Ok(Events::Idle));
+    for broken in [
+        (|request| vec![RpcResponse::stream_chunk(request.id, json!({"seq": 6}))])
+            as fn(&RpcRequest) -> Vec<RpcResponse>,
+        |request| vec![RpcResponse::stream_chunk(request.id, json!({}))],
+        |request| vec![RpcResponse::ok(request.id, json!({}))],
+    ] {
+        assert!(events_after(broken).await.is_err());
+    }
+}
+
+#[test]
+fn the_control_socket_drains_and_stops_the_running_engine() {
+    let world = World::new();
+    let engine = Arc::new(world.started());
+    let socket = world.config().control_socket();
+    let server = world.rt.block_on(async { control::bind(&socket) }).unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    world.rt.block_on(async {
+        let serving = tokio::spawn(control::serve(server, Arc::clone(&engine), shutdown));
+        let call = async |op| control::call(&socket, op).await.unwrap();
+        assert_eq!(call(ControlOp::Drain).await["draining"], true);
+        assert_eq!(call(ControlOp::Undrain).await["draining"], false);
+        assert_eq!(call(ControlOp::EmergencyStop).await["stopped_at"], NOW);
+        let health: Value = call(ControlOp::Status).await;
+        assert_eq!(health["emergency_stopped"], true);
+        assert!(control::call(&socket, ControlOp::Undrain).await.is_err());
+        stop.send_replace(true);
+        serving.await.unwrap().unwrap();
+        let error = control::call(&socket, ControlOp::Status).await.unwrap_err();
+        assert!(control::is_offline(&error));
+    });
+}
+
+#[test]
+fn the_documented_configuration_is_valid_and_unknown_keys_are_not() {
+    let docs = include_str!("../../../../docs/unattended.md");
+    let block = |language: &str| {
+        let (_, rest) = docs.split_once(&format!("```{language}\n")).unwrap();
+        rest.split_once("```").unwrap().0
+    };
+    let config: CoordinatorConfig = serde_yaml_ng::from_str(block("yaml")).unwrap();
+    config.validate().unwrap();
+    GoalPolicy::from_json(block("json").as_bytes()).unwrap();
+    let unknown = format!("{}auto_merge: true\n", block("yaml"));
+    assert!(serde_yaml_ng::from_str::<CoordinatorConfig>(&unknown).is_err());
+    let zero = block("yaml").replace("max_review_rounds: 8", "max_review_rounds: 0");
+    let config: CoordinatorConfig = serde_yaml_ng::from_str(&zero).unwrap();
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn a_command_prints_only_its_result_to_stdout() {
+    let world = World::new();
+    let config = world.dir.path().join("coordinatord.yml");
+    let mut value = world.config_value();
+    value["judge"]["user"] = json!("foreman-no-such-judge");
+    std::fs::write(&config, value.to_string()).unwrap();
+    std::fs::set_permissions(&config, Permissions::from_mode(0o600)).unwrap();
+    let command = |name: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_foreman-coordinatord"));
+        command
+            .arg("--config")
+            .arg(&config)
+            .arg(name)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let status = command("status").output().unwrap();
+    assert_eq!(status.status.code(), Some(2));
+    assert!(status.stdout.is_empty() && !status.stderr.is_empty());
+
+    let mut judge = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let process = ProcessIdentity {
+        pid: judge.id(),
+        pgid: judge.id(),
+        start_time_ns: process_start_time_ns(judge.id()).unwrap(),
+    };
+    let engine = world.engine();
+    world.rt.block_on(async {
+        let state = engine.state();
+        let job = state.reserve_judge(1, (9, 9), NOW).await.unwrap();
+        let Reservation::Granted(job) = job else {
+            panic!("expected a free judge slot");
+        };
+        state.judge_started(job, process).await.unwrap();
+        state.shutdown().await.unwrap();
+    });
+    drop(engine);
+
+    let mut stop = command("emergency-stop").spawn().unwrap();
+    let mut log = BufReader::new(stop.stderr.take().unwrap()).lines();
+    let first_line = log.next();
+    judge.kill().unwrap();
+    judge.wait().unwrap();
+    log.for_each(drop);
+    let output = stop.wait_with_output().unwrap();
+    assert!(first_line.is_some_and(|line| !line.unwrap().is_empty()));
+    assert_eq!(output.status.code(), Some(1), "there is no Telegram token");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["judge_killed"], true);
+}

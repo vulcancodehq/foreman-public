@@ -9,6 +9,7 @@
 - [Releases](releases.md): versions, compatibility, signing and publication.
 - [Eval cases](eval.md): retirement note for the legacy v1 synthetic skill evaluation harness.
 - [Repository setup](setup.md): guided setup, identities and troubleshooting.
+- [Unattended hosts](unattended.md): the optional supervisor, its judge account, budgets and emergency stop.
 - [Skills and coordinator sessions](skills.md): session options, delegation and request routing.
 - [Source ownership and cutover](source-ownership.md): maintained sources and installation mapping.
 - [Design record 0001](design/0001-foreman-contract-and-architecture.md): tracker contract and orchestrator rationale.

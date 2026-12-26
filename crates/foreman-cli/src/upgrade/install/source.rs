@@ -138,6 +138,10 @@ pub(in crate::upgrade) struct SourceDir {
 }
 
 impl SourceDir {
+    pub(super) fn contains(&self, name: &OsStr) -> io::Result<bool> {
+        names(&self.file).map(|found| found.iter().any(|entry| entry == name))
+    }
+
     pub(in crate::upgrade) fn open(path: &Path) -> Result<Self, String> {
         let meta =
             fs::symlink_metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;

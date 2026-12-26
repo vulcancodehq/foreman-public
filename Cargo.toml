@@ -16,6 +16,7 @@ members = [
     "crates/foreman-reviewerd",
     "crates/foreman-qad",
     "crates/foreman-diagd",
+    "crates/foreman-coordinatord",
     "crates/foremand",
     "crates/foreman-cli",
     "crates/foreman-roles-helper",

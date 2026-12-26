@@ -266,7 +266,7 @@ impl UpgradeRun<'_> {
         progress(
             self.rpc.json,
             &format!(
-                "Installing 8 native binaries and share/foreman into {}{suffix}...",
+                "Installing native binaries and share/foreman into {}{suffix}...",
                 self.prefix.display()
             ),
         );
@@ -288,7 +288,7 @@ impl UpgradeRun<'_> {
             "install-binaries",
             "ok",
             format!(
-                "installed 8 binaries and share/foreman into {}{suffix}",
+                "installed native binaries and share/foreman into {}{suffix}",
                 self.prefix.display()
             ),
         ));

@@ -1,0 +1,124 @@
+# Unattended hosts
+
+`foreman-coordinatord` runs one repository without a coordinator session. It refines issues of a fixed goal, launches their lanes and hands approved pull requests to the founder. It never merges a pull request and never arms auto-merge.
+
+A host that does not configure it is unaffected. `foreman upgrade` installs the binary and restarts the optional user unit `foreman-coordinatord.service` on Linux. It leaves a stopped unit stopped.
+
+## Accounts
+
+- The daemon runs as the founder account and starts no model as that account.
+- Every model job runs as `judge.user`, normally `foreman-judge`, through `sudo -n -H -u <judge.user> -- /usr/bin/env`. The founder needs a `NOPASSWD` rule for `/usr/bin/env` as that account, and the daemon ends jobs through the same rule.
+- Add `Defaults:<founder> !use_pty` to the sudoers file, for example on Ubuntu 24.04, which sets `use_pty`. With `use_pty`, `sudo` moves the job into another process group, and the daemon cannot end it.
+- Give the judge account a model login in its own home. Give it no `sudo`, no GitHub or Telegram credentials and no access to the founder's home or the Foreman sockets.
+- The judge reads a checkout in `judge.exchange_dir`, which the daemon pins to the default-branch commit. Create this directory for the founder with mode `0755`, outside `state_dir`.
+
+## Configuration
+
+`foreman-coordinatord --config <file> run` reads a YAML file that only the founder can access (mode `0600` or `0400`). Unknown keys are refused.
+
+```yaml
+repo: acme/app
+goal_path: /home/founder/.config/foreman/goal.json
+state_dir: /home/founder/.local/state/foreman-coordinatord
+foremand_socket: /home/founder/.local/state/foreman/control/foremand.sock
+reviewer_app_id: 123456
+judge:
+  user: foreman-judge
+  home: /home/foreman-judge
+  harness: claude
+  model: opus
+  effort: medium
+  exchange_dir: /srv/foreman-judge
+budgets:
+  max_daily_wakes: 20
+  max_wakes_per_issue: 8
+  max_lane_attempts_per_issue: 2
+  max_review_rounds: 8
+  wake_timeout_secs: 1800
+  max_lane_wall_secs: 14400
+telegram:
+  token_file: /home/founder/.config/foreman/telegram-token
+  chat_id: 1000
+```
+
+Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `heartbeat_secs` (`60`), `judge.command` and `telegram.api_url`. The token file needs mode `0600`.
+
+The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
+
+```json
+{
+  "version": 1,
+  "select": {
+    "all": [
+      { "milestone": "v1.x System health" },
+      { "type": "Bug" },
+      { "label": "perf-regression" }
+    ]
+  },
+  "allowed_issues": [12],
+  "case_ids": ["store_listing_page"],
+  "admission_check_url": "http://127.0.0.1:9000/episodes"
+}
+```
+
+- `case_ids` is required. It admits only issues with the title `Performance regression: <case_id>` for a listed case.
+- `allowed_issues` limits a trial to these issues.
+- `admission_check_url` receives `issue` and `case_id` as query parameters before a refinement, a refresh and a launch. It must answer `{"issue", "case_id", "active": true, "expires_at": <future Unix seconds>}`. Any other answer refuses the issue.
+
+The goal needs `allowed_issues` with at least one issue, `admission_check_url`, or both.
+
+## Start conditions
+
+The daemon exits with an error unless all of these hold:
+
+- No emergency stop awaits a reset.
+- `foremand` reports `disable_auto_merge: true` and the relay confirms [PR-only mode](setup.md). Losing this state later stops admissions.
+- The implementer and the reviewer use models of different families.
+- `foreman-reviewerd` has a `pr_job_allowance` of at most `max_review_rounds`.
+
+`pr_job_allowance` is an optional positive integer in the root-owned `/etc/pair/reviewerd.json`. It caps the reviews and discussions of one pull request, over every loop and reviewer. Without it only the limits of each loop apply.
+
+## What it does
+
+The daemon follows the events of `foremand` and derives the due work again after each one. It matches every issue with the goal itself. It escalates blockers and recovery work outside the goal and never starts them. A judge runs only for work that is new: the same issue revision, pull request head and reason is judged once.
+
+- **Refinement.** One job drafts the lane specification and a fresh job verifies it, with at most one correction. The daemon applies exactly the verified bytes to the revision that was verified.
+- **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
+- **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
+- **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.
+- **Armed pull request.** Any open pull request of the repository with auto-merge armed raises an alert and stops new work, and its lane is stopped.
+
+Planned files and the whole diff are compared with the `visual_qa` policy, `migration_paths` and added schema statements. A match, or a diff that cannot be read in full, goes to the founder. A patch with fewer lines than its file changed counts as not read in full.
+
+A schema statement counts as changed if any of its lines is added or removed. It lasts until a `;` outside a dollar-quoted body, or until the end of the diff hunk, so other changes after a statement without `;` also go to the founder. GitHub shows only a few lines around a change. The daemon cannot recognize a changed line of inline SQL when the start of its statement lies above them. Keep schema statements in files that `migration_paths` covers.
+
+If a judge survives the attempt to end it, the daemon raises `circuit_breaker` and starts no other judge. A restart or an emergency stop tries to end it again.
+
+## Alerts
+
+Telegram messages hold only a status, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop` or `ui_qa_required`.
+
+Each alert is sent at most once. If a crash or a timeout leaves it unknown whether a message arrived, the daemon does not repeat it and counts it in `uncertain_alerts`.
+
+## Control
+
+Each command needs `--config <file>`.
+
+| Command                             | Effect                                                                                       |
+| ----------------------------------- | -------------------------------------------------------------------------------------------- |
+| `status`                            | Prints the health of the running daemon.                                                     |
+| `drain`                             | Starts nothing new. The active pull request can finish. The choice survives a restart.       |
+| `undrain`                           | Starts new work again.                                                                       |
+| `emergency-stop`                    | Stops everything and blocks the next start. It also works while the daemon does not run.     |
+| `reset-emergency-stop --reconciled` | Allows the next start, after you resolved the failures in `<state_dir>/emergency-stop.lock`. |
+
+An emergency stop cancels queued launches and reviews, stops lanes and the judge, and confirms that the lanes' capabilities are revoked. It then lists the pull requests that are armed. Open pull requests stay as they are.
+
+Each step runs even if another one fails, also without a Telegram token or a readable database. The report and the interlock file list every failure, and the command then exits with status `1`. A running daemon stays stopped until you restart it, so `undrain` fails after an emergency stop.
+
+The daemon writes `<state_dir>/health.json` after each pass and before each judge job, at least every `heartbeat_secs` while no job runs. Watch it from outside the daemon:
+
+- `loop_heartbeat_at` is the time of the last write. It does not change while a judge runs, so allow for `wake_timeout_secs`.
+- `daemon_sync_age` and `oldest_undelivered_alert_age` are in seconds.
+- `draining` and `emergency_stopped` give the mode.
+- `wakes_today`, `open_judges`, `open_lanes`, `undelivered_alerts` and `uncertain_alerts` are counters.

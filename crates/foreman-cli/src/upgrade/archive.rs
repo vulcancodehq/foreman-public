@@ -7,7 +7,7 @@ use foreman_ipc::current_euid;
 use serde::Deserialize;
 
 use super::paths::{is_safe_env_base_dir, parse_semver_triple};
-use super::{NATIVE_BINARIES, UpgradeOps, UpgradeRun, UpgradeStep, progress};
+use super::{COORDINATORD_BINARY, NATIVE_BINARIES, UpgradeOps, UpgradeRun, UpgradeStep, progress};
 
 mod checksum;
 
@@ -199,6 +199,15 @@ pub(super) fn verify_extracted_native_bundle(bundle_root: &Path) -> Result<(), S
     verify_native_owner(bundle_root, current_euid())
 }
 
+/// Whether the bundle is from a release that had no supervisor yet.
+pub(super) fn is_absent_coordinatord(bin_dir: &Path, binary: &str) -> bool {
+    binary == COORDINATORD_BINARY
+        && matches!(
+            fs::symlink_metadata(bin_dir.join(binary)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 pub(super) fn verify_native_owner(bundle_root: &Path, owner: u32) -> Result<(), String> {
     let root_meta = fs::symlink_metadata(bundle_root).map_err(|e| {
         format!(
@@ -217,6 +226,9 @@ pub(super) fn verify_native_owner(bundle_root: &Path, owner: u32) -> Result<(), 
     let bin_dir = bundle_root.join("bin");
     for bin in NATIVE_BINARIES {
         let p = bin_dir.join(bin);
+        if is_absent_coordinatord(&bin_dir, bin) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&p)
             .map_err(|e| format!("missing required binary {bin} in native bundle: {e}"))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -422,4 +434,33 @@ pub(super) fn staging_dir(base: &Path) -> Result<tempfile::TempDir, CliError> {
         Path::new("/tmp")
     };
     super::install::stage_in(dir).map_err(CliError::runtime)
+}
+
+#[cfg(test)]
+mod older_release_tests {
+    use super::*;
+
+    #[test]
+    fn a_release_without_the_supervisor_still_installs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        foreman_protocol::fs::trust_process_temp_dir().unwrap();
+        for (missing, valid) in [("foreman-coordinatord", true), ("foreman-diagd", false)] {
+            let bundle = tmp.path().join(missing);
+            fs::create_dir_all(bundle.join("bin")).unwrap();
+            fs::create_dir_all(bundle.join("share/foreman")).unwrap();
+            for bin in NATIVE_BINARIES.into_iter().filter(|bin| *bin != missing) {
+                fs::write(bundle.join("bin").join(bin), bin).unwrap();
+            }
+            let owner = foreman_ipc::current_euid();
+            assert_eq!(
+                verify_native_owner(&bundle, owner).is_ok(),
+                valid,
+                "{missing}"
+            );
+            let prefix = tmp.path().join(format!("prefix-{missing}"));
+            let installed = super::super::install::install_native_writable(&bundle, &prefix);
+            assert_eq!(installed.is_ok(), valid, "{missing}: {installed:?}");
+            assert!(!prefix.join("bin").join(missing).exists());
+        }
+    }
 }

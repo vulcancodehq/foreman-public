@@ -60,6 +60,25 @@ impl TrackInDb {
         )
     }
 
+    /// Refuses another job once the jobs of every loop and reviewer spent the pull request's allowance.
+    fn allowance_refusal<T>(
+        &self,
+        conn: &Connection,
+        allowance: Option<u32>,
+    ) -> StoreResult<Option<AdmitOutcome<T>>> {
+        let Some(allowance) = allowance else {
+            return Ok(None);
+        };
+        let spent = query_opt(
+            conn,
+            "SELECT COUNT(*) FROM review_jobs WHERE repo = ?1 AND pr_number = ?2",
+            (&self.repo, self.pr_number),
+            |row| row.get_u32(0, "spent"),
+        )?
+        .unwrap_or(0);
+        Ok((spent >= allowance).then_some(AdmitOutcome::PrAllowanceSpent { allowance }))
+    }
+
     pub(super) fn loop_refusal<T>(
         &self,
         conn: &Connection,
@@ -259,10 +278,14 @@ impl ReviewerStore {
             facts,
             ..
         } = input;
+        let allowance = self.pr_job_allowance;
         self.store
             .write_tx(move |tx| {
                 if let Some(existing_job_id) = track.active_job(tx)? {
                     return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
+                }
+                if let Some(refusal) = track.allowance_refusal(tx, allowance)? {
+                    return Ok(refusal);
                 }
                 let latest = latest_reviewed_job(tx, &track, None)?;
                 let loop_id = if let Some(lid) = explicit {
@@ -329,6 +352,7 @@ impl ReviewerStore {
         let lid = target.loop_id.to_owned();
         let fid = target.finding_id.to_owned();
         let round = target.round;
+        let allowance = self.pr_job_allowance;
         self.store
             .write_tx(move |tx| {
                 if let Some(refusal) = track.loop_refusal(tx, &lid)? {
@@ -336,6 +360,9 @@ impl ReviewerStore {
                 }
                 if let Some(existing_job_id) = track.active_job(tx)? {
                     return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
+                }
+                if let Some(refusal) = track.allowance_refusal(tx, allowance)? {
+                    return Ok(refusal);
                 }
                 let Some(round_record) = round_record(tx, &lid, round)? else {
                     return Ok(AdmitOutcome::RoundNotFound);
@@ -447,6 +474,7 @@ pub enum AdmitOutcome<T> {
     ApprovalRequired,
     ScopeLimitReached { scope: ReviewScope, limit: u32 },
     MaxExchangesReached { max_exchanges: u32 },
+    PrAllowanceSpent { allowance: u32 },
 }
 
 #[derive(Debug, Clone)]

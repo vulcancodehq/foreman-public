@@ -187,7 +187,7 @@ impl UpgradeRun<'_> {
                 self.repo, native.tarball, native.checksum, dist.tarball, dist.checksum)),
             UpgradeStep::new("verify-checksums", "planned", format!("verify streaming SHA-256 of {} and {}", native.tarball, dist.tarball)),
             UpgradeStep::new("verify-archives", "planned", format!("inspect tar listings and modes for {}/ and {}/", native.top, dist.top)),
-            UpgradeStep::new("install-binaries", "planned", format!("install 8 native binaries into {} and share/foreman into {} (sudo if needed for the prefix)",
+            UpgradeStep::new("install-binaries", "planned", format!("install native binaries into {} and share/foreman into {} (sudo if needed for the prefix)",
                 self.prefix.join("bin").display(), self.prefix.join("share/foreman").display())),
         ]);
     }

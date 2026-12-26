@@ -1,0 +1,251 @@
+//! Model jobs. Each one runs read-only as the judge account and answers with JSON.
+
+mod sudo;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use foreman_protocol::is_sha256_hex;
+use foreman_runtime::ProcessIdentity;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use thiserror::Error;
+
+pub use sudo::{Expiry, SudoJudge};
+
+/// Longest draft that is accepted. GitHub refuses an issue body above 65536 characters.
+pub const MAX_DRAFT_BYTES: usize = 48 * 1024;
+const MAX_FINDINGS: usize = 40;
+const MAX_FINDING_BYTES: usize = 4 * 1024;
+const MAX_TOUCHES: usize = 400;
+
+const DRAFTER_PROMPT: &str = include_str!("prompts/drafter.md");
+const VERIFIER_PROMPT: &str = include_str!("prompts/verifier.md");
+const WAKE_PROMPT: &str = include_str!("prompts/wake.md");
+
+const DRAFTER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["draft_markdown"],"properties":{"draft_markdown":{"type":"string"}}}"#;
+const VERIFIER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","findings","touches","open_questions"],"properties":{"verdict":{"type":"string","enum":["pass","revise"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["quote","evidence","correction"],"properties":{"quote":{"type":"string"},"evidence":{"type":"string"},"correction":{"type":"string"}}}},"touches":{"type":"array","items":{"type":"string"}},"open_questions":{"type":"boolean"}}}"#;
+const WAKE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["action","reason_code"],"properties":{"action":{"type":"string","enum":["resume","escalate","wait"]},"reason_code":{"type":"string","enum":["fixable_in_scope","needs_founder","scope_change","repeated_failure","already_handled","unclear"]}}}"#;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Error)]
+pub enum JudgeError {
+    #[error("the judge was stopped")]
+    Stopped,
+    #[error("the judge timed out")]
+    TimedOut,
+    /// Its processes may still read the checkout, so no other judge may start.
+    #[error("the judge may still run: {0}")]
+    StillRunning(String),
+    #[error("the judge could not run: {0}")]
+    Unavailable(String),
+    #[error("the judge gave an unusable answer: {0}")]
+    InvalidAnswer(String),
+}
+
+impl JudgeError {
+    pub(crate) const fn settles_work(&self) -> bool {
+        !matches!(self, Self::Stopped | Self::StillRunning(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeRole {
+    Drafter,
+    Verifier,
+    Wake,
+}
+
+impl JudgeRole {
+    pub const fn schema(self) -> &'static str {
+        match self {
+            Self::Drafter => DRAFTER_SCHEMA,
+            Self::Verifier => VERIFIER_SCHEMA,
+            Self::Wake => WAKE_SCHEMA,
+        }
+    }
+
+    const fn instructions(self) -> &'static str {
+        match self {
+            Self::Drafter => DRAFTER_PROMPT,
+            Self::Verifier => VERIFIER_PROMPT,
+            Self::Wake => WAKE_PROMPT,
+        }
+    }
+
+    pub fn prompt(self, context: &Value) -> String {
+        format!("{}\n# Context\n\n{context}\n", self.instructions())
+    }
+}
+
+/// Receives the process of a job before its model can answer.
+pub type OnSpawn = Arc<dyn Fn(ProcessIdentity) -> BoxFuture<'static, ()> + Send + Sync>;
+
+pub struct JudgeRequest {
+    pub role: JudgeRole,
+    pub context: Value,
+    /// Commit that the read-only checkout must hold.
+    pub commit: String,
+    pub on_spawn: OnSpawn,
+}
+
+pub trait JudgeRunner: Send + Sync {
+    /// Runs one job. `source` is a local repository that contains the commit. Any error except
+    /// [`JudgeError::StillRunning`] means that no process of the job is left.
+    fn run(
+        &self,
+        request: JudgeRequest,
+        source: PathBuf,
+    ) -> BoxFuture<'_, Result<Value, JudgeError>>;
+
+    /// Kills the running job and its process group, and refuses new jobs from then on.
+    fn stop(&self) -> BoxFuture<'_, Result<(), JudgeError>>;
+
+    /// Kills the process group that an earlier daemon left behind, if it still runs.
+    fn kill_leftover(&self, process: ProcessIdentity) -> BoxFuture<'_, Result<(), JudgeError>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Revise,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub quote: String,
+    pub evidence: String,
+    pub correction: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub verdict: Verdict,
+    pub findings: Vec<Finding>,
+    pub touches: Vec<String>,
+    pub open_questions: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeAction {
+    Resume,
+    Escalate,
+    Wait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReason {
+    FixableInScope,
+    NeedsFounder,
+    ScopeChange,
+    RepeatedFailure,
+    AlreadyHandled,
+    Unclear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeDecision {
+    pub action: WakeAction,
+    pub reason_code: WakeReason,
+}
+
+fn answer<T: DeserializeOwned>(value: Value) -> Result<T, JudgeError> {
+    serde_json::from_value(value).map_err(|error| JudgeError::InvalidAnswer(error.to_string()))
+}
+
+fn invalid<T>(reason: &str) -> Result<T, JudgeError> {
+    Err(JudgeError::InvalidAnswer(reason.to_owned()))
+}
+
+pub fn parse_draft(value: Value) -> Result<String, JudgeError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        draft_markdown: String,
+    }
+    let draft = answer::<Answer>(value)?.draft_markdown;
+    let control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if draft.trim().is_empty() || draft.len() > MAX_DRAFT_BYTES || draft.contains(control) {
+        return invalid("the draft is empty, oversized or holds control characters");
+    }
+    Ok(draft)
+}
+
+pub fn parse_verification(value: Value) -> Result<Verification, JudgeError> {
+    let verification: Verification = answer(value)?;
+    let oversized = |finding: &Finding| {
+        [&finding.quote, &finding.evidence, &finding.correction]
+            .iter()
+            .any(|text| text.len() > MAX_FINDING_BYTES)
+    };
+    if verification.findings.len() > MAX_FINDINGS
+        || verification.touches.len() > MAX_TOUCHES
+        || verification.findings.iter().any(oversized)
+    {
+        return invalid("the verification is oversized");
+    }
+    if (verification.verdict == Verdict::Pass) != verification.findings.is_empty() {
+        return invalid("the verdict contradicts the findings");
+    }
+    Ok(verification)
+}
+
+pub fn parse_wake(value: Value) -> Result<WakeDecision, JudgeError> {
+    let decision: WakeDecision = answer(value)?;
+    if decision.action == WakeAction::Resume && decision.reason_code != WakeReason::FixableInScope {
+        return invalid("a resume needs a cause that is fixable in scope");
+    }
+    Ok(decision)
+}
+
+/// Whether `draft` still has the digest that was taken before its verification.
+pub fn is_unchanged(draft: &str, sha256: &str) -> bool {
+    is_sha256_hex(sha256) && foreman_contract::sha256::sha256_hex(draft.as_bytes()) == sha256
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn malformed_oversized_or_contradictory_answers_are_refused() {
+        let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+        for value in [
+            json!({}),
+            json!({"draft_markdown": " "}),
+            json!({"draft_markdown": "a\u{0}b"}),
+            json!({"draft_markdown": "x".repeat(MAX_DRAFT_BYTES + 1)}),
+            json!({"draft_markdown": "x", "extra": 1}),
+        ] {
+            assert!(parse_draft(value).is_err());
+        }
+        for (verdict, findings) in [
+            ("pass", json!([finding])),
+            ("revise", json!([])),
+            ("approve", json!([])),
+        ] {
+            let value = json!({"verdict": verdict, "findings": findings, "touches": [], "open_questions": false});
+            assert!(parse_verification(value).is_err(), "{verdict}");
+        }
+        for (action, reason_code, valid) in [
+            ("resume", "fixable_in_scope", true),
+            ("resume", "unclear", false),
+            ("escalate", "scope_change", true),
+            ("merge", "unclear", false),
+        ] {
+            let value = json!({"action": action, "reason_code": reason_code});
+            assert_eq!(parse_wake(value).is_ok(), valid, "{action} {reason_code}");
+        }
+    }
+}

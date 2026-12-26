@@ -1,0 +1,40 @@
+[package]
+name = "foreman-coordinatord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foreman-contract.workspace = true
+foreman-github.workspace = true
+foreman-harness.workspace = true
+foreman-host-config.workspace = true
+foreman-ipc = { workspace = true, features = ["async-server"] }
+foreman-protocol = { workspace = true, features = ["async-io"] }
+foreman-runtime.workspace = true
+foreman-store.workspace = true
+clap.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+strum.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+foreman-test-support.workspace = true
+uuid.workspace = true
+wiremock.workspace = true

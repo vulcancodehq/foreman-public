@@ -15,7 +15,7 @@ Foreman is a deterministic Rust control plane (`foremand`), synchronous CLI (`fo
 
 ### Install native binaries and share assets
 
-Tagged [GitHub Releases](https://github.com/vulcancodehq/foreman/releases) publish multi-architecture native bundles (`foreman-<ver>-<target>.tar.gz` + `.sha256`, combined `SHA256SUMS`) and a rendered Homebrew formula (`foreman.rb`). Each bundle installs all 8 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-diagd`) into `bin/` and share assets (`scripts/`, `launchd/`, `contract/`, `skills/`, and the roles helper in `libexec/`) under `share/foreman/`:
+Tagged [GitHub Releases](https://github.com/vulcancodehq/foreman/releases) publish multi-architecture native bundles (`foreman-<ver>-<target>.tar.gz` + `.sha256`, combined `SHA256SUMS`) and a rendered Homebrew formula (`foreman.rb`). Each bundle installs all 9 native binaries (`foreman`, `pair`, `foremand`, `foreman-brokerd`, `foreman-relayd`, `foreman-reviewerd`, `foreman-qad`, `foreman-coordinatord`, `foreman-diagd`) into `bin/` and share assets (`scripts/`, `launchd/`, `contract/`, `skills/`, and the roles helper in `libexec/`) under `share/foreman/`:
 
 ```sh
 # Option A: download, verify, and install the tarball for your target

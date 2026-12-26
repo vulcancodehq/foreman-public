@@ -421,6 +421,7 @@ fn config_isolation_user_layer_nonblock_fifo_and_ancestor_checks() {
         br#"{"founder_user":"attacker"}"#.as_slice(),
         br#"{"review_mode":"single"}"#.as_slice(),
         br#"{"split_min_lines":1}"#.as_slice(),
+        br#"{"pr_job_allowance":9}"#.as_slice(),
     ] {
         fs::write(&ucfg, bad_user).unwrap();
         assert!(matches!(
@@ -2029,6 +2030,85 @@ async fn an_older_loop_cannot_be_continued_past_a_newer_one() {
         panic!("expected admission");
     };
     assert_eq!((next.loop_id, next.round), (new.loop_id, 2));
+}
+
+#[tokio::test]
+async fn a_pull_request_allowance_spans_loops_reviewers_and_discussions() {
+    let tmp = TempDir::new().unwrap();
+    let store = ReviewerStore::open(tmp.path().join("reviewer.sqlite3"))
+        .unwrap()
+        .with_pr_job_allowance(Some(3));
+    let admit = async |pr, reviewer_id, scope| {
+        let admitted = store.admit_review_job(ReviewAdmission {
+            track: ReviewTrackKey {
+                repo: "acme/app",
+                pr_number: pr,
+                reviewer_id,
+            },
+            scope,
+            loop_id: None,
+            head_sha: HEAD_A,
+            base_sha: BASE_B,
+            base_ref_name: "main",
+            max_rounds: 5,
+            now: 1000,
+            origin: None,
+            facts: Default::default(),
+        });
+        admitted.await.unwrap()
+    };
+    let discuss = async |loop_id: &str| {
+        let admitted = store.admit_discuss_job(
+            FindingTarget::primary("acme/app", 5, loop_id, 1, "F1"),
+            None,
+            9,
+            (1001, Default::default()),
+        );
+        admitted.await.unwrap()
+    };
+    let finish = async |job_id: &str| {
+        let done = completed_update(job_id, ReviewVerdict::RequestChanges, 1001);
+        store.complete_job(done).await.unwrap();
+    };
+
+    let AdmitOutcome::Admitted(review) = admit(5, "primary", ReviewScope::Full).await else {
+        panic!("expected the first review");
+    };
+    let round = ReviewRoundRecord {
+        verdict: ReviewVerdict::RequestChanges,
+        findings: vec![blocking_finding()],
+        ..approved_round(&review)
+    };
+    store.insert_round(round).await.unwrap();
+    finish(&review.job_id).await;
+    for _ in 0..2 {
+        let AdmitOutcome::Admitted(job) = discuss(&review.loop_id).await else {
+            panic!("expected a discussion within the allowance");
+        };
+        finish(&job.job_id).await;
+    }
+
+    assert!(matches!(
+        discuss(&review.loop_id).await,
+        AdmitOutcome::PrAllowanceSpent { allowance: 3 }
+    ));
+    for (reviewer, scope) in [
+        ("primary", ReviewScope::Full),
+        ("primary", ReviewScope::NewLoop),
+        ("second", ReviewScope::Full),
+    ] {
+        assert!(
+            matches!(
+                admit(5, reviewer, scope).await,
+                AdmitOutcome::PrAllowanceSpent { allowance: 3 }
+            ),
+            "{reviewer} {scope:?}"
+        );
+    }
+    assert!(matches!(
+        admit(6, "primary", ReviewScope::Full).await,
+        AdmitOutcome::Admitted(_)
+    ));
 }
 
 #[tokio::test]

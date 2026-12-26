@@ -1,0 +1,298 @@
+use foreman_contract::body::valid_foreman_block;
+use foreman_protocol::{HarnessKind, LaneState, RepoLaneRow};
+use serde::Deserialize;
+
+use super::{Admitted, Engine, Pass, Start, log_declined};
+use crate::error::{CoordError, CoordResult};
+use crate::gates::GateHit;
+use crate::notify::{Alert, AlertStatus};
+use crate::state::{LaneJob, LaneJobState, Reservation};
+
+const LAUNCH_SETTLE_SECS: i64 = 600;
+const MAX_ACTIVE_REVIEWS: usize = 1;
+
+pub(super) const fn occupies_slot(state: LaneState) -> bool {
+    state.is_live() || matches!(state, LaneState::ParkedArmed)
+}
+
+pub(super) fn latest_lane(lanes: &[RepoLaneRow], issue: u64) -> Option<&RepoLaneRow> {
+    lanes
+        .iter()
+        .filter(|lane| lane.issue == issue)
+        .max_by_key(|lane| lane.attempt_num)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaneStart {
+    Started,
+    /// The answer is missing, so the lane may run.
+    Unknown,
+    /// Another lane job is open.
+    Busy,
+    /// `foremand` certainly started nothing.
+    Refused {
+        permanent: bool,
+    },
+    Exhausted,
+}
+
+impl LaneStart {
+    pub(super) const fn takes_slot(self) -> bool {
+        matches!(self, Self::Started | Self::Unknown | Self::Busy)
+    }
+}
+
+fn lane_of_job<'a>(job: &LaneJob, lanes: &'a [RepoLaneRow]) -> Option<&'a RepoLaneRow> {
+    match &job.attempt_id {
+        Some(id) => lanes.iter().find(|lane| &lane.attempt_id == id),
+        None => {
+            latest_lane(lanes, job.issue).filter(|lane| lane.attempt_num > job.baseline_attempt)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Episode {
+    issue: u64,
+    case_id: String,
+    active: bool,
+    expires_at: i64,
+}
+
+impl Engine {
+    pub(super) async fn settle_lane(&self, pass: &Pass) -> CoordResult<()> {
+        let Some(job) = self.state.open_lane().await? else {
+            return Ok(());
+        };
+        match (job.state, lane_of_job(&job, &pass.lanes)) {
+            (LaneJobState::Reserved, Some(lane)) => {
+                let attempt = lane.attempt_id.clone();
+                self.state.lane_started(job.id, attempt, pass.now).await?;
+            }
+            (LaneJobState::Running, Some(lane)) if occupies_slot(lane.state) => {}
+            (LaneJobState::Reserved, None)
+                if pass.now.saturating_sub(job.created_at) < LAUNCH_SETTLE_SECS => {}
+            _ => self.state.release_job(job.id, pass.now).await?,
+        }
+        Ok(())
+    }
+
+    /// Stops the lane once it ran too long. It needs only `foremand` and the stored start time.
+    pub async fn enforce_lane_deadline(&self) -> CoordResult<()> {
+        let Some(job) = self.state.open_lane().await? else {
+            return Ok(());
+        };
+        let wall = i64::try_from(self.config.budgets.max_lane_wall_secs).unwrap_or(i64::MAX);
+        if self.now().saturating_sub(job.created_at) <= wall {
+            return Ok(());
+        }
+        let lanes = self.services.lanes().await?;
+        self.end_lane(&job, &lanes, "lane-wall").await
+    }
+
+    pub(super) async fn enforce_review_allowance(&self, pass: &Pass) -> CoordResult<()> {
+        let Some(job) = self.state.open_lane().await? else {
+            return Ok(());
+        };
+        let Some(pull) = lane_of_job(&job, &pass.lanes).and_then(|lane| lane.pr_number) else {
+            return Ok(());
+        };
+        let spent = self.services.review_jobs(Some(pull)).await?.len();
+        if spent <= job.review_allowance as usize {
+            return Ok(());
+        }
+        self.end_lane(&job, &pass.lanes, "reviews").await
+    }
+
+    async fn end_lane(&self, job: &LaneJob, lanes: &[RepoLaneRow], cause: &str) -> CoordResult<()> {
+        let Some(lane) = lane_of_job(job, lanes).filter(|lane| occupies_slot(lane.state)) else {
+            return Ok(());
+        };
+        let source = format!("lane:{}", lane.attempt_id);
+        let alert = Alert::new(AlertStatus::BudgetExhausted, source, cause).issue(job.issue);
+        self.state.raise(alert, self.now()).await?;
+        self.services.stop(&lane.attempt_id).await
+    }
+
+    pub(super) async fn has_free_slot(&self, pass: &Pass) -> CoordResult<bool> {
+        let busy = pass.lanes.iter().any(|lane| occupies_slot(lane.state));
+        if busy || self.state.open_lane().await?.is_some() {
+            return Ok(false);
+        }
+        Ok(self.services.active_review_jobs().await?.len() <= MAX_ACTIVE_REVIEWS)
+    }
+
+    pub(super) async fn launch_ready(&self, pass: &Pass) -> CoordResult<()> {
+        if !self.allows(Start::New)
+            || pass.snapshot.plan.batch.is_empty()
+            || !self.has_free_slot(pass).await?
+        {
+            return Ok(());
+        }
+        for &number in &pass.snapshot.plan.batch {
+            let Some(issue) = self.admitted(number).await? else {
+                continue;
+            };
+            if self.may_launch(pass, &issue).await? && self.launch(pass, &issue).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn may_launch(&self, pass: &Pass, issue: &Admitted) -> CoordResult<bool> {
+        let lane = valid_foreman_block(&issue.live.issue.body).and_then(|block| block.lane);
+        let status = match lane {
+            None => Some(AlertStatus::NeedsDecision),
+            Some(lane) => gate_status(pass.gate.check(lane.touches.iter().map(String::as_str))),
+        };
+        if let Some(status) = status {
+            self.hold(issue, "launch", status).await?;
+            return Ok(false);
+        }
+        if !self.episode_is_active(issue).await? {
+            self.hold(issue, "episode", AlertStatus::NeedsDecision)
+                .await?;
+            return Ok(false);
+        }
+        let reviewer = self.reviewer_family().await?;
+        match self
+            .services
+            .launch(issue.number(), &self.config.route, true)
+            .await
+        {
+            Ok(Some(preview)) if implements_apart_from(reviewer, &preview.route) => Ok(true),
+            Ok(Some(_)) => {
+                self.hold(issue, "route", AlertStatus::NeedsDecision)
+                    .await?;
+                Ok(false)
+            }
+            Ok(None) => Ok(false),
+            Err(error) if error.is_refusal() => {
+                log_declined(issue.number(), "launch preview", &error);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn hold(
+        &self,
+        issue: &Admitted,
+        step: &str,
+        status: AlertStatus,
+    ) -> CoordResult<()> {
+        let source = format!("{step}:{}", issue.number());
+        let alert = issue.alert(status, source, &issue.live.revision);
+        self.state.raise(alert, self.now()).await?;
+        Ok(())
+    }
+
+    async fn launch(&self, pass: &Pass, issue: &Admitted) -> CoordResult<bool> {
+        let number = issue.number();
+        let budgets = self.config.budgets;
+        let baseline = latest_lane(&pass.lanes, number).map_or(0, |lane| lane.attempt_num);
+        let action = async {
+            let limits = (baseline, budgets.max_review_rounds);
+            let reserved = self
+                .state
+                .reserve_lane(
+                    number,
+                    limits,
+                    budgets.max_lane_attempts_per_issue,
+                    self.now(),
+                )
+                .await?;
+            let job = match reserved {
+                Reservation::Granted(job) => job,
+                Reservation::Busy => return Ok(LaneStart::Busy),
+                Reservation::Exhausted(cap) => {
+                    self.report_exhausted(issue, cap).await?;
+                    return Ok(LaneStart::Exhausted);
+                }
+            };
+            let launched = self
+                .services
+                .launch(number, &self.config.route, false)
+                .await;
+            self.record_launch(
+                (number, job),
+                launched.map(|entry| entry.map(|e| e.attempt_id.to_string())),
+            )
+            .await
+        };
+        Ok(self.admit_action(Start::New, action).await?.takes_slot())
+    }
+
+    pub(super) async fn record_launch(
+        &self,
+        (issue, job): (u64, i64),
+        launched: CoordResult<Option<String>>,
+    ) -> CoordResult<LaneStart> {
+        let permanent = match launched {
+            Ok(Some(attempt)) => {
+                self.state.lane_started(job, attempt, self.now()).await?;
+                return Ok(LaneStart::Started);
+            }
+            Ok(None) => false,
+            Err(error) if error.is_non_start() => {
+                log_declined(issue, "lane start", &error);
+                error.is_permanent_refusal()
+            }
+            Err(error) => {
+                log_declined(issue, "lane start without a clear answer", &error);
+                return Ok(LaneStart::Unknown);
+            }
+        };
+        self.state.refund_lane(job, self.now()).await?;
+        Ok(LaneStart::Refused { permanent })
+    }
+
+    pub(super) async fn episode_is_active(&self, issue: &Admitted) -> CoordResult<bool> {
+        let Some(url) = &self.goal.admission_check else {
+            return Ok(true);
+        };
+        let case = &issue.case;
+        let mut url = url.clone();
+        url.query_pairs_mut()
+            .append_pair("issue", &issue.number().to_string())
+            .append_pair("case_id", case.as_str());
+        let confirmed = async {
+            let response = self.http.get(url).send().await?.error_for_status()?;
+            if response.status() != reqwest::StatusCode::OK {
+                return Ok(false);
+            }
+            let episode: Episode = response.json().await?;
+            Ok::<_, reqwest::Error>(
+                episode.active
+                    && episode.issue == issue.number()
+                    && episode.case_id == case.as_str()
+                    && episode.expires_at > self.now(),
+            )
+        };
+        Ok(confirmed.await.unwrap_or_else(|error| {
+            tracing::warn!(error = %error.without_url(), "the admission check failed");
+            false
+        }))
+    }
+}
+
+pub(super) const fn gate_status(hit: Option<GateHit>) -> Option<AlertStatus> {
+    match hit {
+        None => None,
+        Some(GateHit::Visual) => Some(AlertStatus::UiQaRequired),
+        Some(GateHit::Migration) => Some(AlertStatus::NeedsDecision),
+    }
+}
+
+fn implements_apart_from(reviewer: HarnessKind, route: &str) -> bool {
+    route
+        .parse::<HarnessKind>()
+        .is_ok_and(|harness| harness != reviewer)
+}
+
+impl From<reqwest::Error> for CoordError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::answer("HTTP", error.without_url())
+    }
+}

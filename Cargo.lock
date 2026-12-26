@@ -690,6 +690,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "foreman-coordinatord"
+version = "0.326.1"
+dependencies = [
+ "clap",
+ "foreman-contract",
+ "foreman-github",
+ "foreman-harness",
+ "foreman-host-config",
+ "foreman-ipc",
+ "foreman-protocol",
+ "foreman-runtime",
+ "foreman-store",
+ "foreman-test-support",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "strum",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "foreman-diagd"
 version = "0.326.1"
 dependencies = [

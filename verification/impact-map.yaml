@@ -49,6 +49,7 @@ crates:
   foreman-diagd:
     - upgrade-doctor
     - visual-qa-and-pr-check
+  foreman-coordinatord: [upgrade-doctor]
   foreman-roles-helper: [upgrade-doctor]
   foreman-rundir-helper: [upgrade-doctor]
   foreman-reviewerd:

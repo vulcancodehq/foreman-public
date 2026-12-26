@@ -1,0 +1,258 @@
+use std::path::{Path, PathBuf};
+
+use foreman_host_config::models::validate_harness_model_effort;
+use foreman_ipc::{TrustedFilePolicy, current_euid, read_trusted_bytes, resolve_username_uid};
+use foreman_protocol::{BROKER_SOCKET, HarnessKind, REVIEWER_SOCKET, RepoSlug};
+use foreman_runtime::validate_posix_username;
+use secrecy::SecretString;
+use serde::Deserialize;
+use url::Url;
+
+use crate::error::{CoordError, CoordResult};
+
+fn default_route() -> String {
+    "default".to_owned()
+}
+
+fn default_reviewer_socket() -> PathBuf {
+    REVIEWER_SOCKET.into()
+}
+
+fn default_broker_socket() -> PathBuf {
+    BROKER_SOCKET.into()
+}
+
+fn default_github_api() -> String {
+    foreman_github::DEFAULT_API_BASE_URL.to_owned()
+}
+
+fn default_telegram_api() -> String {
+    "https://api.telegram.org".to_owned()
+}
+
+fn default_migration_paths() -> Vec<String> {
+    ["**/migrations/**", "**/migration/**", "**/*.sql"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+const fn default_heartbeat_secs() -> u64 {
+    60
+}
+
+/// `coordinatord.yml`. Unknown keys are refused.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorConfig {
+    pub repo: String,
+    pub goal_path: PathBuf,
+    /// Private directory of the database, the interlock, the control socket and `health.json`.
+    pub state_dir: PathBuf,
+    pub foremand_socket: PathBuf,
+    #[serde(default = "default_reviewer_socket")]
+    pub reviewer_socket: PathBuf,
+    #[serde(default = "default_broker_socket")]
+    pub broker_socket: PathBuf,
+    /// The GitHub App whose `Pair review` check counts.
+    pub reviewer_app_id: u64,
+    #[serde(default = "default_route")]
+    pub route: String,
+    #[serde(default = "default_github_api")]
+    pub github_api_url: String,
+    /// Globs of files that change a schema. A pull request that touches one goes to the founder.
+    #[serde(default = "default_migration_paths")]
+    pub migration_paths: Vec<String>,
+    /// Longest time between two checks without an event.
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_secs: u64,
+    pub judge: JudgeConfig,
+    pub budgets: Budgets,
+    pub telegram: TelegramConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeConfig {
+    /// Account that runs every model process. It may not be the account of this daemon.
+    pub user: String,
+    pub home: PathBuf,
+    pub harness: HarnessKind,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub command: Option<PathBuf>,
+    /// Directory that this daemon owns and the judge can only read. It holds the pinned checkout.
+    pub exchange_dir: PathBuf,
+}
+
+/// Hard caps. Each one counts independently of the others.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budgets {
+    pub max_daily_wakes: u32,
+    pub max_wakes_per_issue: u32,
+    pub max_lane_attempts_per_issue: u32,
+    /// Reviews and discussions of one pull request, reserved with its lane.
+    pub max_review_rounds: u32,
+    pub wake_timeout_secs: u64,
+    pub max_lane_wall_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    pub token_file: PathBuf,
+    pub chat_id: i64,
+    #[serde(default = "default_telegram_api")]
+    pub api_url: String,
+}
+
+pub(crate) fn read_private(path: &Path) -> CoordResult<Vec<u8>> {
+    let policy = TrustedFilePolicy::private_user(current_euid());
+    read_trusted_bytes(path, &policy)
+        .map_err(|error| CoordError::Config(error.to_string()))?
+        .ok_or_else(|| CoordError::Config(format!("{} is missing", path.display())))
+}
+
+impl TelegramConfig {
+    pub fn read_token(&self) -> CoordResult<SecretString> {
+        let policy = TrustedFilePolicy::private_secret(current_euid());
+        let bytes = read_trusted_bytes(&self.token_file, &policy)
+            .map_err(|error| CoordError::Config(error.to_string()))?
+            .ok_or_else(|| CoordError::Config("the Telegram token file is missing".into()))?;
+        let token = String::from_utf8(bytes)
+            .map_err(|_| CoordError::Config("the Telegram token is not UTF-8".into()))?;
+        let token = token.trim();
+        let valid = !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'));
+        if !valid {
+            return Err(CoordError::Config("the Telegram token is malformed".into()));
+        }
+        Ok(token.to_owned().into())
+    }
+}
+
+impl CoordinatorConfig {
+    pub fn load(path: &Path) -> CoordResult<Self> {
+        let config: Self = serde_yaml_ng::from_slice(&read_private(path)?)
+            .map_err(|error| CoordError::Config(format!("{}: {error}", path.display())))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> CoordResult<()> {
+        let refuse = |reason: String| Err(CoordError::Config(reason));
+        let slug =
+            RepoSlug::parse(&self.repo).map_err(|error| CoordError::Config(error.to_string()))?;
+        if slug.canonical_key() != self.repo {
+            return refuse(format!(
+                "repo must be lowercase owner/name, not {}",
+                self.repo
+            ));
+        }
+        for (key, path) in [
+            ("goal_path", &self.goal_path),
+            ("state_dir", &self.state_dir),
+            ("foremand_socket", &self.foremand_socket),
+            ("reviewer_socket", &self.reviewer_socket),
+            ("broker_socket", &self.broker_socket),
+            ("judge.home", &self.judge.home),
+            ("judge.exchange_dir", &self.judge.exchange_dir),
+            ("telegram.token_file", &self.telegram.token_file),
+        ] {
+            if !path.is_absolute() {
+                return refuse(format!("{key} must be an absolute path"));
+            }
+        }
+        if self.judge.exchange_dir.starts_with(&self.state_dir) {
+            return refuse("judge.exchange_dir must be outside the private state_dir".into());
+        }
+        if self.reviewer_app_id == 0 || self.heartbeat_secs == 0 || self.heartbeat_secs > 3_600 {
+            return refuse("reviewer_app_id and heartbeat_secs (1..=3600) must be set".into());
+        }
+        for url in [&self.github_api_url, &self.telegram.api_url] {
+            require_http(url)?;
+        }
+        self.budgets.validate()?;
+        self.judge.validate()
+    }
+
+    pub fn control_socket(&self) -> PathBuf {
+        self.state_dir.join("control.sock")
+    }
+
+    pub fn database(&self) -> PathBuf {
+        self.state_dir.join("coordinatord.db")
+    }
+
+    pub fn interlock(&self) -> PathBuf {
+        self.state_dir.join("emergency-stop.lock")
+    }
+
+    pub fn health_file(&self) -> PathBuf {
+        self.state_dir.join("health.json")
+    }
+}
+
+pub(crate) fn require_http(raw: &str) -> CoordResult<Url> {
+    let url = Url::parse(raw).map_err(|error| CoordError::Config(format!("{raw}: {error}")))?;
+    if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
+        return Err(CoordError::Config(format!("{raw} is not an HTTP URL")));
+    }
+    Ok(url)
+}
+
+impl Budgets {
+    fn validate(&self) -> CoordResult<()> {
+        let caps = [
+            self.max_daily_wakes,
+            self.max_wakes_per_issue,
+            self.max_lane_attempts_per_issue,
+            self.max_review_rounds,
+        ];
+        if caps.contains(&0) || self.wake_timeout_secs == 0 || self.max_lane_wall_secs == 0 {
+            return Err(CoordError::Config("every budget must be at least 1".into()));
+        }
+        Ok(())
+    }
+}
+
+impl JudgeConfig {
+    fn validate(&self) -> CoordResult<()> {
+        validate_posix_username(&self.user)
+            .map_err(|error| CoordError::Config(format!("judge.user: {error}")))?;
+        validate_harness_model_effort(self.harness, &self.model, self.effort.as_deref())
+            .map_err(|error| CoordError::Config(format!("judge: {error}")))?;
+        if self.harness == HarnessKind::Agy {
+            return Err(CoordError::Config(
+                "judge.harness must be claude or codex".into(),
+            ));
+        }
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(CoordError::Config(
+                "judge.command must be an absolute path".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses to run models as this daemon or as root.
+    pub fn require_separate_account(&self) -> CoordResult<()> {
+        let uid = resolve_username_uid(&self.user)
+            .map_err(|error| CoordError::Startup(format!("judge.user: {error}")))?;
+        if uid == 0 || uid == current_euid() {
+            return Err(CoordError::Startup(format!(
+                "judge.user {} must be an unprivileged account other than this daemon's",
+                self.user
+            )));
+        }
+        Ok(())
+    }
+}

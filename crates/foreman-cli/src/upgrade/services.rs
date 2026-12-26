@@ -22,6 +22,7 @@ const LAUNCHD_ROLLBACK_UNLOAD_POLLS: u32 = 4;
 const LAUNCHD_UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FOREMAND_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.foremand";
 pub(super) const BROKERD_LAUNCHD_LABEL: &str = "com.vulcancodehq.foreman.brokerd";
+const COORDINATORD_UNIT: &str = "foreman-coordinatord.service";
 pub(super) const FOREMAND_STEP: &str = "service-foremand";
 pub(super) const BROKER_NOT_RESTARTED: &str =
     "com.vulcancodehq.foreman.brokerd did not restart. Once it does, run `foreman upgrade --force`";
@@ -44,6 +45,11 @@ pub(super) struct ServiceTarget {
 }
 
 impl ServiceTarget {
+    /// Whether an upgrade leaves the service stopped if the operator stopped it.
+    fn stays_stopped(&self) -> bool {
+        self.use_sudo || self.label == COORDINATORD_UNIT
+    }
+
     pub(super) fn system_launchd(step_name: String, label: String, manifest_path: PathBuf) -> Self {
         Self {
             step_name,
@@ -287,6 +293,26 @@ pub(super) fn user_service_manifest_path(
     }
 }
 
+/// The optional supervisor of an unattended host. It follows `foremand`, whose policy it checks when
+/// it starts.
+fn coordinatord_unit(env: &UpgradeEnv) -> Option<ServiceTarget> {
+    let foremand = user_service_manifest_path(Platform::Linux, env.home.as_deref())?;
+    let manifest_path = foremand.with_file_name(COORDINATORD_UNIT);
+    manifest_path.is_file().then(|| ServiceTarget {
+        step_name: "service-coordinatord".to_owned(),
+        label: COORDINATORD_UNIT.to_owned(),
+        manifest_path,
+        installed: true,
+        use_sudo: false,
+        program: "systemctl",
+        args: vec![
+            "--user".to_owned(),
+            "restart".to_owned(),
+            COORDINATORD_UNIT.to_owned(),
+        ],
+    })
+}
+
 pub(super) fn discover_services(env: &UpgradeEnv) -> Vec<ServiceTarget> {
     let mut services = Vec::with_capacity(6);
     match env.platform {
@@ -351,6 +377,7 @@ pub(super) fn discover_services(env: &UpgradeEnv) -> Vec<ServiceTarget> {
                         "foremand.service".to_owned(),
                     ],
                 });
+                services.extend(coordinatord_unit(env));
             }
         }
     }
@@ -448,6 +475,11 @@ pub(super) fn preview(run: &UpgradeRun<'_>, reinstall: bool, out: &mut Preview) 
             preview_sidecar_restart(run, svc, out);
             continue;
         }
+        if svc.label == COORDINATORD_UNIT && run.ops.is_service_loaded(svc) == Ok(false) {
+            let detail = format!("not loaded/active: {}", svc.label);
+            out.step(&svc.step_name, "skipped", detail);
+            continue;
+        }
         let step = if !svc.installed {
             UpgradeStep::new(
                 &svc.step_name,
@@ -537,7 +569,7 @@ pub(super) fn restart(
             continue;
         }
         let loaded = run.ops.is_service_loaded(svc).map_err(CliError::runtime)?;
-        if !loaded && svc.use_sudo {
+        if !loaded && svc.stays_stopped() {
             steps.push(UpgradeStep::new(
                 &svc.step_name,
                 "skipped",
@@ -652,4 +684,33 @@ fn doctor_with_retries(
         ops.sleep(POST_RESTART_DOCTOR_RETRY_DELAY);
     }
     ops.run_doctor(binary, rpc.socket, timeout)
+}
+
+#[cfg(test)]
+mod coordinatord_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_installed_supervisor_is_restarted_and_a_stopped_one_stays_stopped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut env = UpgradeEnv::from_host().unwrap();
+        env.home = Some(tmp.path().to_path_buf());
+        for (platform, dir, installed) in [
+            (Platform::Linux, "none", false),
+            (Platform::Linux, ".config/systemd/user", true),
+            (Platform::MacOs, ".config/systemd/user", false),
+        ] {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(COORDINATORD_UNIT), "[Unit]\n").unwrap();
+            env.platform = platform;
+            let services = discover_services(&env);
+            let found = services.iter().position(|s| s.label == COORDINATORD_UNIT);
+            assert_eq!(found.is_some(), installed, "{platform:?} {}", dir.display());
+            let Some(at) = found else { continue };
+            assert_eq!(services[at - 1].step_name, FOREMAND_STEP);
+            assert!(services[at].stays_stopped() && !services[at].use_sudo);
+            assert!(!services[at - 1].stays_stopped());
+        }
+    }
 }

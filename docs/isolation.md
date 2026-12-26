@@ -55,6 +55,8 @@ Foreman v2 replaces per-call `sudo` helper hops across the security boundary wit
 | `foreman-qad`       | `/var/run/foreman/qa/qa-founder.sock`     | Founder-only QA channel with all lane-facing operations plus `qa.assess`, `qa.cancel`, `qa.restart` and the assessment history.                                                                                   |
 | `foreman-diagd`     | `/var/run/foreman/diag/diag.sock`         | Credential-free PR-check and Visual QA replay worker under `foreman-diagnostic`; allows only founder and QA peer UIDs.                                                                                            |
 
+An [unattended host](unattended.md) also runs `foreman-coordinatord` as the founder. Its models run as a separate judge account without access to any of these sockets.
+
 On macOS, the root-owned `/usr/local/libexec/foreman/rundir-helper` provisions the runtime and log directories. The boot LaunchDaemon `com.vulcancodehq.foreman.rundir.plist` runs it as root, so a process with founder access cannot replace the code that root runs at boot through this job. `foreman upgrade` and `foreman doctor` reject the helper, its boot plist or their parent directories if an ACL lets anyone else change them. Each installed sidecar account owns two directories:
 
 | Sidecar             | Socket directory            | Private log directory        |

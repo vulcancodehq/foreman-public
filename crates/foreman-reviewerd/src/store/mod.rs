@@ -54,6 +54,7 @@ const JOB_OBSERVABILITY: Migration = Migration::from_static(
 #[derive(Debug, Clone)]
 pub struct ReviewerStore {
     store: Store,
+    pr_job_allowance: Option<u32>,
 }
 
 pub(crate) struct OrphanedCheck {
@@ -71,7 +72,16 @@ impl ReviewerStore {
         };
         Ok(Self {
             store: Store::open_with_config(path, cfg)?,
+            pr_job_allowance: None,
         })
+    }
+
+    /// Caps the reviews and discussions together that one pull request may ever start, over every
+    /// loop and reviewer. `None` leaves only the limits of each loop.
+    #[must_use]
+    pub fn with_pr_job_allowance(mut self, allowance: Option<u32>) -> Self {
+        self.pr_job_allowance = allowance;
+        self
     }
 
     pub fn spawn_wal_checkpoint_task(

@@ -84,7 +84,8 @@ jobs:
             -p foreman-relayd \
             -p foreman-reviewerd \
             -p foreman-qad \
-            -p foreman-diagd
+            -p foreman-diagd \
+            -p foreman-coordinatord
       - name: Smoke-check binary versions
         shell: bash
         env:
@@ -96,7 +97,7 @@ jobs:
           foreman_json=$("$bin_dir/foreman" --version --json)
           foreman_ver=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$foreman_json")
           test "$foreman_ver" = "$VERSION"
-          for bin in pair foremand foreman-brokerd foreman-relayd foreman-reviewerd foreman-qad foreman-diagd; do
+          for bin in pair foremand foreman-brokerd foreman-relayd foreman-reviewerd foreman-qad foreman-diagd foreman-coordinatord; do
             out=$("$bin_dir/$bin" --version)
             echo "$out"
             test "$out" = "$bin $VERSION"

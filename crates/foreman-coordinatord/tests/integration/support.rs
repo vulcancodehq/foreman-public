@@ -1,0 +1,639 @@
+//! Fakes of every service that the coordinator talks to, around one shared set of facts.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use foreman_contract::sha256::sha256_hex;
+use foreman_coordinatord::CoordResult;
+use foreman_coordinatord::config::CoordinatorConfig;
+use foreman_coordinatord::engine::{Dependencies, Engine};
+use foreman_coordinatord::judge::{BoxFuture, JudgeError, JudgeRequest, JudgeRole, JudgeRunner};
+use foreman_coordinatord::notify::TelegramSender;
+use foreman_coordinatord::scope::GoalPolicy;
+use foreman_protocol::RpcError;
+use foreman_runtime::ProcessIdentity;
+use foreman_test_support::{AtomicClock, MockUnixRpcServer};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+pub const MAIN: &str = "1111111111111111111111111111111111111111";
+pub const HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
+pub const REPO: &str = "acme/app";
+pub const ISSUE: u64 = 3576;
+pub const PR: u64 = 40;
+pub const NOW: i64 = 1_800_000_000;
+pub const REVIEWER_APP: u64 = 77;
+const BRIDGE_ISSUE: &str = include_str!("fixtures/bridge-issue.md");
+pub const DRAFT: &str = include_str!("fixtures/draft.md");
+pub const REPO_CONFIG: &str = "contract: 2
+areas: [web]
+merge:
+  required_checks: [check, Pair review]
+control_issue: 1
+visual_qa:
+  scenario_dir: qa/scenarios
+  ui_paths:
+    - paths: ['web/app/**']
+      recipes: ['skills/verify-web#home']
+  shared_paths:
+    - paths: ['web/lib/theme.ts']
+      affects: ['skills/verify-web#home']
+  generated_acceptance:
+    - path: e2e/seed-display.json
+      recipes: ['skills/verify-web#home']
+";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    Answers,
+    /// The lane starts, but the answer is lost.
+    StartsSilently,
+    /// Neither an answer nor a lane.
+    Vanishes,
+}
+
+pub struct Facts {
+    pub pr_only: Value,
+    pub repo_config: String,
+    pub implementer_model: String,
+    pub reviewer: Value,
+    pub batch: Vec<u64>,
+    pub candidates: Vec<u64>,
+    pub prerequisites: Vec<u64>,
+    pub reconcile: Vec<Value>,
+    pub lanes: Vec<Value>,
+    pub cursor: u64,
+    pub issues: BTreeMap<u64, Value>,
+    pub pulls: BTreeMap<u64, Value>,
+    pub files: Vec<Value>,
+    pub checks: Vec<Value>,
+    pub reviews: Vec<Value>,
+    pub launch: Launch,
+    pub reviews_ignore_cancel: bool,
+    /// How many of the next launches and resumes are refused.
+    pub refusals: u32,
+    pub refusal_code: &'static str,
+    pub disposition: &'static str,
+    pub github_down: bool,
+    /// Fields of the pull request that change while its files are read.
+    pub changes_during_diff: Value,
+    pub episode: Value,
+    pub telegram: Vec<String>,
+    /// Statuses of the next Telegram answers, then 200.
+    pub telegram_status: VecDeque<u16>,
+    pub calls: Vec<(String, Value)>,
+}
+
+pub fn issue(number: u64, title: &str, labels: &[&str], body: &str) -> Value {
+    json!({
+        "number": number, "title": title, "body": body, "state": "open",
+        "labels": labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        "milestone": {"number": 27, "title": "v1.x System health", "state": "open"},
+        "type": {"name": "Bug"},
+    })
+}
+
+fn goal_issue(body: &str) -> Value {
+    issue(
+        ISSUE,
+        "Performance regression: store_listing_page",
+        &[
+            "perf-regression",
+            "area: web",
+            "priority: p1",
+            "spec: draft",
+        ],
+        body,
+    )
+}
+
+pub fn file(name: &str) -> Value {
+    json!({"filename": name, "status": "modified", "changes": 2, "patch": "@@ -1 +1 @@\n-a\n+b"})
+}
+
+pub fn check(name: &str, app: u64, conclusion: &str) -> Value {
+    json!({"id": 1, "name": name, "status": "completed", "conclusion": conclusion, "app": {"id": app}})
+}
+
+impl Facts {
+    fn new() -> Self {
+        Self {
+            pr_only: json!({"disable_auto_merge": true, "relay_policy_error": null}),
+            repo_config: REPO_CONFIG.into(),
+            implementer_model: "opus".into(),
+            reviewer: json!({"status": "ok", "model": "gpt-6.3-astra", "pr_job_allowance": 4}),
+            batch: vec![],
+            candidates: vec![],
+            prerequisites: vec![],
+            reconcile: vec![],
+            lanes: vec![],
+            cursor: 1,
+            issues: BTreeMap::from([(ISSUE, goal_issue(BRIDGE_ISSUE))]),
+            pulls: BTreeMap::new(),
+            files: vec![file("web/server/listing.ts")],
+            checks: vec![
+                check("Pair review", REVIEWER_APP, "success"),
+                check("check", 5, "success"),
+            ],
+            reviews: vec![],
+            launch: Launch::Answers,
+            reviews_ignore_cancel: false,
+            refusals: 0,
+            refusal_code: "pressure_high",
+            disposition: "redraft",
+            github_down: false,
+            changes_during_diff: json!({}),
+            episode: json!(null),
+            telegram: vec![],
+            telegram_status: VecDeque::new(),
+            calls: vec![],
+        }
+    }
+
+    /// Makes the issue ready to launch, with a lane that touches `touches`.
+    pub fn refined(&mut self, touches: &str) {
+        let draft = DRAFT.replace("web/server/listing.ts#readPage", touches);
+        self.issues
+            .insert(ISSUE, goal_issue(&format!("{BRIDGE_ISSUE}\n{draft}")));
+        self.batch = vec![ISSUE];
+    }
+
+    pub fn lane(&mut self, attempt: u32, state: &str, pr: Option<u64>) {
+        self.lanes.retain(|lane| lane["attempt_num"] != attempt);
+        self.lanes.push(json!({
+            "attempt_id": format!("attempt-{attempt}"), "repo": REPO, "issue": ISSUE,
+            "attempt_num": attempt, "state": state, "route": "claude", "account": "primary",
+            "pr_number": pr, "started_at": "2027-01-15T08:00:00Z",
+        }));
+    }
+
+    pub fn open_pull(&mut self) {
+        self.pulls.insert(
+            PR,
+            json!({
+                "number": PR, "state": "open", "draft": false, "auto_merge": null,
+                "mergeable": true, "changed_files": 1,
+                "head": {"sha": HEAD}, "base": {"ref": "main"},
+                "body": format!("## What\nx\n\n## Checks\n\nEvidence result: pass {HEAD} pnpm test:changed\n"),
+            }),
+        );
+    }
+
+    pub fn review(&mut self, job: &str, state: &str) {
+        self.reviews.push(json!({
+            "job_id": job, "loop_id": "l", "repo": REPO, "pr": PR, "head_sha": HEAD,
+            "reviewer_id": "primary", "kind": "review", "scope": "full", "round": 1,
+            "state": state, "order_ts_ms": 1, "discussion_exchanges": 0, "capture_status": "complete",
+        }));
+    }
+
+    pub fn count(&self, op: &str) -> usize {
+        self.calls.iter().filter(|(name, _)| name == op).count()
+    }
+
+    /// Calls of `launch` that were no preview.
+    pub fn launches(&self) -> usize {
+        let live = |(op, params): &&(String, Value)| op == "launch" && params["dry_run"] == false;
+        self.calls.iter().filter(live).count()
+    }
+
+    fn foremand(&mut self, op: &str, params: &Value) -> Result<Value, RpcError> {
+        Ok(match op {
+            "status" => {
+                let mut status = json!({"mirrors_dir": "/nonexistent", "lanes": self.lanes.iter()
+                    .filter(|lane| lane["state"] == "running")
+                    .map(|lane| { let mut lane = lane.clone(); lane["capability_id"] = json!("cap-1"); lane })
+                    .collect::<Vec<_>>()});
+                for (key, value) in self.pr_only.as_object().unwrap() {
+                    status[key] = value.clone();
+                }
+                status
+            }
+            "bootstrap" => json!({
+                "repo": {"repo": REPO, "default_branch": "main", "default_sha": MAIN, "last_sync_at": NOW - 5},
+                "plan": {
+                    "paused": false, "batch": self.batch,
+                    "refinement": {"count": self.candidates.len(), "candidates": self.candidates},
+                    "scope": {"prerequisites": self.prerequisites.iter().map(|n| json!({"issue": n})).collect::<Vec<_>>()},
+                },
+                "event_cursor": self.cursor,
+            }),
+            "repo.lanes" => json!({"repo": REPO, "all": true, "lanes": self.lanes}),
+            "repo.config" => json!({
+                "repo": REPO, "status": "ok", "source": "s",
+                "config": foreman_contract::config::parse_config(&self.repo_config).unwrap(),
+                "rows": [{"key": "implementer.model", "value": self.implementer_model, "source": "s"}],
+            }),
+            "repo.state" => json!({
+                "repo": REPO, "today": "2027-01-15", "has_invalid": false, "rendered": "",
+                "issues": [{"number": ISSUE, "title": "t", "state": "ready", "reasons": []}],
+            }),
+            "reconcile" => json!({"repo": REPO, "actions": self.reconcile}),
+            "refine.next" => json!({
+                "repo": REPO, "count": self.candidates.len(), "complete": false,
+                "next": self.candidates.iter().map(|n| json!({"issue": n, "disposition": self.disposition})).collect::<Vec<_>>(),
+            }),
+            "refine.brief" => json!({
+                "issue": params["issue"], "action": "brief",
+                "brief": {
+                    "version": 1, "repo": REPO, "draft_path": "/private/draft.md",
+                    "issue": {"number": params["issue"], "title": "t", "state": "open"},
+                    "main": &MAIN[..7], "truncated": false,
+                    "instructions": "Read the issue with gh issue view", "template": "## Foreman",
+                },
+            }),
+            "refine.apply" => self.apply(params),
+            "refine.refresh" => {
+                json!({"dry_run": false, "issue": params["issue"], "base": "1111111", "action": "applied"})
+            }
+            "launch" => return self.launch(params),
+            "resume" => {
+                self.refuse()?;
+                let attempt = params["attempt_id"].clone();
+                for lane in &mut self.lanes {
+                    if lane["attempt_id"] == attempt {
+                        lane["state"] = json!("running");
+                    }
+                }
+                json!({})
+            }
+            "stop" => {
+                for lane in &mut self.lanes {
+                    if lane["attempt_id"] == params["attempt_id"] {
+                        lane["state"] = json!("exited");
+                    }
+                }
+                json!({})
+            }
+            "launch.queue_cancel" => {
+                json!({"cancelled": true, "dry_run": false, "issue": params["issue"]})
+            }
+            _ => return Err(RpcError::new("unknown_op", op)),
+        })
+    }
+
+    fn apply(&mut self, params: &Value) -> Value {
+        let number = params["issue"].as_u64().unwrap();
+        let body = self.issues[&number]["body"].as_str().unwrap().to_owned();
+        let draft = params["draft_body"].as_str().unwrap();
+        let accepted = params["verified_sha256"] == sha256_hex(draft.as_bytes())
+            && params["expect_revision"] == sha256_hex(body.as_bytes());
+        let mut result = json!({"dry_run": params["dry_run"], "issue": number, "base": "1111111",
+            "action": if accepted { "applied" } else { "refused" }});
+        if !accepted {
+            result["reasons"] = json!(["stale revision"]);
+        } else if params["dry_run"] == false {
+            self.issues.get_mut(&number).unwrap()["body"] = json!(format!("{body}\n{draft}"));
+            self.candidates.clear();
+            self.batch = vec![number];
+        }
+        result
+    }
+
+    fn refuse(&mut self) -> Result<(), RpcError> {
+        if self.refusals == 0 {
+            return Ok(());
+        }
+        self.refusals -= 1;
+        Err(RpcError::new(self.refusal_code, "host pressure"))
+    }
+
+    fn launch(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let attempt = self.lanes.len() as u32 + 1;
+        let entry = json!({
+            "issue": ISSUE, "attempt_id": uuid::Uuid::from_u128(attempt.into()), "attempt_num": attempt,
+            "account": "primary", "route": "claude", "state": "running",
+            "workspace_path": "/w", "pid": null, "port_base": null, "capability_id": null,
+        });
+        let answer = json!({"repo": REPO, "dry_run": params["dry_run"], "launched": [entry]});
+        if params["dry_run"] == true {
+            return Ok(answer);
+        }
+        self.refuse()?;
+        if self.launch != Launch::Vanishes {
+            self.lane(attempt, "running", None);
+            self.lanes.last_mut().unwrap()["attempt_id"] = entry["attempt_id"].clone();
+        }
+        Ok(if self.launch == Launch::Answers {
+            answer
+        } else {
+            json!("lost")
+        })
+    }
+
+    fn reviewer(&mut self, op: &str, params: &Value) -> Result<Value, RpcError> {
+        match op {
+            "reviewer.ping" => Ok(self.reviewer.clone()),
+            "reviewer.list_jobs" => {
+                let jobs: Vec<_> = self
+                    .reviews
+                    .iter()
+                    .filter(|job| params["pr"].is_null() || params["pr"] == job["pr"])
+                    .collect();
+                Ok(json!({"cutoff_ms": 1, "jobs": jobs, "next_cursor": null}))
+            }
+            "reviewer.cancel" => {
+                for job in &mut self.reviews {
+                    if job["job_id"] == params["job_id"] && !self.reviews_ignore_cancel {
+                        job["state"] = json!("cancelled");
+                    }
+                }
+                Ok(json!({"cancelled": true}))
+            }
+            _ => Err(RpcError::new("unknown_op", op)),
+        }
+    }
+
+    fn github(&mut self, path: &str) -> Option<Value> {
+        let rest = path.strip_prefix("/repos/acme/app/")?;
+        if self.github_down {
+            return None;
+        }
+        if let Some(number) = rest.strip_prefix("issues/") {
+            return self.issues.get(&number.parse().ok()?).cloned();
+        }
+        if rest == "pulls" {
+            return Some(json!(self.pulls.values().collect::<Vec<_>>()));
+        }
+        if rest.ends_with("/files") {
+            for (key, value) in self.changes_during_diff.as_object().unwrap() {
+                self.pulls.get_mut(&PR).unwrap()[key] = value.clone();
+            }
+            return Some(json!(self.files));
+        }
+        if let Some(number) = rest.strip_prefix("pulls/") {
+            return self.pulls.get(&number.parse().ok()?).cloned();
+        }
+        if rest.ends_with("/check-runs") {
+            return Some(json!({"total_count": self.checks.len(), "check_runs": self.checks}));
+        }
+        rest.ends_with("/statuses").then(|| json!([]))
+    }
+}
+
+#[derive(Clone)]
+struct Web(Arc<Mutex<Facts>>);
+
+impl Respond for Web {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut facts = self.0.lock().unwrap();
+        let path = request.url.path();
+        if path.ends_with("/sendMessage") {
+            let body: Value = request.body_json().unwrap();
+            facts
+                .telegram
+                .push(body["text"].as_str().unwrap().to_owned());
+            return ResponseTemplate::new(facts.telegram_status.pop_front().unwrap_or(200));
+        }
+        if path == "/episode" {
+            return ResponseTemplate::new(200).set_body_json(&facts.episode);
+        }
+        if request.method.as_str() != "GET" {
+            facts.calls.push(("github-write".into(), json!(path)));
+        }
+        match facts.github(path) {
+            Some(value) => ResponseTemplate::new(200).set_body_json(value),
+            None => ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+        }
+    }
+}
+
+pub type Answer = Box<dyn Fn(&JudgeRequest) -> Result<Value, JudgeError> + Send + Sync>;
+
+pub struct FakeJudge {
+    pub asked: Mutex<Vec<(JudgeRole, Value)>>,
+    pub answer: Mutex<Answer>,
+    pub stops: Mutex<u32>,
+    pub killed: Mutex<Vec<ProcessIdentity>>,
+    /// Makes every attempt to end a leftover judge fail.
+    pub unkillable: AtomicBool,
+    /// Makes a job wait until it is dropped. `hanging` reports that it does.
+    pub hang: AtomicBool,
+    pub hanging: Notify,
+}
+
+/// The process that every fake job claims to run as.
+pub const JUDGE: ProcessIdentity = ProcessIdentity {
+    pid: 4242,
+    pgid: 4242,
+    start_time_ns: 7,
+};
+
+impl FakeJudge {
+    fn end(&self) -> Result<(), JudgeError> {
+        if self.unkillable.load(Ordering::SeqCst) {
+            Err(JudgeError::StillRunning("fixture".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub fn pass_verdict() -> Value {
+    json!({"verdict": "pass", "findings": [], "touches": [], "open_questions": false})
+}
+
+fn default_answer(request: &JudgeRequest) -> Result<Value, JudgeError> {
+    Ok(match request.role {
+        JudgeRole::Drafter => json!({"draft_markdown": DRAFT}),
+        JudgeRole::Verifier => pass_verdict(),
+        JudgeRole::Wake => json!({"action": "resume", "reason_code": "fixable_in_scope"}),
+    })
+}
+
+impl JudgeRunner for FakeJudge {
+    fn run(&self, request: JudgeRequest, _: PathBuf) -> BoxFuture<'_, Result<Value, JudgeError>> {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((request.role, request.context.clone()));
+            (request.on_spawn)(JUDGE).await;
+            if self.hang.load(Ordering::SeqCst) {
+                self.hanging.notify_one();
+                std::future::pending::<()>().await;
+            }
+            (self.answer.lock().unwrap())(&request)
+        })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), JudgeError>> {
+        Box::pin(async {
+            *self.stops.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+
+    fn kill_leftover(&self, process: ProcessIdentity) -> BoxFuture<'_, Result<(), JudgeError>> {
+        Box::pin(async move {
+            self.killed.lock().unwrap().push(process);
+            self.end()
+        })
+    }
+}
+
+/// The host of one coordinator. Engines come and go, as they do across restarts.
+pub struct World {
+    pub facts: Arc<Mutex<Facts>>,
+    pub judge: Arc<FakeJudge>,
+    pub clock: Arc<AtomicClock>,
+    pub goal: Value,
+    pub budgets: Value,
+    web: MockServer,
+    _servers: [MockUnixRpcServer; 3],
+    pub rt: Runtime,
+    pub dir: TempDir,
+}
+
+type Handler = fn(&mut Facts, &str, &Value) -> Result<Value, RpcError>;
+
+fn serve(dir: &Path, name: &str, facts: &Arc<Mutex<Facts>>, handler: Handler) -> MockUnixRpcServer {
+    let facts = Arc::clone(facts);
+    MockUnixRpcServer::start_at(dir.join(name), move |op, params| {
+        let mut facts = facts.lock().unwrap();
+        facts.calls.push((op.to_owned(), params.clone()));
+        handler(&mut facts, op, params)
+    })
+}
+
+fn broker(_: &mut Facts, op: &str, _: &Value) -> Result<Value, RpcError> {
+    match op {
+        "broker.control_plane_token" => Ok(json!({"token": "ghs_fixture"})),
+        "broker.capability.revoke" => Ok(json!({"revoked": true})),
+        _ => Err(RpcError::new("forbidden", op)),
+    }
+}
+
+impl World {
+    pub fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let facts = Arc::new(Mutex::new(Facts::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let web = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(Web(Arc::clone(&facts)))
+                .mount(&server)
+                .await;
+            server
+        });
+        let servers = [
+            serve(dir.path(), "foremand.sock", &facts, Facts::foremand),
+            serve(dir.path(), "reviewer.sock", &facts, Facts::reviewer),
+            serve(dir.path(), "broker.sock", &facts, broker),
+        ];
+        Self {
+            facts,
+            judge: Arc::new(FakeJudge {
+                asked: Mutex::default(),
+                answer: Mutex::new(Box::new(default_answer)),
+                stops: Mutex::default(),
+                killed: Mutex::default(),
+                unkillable: AtomicBool::new(false),
+                hang: AtomicBool::new(false),
+                hanging: Notify::new(),
+            }),
+            clock: AtomicClock::arc(NOW),
+            goal: json!({"version": 1, "select": {"all": [
+                {"milestone": "v1.x System health"}, {"type": "Bug"}, {"label": "perf-regression"},
+            ]}, "case_ids": ["store_listing_page"], "allowed_issues": [ISSUE]}),
+            budgets: json!({
+                "max_daily_wakes": 20, "max_wakes_per_issue": 6, "max_lane_attempts_per_issue": 2,
+                "max_review_rounds": 4, "wake_timeout_secs": 60, "max_lane_wall_secs": 3600,
+            }),
+            web,
+            _servers: servers,
+            rt,
+            dir,
+        }
+    }
+
+    pub fn facts(&self) -> MutexGuard<'_, Facts> {
+        self.facts.lock().unwrap()
+    }
+
+    pub fn config_value(&self) -> Value {
+        let path = |name: &str| self.dir.path().join(name);
+        json!({
+            "repo": REPO, "goal_path": path("goal.json"), "state_dir": self.dir.path(),
+            "foremand_socket": path("foremand.sock"), "reviewer_socket": path("reviewer.sock"),
+            "broker_socket": path("broker.sock"), "reviewer_app_id": REVIEWER_APP,
+            "github_api_url": self.web.uri(), "budgets": self.budgets,
+            "judge": {"user": "foreman-judge", "home": "/home/foreman-judge", "harness": "claude",
+                      "model": "opus", "exchange_dir": "/srv/foreman-judge"},
+            "telegram": {"token_file": path("token"), "chat_id": 9, "api_url": self.web.uri()},
+        })
+    }
+
+    pub fn config(&self) -> CoordinatorConfig {
+        serde_json::from_value(self.config_value()).unwrap()
+    }
+
+    pub fn web_uri(&self) -> String {
+        self.web.uri()
+    }
+
+    pub fn engine(&self) -> Engine {
+        let config = self.config();
+        config.validate().unwrap();
+        let goal = GoalPolicy::from_json(self.goal.to_string().as_bytes()).unwrap();
+        let telegram = TelegramSender::new(&config.telegram.api_url, "1:t".to_owned().into(), 9);
+        let dependencies = Dependencies {
+            judge: self.judge.clone(),
+            clock: self.clock.clone(),
+            telegram: telegram.unwrap(),
+        };
+        self.rt
+            .block_on(async { Engine::new(config, goal, dependencies) })
+            .unwrap()
+    }
+
+    pub fn started(&self) -> Engine {
+        let engine = self.engine();
+        self.rt.block_on(engine.startup()).unwrap();
+        engine
+    }
+
+    /// One pass of the loop, with its alerts.
+    pub fn pass(&self, engine: &Engine) -> CoordResult<()> {
+        self.rt.block_on(async {
+            let pass = engine.pass().await;
+            engine.deliver_alerts().await.unwrap();
+            pass
+        })
+    }
+
+    pub fn restart(&self, engine: Engine) -> Engine {
+        self.rt.block_on(engine.state().shutdown()).unwrap();
+        drop(engine);
+        self.started()
+    }
+
+    pub fn wakes(&self) -> usize {
+        self.judge.asked.lock().unwrap().len()
+    }
+
+    pub fn answer(
+        &self,
+        answer: impl Fn(&JudgeRequest) -> Result<Value, JudgeError> + Send + Sync + 'static,
+    ) {
+        *self.judge.answer.lock().unwrap() = Box::new(answer);
+    }
+
+    /// The status words of the alerts sent so far.
+    pub fn alerts(&self) -> Vec<String> {
+        let facts = self.facts();
+        let status = |text: &String| text.lines().next().unwrap()["foreman ".len()..].to_owned();
+        facts.telegram.iter().map(status).collect()
+    }
+}

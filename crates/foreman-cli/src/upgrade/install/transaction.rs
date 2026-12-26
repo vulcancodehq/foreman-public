@@ -41,6 +41,13 @@ impl InstallTransaction {
         let mut binaries = PendingDirectory::new(bin)?;
         let mut shared_files = PendingDirectory::new(share)?;
         for binary in super::super::NATIVE_BINARIES {
+            if binary == super::super::COORDINATORD_BINARY
+                && !source_bin
+                    .contains(OsStr::new(binary))
+                    .map_err(|e| format!("invalid native bundle: {e}"))?
+            {
+                continue;
+            }
             binaries
                 .stage_binary(&source_bin, OsStr::new(binary))
                 .map_err(|e| format!("failed staging binary {binary}: {e}"))?;

@@ -51,6 +51,7 @@ export const NATIVE_BINARIES = [
   "foreman-reviewerd",
   "foreman-qad",
   "foreman-diagd",
+  "foreman-coordinatord",
 ] as const;
 
 const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"] as const;

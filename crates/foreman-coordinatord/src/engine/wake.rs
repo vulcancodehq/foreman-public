@@ -1,0 +1,239 @@
+use foreman_protocol::{LaneResumeReason, LaneState, ReconcileAction, RepoLaneRow};
+use serde_json::{Value, json};
+
+use super::lanes::{LaneStart, latest_lane};
+use super::{Admitted, Engine, Pass, Start, log_declined};
+use crate::error::{CoordError, CoordResult};
+use crate::github::Pull;
+use crate::judge::{JudgeRole, WakeAction, parse_wake};
+use crate::notify::{Alert, AlertStatus};
+use crate::state::{Reservation, Work, WorkState};
+
+struct Cause {
+    issue: u64,
+    pr: u64,
+    reason: LaneResumeReason,
+}
+
+fn cause_of(action: &ReconcileAction) -> Option<Cause> {
+    let (issue, pr, reason) = match action {
+        ReconcileAction::WakeConflict {
+            pr_number, issue, ..
+        } => (issue, pr_number, LaneResumeReason::Conflict),
+        ReconcileAction::WakeCheckFailed {
+            pr_number, issue, ..
+        } => (issue, pr_number, LaneResumeReason::CheckFailed),
+        ReconcileAction::WakeReviewChangesRequested { pr_number, issue } => {
+            (issue, pr_number, LaneResumeReason::ReviewChangesRequested)
+        }
+        ReconcileAction::InspectStalledLane { .. }
+        | ReconcileAction::VerifyMergedPr { .. }
+        | ReconcileAction::ReviewNotice { .. } => return None,
+    };
+    Some(Cause {
+        issue: (*issue)?,
+        pr: *pr,
+        reason,
+    })
+}
+
+fn wake_context(issue: &Admitted, cause: &Cause, lane: &RepoLaneRow, pull: &Pull) -> Value {
+    json!({
+        "reason": cause.reason.as_str(),
+        "issue": {
+            "number": cause.issue,
+            "title": issue.live.issue.title,
+            "body": issue.live.issue.body,
+        },
+        "pull_request": { "number": cause.pr, "head_sha": pull.head.sha },
+        "lane": {
+            "attempt": lane.attempt_num,
+            "state": lane.state,
+            "exit_cause": lane.exit_cause,
+        },
+    })
+}
+
+impl Engine {
+    pub(super) async fn wake_stopped_lanes(&self, pass: &Pass) -> CoordResult<()> {
+        if !self.allows(Start::Continuation) {
+            return Ok(());
+        }
+        let actions = self.services.reconcile().await?;
+        for entry in &actions {
+            if let ReconcileAction::InspectStalledLane {
+                attempt_id, issue, ..
+            } = &entry.action
+            {
+                self.report_lane(*issue, attempt_id, "stalled").await?;
+            }
+        }
+        self.report_lost_lanes(pass).await?;
+        if !self.has_free_slot(pass).await? {
+            return Ok(());
+        }
+        for cause in actions.iter().filter_map(|entry| cause_of(&entry.action)) {
+            let Some(issue) = self.admitted(cause.issue).await? else {
+                continue;
+            };
+            if Box::pin(self.wake(pass, &issue, &cause)).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn report_lane(&self, issue: u64, attempt: &str, state: &str) -> CoordResult<()> {
+        let Some(issue) = self.admitted(issue).await? else {
+            return Ok(());
+        };
+        let source = format!("lane:{attempt}");
+        let alert: Alert = issue.alert(AlertStatus::NeedsDecision, source, state);
+        self.state.raise(alert, self.now()).await?;
+        Ok(())
+    }
+
+    async fn report_lost_lanes(&self, pass: &Pass) -> CoordResult<()> {
+        for lane in &pass.lanes {
+            let is_lost = lane.state == LaneState::Exited
+                && lane.pr_number.is_none()
+                && latest_lane(&pass.lanes, lane.issue)
+                    .is_some_and(|latest| latest.attempt_id == lane.attempt_id);
+            if is_lost && self.state.started_lane(&lane.attempt_id).await? {
+                self.report_lane(lane.issue, &lane.attempt_id, "no-pull-request")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn wake(&self, pass: &Pass, issue: &Admitted, cause: &Cause) -> CoordResult<bool> {
+        let Some(lane) = latest_lane(&pass.lanes, cause.issue) else {
+            return Ok(false);
+        };
+        let pull = self.github.pull(cause.pr).await?;
+        if !pull.is_open() {
+            return Ok(false);
+        }
+        let reason = cause.reason.as_str();
+        let key = format!(
+            "wake:{}:{}:{}:{}:{reason}",
+            cause.issue, cause.pr, pull.head.sha, issue.live.revision
+        );
+        let settle = |state, status: Option<AlertStatus>| {
+            let work = Work {
+                key: key.clone(),
+                issue: cause.issue,
+                state,
+                payload: String::new(),
+            };
+            let alert = status.map(|status| {
+                issue
+                    .alert(status, format!("wake:{}", cause.pr), &key)
+                    .pull(cause.pr, &pull.head.sha)
+            });
+            self.state.settle_work(work, alert, self.now())
+        };
+        match self.state.work(&key).await?.map(|work| work.state) {
+            Some(WorkState::Done | WorkState::Failed) => return Ok(false),
+            Some(WorkState::Verified) => {}
+            Some(WorkState::Active) | None => {
+                let context = wake_context(issue, cause, lane, &pull);
+                let action = match self.judge_wake(pass, issue, context).await {
+                    Ok(Some(action)) => action,
+                    Ok(None) => return Ok(false),
+                    Err(CoordError::Judge(error)) if error.settles_work() => {
+                        log_declined(cause.issue, "wake", &error);
+                        settle(WorkState::Failed, Some(AlertStatus::NeedsDecision)).await?;
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                };
+                match action {
+                    WakeAction::Wait => settle(WorkState::Done, None).await?,
+                    WakeAction::Escalate => {
+                        settle(WorkState::Done, Some(AlertStatus::NeedsDecision)).await?;
+                    }
+                    WakeAction::Resume => settle(WorkState::Verified, None).await?,
+                }
+                if action != WakeAction::Resume {
+                    return Ok(false);
+                }
+            }
+        }
+        let spent = self.services.review_jobs(Some(cause.pr)).await?.len();
+        if spent >= self.config.budgets.max_review_rounds as usize {
+            settle(WorkState::Failed, Some(AlertStatus::BudgetExhausted)).await?;
+            return Ok(false);
+        }
+        let started = self
+            .resume(issue, (&lane.attempt_id, lane.attempt_num), cause.reason)
+            .await?;
+        match started {
+            LaneStart::Started | LaneStart::Exhausted => settle(WorkState::Done, None).await?,
+            LaneStart::Refused { permanent: true } => {
+                settle(WorkState::Failed, Some(AlertStatus::NeedsDecision)).await?;
+            }
+            LaneStart::Refused { permanent: false } | LaneStart::Unknown | LaneStart::Busy => {}
+        }
+        Ok(started.takes_slot())
+    }
+
+    async fn judge_wake(
+        &self,
+        pass: &Pass,
+        issue: &Admitted,
+        context: Value,
+    ) -> CoordResult<Option<WakeAction>> {
+        let commit = pass
+            .snapshot
+            .repo
+            .default_sha
+            .as_deref()
+            .unwrap_or_default();
+        let question = (JudgeRole::Wake, context);
+        let answer = self.ask(issue, question, (commit, &pass.source)).await?;
+        let decision = answer.map(parse_wake).transpose()?;
+        Ok(decision.map(|decision| {
+            tracing::info!(issue = issue.number(), ?decision, "judged a stopped lane");
+            decision.action
+        }))
+    }
+
+    async fn resume(
+        &self,
+        issue: &Admitted,
+        (attempt, number): (&str, u32),
+        reason: LaneResumeReason,
+    ) -> CoordResult<LaneStart> {
+        let budgets = self.config.budgets;
+        let limits = (number.saturating_sub(1), budgets.max_review_rounds);
+        let action = async {
+            let reserved = self
+                .state
+                .reserve_lane(
+                    issue.number(),
+                    limits,
+                    budgets.max_lane_attempts_per_issue,
+                    self.now(),
+                )
+                .await?;
+            match reserved {
+                Reservation::Granted(job) => {
+                    let resumed = self.services.resume(attempt, reason).await;
+                    self.record_launch(
+                        (issue.number(), job),
+                        resumed.map(|()| Some(attempt.to_owned())),
+                    )
+                    .await
+                }
+                Reservation::Busy => Ok(LaneStart::Busy),
+                Reservation::Exhausted(cap) => {
+                    self.report_exhausted(issue, cap).await?;
+                    Ok(LaneStart::Exhausted)
+                }
+            }
+        };
+        self.admit_action(Start::Continuation, action).await
+    }
+}

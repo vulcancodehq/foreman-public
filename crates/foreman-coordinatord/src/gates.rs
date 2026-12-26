@@ -9,6 +9,25 @@ pub enum GateHit {
     Migration,
 }
 
+/// The gates that a list of paths reaches, each judged apart from the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateHits {
+    pub visual: bool,
+    pub migration: bool,
+}
+
+impl GateHits {
+    const fn worst(self) -> Option<GateHit> {
+        if self.visual {
+            Some(GateHit::Visual)
+        } else if self.migration {
+            Some(GateHit::Migration)
+        } else {
+            None
+        }
+    }
+}
+
 fn file_of(entry: &str) -> &str {
     entry.split_once('#').map_or(entry, |(path, _)| path)
 }
@@ -99,11 +118,27 @@ fn may_name_one_file(left: &PathPattern, right: &PathPattern) -> bool {
     )
 }
 
-fn segments(path: &str) -> Option<Vec<&str>> {
-    let names: Vec<&str> = path
-        .split('/')
+fn names_of(path: &str) -> Vec<&str> {
+    path.split('/')
         .filter(|name| !matches!(*name, "" | "."))
-        .collect();
+        .collect()
+}
+
+/// One spelling for each file that a touch names, or `None` if it names no file. An absolute path
+/// or a path with `..` never equals a plain repository path.
+pub fn touched_file(touch: &str) -> Option<String> {
+    let file = file_of(touch).trim();
+    let names = names_of(file).join("/");
+    match (file.starts_with('/'), names.is_empty()) {
+        _ if file.is_empty() => None,
+        (true, _) => Some(format!("/{names}")),
+        (false, true) => Some(".".to_owned()),
+        (false, false) => Some(names),
+    }
+}
+
+fn segments(path: &str) -> Option<Vec<&str>> {
+    let names = names_of(path);
     let is_inside = !path.starts_with('/') && !names.is_empty() && !names.contains(&"..");
     is_inside.then_some(names)
 }
@@ -222,7 +257,12 @@ impl ChangeGate {
 
     /// Checks declared touches: a path, a directory or a glob, each with an optional `#symbol`.
     pub fn check<'a>(&self, touches: impl IntoIterator<Item = &'a str>) -> Option<GateHit> {
-        self.worst(touches.into_iter().map(|touch| {
+        self.hits(touches).worst()
+    }
+
+    /// Checks declared touches as [`Self::check`] does, but reports both gates.
+    pub fn hits<'a>(&self, touches: impl IntoIterator<Item = &'a str>) -> GateHits {
+        self.judge(touches.into_iter().map(|touch| {
             let path = file_of(touch);
             let mut named = patterns(path)?;
             named.push(literal(path)?);
@@ -232,25 +272,23 @@ impl ChangeGate {
 
     /// Checks the exact names of changed files.
     pub fn check_files<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Option<GateHit> {
-        self.worst(names.into_iter().map(|name| Some(vec![literal(name)?])))
+        self.judge(names.into_iter().map(|name| Some(vec![literal(name)?])))
+            .worst()
     }
 
-    fn worst(&self, entries: impl Iterator<Item = Option<Vec<PathPattern>>>) -> Option<GateHit> {
+    fn judge(&self, entries: impl Iterator<Item = Option<Vec<PathPattern>>>) -> GateHits {
         let hits = |globs: &[PathPattern], named: &[PathPattern]| {
             named
                 .iter()
                 .any(|name| globs.iter().any(|glob| may_name_one_file(name, glob)))
         };
-        let mut found = None;
+        let mut found = GateHits::default();
         for entry in entries {
-            let Some(named) = entry else {
-                return Some(GateHit::Visual);
-            };
-            if hits(&self.visual, &named) {
-                return Some(GateHit::Visual);
-            }
-            if hits(&self.migrations, &named) {
-                found = Some(GateHit::Migration);
+            if let Some(named) = entry {
+                found.visual |= hits(&self.visual, &named);
+                found.migration |= hits(&self.migrations, &named);
+            } else {
+                found.visual = true;
             }
         }
         found

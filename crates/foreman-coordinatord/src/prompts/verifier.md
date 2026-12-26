@@ -16,6 +16,8 @@ Check `draft_markdown` against the issue and the code at `main`:
 6. Every kept choice is verbatim, and every removed one is declared with a reason.
 7. No statement is invented. An unsettled point is an open question.
 
+The draft can leave internal implementation steps to the implementer. Their absence is not a finding if the interfaces, boundaries and coverage rows are clear. Apply each check above in full to a short draft.
+
 Answer with the JSON object that the schema requires:
 
 - `verdict` is `pass` only without findings. Otherwise it is `revise`.

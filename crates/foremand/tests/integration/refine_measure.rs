@@ -1,7 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
@@ -349,6 +350,114 @@ async fn refine_apply_refuses_unverified_or_changed_drafts()
         );
     }
     Ok(())
+}
+
+thread_local! {
+    static REFINE_EVENTS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RefineEvents;
+
+impl RefineEvents {
+    fn record() {
+        static SUBSCRIBER: Once = Once::new();
+        SUBSCRIBER.call_once(|| tracing::subscriber::set_global_default(Self).unwrap());
+        REFINE_EVENTS.take();
+    }
+}
+
+impl tracing::Subscriber for RefineEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "foremand::refine"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(Value);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0[field.name()] = json!(format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0[field.name()] = json!(value);
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0[field.name()] = json!(value);
+            }
+            fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                self.0[field.name()] = json!(value);
+            }
+        }
+        let mut fields = Fields(json!({}));
+        event.record(&mut fields);
+        REFINE_EVENTS.with_borrow_mut(|events| events.push(fields.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
+    let path_line = "Refinement path: routine";
+    for (name, pr_only, dry_run, (from, to), expected) in [
+        ("preview", false, true, ("", ""), Some(("routine", 0, true))),
+        ("live", false, false, ("", ""), Some(("routine", 0, true))),
+        (
+            "PR-only host",
+            true,
+            true,
+            ("", ""),
+            Some(("routine", 0, true)),
+        ),
+        (
+            "gap",
+            false,
+            true,
+            ("- Evidence plan (other): Done-when checks verify.\n", ""),
+            Some(("routine", 1, false)),
+        ),
+        (
+            "path outside the fixed words",
+            false,
+            true,
+            (path_line, "Refinement path: src/private.rs"),
+            Some(("unknown", 1, false)),
+        ),
+        ("malformed", false, true, ("## Foreman", "## Other"), None),
+    ] {
+        let (_dir, mut core, _clock, writer) =
+            build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+        Arc::get_mut(&mut core).unwrap().config.disable_auto_merge = pr_only;
+        seed_visual_apply_issue(&core, &writer).await;
+        let mut request = visual_apply_request(dry_run, "src/core/engine.rs", &[]);
+        request.draft_body = request
+            .draft_body
+            .replace("reads: []", "reads: [src/core/a.rs, src/core/b.rs]")
+            .replacen(from, to, 1);
+        RefineEvents::record();
+        let result = apply_verified(&core, request).await.unwrap();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(path, gaps, applied)| {
+                json!({
+                    "message": "reviewed a draft",
+                    "coordinator_route": if pr_only { "unattributed" } else { "interactive_roles" },
+                    "issue": 60,
+                    "dry_run": dry_run,
+                    "refinement_path": path,
+                    "touches_count": 1,
+                    "reads_count": 2,
+                    "gaps_count": gaps,
+                    "findings_count": gaps,
+                    "applied": applied,
+                })
+            })
+            .collect();
+        assert_eq!(REFINE_EVENTS.take(), expected, "{name}: {result:?}");
+    }
 }
 
 #[tokio::test]

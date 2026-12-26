@@ -1,8 +1,10 @@
+use std::cell::RefCell;
 use std::fs::Permissions;
 use std::future::Future as _;
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::task::Poll;
 
 use foreman_contract::body::valid_foreman_block;
@@ -243,6 +245,126 @@ fn a_draft_that_cannot_be_trusted_is_never_applied() {
             .any(|(op, params)| op == "refine.apply" && params["dry_run"] == false);
         assert!(!live, "{name}");
         assert_eq!(world.alerts(), [alert], "{name}");
+    }
+}
+
+thread_local! {
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ThreadLog;
+
+impl io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        LOG.with_borrow_mut(|log| log.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn record_logs() {
+    static SUBSCRIBER: Once = Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(|| ThreadLog)
+            .init();
+    });
+    LOG.take();
+}
+
+fn verifications() -> Vec<Value> {
+    String::from_utf8(LOG.take())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["target"] == "foreman_coordinatord::refine")
+        .map(|mut event| event["fields"].take())
+        .collect()
+}
+
+#[test]
+fn each_verification_logs_what_only_the_verifier_found() {
+    let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+    let answer = |verdict: &str, findings: &[&Value], touches: &[&str], open_questions: bool| json!({"verdict": verdict, "findings": findings, "touches": touches, "open_questions": open_questions});
+    let logged =
+        |round: u8, verdict: &str, findings: u8, only: u8, gates: [bool; 2], open: bool| {
+            let [visual, migration] = gates;
+            json!({
+                "message": "verified a draft",
+                "issue": ISSUE,
+                "draft_round": round,
+                "coordinator_route": "unattended_judge",
+                "verdict": verdict,
+                "findings_count": findings,
+                "drafter_touches_count": 1,
+                "verifier_touches_count": 1,
+                "verifier_only_touches_count": only,
+                "verifier_only_gate_hit": visual || migration,
+                "verifier_only_visual_gate_hit": visual,
+                "verifier_only_migration_gate_hit": migration,
+                "open_questions": open,
+            })
+        };
+    let drafted = "web/server/listing.ts";
+    let (ui, sql) = ("web/app/page.tsx", "db/migrations/2.sql");
+    let no_gate = [false, false];
+    for (name, touch, answers, expected) in [
+        (
+            "drafted at the migration gate, held at the visual gate",
+            sql,
+            vec![answer("pass", &[], &[ui], false)],
+            vec![logged(1, "pass", 0, 1, [true, false], false)],
+        ),
+        (
+            "drafted at the visual gate, held at the migration gate too",
+            ui,
+            vec![answer("pass", &[], &[sql], false)],
+            vec![logged(1, "pass", 0, 1, [false, true], false)],
+        ),
+        (
+            "revised, then passed",
+            drafted,
+            vec![
+                answer("revise", &[&finding], &["web/server/cache.ts"], false),
+                answer("pass", &[], &["./web//server/listing.ts"], false),
+            ],
+            vec![
+                logged(1, "revise", 1, 1, no_gate, false),
+                logged(2, "pass", 0, 0, no_gate, false),
+            ],
+        ),
+        (
+            "held at a gate",
+            drafted,
+            vec![answer("pass", &[], &[sql], false)],
+            vec![logged(1, "pass", 0, 1, [false, true], false)],
+        ),
+        (
+            "held for a question",
+            drafted,
+            vec![answer("pass", &[], &[drafted], true)],
+            vec![logged(1, "pass", 0, 0, no_gate, true)],
+        ),
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        let answers = Mutex::new(answers.into_iter());
+        let draft = DRAFT.replacen("web/server/listing.ts", touch, 1);
+        world.answer(move |request| {
+            Ok(match request.role {
+                JudgeRole::Drafter => json!({"draft_markdown": draft}),
+                _ => answers.lock().unwrap().next().unwrap(),
+            })
+        });
+        let engine = world.started();
+        record_logs();
+        world.pass(&engine).unwrap();
+        assert_eq!(verifications(), expected, "{name}");
     }
 }
 

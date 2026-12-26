@@ -246,7 +246,7 @@ pub(super) fn draft_structural_gaps(
     let obligations = draft.lane.performance.as_deref().unwrap_or_default();
     let is_bug = is_bug(issue);
     let perf_bug = performance_gaps(&bullets, obligations, is_bug, &mut add);
-    let path = refinement_path(&bullets);
+    let path = refinement_path(&draft.bullets);
     evidence_gaps(&bullets, path, is_bug, perf_bug, &mut add);
     visual_bug_gap(draft, &touches, cfg.visual_qa.as_ref(), is_bug, &mut add);
     intermittent_gaps(bullets.named("Evidence plan (bug)"), &mut add);
@@ -342,8 +342,8 @@ fn performance_gaps(
         })
 }
 
-fn refinement_path<'a>(list: &'a Bullets<'_>) -> Option<&'a str> {
-    list.0
+pub(super) fn refinement_path(bullets: &[String]) -> Option<&str> {
+    bullets
         .first()
         .and_then(|b| b.strip_prefix("Refinement path:"))
         .map(str::trim)

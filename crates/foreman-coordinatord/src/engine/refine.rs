@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use foreman_contract::body::{
     AbsentSection, ForemanBlockProblem, ForemanBlockRead, ForemanLane, read_draft_foreman_block,
     valid_foreman_block,
@@ -11,7 +13,10 @@ use serde_json::{Value, json};
 use super::lanes::gate_status;
 use super::{Admitted, Engine, Pass, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
-use crate::judge::{Finding, JudgeRole, Verdict, is_unchanged, parse_draft, parse_verification};
+use crate::gates::{ChangeGate, GateHits, touched_file};
+use crate::judge::{
+    Finding, JudgeRole, Verdict, Verification, is_unchanged, parse_draft, parse_verification,
+};
 use crate::notify::AlertStatus;
 use crate::state::{VerifiedDraft, Work, WorkState};
 
@@ -53,6 +58,63 @@ impl Subject<'_> {
             "brief": self.brief,
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TouchAttribution {
+    drafter: usize,
+    verifier: usize,
+    verifier_only: usize,
+    /// The gates that the verifier's touches reach and the drafter's touches do not.
+    gates: GateHits,
+}
+
+impl TouchAttribution {
+    fn new(gate: &ChangeGate, drafter: &[String], verifier: &[String]) -> Self {
+        let files = |touches: &[String]| -> BTreeSet<String> {
+            touches.iter().filter_map(|t| touched_file(t)).collect()
+        };
+        let hits = |touches: &[String]| gate.hits(touches.iter().map(String::as_str));
+        let (drafted, verified) = (files(drafter), files(verifier));
+        let (known, found) = (hits(drafter), hits(verifier));
+        Self {
+            drafter: drafted.len(),
+            verifier: verified.len(),
+            verifier_only: verified.difference(&drafted).count(),
+            gates: GateHits {
+                visual: found.visual && !known.visual,
+                migration: found.migration && !known.migration,
+            },
+        }
+    }
+}
+
+fn log_verification(
+    subject: &Subject<'_>,
+    draft_round: usize,
+    drafter: &[String],
+    verification: &Verification,
+) {
+    let touches = TouchAttribution::new(&subject.pass.gate, drafter, &verification.touches);
+    tracing::info!(
+        target: "foreman_coordinatord::refine",
+        issue = subject.issue.number(),
+        draft_round,
+        coordinator_route = "unattended_judge",
+        verdict = match verification.verdict {
+            Verdict::Pass => "pass",
+            Verdict::Revise => "revise",
+        },
+        findings_count = verification.findings.len(),
+        drafter_touches_count = touches.drafter,
+        verifier_touches_count = touches.verifier,
+        verifier_only_touches_count = touches.verifier_only,
+        verifier_only_gate_hit = touches.gates.visual || touches.gates.migration,
+        verifier_only_visual_gate_hit = touches.gates.visual,
+        verifier_only_migration_gate_hit = touches.gates.migration,
+        open_questions = verification.open_questions,
+        "verified a draft"
+    );
 }
 
 fn finding(evidence: impl Into<String>, correction: &str) -> Finding {
@@ -216,7 +278,7 @@ impl Engine {
 
     async fn draft_and_verify(&self, subject: &Subject<'_>) -> CoordResult<Outcome> {
         let mut correction = Value::Null;
-        for _ in 0..MAX_DRAFTS {
+        for draft_round in 1..=MAX_DRAFTS {
             let mut context = subject.context();
             if !correction.is_null() {
                 context["correction"] = correction;
@@ -225,7 +287,7 @@ impl Engine {
                 return Ok(Outcome::OutOfBudget);
             };
             let markdown = parse_draft(answer)?;
-            match Box::pin(self.review(subject, &markdown)).await? {
+            match Box::pin(self.review(subject, &markdown, draft_round)).await? {
                 Review::Accepted(draft) => return Ok(Outcome::Verified(draft)),
                 Review::Held(status) => return Ok(Outcome::Held(status)),
                 Review::OutOfBudget => return Ok(Outcome::OutOfBudget),
@@ -247,7 +309,12 @@ impl Engine {
         self.ask(subject.issue, (role, context), checkout).await
     }
 
-    async fn review(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Review> {
+    async fn review(
+        &self,
+        subject: &Subject<'_>,
+        markdown: &str,
+        draft_round: usize,
+    ) -> CoordResult<Review> {
         let lane = match draft_lane(markdown) {
             Ok(lane) => lane,
             Err(problem) => {
@@ -265,6 +332,7 @@ impl Engine {
             return Ok(Review::OutOfBudget);
         };
         let verification = parse_verification(answer)?;
+        log_verification(subject, draft_round, &lane.touches, &verification);
         let touches = lane.touches.iter().chain(&verification.touches);
         let hit = subject.pass.gate.check(touches.map(String::as_str));
         if let Some(status) = gate_status(hit) {
@@ -353,4 +421,81 @@ fn subject<'a>(
 
 fn stored_draft(work: &Work) -> Option<VerifiedDraft> {
     serde_json::from_str(&work.payload).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foreman_contract::config::parse_config;
+
+    #[test]
+    fn touches_and_gate_hits_are_attributed_to_the_verifier_alone() {
+        let config = parse_config(
+            "contract: 2\nareas: [web]\nmerge: { required_checks: [check] }\nvisual_qa:\n  scenario_dir: qa/scenarios\n  ui_paths:\n    - paths: ['web/app/**']\n      recipes: ['skills/verify-web#home']\n",
+        )
+        .unwrap();
+        let gate = ChangeGate::new(&config, &["db/migrations/**".to_owned()]);
+        let (ui, sql) = ("web/app/page.tsx", "db/migrations/2.sql");
+        let [none, visual, migration, both] =
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(|(visual, migration)| GateHits { visual, migration });
+        for (drafter, verifier, counts, gates) in [
+            (&["a.rs"][..], &["a.rs", ui][..], (1, 2, 1), visual),
+            (&["a.rs"], &[sql], (1, 1, 1), migration),
+            (&["a.rs"], &[ui, sql], (1, 2, 2), both),
+            (&["a.rs"], &["**"], (1, 1, 1), both),
+            (&[sql], &[ui], (1, 1, 1), visual),
+            (&[ui], &[sql], (1, 1, 1), migration),
+            (&[ui], &["**"], (1, 1, 1), migration),
+            (&["**"], &[ui, sql], (1, 2, 2), none),
+            (&["a.rs", ui], &[ui], (2, 1, 0), none),
+            (&[sql], &["db/migrations/3.sql"], (1, 1, 1), none),
+            (&[ui, sql], &["a.rs"], (2, 1, 1), none),
+            (&["a.rs"], &["a.rs", "b.rs"], (1, 2, 1), none),
+            (&["a.rs"], &["a.rs"], (1, 1, 0), none),
+            (&["a.rs#f"], &["a.rs"], (1, 1, 0), none),
+            (&["a.rs"], &["a.rs#f"], (1, 1, 0), none),
+            (&["a.rs#f"], &["a.rs#g"], (1, 1, 0), none),
+            (
+                &["a.rs#f", "a.rs#g"],
+                &["b.rs", "b.rs", "b.rs#f"],
+                (1, 1, 1),
+                none,
+            ),
+            (
+                &["a/b.rs"],
+                &["./a/b.rs", "a//b.rs", "a/./b.rs", " a/b.rs #f"],
+                (1, 1, 0),
+                none,
+            ),
+            (&["./a/b.rs", " a//b.rs"], &["a/b.rs"], (1, 1, 0), none),
+            (&["a/b.rs"], &["A/b.rs"], (1, 1, 1), none),
+            (
+                &["a/b.rs"],
+                &["/a/b.rs", "../a/b.rs", "c/../a/b.rs"],
+                (1, 3, 3),
+                visual,
+            ),
+            (&["a.rs"], &["", "#f", "  "], (1, 0, 0), visual),
+            (&["", "#f"], &["a.rs"], (0, 1, 1), none),
+            (&["."], &["./", ".//."], (1, 1, 0), none),
+            (&["a.rs"], &[], (1, 0, 0), none),
+            (&[], &[ui], (0, 1, 1), visual),
+            (&[], &[], (0, 0, 0), none),
+        ] {
+            let owned =
+                |touches: &[&str]| touches.iter().map(|&t| t.to_owned()).collect::<Vec<_>>();
+            let (drafter_files, verifier_files, verifier_only) = counts;
+            assert_eq!(
+                TouchAttribution::new(&gate, &owned(drafter), &owned(verifier)),
+                TouchAttribution {
+                    drafter: drafter_files,
+                    verifier: verifier_files,
+                    verifier_only,
+                    gates,
+                },
+                "{drafter:?} against {verifier:?}"
+            );
+        }
+    }
 }

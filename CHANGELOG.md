@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.328.0 — 2026-12-26
+
+- fix(review): fail closed on partial split failure and verify merge-plan evidence parity (#2077) ([5642213](https://github.com/vulcancodehq/foreman/commit/56422131c97711f52f7912077cbbd552fa710bee)).
+- feat(telemetry): capture lane occupancy, compaction, token billing and route metadata (#2076) ([10843a4](https://github.com/vulcancodehq/foreman/commit/10843a438bdde0789cbb1cd847fe75042d97b3bf)).
+- fix(coordinatord): accept draft blocks without refreshed\_at and keep bare mirror synced for judge (#2075) ([6af6ad6](https://github.com/vulcancodehq/foreman/commit/6af6ad6ba26457238b68c4a132a376aab004aad4)).
+- fix(vps-observe): use founder control socket path inside prospector-foreman (#2074) ([07f77e0](https://github.com/vulcancodehq/foreman/commit/07f77e0ff9aaa129416ec70c977c3af27c0d703f)).
+- feat(observability): mirror reviewer and QA jobs and live coordinator judge state (#2073) ([24b58f6](https://github.com/vulcancodehq/foreman/commit/24b58f619db19506e5551e2995ce44cea6a2b178)).
+- fix(upgrade): install foreman-pane-bridge in native upgrade (#2072) ([77720b0](https://github.com/vulcancodehq/foreman/commit/77720b0d67f3d372be409f19c58666003bf2fa26)).
+- feat(coordinator): add zero-Tokio foreman-pane-bridge for hc and herdr visibility (#2071) ([60e17ca](https://github.com/vulcancodehq/foreman/commit/60e17ca224ee27dbad48920841d943e3638adcd4)).
+- fix(vps-observe): eliminate macOS /bin/sh trap race in signal and silent-stream tests (#2070) ([1e86f01](https://github.com/vulcancodehq/foreman/commit/1e86f0183594952b99fa0e8e1e6c3a7b2e20c46f)).
+- feat(vps-observe): add zero-Tokio read-only host and guest observation helper (#2069) ([d46daf6](https://github.com/vulcancodehq/foreman/commit/d46daf6ebd9661b273893e7c1b10b31fc1caf589)).
+
 ## 0.327.0 — 2026-12-26
 
 - fix(packaging): refresh third-party notices inventory for foreman-coordinatord (#2068) ([344a528](https://github.com/vulcancodehq/foreman/commit/344a52884461635c712bf6f8718da3780472ec76)).

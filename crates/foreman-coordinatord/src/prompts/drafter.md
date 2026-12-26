@@ -20,7 +20,7 @@ Follow `brief.template`. The draft has these level-two sections, in this order: 
 - `run_surface` is `none` unless a recipe check of the repository applies.
 - Add `performance` only for a workload that `brief.performance` lists.
 
-`## Choices made` settles the design, interfaces and behaviour that the implementer would otherwise choose:
+`## Choices made` specifies contracts, boundaries, interfaces and observable behaviour. Leave internal function decomposition, variable names and step-by-step coding plans to the implementer, unless a design invariant requires one; then state that invariant. Keep each item that this list requires, however short the draft is:
 
 - The first bullet is `Refinement path: <routine|feature|bug|refactor|architecture>` with the reason.
 - One top-level `Done-when coverage:` bullet has one indented row for each Done-when item, in order: `- Item 1: <design element that delivers it>`. Work after the merge is `- Item 2: post-merge: <reference>`.

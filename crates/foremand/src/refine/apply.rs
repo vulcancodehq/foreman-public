@@ -8,6 +8,7 @@ use super::edit::{
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
+    refinement_path,
 };
 use super::lane::is_lane_base;
 use super::snapshot::{
@@ -102,7 +103,36 @@ pub async fn handle_refine_apply(
         draft: &draft,
         validate_visual: p.validate_visual,
     };
-    review.run(live_issue, live_rec, design_gaps, result).await
+    let result = review
+        .run(live_issue, live_rec, design_gaps, result)
+        .await?;
+    log_apply(core.config.disable_auto_merge, &draft, &result);
+    Ok(result)
+}
+
+/// Only a PR-only host can run `foreman-coordinatord`, whose applies look like interactive ones.
+const fn coordinator_route(pr_only: bool) -> &'static str {
+    if pr_only {
+        "unattributed"
+    } else {
+        "interactive_roles"
+    }
+}
+
+fn log_apply(pr_only: bool, draft: &ParsedDraft, result: &RefineResult) {
+    tracing::info!(
+        target: "foremand::refine",
+        coordinator_route = coordinator_route(pr_only),
+        issue = result.issue,
+        dry_run = result.dry_run,
+        refinement_path = refinement_path(&draft.bullets).unwrap_or("unknown"),
+        touches_count = draft.lane.touches.len(),
+        reads_count = draft.lane.reads.as_ref().map_or(0, Vec::len),
+        gaps_count = result.gaps.len(),
+        findings_count = result.findings.len(),
+        applied = result.action == RefineAction::Applied,
+        "reviewed a draft"
+    );
 }
 
 fn unverified_draft(p: &RefineApplyParams) -> Option<String> {

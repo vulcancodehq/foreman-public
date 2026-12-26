@@ -2,6 +2,7 @@ mod docker;
 mod foreman;
 mod health;
 mod host;
+mod sidecar;
 mod transcript;
 mod units;
 
@@ -11,7 +12,7 @@ use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
 use crate::io::Streams;
 use crate::policy::{self, Transcript};
-use crate::request::Request;
+use crate::request::{Request, SidecarKind};
 use crate::session::Session;
 use crate::slots::{self, Pool, Slot};
 use crate::text::push_record;
@@ -54,6 +55,16 @@ pub(crate) fn answer(
             let lanes = foreman::lanes(config, &mut session)?;
             reply(&mut session, &lanes)
         }
+        Request::ForemanSidecars {} => {
+            let sidecars = sidecar::summary(config, &mut session)?;
+            reply(&mut session, &sidecars)
+        }
+        Request::ForemanLogReview { job_id } => {
+            sidecar::transcript(config, &mut session, SidecarKind::Review, &job_id)
+        }
+        Request::ForemanLogQa { assessment_id } => {
+            sidecar::transcript(config, &mut session, SidecarKind::Qa, &assessment_id)
+        }
         Request::ForemanEvents { since } => {
             let _slot = stream(Pool::Events, None)?;
             foreman::events(config, &mut session, since)
@@ -76,5 +87,5 @@ pub(crate) fn answer(
 fn reply(session: &mut Session<'_>, answer: &impl Serialize) -> Result<(), ObserveError> {
     let mut record = Vec::new();
     push_record(&mut record, answer);
-    session.send(&record)
+    session.send(&record, None)
 }

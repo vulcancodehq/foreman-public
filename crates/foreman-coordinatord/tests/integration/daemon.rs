@@ -1,8 +1,8 @@
 use std::fs::Permissions;
 use std::future::Future as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use foreman_contract::body::valid_foreman_block;
@@ -1019,9 +1019,12 @@ fn a_judge_that_may_still_run_keeps_every_other_judge_away() {
     world.answer(|_| Err(JudgeError::StillRunning("fixture".into())));
     let engine = world.started();
     let open = |engine: &Engine| world.rt.block_on(engine.state().open_judges()).unwrap();
-    for _ in 0..3 {
+    for undelivered in [1, 0, 0] {
         assert!(world.pass(&engine).is_err());
         assert_eq!(open(&engine).len(), 1);
+        let health = health_file(&world);
+        assert_eq!(judge_in(&health), (json!(1), Some(drafting())));
+        assert_eq!(health["undelivered_alerts"], undelivered);
     }
     assert_eq!(world.wakes(), 1);
     assert_eq!(world.alerts(), ["circuit_breaker"]);
@@ -1039,6 +1042,86 @@ fn a_judge_that_may_still_run_keeps_every_other_judge_away() {
     let report = world.rt.block_on(engine.emergency_stop());
     assert!(report.judge_killed);
     assert!(open(&engine).is_empty());
+    assert_eq!(judge_in(&health_file(&world)), (json!(0), None));
+}
+
+fn health_file(world: &World) -> Value {
+    serde_json::from_slice(&std::fs::read(world.config().health_file()).unwrap()).unwrap()
+}
+
+/// The number of open judges, and the judge that the health names.
+fn judge_in(health: &Value) -> (Value, Option<Value>) {
+    let named = health.get("active_judge").cloned();
+    (health["open_judges"].clone(), named)
+}
+
+fn drafting() -> Value {
+    json!({"role": "drafter", "issue": ISSUE})
+}
+
+#[test]
+fn the_health_names_a_judge_exactly_while_its_job_is_open() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    let path = world.config().health_file();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reports = Arc::clone(&seen);
+    world.answer(move |request| {
+        let health = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        reports.lock().unwrap().push(judge_in(&health));
+        match request.role {
+            JudgeRole::Drafter => Ok(json!({"draft_markdown": DRAFT})),
+            _ => Err(JudgeError::TimedOut),
+        }
+    });
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    let verifying = json!({"role": "verifier", "issue": ISSUE});
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (json!(1), Some(drafting())),
+            (json!(1), Some(verifying.clone()))
+        ]
+    );
+    assert_eq!(judge_in(&health_file(&world)), (json!(0), None));
+}
+
+#[test]
+fn a_health_file_that_cannot_be_written_keeps_the_answer_and_no_job() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    let path = world.config().health_file();
+    world.answer(move |_| {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Err(JudgeError::Stopped)
+    });
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    let open = world.rt.block_on(engine.state().open_judges()).unwrap();
+    assert!(open.is_empty(), "the job is released");
+    assert_eq!(world.wakes(), 1);
+}
+
+#[test]
+fn a_cancelled_judge_is_not_named_any_more() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    world.judge.hang.store(true, Ordering::SeqCst);
+    let engine = world.started();
+    world.rt.block_on(async {
+        {
+            let mut pass = Box::pin(engine.pass());
+            tokio::select! {
+                _ = &mut pass => panic!("the judge hangs"),
+                () = world.judge.hanging.notified() => {}
+            }
+            let health = engine.health().await.unwrap();
+            assert_eq!(health.active_judge.unwrap().issue, ISSUE);
+        }
+        assert_eq!(engine.health().await.unwrap().active_judge, None);
+    });
 }
 
 #[test]

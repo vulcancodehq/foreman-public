@@ -116,12 +116,13 @@ An emergency stop cancels queued launches and reviews, stops lanes and the judge
 
 Each step runs even if another one fails, also without a Telegram token or a readable database. The report and the interlock file list every failure, and the command then exits with status `1`. A running daemon stays stopped until you restart it, so `undrain` fails after an emergency stop.
 
-The daemon writes `<state_dir>/health.json` after each pass and before each judge job, at least every `heartbeat_secs` while no job runs. Watch it from outside the daemon:
+The daemon writes `<state_dir>/health.json` after each pass and when a judge job starts or ends, at least every `heartbeat_secs` while no job runs. Watch it from outside the daemon:
 
 - `loop_heartbeat_at` is the time of the last write. It does not change while a judge runs, so allow for `wake_timeout_secs`.
 - `daemon_sync_age` and `oldest_undelivered_alert_age` are in seconds.
 - `draining` and `emergency_stopped` give the mode.
 - `wakes_today`, `open_judges`, `open_lanes`, `undelivered_alerts` and `uncertain_alerts` are counters.
+- `active_judge` is present only while a judge job is open. It has the `role` (`drafter`, `verifier` or `wake`) and the `issue`. It stays if the judge may still run after its job failed.
 
 ## Host observer
 
@@ -140,40 +141,44 @@ vps-observer ALL=(root) NOPASSWD: /usr/local/libexec/vps-observe ""
 
 It reads one JSON object from stdin, up to the end of input: at most 4 KiB within 2 seconds, without duplicate or unknown keys. It prints one JSON object per line.
 
-| `verb`                                                                                       | Other fields                        | Answer                                                                  |
-| -------------------------------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------- |
-| `docker-ps`, `unit-status`, `host-health`, `coord-health`, `foreman-status`, `foreman-lanes` |                                     | One summary                                                             |
-| `foreman-events`                                                                             | `since` (`0`)                       | Events after this sequence number, without prose                        |
-| `docker-logs`                                                                                | `container`, `tail` (`100`)         | `{"stream", "text", "event"}` for each line, `event` if text is missing |
-| `unit-logs`                                                                                  | `unit` (with `.service`), `tail`    | The same                                                                |
-| `foreman-log-lane`                                                                           | `attempt_id`, a lowercase UUID (v4) | Lane log records; messages of `foreman` itself have stream `command`    |
+| `verb`                                                                                                           | Other fields                           | Answer                                                                                |
+| ---------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------- |
+| `docker-ps`, `unit-status`, `host-health`, `coord-health`, `foreman-status`, `foreman-lanes`, `foreman-sidecars` |                                        | One summary                                                                           |
+| `foreman-log-review`                                                                                             | `job_id`, a lowercase UUID (v4)        | `{"status", "capture_status", "records"}` with all stored output of a Pair review job |
+| `foreman-log-qa`                                                                                                 | `assessment_id`, a lowercase UUID (v4) | The same for a Visual QA assessment                                                   |
+| `foreman-events`                                                                                                 | `since` (`0`)                          | Events after this sequence number, without prose                                      |
+| `docker-logs`                                                                                                    | `container`, `tail` (`100`)            | `{"stream", "text", "event"}` for each line, `event` if text is missing               |
+| `unit-logs`                                                                                                      | `unit` (with `.service`), `tail`       | The same                                                                              |
+| `foreman-log-lane`                                                                                               | `attempt_id`, a lowercase UUID (v4)    | Lane log records; messages of `foreman` itself have stream `command`                  |
 
-Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB.
+`foreman-sidecars` lists the review jobs and Visual QA assessments among the 50 newest telemetry records. Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB.
 
-The last three verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. All keys are required:
+`docker-logs`, `unit-logs` and the `foreman-log-*` verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. `foreman_log_review` and `foreman_log_qa` are `false` if they are absent. All other keys are required:
 
 ```json
 {
   "version": 1,
   "docker_logs": ["vmalert"],
   "unit_logs": ["foreman-tier4-viewer.service"],
-  "foreman_log_lane": false
+  "foreman_log_lane": false,
+  "foreman_log_review": false,
+  "foreman_log_qa": false
 }
 ```
 
 `docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
 
-Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input or produce a summary. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
+Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input, produce a summary or read a review or QA transcript. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
 
 ## Pane bridge
 
-`foreman-pane-bridge` shows running lanes in read-only panes of `hc`, `herdr` or both. It works on any host with Foreman, changes nothing in Foreman and acknowledges no notice. The native tarball has it as `bin/foreman-pane-bridge`, and `foreman upgrade` and the Homebrew formula install it. Run it as the founder:
+`foreman-pane-bridge` shows running lanes, Pair review jobs and Visual QA assessments in read-only panes of `hc`, `herdr` or both. It works on any host with Foreman, changes nothing in Foreman and acknowledges no notice. The native tarball has it as `bin/foreman-pane-bridge`, and `foreman upgrade` and the Homebrew formula install it. Run it as the founder:
 
 ```sh
 foreman-pane-bridge run --backend hc --backend herdr --parent "$HC_TERMINAL_ID"
 ```
 
-On an unattended host, the observer account reads through `vps-observe` instead. A pane then also shows the last reported health of `foreman-coordinatord`:
+On an unattended host, the observer account reads through `vps-observe` instead. A pane then also shows the last reported health of `foreman-coordinatord`, and the judge while one is open:
 
 ```sh
 foreman-pane-bridge run --source vps-observe
@@ -189,17 +194,24 @@ foreman-pane-bridge run --source vps-observe
 | `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
 | `--coord-health-file`                                        | Read the coordinator's `health.json` directly; needs `--repo`                                                                                                                               |
 | `--coord-health-interval-secs`, `--reconcile-interval-secs`  | Seconds between reads of the health (`12`) and of the lanes (`60`)                                                                                                                          |
+| `--sidecar-interval-secs`                                    | Seconds between reads of the review jobs, the assessments and their transcripts (`12`)                                                                                                      |
 | `--foreman-bin`, `--hc-bin`, `--herdr-bin`, `--follower-bin` | Absolute paths. By default the bridge looks beside itself, then in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`, never in `PATH`. The follower is the bridge itself |
 | `--sudo-bin`, `--vps-observe-bin`                            | Absolute paths (`/usr/bin/sudo`, `/usr/local/libexec/vps-observe`)                                                                                                                          |
 
-The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the state of its lane:
+Locally, the bridge reads review jobs and assessments from the sockets of `foreman-reviewerd` and `foreman-qad`, and accepts only the service account of each. `PAIR_REVIEWER_SOCKET`, `PAIR_REVIEWER_UID`, `PAIR_QA_FOUNDER_SOCKET` and `PAIR_QA_UID` replace these, as for `foreman logs`. A sidecar that is not installed is left out.
 
-- A pane of a finished lane stays for 30 minutes. A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes stay; `state.json` keeps a summary of the last 50 that had to go.
+- Only a job that is queued or runs gets a new pane. The pane then shows how the job ends. A running job that is not listed for 10 minutes shows `not listed any more, outcome unknown`.
+- The output of a review or an assessment appears after each model call ends, not while it runs. It is read a last time after the job ends.
+- If the host policy refuses a transcript, its pane says so and shows only the state. The bridge asks for it again after a restart.
+
+The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the state of its lane or job:
+
+- A pane of a finished lane or job stays for 30 minutes. A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
 - `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
 - Lines are free of terminal controls and cut to 4 KiB. A slow pane loses old lines and says how many.
 - `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
 
-After a restart with the same `--source` and `--repo`, the bridge shows the lanes it still tracks again. With another source or repository it starts without them.
+After a restart with the same `--source` and `--repo`, the bridge shows the lanes and jobs it still tracks again. With another source or repository it starts without them.
 
 In `hc`, the bridge removes only terminals whose labels prove that they are its own. In `herdr`, the follower replaces the shell of a new pane, and `herdr` removes the pane when the follower ends: when the lane expires, when the bridge stops or if you press Ctrl-C. The bridge never closes a `herdr` pane itself, and after a restart it creates new ones. If a follower does not start, or `herdr` gives no usable answer about a new pane, the pane can stay open as a shell that you can close. After three such attempts in a row, the bridge creates no more for that lane until it restarts.
 

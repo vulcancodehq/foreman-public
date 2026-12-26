@@ -1,12 +1,14 @@
 //! The JSON that both sources share.
 
 use chrono::DateTime;
+use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
 use foreman_protocol::{LaneAccount, LaneState};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{
-    LaneRow, LogEnding, LogLine, LogRecord, LogStream, StatusSnapshot, attempt_id, is_repo,
+    LaneRow, LogEnding, LogLine, LogRecord, LogStream, ReviewState, SidecarRow, SidecarSnapshot,
+    SidecarStatus, SidecarTranscript, StatusSnapshot, canonical_id, is_repo,
 };
 use crate::text::{MAX_DISPLAY_BYTES, clean, code};
 
@@ -48,7 +50,7 @@ fn lane(value: &Value) -> Option<LaneRow> {
     let row = Row::deserialize(value).ok()?;
     is_repo(&row.repo).then_some(())?;
     Some(LaneRow {
-        attempt: attempt_id(&row.attempt_id)?,
+        attempt: canonical_id(&row.attempt_id)?,
         repo: row.repo,
         issue: row.issue,
         attempt_num: row.attempt_num,
@@ -124,7 +126,7 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
             stream,
             text: clean(text, MAX_DISPLAY_BYTES),
         },
-        (None, Some(event)) => LogLine::meta(capture_line(event, &record)),
+        (None, Some(event)) => LogLine::meta(capture_line(event, record.capture_status.as_deref())),
         (None, None) => return None,
     };
     let starts = event.as_deref() == Some("generation_start");
@@ -141,8 +143,8 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
     })
 }
 
-fn capture_line(event: &str, record: &Record) -> String {
-    match record.capture_status.as_deref().and_then(code) {
+fn capture_line(event: &str, status: Option<&str>) -> String {
+    match status.and_then(code) {
         Some(status) => format!("[{event}: {status}]"),
         None => format!("[{event}]"),
     }
@@ -151,9 +153,141 @@ fn capture_line(event: &str, record: &Record) -> String {
 pub(super) fn oversized() -> LogRecord {
     LogRecord {
         position: None,
-        line: LogLine::meta("[record_suppressed]"),
+        line: suppressed(),
         ending: None,
         designer: false,
         model: None,
     }
+}
+
+fn suppressed() -> LogLine {
+    LogLine::meta("[record_suppressed]")
+}
+
+/// A review job as `foreman-reviewerd` or `vps-observe` reports it.
+#[derive(Deserialize)]
+struct ReviewRow {
+    job_id: String,
+    repo: String,
+    pr: u64,
+    kind: String,
+    round: u32,
+    state: ReviewState,
+    current_phase: Option<String>,
+    verdict: Option<String>,
+    model: Option<String>,
+    error_code: Option<String>,
+}
+
+pub(super) fn review(value: &Value) -> Option<SidecarRow> {
+    let row = ReviewRow::deserialize(value).ok()?;
+    let short = |text: Option<String>| text.as_deref().and_then(code);
+    is_repo(&row.repo).then_some(())?;
+    Some(SidecarRow {
+        id: canonical_id(&row.job_id)?,
+        repo: row.repo,
+        pr: Some(row.pr),
+        model: short(row.model),
+        error: short(row.error_code),
+        status: SidecarStatus::Review {
+            is_discussion: row.kind == "discuss",
+            round: row.round,
+            state: row.state,
+            phase: short(row.current_phase),
+            verdict: short(row.verdict),
+        },
+    })
+}
+
+/// An assessment as `foreman-qad` or `vps-observe` reports it.
+#[derive(Deserialize)]
+struct AssessmentRow {
+    assessment_id: String,
+    repo: String,
+    pr: Option<u64>,
+    status: AssessmentStatus,
+    screens_total: u64,
+    screens_passed: u64,
+    screens_failed: u64,
+    model: Option<String>,
+    error_code: Option<String>,
+}
+
+pub(super) fn assessment(value: &Value) -> Option<SidecarRow> {
+    let row = AssessmentRow::deserialize(value).ok()?;
+    is_repo(&row.repo).then_some(())?;
+    Some(SidecarRow {
+        id: canonical_id(&row.assessment_id)?,
+        repo: row.repo,
+        pr: row.pr,
+        model: row.model.as_deref().and_then(code),
+        error: row.error_code.as_deref().and_then(code),
+        status: SidecarStatus::Qa {
+            status: row.status,
+            passed: row.screens_passed,
+            failed: row.screens_failed,
+            total: row.screens_total,
+        },
+    })
+}
+
+pub(super) fn sidecars(answer: &[u8]) -> Option<SidecarSnapshot> {
+    let answer: Value = serde_json::from_slice(answer).ok()?;
+    let reviews = answer.get("reviews")?.as_array()?.iter();
+    let assessments = answer.get("assessments")?.as_array()?.iter();
+    Some(SidecarSnapshot {
+        rows: reviews
+            .filter_map(review)
+            .chain(assessments.filter_map(assessment))
+            .collect(),
+        failures: Vec::new(),
+    })
+}
+
+#[derive(Deserialize)]
+struct SidecarRecord {
+    stream: String,
+    text: Option<String>,
+    event: Option<String>,
+    capture_status: Option<String>,
+}
+
+/// Shows every record as one line, so that lines count records.
+pub(super) fn sidecar_line(record: &[u8]) -> LogLine {
+    serde_json::from_slice(record).map_or_else(|_| suppressed(), |record| sidecar_display(&record))
+}
+
+fn sidecar_display(record: &SidecarRecord) -> LogLine {
+    let stream = match record.stream.as_str() {
+        "stdout" => LogStream::Stdout,
+        "stderr" => LogStream::Stderr,
+        _ => LogStream::Meta,
+    };
+    if let Some(text) = &record.text {
+        let text = clean(text, MAX_DISPLAY_BYTES);
+        return LogLine { stream, text };
+    }
+    let event = record.event.as_deref().and_then(code);
+    event.map_or_else(suppressed, |event| {
+        LogLine::meta(capture_line(&event, record.capture_status.as_deref()))
+    })
+}
+
+#[derive(Deserialize)]
+struct TranscriptAnswer {
+    status: TranscriptStatus,
+    capture_status: Option<CaptureStatus>,
+    records: Vec<SidecarRecord>,
+}
+
+pub(super) fn transcript(answer: &[u8]) -> Option<SidecarTranscript> {
+    let answer: TranscriptAnswer = serde_json::from_slice(answer).ok()?;
+    let records = answer.records.iter();
+    Some(SidecarTranscript {
+        status: answer.status,
+        capture_status: answer.capture_status,
+        lines: records.map(sidecar_display).collect(),
+        next_cursor: None,
+        full_snapshot: true,
+    })
 }

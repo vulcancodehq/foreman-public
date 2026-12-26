@@ -11,10 +11,12 @@ use crate::follower::{self, FollowerError};
 use crate::model::{AgentId, is_repo};
 use crate::observer::ObserverConfig;
 use crate::signals;
-use crate::source::{ForemanSource, LocalForemanSource, VPS_REPO, VpsObserveSource};
+use crate::source::{
+    ForemanSource, LocalForemanSource, SidecarSockets, VPS_REPO, VpsObserveSource,
+};
 use crate::store::Scope;
 
-/// Mirrors Foreman lanes into read-only panes of `hc` and `herdr`.
+/// Mirrors Foreman lanes, reviews and Visual QA into read-only panes of `hc` and `herdr`.
 #[derive(Debug, Parser)]
 #[command(name = "foreman-pane-bridge", version)]
 pub struct Cli {
@@ -70,6 +72,9 @@ struct RunArgs {
     coord_health_interval_secs: i64,
     #[arg(long, value_name = "N", default_value_t = 60, value_parser = seconds())]
     reconcile_interval_secs: i64,
+    /// Seconds between reads of the review jobs and the Visual QA assessments.
+    #[arg(long, value_name = "N", default_value_t = 12, value_parser = seconds())]
+    sidecar_interval_secs: i64,
 }
 
 /// Programs are never looked up in `PATH`.
@@ -198,7 +203,10 @@ impl RunArgs {
             })
         } else {
             let foreman = installed("foreman", self.programs.foreman_bin.take())?;
-            Arc::new(LocalForemanSource { foreman })
+            Arc::new(LocalForemanSource {
+                foreman,
+                sidecars: SidecarSockets::from_env(),
+            })
         };
         let programs = self.backends()?;
         let follower = match self.programs.follower_bin.take() {
@@ -245,6 +253,7 @@ impl RunArgs {
                 repo: self.repo.clone(),
                 coordinator: coordinator.map(|id| (id, self.coord_health_interval_secs * 1000)),
                 reconcile_ms: self.reconcile_interval_secs * 1000,
+                sidecar_ms: Some(self.sidecar_interval_secs * 1000),
             },
             health_file: self.coord_health_file.take(),
         })

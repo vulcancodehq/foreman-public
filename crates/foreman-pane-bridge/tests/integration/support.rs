@@ -147,6 +147,11 @@ impl Host {
             command.arg(format!("--{tool}-bin"));
             command.arg(self.root.join(tool));
         }
+        for sidecar in ["PAIR_REVIEWER", "PAIR_QA"] {
+            command.env_remove(format!("{sidecar}_UID"));
+        }
+        command.env("PAIR_REVIEWER_SOCKET", self.root.join("reviewer.sock"));
+        command.env("PAIR_QA_FOUNDER_SOCKET", self.root.join("qa.sock"));
         let child = command.args(args).stdin(Stdio::null()).spawn().unwrap();
         Bridge(child)
     }

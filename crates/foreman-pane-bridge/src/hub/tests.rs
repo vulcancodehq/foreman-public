@@ -5,7 +5,7 @@ use foreman_ipc::{bind_unix_socket, ensure_private_dir_tree};
 use tempfile::TempDir;
 
 use super::*;
-use crate::model::{AgentState, attempt_id};
+use crate::model::{AgentState, canonical_id};
 use crate::wire::StateUpdate;
 
 struct Rig {
@@ -15,7 +15,7 @@ struct Rig {
 }
 
 fn key(backend: BackendKind) -> PaneKey {
-    let attempt = attempt_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
+    let attempt = canonical_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
     let id = AgentId::lane(attempt);
     PaneKey { backend, id }
 }

@@ -21,9 +21,10 @@ pub fn view(id: AgentId, repo: &str, health: &CoordinatorHealth, now: i64) -> Ag
     } else if let Some(age) = sync.filter(|&age| age > SYNC_STALE_SECS) {
         (AgentState::Blocked, format!("daemon sync stale ({age}s)"))
     } else if health.draining {
-        (AgentState::Idle, "draining".to_owned())
+        judging(health, sync).unwrap_or((AgentState::Idle, "draining".to_owned()))
     } else {
-        (AgentState::Idle, watching(health, sync))
+        let watching = format!("watching ({})", activity(health, sync));
+        judging(health, sync).unwrap_or((AgentState::Idle, watching))
     };
     let name = repo.rsplit('/').next().unwrap_or(repo);
     AgentView {
@@ -39,17 +40,16 @@ pub fn view(id: AgentId, repo: &str, health: &CoordinatorHealth, now: i64) -> Ag
     }
 }
 
-fn watching(health: &CoordinatorHealth, sync: Option<i64>) -> String {
+fn activity(health: &CoordinatorHealth, sync: Option<i64>) -> String {
     let sync = sync.map_or("unknown".to_owned(), |age| format!("{age}s"));
-    let judge = health.active_judge.as_ref().and_then(|judge| {
-        let role = code(&judge.role)?;
-        Some(format!(", judge {role} #{}", judge.issue))
-    });
-    format!(
-        "watching (sync {sync}, wakes {}{})",
-        health.wakes_today,
-        judge.unwrap_or_default()
-    )
+    format!("sync {sync}, wakes {}", health.wakes_today)
+}
+
+fn judging(health: &CoordinatorHealth, sync: Option<i64>) -> Option<(AgentState, String)> {
+    let judge = health.active_judge.as_ref()?;
+    let role = code(&judge.role)?;
+    let message = format!("judge {role} #{} ({})", judge.issue, activity(health, sync));
+    Some((AgentState::Working, message))
 }
 
 #[cfg(test)]
@@ -60,21 +60,53 @@ mod tests {
 
     #[test]
     fn the_last_report_is_never_shown_as_fresher_than_it_is() {
-        use AgentState::{Blocked, Error, Idle};
+        use AgentState::{Blocked, Error, Idle, Working};
         let base = json!({
             "loop_heartbeat_at": 10_000, "daemon_sync_age": 5, "oldest_undelivered_alert_age": null,
             "draining": false, "emergency_stopped": false, "wakes_today": 3, "open_judges": 0,
             "open_lanes": 1, "undelivered_alerts": 0, "uncertain_alerts": 0,
             "oldest_undelivered_at": null,
         });
-        let judge = json!({"active_judge": {"role": "review", "issue": 12}});
+        let judge = json!({"role": "wake", "issue": 12});
+        let judging =
+            |field: &str, value: serde_json::Value| json!({"active_judge": judge, field: value});
         for (change, now, state, message) in [
             (json!({}), 10_002, Idle, "watching (sync 5s, wakes 3)"),
             (
-                judge,
+                json!({"active_judge": judge}),
+                10_000,
+                Working,
+                "judge wake #12 (sync 5s, wakes 3)",
+            ),
+            (
+                judging("draining", json!(true)),
+                10_000,
+                Working,
+                "judge wake #12 (sync 5s, wakes 3)",
+            ),
+            (
+                judging("undelivered_alerts", json!(1)),
+                10_000,
+                Blocked,
+                "undelivered alerts (1)",
+            ),
+            (
+                judging("daemon_sync_age", json!(901)),
+                10_000,
+                Blocked,
+                "daemon sync stale (901s)",
+            ),
+            (
+                judging("emergency_stopped", json!(true)),
+                10_000,
+                Error,
+                "emergency stop",
+            ),
+            (
+                json!({"active_judge": {"role": "free text", "issue": 12}}),
                 10_000,
                 Idle,
-                "watching (sync 5s, wakes 3, judge review #12)",
+                "watching (sync 5s, wakes 3)",
             ),
             (
                 json!({"daemon_sync_age": null}),

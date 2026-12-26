@@ -6,7 +6,15 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::{CoordError, CoordResult};
+use crate::judge::JudgeRole;
 use crate::state::Counters;
+
+/// The judge job that is open now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ActiveJudge {
+    pub role: JudgeRole,
+    pub issue: u64,
+}
 
 /// Ages are in seconds. A stale `loop_heartbeat_at` means that the loop hangs or is gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -18,6 +26,8 @@ pub struct HealthReport {
     pub emergency_stopped: bool,
     #[serde(flatten)]
     pub counters: Counters,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_judge: Option<ActiveJudge>,
 }
 
 pub fn write_health(path: &Path, report: &HealthReport) -> CoordResult<()> {

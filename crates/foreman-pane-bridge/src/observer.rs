@@ -4,8 +4,9 @@
 mod entry;
 mod follow;
 mod health;
+mod sidecar;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use foreman_protocol::LaneState;
 use serde::{Deserialize, Serialize};
@@ -13,10 +14,11 @@ use uuid::Uuid;
 
 pub use entry::{Entry, Gate, Phase, Warning};
 use follow::Follows;
+pub use sidecar::{SidecarEntry, TranscriptAnswer};
 
 use crate::model::{
     AgentId, AgentView, CoordinatorHealth, LaneRow, LogLine, LogRecord, ObserverEvent,
-    SequencedEvent, StatusSnapshot,
+    SequencedEvent, SidecarSnapshot, StatusSnapshot,
 };
 use crate::source::{LogEnd, Query};
 
@@ -45,6 +47,8 @@ pub struct ObserverConfig {
     /// The coordinator whose health is read, with the interval.
     pub coordinator: Option<(AgentId, i64)>,
     pub reconcile_ms: i64,
+    /// The interval of reading review jobs, assessments and their transcripts, if they are shown.
+    pub sidecar_ms: Option<i64>,
 }
 
 /// A retained pane that had to make room.
@@ -62,6 +66,8 @@ pub struct Evicted {
 pub struct Ledger {
     pub last_applied_seq: Option<i64>,
     pub entries: BTreeMap<AgentId, Entry>,
+    #[serde(default)]
+    pub sidecars: BTreeMap<AgentId, SidecarEntry>,
     pub history: VecDeque<Evicted>,
 }
 
@@ -75,7 +81,9 @@ pub enum Input {
     EventsEnded(u64),
     Log(u64, LogRecord),
     LogEnded(u64, LogEnd),
-    /// The founder closed every pane of an ended lane.
+    Sidecars(Option<SidecarSnapshot>),
+    Transcript(AgentId, TranscriptAnswer),
+    /// The founder closed every pane of an ended agent.
     Dismissed(AgentId),
 }
 
@@ -140,6 +148,8 @@ pub struct Observer {
     asked_lanes: Vec<String>,
     health: Option<CoordinatorHealth>,
     health_due_at: Option<i64>,
+    polls: sidecar::Polls,
+    sidecars_due_at: Option<i64>,
     next_token: u64,
     effects: Vec<Effect>,
 }
@@ -149,6 +159,8 @@ impl Observer {
     pub fn new(config: ObserverConfig, ledger: Ledger) -> Self {
         let mut observer = Self {
             health_due_at: config.coordinator.as_ref().map(|_| 0),
+            sidecars_due_at: config.sidecar_ms.map(|_| 0),
+            polls: sidecar::Polls::default(),
             config,
             ledger,
             link: Link::Down { retry_at: 0 },
@@ -165,6 +177,9 @@ impl Observer {
         let mut entries = std::mem::take(&mut observer.ledger.entries);
         entries.retain(|_, entry| observer.wants(&entry.repo));
         observer.ledger.entries = entries;
+        let mut sidecars = std::mem::take(&mut observer.ledger.sidecars);
+        sidecars.retain(|_, entry| observer.wants(&entry.row.repo));
+        observer.ledger.sidecars = sidecars;
         observer
     }
 
@@ -180,7 +195,9 @@ impl Observer {
             let repo = id.as_str().trim_start_matches("coord:");
             health::view(id.clone(), repo, health, now_ms / 1000)
         });
+        let sidecars = self.ledger.sidecars.values().map(SidecarEntry::view);
         lanes
+            .chain(sidecars)
             .chain(coordinator)
             .map(|view| (view.id.clone(), view))
             .collect()
@@ -207,8 +224,19 @@ impl Observer {
                 self.effects
                     .extend(self.follows.on_end(token, end, live, now));
             }
+            Input::Sidecars(snapshot) => self.on_sidecars(snapshot, now),
+            Input::Transcript(id, answer) => {
+                let every = self.config.sidecar_ms.unwrap_or_default();
+                if let Some(entry) = self.ledger.sidecars.get(&id) {
+                    let lines = self.polls.answer(entry, answer, (now, every));
+                    let shown = lines.into_iter().map(|line| Effect::Show(id.clone(), line));
+                    self.effects.extend(shown);
+                }
+            }
             Input::Dismissed(id) => {
-                if self.ledger.entries.get(&id).is_some_and(|e| !e.is_live()) {
+                let lane = self.ledger.entries.get(&id).map(Entry::is_live);
+                let sidecar = self.ledger.sidecars.get(&id).map(SidecarEntry::is_live);
+                if lane.or(sidecar) == Some(false) {
                     self.forget(&id);
                 }
             }
@@ -248,6 +276,55 @@ impl Observer {
             self.effects.push(Effect::Ask(Query::Health));
         }
         self.follow_entries(now);
+        self.poll_sidecars(now);
+    }
+
+    fn poll_sidecars(&mut self, now: i64) {
+        let Some(every) = self.config.sidecar_ms else {
+            return;
+        };
+        if self.sidecars_due_at.is_some_and(|due| due <= now) {
+            self.sidecars_due_at = None;
+            let repo = self.config.repo.clone();
+            self.effects.push(Effect::Ask(Query::Sidecars { repo }));
+        }
+        let after_panes_reopened = now + every;
+        for (id, entry) in &self.ledger.sidecars {
+            self.polls.start(id.clone(), after_panes_reopened);
+            self.effects.extend(self.polls.ask(entry, now));
+        }
+    }
+
+    /// Updates tracked jobs, and starts to track the ones that run.
+    fn on_sidecars(&mut self, snapshot: Option<SidecarSnapshot>, now: i64) {
+        self.sidecars_due_at = self.config.sidecar_ms.map(|every| now + every);
+        let Some(snapshot) = snapshot else { return };
+        let mut listed = BTreeSet::new();
+        for row in snapshot.rows {
+            let id = row.agent_id();
+            if !self.wants(&row.repo) {
+                continue;
+            }
+            listed.insert(id.clone());
+            if let Some(entry) = self.ledger.sidecars.get_mut(&id) {
+                let before = (entry.is_live(), entry.is_lost);
+                entry.update(row, now);
+                if before != (entry.is_live(), entry.is_lost) {
+                    self.polls.hurry(&id, now);
+                }
+            } else if row.is_active() {
+                self.polls.start(id.clone(), now);
+                self.ledger.sidecars.insert(id, SidecarEntry::new(row));
+            }
+        }
+        for (id, entry) in &mut self.ledger.sidecars {
+            if entry.is_live() && !listed.contains(id) {
+                entry.miss(now);
+                if !entry.is_live() {
+                    self.polls.hurry(id, now);
+                }
+            }
+        }
     }
 
     fn follow_entries(&mut self, now: i64) {
@@ -270,11 +347,13 @@ impl Observer {
     }
 
     fn expire(&mut self, now: i64) {
-        let entries = &self.ledger.entries;
-        let expired: Vec<_> = entries
-            .values()
-            .filter(|entry| entry.expires_at().is_some_and(|at| at <= now))
-            .map(Entry::id)
+        let lanes = self.ledger.entries.iter();
+        let sidecars = self.ledger.sidecars.iter();
+        let expired: Vec<_> = lanes
+            .map(|(id, entry)| (id, entry.expires_at()))
+            .chain(sidecars.map(|(id, entry)| (id, entry.expires_at())))
+            .filter(|(_, expires_at)| expires_at.is_some_and(|at| at <= now))
+            .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
             self.forget(&id);
@@ -284,11 +363,20 @@ impl Observer {
     /// Makes room for new panes. The notices of Foreman stay open.
     fn evict(&mut self, now: i64) {
         loop {
-            let retained = self.ledger.entries.values().filter(|e| !e.is_live());
+            let lanes = self.ledger.entries.values();
+            let lanes = lanes.filter_map(|e| Some((e.retained_at?, e.id())));
+            let sidecars = self.ledger.sidecars.values();
+            let sidecars = sidecars.filter_map(|e| Some((e.retained_at?, e.row.agent_id())));
+            let retained = lanes.chain(sidecars);
             if retained.clone().count() <= MAX_RETAINED {
                 return;
             }
-            let Some(view) = retained.min_by_key(|e| e.retained_at).map(Entry::view) else {
+            let Some((_, oldest)) = retained.min() else {
+                return;
+            };
+            let lane = self.ledger.entries.get(&oldest).map(Entry::view);
+            let sidecar = || self.ledger.sidecars.get(&oldest).map(SidecarEntry::view);
+            let Some(view) = lane.or_else(sidecar) else {
                 return;
             };
             self.forget(&view.id);
@@ -307,6 +395,8 @@ impl Observer {
 
     fn forget(&mut self, id: &AgentId) {
         self.ledger.entries.remove(id);
+        self.ledger.sidecars.remove(id);
+        self.polls.remove(id);
         self.effects.extend(self.follows.remove(id));
     }
 

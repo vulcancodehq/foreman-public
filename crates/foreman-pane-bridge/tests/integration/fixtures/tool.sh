@@ -97,7 +97,9 @@ observe() {
     *foreman-lanes*) cat "$dir/lanes.json" ;;
     *foreman-events*) exec cat "$dir/feed" ;;
     *coord-health*) cat "$dir/health.json" ;;
-    *foreman-log-lane*)
+    *foreman-sidecars*) cat "$dir/sidecars.json" ;;
+    *foreman-log-qa*) cat "$dir/qa_log.json" ;;
+    *foreman-log-lane* | *foreman-log-review*)
       echo "vps-observe: transcript_disabled: the policy does not grant this transcript" >&2
       exit 2
       ;;

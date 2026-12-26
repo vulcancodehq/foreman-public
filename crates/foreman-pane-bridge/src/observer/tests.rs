@@ -3,6 +3,8 @@ use foreman_protocol::LaneState;
 use super::*;
 use crate::model::{AgentState, BlockedKind, LogEnding, LogStream, WarningKind};
 
+mod sidecars;
+
 const REPO: &str = "acme/app";
 const MINUTE: i64 = 60_000;
 
@@ -88,6 +90,7 @@ impl Rig {
             repo: None,
             coordinator: None,
             reconcile_ms: MINUTE,
+            sidecar_ms: None,
         };
         Self {
             observer: Observer::new(config, ledger),

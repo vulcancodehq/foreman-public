@@ -1,4 +1,4 @@
-//! Mirrors Foreman lanes into read-only panes of `hc` and `herdr`.
+//! Mirrors Foreman lanes, reviews and Visual QA into read-only panes of `hc` and `herdr`.
 //!
 //! The crate has no async runtime and is linked by nothing but its own binary.
 

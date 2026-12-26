@@ -15,8 +15,8 @@ use foreman_ipc::{IpcError, bind_unix_socket};
 use crate::backend::{BackendError, BackendKind, PaneBackend};
 use crate::fleet::{Action, Fleet, Job, Outcome, socket_path};
 use crate::hub::{Hub, HubEvent, PaneKey};
-use crate::model::{AgentId, CoordinatorHealth};
-use crate::observer::{Effect, Input, Observer, ObserverConfig};
+use crate::model::{AgentId, CoordinatorHealth, SidecarKind};
+use crate::observer::{Effect, Input, Observer, ObserverConfig, TranscriptAnswer};
 use crate::process::{Stream, wait_until};
 use crate::source::{ForemanSource, Query, SourceError};
 use crate::store::{Scope, Store, StoreError};
@@ -116,7 +116,10 @@ pub fn run(
         .into_iter()
         .map(|(kind, backend)| worker(kind, backend, sender.clone()))
         .collect::<io::Result<_>>()?;
-    let queries = querier(Arc::clone(&source), config.health_file, sender.clone())?;
+    let answer = answerer(Arc::clone(&source), config.health_file);
+    let queries = querier("queries", sender.clone(), answer)?;
+    let answer = sidecar_answerer(Arc::clone(&source));
+    let sidecar_queries = querier("sidecars", sender.clone(), answer)?;
     Bridge {
         observer: Observer::new(config.observer, state.ledger),
         fleet: Fleet::new(kinds, owner, sockets.clone(), state.panes),
@@ -124,6 +127,7 @@ pub fn run(
         hub,
         workers,
         queries,
+        sidecar_queries,
         source,
         sockets,
         sender,
@@ -142,6 +146,8 @@ struct Bridge {
     hub: Hub,
     workers: Vec<Worker>,
     queries: Sender<Query>,
+    /// A slow sidecar delays no lane.
+    sidecar_queries: Sender<Query>,
     source: Arc<dyn ForemanSource>,
     sockets: PathBuf,
     sender: SyncSender<Message>,
@@ -243,7 +249,11 @@ impl Bridge {
     fn apply(&mut self, effect: Effect) {
         match effect {
             Effect::Ask(query) => {
-                let _ = self.queries.send(query);
+                let queries = match query {
+                    Query::Sidecars { .. } | Query::Transcript { .. } => &self.sidecar_queries,
+                    _ => &self.queries,
+                };
+                let _ = queries.send(query);
             }
             Effect::Subscribe { token, since } => {
                 let (events, ends) = (self.sender.clone(), self.sender.clone());
@@ -322,41 +332,94 @@ fn cancelled(mut stream: Stream) -> Stream {
 
 /// Answers one query after the other, so that a slow source is not asked twice at once.
 fn querier(
-    source: Arc<dyn ForemanSource>,
-    health_file: Option<PathBuf>,
+    name: &str,
     sender: SyncSender<Message>,
+    mut answer: impl FnMut(Query) -> Option<Input> + Send + 'static,
 ) -> io::Result<Sender<Query>> {
     let (queries, asked) = mpsc::channel();
-    let logged = |what: &str, error: SourceError| warn(what, &error);
     thread::Builder::new()
-        .name("queries".to_owned())
+        .name(name.to_owned())
         .spawn(move || {
-            for query in asked {
-                let input = match query {
-                    Query::Status => {
-                        let status = source.status().map_err(|e| logged("no status", e));
-                        Input::Status(status.ok())
-                    }
-                    Query::Lanes(repo) => {
-                        let lanes = source.lanes(&repo).map_err(|e| logged("no lanes", e));
-                        Input::Lanes(repo, lanes.ok())
-                    }
-                    Query::Health => {
-                        let health = match &health_file {
-                            Some(path) => read_health(path),
-                            None => source.coordinator_health(),
-                        };
-                        let health = health.map_err(|e| logged("no coordinator health", e));
-                        Input::Health(health.ok())
-                    }
-                    Query::Events { .. } | Query::Log { .. } => continue,
-                };
+            for input in asked.into_iter().filter_map(&mut answer) {
                 if sender.send(Message::Observer(input)).is_err() {
                     return;
                 }
             }
         })?;
     Ok(queries)
+}
+
+fn answerer(
+    source: Arc<dyn ForemanSource>,
+    health_file: Option<PathBuf>,
+) -> impl FnMut(Query) -> Option<Input> {
+    let logged = |what: &str, error: SourceError| warn(what, &error);
+    move |query| {
+        Some(match query {
+            Query::Status => {
+                let status = source.status().map_err(|e| logged("no status", e));
+                Input::Status(status.ok())
+            }
+            Query::Lanes(repo) => {
+                let lanes = source.lanes(&repo).map_err(|e| logged("no lanes", e));
+                Input::Lanes(repo, lanes.ok())
+            }
+            Query::Health => {
+                let health = match &health_file {
+                    Some(path) => read_health(path),
+                    None => source.coordinator_health(),
+                };
+                let health = health.map_err(|e| logged("no coordinator health", e));
+                Input::Health(health.ok())
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Reports a failure only if it differs from the last one, because sidecars are asked often.
+fn sidecar_answerer(source: Arc<dyn ForemanSource>) -> impl FnMut(Query) -> Option<Input> {
+    let mut last_listing = Vec::new();
+    let mut last_transcript = String::new();
+    move |query| match query {
+        Query::Sidecars { repo } => {
+            let (snapshot, failures) = match source.sidecars(repo.as_deref()) {
+                Ok(mut snapshot) => {
+                    let failures = std::mem::take(&mut snapshot.failures);
+                    (Some(snapshot), failures)
+                }
+                Err(error) => (None, vec![error.to_string()]),
+            };
+            if failures != last_listing {
+                for failure in &failures {
+                    warn("no reviews or assessments", failure);
+                }
+                last_listing = failures;
+            }
+            Some(Input::Sidecars(snapshot))
+        }
+        Query::Transcript { kind, id, cursor } => {
+            let agent = match kind {
+                SidecarKind::Review => AgentId::review(id),
+                SidecarKind::Qa => AgentId::qa(id),
+            };
+            let answer = match source.sidecar_transcript(kind, id, cursor.as_deref()) {
+                Ok(page) => TranscriptAnswer::Page(page),
+                Err(SourceError::Refused) => TranscriptAnswer::Refused,
+                Err(SourceError::Absent) => TranscriptAnswer::Failed,
+                Err(error) => {
+                    let error = error.to_string();
+                    if error != last_transcript {
+                        warn("cannot read a transcript", &error);
+                        last_transcript = error;
+                    }
+                    TranscriptAnswer::Failed
+                }
+            };
+            Some(Input::Transcript(agent, answer))
+        }
+        _ => None,
+    }
 }
 
 /// Opens the path again each time, because every report replaces the file.

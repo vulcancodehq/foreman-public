@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::child::{GUEST, GuestUnit, Pipe, Source};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
-use crate::request::{AttemptId, Sequence};
+use crate::request::{RecordId, Sequence};
 use crate::session::{Session, Sink};
 use crate::text::{Fields, Lines, date, name, push_record, word};
 
@@ -72,7 +72,7 @@ fn query(
     serde_json::from_slice(&output).map_err(|_| ObserveError::SourceInvalid)
 }
 
-fn is_pinned(repo: Option<&str>) -> bool {
+pub(super) fn is_pinned(repo: Option<&str>) -> bool {
     repo.is_some_and(|repo| repo.eq_ignore_ascii_case(REPO))
 }
 
@@ -82,7 +82,11 @@ fn pinned_rows<'a>(answer: Fields<'a>, key: &str) -> impl Iterator<Item = Fields
 }
 
 fn attempt_id(fields: Fields<'_>) -> Option<String> {
-    let id = AttemptId::try_from(fields.text("attempt_id")?.to_owned()).ok()?;
+    record_id(fields, "attempt_id")
+}
+
+pub(super) fn record_id(fields: Fields<'_>, key: &str) -> Option<String> {
+    let id = RecordId::try_from(fields.text(key)?.to_owned()).ok()?;
     Some(id.as_str().to_owned())
 }
 

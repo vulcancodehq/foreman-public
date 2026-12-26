@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use foreman_protocol::is_sha256_hex;
 use foreman_runtime::ProcessIdentity;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -53,7 +53,8 @@ impl JudgeError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum JudgeRole {
     Drafter,
     Verifier,

@@ -16,6 +16,7 @@ pub(crate) enum Request {
     CoordHealth {},
     ForemanStatus {},
     ForemanLanes {},
+    ForemanSidecars {},
     ForemanEvents {
         #[serde(default)]
         since: Sequence,
@@ -31,7 +32,13 @@ pub(crate) enum Request {
         tail: Tail,
     },
     ForemanLogLane {
-        attempt_id: AttemptId,
+        attempt_id: RecordId,
+    },
+    ForemanLogReview {
+        job_id: RecordId,
+    },
+    ForemanLogQa {
+        assessment_id: RecordId,
     },
 }
 
@@ -61,6 +68,13 @@ pub(crate) enum LogUnit {
     #[serde(rename = "foreman-artifacts-tunnel.service")]
     #[strum(serialize = "foreman-artifacts-tunnel.service")]
     Tunnel,
+}
+
+/// Services beside `foremand` that keep a transcript of their own model calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidecarKind {
+    Review,
+    Qa,
 }
 
 /// Lines of history before a live tail.
@@ -111,18 +125,18 @@ impl TryFrom<u64> for Sequence {
     }
 }
 
-/// Lane attempt in its canonical form: a lowercase, hyphenated version 4 UUID.
+/// Lane attempt, review job or assessment in its canonical form: a lowercase, hyphenated version 4 UUID.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
-pub(crate) struct AttemptId(String);
+pub(crate) struct RecordId(String);
 
-impl AttemptId {
+impl RecordId {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl TryFrom<String> for AttemptId {
+impl TryFrom<String> for RecordId {
     type Error = &'static str;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
@@ -131,7 +145,7 @@ impl TryFrom<String> for AttemptId {
             .filter(|id| id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122)
             .filter(|id| id.hyphenated().to_string() == text)
             .map(|_| Self(text))
-            .ok_or("not a canonical attempt id")
+            .ok_or("not a canonical id")
     }
 }
 
@@ -150,6 +164,7 @@ mod tests {
             "coord-health",
             "foreman-status",
             "foreman-lanes",
+            "foreman-sidecars",
             "foreman-events",
         ] {
             let bare = format!(" {{\"verb\":\"{verb}\"}}\n");
@@ -162,6 +177,8 @@ mod tests {
             r#"{"verb":"docker-logs","container":"victoriametrics","tail":200}"#.to_owned(),
             r#"{"verb":"unit-logs","unit":"foreman-artifacts-tunnel.service"}"#.to_owned(),
             format!(r#"{{"verb":"foreman-log-lane","attempt_id":"{ID}"}}"#),
+            format!(r#"{{"verb":"foreman-log-review","job_id":"{ID}"}}"#),
+            format!(r#"{{"verb":"foreman-log-qa","assessment_id":"{ID}"}}"#),
         ] {
             assert!(parse(request.as_bytes()).is_ok(), "{request}");
         }
@@ -171,7 +188,16 @@ mod tests {
     fn anything_but_one_canonical_request_is_refused() {
         let upper = ID.to_uppercase();
         let lane = |id: &str| format!(r#"{{"verb":"foreman-log-lane","attempt_id":"{id}"}}"#);
+        let review = |id: &str| format!(r#"{{"verb":"foreman-log-review","job_id":"{id}"}}"#);
+        let qa = |id: &str| format!(r#"{{"verb":"foreman-log-qa","assessment_id":"{id}"}}"#);
         let refused = [
+            review(&upper),
+            review("--help"),
+            review("3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
+            qa(&ID.replace('-', "")),
+            qa("3f2504e0-4f89-41d3-ca0c-0305e82c3301"),
+            format!(r#"{{"verb":"foreman-log-qa","job_id":"{ID}"}}"#),
+            format!(r#"{{"verb":"foreman-log-review","job_id":"{ID}","repo":"acme/app"}}"#),
             String::new(),
             "  \n".to_owned(),
             "null".to_owned(),

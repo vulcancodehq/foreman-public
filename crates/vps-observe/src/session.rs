@@ -19,25 +19,27 @@ pub(crate) trait Sink {
 }
 
 /// Keeps the stdout of a summary's source. Its stderr never leaves this process.
-#[derive(Default)]
-struct Collected(Vec<u8>);
+struct Collected {
+    stdout: Vec<u8>,
+    max_bytes: usize,
+}
 
 impl Sink for Collected {
     fn accept(&mut self, pipe: Pipe, bytes: &[u8], _: &mut Vec<u8>) -> Result<(), ObserveError> {
         if pipe == Pipe::Stdout {
-            self.0.extend_from_slice(bytes);
+            self.stdout.extend_from_slice(bytes);
         }
-        if self.0.len() > MAX_SUMMARY_BYTES {
+        if self.stdout.len() > self.max_bytes {
             return Err(ObserveError::SourceInvalid);
         }
         Ok(())
     }
 }
 
-/// What ends a source besides its own end, the reader and a signal.
+/// What ends a source or a delivery besides its own end, the reader and a signal.
 enum Bound {
     Deadline(Instant),
-    /// The source runs while the policy grants the transcript.
+    /// The policy must grant the transcript all the time.
     Grant {
         transcript: Transcript,
         next_check: Instant,
@@ -46,6 +48,14 @@ enum Bound {
 }
 
 impl Bound {
+    /// Checks the grant of a `transcript` at once and then at every policy interval.
+    fn granted(transcript: Option<Transcript>) -> Self {
+        transcript.map_or(Self::Unbounded, |transcript| Self::Grant {
+            transcript,
+            next_check: Instant::now(),
+        })
+    }
+
     fn wake(&self) -> Option<Instant> {
         match self {
             Self::Deadline(at) | Self::Grant { next_check: at, .. } => Some(*at),
@@ -93,18 +103,41 @@ impl<'a> Session<'a> {
     }
 
     /// Returns the whole stdout of a source that succeeds in time.
-    pub(crate) fn collect(&mut self, mut source: Source) -> Result<Vec<u8>, ObserveError> {
-        let deadline = Instant::now() + self.config.limits.summary_deadline;
-        let mut collected = Collected::default();
-        self.pump(&mut source, &mut collected, &mut Bound::Deadline(deadline))?;
-        source.finish(Some(deadline))?;
-        Ok(collected.0)
+    pub(crate) fn collect(&mut self, source: Source) -> Result<Vec<u8>, ObserveError> {
+        match self.collect_any(source, MAX_SUMMARY_BYTES)? {
+            (Some(0), stdout) => Ok(stdout),
+            _ => Err(ObserveError::SourceFailed),
+        }
     }
 
-    pub(crate) fn send(&mut self, record: &[u8]) -> Result<(), ObserveError> {
+    /// Returns the exit code and the whole stdout of a source that ends in time.
+    pub(crate) fn collect_any(
+        &mut self,
+        mut source: Source,
+        max_bytes: usize,
+    ) -> Result<(Option<i32>, Vec<u8>), ObserveError> {
+        let deadline = Instant::now() + self.config.limits.summary_deadline;
+        let mut collected = Collected {
+            stdout: Vec::new(),
+            max_bytes,
+        };
+        self.pump(&mut source, &mut collected, &mut Bound::Deadline(deadline))?;
+        let code = source.exit(Some(deadline))?;
+        Ok((code, collected.stdout))
+    }
+
+    /// Sends one record. If the grant of a `transcript` is revoked, the unsent rest is dropped,
+    /// even in the middle of the record.
+    pub(crate) fn send(
+        &mut self,
+        record: &[u8],
+        transcript: Option<Transcript>,
+    ) -> Result<(), ObserveError> {
+        let mut bound = Bound::granted(transcript);
         self.outbox.fill(|out| out.extend_from_slice(record));
         while !self.outbox.is_empty() {
-            self.step(None, None)?;
+            bound.check(self.config)?;
+            self.step(None, bound.wake())?;
         }
         Ok(())
     }
@@ -116,10 +149,7 @@ impl<'a> Session<'a> {
         sink: &mut dyn Sink,
         transcript: Option<Transcript>,
     ) -> Result<(), ObserveError> {
-        let mut bound = transcript.map_or(Bound::Unbounded, |transcript| Bound::Grant {
-            transcript,
-            next_check: Instant::now(),
-        });
+        let mut bound = Bound::granted(transcript);
         let relayed = self.pump(&mut source, sink, &mut bound).and_then(|()| {
             self.outbox.fill(|out| sink.finish(out));
             self.pump(&mut source, sink, &mut bound)

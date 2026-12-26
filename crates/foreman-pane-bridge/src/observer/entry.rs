@@ -291,11 +291,7 @@ impl Entry {
     }
 
     pub fn expires_at(&self) -> Option<i64> {
-        let kept = match self.state().0 {
-            AgentState::Blocked | AgentState::Error => OPEN_RETENTION_MS,
-            AgentState::Done | AgentState::Working | AgentState::Idle => DONE_RETENTION_MS,
-        };
-        self.retained_at.map(|at| at.saturating_add(kept))
+        expires_at(self.state().0, self.retained_at)
     }
 
     pub fn message(&self) -> String {
@@ -359,7 +355,16 @@ impl Entry {
     }
 }
 
-fn with(name: &str, detail: Option<&str>) -> String {
+/// When the pane of an agent goes away that ended at `retained_at` in this state.
+pub(super) fn expires_at(state: AgentState, retained_at: Option<i64>) -> Option<i64> {
+    let kept = match state {
+        AgentState::Blocked | AgentState::Error => OPEN_RETENTION_MS,
+        AgentState::Done | AgentState::Working | AgentState::Idle => DONE_RETENTION_MS,
+    };
+    retained_at.map(|at| at.saturating_add(kept))
+}
+
+pub(super) fn with(name: &str, detail: Option<&str>) -> String {
     detail.map_or_else(|| name.to_owned(), |detail| format!("{name} ({detail})"))
 }
 

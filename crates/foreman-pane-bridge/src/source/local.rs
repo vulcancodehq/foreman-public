@@ -3,15 +3,19 @@ use std::path::PathBuf;
 use foreman_protocol::events::{LaneExitOutcome, WatchEvent};
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
-use super::{ForemanSource, Query};
-use crate::model::{ObserverEvent, SequencedEvent, WarningKind};
+use super::{ForemanSource, Query, SidecarSockets, SourceError};
+use crate::model::{
+    ObserverEvent, SequencedEvent, SidecarKind, SidecarSnapshot, SidecarTranscript, WarningKind,
+};
 use crate::process::Invocation;
 
-/// The `foreman` command of this machine.
+/// The `foreman` command and the sidecars of this machine.
 #[derive(Debug, Clone)]
 pub struct LocalForemanSource {
     pub foreman: PathBuf,
+    pub sidecars: SidecarSockets,
 }
 
 impl ForemanSource for LocalForemanSource {
@@ -33,7 +37,7 @@ impl ForemanSource for LocalForemanSource {
             ]
             .map(str::to_owned)
             .to_vec(),
-            Query::Health => return None,
+            Query::Health | Query::Sidecars { .. } | Query::Transcript { .. } => return None,
         };
         Some(Invocation {
             program: self.foreman.clone(),
@@ -44,6 +48,19 @@ impl ForemanSource for LocalForemanSource {
 
     fn event_parser(&self) -> fn(&[u8]) -> Option<SequencedEvent> {
         event
+    }
+
+    fn sidecars(&self, repo: Option<&str>) -> Result<SidecarSnapshot, SourceError> {
+        Ok(self.sidecars.list(repo))
+    }
+
+    fn sidecar_transcript(
+        &self,
+        kind: SidecarKind,
+        id: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<SidecarTranscript, SourceError> {
+        self.sidecars.transcript(kind, id, cursor)
     }
 }
 

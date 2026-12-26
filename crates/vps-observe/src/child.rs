@@ -2,7 +2,7 @@ use std::io::Read;
 use std::os::fd::AsFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,10 +45,10 @@ fn group(child: &Child) -> Option<Pid> {
     i32::try_from(child.id()).ok().map(Pid::from_raw)
 }
 
-fn exited_by(child: &mut Child, deadline: Instant) -> Option<bool> {
+fn exited_by(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
             Ok(None) | Err(_) => return None,
         }
@@ -83,7 +83,7 @@ impl GuestUnit {
             let _ = child.kill();
             let _ = child.wait();
         }
-        stopped == Some(true)
+        stopped.is_some_and(|status| status.success())
     }
 }
 
@@ -153,16 +153,22 @@ impl Source {
         }
     }
 
-    /// Waits for the exit of a source that closed its pipes.
-    pub(crate) fn finish(mut self, deadline: Option<Instant>) -> Result<(), ObserveError> {
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + self.limits.stop_deadline);
-        let success = exited_by(&mut self.child, deadline);
-        self.reaped = success.is_some();
-        match success {
-            Some(true) => Ok(()),
-            Some(false) => Err(ObserveError::SourceFailed),
-            None => Err(ObserveError::SourceTimeout),
+    /// Waits for the success of a source that closed its pipes.
+    pub(crate) fn finish(self, deadline: Option<Instant>) -> Result<(), ObserveError> {
+        match self.exit(deadline)? {
+            Some(0) => Ok(()),
+            _ => Err(ObserveError::SourceFailed),
         }
+    }
+
+    /// Waits for the exit of a source that closed its pipes. A signal gives no code.
+    pub(crate) fn exit(mut self, deadline: Option<Instant>) -> Result<Option<i32>, ObserveError> {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + self.limits.stop_deadline);
+        let status = exited_by(&mut self.child, deadline);
+        self.reaped = status.is_some();
+        status
+            .map(|status| status.code())
+            .ok_or(ObserveError::SourceTimeout)
     }
 
     /// Ends the group while its leader is unreaped, so that no other group can have its number.

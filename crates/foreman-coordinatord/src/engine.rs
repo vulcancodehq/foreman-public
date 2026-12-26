@@ -22,7 +22,7 @@ use crate::config::CoordinatorConfig;
 use crate::error::{CoordError, CoordResult};
 use crate::gates::ChangeGate;
 use crate::github::{GitHubReader, LiveIssue};
-use crate::health::{HealthReport, write_health};
+use crate::health::{ActiveJudge, HealthReport, write_health};
 use crate::judge::{JudgeError, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
 use crate::notify::{Alert, AlertStatus, Delivery, TelegramSender};
 use crate::scope::{CaseId, GoalPolicy};
@@ -81,6 +81,35 @@ pub struct Engine {
     /// Held while an action is requested, so a stop never overlooks one in flight.
     admission: Mutex<()>,
     sync_at: watch::Sender<Option<i64>>,
+    active_judge: watch::Sender<Option<ActiveJudge>>,
+}
+
+/// Names the open judge job in the health until it is dropped, unless the job stays open.
+struct JudgeMark<'a> {
+    active: &'a watch::Sender<Option<ActiveJudge>>,
+    stays: bool,
+}
+
+impl<'a> JudgeMark<'a> {
+    fn set(active: &'a watch::Sender<Option<ActiveJudge>>, judge: ActiveJudge) -> Self {
+        active.send_replace(Some(judge));
+        Self {
+            active,
+            stays: false,
+        }
+    }
+
+    fn keep(mut self) {
+        self.stays = true;
+    }
+}
+
+impl Drop for JudgeMark<'_> {
+    fn drop(&mut self) {
+        if !self.stays {
+            self.active.send_replace(None);
+        }
+    }
 }
 
 struct Pass {
@@ -158,6 +187,7 @@ impl Engine {
             mode: watch::Sender::new(Mode::Running),
             admission: Mutex::new(()),
             sync_at: watch::Sender::new(None),
+            active_judge: watch::Sender::new(None),
         })
     }
 
@@ -405,6 +435,12 @@ impl Engine {
                 return Ok(None);
             }
         };
+        let judge = ActiveJudge {
+            role,
+            issue: number,
+        };
+        let mark = JudgeMark::set(&self.active_judge, judge);
+        self.try_report_health().await;
         let state = self.state.clone();
         let on_spawn: OnSpawn = Arc::new(move |process| {
             let state = state.clone();
@@ -424,9 +460,17 @@ impl Engine {
         if matches!(answer, Err(JudgeError::StillRunning(_))) {
             let source = "judge-still-running";
             let alert = Alert::new(AlertStatus::CircuitBreaker, source, job.to_string());
-            self.state.raise(alert, self.now()).await?;
+            mark.keep();
+            let raised = self.state.raise(alert, self.now()).await;
+            self.try_report_health().await;
+            raised?;
         } else {
-            self.state.release_job(job, self.now()).await?;
+            if let Err(error) = self.state.release_job(job, self.now()).await {
+                mark.keep();
+                return Err(error.into());
+            }
+            drop(mark);
+            self.try_report_health().await;
         }
         Ok(Some(answer?))
     }
@@ -476,6 +520,7 @@ impl Engine {
         let now = self.now();
         let counters = self.state.counters(now).await?;
         let sync_at = *self.sync_at.borrow();
+        let active_judge = *self.active_judge.borrow();
         Ok(HealthReport {
             loop_heartbeat_at: now,
             daemon_sync_age: sync_at.map(|at| now.saturating_sub(at)),
@@ -484,12 +529,20 @@ impl Engine {
                 .map(|at| now.saturating_sub(at)),
             draining: self.mode() == Mode::Draining,
             emergency_stopped: self.mode() == Mode::Stopped,
+            active_judge: active_judge.filter(|_| counters.open_judges > 0),
             counters,
         })
     }
 
     async fn report_health(&self) -> CoordResult<()> {
         write_health(&self.config.health_file(), &self.health().await?)
+    }
+
+    /// Reports on a judge job, whose reservation and answer count even if the report fails.
+    async fn try_report_health(&self) {
+        if let Err(error) = self.report_health().await {
+            tracing::warn!(%error, "could not report the health");
+        }
     }
 
     /// Stops or restarts admissions. The choice survives a restart. Fails after an emergency stop.

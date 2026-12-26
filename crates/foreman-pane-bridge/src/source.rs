@@ -2,6 +2,7 @@
 
 mod local;
 mod records;
+mod sidecar;
 mod vps;
 
 use std::io;
@@ -10,13 +11,19 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub use local::LocalForemanSource;
+pub use sidecar::{SidecarEndpoint, SidecarSockets};
 pub use vps::{VPS_REPO, VpsObserveSource};
 
-use crate::model::{CoordinatorHealth, LaneRow, LogRecord, SequencedEvent, StatusSnapshot};
+use crate::model::{
+    CoordinatorHealth, LaneRow, LogRecord, SequencedEvent, SidecarKind, SidecarSnapshot,
+    SidecarTranscript, StatusSnapshot,
+};
 use crate::process::{Ended, Invocation, Line, Stream, collect, stream};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+/// Holds the whole transcript that `vps-observe` returns, which reads at most 20 MiB.
+const MAX_TRANSCRIPT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -26,6 +33,13 @@ pub enum SourceError {
     Failed { code: Option<i32>, stderr: String },
     #[error("the source answered in an unknown form")]
     Invalid,
+    #[error("the policy of the host does not grant this transcript")]
+    Refused,
+    /// The sidecar is not installed or does not run.
+    #[error("the sidecar is not there")]
+    Absent,
+    #[error("the sidecar did not answer: {0}")]
+    Sidecar(String),
 }
 
 /// How a log stream ended.
@@ -41,9 +55,22 @@ pub enum LogEnd {
 pub enum Query {
     Status,
     Lanes(String),
-    Events { since: i64 },
-    Log { repo: String, attempt: Uuid },
+    Events {
+        since: i64,
+    },
+    Log {
+        repo: String,
+        attempt: Uuid,
+    },
     Health,
+    Sidecars {
+        repo: Option<String>,
+    },
+    Transcript {
+        kind: SidecarKind,
+        id: Uuid,
+        cursor: Option<String>,
+    },
 }
 
 type Sink<T> = Box<dyn FnMut(T) -> io::Result<()> + Send>;
@@ -69,6 +96,17 @@ pub trait ForemanSource: Send + Sync {
     fn coordinator_health(&self) -> Result<CoordinatorHealth, SourceError> {
         serde_json::from_slice(&self.ask(&Query::Health)?).map_err(|_| SourceError::Invalid)
     }
+
+    /// Reads the newest review jobs and Visual QA assessments.
+    fn sidecars(&self, repo: Option<&str>) -> Result<SidecarSnapshot, SourceError>;
+
+    /// Reads the stored output of finished model calls, after `cursor` if the source has cursors.
+    fn sidecar_transcript(
+        &self,
+        kind: SidecarKind,
+        id: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<SidecarTranscript, SourceError>;
 
     /// Streams the events after `since`. `on_end` also runs after a clean end.
     fn subscribe_events(
@@ -111,7 +149,14 @@ pub trait ForemanSource: Send + Sync {
 
     fn ask(&self, query: &Query) -> Result<Vec<u8>, SourceError> {
         let invocation = self.invocation(query).ok_or(SourceError::Invalid)?;
-        let (ended, output) = collect(&invocation, QUERY_TIMEOUT, MAX_ANSWER_BYTES)?;
+        let max_bytes = match query {
+            Query::Transcript { .. } => MAX_TRANSCRIPT_BYTES,
+            _ => MAX_ANSWER_BYTES,
+        };
+        let (ended, output) = collect(&invocation, QUERY_TIMEOUT, max_bytes)?;
+        if vps::log_end(&ended) == LogEnd::Refused {
+            return Err(SourceError::Refused);
+        }
         if !ended.success() {
             return Err(SourceError::Failed {
                 code: ended.code,

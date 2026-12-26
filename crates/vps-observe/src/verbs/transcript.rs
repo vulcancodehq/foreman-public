@@ -8,7 +8,7 @@ use crate::child::{Pipe, Source};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
 use crate::policy::Transcript;
-use crate::request::{AttemptId, Container, LogUnit, Tail};
+use crate::request::{Container, LogUnit, RecordId, Tail};
 use crate::session::{Session, Sink};
 use crate::text::{Lines, Scrubbed, Scrubber, push_record, word};
 
@@ -192,7 +192,7 @@ impl Sink for Lane {
 pub(super) fn lane(
     config: &RuntimeConfig,
     session: &mut Session<'_>,
-    attempt_id: &AttemptId,
+    attempt_id: &RecordId,
 ) -> Result<(), ObserveError> {
     let args = [
         "logs",

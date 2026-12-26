@@ -16,7 +16,8 @@ const TOOL: &str = concat!(
 );
 
 pub const FULL_POLICY: &str = r#"{"version":1,"docker_logs":["vmalert"],
-    "unit_logs":["foreman-tier4-viewer.service"],"foreman_log_lane":true}"#;
+    "unit_logs":["foreman-tier4-viewer.service"],"foreman_log_lane":true,
+    "foreman_log_review":true,"foreman_log_qa":true}"#;
 pub const ATTEMPT: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 pub const UNIT_LOGS: &str = r#"{"verb":"unit-logs","unit":"foreman-tier4-viewer.service"}"#;
 
@@ -34,6 +35,14 @@ pub fn silent_source(line: &str) -> String {
 
 pub fn lane_logs() -> String {
     format!(r#"{{"verb":"foreman-log-lane","attempt_id":"{ATTEMPT}"}}"#)
+}
+
+pub fn review_log() -> String {
+    format!(r#"{{"verb":"foreman-log-review","job_id":"{ATTEMPT}"}}"#)
+}
+
+pub fn qa_log() -> String {
+    format!(r#"{{"verb":"foreman-log-qa","assessment_id":"{ATTEMPT}"}}"#)
 }
 
 /// A host whose programs are shell snippets in a private directory.

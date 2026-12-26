@@ -2,7 +2,7 @@ use foreman_ipc::{TrustedFilePolicy, read_trusted_bytes};
 use serde::Deserialize;
 
 use crate::config::RuntimeConfig;
-use crate::request::{Container, LogUnit};
+use crate::request::{Container, LogUnit, SidecarKind};
 use crate::strict_json;
 
 const VERSION: u32 = 1;
@@ -14,6 +14,7 @@ pub(crate) enum Transcript {
     Docker(Container),
     Unit(LogUnit),
     Lane,
+    Sidecar(SidecarKind),
 }
 
 #[derive(Debug, Deserialize)]
@@ -23,6 +24,10 @@ struct Policy {
     docker_logs: Vec<Container>,
     unit_logs: Vec<LogUnit>,
     foreman_log_lane: bool,
+    #[serde(default)]
+    foreman_log_review: bool,
+    #[serde(default)]
+    foreman_log_qa: bool,
 }
 
 /// Reads the policy again on every call. A policy that is missing, unsafe or invalid in any part
@@ -32,6 +37,8 @@ pub(crate) fn grants(config: &RuntimeConfig, transcript: Transcript) -> bool {
         Transcript::Docker(container) => policy.docker_logs.contains(&container),
         Transcript::Unit(unit) => policy.unit_logs.contains(&unit),
         Transcript::Lane => policy.foreman_log_lane,
+        Transcript::Sidecar(SidecarKind::Review) => policy.foreman_log_review,
+        Transcript::Sidecar(SidecarKind::Qa) => policy.foreman_log_qa,
     })
 }
 

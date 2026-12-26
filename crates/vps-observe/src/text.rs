@@ -73,8 +73,12 @@ impl<'a> Fields<'a> {
     }
 
     pub(crate) fn rows(self, key: &str) -> impl Iterator<Item = Fields<'a>> + use<'a> {
-        let rows = self.0.get(key).and_then(Value::as_array);
-        rows.into_iter().flatten().map(Fields)
+        self.array(key).into_iter().flatten()
+    }
+
+    /// Like [`Self::rows`], but tells an array without rows from a missing one.
+    pub(crate) fn array(self, key: &str) -> Option<impl Iterator<Item = Fields<'a>> + use<'a>> {
+        Some(self.0.get(key)?.as_array()?.iter().map(Fields))
     }
 
     /// Reads a string that names a variant of `T`.

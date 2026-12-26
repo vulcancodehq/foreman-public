@@ -1,15 +1,18 @@
 use std::fmt;
 use std::str::FromStr;
 
+use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
 use foreman_protocol::{LaneAccount, LaneState};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use uuid::{Uuid, Variant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
     Lane,
     Design,
+    Review,
+    Qa,
     Coordinator,
 }
 
@@ -18,6 +21,8 @@ impl AgentRole {
         match self {
             Self::Lane => "lane",
             Self::Design => "design",
+            Self::Review => "review",
+            Self::Qa => "qa",
             Self::Coordinator => "coordinator",
         }
     }
@@ -64,7 +69,7 @@ impl BlockedKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("expected lane:<uuid> or coord:<owner>/<repo>")]
+#[error("expected lane:<uuid>, review:<uuid>, qa:<uuid> or coord:<owner>/<repo>")]
 pub struct InvalidId;
 
 /// Identifier of a mirrored agent. Its text is safe as one word of a shell command.
@@ -75,6 +80,14 @@ pub struct AgentId(String);
 impl AgentId {
     pub fn lane(attempt: Uuid) -> Self {
         Self(format!("lane:{attempt}"))
+    }
+
+    pub fn review(job: Uuid) -> Self {
+        Self(format!("review:{job}"))
+    }
+
+    pub fn qa(assessment: Uuid) -> Self {
+        Self(format!("qa:{assessment}"))
     }
 
     pub fn coordinator(repo: &str) -> Result<Self, InvalidId> {
@@ -91,7 +104,7 @@ impl FromStr for AgentId {
 
     fn from_str(text: &str) -> Result<Self, InvalidId> {
         let valid = match text.split_once(':') {
-            Some(("lane", id)) => attempt_id(id).is_some(),
+            Some(("lane" | "review" | "qa", id)) => canonical_id(id).is_some(),
             Some(("coord", repo)) => is_repo(repo),
             _ => false,
         };
@@ -120,9 +133,10 @@ impl fmt::Display for AgentId {
 }
 
 /// Accepts only the canonical lowercase form of a version 4 UUID.
-pub fn attempt_id(text: &str) -> Option<Uuid> {
+pub fn canonical_id(text: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(text).ok()?;
-    (id.get_version_num() == 4 && id.to_string() == text).then_some(id)
+    let is_v4 = id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122;
+    (is_v4 && id.to_string() == text).then_some(id)
 }
 
 pub fn is_repo(text: &str) -> bool {
@@ -161,10 +175,29 @@ fn short_name(repo: &str) -> String {
 
 /// Names a pane `fm-<repo>-<issue>-<uuid6>` within the 32 characters that `hc` allows.
 pub fn lane_slug(repo: &str, issue: u64, attempt: Uuid) -> String {
-    let id = attempt.simple().to_string();
-    let issue = issue.to_string();
-    let issue = &issue[issue.len().saturating_sub(16)..];
-    format!("fm-{}-{issue}-{}", short_name(repo), &id[..6])
+    slug(repo, &last_digits(issue), attempt)
+}
+
+/// Names a pane `fm-<repo>-r<pr>-<uuid6>`.
+pub fn review_slug(repo: &str, pr: Option<u64>, job: Uuid) -> String {
+    let pr = pr.map_or("r".to_owned(), |pr| format!("r{}", last_digits(pr)));
+    slug(repo, &pr, job)
+}
+
+/// Names a pane `fm-<repo>-q<pr>-<uuid6>`, or `fm-<repo>-qa-<uuid6>` without a pull request.
+pub fn qa_slug(repo: &str, pr: Option<u64>, assessment: Uuid) -> String {
+    let pr = pr.map_or("qa".to_owned(), |pr| format!("q{}", last_digits(pr)));
+    slug(repo, &pr, assessment)
+}
+
+fn last_digits(number: u64) -> String {
+    let digits = number.to_string();
+    digits[digits.len().saturating_sub(16)..].to_owned()
+}
+
+fn slug(repo: &str, subject: &str, id: Uuid) -> String {
+    let id = id.simple().to_string();
+    format!("fm-{}-{subject}-{}", short_name(repo), &id[..6])
 }
 
 pub fn coordinator_slug(repo: &str) -> String {
@@ -314,6 +347,131 @@ pub struct LogRecord {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Stale,
+    Cancelled,
+}
+
+impl ReviewState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stale => "stale",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What a sidecar last said about its job. All texts are short codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SidecarStatus {
+    Review {
+        is_discussion: bool,
+        round: u32,
+        state: ReviewState,
+        phase: Option<String>,
+        verdict: Option<String>,
+    },
+    Qa {
+        status: AssessmentStatus,
+        passed: u64,
+        failed: u64,
+        total: u64,
+    },
+}
+
+/// A review job or a Visual QA assessment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarRow {
+    pub id: Uuid,
+    pub repo: String,
+    pub pr: Option<u64>,
+    pub model: Option<String>,
+    pub error: Option<String>,
+    pub status: SidecarStatus,
+}
+
+impl SidecarRow {
+    pub fn agent_id(&self) -> AgentId {
+        match self.status {
+            SidecarStatus::Review { .. } => AgentId::review(self.id),
+            SidecarStatus::Qa { .. } => AgentId::qa(self.id),
+        }
+    }
+
+    pub const fn service(&self) -> SidecarKind {
+        match self.status {
+            SidecarStatus::Review { .. } => SidecarKind::Review,
+            SidecarStatus::Qa { .. } => SidecarKind::Qa,
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            SidecarStatus::Review {
+                state: ReviewState::Queued | ReviewState::Running,
+                ..
+            } | SidecarStatus::Qa {
+                status: AssessmentStatus::Running,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarKind {
+    Review,
+    Qa,
+}
+
+/// The newest jobs of the sidecars that answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidecarSnapshot {
+    pub rows: Vec<SidecarRow>,
+    /// Why a sidecar that is installed did not answer.
+    pub failures: Vec<String>,
+}
+
+/// A part of the output of the model calls that a job finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarTranscript {
+    pub status: TranscriptStatus,
+    pub capture_status: Option<CaptureStatus>,
+    /// One line for each stored record.
+    pub lines: Vec<LogLine>,
+    pub next_cursor: Option<String>,
+    /// Whether `lines` starts at the first record, whatever cursor was given.
+    pub full_snapshot: bool,
+}
+
+impl SidecarTranscript {
+    /// Whether the next read after this answer to `cursor` can go on without a repeated record.
+    pub fn advances_from(&self, cursor: Option<&str>) -> bool {
+        let next = self.next_cursor.as_deref();
+        let passes_lines = self.lines.is_empty() || (next.is_some() && next != cursor);
+        match self.status {
+            _ if self.full_snapshot => true,
+            TranscriptStatus::Ok => next.is_some() && passes_lines,
+            TranscriptStatus::Eof => passes_lines,
+            TranscriptStatus::StaleCursor
+            | TranscriptStatus::Pruned
+            | TranscriptStatus::Unavailable => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ActiveJudge {
     pub role: String,
@@ -360,12 +518,27 @@ mod tests {
                 "{slug}"
             );
         }
+        let repo = "vulcancodehq/prospector";
+        for (slug, expected) in [
+            (review_slug(repo, Some(9), id), "fm-pros-r9-a1b2c3"),
+            (qa_slug(repo, Some(9), id), "fm-pros-q9-a1b2c3"),
+            (qa_slug(repo, None, id), "fm-pros-qa-a1b2c3"),
+            (
+                review_slug(repo, Some(u64::MAX), id),
+                "fm-pros-r6744073709551615-a1b2c3",
+            ),
+        ] {
+            assert_eq!(slug, expected);
+            assert!(slug.len() <= 32, "{slug}");
+        }
     }
 
     #[test]
     fn identifiers_are_single_safe_words() {
         for id in [
             "lane:3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "review:3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "qa:3f2504e0-4f89-41d3-9a0c-0305e82c3301",
             "coord:vulcancodehq/prospector",
         ] {
             assert_eq!(id.parse::<AgentId>().unwrap().as_str(), id);
@@ -374,6 +547,10 @@ mod tests {
             "lane:3F2504E0-4F89-41D3-9A0C-0305E82C3301",
             "lane:3f2504e0-4f89-11d3-9a0c-0305e82c3301",
             "lane:x; rm -rf /",
+            "review:3F2504E0-4F89-41D3-9A0C-0305E82C3301",
+            "review:3f2504e0-4f89-41d3-ca0c-0305e82c3301",
+            "qa:3f2504e04f8941d39a0c0305e82c3301",
+            "qa:",
             "coord:a/b c",
             "coord:a/$(id)",
             "coord:a",

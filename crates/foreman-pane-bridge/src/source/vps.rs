@@ -2,9 +2,13 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::json;
+use uuid::Uuid;
 
-use super::{ForemanSource, LogEnd, Query};
-use crate::model::{ObserverEvent, SequencedEvent, WarningKind, attempt_id};
+use super::{ForemanSource, LogEnd, Query, SourceError, records};
+use crate::model::{
+    ObserverEvent, SequencedEvent, SidecarKind, SidecarSnapshot, SidecarTranscript, WarningKind,
+    canonical_id,
+};
 use crate::process::{Ended, Invocation};
 use crate::text::code;
 
@@ -28,6 +32,11 @@ impl ForemanSource for VpsObserveSource {
                 json!({"verb": "foreman-log-lane", "attempt_id": attempt})
             }
             Query::Health => json!({"verb": "coord-health"}),
+            Query::Sidecars { .. } => json!({"verb": "foreman-sidecars"}),
+            Query::Transcript { kind, id, .. } => match kind {
+                SidecarKind::Review => json!({"verb": "foreman-log-review", "job_id": id}),
+                SidecarKind::Qa => json!({"verb": "foreman-log-qa", "assessment_id": id}),
+            },
         };
         Some(Invocation {
             program: self.sudo.clone(),
@@ -38,6 +47,23 @@ impl ForemanSource for VpsObserveSource {
 
     fn event_parser(&self) -> fn(&[u8]) -> Option<SequencedEvent> {
         event
+    }
+
+    fn sidecars(&self, repo: Option<&str>) -> Result<SidecarSnapshot, SourceError> {
+        let repo = repo.map(str::to_owned);
+        records::sidecars(&self.ask(&Query::Sidecars { repo })?).ok_or(SourceError::Invalid)
+    }
+
+    /// The helper has no cursors and always returns all records.
+    fn sidecar_transcript(
+        &self,
+        kind: SidecarKind,
+        id: Uuid,
+        _: Option<&str>,
+    ) -> Result<SidecarTranscript, SourceError> {
+        let cursor = None;
+        let answer = self.ask(&Query::Transcript { kind, id, cursor })?;
+        records::transcript(&answer).ok_or(SourceError::Invalid)
     }
 }
 
@@ -80,7 +106,7 @@ struct Row {
 
 impl Row {
     fn normalized(self) -> Option<ObserverEvent> {
-        let attempt = self.attempt_id.as_deref().and_then(attempt_id);
+        let attempt = self.attempt_id.as_deref().and_then(canonical_id);
         Some(match self.event_type.as_str() {
             "lane_started" => ObserverEvent::LaneStarted {
                 attempt: attempt?,

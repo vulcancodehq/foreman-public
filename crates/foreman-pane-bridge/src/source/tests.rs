@@ -10,6 +10,7 @@ const ID: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 fn local(event: &Value) -> ObserverEvent {
     let source = LocalForemanSource {
         foreman: "/f".into(),
+        sidecars: SidecarSockets::default(),
     };
     let line = json!({"seq": 7, "repo": REPO, "event": event}).to_string();
     let event = source.event_parser()(line.as_bytes()).unwrap();
@@ -218,4 +219,63 @@ fn only_a_policy_refusal_ends_the_retries() {
         let stderr = stderr.to_owned();
         assert_eq!(vps::log_end(&Ended { code, stderr }), end);
     }
+}
+
+#[test]
+fn both_sources_give_the_same_jobs() {
+    let review = json!({"job_id": ID, "repo": REPO, "pr": 9, "kind": "discuss", "round": 2,
+        "state": "running", "verdict": null, "model": "opus", "error_code": "two words"});
+    let assessment = json!({"assessment_id": ID, "repo": REPO, "pr": null, "status": "partial",
+        "screens_total": 3, "screens_passed": 1, "screens_failed": 2, "error_code": "timeout"});
+    let mut refused = [review.clone(), review.clone(), review.clone()];
+    refused[0]["job_id"] = json!("3F2504E0-4F89-41D3-9A0C-0305E82C3301");
+    refused[1]["state"] = json!("from_the_future");
+    refused[2]["repo"] = json!("../x");
+    let mut reviews = vec![review.clone()];
+    reviews.extend(refused);
+    let answer = json!({"repo": REPO, "reviews": reviews, "assessments": [assessment.clone()]});
+    let snapshot = records::sidecars(answer.to_string().as_bytes()).unwrap();
+    let direct = [records::review(&review), records::assessment(&assessment)];
+    assert_eq!(snapshot.rows, direct.map(Option::unwrap));
+    assert_eq!(snapshot.rows[0].error, None);
+    assert_eq!(snapshot.rows[1].error.as_deref(), Some("timeout"));
+    assert_eq!(records::sidecars(b"{}"), None);
+}
+
+#[test]
+fn every_sidecar_record_is_one_inert_line() {
+    let long = "\"\u{1b}é".repeat(5_000);
+    for (record, stream, text) in [
+        (
+            json!({"stream": "stderr", "text": "\u{1b}]52;c\n"}),
+            LogStream::Stderr,
+            "␛]52;c␊",
+        ),
+        (
+            json!({"stream": "meta", "event": "transcript_end", "capture_status": "complete"}),
+            LogStream::Meta,
+            "[transcript_end: complete]",
+        ),
+        (
+            json!({"stream": "stdout", "event": "text_withheld"}),
+            LogStream::Meta,
+            "[text_withheld]",
+        ),
+        (
+            json!({"stream": "meta"}),
+            LogStream::Meta,
+            "[record_suppressed]",
+        ),
+        (json!("text"), LogStream::Meta, "[record_suppressed]"),
+    ] {
+        let line = records::sidecar_line(record.to_string().as_bytes());
+        assert_eq!(
+            (line.stream, line.text.as_str()),
+            (stream, text),
+            "{record}"
+        );
+    }
+    let record = json!({"stream": "stdout", "text": long}).to_string();
+    let line = records::sidecar_line(record.as_bytes());
+    assert!(line.text.len() <= 4096 && line.text.len() > 4090);
 }

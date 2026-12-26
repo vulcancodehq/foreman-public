@@ -48,6 +48,7 @@ impl Engine {
             }
             self.state.release_job(job, self.now()).await?;
         }
+        self.active_judge.send_replace(None);
         Ok(())
     }
 

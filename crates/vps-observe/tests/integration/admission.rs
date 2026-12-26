@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use vps_observe::ObserveError;
 
-use crate::support::{FULL_POLICY, Host, UNIT_LOGS, lane_logs};
+use crate::support::{FULL_POLICY, Host, UNIT_LOGS, lane_logs, qa_log, review_log};
 
 const DOCKER_PS: &str = r#"{"verb":"docker-ps"}"#;
 const DOCKER_LOGS: &str = r#"{"verb":"docker-logs","container":"vmalert"}"#;
@@ -113,7 +113,8 @@ fn starts_are_limited_per_slot() {
 fn every_defect_of_the_policy_disables_all_transcripts() {
     let mut host = Host::new();
     let lane = lane_logs();
-    let requests = [DOCKER_LOGS, UNIT_LOGS, &lane];
+    let (review, qa) = (review_log(), qa_log());
+    let requests = [DOCKER_LOGS, UNIT_LOGS, &lane, &review, &qa];
     let refuse_all = |host: &Host, defect: &str| {
         for request in requests {
             let refused = Err(ObserveError::TranscriptDisabled);
@@ -128,6 +129,7 @@ fn every_defect_of_the_policy_disables_all_transcripts() {
         (r#""version":1"#, r#""version":1,"version":1"#),
         (r#""version":1"#, r#""version":1,"note":"x""#),
         (r#""foreman_log_lane":true"#, r#""foreman_log_lane":"yes""#),
+        (r#""foreman_log_qa":true"#, r#""foreman_log_qa":1"#),
         (r#"["vmalert"]"#, r#"["vmalert","ovh-ci-runner"]"#),
         ("viewer.service", "runner.service"),
         ("}", ""),
@@ -162,4 +164,25 @@ fn every_defect_of_the_policy_disables_all_transcripts() {
 
     host.config.policy_uid -= 1;
     assert_eq!(host.ask(UNIT_LOGS).0, Ok(()));
+}
+
+#[test]
+fn an_earlier_policy_stays_valid_and_grants_no_sidecar_transcript() {
+    let host = Host::new();
+    let refused = Err(ObserveError::TranscriptDisabled);
+    let earlier = r#"{"version":1,"docker_logs":[],"unit_logs":[],"foreman_log_lane":true}"#;
+    host.policy(earlier);
+    assert_eq!(host.ask(&lane_logs()).0, Ok(()));
+    let calls = host.calls().len();
+    for request in [review_log(), qa_log()] {
+        assert_eq!(host.ask(&request).0, refused, "{request}");
+    }
+    assert_eq!(host.calls().len(), calls);
+
+    let only_review = earlier.replace("true}", r#"false,"foreman_log_review":true}"#);
+    host.policy(&only_review);
+    host.tool("systemd-run", "exit 1");
+    assert_eq!(host.ask(&review_log()).0, Ok(()));
+    assert_eq!(host.ask(&qa_log()).0, refused);
+    assert_eq!(host.ask(&lane_logs()).0, refused);
 }

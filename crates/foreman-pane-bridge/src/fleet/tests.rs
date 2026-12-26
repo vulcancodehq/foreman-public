@@ -1,11 +1,11 @@
 use super::*;
-use crate::model::{AgentState, attempt_id};
+use crate::model::{AgentState, canonical_id};
 
 const OWNER: &str = "00000000000000aa";
 const HERDR: [BackendKind; 1] = [BackendKind::Herdr];
 
 fn view(state: AgentState, live: bool) -> AgentView {
-    let attempt = attempt_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
+    let attempt = canonical_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
     AgentView {
         id: AgentId::lane(attempt),
         slug: "fm-app-1-3f2504".to_owned(),

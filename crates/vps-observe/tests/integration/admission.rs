@@ -1,0 +1,165 @@
+use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use vps_observe::ObserveError;
+
+use crate::support::{FULL_POLICY, Host, UNIT_LOGS, lane_logs};
+
+const DOCKER_PS: &str = r#"{"verb":"docker-ps"}"#;
+const DOCKER_LOGS: &str = r#"{"verb":"docker-logs","container":"vmalert"}"#;
+
+#[test]
+fn any_argument_is_refused_before_the_request_is_read() {
+    for args in [&["--version"][..], &["--help"], &[""], &["docker-ps", "x"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vps-observe"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("vps-observe: arguments:"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_request_has_a_size_limit_and_one_deadline() {
+    let mut host = Host::new();
+    let padded = format!("{DOCKER_PS:<4096}");
+    assert_eq!(host.ask(&padded).0, Ok(()));
+    let longer = format!("{DOCKER_PS:<4097}");
+    assert_eq!(host.ask(&longer).0, Err(ObserveError::RequestTooLarge));
+    assert_eq!(host.ask("").0, Err(ObserveError::InvalidRequest));
+
+    host.config.limits.request_deadline = Duration::from_millis(20);
+    let mut stalled = host.connect();
+    let stdin = stalled.stdin.take().unwrap();
+    std::io::Write::write_all(&mut &stdin, DOCKER_PS.as_bytes()).unwrap();
+    assert_eq!(stalled.finish().0, Err(ObserveError::RequestTimeout));
+    drop(stdin);
+}
+
+#[test]
+fn a_client_without_a_request_occupies_one_of_eight_admission_slots() {
+    let host = Host::new();
+    let held: Vec<_> = (0..7)
+        .map(|n| host.hold(&format!("admission-{n}")))
+        .collect();
+    let mut stalled = host.connect();
+    let last = host.config.slot_dir.join("admission-7");
+    while fs::metadata(&last).map_or(0, |file| file.len()) == 0 {
+        thread::yield_now();
+    }
+    let refused = host.connect();
+    assert_eq!(refused.thread.join().unwrap(), Err(ObserveError::Busy));
+    drop(stalled.stop.take());
+    assert_eq!(stalled.finish().0, Err(ObserveError::Terminated));
+    assert_eq!(host.ask(DOCKER_PS).0, Ok(()));
+    drop(held);
+}
+
+#[test]
+fn streams_share_six_slots_of_which_two_are_reserved() {
+    let host = Host::new();
+    host.policy(FULL_POLICY);
+    let events = r#"{"verb":"foreman-events"}"#;
+    let lane = lane_logs();
+    let tails = ["tail-0", "tail-1", "tail-2", "tail-3"];
+    let cases: [(&[&str], &[&str], &[&str]); 3] = [
+        (&["foreman-events"], &[events], &[&lane, UNIT_LOGS]),
+        (&["active-lane"], &[&lane], &[events, UNIT_LOGS]),
+        (&tails, &[UNIT_LOGS, DOCKER_LOGS], &[events, &lane]),
+    ];
+    for (slots, busy, free) in cases {
+        let held: Vec<_> = slots.iter().map(|slot| host.hold(slot)).collect();
+        for request in busy {
+            assert_eq!(host.ask(request).0, Err(ObserveError::Busy), "{request}");
+        }
+        for request in free {
+            assert_eq!(host.ask(request).0, Ok(()), "{request}");
+        }
+        drop(held);
+    }
+    let held: Vec<_> = tails[..3].iter().map(|slot| host.hold(slot)).collect();
+    assert_eq!(host.ask(UNIT_LOGS).0, Ok(()));
+    drop(held);
+}
+
+#[test]
+fn starts_are_limited_per_slot() {
+    static NOW_MS: AtomicU64 = AtomicU64::new(5_000);
+    let mut host = Host::new();
+    host.config.now_ms = || NOW_MS.load(Ordering::SeqCst);
+    host.config.limits.admission_interval = Duration::from_millis(250);
+    let start = || host.ask(DOCKER_PS).0;
+    for round in 0..2 {
+        for _ in 0..8 {
+            assert_eq!(start(), Ok(()), "round {round}");
+        }
+        NOW_MS.fetch_add(249, Ordering::SeqCst);
+        assert_eq!(start(), Err(ObserveError::Busy), "round {round}");
+        NOW_MS.fetch_add(1, Ordering::SeqCst);
+    }
+    NOW_MS.store(0, Ordering::SeqCst);
+    assert_eq!(start(), Ok(()), "a clock that restarted");
+}
+
+#[test]
+fn every_defect_of_the_policy_disables_all_transcripts() {
+    let mut host = Host::new();
+    let lane = lane_logs();
+    let requests = [DOCKER_LOGS, UNIT_LOGS, &lane];
+    let refuse_all = |host: &Host, defect: &str| {
+        for request in requests {
+            let refused = Err(ObserveError::TranscriptDisabled);
+            assert_eq!(host.ask(request).0, refused, "{defect}: {request}");
+        }
+        assert_eq!(host.ask(DOCKER_PS).0, Ok(()), "{defect}");
+    };
+    refuse_all(&host, "missing");
+    for (from, to) in [
+        (r#""version":1"#, r#""version":2"#),
+        (r#""version":1,"#, ""),
+        (r#""version":1"#, r#""version":1,"version":1"#),
+        (r#""version":1"#, r#""version":1,"note":"x""#),
+        (r#""foreman_log_lane":true"#, r#""foreman_log_lane":"yes""#),
+        (r#"["vmalert"]"#, r#"["vmalert","ovh-ci-runner"]"#),
+        ("viewer.service", "runner.service"),
+        ("}", ""),
+        ("}", "} x"),
+    ] {
+        let broken = FULL_POLICY.replacen(from, to, 1);
+        assert_ne!(broken, FULL_POLICY);
+        host.policy(&broken);
+        refuse_all(&host, &broken);
+    }
+    host.policy(r#"{"version":1,"docker_logs":["caddy"],"unit_logs":[],"foreman_log_lane":false}"#);
+    refuse_all(&host, "other grants");
+
+    host.policy(FULL_POLICY);
+    let path = host.config.policy_path.clone();
+    let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o664);
+    refuse_all(&host, "group-writable");
+    mode(0o644);
+    let target = host.root.join("etc/target.json");
+    fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    refuse_all(&host, "symbolic link");
+    host.policy(FULL_POLICY);
+    host.config.policy_uid += 1;
+    refuse_all(&host, "other owner");
+    assert!(
+        host.calls()
+            .iter()
+            .all(|call| call.starts_with("docker ps"))
+    );
+
+    host.config.policy_uid -= 1;
+    assert_eq!(host.ask(UNIT_LOGS).0, Ok(()));
+}

@@ -52,6 +52,7 @@ crates:
   foreman-coordinatord: [upgrade-doctor]
   foreman-roles-helper: [upgrade-doctor]
   foreman-rundir-helper: [upgrade-doctor]
+  vps-observe: [upgrade-doctor]
   foreman-reviewerd:
     - upgrade-doctor
     - lifecycle-clean-and-arm

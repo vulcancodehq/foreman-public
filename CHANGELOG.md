@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.327.0 — 2026-12-26
+
+- fix(packaging): refresh third-party notices inventory for foreman-coordinatord (#2068) ([344a528](https://github.com/vulcancodehq/foreman/commit/344a52884461635c712bf6f8718da3780472ec76)).
+- feat(coordinator): add unprivileged foreman-judge and foreman-coordinatord headless supervisor (#2067) ([0c9852c](https://github.com/vulcancodehq/foreman/commit/0c9852cd2915424117b23553b7a3dd220350b0c0)).
+- test: purge low-value tests and speed up the slowest ones (#2065) ([f3260bb](https://github.com/vulcancodehq/foreman/commit/f3260bbf8b59db06f532c3d82a131acf64d78a95)).
+- feat(security): add fail-closed PR-only merge guard, unarmed hand-back, and backend-only QA switch (#2066) ([9ffe8da](https://github.com/vulcancodehq/foreman/commit/9ffe8daea958470110b2ed674e294cb4c3fc3b27)).
+
 ## 0.326.1 — 2026-12-25
 
 - fix(tests): eliminate visual\_qa\_wakes boot wake race and relayd gh\_exec ETXTBSY flake (#2061) ([ef8fd01](https://github.com/vulcancodehq/foreman/commit/ef8fd0152cd65602d5ad9d442adce6a177fe26b0)).

@@ -85,7 +85,8 @@ jobs:
             -p foreman-reviewerd \
             -p foreman-qad \
             -p foreman-diagd \
-            -p foreman-coordinatord
+            -p foreman-coordinatord \
+            -p vps-observe
       - name: Smoke-check binary versions
         shell: bash
         env:

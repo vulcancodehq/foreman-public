@@ -14,6 +14,7 @@ export const SHIPPED_CARGO_PACKAGES = [
   "foreman-qad",
   "foreman-diagd",
   "foreman-coordinatord",
+  "vps-observe",
 ] as const;
 
 export interface NoticeEntry {

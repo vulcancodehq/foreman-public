@@ -122,3 +122,45 @@ The daemon writes `<state_dir>/health.json` after each pass and before each judg
 - `daemon_sync_age` and `oldest_undelivered_alert_age` are in seconds.
 - `draining` and `emergency_stopped` give the mode.
 - `wakes_today`, `open_judges`, `open_lanes`, `undelivered_alerts` and `uncertain_alerts` are counters.
+
+## Host observer
+
+`vps-observe` lets an unprivileged account read the state of a host and of its `prospector-foreman` guest. It runs as root, changes nothing and projects every answer to fixed fields. `foreman upgrade` does not install it. The bundle has it in `share/foreman/libexec/`:
+
+```sh
+sudo install -o root -g root -m 0755 <prefix>/share/foreman/libexec/vps-observe /usr/local/libexec/vps-observe
+```
+
+The sudoers file allows it without arguments. `!use_pty` is needed where `use_pty` is set, for example on Ubuntu 24.04: otherwise `sudo` stands between the helper and its reader, and hides that the reader left.
+
+```text
+Defaults:vps-observer !use_pty
+vps-observer ALL=(root) NOPASSWD: /usr/local/libexec/vps-observe ""
+```
+
+It reads one JSON object from stdin, up to the end of input: at most 4 KiB within 2 seconds, without duplicate or unknown keys. It prints one JSON object per line.
+
+| `verb`                                                                                       | Other fields                        | Answer                                                                  |
+| -------------------------------------------------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------- |
+| `docker-ps`, `unit-status`, `host-health`, `coord-health`, `foreman-status`, `foreman-lanes` |                                     | One summary                                                             |
+| `foreman-events`                                                                             | `since` (`0`)                       | Events after this sequence number, without prose                        |
+| `docker-logs`                                                                                | `container`, `tail` (`100`)         | `{"stream", "text", "event"}` for each line, `event` if text is missing |
+| `unit-logs`                                                                                  | `unit` (with `.service`), `tail`    | The same                                                                |
+| `foreman-log-lane`                                                                           | `attempt_id`, a lowercase UUID (v4) | Lane log records; messages of `foreman` itself have stream `command`    |
+
+Foreman data is limited to `vulcancodehq/prospector`. `tail` is at most `200`. Text is redacted, freed of terminal controls and cut to 4 KiB.
+
+The last three verbs print transcripts and are refused until `/etc/vps-observe/policy.json` grants them. The file and its directory must belong to root and be writable only by root. All keys are required:
+
+```json
+{
+  "version": 1,
+  "docker_logs": ["vmalert"],
+  "unit_logs": ["foreman-tier4-viewer.service"],
+  "foreman_log_lane": false
+}
+```
+
+`docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
+
+Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input or produce a summary. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.

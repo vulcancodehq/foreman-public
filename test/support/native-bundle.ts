@@ -87,7 +87,11 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.`,
 export const TEST_ONLY_RE =
   /foreman-(?:e2e|bench|test-support)|macos-e2e|test-support/;
 
-const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"];
+const ROOT_HELPERS = [
+  "foreman-roles-helper",
+  "foreman-rundir-helper",
+  "vps-observe",
+];
 
 const TEST_BINARIES = [
   "foreman-e2e-brokerd",
@@ -96,7 +100,7 @@ const TEST_BINARIES = [
   "foreman-e2e-pair",
 ];
 
-/** Accepts exactly the ten production programs and no test-only path. */
+/** Accepts exactly the production programs and no test-only path. */
 export function assertProductionBundle(
   manifest: NativeBundleManifest,
   entries: readonly string[],
@@ -111,7 +115,7 @@ export function assertProductionBundle(
       ...ROOT_HELPERS.map((name) => `share/foreman/libexec/${name}`),
     ].sort(),
   );
-  assert.equal(programs.length, 11);
+  assert.equal(programs.length, 12);
   const paths = [...Object.keys(manifest.files), ...entries];
   assert.deepEqual(
     paths.filter((path) => TEST_ONLY_RE.test(path)),

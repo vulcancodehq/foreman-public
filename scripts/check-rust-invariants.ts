@@ -33,6 +33,7 @@ const zeroTokio = [
   ["foreman-cli"],
   ["foreman-roles-helper"],
   ["foreman-rundir-helper"],
+  ["vps-observe"],
   ["pair-cli"],
   ["foreman-contract"],
   ["foreman-host-config"],
@@ -60,6 +61,7 @@ const featureGateChecks: readonly (readonly string[])[] = [
   ["-p", "foreman-cli"],
   ["-p", "foreman-roles-helper"],
   ["-p", "foreman-rundir-helper"],
+  ["-p", "vps-observe"],
   ["-p", "pair-cli"],
   ["-p", "foreman-contract"],
 ];

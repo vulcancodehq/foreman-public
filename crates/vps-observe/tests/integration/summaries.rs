@@ -1,0 +1,241 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use vps_observe::ObserveError;
+
+use crate::support::{ATTEMPT, Host, write_all};
+
+const REPO: &str = "vulcancodehq/prospector";
+
+fn print(value: &Value) -> String {
+    format!("echo raw-stderr >&2\ncat <<'JSON'\n{value}\nJSON\n")
+}
+
+#[test]
+fn docker_ps_shows_allowlisted_containers_without_commands_or_labels() {
+    let host = Host::new();
+    let row = |id: &str, name: &str| {
+        json!({"ID": id, "Names": name, "Image": "reg.example/team/vmalert:v1", "State": "running",
+            "Status": "Up 3 hours (healthy)", "CreatedAt": "2026-12-26 10:00:00 +0000 UTC",
+            "Command": "SECRET", "Labels": "SECRET", "Mounts": "SECRET"})
+    };
+    let rows = [
+        row("00aa", "vmalert"),
+        row("00bb", "ovh-vps4-run.1"),
+        row("00cc", "postgres"),
+        json!({"ID": "zz", "Names": "caddy"}),
+        json!({"ID": "00dd", "Names": "caddy", "State": "\u{1b}[2J", "Status": "\u{1b}]7501"}),
+    ];
+    let body: String = rows.iter().map(print).collect();
+    host.tool("docker", &format!("{body}echo not json"));
+    let shown = |id: &str, name: &str, group: &str| {
+        json!({"id": id, "name": name, "image": "vmalert:v1", "state": "running",
+            "status_summary": "Up 3 hours (healthy)",
+            "created_at": "2026-12-26 10:00:00 +0000 UTC", "group": group})
+    };
+    assert_eq!(
+        host.answer(r#"{"verb":"docker-ps"}"#),
+        json!({"containers": [
+            shown("00aa", "vmalert", "monitoring"),
+            shown("00bb", "ovh-vps4-run.1", "ci"),
+            {"id": "00dd", "name": "caddy", "image": null, "state": null,
+                "status_summary": null, "created_at": null, "group": "monitoring"},
+        ]})
+    );
+    assert_eq!(host.calls(), ["docker ps --all --format {{json .}}"]);
+}
+
+#[test]
+fn unit_status_reads_named_properties_in_any_order() {
+    let host = Host::new();
+    host.tool(
+        "systemctl",
+        "for unit; do :; done
+printf '%s\\n' NRestarts=2 'ActiveEnterTimestamp=Sat 2026-12-26 10:00:00 UTC' MainPID=77
+printf '%s\\n' \"Id=$unit\" LoadState=loaded SubState=running ActiveState=active",
+    );
+    let answer = host.answer(r#"{"verb":"unit-status"}"#);
+    let units = answer["units"].as_array().unwrap();
+    assert_eq!(units.len(), 6);
+    assert_eq!(
+        units[4],
+        json!({"unit": "systemd-nspawn@prospector-foreman.service", "load_state": "loaded",
+            "active_state": "active", "sub_state": "running", "main_pid": 77,
+            "active_enter_timestamp": "Sat 2026-12-26 10:00:00 UTC", "n_restarts": 2})
+    );
+    host.tool("systemctl", "echo Id=ssh.service");
+    let (result, output) = host.ask(r#"{"verb":"unit-status"}"#);
+    assert_eq!(
+        (result, output.as_str()),
+        (Err(ObserveError::SourceInvalid), "")
+    );
+}
+
+#[test]
+fn host_health_is_numeric_and_needs_proc() {
+    let host = Host::new();
+    let request = r#"{"verb":"host-health"}"#;
+    assert_eq!(host.ask(request).0, Err(ObserveError::UnsupportedHost));
+    write_all(
+        &host.root,
+        &[
+            (
+                "proc/stat",
+                "cpu  1 2 3 4 5 6 7 8 0 0\ncpu0 1 1 1 1 1\ncpu1 0 1 2 3 4\nintr 9\n",
+            ),
+            (
+                "proc/meminfo",
+                "MemTotal:  100 kB\nMemFree: 1 kB\nMemAvailable: 60 kB\nSwapTotal: 8 kB\nSwapFree: 7 kB\n",
+            ),
+            ("proc/loadavg", "0.50 1.25 2.00 1/200 4242\n"),
+            ("proc/uptime", "12.5 40.0\n"),
+        ],
+    );
+    let answer = host.answer(request);
+    assert_eq!(answer["guest"], Value::Null);
+    write_all(
+        &host.root,
+        &[
+            ("cgroup/memory.current", "4096\n"),
+            ("cgroup/memory.max", "max\n"),
+            ("cgroup/cpu.stat", "usage_usec 77\nuser_usec 1\n"),
+            ("cgroup/pids.current", "5\n"),
+        ],
+    );
+    let mut answer = host.answer(request);
+    let disk = answer.as_object_mut().unwrap().remove("disk").unwrap();
+    assert!(disk["total_bytes"].as_u64() >= disk["available_bytes"].as_u64());
+    assert_eq!(
+        answer,
+        json!({
+            "cpu": {"count": 2, "user": 1, "nice": 2, "system": 3, "idle": 4, "iowait": 5},
+            "memory": {"total_kib": 100, "available_kib": 60, "swap_total_kib": 8, "swap_free_kib": 7},
+            "load": [0.5, 1.25, 2.0],
+            "uptime_secs": 12.5,
+            "guest": {"memory_current_bytes": 4096, "memory_max_bytes": null,
+                "cpu_usage_usec": 77, "pids_current": 5},
+        })
+    );
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+fn coord_health_keeps_the_reported_counters_only() {
+    let host = Host::new();
+    let known = json!({"loop_heartbeat_at": 9, "daemon_sync_age": null,
+        "oldest_undelivered_alert_age": 4, "draining": false, "emergency_stopped": true,
+        "wakes_today": 1, "open_judges": 0, "open_lanes": 1, "undelivered_alerts": 2,
+        "uncertain_alerts": 0, "oldest_undelivered_at": 5});
+    let mut health = known.clone();
+    health["last_error"] = json!("SECRET");
+    host.tool("systemd-run", &print(&health));
+    let request = r#"{"verb":"coord-health"}"#;
+    assert_eq!(host.answer(request), known);
+    assert!(host.stopped_unit().is_some());
+    let started = &host.calls()[0];
+    assert!(started.contains("-p RuntimeMaxSec=30 "), "{started}");
+    assert!(
+        started.ends_with(
+            " -- /usr/bin/head -c 65536 -- \
+             /home/foreman-founder/.local/state/foreman-coordinatord/health.json"
+        ),
+        "{started}"
+    );
+    health["active_judge"] = json!({"role": "wake", "issue": 7, "prompt": "SECRET"});
+    host.tool("systemd-run", &print(&health));
+    let answer = host.answer(request);
+    assert_eq!(answer["active_judge"], json!({"role": "wake", "issue": 7}));
+}
+
+fn lane(repo: &str) -> Value {
+    json!({"attempt_id": ATTEMPT, "repo": repo, "issue": 3, "attempt_num": 2, "state": "running",
+        "route": "default", "account": "primary", "pid": 4, "thread_id": "SECRET",
+        "workspace_path": "/SECRET", "pr_number": 9, "exit_cause": "exited(0): SECRET prose",
+        "started_at": 100, "ended_at": null})
+}
+
+#[test]
+fn foreman_status_drops_prose_paths_and_other_repositories() {
+    let host = Host::new();
+    let mut unnamed_lane = lane(REPO);
+    unnamed_lane["repo"] = Value::Null;
+    let status = json!({
+        "repos": [{"repo": REPO, "checkout_path": "/SECRET", "last_sync_at": 50},
+            {"repo": "acme/app", "last_sync_at": 1}, {"last_sync_at": 2}],
+        "lanes": [lane(REPO), lane("acme/app"), unnamed_lane],
+        "open_notices": [{"repo": REPO, "message": "SECRET"},
+            {"repo": "VulcanCodeHQ/Prospector", "message": "SECRET"},
+            {"repo": "acme/app", "message": "SECRET"},
+            {"repo": "vulcancodehq/prospector-2", "message": "SECRET"},
+            {"repo": null, "message": "SECRET"}, {"repo": [REPO]}, {"message": "SECRET"}, REPO],
+        "sidecars": [{"name": "broker", "socket_path": "/SECRET", "status": "reachable"},
+            {"name": "relay", "status": "unreachable", "reason": "SECRET"}],
+        "governor": {"pressure": {"level": "warn", "free_ratio": 0.1}},
+        "event_cursor": 12, "workspaces_dir": "/SECRET",
+    });
+    host.tool("systemd-run", &print(&status));
+    assert_eq!(
+        host.answer(r#"{"verb":"foreman-status"}"#),
+        json!({
+            "event_cursor": 12,
+            "repos": [{"repo": REPO, "last_sync_at": 50}],
+            "lanes": [{"attempt_id": ATTEMPT, "repo": REPO, "issue": 3, "attempt_num": 2,
+                "state": "running", "route": "default", "account": "primary", "pr_number": 9,
+                "started_at": 100}],
+            "open_notices": 2,
+            "pressure": "warn",
+            "sidecars": [{"name": "broker", "status": "reachable"},
+                {"name": "relay", "status": "unreachable"}],
+        })
+    );
+    assert!(host.calls()[0].ends_with(" -- /usr/local/bin/foreman status --json"));
+}
+
+#[test]
+fn foreman_lanes_are_pinned_to_one_repository() {
+    let host = Host::new();
+    let mut row = lane(REPO);
+    row["started_at"] = json!("2026-12-26T10:00:00Z");
+    let mut unnamed = row.clone();
+    unnamed.as_object_mut().unwrap().remove("repo");
+    let answer = json!({"repo": REPO, "all": false, "lanes": [row, lane("acme/app"), unnamed]});
+    host.tool("systemd-run", &print(&answer));
+    let request = r#"{"verb":"foreman-lanes"}"#;
+    assert_eq!(
+        host.answer(request),
+        json!({"repo": REPO, "lanes": [{"attempt_id": ATTEMPT, "repo": REPO, "issue": 3,
+            "attempt_num": 2, "state": "running", "route": "default", "account": "primary",
+            "pr_number": 9, "exit_cause": "exited(0)", "started_at": "2026-12-26T10:00:00Z",
+            "ended_at": null}]})
+    );
+    let pinned = " -- /usr/local/bin/foreman lanes vulcancodehq/prospector --json";
+    assert!(host.calls()[0].ends_with(pinned));
+    host.tool(
+        "systemd-run",
+        &print(&json!({"repo": "acme/app", "lanes": []})),
+    );
+    assert_eq!(host.ask(request).0, Err(ObserveError::SourceInvalid));
+}
+
+#[test]
+fn a_failed_source_shows_nothing() {
+    let mut host = Host::new();
+    let request = r#"{"verb":"foreman-status"}"#;
+    for (body, error) in [
+        (
+            "echo '{}'; echo SECRET >&2; exit 2",
+            ObserveError::SourceFailed,
+        ),
+        ("echo SECRET", ObserveError::SourceInvalid),
+        ("exec cat /dev/zero", ObserveError::SourceInvalid),
+        ("exec sleep 600", ObserveError::SourceTimeout),
+    ] {
+        if error == ObserveError::SourceTimeout {
+            host.config.limits.summary_deadline = Duration::from_millis(100);
+        }
+        host.tool("systemd-run", body);
+        let (result, output) = host.ask(request);
+        assert_eq!((result, output.as_str()), (Err(error), ""), "{body}");
+        assert!(host.stopped_unit().is_some(), "{body}");
+    }
+}

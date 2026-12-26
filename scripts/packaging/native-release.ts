@@ -54,7 +54,11 @@ export const NATIVE_BINARIES = [
   "foreman-coordinatord",
 ] as const;
 
-const ROOT_HELPERS = ["foreman-roles-helper", "foreman-rundir-helper"] as const;
+const ROOT_HELPERS = [
+  "foreman-roles-helper",
+  "foreman-rundir-helper",
+  "vps-observe",
+] as const;
 
 const LAUNCHD_PLIST_RE = /^com\.vulcancodehq\.foreman\.[a-z]+\.plist$/;
 const QA_SHIMS = [

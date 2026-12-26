@@ -237,7 +237,27 @@ impl ReviewRun<'_> {
 
         self.telemetry.enter(ReviewPhase::Publish).await;
         let result = self.settle(&inputs, &open, (out, verification))?;
-        self.publish(&inputs, result, &cancel).await
+        let success = self.publish(&inputs, result, &cancel).await?;
+        self.record_oscillation(&success.payload);
+        Ok(success)
+    }
+
+    fn record_oscillation(&self, payload: &JobPayload) {
+        let decision = payload.decision.as_ref();
+        let Some(warning) = decision.and_then(|d| d.oscillation_warning.as_ref()) else {
+            return;
+        };
+        let (round, consecutive_heads) = (self.job.round, warning.consecutive_heads);
+        let findings_count = warning.finding_ids.len();
+        tracing::info!(job_id = %self.job.job_id, round, consecutive_heads, findings_count, "oscillation_warning_shadow");
+        self.telemetry.job_scope().event(
+            "oscillation_warning_shadow",
+            json!({
+                "round": round,
+                "consecutive_heads": consecutive_heads,
+                "findings_count": findings_count,
+            }),
+        );
     }
 
     async fn fetch_inputs(
@@ -283,7 +303,7 @@ impl ReviewRun<'_> {
         };
         let settled = settle_review(job.round, findings, resolutions, open);
         let history = &inputs.prepared.history;
-        let payload = JobPayload {
+        let mut payload = JobPayload {
             findings: settled.findings.clone(),
             resolutions: settled
                 .resolutions
@@ -292,7 +312,7 @@ impl ReviewRun<'_> {
                 .collect(),
             decision: Some(after_review(
                 history,
-                params.scope,
+                (params.scope, &inputs.prepared.anchor.head_sha),
                 job.round,
                 &settled,
                 svc.config.max_rounds,
@@ -306,6 +326,11 @@ impl ReviewRun<'_> {
             review_mode: inputs.task.mode().cloned(),
             verification,
         };
+        if svc.ensure_readable(&summary, &payload).is_err()
+            && let Some(decision) = payload.decision.as_mut()
+        {
+            decision.oscillation_warning = None;
+        }
         svc.ensure_readable(&summary, &payload)?;
         Ok(PanelResult {
             summary,

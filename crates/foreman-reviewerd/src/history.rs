@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::context::clip_middle;
 use crate::store::{
     DiscussionActor, DiscussionTurnRecord, FindingCategory, FindingDisposition, FindingResolution,
-    FindingSeverity, LoopRound, ReviewFinding, ReviewVerdict, SettledFinding, is_closed_by,
+    FindingSeverity, LoopRound, ReviewFinding, ReviewScope, ReviewVerdict, SettledFinding,
+    is_closed_by,
 };
 
 pub const MAX_HISTORY_BYTES: usize = 64 * 1024;
@@ -20,6 +21,9 @@ const MIN_TITLE_BYTES: usize = 200;
 const MAX_SHOWN_EXCHANGES: usize = 6;
 const MAX_CARRIED_BYTES: usize = 4_000;
 const MAX_ALL_CARRIED_BYTES: usize = 128 * 1024;
+
+/// How far apart two findings in a file can be and still concern the same code.
+const MAX_HOTSPOT_LINES: u32 = 20;
 
 const CARRIED_OVER: &str = "This review did not settle the finding, so it stays open.";
 
@@ -114,6 +118,10 @@ pub fn argued_before(rounds: &[LoopRound], label: &str) -> bool {
     })
 }
 
+fn is_carried_over(finding: &ReviewFinding) -> bool {
+    finding.body.ends_with(CARRIED_OVER)
+}
+
 /// The implementer's last recorded position on the finding called `label`, with their last message.
 fn last_position<'a>(
     rounds: &'a [LoopRound],
@@ -139,12 +147,184 @@ fn last_position<'a>(
         if let Some(position) = answers().filter_map(|turn| turn.disposition).last() {
             return answers().last().map(|turn| (position, turn.body.as_str()));
         }
-        if !finding.body.ends_with(CARRIED_OVER) {
+        if !is_carried_over(finding) {
             return None;
         }
         label = finding.previous.as_deref()?;
         earlier = &earlier[..index];
     }
+}
+
+/// Blocking findings that recur on consecutive whole-PR reviews of different heads.
+pub struct Recurrence<'a> {
+    pub heads: u32,
+    pub findings: Vec<&'a ReviewFinding>,
+    /// Whether the reviewer linked one of them to the finding that it raises again.
+    pub by_lineage: bool,
+}
+
+const fn reviews_whole_pr(scope: ReviewScope) -> bool {
+    matches!(
+        scope,
+        ReviewScope::Full | ReviewScope::FollowUp | ReviewScope::NewLoop
+    )
+}
+
+/// Spells a repository path in one way, without reading the file system. `None` names no file.
+pub fn normalized_path(path: &str) -> Option<String> {
+    let parts: Vec<_> = path
+        .trim()
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// A finding of one of the rounds, or of the current review as the round after them.
+struct Lineage<'a> {
+    round: usize,
+    finding: &'a ReviewFinding,
+    /// The earlier finding that it raises again. It always has a lower index.
+    parent: Option<usize>,
+    place: Option<(String, u32)>,
+    withdrawn: bool,
+}
+
+impl<'a> Lineage<'a> {
+    fn trace(rounds: &'a [LoopRound], settled: &'a SettledReview) -> Vec<Self> {
+        let is_withdrawn = |index: usize, finding: &ReviewFinding| {
+            rounds.get(index).is_some_and(|round| {
+                let now = settled
+                    .resolutions
+                    .iter()
+                    .find(|s| s.round == round.record.round && s.finding_id == finding.id);
+                let last = turns_of(round, finding)
+                    .filter(|turn| turn.actor == DiscussionActor::Reviewer)
+                    .last();
+                now.map(|s| s.resolution.disposition)
+                    .or_else(|| last?.disposition)
+                    == Some(FindingDisposition::Withdrawn)
+            })
+        };
+        let mut all: Vec<Self> = Vec::new();
+        let mut by_id: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut by_label = HashMap::new();
+        let answers = rounds.iter().map(|r| r.record.findings.as_slice());
+        for (round, findings) in answers.chain([settled.raised_findings()]).enumerate() {
+            let first = all.len();
+            all.extend(findings.iter().map(|finding| {
+                let parent = finding.previous.as_deref().and_then(|label| {
+                    let only = by_id.get(label).filter(|(uses, _)| *uses == 1);
+                    only.map(|(_, index)| *index)
+                        .or_else(|| by_label.get(label).copied())
+                });
+                Self {
+                    round,
+                    finding,
+                    parent,
+                    place: finding
+                        .path
+                        .as_deref()
+                        .and_then(normalized_path)
+                        .zip(finding.line),
+                    withdrawn: is_withdrawn(round, finding),
+                }
+            }));
+            let number = rounds.get(round).map_or(0, |r| r.record.round);
+            for (offset, finding) in findings.iter().enumerate() {
+                let index = first + offset;
+                by_id.entry(&finding.id).or_insert((0, index)).0 += 1;
+                by_label.insert(format!("{number}/{}", finding.id), index);
+            }
+        }
+        for index in (0..all.len()).rev() {
+            if let Some(parent) = all[index].parent.filter(|_| all[index].withdrawn) {
+                all[parent].withdrawn = true;
+            }
+        }
+        all
+    }
+
+    fn is_active(&self) -> bool {
+        self.finding.severity.requests_changes()
+            && !is_carried_over(self.finding)
+            && !self.withdrawn
+    }
+
+    fn same_place(&self, other: &Self) -> bool {
+        self.place.as_ref().zip(other.place.as_ref()).is_some_and(
+            |((path, line), (other_path, other_line))| {
+                line.abs_diff(*other_line) <= MAX_HOTSPOT_LINES && path == other_path
+            },
+        )
+    }
+}
+
+/// Compares the review that `rounds` does not hold yet with the ones since the last approval.
+/// Reviews of one head in a row count once. Findings that a review only carried over, or that the
+/// reviewer withdrew, never count, but the ones that they raise again are still traced.
+pub fn recurring_findings<'a>(
+    rounds: &'a [LoopRound],
+    scope: ReviewScope,
+    head: &str,
+    settled: &'a SettledReview,
+) -> Option<Recurrence<'a>> {
+    if !reviews_whole_pr(scope) || head.is_empty() {
+        return None;
+    }
+    let since = rounds
+        .iter()
+        .rposition(LoopRound::approves)
+        .map_or(0, |i| i + 1);
+    let compared: Vec<_> = (since..rounds.len())
+        .filter(|&i| rounds[i].completed && reviews_whole_pr(rounds[i].scope))
+        .collect();
+    let head_of = |index: usize| rounds[index].record.head_sha.as_str();
+    let all = Lineage::trace(rounds, settled);
+    let active_in = |wanted: &[usize]| -> Vec<usize> {
+        let found = all.iter().enumerate();
+        found
+            .filter(|(_, f)| f.is_active() && wanted.contains(&f.round))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let mut newer = active_in(&[rounds.len()]);
+    let mut heads = vec![head];
+    let mut recurrence = None;
+    let same_head = |a: &usize, b: &usize| head_of(*a).eq_ignore_ascii_case(head_of(*b));
+    for group in compared.chunk_by(same_head).rev() {
+        let head = head_of(group[0]);
+        if head.is_empty() || heads.iter().any(|seen| seen.eq_ignore_ascii_case(head)) {
+            break;
+        }
+        let older = active_in(group);
+        let (mut recurring, mut hits, mut by_lineage) = (Vec::new(), HashSet::new(), false);
+        for &new in &newer {
+            let raised: Vec<_> = std::iter::successors(all[new].parent, |&i| all[i].parent)
+                .filter(|i| older.binary_search(i).is_ok())
+                .collect();
+            by_lineage |= !raised.is_empty();
+            let before = older.iter().filter(|&&old| all[new].same_place(&all[old]));
+            let found: Vec<_> = raised.into_iter().chain(before.copied()).collect();
+            if !found.is_empty() {
+                recurring.push(all[new].finding);
+                hits.extend(found);
+            }
+        }
+        if hits.is_empty() {
+            break;
+        }
+        heads.push(head);
+        recurrence
+            .get_or_insert(Recurrence {
+                heads: 0,
+                findings: recurring,
+                by_lineage,
+            })
+            .heads = u32::try_from(heads.len()).unwrap_or(u32::MAX);
+        newer = older.into_iter().filter(|i| hits.contains(i)).collect();
+    }
+    recurrence
 }
 
 pub fn open_findings(rounds: &[LoopRound]) -> Vec<OpenFinding<'_>> {

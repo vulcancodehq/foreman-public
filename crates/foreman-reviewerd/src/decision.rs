@@ -1,9 +1,13 @@
 //! What the implementer does after a review or a discussion. The reviewer model never chooses it.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::context::clip_middle;
-use crate::history::{SettledReview, disputed_before, open_findings, turns_of};
+use crate::history::{
+    SettledReview, disputed_before, normalized_path, open_findings, recurring_findings, turns_of,
+};
 use crate::store::{
     DiscussionActor, DiscussionTurnRecord, FindingCategory, FindingDisposition, LoopHistory,
     ReviewScope, ReviewVerdict, SpentReviews,
@@ -48,6 +52,20 @@ pub struct LoopDecision {
     pub maintained: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeated_disputes: Vec<RepeatedDispute>,
+    /// Advice only: it never changes `next` or the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillation_warning: Option<OscillationWarning>,
+}
+
+/// Blocking findings that keep coming back on new heads, so the fixes may be oscillating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OscillationWarning {
+    /// Consecutive whole-PR reviews of different heads, this one included. At least 2.
+    pub consecutive_heads: u32,
+    /// The recurring findings of this review.
+    pub finding_ids: Vec<String>,
+    pub paths: Vec<String>,
+    pub reason: String,
 }
 
 /// A finding on which the implementer and the reviewer still disagree.
@@ -86,6 +104,7 @@ impl LoopDecision {
             divergence: Vec::new(),
             maintained: Vec::new(),
             repeated_disputes: Vec::new(),
+            oscillation_warning: None,
         }
     }
 
@@ -132,8 +151,46 @@ impl LoopDecision {
     }
 }
 
+fn oscillation(
+    history: &LoopHistory,
+    scope: ReviewScope,
+    head_sha: &str,
+    settled: &SettledReview,
+) -> Option<OscillationWarning> {
+    let recurrence = recurring_findings(&history.rounds, scope, head_sha, settled)?;
+    let how = if recurrence.by_lineage {
+        "the reviewer raised an earlier blocking finding again"
+    } else {
+        "blocking findings hit the same place"
+    };
+    let paths: BTreeSet<_> = recurrence
+        .findings
+        .iter()
+        .filter_map(|f| f.path.as_deref().and_then(normalized_path))
+        .collect();
+    Some(OscillationWarning {
+        consecutive_heads: recurrence.heads,
+        finding_ids: recurrence.findings.iter().map(|f| f.id.clone()).collect(),
+        paths: paths.into_iter().collect(),
+        reason: format!("{how} on {} consecutive reviewed heads", recurrence.heads),
+    })
+}
+
 /// Decides after a review that `history` does not hold yet.
 pub fn after_review(
+    history: &LoopHistory,
+    (scope, current_head_sha): (ReviewScope, &str),
+    round: u32,
+    settled: &SettledReview,
+    max_rounds: u32,
+) -> LoopDecision {
+    LoopDecision {
+        oscillation_warning: oscillation(history, scope, current_head_sha, settled),
+        ..review_decision(history, scope, round, settled, max_rounds)
+    }
+}
+
+fn review_decision(
     history: &LoopHistory,
     scope: ReviewScope,
     round: u32,
@@ -452,7 +509,7 @@ mod tests {
             };
             let open = open_findings(&history.rounds);
             let settled = settle_review(9, findings, vec![], &open);
-            let got = after_review(&history, scope, 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9"), 9, &settled, 3);
             assert_eq!((got.next, named(&got)), (next, ids), "{name}");
             let free = scope == CiFix && settled.verdict == ReviewVerdict::Approve;
             assert_eq!(got.rounds_left, 3 - spent - u32::from(!free), "{name}");
@@ -463,6 +520,550 @@ mod tests {
                 assert!(dispute.reviewer_reason.starts_with("body"), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn blockers_that_recur_on_consecutive_heads_warn_without_changing_the_decision() {
+        use FindingSeverity::Medium;
+        use ReviewScope::{FollowUp, Rebase};
+        let at = |id: &str, line, previous| ReviewFinding {
+            line,
+            ..finding(id, Medium, previous)
+        };
+        let elsewhere = |previous| ReviewFinding {
+            path: Some("src/other.rs".to_owned()),
+            ..at("", Some(3), previous)
+        };
+        let near = || vec![at("", Some(20), None)];
+        let first = || refused(1, vec![at("1.1", Some(3), None)], vec![]);
+        let on = |head: &str, mut round: LoopRound| {
+            head.clone_into(&mut round.record.head_sha);
+            round
+        };
+        let scoped = |scope, round| LoopRound { scope, ..round };
+        let approval = |number| round(number, ReviewVerdict::Approve, vec![], vec![]);
+        let carried = || {
+            let rounds = vec![first()];
+            let answer = settle_review(2, vec![], vec![], &open_findings(&rounds));
+            assert_eq!(answer.ignored, 1);
+            vec![rounds[0].clone(), refused(2, answer.findings, vec![])]
+        };
+        let closed_as = |disposition| {
+            let turns = vec![turn("1.1", Reviewer, disposition, "closed")];
+            vec![refused(1, vec![at("1.1", Some(3), None)], turns)]
+        };
+        let failed = LoopRound {
+            completed: false,
+            ..refused(2, vec![at("2.1", Some(3), None)], vec![])
+        };
+        let failed_with = |previous, turns| LoopRound {
+            completed: false,
+            ..refused(2, vec![at("2.1", Some(900), previous)], turns)
+        };
+        let retried = |turns| {
+            let mut rounds = carried();
+            rounds[1].turns = turns;
+            vec![rounds[0].clone(), on("head1", rounds[1].clone())]
+        };
+        let marked = |previous| ReviewFinding {
+            body: carried()[1].record.findings[0].body.clone(),
+            ..at("", Some(3), previous)
+        };
+        let again = |previous| vec![elsewhere(Some(previous))];
+        let warned = |heads, path: &str| Some((heads, vec!["9.1".to_owned()], path.to_owned()));
+        let (lib, other) = ("src/lib.rs", "src/other.rs");
+        for (name, rounds, scope, findings, next, expected) in [
+            (
+                "lineage",
+                vec![first()],
+                FollowUp,
+                again("1.1"),
+                ReReview,
+                warned(2, other),
+            ),
+            (
+                "same place",
+                vec![first()],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "three heads",
+                vec![first(), refused(2, vec![at("2.1", Some(12), None)], vec![])],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(3, lib),
+            ),
+            (
+                "three heads by lineage alone",
+                vec![
+                    first(),
+                    refused(
+                        2,
+                        vec![ReviewFinding {
+                            id: "2.1".to_owned(),
+                            ..elsewhere(Some("1.1"))
+                        }],
+                        vec![],
+                    ),
+                ],
+                FollowUp,
+                vec![at("", None, Some("2.1"))],
+                ReReview,
+                warned(3, lib),
+            ),
+            (
+                "an unrelated round ends the streak",
+                vec![
+                    first(),
+                    refused(
+                        2,
+                        vec![at("2.1", Some(900), None), at("2.2", Some(500), None)],
+                        vec![],
+                    ),
+                ],
+                FollowUp,
+                vec![at("", Some(500), None)],
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "a fix that broke the same place",
+                closed_as(Resolved),
+                FollowUp,
+                near(),
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "a withdrawn finding",
+                closed_as(Withdrawn),
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "another place",
+                vec![first()],
+                FollowUp,
+                vec![at("", Some(24), None)],
+                ReReview,
+                None,
+            ),
+            (
+                "another file",
+                vec![first()],
+                FollowUp,
+                vec![elsewhere(None)],
+                ReReview,
+                None,
+            ),
+            (
+                "no line",
+                vec![first()],
+                FollowUp,
+                vec![at("", None, None)],
+                ReReview,
+                None,
+            ),
+            (
+                "the answer ignored it",
+                vec![first()],
+                FollowUp,
+                vec![],
+                ReReview,
+                None,
+            ),
+            (
+                "carried over, then raised",
+                carried(),
+                FollowUp,
+                again("2.1"),
+                ReReview,
+                None,
+            ),
+            (
+                "carried over, same place",
+                carried(),
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "same head",
+                vec![on("HEAD9", first())],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "same head after another",
+                vec![
+                    first(),
+                    on("head9", refused(2, vec![at("2.1", Some(3), None)], vec![])),
+                ],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "unknown head",
+                vec![on("", first())],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            ("CI fix", vec![first()], CiFix, near(), ReReview, None),
+            ("rebase", vec![first()], Rebase, near(), ReReview, None),
+            (
+                "earlier CI fix",
+                vec![scoped(CiFix, first())],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "CI fix between",
+                vec![first(), scoped(CiFix, refused(2, vec![], vec![]))],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "failed review between",
+                vec![first(), on("head9", failed)],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "a retry of an earlier head",
+                vec![
+                    first(),
+                    refused(2, vec![at("2.1", Some(3), None)], vec![]),
+                    on("HEAD2", refused(3, vec![at("3.1", Some(3), None)], vec![])),
+                ],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(3, lib),
+            ),
+            (
+                "a retry that ignored the finding",
+                retried(vec![]),
+                FollowUp,
+                again("2.1"),
+                ReReview,
+                warned(2, other),
+            ),
+            (
+                "a retry whose carried finding was withdrawn",
+                retried(vec![turn("2.1", Reviewer, Withdrawn, "right")]),
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "an earlier head again",
+                vec![
+                    on("head9", first()),
+                    refused(2, vec![at("2.1", Some(3), None)], vec![]),
+                ],
+                FollowUp,
+                near(),
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "raised by a failed review between",
+                vec![first(), failed_with(Some("1.1"), vec![])],
+                FollowUp,
+                again("2.1"),
+                ReReview,
+                warned(2, other),
+            ),
+            (
+                "raised by a CI fix between",
+                vec![
+                    first(),
+                    scoped(
+                        CiFix,
+                        refused(2, vec![at("2.1", None, Some("1.1"))], vec![]),
+                    ),
+                ],
+                FollowUp,
+                again("2.1"),
+                ReReview,
+                warned(2, other),
+            ),
+            (
+                "first raised by a failed review",
+                vec![first(), failed_with(None, vec![])],
+                FollowUp,
+                again("2.1"),
+                ReReview,
+                None,
+            ),
+            (
+                "withdrawn after a failed review raised it",
+                vec![
+                    first(),
+                    failed_with(Some("1.1"), vec![turn("2.1", Reviewer, Withdrawn, "right")]),
+                ],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            (
+                "raised before an approval and by a failed review after it",
+                vec![
+                    first(),
+                    approval(2),
+                    LoopRound {
+                        completed: false,
+                        ..refused(3, vec![at("3.1", Some(900), Some("1.1"))], vec![])
+                    },
+                ],
+                FollowUp,
+                again("3.1"),
+                ReReview,
+                None,
+            ),
+            (
+                "an ID that two rounds share",
+                vec![
+                    first(),
+                    refused(2, vec![at("1.1", Some(900), None)], vec![]),
+                ],
+                FollowUp,
+                again("2/1.1"),
+                ReReview,
+                warned(2, other),
+            ),
+            (
+                "the answer marks its finding as carried over",
+                vec![first()],
+                FollowUp,
+                vec![marked(Some("1.1"))],
+                ReReview,
+                None,
+            ),
+            (
+                "only the finding without the marker counts",
+                vec![first()],
+                Full,
+                vec![at("", Some(3), Some("1.1")), marked(None)],
+                ReReview,
+                warned(2, lib),
+            ),
+            (
+                "approval between",
+                vec![first(), scoped(CiFix, approval(2))],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            ("no earlier round", vec![], Full, near(), ReReview, None),
+            (
+                "advice",
+                vec![first()],
+                FollowUp,
+                vec![finding("", Low, None)],
+                ReReview,
+                None,
+            ),
+            (
+                "advice before",
+                vec![refused(1, vec![finding("1.1", Low, None)], vec![])],
+                FollowUp,
+                near(),
+                ReReview,
+                None,
+            ),
+            ("approval", vec![], FollowUp, vec![], Stop, None),
+            (
+                "divergence",
+                vec![first()],
+                FollowUp,
+                vec![divergence("")],
+                HandBack,
+                warned(2, lib),
+            ),
+            (
+                "repeated dispute",
+                vec![refused(
+                    1,
+                    vec![at("1.1", Some(3), None)],
+                    vec![turn("1.1", Implementer, Discuss, "by design")],
+                )],
+                FollowUp,
+                again("1.1"),
+                AskUser,
+                warned(2, other),
+            ),
+        ] {
+            let mut history = LoopHistory {
+                rounds,
+                ..LoopHistory::default()
+            };
+            let open = open_findings(&history.rounds);
+            let settled = settle_review(9, findings, vec![], &open);
+            let got = after_review(&history, (scope, "head9"), 9, &settled, 3);
+            assert_eq!(got.next, next, "{name}");
+            let warning = got.oscillation_warning.map(|warning| {
+                assert!(!warning.reason.is_empty(), "{name}");
+                (
+                    warning.consecutive_heads,
+                    warning.finding_ids,
+                    warning.paths.join(","),
+                )
+            });
+            assert_eq!(warning, expected, "{name}");
+
+            history.spent.rounds = 2;
+            let spent = after_review(&history, (scope, "head9"), 9, &settled, 3);
+            let at_cap = if next == ReReview { HandBack } else { next };
+            assert_eq!(spent.next, at_cap, "{name} at the cap");
+            assert_eq!(
+                spent.oscillation_warning.is_some(),
+                expected.is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn findings_share_a_place_only_when_their_paths_name_one_file() {
+        let warned_paths = |old: &str, new: &str, line| {
+            let at = |id, path: &str, line| ReviewFinding {
+                path: Some(path.to_owned()),
+                line: Some(line),
+                ..finding(id, High, None)
+            };
+            let history = LoopHistory {
+                rounds: vec![refused(1, vec![at("1.1", old, 3)], vec![])],
+                ..LoopHistory::default()
+            };
+            let settled = settle_review(2, vec![at("", new, line)], vec![], &[]);
+            let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+            got.oscillation_warning.map(|warning| warning.paths)
+        };
+        let lib = "src/lib.rs";
+        for spelling in [
+            lib,
+            "./src/lib.rs",
+            "src/./lib.rs",
+            "src//lib.rs",
+            ".//src/lib.rs",
+            "/src/lib.rs",
+            " src/lib.rs\n",
+        ] {
+            for (old, new) in [(spelling, lib), (lib, spelling)] {
+                let paths = Some(vec![lib.to_owned()]);
+                assert_eq!(warned_paths(old, new, 23), paths, "{old:?} {new:?}");
+                assert_eq!(warned_paths(old, new, 24), None, "{old:?} {new:?}");
+            }
+        }
+        for (old, new) in [
+            ("", "./"),
+            ("", ""),
+            ("/", "."),
+            (" ", "./"),
+            (lib, "src/Lib.rs"),
+            (lib, "lib.rs"),
+            (lib, "src/.lib.rs"),
+            (lib, "../src/lib.rs"),
+        ] {
+            assert_eq!(warned_paths(old, new, 3), None, "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_warning_by_lineage_names_no_empty_path() {
+        let blank = |id, path: &str, previous| ReviewFinding {
+            path: Some(path.to_owned()),
+            ..finding(id, High, previous)
+        };
+        let history = LoopHistory {
+            rounds: vec![refused(1, vec![blank("1.1", "", None)], vec![])],
+            ..LoopHistory::default()
+        };
+        let open = open_findings(&history.rounds);
+        let settled = settle_review(2, vec![blank("", "./", Some("1.1"))], vec![], &open);
+        let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+        let warning = got.oscillation_warning.unwrap();
+        assert_eq!(warning.finding_ids, ["2.1"]);
+        assert!(warning.paths.is_empty(), "{:?}", warning.paths);
+    }
+
+    #[test]
+    fn each_finding_of_a_large_review_is_matched_with_the_one_it_raises() {
+        const COUNT: u32 = 200;
+        let findings = |round: u32| -> Vec<_> {
+            (1..=COUNT)
+                .map(|n| ReviewFinding {
+                    path: Some(format!("{round}/{n}.rs")),
+                    ..finding(
+                        &format!("{round}.{n}"),
+                        High,
+                        (round > 1 && n % 2 == 0)
+                            .then(|| format!("{}.{}", round - 1, COUNT + 1 - n))
+                            .as_deref(),
+                    )
+                })
+                .collect()
+        };
+        let history = LoopHistory {
+            rounds: vec![refused(1, findings(1), vec![])],
+            ..LoopHistory::default()
+        };
+        let open = open_findings(&history.rounds);
+        let settled = settle_review(2, findings(2), vec![], &open);
+        let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+        let expected: Vec<_> = (2..=COUNT).step_by(2).map(|n| format!("2.{n}")).collect();
+        assert_eq!(got.oscillation_warning.unwrap().finding_ids, expected);
+    }
+
+    #[test]
+    fn a_withdrawal_in_the_same_answer_does_not_warn() {
+        let rounds = vec![refused(1, vec![finding("1.1", High, None)], vec![])];
+        for (disposition, warns) in [(Resolved, true), (Withdrawn, false)] {
+            let resolution = crate::store::FindingResolution {
+                finding: "1.1".to_owned(),
+                disposition,
+                reply: "closed".to_owned(),
+            };
+            let history = LoopHistory {
+                rounds: rounds.clone(),
+                ..LoopHistory::default()
+            };
+            let raised = vec![finding("", High, None)];
+            let settled = settle_review(2, raised, vec![resolution], &open_findings(&rounds));
+            let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+            assert_eq!(got.oscillation_warning.is_some(), warns, "{disposition:?}");
+        }
+    }
+
+    #[test]
+    fn a_decision_stored_without_a_warning_reads_and_writes_back_unchanged() {
+        let stored = r#"{"next":"re_review","reason":"findings remain","round":2,"max_rounds":5,"rounds_left":3}"#;
+        let decision: LoopDecision = serde_json::from_str(stored).unwrap();
+        assert_eq!(decision.oscillation_warning, None);
+        assert_eq!(serde_json::to_string(&decision).unwrap(), stored);
     }
 
     #[test]

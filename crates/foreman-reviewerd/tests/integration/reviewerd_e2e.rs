@@ -2287,6 +2287,115 @@ async fn a_later_round_settles_the_open_findings_of_its_loop() {
     h.svc.store().shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn an_oscillation_warning_reaches_the_result_and_the_transcript_but_not_github() {
+    let h = LoopHarness::start().await;
+    let answer = || reviewed(ReviewVerdict::RequestChanges, "s", vec![blocking("Again")]);
+    let push = |content: &[u8]| {
+        let head = h
+            .repo
+            .commit_on_branch("feat/review", "fix.txt", content, "fix");
+        h.pull.lock().unwrap().0 = head;
+    };
+    let first = h.review("full", Some(answer())).await;
+    let same_head = h.review("follow_up", Some(answer())).await;
+    push(b"one\n");
+    h.refuse_next("/repos/acme/loop/pulls/5/reviews").await;
+    let refused = h.review("follow_up", Some(answer())).await;
+    assert_eq!(refused["state"], "failed");
+    let warned = h.review("follow_up", Some(answer())).await;
+
+    for (job, warns) in [
+        (&first, false),
+        (&same_head, false),
+        (&refused, false),
+        (&warned, true),
+    ] {
+        let page = h
+            .call(
+                "reviewer.transcript",
+                json!({"job_id": job["job_id"], "mode": "head", "max_lines": 100}),
+            )
+            .await;
+        assert_eq!(page["has_more"], false);
+        let events: Vec<_> = page["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .filter(|line| line.contains("oscillation_warning_shadow"))
+            .collect();
+        assert_eq!(events.len(), usize::from(warns), "{job}");
+        assert!(events.iter().all(|event| !event.contains("feature.txt")));
+        assert_eq!(
+            job["loop"].get("oscillation_warning").is_some(),
+            warns,
+            "{job}"
+        );
+    }
+    let warning = &warned["loop"]["oscillation_warning"];
+    assert_eq!(warning["consecutive_heads"], 2);
+    assert_eq!(warning["finding_ids"], json!([warned["findings"][0]["id"]]));
+    assert_eq!(warning["paths"], json!(["feature.txt"]));
+    assert_eq!(warned["loop"]["next"], "re_review");
+    assert_eq!(warned["verdict"], "request_changes");
+    let updates = h.check_updates(&warned["check_run_id"]).await;
+    assert_eq!(updates[0]["conclusion"], "action_required");
+    for request in h.gh_mock.received_requests().await.unwrap() {
+        let body = String::from_utf8_lossy(&request.body).to_lowercase();
+        assert!(!body.contains("oscillat"), "{body}");
+        assert!(!request.url.path().contains("/labels"));
+        assert!(!request.url.path().contains("/comments") || request.method.as_str() == "GET");
+    }
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_oscillation_warning_follows_a_finding_through_a_review_that_failed_after_posting() {
+    let h = LoopHarness::start().await;
+    let raise = |path: &str, line, previous: Option<&str>| {
+        let finding = ReviewFinding {
+            path: Some(path.to_owned()),
+            line,
+            previous: previous.map(str::to_owned),
+            ..blocking("Again")
+        };
+        Some(reviewed(ReviewVerdict::RequestChanges, "s", vec![finding]))
+    };
+    let push = |content: &[u8]| {
+        let head = h
+            .repo
+            .commit_on_branch("feat/review", "fix.txt", content, "fix");
+        h.pull.lock().unwrap().0 = head;
+    };
+    h.review("full", raise("a.txt", Some(1), None)).await;
+    push(b"two\n");
+    let second = h
+        .review("follow_up", raise("b.txt", Some(1), Some("1.1")))
+        .await;
+    assert_eq!(
+        second["loop"]["oscillation_warning"]["consecutive_heads"],
+        2
+    );
+    push(b"three\n");
+    h.refuse_next_with_status("PATCH", "/repos/acme/loop/check-runs/3", 422)
+        .await;
+    let failed = h
+        .review("follow_up", raise("c.txt", None, Some("2.1")))
+        .await;
+    assert_eq!(failed["state"], "failed");
+    push(b"four\n");
+    let fourth = h
+        .review("follow_up", raise("d.txt", None, Some("3.1")))
+        .await;
+    assert_eq!(fourth["findings"][0]["previous"], "3.1");
+    let warning = &fourth["loop"]["oscillation_warning"];
+    assert_eq!(warning["consecutive_heads"], 3);
+    assert_eq!(warning["finding_ids"], json!(["4.1"]));
+    assert_eq!(warning["paths"], json!(["d.txt"]));
+    h.svc.store().shutdown().await.unwrap();
+}
+
 fn decided(id: &str, decision: CandidateDecision, merged_into: Option<u32>) -> VerifiedCandidate {
     VerifiedCandidate {
         id: id.to_owned(),

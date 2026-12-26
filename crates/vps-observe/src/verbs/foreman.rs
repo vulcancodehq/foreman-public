@@ -50,7 +50,7 @@ pub(super) fn guest(
     argv.extend(
         [
             "--setenv=HOME=/home/foreman-founder",
-            "--setenv=FOREMAN_SOCKET=/run/foreman/foremand.sock",
+            "--setenv=FOREMAN_SOCKET=/home/foreman-founder/.local/state/foreman/control/foremand.sock",
             "--",
             program,
         ]

@@ -169,7 +169,7 @@ fn guest_streams_run_pinned_commands_in_a_bounded_unit() {
                  --gid=foreman-founder --unit={unit} --pipe --wait --collect \
                  -p KillMode=control-group -p MemoryMax=128M -p TasksMax=16 \
                  -p RuntimeMaxSec=3600 --setenv=HOME=/home/foreman-founder \
-                 --setenv=FOREMAN_SOCKET=/run/foreman/foremand.sock -- \
+                 --setenv=FOREMAN_SOCKET=/home/foreman-founder/.local/state/foreman/control/foremand.sock -- \
                  /usr/local/bin/foreman {command}"
             )
         );

@@ -1,7 +1,7 @@
 use super::choices::is_decision_heading;
 use super::edit::{
-    check_live_record_exclusion, check_live_revision, empty_refine_result, has_spec_label,
-    no_config, publish_body,
+    check_live_labels_exclusion, check_live_record_exclusion, check_live_revision,
+    empty_refine_result, has_spec_label, no_config, publish_body,
 };
 use super::lane::{is_lane_base, refreshed_foreman_section, update_current_spec_hash};
 use super::section_bytes;
@@ -224,21 +224,12 @@ async fn verify_scenario_refresh_live(
             "stale issue body; retry with fresh evidence".to_owned(),
         ));
     }
-    if !core
-        .effective_exclude_labels(&target.snapshot.repo, target.goal)
-        .is_empty()
-        && !live.labels_complete
-    {
-        return Ok(Some(format!(
-            "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
-            record.number
-        )));
-    }
-    Ok(core.excluded_issue_reason(
+    Ok(check_live_labels_exclusion(
+        core,
         &target.snapshot.repo,
         record.number,
         &live.labels,
-        target.goal,
+        (live.labels_complete, target.goal),
     ))
 }
 

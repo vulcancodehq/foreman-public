@@ -3236,6 +3236,49 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
         )
         .unwrap(),
     );
+    let settled_pr = PullRecord {
+        repo: "acme/app".into(),
+        number: 3099,
+        head_sha: "e".repeat(40),
+        base_sha: "a".repeat(40),
+        merge_base_sha: None,
+        branch: "feat/30-settled".into(),
+        state: "open".into(),
+        draft: false,
+        auto_merge: false,
+        mergeable_local: MergeableLocal::Clean,
+        conflicting_files: None,
+        checks_json: "[]".into(),
+        reviews_json: "[]".into(),
+        closing_issues: vec![30],
+        updated_at: 1_799_999_100,
+    };
+    core.store
+        .upsert_pull_with_effects(
+            settled_pr.clone(),
+            foreman_store::tracker::PullEffects {
+                base_ref: Some("main".into()),
+                ..Default::default()
+            },
+            1_799_999_100,
+        )
+        .await
+        .unwrap();
+    core.store
+        .upsert_pull_with_effects(
+            PullRecord {
+                state: "merged".into(),
+                updated_at: 1_799_999_500,
+                ..settled_pr
+            },
+            foreman_store::tracker::PullEffects {
+                base_ref: Some("main".into()),
+                ..Default::default()
+            },
+            1_799_999_500,
+        )
+        .await
+        .unwrap();
     let retired_via_lc = handle_retire(
         &core,
         Some(&lc),
@@ -3251,15 +3294,26 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
     assert_eq!(retired_via_lc.action, RetireAction::Retired);
     assert!(retired_via_lc.stopped_active_lane);
     assert!(rt.stopped_pids.lock().unwrap().contains(&42424));
-    assert_eq!(
-        core.store
-            .get_lane(&live_pid_attempt)
-            .await
-            .unwrap()
-            .unwrap()
-            .state,
-        LaneState::Retired
-    );
+    let retired_row = core
+        .store
+        .get_lane(&live_pid_attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired_row.state, LaneState::Retired);
+    assert_eq!(retired_row.pr_number, None);
+    let retired_events = core
+        .store
+        .query_events_since(Some("acme/app"), 0, 200)
+        .await
+        .unwrap();
+    let lane_exited = retired_events
+        .iter()
+        .find(|ev| ev.event_type == "lane_exited" && ev.payload_json.contains(&live_pid_attempt))
+        .expect("retire_lane should emit lane_exited");
+    assert_eq!(lane_exited.pr, None);
+    let payload: serde_json::Value = serde_json::from_str(&lane_exited.payload_json).unwrap();
+    assert!(payload["pr"].is_null(), "{payload}");
 
     grant(
         &core,

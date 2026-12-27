@@ -454,45 +454,10 @@ pub(crate) async fn store_issue_checked(
     issue: IssueRecord,
     labels_complete: bool,
 ) -> ForemandResult<(IssueRecord, bool)> {
-    let repo = issue.repo.clone();
-    let number = issue.number;
-    for _ in 0..MAX_ISSUE_COMPARISONS {
-        let candidate = issue.clone();
-        let write = core
-            .store
-            .store_issue_version(&repo, number, move |_| candidate)
-            .await?;
-        let snapshot = match write {
-            IssueVersionWrite::Stored(stored) => return Ok((stored, labels_complete)),
-            IssueVersionWrite::Outdated(newer) => return Ok((newer, false)),
-            IssueVersionWrite::Undecided(snapshot) => snapshot,
-        };
-        let github = GitHubGateway::for_repo(core, &repo)?;
-        let (answer, tie_complete) = match (github.live_issue(number).await, &snapshot.issue) {
-            (Err(ForemandError::NotFound { .. }), Some(removed))
-                if removed.state.eq_ignore_ascii_case("closed") =>
-            {
-                return Ok((removed.clone(), false));
-            }
-            (live, _) => {
-                let live = live?;
-                let complete = live.labels_complete;
-                let rec = dated("issue read", live.into_record(&repo, number))?;
-                (rec, complete)
-            }
-        };
-        if is_older(&answer, &snapshot) {
-            return Err(ForemandError::Plan(format!(
-                "GitHub returned an out-of-date copy of {repo}#{number}"
-            )));
-        }
-        if core.store.replace_issue(snapshot, answer.clone()).await? {
-            return Ok((answer, tie_complete));
-        }
-    }
-    Err(ForemandError::Conflict(format!(
-        "{repo}#{number} kept changing while it was read from GitHub; try again"
-    )))
+    let (repo, number) = (issue.repo.clone(), issue.number);
+    let (stored, complete) =
+        store_issue_version_checked(core, &repo, number, labels_complete, move |_| issue).await?;
+    Ok((stored.into_record(), complete))
 }
 
 /// Stores the version of an issue that `version` builds on top of foremand's copy, unless that
@@ -506,24 +471,43 @@ pub(crate) async fn store_issue_version(
     number: u64,
     version: impl FnOnce(Option<&IssueRecord>) -> IssueRecord + Clone + Send + 'static,
 ) -> ForemandResult<StoredIssue> {
+    store_issue_version_checked(core, repo, number, false, version)
+        .await
+        .map(|(stored, _)| stored)
+}
+
+async fn store_issue_version_checked(
+    core: &DaemonCore,
+    repo: &str,
+    number: u64,
+    labels_complete: bool,
+    version: impl FnOnce(Option<&IssueRecord>) -> IssueRecord + Clone + Send + 'static,
+) -> ForemandResult<(StoredIssue, bool)> {
     for _ in 0..MAX_ISSUE_COMPARISONS {
         let write = core
             .store
             .store_issue_version(repo, number, version.clone())
             .await?;
         let snapshot = match write {
-            IssueVersionWrite::Stored(issue) => return Ok(StoredIssue::Current(issue)),
-            IssueVersionWrite::Outdated(newer) => return Ok(StoredIssue::Outdated(newer)),
+            IssueVersionWrite::Stored(issue) => {
+                return Ok((StoredIssue::Current(issue), labels_complete));
+            }
+            IssueVersionWrite::Outdated(newer) => return Ok((StoredIssue::Outdated(newer), false)),
             IssueVersionWrite::Undecided(snapshot) => snapshot,
         };
         let github = GitHubGateway::for_repo(core, repo)?;
-        let answer = match (github.current_issue(number).await, &snapshot.issue) {
+        let (answer, tie_complete) = match (github.live_issue(number).await, &snapshot.issue) {
             (Err(ForemandError::NotFound { .. }), Some(removed))
                 if removed.state.eq_ignore_ascii_case("closed") =>
             {
-                return Ok(StoredIssue::Outdated(removed.clone()));
+                return Ok((StoredIssue::Outdated(removed.clone()), false));
             }
-            (answer, _) => answer?,
+            (live, _) => {
+                let live = live?;
+                let complete = live.labels_complete;
+                let rec = dated("issue read", live.into_record(repo, number))?;
+                (rec, complete)
+            }
         };
         if is_older(&answer, &snapshot) {
             return Err(ForemandError::Plan(format!(
@@ -531,7 +515,7 @@ pub(crate) async fn store_issue_version(
             )));
         }
         if core.store.replace_issue(snapshot, answer.clone()).await? {
-            return Ok(StoredIssue::Current(answer));
+            return Ok((StoredIssue::Current(answer), tie_complete));
         }
     }
     Err(ForemandError::Conflict(format!(

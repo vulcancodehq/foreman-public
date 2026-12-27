@@ -197,13 +197,9 @@ async fn record_uncorroborated_notice(
     issue: Option<u64>,
     reason: &str,
 ) -> ForemandResult<()> {
-    let notice_id = format!("uncorroborated-pr:{repo}#{pr}");
-    if core.store.get_notice(&notice_id).await?.is_some() {
-        return Ok(());
-    }
     let now = core.clock.now_unix();
-    core.persist_notice(NoticeRecord {
-        notice_id,
+    core.persist_notice_if_absent(NoticeRecord {
+        notice_id: format!("uncorroborated-pr:{repo}#{pr}"),
         repo: repo.to_owned(),
         kind: NoticeKind::ActionRequired,
         message: format!(
@@ -215,7 +211,8 @@ async fn record_uncorroborated_notice(
         created_at: now,
         updated_at: now,
     })
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn refresh_approval_pull(

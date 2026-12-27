@@ -212,14 +212,41 @@ struct OwnedWakeGuard {
 }
 
 impl OwnedWakeGuard {
+    fn check(&self, pull: &PullRecord, lane: &LaneRecord) -> ForemandResult<()> {
+        if lane.state != LaneState::ParkedArmed || pull.number != self.pr {
+            return Err(conflict(format!(
+                "lane {} is no longer parked on PR #{}",
+                lane.attempt_id, self.pr
+            )));
+        }
+        if !pull.state.eq_ignore_ascii_case("open")
+            || !pull.head_sha.eq_ignore_ascii_case(&self.head_sha)
+        {
+            return Err(conflict(format!(
+                "PR #{} moved past wake head {}",
+                self.pr, self.head_sha
+            )));
+        }
+        if !crate::ingress::wake_still_applies(pull, &self.repo, self.reason) {
+            return Err(conflict(format!(
+                "wake reason {} no longer applies to PR #{}",
+                self.reason.as_str(),
+                self.pr
+            )));
+        }
+        let linked = lane.pr_number == Some(self.pr)
+            || (lane.pr_number.is_none() && pull.closing_issues.contains(&lane.issue));
+        if !linked {
+            return Err(conflict(format!(
+                "lane {} is no longer linked to PR #{}",
+                lane.attempt_id, self.pr
+            )));
+        }
+        Ok(())
+    }
+
     fn still_valid(&self, pull: &PullRecord, lane: &LaneRecord) -> bool {
-        lane.state == LaneState::ParkedArmed
-            && pull.number == self.pr
-            && pull.state.eq_ignore_ascii_case("open")
-            && pull.head_sha.eq_ignore_ascii_case(&self.head_sha)
-            && crate::ingress::wake_still_applies(pull, &self.repo, self.reason)
-            && (lane.pr_number == Some(self.pr)
-                || (lane.pr_number.is_none() && pull.closing_issues.contains(&lane.issue)))
+        self.check(pull, lane).is_ok()
     }
 }
 
@@ -248,34 +275,17 @@ fn verify_parked_wake_still_valid(
     wake: &ParkedWake<'_>,
 ) -> ForemandResult<()> {
     let pr_number = wake.owed.pr;
-    let Some(pull) = pulls.iter().find(|pull| pull.number == pr_number) else {
-        return Err(conflict(format!(
-            "PR #{pr_number} is no longer present for wake"
-        )));
-    };
-    if !pull.state.eq_ignore_ascii_case("open")
-        || !pull.head_sha.eq_ignore_ascii_case(wake.head_sha)
-    {
-        return Err(conflict(format!(
-            "PR #{pr_number} moved past wake head {}",
-            wake.head_sha
-        )));
+    let pull = pulls
+        .iter()
+        .find(|pull| pull.number == pr_number)
+        .ok_or_else(|| conflict(format!("PR #{pr_number} is no longer present for wake")))?;
+    OwnedWakeGuard {
+        repo: repo.clone(),
+        pr: pr_number,
+        head_sha: wake.head_sha.to_owned(),
+        reason: wake.reason,
     }
-    if !crate::ingress::wake_still_applies(pull, repo, wake.reason) {
-        return Err(conflict(format!(
-            "wake reason {} no longer applies to PR #{pr_number}",
-            wake.reason.as_str()
-        )));
-    }
-    let linked = lane.pr_number == Some(pr_number)
-        || (lane.pr_number.is_none() && pull.closing_issues.contains(&lane.issue));
-    if !linked {
-        return Err(conflict(format!(
-            "lane {} is no longer linked to PR #{pr_number}",
-            lane.attempt_id
-        )));
-    }
-    Ok(())
+    .check(pull, lane)
 }
 
 fn parked_result(lane: LaneRecord, pr_number: u64, capability_revoked: bool) -> ParkArmedResult {

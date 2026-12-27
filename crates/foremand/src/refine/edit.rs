@@ -30,21 +30,35 @@ pub(super) fn empty_refine_result(issue: u64, base: String, dry_run: bool) -> Re
     }
 }
 
+pub(super) fn check_live_labels_exclusion(
+    core: &DaemonCore,
+    repo: &str,
+    number: u64,
+    labels: &[String],
+    (labels_complete, goal): (bool, Option<&foreman_contract::goal::GoalInput>),
+) -> Option<String> {
+    if !core.effective_exclude_labels(repo, goal).is_empty() && !labels_complete {
+        return Some(format!(
+            "#{number} labels are incomplete on GitHub; cannot verify default_exclude_labels"
+        ));
+    }
+    core.excluded_issue_reason(repo, number, labels, goal)
+}
+
 pub(super) fn check_live_record_exclusion(
     core: &DaemonCore,
     record: &IssueRecord,
     live_meta: Option<&LiveIssue>,
     goal: Option<&foreman_contract::goal::GoalInput>,
 ) -> Option<String> {
-    if !core.effective_exclude_labels(&record.repo, goal).is_empty()
-        && live_meta.is_some_and(|meta| !meta.labels_complete)
-    {
-        return Some(format!(
-            "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
-            record.number
-        ));
-    }
-    core.excluded_issue_reason(&record.repo, record.number, &record.labels, goal)
+    let complete = live_meta.is_none_or(|meta| meta.labels_complete);
+    check_live_labels_exclusion(
+        core,
+        &record.repo,
+        record.number,
+        &record.labels,
+        (complete, goal),
+    )
 }
 
 pub(super) fn no_config() -> ForemandError {
@@ -78,7 +92,7 @@ pub(super) fn record_gap_findings(result: &mut RefineResult) {
         .collect();
 }
 
-pub(super) async fn publish_body_checked(
+pub(super) async fn publish_body(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
     issue: &mut IssueRecord,
@@ -101,18 +115,6 @@ pub(super) async fn publish_body_checked(
     }
 }
 
-pub(super) async fn publish_body(
-    core: &DaemonCore,
-    github: &GitHubGateway<'_>,
-    issue: &mut IssueRecord,
-    body: String,
-    result: &mut RefineResult,
-) -> ForemandResult<bool> {
-    Ok(publish_body_checked(core, github, issue, body, result)
-        .await?
-        .is_some())
-}
-
 pub(super) async fn promote_labels(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
@@ -121,21 +123,17 @@ pub(super) async fn promote_labels(
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
     let judged_body = issue.body.clone();
-    if !core.effective_exclude_labels(&issue.repo, goal).is_empty() && !labels_complete {
-        result.action = RefineAction::Partial;
-        result.reasons.push(format!(
-            "spec-label-write-aborted: #{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
-            issue.number
-        ));
-        return Ok(());
-    }
-    if let Some(excluded) =
-        core.excluded_issue_reason(&issue.repo, issue.number, &issue.labels, goal)
-    {
+    if let Some(reason) = check_live_labels_exclusion(
+        core,
+        &issue.repo,
+        issue.number,
+        &issue.labels,
+        (labels_complete, goal),
+    ) {
         result.action = RefineAction::Partial;
         result
             .reasons
-            .push(format!("spec-label-write-aborted: {excluded}"));
+            .push(format!("spec-label-write-aborted: {reason}"));
         return Ok(());
     }
     for (label, wanted) in [("spec: ready", true), ("spec: draft", false)] {
@@ -151,17 +149,13 @@ pub(super) async fn promote_labels(
                 issue = current;
                 body_conflict(&issue, &judged_body)
                     .or_else(|| {
-                        (!core.effective_exclude_labels(&issue.repo, goal).is_empty()
-                            && !labels_complete)
-                            .then(|| {
-                                format!(
-                                    "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
-                                    issue.number
-                                )
-                            })
-                    })
-                    .or_else(|| {
-                        core.excluded_issue_reason(&issue.repo, issue.number, &issue.labels, goal)
+                        check_live_labels_exclusion(
+                            core,
+                            &issue.repo,
+                            issue.number,
+                            &issue.labels,
+                            (labels_complete, goal),
+                        )
                     })
                     .or_else(|| {
                         (has_spec_label(&issue.labels, label) != wanted)

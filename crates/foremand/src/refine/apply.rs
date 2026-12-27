@@ -4,7 +4,7 @@ use super::coverage::coverage_gaps;
 use super::draft::{ParsedDraft, is_valid_dated_decision_heading, parse_draft};
 use super::edit::{
     check_live_record_exclusion, check_live_revision, empty_refine_result, has_spec_label,
-    no_config, promote_labels, publish_body_checked, record_gap_findings,
+    no_config, promote_labels, publish_body, record_gap_findings,
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
@@ -510,8 +510,7 @@ async fn publish_apply(
 ) -> ForemandResult<()> {
     let repo = issue.repo.clone();
     let github = GitHubGateway::for_repo(core, &repo)?;
-    let Some(labels_complete) =
-        publish_body_checked(core, &github, &mut issue, edit.body, result).await?
+    let Some(labels_complete) = publish_body(core, &github, &mut issue, edit.body, result).await?
     else {
         return Ok(());
     };

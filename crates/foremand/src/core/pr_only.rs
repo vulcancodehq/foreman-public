@@ -12,7 +12,7 @@ use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION, RelayPolicy};
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind, PrAttentionReason, SocketEndpoint};
-use foreman_store::{ExitHandoffCommit, LaneRecord, NoticeRecord, PullRecord, RepoRecord};
+use foreman_store::{LaneRecord, NoticeRecord, PullRecord, RepoRecord};
 use serde_json::Value;
 
 use super::{DaemonCore, LoadedRepoState};
@@ -44,7 +44,23 @@ fn handoff_id(pull: &PullRecord) -> String {
     )
 }
 
-fn build_handoff_notice(pull: &PullRecord, notes: Option<&str>, now: i64) -> NoticeRecord {
+pub(crate) fn handoff_notice_ids_for_lane(
+    pulls: &[PullRecord],
+    issue: u64,
+    recorded: Option<u64>,
+) -> Vec<String> {
+    pulls
+        .iter()
+        .filter(|pull| is_open(pull) && may_own(issue, recorded, pull))
+        .map(handoff_id)
+        .collect()
+}
+
+pub(crate) fn build_handoff_notice(
+    pull: &PullRecord,
+    notes: Option<&str>,
+    now: i64,
+) -> NoticeRecord {
     let PullRecord {
         repo,
         number,
@@ -254,53 +270,6 @@ impl DaemonCore {
 
     pub(crate) async fn is_handed_back(&self, pull: &PullRecord) -> ForemandResult<bool> {
         Ok(self.store.get_notice(&handoff_id(pull)).await?.is_some())
-    }
-
-    /// Whether PR-only mode leaves only the merge of `pull` to do.
-    pub(crate) async fn awaits_founder(&self, pull: &PullRecord) -> ForemandResult<bool> {
-        if !self.config.disable_auto_merge {
-            return Ok(false);
-        }
-        let record = self.store.get_repo(&pull.repo).await?;
-        Ok(record.is_some_and(|record| ready_for_founder(&record, pull)))
-    }
-
-    /// Builds an atomic founder handoff commit checked inside the lane exit transaction against
-    /// the live stored pull row. Returns `None` if PR-only mode is disabled or the repository row
-    /// is missing.
-    pub(crate) async fn build_exit_handoff(
-        &self,
-        repo: &str,
-        pr: u64,
-        expected_head: Option<String>,
-        (notes, rejected_exit_cause): (Option<String>, Option<String>),
-    ) -> ForemandResult<Option<ExitHandoffCommit>> {
-        if !self.config.disable_auto_merge {
-            return Ok(None);
-        }
-        let Some(record) = self.store.get_repo(repo).await? else {
-            return Ok(None);
-        };
-        let now = self.clock.now_unix();
-        Ok(Some(ExitHandoffCommit {
-            pr,
-            rejected_exit_cause,
-            fallback_notice: None,
-            build_notice: Box::new(move |pull| {
-                if let Some(head) = expected_head.as_deref()
-                    && !pull.head_sha.eq_ignore_ascii_case(head)
-                {
-                    return Ok(None);
-                }
-                if !ready_for_founder(&record, pull) {
-                    return Ok(None);
-                }
-                let notice = build_handoff_notice(pull, notes.as_deref(), now);
-                let event = super::notice_event(&notice);
-                let row = super::build_new_event(&event)?;
-                Ok(Some((notice, row, event)))
-            }),
-        }))
     }
 
     /// Withdraws the hand-back of each pull request that a lane may own, because the lane ended without

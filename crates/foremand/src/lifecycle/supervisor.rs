@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use foreman_runtime::{
     StopAction,
 };
 use foreman_store::{
-    LaneRecord, LaneThreadIdUpdate, LaneTransition, NewFinding, NoticeRecord, PullRecord,
-    can_transition_lane_state, format_rfc3339_utc,
+    ExitCommit, ExitNotice, LaneRecord, LaneThreadIdUpdate, LaneTransition, NewFinding,
+    NoticeRecord, PullRecord, RepoRecord, can_transition_lane_state, format_rfc3339_utc,
 };
 use nix::errno::Errno;
 use nix::sys::signal::killpg;
@@ -894,41 +894,40 @@ impl LaneLifecycle {
             started_at: lane.as_ref().map(|row| row.started_at),
         };
         let raw_cause = watched_exit_cause(outcome, login_failure);
-        let resolved = self
-            .resolve_exit(&subject, outcome, &raw_cause, result)
-            .await;
-        self.persist_lane_findings(&subject, resolved.findings(), now)
-            .await;
-        let cause = resolved.exit_cause(raw_cause.clone(), self.core.config.disable_auto_merge);
-        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
-        let fallback_notice = resolved.notice_message(subject.issue);
-        let ctx = (&subject, now, fallback_notice.as_deref());
         let persist = lane
             .as_ref()
             .filter(|row| should_persist_watched_exit(row.state, departing, outcome));
         if let Some(lane) = persist {
-            let inferred = resolved.inferred_hand_back();
-            let handoff_fallback = resolved.exit_cause(raw_cause.clone(), false);
-            let handoff = self
-                .prepare_exit_handoff(&subject, &resolved, (handoff_fallback, ctx.2, now))
-                .await;
-            let tr = exited_transition(ExitTransitionSpec {
-                exit_cause: Some(cause),
-                rejected_exit_cause: Some(raw_cause),
-                ended_at: now,
-                recorded_pr: lane.pr_number,
-                resolved_pr: resolved.pr(),
-                open_pr_head: resolved.open_pr_head(),
-            })
-            .ending(exits);
-            let event = resolved.event(&subject, outcome, now);
-            self.finish_persisted_watched_exit(ctx, (tr, handoff), (event, inferred, leases))
-                .await?;
+            Box::pin(self.commit_exited_lane(
+                &subject,
+                ExitedLaneRequest {
+                    exit: outcome,
+                    process_cause: raw_cause,
+                    override_exit_cause: None,
+                    file: result,
+                    allow_handoff: self.core.config.disable_auto_merge,
+                    emit_result_notice: true,
+                    now,
+                },
+                ended,
+            ))
+            .await?;
             self.settle_exit_after_merge(&lane.attempt_id).await?;
         } else {
+            let read = ReadReport::read(result);
+            self.persist_lane_findings(&subject, read.findings(), now)
+                .await;
+            let resolved = self.resolve_exit(&subject, outcome, &raw_cause, read).await;
+            let cause = resolved.exit_cause(raw_cause, self.core.config.disable_auto_merge);
+            let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
+            let fallback_notice = resolved.notice_message(subject.issue);
             let event = resolved.event(&subject, outcome, now);
-            self.finish_unpersisted_watched_exit(ctx, (exits, leases), event)
-                .await?;
+            self.finish_unpersisted_watched_exit(
+                (&subject, now, fallback_notice.as_deref()),
+                (exits, leases),
+                event,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -957,30 +956,77 @@ impl LaneLifecycle {
         Ok(())
     }
 
-    async fn finish_persisted_watched_exit(
+    pub(super) async fn commit_exited_lane(
         &self,
-        (subject, now, fallback_notice): (&ExitLane<'_>, i64, Option<&str>),
-        (transition, handoff): (LaneTransition, Option<foreman_store::ExitHandoffCommit>),
-        (event, inferred_hand_back, leases): (foreman_protocol::WatchEvent, bool, Vec<PortLease>),
-    ) -> ForemandResult<()> {
-        let attempt_key = subject.id.to_string();
-        let attempted_handoff = handoff.is_some();
-        if !attempted_handoff {
-            self.withdraw_handoffs(subject).await;
-            self.persist_lane_result_notice(subject, fallback_notice, now)
+        subject: &ExitLane<'_>,
+        req: ExitedLaneRequest,
+        mut ended: EndedGenerations,
+    ) -> ForemandResult<LaneRecord> {
+        let ExitedLaneRequest {
+            exit,
+            process_cause,
+            override_exit_cause,
+            file,
+            allow_handoff,
+            emit_result_notice,
+            now,
+        } = req;
+        let read = ReadReport::read(file);
+        let snapshot = self.prepare_exit_snapshot(subject, allow_handoff).await;
+        if emit_result_notice {
+            self.persist_lane_findings(subject, read.findings(), now)
                 .await;
         }
-        let (_, handoff_recorded) = Box::pin(self.commit_exit_transition(
-            &attempt_key,
-            transition,
-            handoff,
-            (event, inferred_hand_back, leases),
-        ))
-        .await?;
-        if attempted_handoff && !handoff_recorded {
-            self.withdraw_handoffs(subject).await;
-        }
-        Ok(())
+        let leases = std::mem::take(&mut ended.leases);
+        let attempt_id = subject.id.to_string();
+        let attempt_uuid = subject.id;
+        let pr_only = self.core.config.disable_auto_merge;
+        Box::pin(
+            self.commit_lane_exit(&attempt_id, leases, move |current, pulls| {
+                let live_subject = ExitLane::from_record(current, attempt_uuid);
+                let (resolved, pull, ready) = snapshot.resolve(
+                    &live_subject,
+                    (exit, &process_cause),
+                    read,
+                    (pulls, pr_only),
+                );
+                let can_handoff = allow_handoff && ready;
+                let exit_cause = override_exit_cause
+                    .unwrap_or_else(|| resolved.exit_cause(process_cause, can_handoff));
+                let (exits, _) =
+                    ended.settled(Some(resolved.telemetry(&live_subject, &exit_cause)));
+                let transition = LaneTransition::Exited {
+                    exit_cause: Some(exit_cause),
+                    ended_at: now,
+                    pr_number: resolved.pr(),
+                }
+                .ending(exits);
+                let (notice, handoff_recorded) = build_exit_notice(
+                    &live_subject,
+                    &resolved,
+                    pull.as_ref(),
+                    (can_handoff, emit_result_notice, now),
+                )?;
+                let withdraw_notice_ids = if pr_only && !handoff_recorded {
+                    crate::core::pr_only::handoff_notice_ids_for_lane(
+                        pulls,
+                        live_subject.issue,
+                        live_subject.pr,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let exit_event = resolved.event(&live_subject, exit, now);
+                let exit_row = crate::core::build_new_event(&exit_event)?;
+                Ok(ExitCommit {
+                    transition,
+                    notice,
+                    withdraw_notice_ids,
+                    event: (exit_row, exit_event),
+                })
+            }),
+        )
+        .await
     }
 
     async fn persist_lane_result_notice(
@@ -1018,59 +1064,57 @@ impl LaneLifecycle {
         lane: &ExitLane<'_>,
         exit: LaneExitOutcome,
         cause: &str,
-        file: LaneResultFile,
+        read: ReadReport,
     ) -> ResolvedExit {
-        let mut read = ReadReport::read(file);
-        let pull = self.read_exit_pull(lane, read.pr()).await.unwrap_or_else(|error| {
-            warn!(repo = lane.repo, issue = lane.issue, %error, "could not read linked PR for lane exit");
-            Ok(None)
-        });
-        let pull = pull.unwrap_or_else(|candidates| {
-            read.dispute_pulls(lane.issue, &candidates);
-            None
-        });
-        let ready = match &pull {
-            Some(pull) => self.core.awaits_founder(pull).await,
-            None => Ok(false),
-        };
-        let ready = ready.unwrap_or_else(|error| {
-            warn!(repo = lane.repo, issue = lane.issue, %error, "could not tell whether the PR awaits the founder");
-            false
-        });
-        ResolvedExit::resolve(read, exit, cause, pull.as_ref(), ready)
-    }
-
-    /// Prepares an atomic founder handoff notice to persist inside the lane exit transaction when
-    /// PR-only mode leaves only the merge to the founder.
-    pub(super) async fn prepare_exit_handoff(
-        &self,
-        lane: &ExitLane<'_>,
-        result: &ResolvedExit,
-        (rejected_exit_cause, fallback_message, now): (String, Option<&str>, i64),
-    ) -> Option<foreman_store::ExitHandoffCommit> {
-        let hands_back = self.core.config.disable_auto_merge && result.hands_back();
-        let pr = result.pr().filter(|_| hands_back)?;
-        let expected_head = result.open_pr_head().map(str::to_owned);
-        let mut commit = self
+        let snapshot = self
+            .prepare_exit_snapshot(lane, self.core.config.disable_auto_merge)
+            .await;
+        let pulls = self
             .core
-            .build_exit_handoff(
-                lane.repo,
-                pr,
-                expected_head,
-                (result.notes(), Some(rejected_exit_cause)),
-            )
+            .store
+            .list_pulls(lane.repo, None)
             .await
             .unwrap_or_else(|error| {
-                warn!(attempt_id = %lane.id, pr, %error, "failed to prepare the hand-back to the founder");
-                None
-            })?;
-        commit.fallback_notice = fallback_message.and_then(|message| {
-            let notice = lane_result_notice(lane, message, now);
-            let event = crate::core::notice_event(&notice);
-            let row = crate::core::build_new_event(&event).ok()?;
-            Some(Box::new((notice, row, event)))
-        });
-        Some(commit)
+                warn!(repo = lane.repo, issue = lane.issue, %error, "could not read linked PR for lane exit");
+                Vec::new()
+            });
+        snapshot
+            .resolve(
+                lane,
+                (exit, cause),
+                read,
+                (&pulls, self.core.config.disable_auto_merge),
+            )
+            .0
+    }
+
+    /// Resolves exit event/telemetry for a non-binding transition (`Retired` /
+    /// `RetiredWithoutProcess`), which never binds a new PR onto an unbound lane or
+    /// re-attributes a bound lane to another PR.
+    pub(super) async fn resolve_non_binding_exit(
+        &self,
+        lane: &ExitLane<'_>,
+        exit: LaneExitOutcome,
+        cause: &str,
+    ) -> ResolvedExit {
+        let read = ReadReport::read(LaneResultFile::Absent);
+        let pull = match lane.pr {
+            Some(pr_number) => self
+                .core
+                .store
+                .get_pull(lane.repo, pr_number)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(repo = lane.repo, issue = lane.issue, pr = pr_number, %error, "could not read bound PR for lane exit");
+                    None
+                })
+                .filter(|pull| {
+                    pull.state.eq_ignore_ascii_case("open")
+                        || pull.state.eq_ignore_ascii_case("merged")
+                }),
+            None => None,
+        };
+        ResolvedExit::resolve(read, exit, cause, pull.as_ref(), false)
     }
 
     pub(super) async fn withdraw_handoffs(&self, lane: &ExitLane<'_>) {
@@ -1080,60 +1124,61 @@ impl LaneLifecycle {
         }
     }
 
-    async fn retain_corroborated_open_pulls(
+    async fn prepare_exit_snapshot(
         &self,
         lane: &ExitLane<'_>,
-        pulls: &mut Vec<PullRecord>,
-    ) {
-        if lane.pr.is_some() {
-            return;
-        }
-        let attempt_id = lane.id.to_string();
-        let mut kept = Vec::with_capacity(pulls.len());
-        for pull in pulls.drain(..) {
-            if !pull.state.eq_ignore_ascii_case("open") || !linked_pull(&pull, lane.issue, None) {
-                kept.push(pull);
-                continue;
-            }
-            let corroborated = self
-                .core
-                .review_corroborates_attempt(lane.repo, pull.number, &pull.head_sha, &attempt_id)
-                .await
-                .unwrap_or(false);
-            if corroborated {
-                kept.push(pull);
-            }
-        }
-        *pulls = kept;
-    }
-
-    async fn read_exit_pull(
-        &self,
-        lane: &ExitLane<'_>,
-        reported: Option<u64>,
-    ) -> ForemandResult<Result<Option<PullRecord>, Vec<u64>>> {
-        let closed = self.issue_closed(lane.repo, lane.issue).await?;
-        let merges = self.default_merges(lane.repo).await?;
-        let mut pulls = self.core.store.list_pulls(lane.repo, None).await?;
-        self.retain_corroborated_open_pulls(lane, &mut pulls).await;
-        if !self.core.config.disable_auto_merge {
-            return Ok(Ok(exit_pull(lane, pulls, closed, &merges)));
-        }
-        let owned = match lane.pr {
-            Some(recorded) => Ok(Some(recorded)),
-            None => infer_pull(&pulls, lane.issue, reported),
+        allow_handoff: bool,
+    ) -> ExitSnapshot {
+        let closed = self
+            .issue_closed(lane.repo, lane.issue)
+            .await
+            .unwrap_or(false);
+        let merges = self.default_merges(lane.repo).await.unwrap_or_default();
+        let repo_rec = if allow_handoff {
+            self.core.store.get_repo(lane.repo).await.ok().flatten()
+        } else {
+            None
         };
-        pulls.retain(|pull| {
-            !pull.state.eq_ignore_ascii_case("open")
-                || owned
-                    .as_ref()
-                    .is_ok_and(|owned| *owned == Some(pull.number))
+        let pulls = self
+            .core
+            .store
+            .list_pulls(lane.repo, None)
+            .await
+            .unwrap_or_default();
+        let observed_bound_head = lane.pr.and_then(|pr_num| {
+            pulls
+                .iter()
+                .find(|p| p.number == pr_num && p.state.eq_ignore_ascii_case("open"))
+                .map(|p| p.head_sha.clone())
         });
-        let pull = exit_pull(lane, pulls, closed, &merges);
-        Ok(match (pull, owned) {
-            (None, Err(candidates)) => Err(candidates),
-            (pull, _) => Ok(pull),
-        })
+        let mut corroborated_open_heads = HashMap::new();
+        if lane.pr.is_none() {
+            let attempt_id = lane.id.to_string();
+            for pull in pulls.iter().filter(|p| {
+                p.state.eq_ignore_ascii_case("open") && linked_pull(p, lane.issue, None)
+            }) {
+                if self
+                    .core
+                    .review_corroborates_attempt(
+                        lane.repo,
+                        pull.number,
+                        &pull.head_sha,
+                        &attempt_id,
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    corroborated_open_heads.insert(pull.number, pull.head_sha.clone());
+                }
+            }
+        }
+        ExitSnapshot {
+            closed,
+            merges,
+            repo_rec,
+            observed_bound_head,
+            corroborated_open_heads,
+        }
     }
 
     pub async fn stop_lane(
@@ -1268,7 +1313,7 @@ impl LaneLifecycle {
             let subject = ExitLane::from_record(&lane, id);
             let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
             let resolved = self
-                .resolve_exit(&subject, exit, "stopped", LaneResultFile::Absent)
+                .resolve_non_binding_exit(&subject, exit, "stopped")
                 .await;
             if !is_unspawned(&lane) {
                 self.withdraw_handoffs(&subject).await;
@@ -1564,21 +1609,30 @@ impl LaneLifecycle {
             .unwrap_or_else(|| mode.default_cause().to_owned());
         let subject = ExitLane::from_record(lane, parse_attempt_uuid(id)?);
         let exit = stopped.exit.unwrap_or(LaneExitOutcome::Unknown);
+        if !shutdown && !is_unspawned(lane) {
+            return Box::pin(self.commit_exited_lane(
+                &subject,
+                ExitedLaneRequest {
+                    exit,
+                    process_cause: mode.default_cause().to_owned(),
+                    override_exit_cause: Some(cause),
+                    file: LaneResultFile::Absent,
+                    allow_handoff: false,
+                    emit_result_notice: false,
+                    now,
+                },
+                stopped.ended,
+            ))
+            .await
+            .map(|row| row.state);
+        }
         let resolved = self
-            .resolve_exit(&subject, exit, mode.default_cause(), LaneResultFile::Absent)
+            .resolve_non_binding_exit(&subject, exit, mode.default_cause())
             .await;
         let (exits, leases) = stopped
             .ended
             .settled(Some(resolved.telemetry(&subject, &cause)));
-        let (pr_number, open_head, event) = if shutdown {
-            (None, None, None)
-        } else {
-            (
-                resolved.pr(),
-                resolved.open_pr_head().map(str::to_owned),
-                Some(resolved.event(&subject, exit, now)),
-            )
-        };
+        let event = (!shutdown).then(|| resolved.event(&subject, exit, now));
         if !is_unspawned(lane) {
             self.withdraw_handoffs(&subject).await;
         }
@@ -1588,14 +1642,11 @@ impl LaneLifecycle {
                 ended_at: now,
             }
         } else {
-            exited_transition(ExitTransitionSpec {
-                exit_cause: Some(cause.clone()),
-                rejected_exit_cause: Some(cause),
+            LaneTransition::Exited {
+                exit_cause: Some(cause),
                 ended_at: now,
-                recorded_pr: lane.pr_number,
-                resolved_pr: pr_number,
-                open_pr_head: open_head.as_deref(),
-            })
+                pr_number: None,
+            }
         };
         self.commit_lane_transition(id, transition.ending(exits), event, leases)
             .await
@@ -1820,32 +1871,141 @@ fn exit_pull(
         })
 }
 
-pub(super) struct ExitTransitionSpec<'a> {
-    pub exit_cause: Option<String>,
-    pub rejected_exit_cause: Option<String>,
-    pub ended_at: i64,
-    pub recorded_pr: Option<u64>,
-    pub resolved_pr: Option<u64>,
-    pub open_pr_head: Option<&'a str>,
+pub(super) struct ExitedLaneRequest {
+    pub exit: LaneExitOutcome,
+    pub process_cause: String,
+    pub override_exit_cause: Option<String>,
+    pub file: LaneResultFile,
+    pub allow_handoff: bool,
+    pub emit_result_notice: bool,
+    pub now: i64,
 }
 
-pub(super) fn exited_transition(spec: ExitTransitionSpec<'_>) -> LaneTransition {
-    if spec.recorded_pr.is_none()
-        && let (Some(pr_number), Some(head)) = (spec.resolved_pr, spec.open_pr_head)
-    {
-        return LaneTransition::ExitedBindingOpenPr {
-            exit_cause: spec.exit_cause,
-            rejected_exit_cause: spec.rejected_exit_cause,
-            ended_at: spec.ended_at,
-            pr_number,
-            expected_head_sha: head.to_owned(),
+struct ExitSnapshot {
+    closed: bool,
+    merges: DefaultMerges,
+    repo_rec: Option<RepoRecord>,
+    observed_bound_head: Option<String>,
+    corroborated_open_heads: HashMap<u64, String>,
+}
+
+impl ExitSnapshot {
+    fn select_pull(
+        &self,
+        lane: &ExitLane<'_>,
+        pulls: &[PullRecord],
+        reported: Option<u64>,
+        pr_only: bool,
+    ) -> Result<Option<PullRecord>, Vec<u64>> {
+        let mut eligible: Vec<PullRecord> = pulls
+            .iter()
+            .filter(|pull| {
+                if lane.pr.is_some()
+                    || !pull.state.eq_ignore_ascii_case("open")
+                    || !linked_pull(pull, lane.issue, None)
+                {
+                    return true;
+                }
+                self.corroborated_open_heads
+                    .get(&pull.number)
+                    .is_some_and(|sha| pull.head_sha.eq_ignore_ascii_case(sha))
+            })
+            .cloned()
+            .collect();
+        if !pr_only {
+            return Ok(exit_pull(lane, eligible, self.closed, &self.merges));
+        }
+        let owned = match lane.pr {
+            Some(recorded) => Ok(Some(recorded)),
+            None => infer_pull(&eligible, lane.issue, reported),
         };
+        eligible.retain(|pull| {
+            !pull.state.eq_ignore_ascii_case("open")
+                || owned
+                    .as_ref()
+                    .is_ok_and(|owned| *owned == Some(pull.number))
+        });
+        match (exit_pull(lane, eligible, self.closed, &self.merges), owned) {
+            (None, Err(candidates)) => Err(candidates),
+            (pull, _) => Ok(pull),
+        }
     }
-    LaneTransition::Exited {
-        exit_cause: spec.exit_cause,
-        ended_at: spec.ended_at,
-        pr_number: spec.resolved_pr,
+
+    fn resolve(
+        &self,
+        lane: &ExitLane<'_>,
+        (exit, cause): (LaneExitOutcome, &str),
+        mut read: ReadReport,
+        (pulls, pr_only): (&[PullRecord], bool),
+    ) -> (ResolvedExit, Option<PullRecord>, bool) {
+        let (pull, disputed) = match self.select_pull(lane, pulls, read.pr(), pr_only) {
+            Ok(pull) => (pull, false),
+            Err(candidates) => {
+                read.dispute_pulls(lane.issue, &candidates);
+                (None, true)
+            }
+        };
+        let ready = match (&self.repo_rec, &pull) {
+            (Some(repo_rec), Some(pull)) => {
+                let head_stable = self
+                    .observed_bound_head
+                    .as_deref()
+                    .is_none_or(|head| pull.head_sha.eq_ignore_ascii_case(head));
+                head_stable && crate::core::pr_only::ready_for_founder(repo_rec, pull)
+            }
+            _ => false,
+        };
+        let mut resolved = ResolvedExit::resolve(read, exit, cause, pull.as_ref(), ready);
+        if !disputed
+            && lane.pr.is_none()
+            && pull.is_none()
+            && !self.corroborated_open_heads.is_empty()
+        {
+            resolved.mark_binding_rejected(exit);
+        }
+        (resolved, pull, ready)
     }
+}
+
+fn build_exit_notice(
+    lane: &ExitLane<'_>,
+    resolved: &ResolvedExit,
+    pull: Option<&PullRecord>,
+    (allow_handoff, emit_result_notice, now): (bool, bool, i64),
+) -> foreman_store::StoreResult<(Option<ExitNotice>, bool)> {
+    if allow_handoff
+        && resolved.hands_back()
+        && let Some(pull) = pull
+    {
+        let notice =
+            crate::core::pr_only::build_handoff_notice(pull, resolved.notes().as_deref(), now);
+        let event = crate::core::notice_event(&notice);
+        let row = crate::core::build_new_event(&event)?;
+        return Ok((
+            Some(ExitNotice {
+                notice,
+                row,
+                event,
+                if_absent: true,
+            }),
+            true,
+        ));
+    }
+    if emit_result_notice && let Some(message) = resolved.notice_message(lane.issue) {
+        let notice = lane_result_notice(lane, &message, now);
+        let event = crate::core::notice_event(&notice);
+        let row = crate::core::build_new_event(&event)?;
+        return Ok((
+            Some(ExitNotice {
+                notice,
+                row,
+                event,
+                if_absent: false,
+            }),
+            false,
+        ));
+    }
+    Ok((None, false))
 }
 
 pub(super) fn format_exit_outcome(outcome: LaneExitOutcome) -> String {

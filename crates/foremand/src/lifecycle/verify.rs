@@ -108,6 +108,7 @@ enum VerifyMode {
 }
 
 /// Merges into the default branch, which close the issues they name.
+#[derive(Default)]
 pub(super) struct DefaultMerges {
     default_branch: String,
     merged: BTreeMap<u64, MergedPull>,
@@ -539,11 +540,11 @@ impl LaneLifecycle {
         let raw_cause = interrupted_exit_cause(lane, outcome);
         let subject = ExitLane::from_record(lane, attempt_uuid);
         let exit = outcome.unwrap_or(LaneExitOutcome::Unknown);
-        let resolved = self
-            .resolve_exit(&subject, exit, &raw_cause, LaneResultFile::Absent)
-            .await;
-        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &raw_cause)));
         if is_unspawned(lane) {
+            let resolved = self
+                .resolve_non_binding_exit(&subject, exit, &raw_cause)
+                .await;
+            let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &raw_cause)));
             let tr = LaneTransition::RetiredWithoutProcess {
                 ended_at: now,
                 exit_cause: raw_cause,
@@ -554,36 +555,20 @@ impl LaneLifecycle {
                 .await?;
             return Ok(updated.state);
         }
-        let inferred = resolved.inferred_hand_back();
-        let handoff_fallback = resolved.exit_cause(raw_cause.clone(), false);
-        let handoff = self
-            .prepare_exit_handoff(&subject, &resolved, (handoff_fallback, None, now))
-            .await;
-        if handoff.is_none() {
-            self.withdraw_handoffs(&subject).await;
-        }
-        let tr = super::supervisor::exited_transition(super::supervisor::ExitTransitionSpec {
-            exit_cause: Some(
-                resolved.exit_cause(raw_cause.clone(), self.core.config.disable_auto_merge),
-            ),
-            rejected_exit_cause: Some(raw_cause),
-            ended_at: now,
-            recorded_pr: lane.pr_number,
-            resolved_pr: resolved.pr(),
-            open_pr_head: resolved.open_pr_head(),
-        });
-        let attempted_handoff = handoff.is_some();
-        let event = resolved.event(&subject, exit, now);
-        let (updated, handoff_recorded) = Box::pin(self.commit_exit_transition(
-            &lane.attempt_id,
-            tr.ending(exits),
-            handoff,
-            (event, inferred, leases),
+        let updated = Box::pin(self.commit_exited_lane(
+            &subject,
+            super::supervisor::ExitedLaneRequest {
+                exit,
+                process_cause: raw_cause,
+                override_exit_cause: None,
+                file: LaneResultFile::Absent,
+                allow_handoff: self.core.config.disable_auto_merge,
+                emit_result_notice: false,
+                now,
+            },
+            ended,
         ))
         .await?;
-        if attempted_handoff && !handoff_recorded {
-            self.withdraw_handoffs(&subject).await;
-        }
         Ok(updated.state)
     }
     pub async fn verify_repo(&self, repo: &str, dry_run: bool) -> ForemandResult<VerifyResult> {

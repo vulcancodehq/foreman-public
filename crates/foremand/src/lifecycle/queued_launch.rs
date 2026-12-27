@@ -93,6 +93,13 @@ impl QueuedLaunchQueue {
             .iter()
             .find(|issue| issue.number == key.1)
             .ok_or_else(|| conflict(format!("issue #{} is not open", key.1)))?;
+        if let Some(reason) =
+            lifecycle
+                .core
+                .excluded_issue_reason(&key.0, issue.number, &issue.labels, None)
+        {
+            return Err(ForemandError::OutsideGoal(reason));
+        }
         let mut open = issue
             .blocked_by
             .iter()
@@ -262,6 +269,15 @@ async fn probe_blocker(
             key.1
         )))));
     };
+    if let Some(reason) =
+        lifecycle
+            .core
+            .excluded_issue_reason(&key.0, issue.number, &issue.labels, None)
+    {
+        return Ok(Some(ReadyToLaunch::Refused(ForemandError::OutsideGoal(
+            reason,
+        ))));
+    }
     let relation = issue
         .blocked_by
         .iter()
@@ -271,7 +287,18 @@ async fn probe_blocker(
             "blocker #{blocker} relation is missing"
         )))));
     };
-    Ok((relation.state != IssueState::Open).then_some(ReadyToLaunch::Cleared))
+    if relation.state == IssueState::Open {
+        return Ok(None);
+    }
+    match lifecycle
+        .core
+        .check_live_exclude_labels(&key.0, &[key.1], None)
+        .await
+    {
+        Ok(()) => Ok(Some(ReadyToLaunch::Cleared)),
+        Err(err @ ForemandError::OutsideGoal(_)) => Ok(Some(ReadyToLaunch::Refused(err))),
+        Err(err) => Err(err),
+    }
 }
 
 async fn launch(

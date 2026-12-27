@@ -186,9 +186,11 @@ impl TrackerStateEngine<'_> {
             .filter(|json| *json != pr.reviews_json);
         let (checks_changed, reviews_changed) = (checks.is_some(), reviews.is_some());
         let mut owed = Vec::new();
+        let mut binding = None;
         if checks.is_some() || reviews.is_some() || !follow_ups.is_empty() {
             pr.checks_json = checks.unwrap_or(pr.checks_json);
             pr.reviews_json = reviews.unwrap_or(pr.reviews_json);
+            binding = Some(pr.clone());
             let effects = PullEffects {
                 events,
                 follow_ups,
@@ -197,6 +199,11 @@ impl TrackerStateEngine<'_> {
             owed = core.commit_pull(pr, effects).await?;
         }
         drop(guard);
+        if let Some(pull) = binding
+            && let Err(error) = self.ctx.lifecycle.bind_linked_pull(&pull).await
+        {
+            warn!(repo = name, pr_number, %error, "could not bind linked PR to lane");
+        }
 
         Ok(VerificationResult::Applied {
             round,
@@ -526,7 +533,7 @@ fn has_failed_required_check(checks: &[DeltaCheckRun], required: &[String]) -> b
 }
 
 /// Whether an open pull request still has the problem its parked lanes were to be woken for.
-pub(super) fn wake_still_applies(
+pub(crate) fn wake_still_applies(
     pull: &PullRecord,
     repo: &RepoRecord,
     reason: LaneResumeReason,

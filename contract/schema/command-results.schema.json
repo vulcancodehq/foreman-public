@@ -125,6 +125,12 @@
         },
         "visual": {
           "$ref": "#/$defs/VisualPlan"
+        },
+        "excluded_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -5043,6 +5049,12 @@
               "type": "string"
             }
           ]
+        },
+        "excluded_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": ["count", "candidates", "next", "complete", "reason"],
@@ -16651,6 +16663,10 @@
         "scoped_descendants": {
           "type": "array",
           "items": { "type": "integer", "minimum": 1 }
+        },
+        "excluded_labels": {
+          "type": "array",
+          "items": { "type": "string" }
         }
       },
       "required": [
@@ -16686,6 +16702,9 @@
         "event_cursor": { "$ref": "#/$defs/bootstrap/properties/event_cursor" },
         "scoped_descendants": {
           "$ref": "#/$defs/bootstrap/properties/scoped_descendants"
+        },
+        "excluded_labels": {
+          "$ref": "#/$defs/bootstrap/properties/excluded_labels"
         },
         "sidecars": {
           "oneOf": [
@@ -16895,6 +16914,9 @@
           "$ref": "#/$defs/Plan/properties/paused_refinable"
         },
         "human": { "$ref": "#/$defs/Plan/properties/human" },
+        "excluded_labels": {
+          "$ref": "#/$defs/Plan/properties/excluded_labels"
+        },
         "scope": {
           "type": "object",
           "properties": {

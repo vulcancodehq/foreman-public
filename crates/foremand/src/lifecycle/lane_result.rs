@@ -225,6 +225,7 @@ impl ReadReport {
 pub(super) struct ResolvedExit {
     outcome: &'static str,
     pr: Option<u64>,
+    open_pr_head: Option<String>,
     cause: Option<&'static str>,
     report: Option<LaneReport>,
     disagreements: Vec<String>,
@@ -267,6 +268,9 @@ impl ResolvedExit {
         ready_for_founder: bool,
     ) -> Self {
         let pr = pull.map(|p| p.number);
+        let open_pr_head = pull
+            .filter(|p| p.state.eq_ignore_ascii_case("open"))
+            .map(|p| p.head_sha.clone());
         let merged = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("merged"));
         let foreman_cause = observed_cause(exit, process_cause);
         let armed = pull.is_some_and(|p| p.state.eq_ignore_ascii_case("open") && p.auto_merge);
@@ -305,6 +309,7 @@ impl ResolvedExit {
         Self {
             outcome,
             pr,
+            open_pr_head,
             cause,
             report,
             disagreements,
@@ -314,6 +319,10 @@ impl ResolvedExit {
 
     pub(super) fn pr(&self) -> Option<u64> {
         self.pr
+    }
+
+    pub(super) fn open_pr_head(&self) -> Option<&str> {
+        self.open_pr_head.as_deref()
     }
 
     /// Describes the live generation of `lane`, which ended with `exit_cause`.
@@ -356,6 +365,15 @@ impl ResolvedExit {
             && self.ended_cleanly
             && self.disagreements.is_empty()
             && self.questions().is_empty()
+    }
+
+    /// Whether `hand_back` was inferred by the daemon rather than explicitly reported by the lane.
+    pub(super) fn inferred_hand_back(&self) -> bool {
+        self.outcome == "hand_back"
+            && !self
+                .report
+                .as_ref()
+                .is_some_and(|report| report.outcome == "hand_back")
     }
 
     fn questions(&self) -> &[LaneResultQuestion] {

@@ -240,6 +240,8 @@ pub struct Plan {
     pub refinement: RefinementPlan,
     pub paused_refinable: Vec<PausedRefinableItem>,
     pub human: Vec<PlanItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_labels: Vec<String>,
 }
 
 impl Plan {
@@ -433,6 +435,7 @@ pub struct PlanInputs<'a> {
     pub failed: HashSet<u64>,
     pub freshness_unavailable: HashSet<u64>,
     pub scope: Option<Scope>,
+    pub exclude_issues: HashSet<u64>,
     pub budgets: HashMap<u64, AttemptBudget>,
     pub load: Option<PlanLoad>,
     pub continues: Option<UsageLimitContinuations>,
@@ -448,6 +451,7 @@ impl<'a> PlanInputs<'a> {
             failed: HashSet::new(),
             freshness_unavailable: HashSet::new(),
             scope: None,
+            exclude_issues: HashSet::new(),
             budgets: HashMap::new(),
             load: None,
             continues: None,
@@ -981,7 +985,11 @@ pub fn plan_with_config(
         set.extend(scope.recovery.iter().flatten().map(|item| item.issue));
         set
     });
-    let group = |state| ranked_issues(state, &states, &issues, effective.as_ref(), &counts);
+    let filter = IssueFilter {
+        effective: effective.as_ref(),
+        excluded: &inputs.exclude_issues,
+    };
+    let group = |state| ranked_issues(state, &states, &issues, filter, &counts);
 
     let paused = settings.control_issue.is_some_and(|ctrl| {
         snapshot
@@ -990,7 +998,12 @@ pub fn plan_with_config(
             .find(|i| i.number == ctrl)
             .is_some_and(|i| i.has_label("foreman: paused"))
     });
-    let recovery = plan_recovery(snapshot, settings, effective.as_ref());
+    let recovery = plan_recovery(
+        snapshot,
+        settings,
+        effective.as_ref(),
+        &inputs.exclude_issues,
+    );
 
     let context = PlanContext {
         inputs,
@@ -1030,6 +1043,7 @@ pub fn plan_with_config(
         refinement: refinement.plan,
         paused_refinable: refinement.paused,
         human,
+        excluded_labels: Vec::new(),
     };
     planned.goal = GoalProgress::new(&planned, snapshot, &states, &report.findings);
 
@@ -1040,9 +1054,15 @@ fn plan_recovery(
     snapshot: &Snapshot,
     settings: &ForemanConfig,
     effective: Option<&HashSet<u64>>,
+    exclude_issues: &HashSet<u64>,
 ) -> RecoveryEligibility {
     let health = snapshot_health(snapshot, settings);
     let mut recovery = recovery_eligibility(snapshot, &main_incidents(&health), Some(&health));
+    if !exclude_issues.is_empty() {
+        recovery
+            .eligible
+            .retain(|item| !exclude_issues.contains(&item.issue));
+    }
     recovery.outside_goal = effective.map(|scope| {
         recovery
             .eligible
@@ -1169,17 +1189,27 @@ fn pulls_by_issue<'a>(
     by_issue
 }
 
+#[derive(Clone, Copy)]
+struct IssueFilter<'a> {
+    effective: Option<&'a HashSet<u64>>,
+    excluded: &'a HashSet<u64>,
+}
+
 fn ranked_issues<'a>(
     target: DerivedState,
     states: &[DerivedIssueState],
     issues: &HashMap<u64, &'a Issue>,
-    effective: Option<&HashSet<u64>>,
+    filter: IssueFilter<'_>,
     counts: &HashMap<u64, usize>,
 ) -> Vec<&'a Issue> {
     let mut items: Vec<&Issue> = states
         .iter()
         .filter(|entry| {
-            entry.state == target && effective.is_none_or(|eff| eff.contains(&entry.number))
+            entry.state == target
+                && !filter.excluded.contains(&entry.number)
+                && filter
+                    .effective
+                    .is_none_or(|eff| eff.contains(&entry.number))
         })
         .filter_map(|entry| issues.get(&entry.number).copied())
         .collect();

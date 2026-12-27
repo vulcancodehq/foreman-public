@@ -208,10 +208,6 @@ impl TrackerStateEngine<'_> {
         let previous_open = previous
             .as_ref()
             .filter(|old| old.state.eq_ignore_ascii_case("open"));
-        let opened_or_linked = open
-            && previous_open.is_none_or(|old| {
-                old.closing_issues.is_empty() && !update.closing_issues.is_empty()
-            });
         let needs_conflict_check = open
             && (head_moved
                 || base_changed
@@ -232,7 +228,7 @@ impl TrackerStateEngine<'_> {
         let head_time = self.head_time(repo, pr_number, previous.as_ref(), &update);
         let effects = self.pull_effects((repo, pr_number), previous.as_ref(), &update, retargeted);
         let pull = pull_record(repo, pr_number, previous, update, base_changed);
-        let binding = opened_or_linked.then(|| pull.clone());
+        let binding = open.then(|| pull.clone());
         self.ctx
             .persist_observed_pull(pull, merge_sha, effects)
             .await?;

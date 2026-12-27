@@ -71,6 +71,8 @@ pub struct Facts {
     pub cursor: u64,
     pub issues: BTreeMap<u64, Value>,
     pub pulls: BTreeMap<u64, Value>,
+    pub closing_links: BTreeMap<u64, Value>,
+    pub graphql_down: bool,
     pub files: Vec<Value>,
     pub checks: Vec<Value>,
     pub reviews: Vec<Value>,
@@ -137,6 +139,8 @@ impl Facts {
             cursor: 1,
             issues: BTreeMap::from([(ISSUE, goal_issue(BRIDGE_ISSUE))]),
             pulls: BTreeMap::new(),
+            closing_links: BTreeMap::new(),
+            graphql_down: false,
             files: vec![file("web/server/listing.ts")],
             checks: vec![
                 check("Pair review", REVIEWER_APP, "success"),
@@ -396,6 +400,33 @@ impl Respond for Web {
         if path == "/episode" {
             return ResponseTemplate::new(facts.episode_status).set_body_json(&facts.episode);
         }
+        if path == "/graphql" {
+            if facts.github_down || facts.graphql_down {
+                return ResponseTemplate::new(500)
+                    .set_body_json(json!({"message": "Internal Server Error"}));
+            }
+            let body: Value = request.body_json().unwrap();
+            let pr = body["variables"]["number"].as_u64().unwrap_or(0);
+            let node = facts.closing_links.get(&pr).cloned().unwrap_or_else(|| {
+                facts
+                    .pulls
+                    .get(&pr)
+                    .map(|pull| {
+                        json!({
+                            "state": pull["state"].as_str().unwrap_or("open").to_ascii_uppercase(),
+                            "headRefOid": pull["head"]["sha"],
+                            "headRefName": pull["head"]["ref"].as_str().unwrap_or(""),
+                            "closingIssuesReferences": {
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [],
+                            },
+                        })
+                    })
+                    .unwrap_or(Value::Null)
+            });
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"repository": {"pullRequest": node}}}));
+        }
         if request.method.as_str() != "GET" {
             facts.calls.push(("github-write".into(), json!(path)));
         }
@@ -487,6 +518,7 @@ pub struct World {
     pub clock: Arc<AtomicClock>,
     pub goal: Value,
     pub budgets: Value,
+    pub protect_labels: Vec<String>,
     web: MockServer,
     _servers: [MockUnixRpcServer; 3],
     pub rt: Runtime,
@@ -553,6 +585,7 @@ impl World {
                 "max_daily_wakes": 20, "max_wakes_per_issue": 6, "max_lane_attempts_per_issue": 2,
                 "max_review_rounds": 4, "wake_timeout_secs": 60, "max_lane_wall_secs": 3600,
             }),
+            protect_labels: Vec::new(),
             web,
             _servers: servers,
             rt,
@@ -571,6 +604,7 @@ impl World {
             "foremand_socket": path("foremand.sock"), "reviewer_socket": path("reviewer.sock"),
             "broker_socket": path("broker.sock"), "reviewer_app_id": REVIEWER_APP,
             "github_api_url": self.web.uri(), "budgets": self.budgets,
+            "pr_only_protect_labels": self.protect_labels,
             "judge": {"user": "foreman-judge", "home": "/home/foreman-judge", "harness": "claude",
                       "model": "opus", "exchange_dir": "/srv/foreman-judge"},
             "telegram": {"token_file": path("token"), "chat_id": 9, "api_url": self.web.uri()},

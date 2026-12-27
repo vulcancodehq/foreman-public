@@ -37,7 +37,7 @@ use foreman_test_support::{
 };
 use foremand::admin::{handle_authority_grant, handle_authority_role_set};
 use foremand::test_support::{
-    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
+    InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
     test_daemon_config as test_config,
 };
 use foremand::tracker_ops::{
@@ -3643,6 +3643,7 @@ impl FounderChange {
             pr: Some(pr),
             environment_resolved: false,
             performance_measured: false,
+            confirm_unlinked: false.into(),
             dry_run: false,
         }
     }
@@ -5622,6 +5623,15 @@ async fn same_named_check_runs_update_independently_after_a_snapshot() {
 }
 
 async fn start_ingress_test(tmp: &TempDir, delta: Arc<dyn TrackerDeltaClient>) -> ForemandDaemon {
+    start_ingress_test_with_provenance(tmp, delta, Arc::new(InMemoryReviewerProvenance::new()))
+        .await
+}
+
+async fn start_ingress_test_with_provenance(
+    tmp: &TempDir,
+    delta: Arc<dyn TrackerDeltaClient>,
+    provenance: Arc<InMemoryReviewerProvenance>,
+) -> ForemandDaemon {
     let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(Arc::new(AtomicClock::new(BOOT_NOW)))
@@ -5629,6 +5639,7 @@ async fn start_ingress_test(tmp: &TempDir, delta: Arc<dyn TrackerDeltaClient>) -
             PressureLevel::Normal,
         )))
         .with_delta_client(delta)
+        .with_reviewer_provenance(provenance)
         .start()
         .await
         .unwrap();
@@ -7537,7 +7548,8 @@ async fn first_sync_seeds_registered_repo_after_webhook_without_replaying_pr_his
 async fn pull_ingest_binds_the_latest_exited_lane_for_a_unique_issue() {
     let tmp = TempDir::new().unwrap();
     let delta = Arc::new(MockDeltaClient::new());
-    let daemon = start_ingress_test(&tmp, delta.clone()).await;
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
+    let daemon = start_ingress_test_with_provenance(&tmp, delta.clone(), provenance.clone()).await;
     let store = &daemon.core().store;
     let repo = "acme/app";
     let head = "a".repeat(40);
@@ -7570,6 +7582,17 @@ async fn pull_ingest_binds_the_latest_exited_lane_for_a_unique_issue() {
         (47, 1, LaneState::Exited, None, None, BOOT_NOW, Some(47)),
     ] {
         let id = Uuid::new_v4().to_string();
+        if let Some(target_pr) = match issue {
+            41 => Some(51),
+            42 => Some(52),
+            43 => Some(53),
+            44 => Some(54),
+            45 | 46 => Some(55),
+            47 => Some(47),
+            _ => None,
+        } {
+            provenance.record(repo, target_pr, &head, &id);
+        }
         store
             .insert_lane(LaneRecord {
                 state,

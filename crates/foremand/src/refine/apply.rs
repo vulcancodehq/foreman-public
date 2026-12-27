@@ -3,8 +3,8 @@ use super::choices::{classify_choices, contradiction_gaps, own_section_text};
 use super::coverage::coverage_gaps;
 use super::draft::{ParsedDraft, is_valid_dated_decision_heading, parse_draft};
 use super::edit::{
-    check_live_revision, empty_refine_result, has_spec_label, no_config, promote_labels,
-    publish_body, record_gap_findings,
+    check_live_record_exclusion, check_live_revision, empty_refine_result, has_spec_label,
+    no_config, promote_labels, publish_body_checked, record_gap_findings,
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
@@ -23,7 +23,7 @@ use crate::admin::handle_authority_check;
 use crate::core::DaemonCore;
 use crate::error::ForemandResult;
 use crate::github_gateway::GitHubGateway;
-use crate::snapshot_builder::base_names_commit;
+use crate::snapshot_builder::{base_names_commit, parse_goal_param};
 use crate::tracker_body::{added_amendments, amendment_notices, amendment_refusals, body_revision};
 use crate::tracker_ops::{
     check_rev_format, eval_authority, load_issue_for_write, norm_repo, require_pos,
@@ -64,6 +64,14 @@ pub async fn handle_refine_apply(
         result.reasons.push(outside);
         return Ok(result);
     }
+    let goal = parse_goal_param(p.goal.as_ref())?;
+    if let Some(prior) = snapshot.issues.iter().find(|i| i.number == p.issue)
+        && let Some(excluded) =
+            core.excluded_issue_reason(&repo, prior.number, &prior.labels, goal.as_ref())
+    {
+        result.reasons.push(excluded);
+        return Ok(result);
+    }
 
     let (draft, design_needed) = parse_draft(&p.draft_body, cfg.design.is_some());
     let design_gaps = design_needed_gaps(core, &repo, p.issue, &cfg, &design_needed).await?;
@@ -82,7 +90,13 @@ pub async fn handle_refine_apply(
         return Ok(result);
     };
 
-    let (live_rec, _) = load_issue_for_write(core, &repo, p.issue, p.dry_run).await?;
+    let (live_rec, live_meta) = load_issue_for_write(core, &repo, p.issue, p.dry_run).await?;
+    if let Some(excluded) =
+        check_live_record_exclusion(core, &live_rec, live_meta.as_ref(), goal.as_ref())
+    {
+        result.reasons.push(excluded);
+        return Ok(result);
+    }
     if let Some(reason) = check_live_revision(&live_rec.body, expect_rev, &mut result) {
         result.reasons.push(reason);
         return Ok(result);
@@ -101,6 +115,7 @@ pub async fn handle_refine_apply(
         snapshot: &mut snapshot,
         cfg: &cfg,
         draft: &draft,
+        goal: goal.as_ref(),
         validate_visual: p.validate_visual,
     };
     let result = review
@@ -152,6 +167,7 @@ struct ApplyReview<'a> {
     snapshot: &'a mut Snapshot,
     cfg: &'a ForemanConfig,
     draft: &'a ParsedDraft,
+    goal: Option<&'a foreman_contract::goal::GoalInput>,
     validate_visual: bool,
 }
 
@@ -202,7 +218,7 @@ impl ApplyReview<'_> {
         };
         result.action = RefineAction::Applied;
         if !result.dry_run {
-            publish_apply(self.core, live_rec, edit, &mut result).await?;
+            publish_apply(self.core, live_rec, edit, self.goal, &mut result).await?;
         }
         Ok(result)
     }
@@ -489,16 +505,19 @@ async fn publish_apply(
     core: &DaemonCore,
     mut issue: IssueRecord,
     edit: ApplyEdit,
+    goal: Option<&foreman_contract::goal::GoalInput>,
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
     let repo = issue.repo.clone();
     let github = GitHubGateway::for_repo(core, &repo)?;
-    if !publish_body(core, &github, &mut issue, edit.body, result).await? {
+    let Some(labels_complete) =
+        publish_body_checked(core, &github, &mut issue, edit.body, result).await?
+    else {
         return Ok(());
-    }
+    };
     result.founder_notices = amendment_notices(&repo, issue.number, &edit.amendments);
     if edit.promote {
-        promote_labels(core, &github, issue, result).await?;
+        promote_labels(core, &github, issue, (goal, labels_complete), result).await?;
     }
     Ok(())
 }

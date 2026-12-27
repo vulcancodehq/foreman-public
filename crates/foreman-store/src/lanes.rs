@@ -212,6 +212,16 @@ pub enum LaneTransition {
         ended_at: i64,
         pr_number: Option<u64>,
     },
+    /// Exits a lane while conditionally binding `pr_number` only if that PR is still open at
+    /// `expected_head_sha` when the transaction commits. Falls back to `rejected_exit_cause` when
+    /// the conditional binding is rejected.
+    ExitedBindingOpenPr {
+        exit_cause: Option<String>,
+        rejected_exit_cause: Option<String>,
+        ended_at: i64,
+        pr_number: u64,
+        expected_head_sha: String,
+    },
     Merged {
         pr_number: Option<u64>,
         ended_at: i64,
@@ -257,7 +267,7 @@ impl LaneTransition {
                 LaneState::ParkedArmed
             }
             Self::Resuming { .. } => LaneState::Resuming,
-            Self::Exited { .. } => LaneState::Exited,
+            Self::Exited { .. } | Self::ExitedBindingOpenPr { .. } => LaneState::Exited,
             Self::Merged { .. } => LaneState::Merged,
             Self::Retired { .. } | Self::RetiredWithoutProcess { .. } => LaneState::Retired,
         }
@@ -304,7 +314,10 @@ pub const fn is_active_lane_state(state: LaneState) -> bool {
     )
 }
 
-fn select_lane_tx(conn: &Connection, attempt_id: &str) -> StoreResult<Option<LaneRecord>> {
+pub(crate) fn select_lane_tx(
+    conn: &Connection,
+    attempt_id: &str,
+) -> StoreResult<Option<LaneRecord>> {
     query_opt(
         conn,
         &format!("{LANE_SELECT} WHERE attempt_id = ?1"),
@@ -381,6 +394,22 @@ pub struct ActivatedLane {
     pub generation: u32,
     /// Newest earlier generation whose output retention removed.
     pub pruned_through: Option<u32>,
+}
+
+/// Builds a notice and its watch event from a live pull row inside the exit transaction.
+pub type ExitHandoffNotice = (crate::NoticeRecord, NewEvent, foreman_protocol::WatchEvent);
+
+/// Callback verifying readiness of a pull row inside the exit transaction and building its notice.
+pub type ExitHandoffBuilder =
+    Box<dyn FnOnce(&crate::PullRecord) -> StoreResult<Option<ExitHandoffNotice>> + Send>;
+
+/// Optional PR-only founder handoff notice committed atomically inside the lane exit transaction
+/// when `pr` is bound and `build_notice` confirms the live pull row still awaits the founder.
+pub struct ExitHandoffCommit {
+    pub pr: u64,
+    pub rejected_exit_cause: Option<String>,
+    pub fallback_notice: Option<Box<ExitHandoffNotice>>,
+    pub build_notice: ExitHandoffBuilder,
 }
 
 impl Store {
@@ -591,15 +620,34 @@ impl Store {
         .await
     }
 
-    /// Records a PR only while the attempt is exited and has no recorded PR.
-    pub async fn bind_lane_pr(&self, attempt_id: &str, pr_number: u64) -> StoreResult<bool> {
+    /// Records a PR only while the attempt is exited, has no recorded PR, and the PR is still
+    /// open at `expected_head_sha`.
+    pub async fn bind_lane_pr(
+        &self,
+        attempt_id: &str,
+        pr_number: u64,
+        expected_head_sha: &str,
+    ) -> StoreResult<bool> {
         let attempt_id = attempt_id.to_owned();
         let pr_number = u64_to_sql(pr_number, "lanes.pr_number")?;
+        let expected_head_sha = expected_head_sha.to_owned();
         self.write_tx(move |tx| {
             Ok(tx.execute(
                 "UPDATE lanes SET pr_number = ?2
-                 WHERE attempt_id = ?1 AND state = ?3 AND pr_number IS NULL",
-                params![attempt_id, pr_number, LaneState::Exited.as_str()],
+                 WHERE attempt_id = ?1 AND state = ?3 AND pr_number IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM pulls
+                       WHERE repo = lanes.repo
+                         AND number = ?2
+                         AND lower(state) = 'open'
+                         AND lower(head_sha) = lower(?4)
+                   )",
+                params![
+                    attempt_id,
+                    pr_number,
+                    LaneState::Exited.as_str(),
+                    expected_head_sha
+                ],
             )? > 0)
         })
         .await
@@ -642,7 +690,32 @@ impl Store {
         attempt_id: &str,
         revocation: Option<(&str, i64)>,
     ) -> StoreResult<LaneRecord> {
+        self.begin_lane_resume_if(
+            attempt_id,
+            revocation,
+            None::<(&str, u64, fn(&crate::PullRecord, &LaneRecord) -> bool)>,
+        )
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "lane",
+            key: attempt_id.to_owned(),
+        })
+    }
+
+    /// Like [`Self::begin_lane_resume`], but checks `pr_check` against the current pull and lane
+    /// inside the same write transaction before committing or revoking.
+    pub async fn begin_lane_resume_if<P>(
+        &self,
+        attempt_id: &str,
+        revocation: Option<(&str, i64)>,
+        pr_check: Option<(&str, u64, P)>,
+    ) -> StoreResult<Option<LaneRecord>>
+    where
+        P: FnOnce(&crate::PullRecord, &LaneRecord) -> bool + Send + 'static,
+    {
+        let attempt_id_owned = attempt_id.to_owned();
         let revocation = revocation.map(|(cap_id, exp)| (cap_id.to_owned(), exp));
+        let pr_check = pr_check.map(|(repo, pr, pred)| (repo.to_owned(), pr, pred));
         let transition = Self::apply_transition(
             attempt_id.to_owned(),
             LaneTransition::Resuming {
@@ -653,10 +726,21 @@ impl Store {
             None,
         );
         self.write_tx(move |tx| {
+            if let Some((repo, pr, pred)) = pr_check {
+                let Some(lane) = select_lane_tx(tx, &attempt_id_owned)? else {
+                    return Ok(None);
+                };
+                let Some(pull) = Self::get_pull_on(tx, &repo, pr)? else {
+                    return Ok(None);
+                };
+                if !pred(&pull, &lane) {
+                    return Ok(None);
+                }
+            }
             if let Some((cap_id, exp)) = revocation {
                 Self::record_capability_revocation_on(tx, &cap_id, exp)?;
             }
-            transition(tx)
+            transition(tx).map(Some)
         })
         .await
     }
@@ -683,6 +767,79 @@ impl Store {
             transition,
             parked_at,
         ))
+        .await
+    }
+
+    /// Commits a lane exit transition, optional PR-only handoff notice, derived exit watch event,
+    /// and reconciled generation telemetry atomically in one transaction so `lanes.pr_number`,
+    /// `lanes.exit_cause`, notices, events, and telemetry always agree on guarded bindings and
+    /// handoff readiness.
+    pub async fn transition_lane_exit_with_events<F>(
+        &self,
+        attempt_id: &str,
+        (transition, handoff): (LaneTransition, Option<ExitHandoffCommit>),
+        (parked_at, now): (i64, i64),
+        build_event: F,
+    ) -> StoreResult<(
+        (LaneRecord, bool),
+        Vec<(i64, foreman_protocol::WatchEvent)>,
+        EventPruneStats,
+    )>
+    where
+        F: FnOnce(&LaneRecord, bool) -> StoreResult<(NewEvent, foreman_protocol::WatchEvent)>
+            + Send
+            + 'static,
+    {
+        let attempt_id = attempt_id.to_owned();
+        let (telemetry, inner) = match transition {
+            LaneTransition::WithTelemetry { telemetry, then } => (Some(telemetry), *then),
+            other => (None, other),
+        };
+        let apply = Self::apply_transition(attempt_id, inner, Some(parked_at));
+        self.write_tx_with_derived_events(now, move |tx| {
+            let mut lane = apply(tx)?;
+            let mut events = Vec::with_capacity(2);
+            let mut handoff_recorded = false;
+            if let Some(handoff) = handoff {
+                let ready = if lane.pr_number == Some(handoff.pr) {
+                    match Self::get_pull_on(tx, &lane.repo, handoff.pr)? {
+                        Some(pull) => (handoff.build_notice)(&pull)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((notice, notice_row, notice_event)) = ready {
+                    if !Self::notice_exists_on(tx, &notice.notice_id)? {
+                        Self::upsert_notice_in_tx(tx, notice)?;
+                        events.push((notice_row, notice_event));
+                    }
+                    handoff_recorded = true;
+                } else {
+                    if let Some(fallback) = handoff.rejected_exit_cause {
+                        tx.execute(
+                            "UPDATE lanes SET exit_cause = ?2 WHERE attempt_id = ?1",
+                            params![lane.attempt_id, fallback],
+                        )?;
+                        lane.exit_cause = Some(fallback);
+                    }
+                    if let Some(fallback_notice) = handoff.fallback_notice {
+                        let (notice, notice_row, notice_event) = *fallback_notice;
+                        Self::upsert_notice_in_tx(tx, notice)?;
+                        events.push((notice_row, notice_event));
+                    }
+                }
+            }
+            let (exit_row, exit_event) = build_event(&lane, handoff_recorded)?;
+            if let Some(mut telemetry) = telemetry {
+                if let LaneTelemetry::GenerationsEnded(ref mut exits) = telemetry {
+                    reconcile_exit_telemetry(exits, &lane, &exit_event);
+                }
+                record_telemetry_on(tx, &lane.attempt_id, &telemetry)?;
+            }
+            events.push((exit_row, exit_event));
+            Ok(((lane, handoff_recorded), events))
+        })
         .await
     }
 
@@ -767,20 +924,15 @@ impl Store {
                 released_ports,
                 departing,
             } => {
-                for port_base in released_ports {
-                    Self::delete_matching_port_lease_on(tx, attempt_id, port_base)?;
-                }
-                if let Some(process) = departing {
-                    write_departing_process(tx, attempt_id, process)?;
-                }
-                return write_parked_lane(tx, current, pr_number, Some(parked_at));
+                return Self::write_parked_departing(
+                    tx,
+                    current,
+                    (pr_number, parked_at),
+                    (released_ports, departing),
+                );
             }
-            LaneTransition::Exited {
-                exit_cause,
-                ended_at,
-                pr_number,
-            } => {
-                return write_exited_lane(tx, attempt_id, exit_cause, ended_at, pr_number);
+            LaneTransition::Exited { .. } | LaneTransition::ExitedBindingOpenPr { .. } => {
+                return write_exited_transition(tx, current, transition);
             }
             LaneTransition::Merged {
                 pr_number,
@@ -808,6 +960,21 @@ impl Store {
             },
         };
         write_lane_end(tx, current, target, completion)
+    }
+
+    fn write_parked_departing(
+        tx: &Transaction<'_>,
+        current: &LaneRecord,
+        (pr_number, parked_at): (Option<u64>, i64),
+        (released_ports, departing): (Vec<u16>, Option<DepartingProcess>),
+    ) -> StoreResult<()> {
+        for port_base in released_ports {
+            Self::delete_matching_port_lease_on(tx, &current.attempt_id, port_base)?;
+        }
+        if let Some(process) = departing {
+            write_departing_process(tx, &current.attempt_id, process)?;
+        }
+        write_parked_lane(tx, current, pr_number, Some(parked_at))
     }
 
     /// Records, before the runtime is asked to create the process of a `starting` or `resuming`
@@ -1421,14 +1588,75 @@ fn write_parked_lane(
     Ok(())
 }
 
-fn write_exited_lane(
+fn reconcile_exit_telemetry(
+    exits: &mut [GenerationExit],
+    lane: &LaneRecord,
+    exit_event: &foreman_protocol::WatchEvent,
+) {
+    let Some(live) = exits.first_mut() else {
+        return;
+    };
+    if live.outcome.is_none() {
+        return;
+    }
+    if lane.pr_number.is_none() {
+        live.first_observed_pr_ms = None;
+    }
+    if let Some(cause) = &lane.exit_cause {
+        live.exit_cause = Some(cause.clone());
+    }
+    if let foreman_protocol::WatchEvent::LaneExited {
+        outcome: Some(outcome),
+        ..
+    } = exit_event
+    {
+        live.outcome = outcome.parse().ok();
+    }
+}
+
+fn write_exited_transition(
     tx: &Transaction<'_>,
-    attempt_id: &str,
-    exit_cause: Option<String>,
-    ended_at: i64,
-    pr_number: Option<u64>,
+    current: &LaneRecord,
+    transition: LaneTransition,
 ) -> StoreResult<()> {
-    let pr_number = opt_u64_to_sql(pr_number, "lanes.pr_number")?;
+    let (exit_cause, rejected_exit_cause, ended_at, pr_number, expected_open_head_sha) =
+        match transition {
+            LaneTransition::Exited {
+                exit_cause,
+                ended_at,
+                pr_number,
+            } => (exit_cause, None, ended_at, pr_number, None),
+            LaneTransition::ExitedBindingOpenPr {
+                exit_cause,
+                rejected_exit_cause,
+                ended_at,
+                pr_number,
+                expected_head_sha,
+            } => (
+                exit_cause,
+                rejected_exit_cause,
+                ended_at,
+                Some(pr_number),
+                Some(expected_head_sha),
+            ),
+            _ => unreachable!("only Exited transitions call write_exited_transition"),
+        };
+    let (bound_pr, final_cause) = match (current.pr_number, pr_number, expected_open_head_sha) {
+        (Some(existing), _, _) => (Some(existing), exit_cause),
+        (None, Some(pr), Some(head)) => {
+            let matches = Store::get_pull_on(tx, &current.repo, pr)?.is_some_and(|pull| {
+                pull.state.eq_ignore_ascii_case("open") && pull.head_sha.eq_ignore_ascii_case(&head)
+            });
+            if matches {
+                (Some(pr), exit_cause)
+            } else {
+                (None, rejected_exit_cause.or(exit_cause))
+            }
+        }
+        (None, pr, None) => (pr, exit_cause),
+        (None, None, Some(_)) => (None, rejected_exit_cause.or(exit_cause)),
+    };
+    let pr_sql = opt_u64_to_sql(bound_pr, "lanes.pr_number")?;
     tx.execute(
         "UPDATE lanes
          SET state = ?2,
@@ -1441,11 +1669,11 @@ fn write_exited_lane(
              token_exp_unix = NULL
          WHERE attempt_id = ?1",
         params![
-            attempt_id,
+            current.attempt_id,
             LaneState::Exited.as_str(),
-            exit_cause,
+            final_cause,
             ended_at,
-            pr_number
+            pr_sql,
         ],
     )?;
     Ok(())

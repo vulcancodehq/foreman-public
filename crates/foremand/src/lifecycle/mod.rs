@@ -11,7 +11,9 @@ pub use foreman_protocol::{
 use foreman_runtime::{
     DirectPipeTransport, LaneRuntime, PortLease, ProcessIdentity, SessionTransport,
 };
-use foreman_store::{LaneRecord, LaneTransition, RepoRecord, is_active_lane_state};
+use foreman_store::{
+    ExitHandoffCommit, LaneRecord, LaneTransition, RepoRecord, is_active_lane_state,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as TokioMutex, OwnedRwLockReadGuard, RwLock, watch};
 use tokio::task::JoinSet;
@@ -290,23 +292,67 @@ impl LaneLifecycle {
         leases: Vec<PortLease>,
     ) -> ForemandResult<LaneRecord> {
         let store = &self.core.store;
-        if let Some(event) = event {
-            let (lane, _) = self
-                .core
-                .commit_event(event, |row, now| async move {
-                    let result = store
-                        .transition_lane_with_event(attempt_id, transition, row, now)
-                        .await;
-                    drop(leases);
-                    result
-                })
-                .await?;
-            Ok(lane)
-        } else {
-            let result = store.transition_lane(attempt_id, transition).await;
-            drop(leases);
-            Ok(result?)
+        match event {
+            Some(event @ WatchEvent::LaneExited { .. }) => self
+                .commit_exit_transition(attempt_id, transition, None, (event, false, leases))
+                .await
+                .map(|(lane, _)| lane),
+            Some(event) => {
+                let (lane, _) = self
+                    .core
+                    .commit_event(event, |row, now| async move {
+                        let result = store
+                            .transition_lane_with_event(attempt_id, transition, row, now)
+                            .await;
+                        drop(leases);
+                        result
+                    })
+                    .await?;
+                Ok(lane)
+            }
+            None => {
+                let result = store.transition_lane(attempt_id, transition).await;
+                drop(leases);
+                Ok(result?)
+            }
         }
+    }
+
+    async fn commit_exit_transition(
+        &self,
+        attempt_id: &str,
+        transition: LaneTransition,
+        handoff: Option<ExitHandoffCommit>,
+        (event, inferred_hand_back, leases): (WatchEvent, bool, Vec<PortLease>),
+    ) -> ForemandResult<(LaneRecord, bool)> {
+        let store = &self.core.store;
+        let attempted_handoff = handoff.is_some();
+        let parked_at = crate::core::build_new_event(&event)?.created_at;
+        let (committed, _) = self
+            .core
+            .commit_derived_events(|now| async move {
+                let result = store
+                    .transition_lane_exit_with_events(
+                        attempt_id,
+                        (transition, handoff),
+                        (parked_at, now),
+                        move |updated, handoff_recorded| {
+                            let final_event = reconcile_exit_event(
+                                event,
+                                updated.pr_number,
+                                attempted_handoff && !handoff_recorded,
+                                inferred_hand_back,
+                            );
+                            let row = crate::core::build_new_event(&final_event)?;
+                            Ok((row, final_event))
+                        },
+                    )
+                    .await;
+                drop(leases);
+                result
+            })
+            .await?;
+        Ok(committed)
     }
     pub async fn resolve_lane(&self, selector: &LaneSelector) -> ForemandResult<LaneRecord> {
         match selector {
@@ -353,6 +399,42 @@ impl LaneLifecycle {
         .map_err(|err| ForemandError::TaskJoin(err.to_string()))?
     }
 }
+fn reconcile_exit_event(
+    mut event: WatchEvent,
+    actual_pr: Option<u64>,
+    handoff_rejected: bool,
+    inferred_hand_back: bool,
+) -> WatchEvent {
+    if let WatchEvent::LaneExited {
+        ref mut pr,
+        ref mut outcome,
+        ref mut details,
+        exit,
+        ..
+    } = event
+    {
+        if pr.is_some() && actual_pr.is_none() {
+            *pr = None;
+            if matches!(outcome.as_deref(), Some("exited_with_pr" | "hand_back")) {
+                *outcome = Some(
+                    match exit {
+                        foreman_protocol::LaneExitOutcome::Signaled { .. } => "signaled",
+                        _ => "failed",
+                    }
+                    .to_owned(),
+                );
+            }
+            if inferred_hand_back {
+                details.cause = None;
+            }
+        } else if actual_pr.is_some() && handoff_rejected && inferred_hand_back {
+            *outcome = Some("exited_with_pr".to_owned());
+            details.cause = None;
+        }
+    }
+    event
+}
+
 fn ws_err(reason: impl Into<String>) -> ForemandError {
     ForemandError::WorkspaceProvision {
         reason: reason.into(),

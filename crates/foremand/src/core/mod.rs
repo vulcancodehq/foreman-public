@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard};
@@ -31,6 +31,7 @@ mod planning;
 pub(crate) mod pr_only;
 pub(crate) mod reconcile_guide;
 mod repositories;
+mod review_provenance;
 pub(crate) mod wakes;
 
 pub use auth::PendingRevocation;
@@ -40,6 +41,8 @@ pub(crate) use auth::{
 pub(crate) use foreman_runtime::WeakLockMap;
 pub(crate) use planning::LoadedRepoState;
 pub(crate) use repositories::validate_checkout_path;
+pub use review_provenance::ReviewerProvenance;
+use review_provenance::UnixSidecarReviewerProvenance;
 
 use auth::LaneAuth;
 use base_comparisons::BaseComparisonCache;
@@ -198,6 +201,7 @@ pub struct DaemonCore {
     pub clock: Arc<dyn Clock>,
     pub governor: Arc<ResourceGovernor>,
     tracker_write: Option<Arc<dyn TrackerWriteClient>>,
+    reviewer_provenance: Arc<dyn ReviewerProvenance>,
     github_sync_configured: bool,
     sidecar_endpoints: SidecarEndpoints,
     auth: LaneAuth,
@@ -261,6 +265,9 @@ impl DaemonCore {
             Arc::clone(&clock),
             pressure_probe,
         ));
+        let reviewer_provenance: Arc<dyn ReviewerProvenance> = Arc::new(
+            UnixSidecarReviewerProvenance::new(sidecar_endpoints.reviewer.clone()),
+        );
         Ok(Self {
             config,
             store,
@@ -268,6 +275,7 @@ impl DaemonCore {
             clock,
             governor,
             tracker_write: None,
+            reviewer_provenance,
             github_sync_configured: false,
             sidecar_endpoints,
             auth,
@@ -301,6 +309,29 @@ impl DaemonCore {
 
     pub fn tracker_write(&self) -> Option<&Arc<dyn TrackerWriteClient>> {
         self.tracker_write.as_ref()
+    }
+
+    pub fn with_reviewer_provenance(mut self, provenance: Arc<dyn ReviewerProvenance>) -> Self {
+        self.reviewer_provenance = provenance;
+        self
+    }
+
+    pub fn reviewer_provenance(&self) -> &Arc<dyn ReviewerProvenance> {
+        &self.reviewer_provenance
+    }
+
+    pub(crate) async fn review_corroborates_attempt(
+        &self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+        attempt_id: &str,
+    ) -> ForemandResult<bool> {
+        Ok(self
+            .reviewer_provenance
+            .origin_attempt_ids(repo, pr, head_sha)
+            .await?
+            .contains(attempt_id))
     }
 
     pub fn with_pressure_probe(
@@ -420,10 +451,7 @@ impl DaemonCore {
         F: FnOnce(NewEvent, i64) -> Fut,
         Fut: Future<Output = StoreResult<(T, i64, EventPruneStats)>>,
     {
-        let mut new_ev = NewEvent::from_watch_event(&event)?;
-        if new_ev.repo != GLOBAL_EVENT_REPO {
-            new_ev.repo = canonical_repo_key(&new_ev.repo);
-        }
+        let new_ev = build_new_event(&event)?;
         let repo = new_ev.repo.clone();
         let _revocation_wake =
             matches!(event, WatchEvent::LaneParkedArmed { .. }).then(|| self.revocation_wake());
@@ -434,6 +462,56 @@ impl DaemonCore {
         }
         let persisted = PersistedWatchEvent { seq, repo, event };
         let _ = self.event_tx.send(persisted.clone());
+        Ok((value, persisted))
+    }
+
+    pub(crate) async fn commit_optional_event<F, Fut>(
+        &self,
+        event: WatchEvent,
+        commit: F,
+    ) -> ForemandResult<Option<PersistedWatchEvent>>
+    where
+        F: FnOnce(NewEvent, i64) -> Fut,
+        Fut: Future<Output = StoreResult<Option<(i64, EventPruneStats)>>>,
+    {
+        let new_ev = build_new_event(&event)?;
+        let repo = new_ev.repo.clone();
+        let _guard = self.event_publish_lock.lock().await;
+        let Some((seq, _)) = commit(new_ev, self.clock.now_unix()).await? else {
+            return Ok(None);
+        };
+        if changes_lanes(&event) {
+            self.wake_watch(&repo, WakeCause::LaneChanged);
+        }
+        let persisted = PersistedWatchEvent { seq, repo, event };
+        let _ = self.event_tx.send(persisted.clone());
+        Ok(Some(persisted))
+    }
+
+    pub(crate) async fn commit_derived_events<T, F, Fut>(
+        &self,
+        commit: F,
+    ) -> ForemandResult<(T, Vec<PersistedWatchEvent>)>
+    where
+        F: FnOnce(i64) -> Fut,
+        Fut: Future<Output = StoreResult<(T, Vec<(i64, WatchEvent)>, EventPruneStats)>>,
+    {
+        let _guard = self.event_publish_lock.lock().await;
+        let (value, committed, _) = commit(self.clock.now_unix()).await?;
+        let mut persisted = Vec::with_capacity(committed.len());
+        let mut wake_repos = HashSet::new();
+        for (seq, event) in committed {
+            let repo = build_new_event(&event)?.repo;
+            if changes_lanes(&event) {
+                wake_repos.insert(repo.clone());
+            }
+            let item = PersistedWatchEvent { seq, repo, event };
+            let _ = self.event_tx.send(item.clone());
+            persisted.push(item);
+        }
+        for repo in wake_repos {
+            self.wake_watch(&repo, WakeCause::LaneChanged);
+        }
         Ok((value, persisted))
     }
 
@@ -477,6 +555,19 @@ impl DaemonCore {
         })
         .await?;
         Ok(())
+    }
+
+    pub(crate) async fn persist_notice_if_absent(
+        &self,
+        notice: NoticeRecord,
+    ) -> ForemandResult<bool> {
+        Ok(self
+            .commit_optional_event(notice_event(&notice), |row, now| {
+                self.store
+                    .insert_notice_if_absent_with_event(notice, row, now)
+            })
+            .await?
+            .is_some())
     }
 
     pub async fn latest_event_cursor(&self) -> ForemandResult<i64> {
@@ -566,6 +657,14 @@ pub(crate) fn notice_event(notice: &NoticeRecord) -> WatchEvent {
         message: notice.message.clone(),
         ts_unix: notice.created_at,
     }
+}
+
+pub(crate) fn build_new_event(event: &WatchEvent) -> StoreResult<NewEvent> {
+    let mut new_ev = NewEvent::from_watch_event(event)?;
+    if new_ev.repo != GLOBAL_EVENT_REPO {
+        new_ev.repo = canonical_repo_key(&new_ev.repo);
+    }
+    Ok(new_ev)
 }
 
 fn canonical_repo_key(repo: &str) -> String {

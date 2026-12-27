@@ -47,12 +47,13 @@ pub use config::{
     DEFAULT_RPC_WRITE_TIMEOUT_SECS, DEFAULT_STOP_GRACE_SECS, DEFAULT_SYNC_TICK_SECS,
     DEFAULT_WEBHOOK_MAX_BODY_BYTES, DEFAULT_WEBHOOK_PATH, DEFAULT_WEBHOOK_PORT, DaemonConfig,
     GovernorConfig, LaneIdentityPolicy, MAX_BUILD_LEASE_TTL_SECS, MIN_BUILD_LEASE_TTL_SECS,
-    RouteEntry, UidGidIdentity, WakeHandlingMode, WebhookConfig, WorkspaceProvisioningMode,
-    default_state_dir,
+    PrCheckMode, PrOnlyProtectLabels, RouteEntry, UidGidIdentity, VisualQaMode, VisualQaScope,
+    WakeHandlingMode, WebhookConfig, WorkspaceProvisioningMode, default_state_dir,
 };
 pub use core::{
     DaemonCore, NotifyResult, PendingRevocation, PersistedWatchEvent, ReconcileAction,
-    ReconcileActionEntry, ReconcileResult, RegisterRepoInput, WebhookStats, WebhookStatsSnapshot,
+    ReconcileActionEntry, ReconcileResult, RegisterRepoInput, ReviewerProvenance, WebhookStats,
+    WebhookStatsSnapshot,
 };
 pub use daemon::{CatchupCoordinator, ForemandBuilder, ForemandDaemon};
 pub use error::{

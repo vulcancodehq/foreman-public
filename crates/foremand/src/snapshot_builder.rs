@@ -427,6 +427,7 @@ pub struct RepoPlanInput<'a> {
     pub main_commits: Option<&'a [MainCommit]>,
     pub lanes: &'a [LaneRecord],
     pub goal: Option<&'a GoalInput>,
+    pub exclude_issues: Option<&'a HashSet<u64>>,
     pub today_override: Option<&'a str>,
     pub relation_completeness: RelationCompleteness,
     pub now_utc: DateTime<Utc>,
@@ -519,6 +520,9 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
         diagnostics: Vec::new(),
     });
     inputs.scope = scope;
+    if let Some(excluded) = input.exclude_issues {
+        inputs.exclude_issues = excluded.clone();
+    }
 
     let settings = config.map_err(|e| {
         ForemandError::Plan(format!("invalid foreman config: {e}; run foreman lint"))

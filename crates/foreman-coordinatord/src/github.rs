@@ -40,7 +40,7 @@ struct WireIssue {
     body: Option<String>,
     state: String,
     #[serde(default)]
-    labels: Vec<Named>,
+    labels: Option<Vec<Option<Named>>>,
     #[serde(default)]
     milestone: Option<WireMilestone>,
     #[serde(default, rename = "type")]
@@ -60,6 +60,18 @@ pub struct LiveIssue {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Head {
     pub sha: String,
+    #[serde(default, rename = "ref")]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullClosingLinks {
+    pub open: bool,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub updated_at: Option<String>,
+    pub issues: Vec<u64>,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,6 +100,8 @@ pub struct Pull {
     pub mergeable: Option<bool>,
     #[serde(default)]
     pub changed_files: Option<usize>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 fn nullable<'de, D: serde::Deserializer<'de>>(
@@ -259,6 +273,15 @@ impl GitHubReader {
         if wire.number != number || wire.pull_request.is_some() {
             return Err(CoordError::answer("GitHub", "a different issue"));
         }
+        let raw_labels = wire
+            .labels
+            .ok_or_else(|| CoordError::answer("GitHub", "issue response missing labels"))?;
+        let mut labels = Vec::with_capacity(raw_labels.len());
+        for entry in raw_labels {
+            let label = entry
+                .ok_or_else(|| CoordError::answer("GitHub", "issue response had null label"))?;
+            labels.push(label.name);
+        }
         let body = wire.body.unwrap_or_default();
         Ok(LiveIssue {
             open: wire.state == "open",
@@ -268,7 +291,7 @@ impl GitHubReader {
                 title: wire.title,
                 body,
                 issue_type: wire.issue_type.map(|kind| kind.name),
-                labels: wire.labels.into_iter().map(|label| label.name).collect(),
+                labels,
                 milestone: wire.milestone.map(|milestone| IssueMilestone {
                     title: milestone.title,
                     state: if milestone.state == "open" {
@@ -305,6 +328,25 @@ impl GitHubReader {
             return Err(CoordError::answer("GitHub", "too many open pull requests"));
         }
         Ok(pulls)
+    }
+
+    /// Reads live GraphQL closing-issue links for a single pull request (invoked only for open
+    /// armed pull requests when scoped PR-only protection is enabled).
+    pub async fn closing_issues(&self, pr: u64) -> CoordResult<PullClosingLinks> {
+        const QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { state headRefOid headRefName updatedAt closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number repository { nameWithOwner } } } } } }";
+        let (owner, name) = self
+            .repo
+            .split_once('/')
+            .ok_or_else(|| CoordError::Config(format!("invalid repo {}", self.repo)))?;
+        let token = self.token().await?;
+        let vars = json!({ "owner": owner, "repo": name, "number": pr });
+        let data: ClosingIssuesResponse =
+            self.client.graphql(&token, QUERY, &vars, options()).await?;
+        let node = data
+            .repository
+            .and_then(|repo| repo.pull_request)
+            .ok_or_else(|| CoordError::answer("GitHub", "missing pull request in GraphQL reply"))?;
+        Ok(node.into_links(&self.repo))
     }
 
     /// The changed files, or `None` if GitHub cut the list. Compare its length with
@@ -394,4 +436,103 @@ fn keep_latest(checks: impl Iterator<Item = Check>) -> Vec<Check> {
         }
     }
     latest
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssuesResponse {
+    repository: Option<ClosingRepoNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingRepoNode {
+    pull_request: Option<ClosingPullNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingPullNode {
+    state: String,
+    head_ref_oid: String,
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    updated_at: Option<String>,
+    closing_issues_references: Option<ClosingRefs>,
+}
+
+impl ClosingPullNode {
+    fn into_links(self, repo: &str) -> PullClosingLinks {
+        let open = self.state.eq_ignore_ascii_case("open");
+        let Some(refs) = self.closing_issues_references else {
+            return PullClosingLinks {
+                open,
+                head_sha: self.head_ref_oid,
+                head_ref: self.head_ref_name,
+                updated_at: self.updated_at,
+                issues: Vec::new(),
+                complete: false,
+            };
+        };
+        let mut complete = !refs.page_info.has_next_page;
+        let mut issues = Vec::new();
+        for item in refs.nodes {
+            let Some(issue) = item else {
+                complete = false;
+                continue;
+            };
+            let Some(repo_name) = issue
+                .repository
+                .map(|r| r.name_with_owner)
+                .filter(|name| !name.is_empty())
+            else {
+                complete = false;
+                continue;
+            };
+            if issue.number == 0 {
+                complete = false;
+                continue;
+            }
+            if repo_name.eq_ignore_ascii_case(repo) {
+                issues.push(issue.number);
+            }
+        }
+        issues.sort_unstable();
+        issues.dedup();
+        PullClosingLinks {
+            open,
+            head_sha: self.head_ref_oid,
+            head_ref: self.head_ref_name,
+            updated_at: self.updated_at,
+            issues,
+            complete,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingRefs {
+    page_info: ClosingPageInfo,
+    nodes: Vec<Option<ClosingIssueRefNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingPageInfo {
+    has_next_page: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssueRefNode {
+    number: u64,
+    repository: Option<ClosingRepoName>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingRepoName {
+    name_with_owner: String,
 }

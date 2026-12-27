@@ -5,11 +5,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::goal::{
-    ClosedGoalSelection, GoalInput, effective_goal, offline_goal_closure_review, resolve_goal,
-    resolve_goal_including_closed, under_only_roots,
+    ClosedGoalSelection, Expression, GoalInput, effective_goal, offline_goal_closure_review,
+    resolve_goal, resolve_goal_including_closed, under_only_roots,
 };
 use foreman_contract::planner::GoalOutcome;
-use foreman_contract::snapshot::{BaseComparison, MainCommit, Snapshot};
+use foreman_contract::snapshot::{BaseComparison, Issue, MainCommit, Snapshot};
 use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureReview, goal_closure_review};
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
@@ -75,6 +75,7 @@ impl LoadedRepoState {
         &self,
         repo: &RepoRecord,
         goal: Option<&GoalInput>,
+        exclude_issues: Option<&HashSet<u64>>,
         today: Option<&str>,
     ) -> ForemandResult<ComputedRepoPlan> {
         compute_repo_plan(RepoPlanInput {
@@ -88,6 +89,7 @@ impl LoadedRepoState {
             main_commits: self.main_commits.as_deref(),
             lanes: &self.lanes,
             goal,
+            exclude_issues,
             today_override: today,
             now_utc: self.now_utc,
             relation_completeness: self.relation_completeness,
@@ -99,6 +101,7 @@ impl LoadedRepoState {
         repo: &RepoRecord,
         goal: Option<&GoalInput>,
         scoped_descendants: &BTreeSet<u64>,
+        excluded_issues: HashSet<u64>,
     ) -> ForemandResult<ReconcileRows<'_>> {
         let issues = if let Some(goal) = goal {
             let snapshot = self.build_snapshot(repo);
@@ -121,13 +124,163 @@ impl LoadedRepoState {
         };
         Ok(ReconcileRows {
             issues,
+            excluded: excluded_issues,
             pulls: &self.pulls,
             lanes: &self.lanes,
         })
     }
 }
 
+#[derive(Default)]
+struct GoalOverrides {
+    labels: HashSet<String>,
+    issues: HashSet<u64>,
+}
+
+fn positive_goal_overrides(goal: Option<&GoalInput>) -> GoalOverrides {
+    fn walk(expr: &Expression, negated: bool, out: &mut GoalOverrides) {
+        match expr {
+            Expression::Not(inner) => walk(inner, !negated, out),
+            Expression::All(children) | Expression::Any(children) => {
+                for child in children {
+                    walk(child, negated, out);
+                }
+            }
+            Expression::Label(label) if !negated => {
+                out.labels.insert(label.to_ascii_lowercase());
+            }
+            Expression::Issue(number) if !negated => {
+                out.issues.insert(*number);
+            }
+            _ => {}
+        }
+    }
+    let mut out = GoalOverrides::default();
+    if let Some(goal) = goal {
+        walk(&goal.goal.select, false, &mut out);
+    }
+    out
+}
+
 impl DaemonCore {
+    /// Active `default_exclude_labels` for `repo` after removing labels explicitly selected by `goal`.
+    pub(crate) fn effective_exclude_labels(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+    ) -> Vec<String> {
+        let configured = self.config.default_exclude_labels_for(repo);
+        if configured.is_empty() {
+            return Vec::new();
+        }
+        let overrides = positive_goal_overrides(goal);
+        configured
+            .into_iter()
+            .filter(|label| !overrides.labels.contains(&label.to_ascii_lowercase()))
+            .collect()
+    }
+
+    /// Returns a human-readable refusal reason if `issue` carries an active excluded label not
+    /// explicitly overridden by `--issue <N>` or `--label <L>` in `goal`.
+    pub(crate) fn excluded_issue_reason(
+        &self,
+        repo: &str,
+        issue: u64,
+        labels: &[String],
+        goal: Option<&GoalInput>,
+    ) -> Option<String> {
+        let overrides = positive_goal_overrides(goal);
+        if overrides.issues.contains(&issue) {
+            return None;
+        }
+        let excluded = self.effective_exclude_labels(repo, goal);
+        excluded
+            .into_iter()
+            .find(|target| labels.iter().any(|lbl| lbl.eq_ignore_ascii_case(target)))
+            .map(|label| format!("#{issue} is excluded by default_exclude_labels (`{label}`)"))
+    }
+
+    /// Verifies live GitHub labels for `issues` whenever `default_exclude_labels` is active for
+    /// `repo` (after `goal` overrides). Fails closed when GitHub access is unavailable.
+    pub(crate) async fn check_live_exclude_labels(
+        &self,
+        repo: &str,
+        issues: &[u64],
+        goal: Option<&GoalInput>,
+    ) -> ForemandResult<()> {
+        if self.effective_exclude_labels(repo, goal).is_empty() {
+            return Ok(());
+        }
+        let overrides = positive_goal_overrides(goal);
+        let to_check: Vec<u64> = issues
+            .iter()
+            .copied()
+            .filter(|number| !overrides.issues.contains(number))
+            .collect();
+        if to_check.is_empty() {
+            return Ok(());
+        }
+        let github = GitHubGateway::for_repo(self, repo)?;
+        for number in to_check {
+            let live = github.live_issue(number).await?;
+            if !live.labels_complete {
+                return Err(ForemandError::OutsideGoal(format!(
+                    "#{number} labels are incomplete on GitHub; cannot verify default_exclude_labels"
+                )));
+            }
+            if let Some(reason) = self.excluded_issue_reason(repo, number, &live.labels, goal) {
+                return Err(ForemandError::OutsideGoal(reason));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn excluded_issue_numbers(
+        &self,
+        repo: &str,
+        issues: &[IssueRecord],
+        goal: Option<&GoalInput>,
+    ) -> HashSet<u64> {
+        let excluded = self.effective_exclude_labels(repo, goal);
+        if excluded.is_empty() {
+            return HashSet::new();
+        }
+        let overrides = positive_goal_overrides(goal);
+        issues
+            .iter()
+            .filter(|issue| {
+                !overrides.issues.contains(&issue.number)
+                    && excluded.iter().any(|target| {
+                        issue
+                            .labels
+                            .iter()
+                            .any(|lbl| lbl.eq_ignore_ascii_case(target))
+                    })
+            })
+            .map(|issue| issue.number)
+            .collect()
+    }
+
+    pub(crate) fn excluded_snapshot_issue_numbers(
+        &self,
+        repo: &str,
+        issues: &[Issue],
+        goal: Option<&GoalInput>,
+    ) -> HashSet<u64> {
+        let excluded = self.effective_exclude_labels(repo, goal);
+        if excluded.is_empty() {
+            return HashSet::new();
+        }
+        let overrides = positive_goal_overrides(goal);
+        issues
+            .iter()
+            .filter(|issue| {
+                !overrides.issues.contains(&issue.number)
+                    && excluded.iter().any(|target| issue.has_label(target))
+            })
+            .map(|issue| issue.number)
+            .collect()
+    }
     pub fn relation_completeness(&self, repo: &str) -> RelationCompleteness {
         let key = canonical_repo_key(repo);
         let guard = self
@@ -241,7 +394,10 @@ impl DaemonCore {
         let loaded = self
             .load_repo_state_with_freshness(&repo_rec, true, None)
             .await?;
-        let mut computed = loaded.plan(&repo_rec, goal, today)?;
+        let excluded_labels = self.effective_exclude_labels(name, goal);
+        let exclude_issues = self.excluded_issue_numbers(name, &loaded.issues, goal);
+        let mut computed = loaded.plan(&repo_rec, goal, Some(&exclude_issues), today)?;
+        computed.plan.excluded_labels = excluded_labels;
         self.silence_handed_back(&repo_rec, &loaded.pulls, &mut computed.pr_attention)
             .await?;
         if let Some(goal) = goal {
@@ -313,7 +469,8 @@ impl DaemonCore {
                 ..
             } = self.store.load_repo_snapshot_tx(name, roots).await?;
             let state = self.prepare_repo_state(&repo, plan, pr_timestamps);
-            let rows = state.reconcile_rows(&repo, Some(goal), &scoped_descendants)?;
+            let excluded = self.excluded_issue_numbers(name, &state.issues, Some(goal));
+            let rows = state.reconcile_rows(&repo, Some(goal), &scoped_descendants, excluded)?;
             let tracked = snapshot_tracked().await;
             return Ok(rows.result(name, &open_notices, &tracked));
         }
@@ -323,12 +480,19 @@ impl DaemonCore {
                 key: name.to_owned(),
             });
         }
+        let excluded = if self.effective_exclude_labels(name, None).is_empty() {
+            HashSet::new()
+        } else {
+            let open_issues = self.store.list_issues(name, Some("open")).await?;
+            self.excluded_issue_numbers(name, &open_issues, None)
+        };
         let pulls = self.store.list_pulls(name, None).await?;
         let lanes = self.list_all_lanes_for_repo(name).await?;
         let tracked = snapshot_tracked().await;
         let notices = self.store.list_notices(Some(name), false).await?;
         Ok(ReconcileRows {
             issues: None,
+            excluded,
             pulls: &pulls,
             lanes: &lanes,
         }
@@ -441,6 +605,7 @@ fn unavailable_goal_closure(error: ForemandError) -> GoalClosureReview {
 
 pub(crate) struct ReconcileRows<'a> {
     issues: Option<HashSet<u64>>,
+    excluded: HashSet<u64>,
     pulls: &'a [PullRecord],
     lanes: &'a [LaneRecord],
 }
@@ -470,7 +635,13 @@ impl ReconcileRows<'_> {
         actions.extend(
             notices
                 .iter()
-                .filter(|notice| self.in_scope(notice.issue))
+                .filter(|notice| {
+                    self.in_scope(notice.issue)
+                        && !notice.issue.is_some_and(|n| {
+                            self.excluded.contains(&n)
+                                && !self.lanes.iter().any(|lane| lane.issue == n)
+                        })
+                })
                 .map(|notice| ReconcileAction::ReviewNotice {
                     notice_id: notice.notice_id.clone(),
                     kind: notice.kind,
@@ -501,13 +672,23 @@ impl ReconcileRows<'_> {
             .filter(|lane| is_coding_lane_state(lane.state) && tracked.contains(&lane.attempt_id))
             .map(|lane| lane.issue)
             .collect();
+        let bound_prs: HashSet<_> = self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.pr_number)
+            .collect();
         let mut actions = Vec::new();
         for pr in self.pulls {
             if pr.state.eq_ignore_ascii_case("open") {
-                if self
-                    .issues
-                    .as_ref()
-                    .is_none_or(|scope| pr.closing_issues.iter().any(|issue| scope.contains(issue)))
+                let excluded_unowned = !bound_prs.contains(&pr.number)
+                    && pr
+                        .closing_issues
+                        .iter()
+                        .any(|issue| self.excluded.contains(issue));
+                if !excluded_unowned
+                    && self.issues.as_ref().is_none_or(|scope| {
+                        pr.closing_issues.iter().any(|issue| scope.contains(issue))
+                    })
                     && !pr
                         .closing_issues
                         .iter()

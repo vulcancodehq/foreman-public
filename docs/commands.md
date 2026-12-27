@@ -407,11 +407,11 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 #### Goal selectors
 
 ```text
-[--type <TYPE>...] [--priority <p0..p3>...] [--label <LABEL>...] [--milestone <TITLE>...] [--issue <ISSUE>...] [--under <ISSUE>...]
+[--type <TYPE>...] [--priority <p0..p3>...] [--label <LABEL>...] [--exclude-label <LABEL>...] [--milestone <TITLE>...] [--issue <ISSUE>...] [--under <ISSUE>...]
 [--goal <PATH>]
 ```
 
-`bootstrap`, `plan`, `refine`, `reconcile`, `handover`, `recovery-prompt`, `launch` and `resume` accept the same goal selectors. Each selector flag is repeatable. Different dimensions are ANDed; repeated values within one dimension are ORed. `--type` matches the exact native issue type, `--priority` takes `p0` to `p3`, `--label` is case-insensitive, `--milestone` matches the exact title, and `--issue` and `--under` take positive repository-local issue numbers. `--issue <N>` selects issue N itself; `--under <N>` selects the recursive native sub-issue descendants of N, not N. Omit every selector to use the whole repository.
+`bootstrap`, `plan`, `refine`, `reconcile`, `handover`, `recovery-prompt`, `launch` and `resume` accept the same goal selectors. Each selector flag is repeatable. Different dimensions are ANDed; repeated values within one dimension are ORed. `--type` matches the exact native issue type, `--priority` takes `p0` to `p3`, `--label` and `--exclude-label` are case-insensitive (`--exclude-label` negates each named label), `--milestone` matches the exact title, and `--issue` and `--under` take positive repository-local issue numbers. `--issue <N>` selects issue N itself; `--under <N>` selects the recursive native sub-issue descendants of N, not N. Omit every selector to use the whole repository. Explicit `--issue <N>` or `--label <LABEL>` selectors override matching `default_exclude_labels` configured on `foremand` for that command.
 
 `--goal <path>` reads a version 1 JSON object with `select` (at most 128 KiB) for nested combinations; it cannot be combined with the selector flags. Pass an absolute path in a coordinator session. The expression uses `all`, `any`, `not` and the selectors above, for example:
 
@@ -422,7 +422,7 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 }
 ```
 
-The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), supporting design issues and coordinator hold blockers, and any main-incident recovery members (`scope.targets`, `scope.prerequisites`, `scope.recovery`). An invalid goal, or one that cannot be resolved (an unknown type, label, priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors.
+The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), supporting design issues and coordinator hold blockers, and any main-incident recovery members (`scope.targets`, `scope.prerequisites`, `scope.recovery`). An invalid goal, or one that cannot be resolved (an unknown type, label — including `--exclude-label` — priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors. By contrast, daemon-level `default_exclude_labels` in `foremand.yml` filters matching issues without erroring when a configured label does not exist on the repository.
 
 `launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal, its recovery members, and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
 
@@ -1032,10 +1032,12 @@ Closes a superseded pull request under `--founder` or delegated `--action pr-clo
 #### foreman rearm
 
 ```sh
-foreman rearm <REPO> [--pr <PR>] [--environment-resolved | --performance-measured] [--dry-run] [--json]
+foreman rearm <REPO> [--pr <PR>] [--environment-resolved | --performance-measured] [--confirm-unlinked] [--dry-run] [--json]
 ```
 
-Re-arms GitHub auto-merge on eligible open pull requests (`--environment-resolved` and `--performance-measured` require `--pr <PR>` and are mutually exclusive).
+Re-arms GitHub auto-merge on eligible open pull requests (`--environment-resolved`, `--performance-measured` and `--confirm-unlinked` require `--pr <PR>`, and `--environment-resolved` and `--performance-measured` are mutually exclusive).
+
+Automatic PR binding, post-approval arming, and `foreman rearm` require positive local lane ownership: either the lane is already bound to that pull request, or local `foreman-reviewerd` has a capability-authenticated review job for `(repo, pr, head_sha)` whose `origin_attempt_id` matches the local lane attempt. Founder correlation hints do not count as ownership. Pass `--pr <PR> --confirm-unlinked` only when explicitly confirming an unlinked pull request.
 
 The manual sweep shares repository arming gates with post-approval arming and serializes changes to each PR with that path. If GitHub reports that the PR is already `CLEAN` when enabling auto-merge, Foreman tries to merge the evaluated head using the repository's configured merge method. GitHub rejects the merge if the head has changed. A successful direct merge returns `armed` with the reason `merged already-clean PR`. The merge webhook or catch-up sync records the merged state.
 

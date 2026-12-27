@@ -108,7 +108,13 @@ impl RpcHandler for FounderRpcHandler {
                     }
                     respond(
                         req.id,
-                        dispatch_unary(&self.core, self.lifecycle.as_ref(), op, params).await,
+                        Box::pin(dispatch_unary(
+                            &self.core,
+                            self.lifecycle.as_ref(),
+                            op,
+                            params,
+                        ))
+                        .await,
                     )
                 }
             }
@@ -475,15 +481,20 @@ async fn handle_launch_queue(
 
 async fn handle_plan(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult<Value> {
     let goal = parse_goal_param(p.goal.as_ref())?;
+    let excluded_labels = core.effective_exclude_labels(&p.repo, goal.as_ref());
     let c = core
         .plan_repo(&p.repo, goal.as_ref(), p.today.as_deref())
         .await?;
-    Ok(json!({
+    let mut response = json!({
         "repo": c.plan.repo,
         "plan": c.plan,
         "has_invalid": c.has_invalid,
         "pr_attention": c.pr_attention,
-    }))
+    });
+    if !excluded_labels.is_empty() {
+        response["excluded_labels"] = json!(excluded_labels);
+    }
+    Ok(response)
 }
 
 async fn handle_reconcile(
@@ -576,6 +587,7 @@ struct BootstrapData {
     repo: RepoRecord,
     state: LoadedRepoState,
     goal: Option<GoalInput>,
+    excluded_labels: Vec<String>,
     computed: ComputedRepoPlan,
     notices: Vec<NoticeRecord>,
     rate_limits: Vec<RateLimitRecord>,
@@ -615,13 +627,22 @@ async fn load_bootstrap(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult
         )
         .await?;
     let state = core.prepare_repo_state(&repo_rec, plan, pr_timestamps);
-    let mut computed = state.plan(&repo_rec, goal.as_ref(), p.today.as_deref())?;
+    let excluded_labels = core.effective_exclude_labels(&repo_rec.repo, goal.as_ref());
+    let exclude_issues = core.excluded_issue_numbers(&repo_rec.repo, &state.issues, goal.as_ref());
+    let mut computed = state.plan(
+        &repo_rec,
+        goal.as_ref(),
+        Some(&exclude_issues),
+        p.today.as_deref(),
+    )?;
+    computed.plan.excluded_labels = excluded_labels.clone();
     core.silence_handed_back(&repo_rec, &state.pulls, &mut computed.pr_attention)
         .await?;
     Ok(BootstrapData {
         repo: repo_rec,
         state,
         goal,
+        excluded_labels,
         computed,
         notices,
         rate_limits,
@@ -675,6 +696,9 @@ impl BootstrapData {
             "event_cursor": self.event_cursor,
             "scoped_descendants": self.scoped_descendants,
         });
+        if !self.excluded_labels.is_empty() {
+            payload["excluded_labels"] = json!(self.excluded_labels);
+        }
         if startup {
             sidecars.retain(|probe| probe.state != SidecarHealthState::Reachable);
             for section in ["scope", "goal"] {
@@ -738,9 +762,16 @@ async fn handle_bootstrap_startup(
     )
     .await
     .map_err(|error| startup_error("authority.readiness", map_err(error)))?;
+    let excluded =
+        core.excluded_issue_numbers(&data.repo.repo, &data.state.issues, data.goal.as_ref());
     let rows = data
         .state
-        .reconcile_rows(&data.repo, data.goal.as_ref(), &data.scoped_descendants)
+        .reconcile_rows(
+            &data.repo,
+            data.goal.as_ref(),
+            &data.scoped_descendants,
+            excluded,
+        )
         .map_err(|error| startup_error("reconcile", map_err(error)))?;
     let tracked = if let Some(lifecycle) = lifecycle {
         lifecycle.tracked_attempt_ids().await

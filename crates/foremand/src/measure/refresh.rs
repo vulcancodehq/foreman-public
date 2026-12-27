@@ -45,7 +45,7 @@ pub async fn handle_measure_refresh(
         if !pr_target_matches(live, &repo, &repo_rec.default_branch) {
             return Ok(refuse("pr-target-mismatch"));
         }
-        if live.closing_issues_truncated {
+        if !live.closing_issues_complete {
             return Ok(refuse("closing-issues-truncated"));
         }
     }

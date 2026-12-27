@@ -17,7 +17,7 @@ use foreman_github::GitHubError;
 use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{IpcError, UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::{
-    MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
+    LaneState, MAX_ARTIFACT_FRAME_BYTES, SocketEndpoint, is_zero_sha, validate_commit_sha,
 };
 use foreman_runtime::BoxFuture;
 use foreman_store::{PullRecord, RepoRecord, u64_to_sql};
@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::config::VisualQaScope;
 use crate::core::DaemonCore;
 use crate::core::wakes::{Wake, WakeCause, WakeKey, WakeRun};
 use crate::error::{ForemandError, ForemandResult};
@@ -247,6 +248,41 @@ pub(super) async fn open_pull(
     }))
 }
 
+async fn pull_is_locally_owned(
+    ctx: &SyncContext,
+    repo: &str,
+    pull: &PullRecord,
+) -> ForemandResult<bool> {
+    let lanes = ctx.core.store.list_lanes_for_repo(repo).await?;
+    if lanes
+        .iter()
+        .any(|lane| !lane.retired_without_process() && lane.pr_number == Some(pull.number))
+    {
+        return Ok(true);
+    }
+    let unbound_candidates: Vec<&str> = lanes
+        .iter()
+        .filter(|lane| {
+            !lane.retired_without_process()
+                && lane.pr_number.is_none()
+                && (lane.state.is_live() || lane.state == LaneState::Exited)
+                && crate::lifecycle::linked_pull(pull, lane.issue, None)
+        })
+        .map(|lane| lane.attempt_id.as_str())
+        .collect();
+    if unbound_candidates.is_empty() {
+        return Ok(false);
+    }
+    let corroborated = ctx
+        .core
+        .reviewer_provenance()
+        .origin_attempt_ids(repo, pull.number, &pull.head_sha)
+        .await?;
+    Ok(unbound_candidates
+        .into_iter()
+        .any(|attempt_id| corroborated.contains(attempt_id)))
+}
+
 async fn reconcile(
     ctx: &SyncContext,
     repo: &str,
@@ -274,6 +310,11 @@ async fn reconcile(
     let Some(pull) = open_pull(ctx, repo, pr, &head).await? else {
         return Ok(Pass::Settled);
     };
+    if ctx.core.config.visual_qa_scope == VisualQaScope::OwnedLanes
+        && !pull_is_locally_owned(ctx, repo, &pull).await?
+    {
+        return Ok(Pass::Settled);
+    }
     let github = GitHubGateway::for_repo(&ctx.core, repo)?;
     let Some(live) = github.pull_revision_at_head(pr, &head).await? else {
         return Ok(Pass::Settled);

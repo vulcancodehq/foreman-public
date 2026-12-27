@@ -876,29 +876,43 @@ pub(crate) fn run_pr_ready(rpc: RpcOptions<'_>, args: PrReadyArgs) -> Result<i32
 }
 
 #[derive(Debug, Args)]
+struct RearmOverrideArgs {
+    #[arg(long)]
+    environment_resolved: bool,
+    #[arg(long)]
+    performance_measured: bool,
+    /// Allow re-arming a named PR that is not positively linked to a local lane.
+    #[arg(long)]
+    confirm_unlinked: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct RearmArgs {
     #[arg(value_name = "REPO")]
     repo: String,
     #[arg(long, value_name = "PR")]
     pr: Option<u64>,
-    #[arg(long)]
-    environment_resolved: bool,
-    #[arg(long)]
-    performance_measured: bool,
+    #[command(flatten)]
+    overrides: RearmOverrideArgs,
     #[arg(long)]
     dry_run: bool,
 }
 
 pub(crate) fn run_rearm(rpc: RpcOptions<'_>, args: RearmArgs) -> Result<i32, CliError> {
-    if args.environment_resolved && args.performance_measured {
+    if args.overrides.environment_resolved && args.overrides.performance_measured {
         return Err(CliError::usage(
             "--performance-measured cannot be combined with --environment-resolved",
         ));
     }
-    if (args.environment_resolved || args.performance_measured) && args.pr.is_none() {
+    if (args.overrides.environment_resolved || args.overrides.performance_measured)
+        && args.pr.is_none()
+    {
         return Err(CliError::usage(
             "--environment-resolved and --performance-measured require --pr",
         ));
+    }
+    if args.overrides.confirm_unlinked && args.pr.is_none() {
+        return Err(CliError::usage("--confirm-unlinked requires --pr"));
     }
     let res: RearmResult = call_tracker(
         rpc,
@@ -906,8 +920,9 @@ pub(crate) fn run_rearm(rpc: RpcOptions<'_>, args: RearmArgs) -> Result<i32, Cli
         &RearmParams {
             repo: args.repo,
             pr: args.pr,
-            environment_resolved: args.environment_resolved,
-            performance_measured: args.performance_measured,
+            environment_resolved: args.overrides.environment_resolved,
+            performance_measured: args.overrides.performance_measured,
+            confirm_unlinked: args.overrides.confirm_unlinked.into(),
             dry_run: args.dry_run,
         },
     )?;

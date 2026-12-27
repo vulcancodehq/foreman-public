@@ -1,7 +1,10 @@
+use std::collections::BTreeSet;
+
 use foreman_contract::body::section;
 use foreman_contract::evidence::{EvidenceRepeat, failure_reasons};
 use foreman_contract::health::VISUAL_QA_CONTEXTS;
-use foreman_protocol::RepoLaneRow;
+use foreman_contract::pr_attention::branch_issue;
+use foreman_protocol::{LaneState, RepoLaneRow};
 
 use super::lanes::{gate_status, occupies_slot};
 use super::{Admitted, Engine, Pass};
@@ -42,7 +45,13 @@ fn resting_lane(lanes: &[RepoLaneRow], pr: u64) -> Option<&RepoLaneRow> {
 impl Engine {
     pub(super) async fn review_pulls(&self, pass: &Pass) -> CoordResult<bool> {
         let open = self.github.open_pulls().await?;
-        let (armed, unarmed): (Vec<_>, Vec<_>) = open.iter().partition(|pull| pull.is_armed());
+        let (all_armed, unarmed): (Vec<_>, Vec<_>) = open.iter().partition(|pull| pull.is_armed());
+        let mut armed = Vec::new();
+        for pull in all_armed {
+            if self.should_protect_armed_pull(pass, pull).await {
+                armed.push(pull);
+            }
+        }
         let resting: Vec<_> = unarmed
             .into_iter()
             .filter_map(|pull| Some((pull, resting_lane(&pass.lanes, pull.number)?)))
@@ -72,6 +81,61 @@ impl Engine {
             }
         }
         Ok(halted)
+    }
+
+    /// Fail-closed protective scope check for an open armed PR. When `pr_only_protect_labels` is
+    /// empty (default), every armed PR in the repository is protected.
+    async fn should_protect_armed_pull(&self, pass: &Pass, pull: &Pull) -> bool {
+        let protect_labels = &self.config.pr_only_protect_labels;
+        if protect_labels.is_empty() {
+            return true;
+        }
+        if pass
+            .lanes
+            .iter()
+            .any(|lane| lane.pr_number == Some(pull.number))
+        {
+            return true;
+        }
+        let Ok(links) = self.github.closing_issues(pull.number).await else {
+            return true;
+        };
+        if !links.open
+            || !links.complete
+            || !links.head_sha.eq_ignore_ascii_case(&pull.head.sha)
+            || is_stale_pull_links(pull.updated_at.as_deref(), links.updated_at.as_deref())
+            || links.head_ref.is_empty()
+            || pull.head.name.is_empty()
+            || links.head_ref != pull.head.name
+            || links.issues.is_empty()
+        {
+            return true;
+        }
+        let mut linked: BTreeSet<u64> = links.issues.into_iter().collect();
+        if let Some(num) = branch_issue(&links.head_ref) {
+            linked.insert(num);
+        }
+        if let Some(num) = branch_issue(&pull.head.name) {
+            linked.insert(num);
+        }
+        if pass.lanes.iter().any(|lane| {
+            lane.pr_number.is_none()
+                && !matches!(lane.state, LaneState::Retired | LaneState::Merged)
+                && linked.contains(&lane.issue)
+        }) {
+            return true;
+        }
+        for number in linked {
+            let Ok(live) = self.github.issue(number).await else {
+                return true;
+            };
+            if protect_labels.iter().any(|lbl| live.issue.has_label(lbl))
+                || self.goal.admit(&live.issue).is_ok()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     async fn report_armed(&self, pass: &Pass, pull: &Pull) -> CoordResult<()> {
@@ -245,6 +309,16 @@ fn has_receipts(pass: &Pass, pull: &Pull) -> bool {
         && !is_clear(&as_failures, EvidenceRepeat::EveryHead)
         && is_clear(body, EvidenceRepeat::EveryHead)
         && is_clear(body, EvidenceRepeat::from_config(&pass.repo_config))
+}
+
+fn is_stale_pull_links(observed_at: Option<&str>, live_at: Option<&str>) -> bool {
+    let Some(observed_unix) = observed_at.and_then(foreman_store::parse_rfc3339_to_unix) else {
+        return true;
+    };
+    let Some(live_unix) = live_at.and_then(foreman_store::parse_rfc3339_to_unix) else {
+        return true;
+    };
+    live_unix < observed_unix
 }
 
 fn diff_status(pass: &Pass, files: &[PullFile]) -> Option<AlertStatus> {

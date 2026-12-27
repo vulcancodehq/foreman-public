@@ -3,11 +3,12 @@
 
 mod mock_tracker;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foreman_git::RepoSlug;
@@ -29,8 +30,54 @@ pub use mock_tracker::{
 use crate::{
     DaemonConfig, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon,
     ForemandResult, HydratedRelations, InMemoryBrokerClient, LaneIdentityPolicy,
-    TrackerDeltaClient, TrackerWriteClient, WorkspaceProvisioningMode, compute_github_signature,
+    ReviewerProvenance, TrackerDeltaClient, TrackerWriteClient, WorkspaceProvisioningMode,
+    compute_github_signature,
 };
+
+/// In-memory fake for [`ReviewerProvenance`] mapping `(repo, pr, head_sha)` to authenticated
+/// `origin_attempt_id`s.
+#[derive(Default)]
+pub struct InMemoryReviewerProvenance {
+    records: Mutex<BTreeMap<(String, u64, String), BTreeSet<String>>>,
+}
+
+impl InMemoryReviewerProvenance {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, repo: &str, pr: u64, head_sha: &str, origin_attempt_id: &str) {
+        self.records
+            .lock()
+            .unwrap()
+            .entry((repo.to_ascii_lowercase(), pr, head_sha.to_ascii_lowercase()))
+            .or_default()
+            .insert(origin_attempt_id.to_owned());
+    }
+
+    pub fn clear(&self) {
+        self.records.lock().unwrap().clear();
+    }
+}
+
+impl ReviewerProvenance for InMemoryReviewerProvenance {
+    fn origin_attempt_ids<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+        head_sha: &'a str,
+    ) -> BoxFuture<'a, ForemandResult<BTreeSet<String>>> {
+        let key = (repo.to_ascii_lowercase(), pr, head_sha.to_ascii_lowercase());
+        let ids = self
+            .records
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(ids) })
+    }
+}
 
 /// Builds a self-contained test [`DaemonConfig`] rooted in `root` with `127.0.0.1:0` webhook
 /// binding, `unsafe_current_user_for_tests`, `empty_dir_for_tests`, and `/bin/sh -c "exec sleep 60"`.

@@ -48,7 +48,7 @@ pub use rearm_disarm::{handle_disarm, handle_rearm};
 pub use retire::handle_retire;
 pub(crate) use write_tx::{
     LabelWrite, apply_live_pull, foreman_block_json_for, load_issue_for_write, load_pull_for_write,
-    load_pull_for_write_detailed, verify_live_body, write_label,
+    load_pull_for_write_detailed, verify_live_body, verify_live_body_checked, write_label_checked,
 };
 
 const EDIT_GATES: [&str; 2] = ["needs: decision", "needs: human"];

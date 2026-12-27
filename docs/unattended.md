@@ -41,7 +41,7 @@ telegram:
   chat_id: 1000
 ```
 
-Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `heartbeat_secs` (`60`), `judge.command` and `telegram.api_url`. The token file needs mode `0600`.
+Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command` and `telegram.api_url`. The token file needs mode `0600`.
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
 
@@ -86,7 +86,7 @@ The daemon follows the events of `foremand` and derives the due work again after
 - **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
 - **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
 - **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.
-- **Armed pull request.** Any open pull request of the repository with auto-merge armed raises an alert and stops new work, and its lane is stopped.
+- **Armed pull request.** By default, any open pull request of the repository with auto-merge armed raises an alert and stops new work, and its lane is stopped. When `pr_only_protect_labels` is set, the daemon fails closed and protects every armed pull request matching a local or plausibly unbound lane, any same-repo linked issue carrying a protected label or admitted by the goal, and any armed pull request whose live closing-issue links are missing, stale, truncated or unreadable; unrelated armed pull requests with complete non-goal links are ignored. `emergency-stop` continues to inventory all armed open pull requests in the repository.
 
 Planned files and the whole diff are compared with the `visual_qa` policy, `migration_paths` and added schema statements. A match, or a diff that cannot be read in full, goes to the founder. A patch with fewer lines than its file changed counts as not read in full.
 

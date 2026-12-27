@@ -1,6 +1,7 @@
 use super::choices::is_decision_heading;
 use super::edit::{
-    check_live_revision, empty_refine_result, has_spec_label, no_config, publish_body,
+    check_live_record_exclusion, check_live_revision, empty_refine_result, has_spec_label,
+    no_config, publish_body,
 };
 use super::lane::{is_lane_base, refreshed_foreman_section, update_current_spec_hash};
 use super::section_bytes;
@@ -12,7 +13,7 @@ use super::visual::declared_scenarios;
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
-use crate::snapshot_builder::base_names_commit;
+use crate::snapshot_builder::{base_names_commit, parse_goal_param};
 use crate::tracker_body::{body_revision, line_starts, newline_of, splice};
 use crate::tracker_ops::{check_rev_format, load_issue_for_write, norm_repo, require_pos};
 use foreman_contract::body::{heading_matches, headings, section, valid_foreman_block};
@@ -40,9 +41,18 @@ pub async fn handle_refine_refresh(
         result.reasons.push(outside);
         return Ok(result);
     }
+    let goal = parse_goal_param(p.goal.as_ref())?;
+    if let Some(prior) = snapshot.issues.iter().find(|i| i.number == p.issue)
+        && let Some(excluded) =
+            core.excluded_issue_reason(&repo, prior.number, &prior.labels, goal.as_ref())
+    {
+        result.reasons.push(excluded);
+        return Ok(result);
+    }
 
-    let mut record = match load_issue_for_write(core, &repo, p.issue, p.dry_run).await {
-        Ok((record, _)) => record,
+    let (mut record, live_meta) = match load_issue_for_write(core, &repo, p.issue, p.dry_run).await
+    {
+        Ok(loaded) => loaded,
         Err(ForemandError::NotFound {
             entity: "issue", ..
         }) => {
@@ -51,6 +61,12 @@ pub async fn handle_refine_refresh(
         }
         Err(err) => return Err(err),
     };
+    if let Some(excluded) =
+        check_live_record_exclusion(core, &record, live_meta.as_ref(), goal.as_ref())
+    {
+        result.reasons.push(excluded);
+        return Ok(result);
+    }
     if let Some(reason) = check_live_revision(&record.body, expected, &mut result) {
         result.reasons.push(reason);
         return Ok(result);
@@ -73,8 +89,11 @@ pub async fn handle_refine_refresh(
         {
             declare_scenarios(
                 core,
-                &snapshot,
-                &visual.scenario_dir,
+                ScenarioRefresh {
+                    snapshot: &snapshot,
+                    scenario_dir: &visual.scenario_dir,
+                    goal: goal.as_ref(),
+                },
                 &mut record,
                 &mut result,
             )
@@ -129,17 +148,22 @@ async fn refresh_base(
     Ok(())
 }
 
+struct ScenarioRefresh<'a> {
+    snapshot: &'a Snapshot,
+    scenario_dir: &'a str,
+    goal: Option<&'a foreman_contract::goal::GoalInput>,
+}
+
 async fn declare_scenarios(
     core: &DaemonCore,
-    snapshot: &Snapshot,
-    scenario_dir: &str,
+    target: ScenarioRefresh<'_>,
     record: &mut IssueRecord,
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
     let missing = missing_design_scenarios(
         core,
-        snapshot,
-        scenario_dir,
+        target.snapshot,
+        target.scenario_dir,
         record.number,
         &declared_scenarios(&record.body),
     )
@@ -153,20 +177,13 @@ async fn declare_scenarios(
     };
     let body = update_current_spec_hash(&record.body, body)?;
     let github = (!result.dry_run)
-        .then(|| GitHubGateway::for_repo(core, &snapshot.repo))
+        .then(|| GitHubGateway::for_repo(core, &target.snapshot.repo))
         .transpose()?;
-    if let Some(github) = &github {
-        let unchanged = match github.live_issue(record.number).await {
-            Ok(live) => live.state.eq_ignore_ascii_case("open") && live.body == record.body,
-            Err(ForemandError::NotFound {
-                entity: "issue", ..
-            }) => false,
-            Err(error) => return Err(error),
-        };
-        if !unchanged {
-            result.reasons = vec!["stale issue body; retry with fresh evidence".to_owned()];
-            return Ok(());
-        }
+    if let Some(github) = &github
+        && let Some(reason) = verify_scenario_refresh_live(core, github, &target, record).await?
+    {
+        result.reasons = vec![reason];
+        return Ok(());
     }
 
     result.reasons.clear();
@@ -183,6 +200,46 @@ async fn declare_scenarios(
         publish_body(core, &github, record, body, result).await?;
     }
     Ok(())
+}
+
+async fn verify_scenario_refresh_live(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    target: &ScenarioRefresh<'_>,
+    record: &IssueRecord,
+) -> ForemandResult<Option<String>> {
+    let live = match github.live_issue(record.number).await {
+        Ok(live) => live,
+        Err(ForemandError::NotFound {
+            entity: "issue", ..
+        }) => {
+            return Ok(Some(
+                "stale issue body; retry with fresh evidence".to_owned(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if !live.state.eq_ignore_ascii_case("open") || live.body != record.body {
+        return Ok(Some(
+            "stale issue body; retry with fresh evidence".to_owned(),
+        ));
+    }
+    if !core
+        .effective_exclude_labels(&target.snapshot.repo, target.goal)
+        .is_empty()
+        && !live.labels_complete
+    {
+        return Ok(Some(format!(
+            "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
+            record.number
+        )));
+    }
+    Ok(core.excluded_issue_reason(
+        &target.snapshot.repo,
+        record.number,
+        &live.labels,
+        target.goal,
+    ))
 }
 
 fn insert_scenarios(body: &str, paths: &[String]) -> Option<(String, RefineSectionChange)> {

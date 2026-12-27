@@ -1168,6 +1168,33 @@ fn goal_selectors_or_within_a_dimension_and_and_across_dimensions() {
     .unwrap();
     assert_eq!(resolve_goal(&snap, &ui).unwrap().targets, vec![11, 13]);
     assert_eq!(closed_goal_matches(&snap, &ui), Ok(vec![14]));
+
+    let combined = goal_from_selectors(&GoalSelectors {
+        labels: s(&["ui"]),
+        exclude_labels: s(&["priority: p1"]),
+        ..Default::default()
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(resolve_goal(&snap, &combined).unwrap().targets, vec![13]);
+
+    let exclude_only = goal_from_selectors(&GoalSelectors {
+        exclude_labels: s(&["ui", "UI"]),
+        ..Default::default()
+    })
+    .unwrap()
+    .unwrap();
+    assert!(
+        !GoalSelectors {
+            exclude_labels: s(&["ui"]),
+            ..Default::default()
+        }
+        .is_empty()
+    );
+    assert_eq!(
+        resolve_goal(&snap, &exclude_only).unwrap().targets,
+        vec![12]
+    );
 }
 
 #[test]

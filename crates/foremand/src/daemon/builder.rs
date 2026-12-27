@@ -14,7 +14,7 @@ use super::runtime::{spawn_maintenance_loop, spawn_pressure_poll_loop};
 use super::{CatchupCoordinator, ForemandDaemon};
 use crate::broker::{BrokerClient, UnixBrokerClient};
 use crate::config::DaemonConfig;
-use crate::core::{CoreServices, DaemonCore, spawn_revocation_retry_loop};
+use crate::core::{CoreServices, DaemonCore, ReviewerProvenance, spawn_revocation_retry_loop};
 use crate::error::ForemandResult;
 use crate::lifecycle::{LaneLifecycle, LaneLogFiles, MirrorAuthProvider};
 use crate::peer::{
@@ -46,6 +46,7 @@ pub struct ForemandBuilder {
     mirror_auth: Option<Arc<dyn MirrorAuthProvider>>,
     delta_client: Option<Arc<dyn TrackerDeltaClient>>,
     tracker_write: Option<Arc<dyn TrackerWriteClient>>,
+    reviewer_provenance: Option<Arc<dyn ReviewerProvenance>>,
     time_source: Option<Arc<dyn TimeSource>>,
     oracle: Option<Arc<ConflictOracle>>,
     conflict_canceller: Option<Arc<dyn ConflictCanceller>>,
@@ -73,6 +74,7 @@ impl ForemandBuilder {
             mirror_auth: None,
             delta_client: None,
             tracker_write: None,
+            reviewer_provenance: None,
             time_source: None,
             oracle: None,
             conflict_canceller: None,
@@ -154,6 +156,11 @@ impl ForemandBuilder {
 
     pub fn with_tracker_write(mut self, client: Arc<dyn TrackerWriteClient>) -> Self {
         self.tracker_write = Some(client);
+        self
+    }
+
+    pub fn with_reviewer_provenance(mut self, provenance: Arc<dyn ReviewerProvenance>) -> Self {
+        self.reviewer_provenance = Some(provenance);
         self
     }
 
@@ -319,6 +326,9 @@ impl ForemandBuilder {
         if let Some(writer) = self.tracker_write.take() {
             core = core.with_tracker_write(writer);
         }
+        if let Some(provenance) = self.reviewer_provenance.take() {
+            core = core.with_reviewer_provenance(provenance);
+        }
         Ok(Arc::new(core))
     }
 
@@ -403,8 +413,8 @@ impl ForemandBuilder {
                 _ => None,
             };
             if let Some(lifecycle) = lifecycle {
-                lifecycle.recover_persisted_lanes().await?;
-                lifecycle.halt_armed_lanes(None).await?;
+                Box::pin(lifecycle.recover_persisted_lanes()).await?;
+                Box::pin(lifecycle.halt_armed_lanes(None)).await?;
             }
             Ok(webhook)
         }

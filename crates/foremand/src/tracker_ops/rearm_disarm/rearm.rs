@@ -91,6 +91,9 @@ fn validate_request(params: &RearmParams) -> ForemandResult<()> {
             "--environment-resolved and --performance-measured require --pr",
         ));
     }
+    if params.confirm_unlinked.is_confirmed() && params.pr.is_none() {
+        return Err(invalid("--confirm-unlinked requires --pr"));
+    }
     Ok(())
 }
 
@@ -129,6 +132,40 @@ impl RearmSweep<'_> {
         Ok((live, Some(disarm)))
     }
 
+    async fn load_live_rearm(
+        &self,
+        core: &DaemonCore,
+        pull: &mut PullRecord,
+    ) -> ForemandResult<Result<(Option<String>, i64, Option<DisarmState>), (RearmEntry, bool)>>
+    {
+        if self.params.dry_run && core.tracker_write().is_none() {
+            let unchecked = self.params.pr.is_none().then_some(DisarmState::Unknown);
+            return Ok(Ok((None, 0, unchecked)));
+        }
+        let number = pull.number;
+        let github = GitHubGateway::for_repo(core, &pull.repo)?;
+        match self.read_pull(&github, number).await {
+            Ok((live, disarm)) => {
+                if !live.closing_issues_complete {
+                    let reason = format!(
+                        "PR #{number} closing issue references are incomplete or truncated on GitHub"
+                    );
+                    return Ok(Err((
+                        self.entry(number, None, RearmAction::Refused, reason),
+                        false,
+                    )));
+                }
+                core.confirm_head(pull, &live.head_sha, live.updated_at);
+                apply_live_pull(pull, &live);
+                Ok(Ok((live.body, live.updated_at, disarm)))
+            }
+            Err(err) => Ok(Err((
+                self.entry(number, None, RearmAction::Refused, err.to_string()),
+                true,
+            ))),
+        }
+    }
+
     async fn rearm(
         &self,
         core: &DaemonCore,
@@ -148,24 +185,9 @@ impl RearmSweep<'_> {
                 false,
             ));
         };
-        let (body, read_at, disarm) = if self.params.dry_run && core.tracker_write().is_none() {
-            let unchecked = self.params.pr.is_none().then_some(DisarmState::Unknown);
-            (None, 0, unchecked)
-        } else {
-            let github = GitHubGateway::for_repo(core, &pull.repo)?;
-            match self.read_pull(&github, number).await {
-                Ok((live, disarm)) => {
-                    core.confirm_head(&pull, &live.head_sha, live.updated_at);
-                    apply_live_pull(&mut pull, &live);
-                    (live.body, live.updated_at, disarm)
-                }
-                Err(err) => {
-                    return Ok((
-                        self.entry(number, None, RearmAction::Refused, err.to_string()),
-                        true,
-                    ));
-                }
-            }
+        let (body, read_at, disarm) = match self.load_live_rearm(core, &mut pull).await? {
+            Ok(loaded) => loaded,
+            Err(early) => return Ok(early),
         };
         if !is_open(&pull.state) {
             let reason = format!("PR #{number} is {}", pull.state);
@@ -239,9 +261,10 @@ pub(crate) struct ArmingPlan<'a> {
 }
 
 pub(crate) struct ArmingRefusal {
-    issue: Option<u64>,
+    pub(crate) issue: Option<u64>,
     action: RearmAction,
     pub reason: String,
+    pub(crate) uncorroborated: bool,
 }
 
 pub(crate) struct ArmingGates<'a> {
@@ -310,11 +333,17 @@ impl<'a> ArmingGates<'a> {
                 issue: None,
                 action: RearmAction::Refused,
                 reason: refusal.to_string(),
+                uncorroborated: false,
             }));
         }
-        let plan = self.plan(pull, body, mode);
-        if let Ok(plan) = &plan
-            && let Some(issue) = self.issue(plan.lane.issue)
+        let plan = match self.plan(pull, body, mode) {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some(refusal) = check_pull_provenance(core, pull, plan.lane, mode).await? {
+            return Ok(Err(refusal));
+        }
+        if let Some(issue) = self.issue(plan.lane.issue)
             && let Some(product) = design_for(&issue.body)
             && (trusted_design_block(&issue.body, issue.issue_type.as_deref(), &issue.labels)
                 .is_none()
@@ -334,19 +363,20 @@ impl<'a> ArmingGates<'a> {
                 issue: Some(issue),
                 action: RearmAction::Skipped,
                 reason: format!("Design issue #{issue} requires the founder's approval"),
+                uncorroborated: false,
             }));
         }
-        if let Ok(plan) = &plan
-            && let ArmingMode::AfterReview(disarm) | ArmingMode::Rearm(_, Some(disarm)) = mode
+        if let ArmingMode::AfterReview(disarm) | ArmingMode::Rearm(_, Some(disarm)) = mode
             && let Some(reason) = automatic_arming_refusal(core, pull, disarm).await?
         {
             return Ok(Err(ArmingRefusal {
                 issue: Some(plan.lane.issue),
                 action: RearmAction::Skipped,
                 reason,
+                uncorroborated: false,
             }));
         }
-        Ok(plan)
+        Ok(Ok(plan))
     }
 
     fn plan(
@@ -365,11 +395,13 @@ impl<'a> ArmingGates<'a> {
             issue: primary,
             action: RearmAction::Refused,
             reason,
+            uncorroborated: false,
         };
         let skipped = |reason| ArmingRefusal {
             issue: primary,
             action: RearmAction::Skipped,
             reason,
+            uncorroborated: false,
         };
 
         let cfg = self
@@ -390,6 +422,7 @@ impl<'a> ArmingGates<'a> {
                     issue: None,
                     action: RearmAction::Refused,
                     reason: "PR closes multiple issues with lanes".into(),
+                    uncorroborated: false,
                 });
             }
         };
@@ -498,14 +531,24 @@ impl ArmingMode<'_> {
                 "lane is not a missing-environment hand-back",
             ),
             _ => {
+                let confirmed = matches!(
+                    self,
+                    Self::Rearm(params, _) if params.pr.is_some() && params.confirm_unlinked.is_confirmed()
+                );
                 return match lane.state {
                     LaneState::Running | LaneState::Resuming
-                        if matches!(self, Self::AfterReview(_))
-                            && lane.pr_number.is_some_and(|pr| pr != pr_number) =>
+                        if !confirmed && lane.pr_number.is_some_and(|pr| pr != pr_number) =>
                     {
                         Some("lane is attached to another PR".into())
                     }
                     LaneState::Running | LaneState::Resuming => None,
+                    LaneState::ParkedArmed
+                        if matches!(self, Self::Rearm(..))
+                            && !confirmed
+                            && lane.pr_number.is_some_and(|pr| pr != pr_number) =>
+                    {
+                        Some("lane is attached to another PR".into())
+                    }
                     LaneState::ParkedArmed if matches!(self, Self::Rearm(..)) => None,
                     state => Some(format!("lane state is {state}")),
                 };
@@ -518,4 +561,64 @@ impl ArmingMode<'_> {
                 .is_some_and(|s| s.contains(cause)))
         .then(|| reason.to_owned())
     }
+}
+
+fn provenance_refusal_action(mode: ArmingMode<'_>) -> RearmAction {
+    match mode {
+        ArmingMode::Rearm(params, _) if params.pr.is_some() => RearmAction::Refused,
+        _ => RearmAction::Skipped,
+    }
+}
+
+async fn check_pull_provenance(
+    core: &DaemonCore,
+    pull: &PullRecord,
+    lane: &LaneRecord,
+    mode: ArmingMode<'_>,
+) -> ForemandResult<Option<ArmingRefusal>> {
+    if lane.pr_number == Some(pull.number)
+        || matches!(
+            mode,
+            ArmingMode::Rearm(params, _) if params.pr.is_some() && params.confirm_unlinked.is_confirmed()
+        )
+    {
+        return Ok(None);
+    }
+    let corroborated = match core
+        .review_corroborates_attempt(&pull.repo, pull.number, &pull.head_sha, &lane.attempt_id)
+        .await
+    {
+        Ok(yes) => yes,
+        Err(error) if matches!(mode, ArmingMode::AfterReview(_)) => return Err(error),
+        Err(error) => {
+            warn!(
+                repo = %pull.repo,
+                pr = pull.number,
+                attempt_id = %lane.attempt_id,
+                %error,
+                "could not verify local reviewer provenance for unbound PR"
+            );
+            return Ok(Some(ArmingRefusal {
+                issue: Some(lane.issue),
+                action: provenance_refusal_action(mode),
+                reason: format!(
+                    "could not verify local reviewer provenance for PR #{}: {error}",
+                    pull.number
+                ),
+                uncorroborated: false,
+            }));
+        }
+    };
+    if corroborated {
+        return Ok(None);
+    }
+    Ok(Some(ArmingRefusal {
+        issue: Some(lane.issue),
+        action: provenance_refusal_action(mode),
+        reason: format!(
+            "PR #{} is not positively linked to local lane {} for issue #{}; pass --pr {} --confirm-unlinked to override",
+            pull.number, lane.attempt_id, lane.issue, pull.number
+        ),
+        uncorroborated: true,
+    }))
 }

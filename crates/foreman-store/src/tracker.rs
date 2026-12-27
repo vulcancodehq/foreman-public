@@ -688,16 +688,22 @@ impl Store {
     /// Fetches a pull request row by `(repo, number)`.
     pub async fn get_pull(&self, repo: &str, number: u64) -> StoreResult<Option<PullRecord>> {
         let repo = repo.to_owned();
+        self.read(move |conn| Self::get_pull_on(conn, &repo, number))
+            .await
+    }
+
+    pub(crate) fn get_pull_on(
+        conn: &Connection,
+        repo: &str,
+        number: u64,
+    ) -> StoreResult<Option<PullRecord>> {
         let number = u64_to_sql(number, "pulls.number")?;
-        self.read(move |conn| {
-            query_opt(
-                conn,
-                &format!("{PULL_SELECT} WHERE repo = ?1 AND number = ?2"),
-                params![repo, number],
-                PullRecord::from_row,
-            )
-        })
-        .await
+        query_opt(
+            conn,
+            &format!("{PULL_SELECT} WHERE repo = ?1 AND number = ?2"),
+            params![repo, number],
+            PullRecord::from_row,
+        )
     }
 
     /// Lists pull requests for `repo`, optionally filtered by `state`, ordered by PR number ascending.

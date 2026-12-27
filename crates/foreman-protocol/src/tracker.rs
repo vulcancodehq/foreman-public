@@ -614,6 +614,38 @@ pub struct PrReadyResult {
     pub planned_ops: Vec<String>,
 }
 
+/// Whether `tracker.rearm` requires positive local lane ownership or explicitly confirms an
+/// unlinked pull request (wire representation: JSON boolean `confirm_unlinked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum ConfirmUnlinked {
+    #[default]
+    RequireLinked,
+    Confirmed,
+}
+
+impl From<bool> for ConfirmUnlinked {
+    fn from(confirmed: bool) -> Self {
+        if confirmed {
+            Self::Confirmed
+        } else {
+            Self::RequireLinked
+        }
+    }
+}
+
+impl From<ConfirmUnlinked> for bool {
+    fn from(mode: ConfirmUnlinked) -> Self {
+        matches!(mode, ConfirmUnlinked::Confirmed)
+    }
+}
+
+impl ConfirmUnlinked {
+    pub const fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+}
+
 /// Request parameters for `tracker.rearm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -625,6 +657,8 @@ pub struct RearmParams {
     pub environment_resolved: bool,
     #[serde(default)]
     pub performance_measured: bool,
+    #[serde(default)]
+    pub confirm_unlinked: ConfirmUnlinked,
     #[serde(default)]
     pub dry_run: bool,
 }

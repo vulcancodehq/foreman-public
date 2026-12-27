@@ -893,66 +893,106 @@ impl LaneLifecycle {
             pr: lane.as_ref().and_then(|row| row.pr_number),
             started_at: lane.as_ref().map(|row| row.started_at),
         };
-        let cause = watched_exit_cause(outcome, login_failure);
-        let resolved = self.resolve_exit(&subject, outcome, &cause, result).await;
-        self.persist_lane_result(&subject, &resolved, now).await;
-        let cause = resolved.exit_cause(cause, self.core.config.disable_auto_merge);
+        let raw_cause = watched_exit_cause(outcome, login_failure);
+        let resolved = self
+            .resolve_exit(&subject, outcome, &raw_cause, result)
+            .await;
+        self.persist_lane_findings(&subject, resolved.findings(), now)
+            .await;
+        let cause = resolved.exit_cause(raw_cause.clone(), self.core.config.disable_auto_merge);
         let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
-        let pr_number = resolved.pr();
-        let event = resolved.event(&subject, outcome, now);
-        match lane {
-            Some(lane) if should_persist_watched_exit(lane.state, departing, outcome) => {
-                let transition = LaneTransition::Exited {
-                    exit_cause: Some(cause),
-                    ended_at: now,
-                    pr_number,
-                };
-                self.commit_lane_transition(
-                    &attempt_key,
-                    transition.ending(exits),
-                    Some(event),
-                    leases,
-                )
+        let fallback_notice = resolved.notice_message(subject.issue);
+        let ctx = (&subject, now, fallback_notice.as_deref());
+        let persist = lane
+            .as_ref()
+            .filter(|row| should_persist_watched_exit(row.state, departing, outcome));
+        if let Some(lane) = persist {
+            let inferred = resolved.inferred_hand_back();
+            let handoff_fallback = resolved.exit_cause(raw_cause.clone(), false);
+            let handoff = self
+                .prepare_exit_handoff(&subject, &resolved, (handoff_fallback, ctx.2, now))
+                .await;
+            let tr = exited_transition(ExitTransitionSpec {
+                exit_cause: Some(cause),
+                rejected_exit_cause: Some(raw_cause),
+                ended_at: now,
+                recorded_pr: lane.pr_number,
+                resolved_pr: resolved.pr(),
+                open_pr_head: resolved.open_pr_head(),
+            })
+            .ending(exits);
+            let event = resolved.event(&subject, outcome, now);
+            self.finish_persisted_watched_exit(ctx, (tr, handoff), (event, inferred, leases))
                 .await?;
-                self.settle_exit_after_merge(&lane.attempt_id).await?;
-            }
-            _ => {
-                self.core
-                    .commit_event(event, |row, now| async move {
-                        let result = self
-                            .core
-                            .store
-                            .release_port_lease_with_event(&attempt_key, exits, row, now)
-                            .await;
-                        drop(leases);
-                        result
-                    })
-                    .await?;
-            }
+            self.settle_exit_after_merge(&lane.attempt_id).await?;
+        } else {
+            let event = resolved.event(&subject, outcome, now);
+            self.finish_unpersisted_watched_exit(ctx, (exits, leases), event)
+                .await?;
         }
         Ok(())
     }
 
-    async fn persist_lane_result(&self, lane: &ExitLane<'_>, result: &ResolvedExit, now: i64) {
-        self.persist_lane_findings(lane, result.findings(), now)
+    async fn finish_unpersisted_watched_exit(
+        &self,
+        (subject, now, fallback_notice): (&ExitLane<'_>, i64, Option<&str>),
+        (exits, leases): (Vec<foreman_store::GenerationExit>, Vec<PortLease>),
+        event: foreman_protocol::WatchEvent,
+    ) -> ForemandResult<()> {
+        let attempt_key = subject.id.to_string();
+        self.withdraw_handoffs(subject).await;
+        self.persist_lane_result_notice(subject, fallback_notice, now)
             .await;
-        if self.hand_to_founder(lane, result).await {
-            return;
+        self.core
+            .commit_event(event, |row, now| async move {
+                let result = self
+                    .core
+                    .store
+                    .release_port_lease_with_event(&attempt_key, exits, row, now)
+                    .await;
+                drop(leases);
+                result
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn finish_persisted_watched_exit(
+        &self,
+        (subject, now, fallback_notice): (&ExitLane<'_>, i64, Option<&str>),
+        (transition, handoff): (LaneTransition, Option<foreman_store::ExitHandoffCommit>),
+        (event, inferred_hand_back, leases): (foreman_protocol::WatchEvent, bool, Vec<PortLease>),
+    ) -> ForemandResult<()> {
+        let attempt_key = subject.id.to_string();
+        let attempted_handoff = handoff.is_some();
+        if !attempted_handoff {
+            self.withdraw_handoffs(subject).await;
+            self.persist_lane_result_notice(subject, fallback_notice, now)
+                .await;
         }
-        let Some(message) = result.notice_message(lane.issue) else {
+        let (_, handoff_recorded) = Box::pin(self.commit_exit_transition(
+            &attempt_key,
+            transition,
+            handoff,
+            (event, inferred_hand_back, leases),
+        ))
+        .await?;
+        if attempted_handoff && !handoff_recorded {
+            self.withdraw_handoffs(subject).await;
+        }
+        Ok(())
+    }
+
+    async fn persist_lane_result_notice(
+        &self,
+        lane: &ExitLane<'_>,
+        message: Option<&str>,
+        now: i64,
+    ) {
+        let Some(message) = message else {
             return;
         };
-        let notice = NoticeRecord {
-            notice_id: format!("lane-result:{}", lane.id),
-            repo: lane.repo.to_owned(),
-            kind: NoticeKind::ActionRequired,
-            message,
-            issue: Some(lane.issue),
-            pr: None,
-            acknowledged: false,
-            created_at: now,
-            updated_at: now,
-        };
+        let notice = lane_result_notice(lane, message, now);
         if let Err(err) = self.core.persist_notice(notice).await {
             warn!(attempt_id = %lane.id, error = %err, "failed to persist lane result notice");
         }
@@ -1000,28 +1040,71 @@ impl LaneLifecycle {
         ResolvedExit::resolve(read, exit, cause, pull.as_ref(), ready)
     }
 
-    /// Records the pull request that an exit leaves to the founder, or withdraws an earlier hand-back
-    /// if it leaves none. Call it before committing the exit: a crash in between then settles the exit
-    /// again.
-    pub(super) async fn hand_to_founder(&self, lane: &ExitLane<'_>, result: &ResolvedExit) -> bool {
+    /// Prepares an atomic founder handoff notice to persist inside the lane exit transaction when
+    /// PR-only mode leaves only the merge to the founder.
+    pub(super) async fn prepare_exit_handoff(
+        &self,
+        lane: &ExitLane<'_>,
+        result: &ResolvedExit,
+        (rejected_exit_cause, fallback_message, now): (String, Option<&str>, i64),
+    ) -> Option<foreman_store::ExitHandoffCommit> {
         let hands_back = self.core.config.disable_auto_merge && result.hands_back();
-        let Some(pr) = result.pr().filter(|_| hands_back) else {
-            self.withdraw_handoffs(lane).await;
-            return false;
-        };
-        let notes = result.notes();
-        let recorded = self.core.record_handoff(lane.repo, pr, notes.as_deref());
-        recorded.await.unwrap_or_else(|error| {
-            warn!(attempt_id = %lane.id, pr, %error, "failed to record the hand-back to the founder");
-            false
-        })
+        let pr = result.pr().filter(|_| hands_back)?;
+        let expected_head = result.open_pr_head().map(str::to_owned);
+        let mut commit = self
+            .core
+            .build_exit_handoff(
+                lane.repo,
+                pr,
+                expected_head,
+                (result.notes(), Some(rejected_exit_cause)),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                warn!(attempt_id = %lane.id, pr, %error, "failed to prepare the hand-back to the founder");
+                None
+            })?;
+        commit.fallback_notice = fallback_message.and_then(|message| {
+            let notice = lane_result_notice(lane, message, now);
+            let event = crate::core::notice_event(&notice);
+            let row = crate::core::build_new_event(&event).ok()?;
+            Some(Box::new((notice, row, event)))
+        });
+        Some(commit)
     }
 
-    async fn withdraw_handoffs(&self, lane: &ExitLane<'_>) {
+    pub(super) async fn withdraw_handoffs(&self, lane: &ExitLane<'_>) {
         let withdrawn = self.core.withdraw_handoffs(lane.repo, lane.issue, lane.pr);
         if let Err(error) = withdrawn.await {
             warn!(attempt_id = %lane.id, %error, "failed to withdraw an earlier hand-back");
         }
+    }
+
+    async fn retain_corroborated_open_pulls(
+        &self,
+        lane: &ExitLane<'_>,
+        pulls: &mut Vec<PullRecord>,
+    ) {
+        if lane.pr.is_some() {
+            return;
+        }
+        let attempt_id = lane.id.to_string();
+        let mut kept = Vec::with_capacity(pulls.len());
+        for pull in pulls.drain(..) {
+            if !pull.state.eq_ignore_ascii_case("open") || !linked_pull(&pull, lane.issue, None) {
+                kept.push(pull);
+                continue;
+            }
+            let corroborated = self
+                .core
+                .review_corroborates_attempt(lane.repo, pull.number, &pull.head_sha, &attempt_id)
+                .await
+                .unwrap_or(false);
+            if corroborated {
+                kept.push(pull);
+            }
+        }
+        *pulls = kept;
     }
 
     async fn read_exit_pull(
@@ -1032,6 +1115,7 @@ impl LaneLifecycle {
         let closed = self.issue_closed(lane.repo, lane.issue).await?;
         let merges = self.default_merges(lane.repo).await?;
         let mut pulls = self.core.store.list_pulls(lane.repo, None).await?;
+        self.retain_corroborated_open_pulls(lane, &mut pulls).await;
         if !self.core.config.disable_auto_merge {
             return Ok(Ok(exit_pull(lane, pulls, closed, &merges)));
         }
@@ -1486,10 +1570,14 @@ impl LaneLifecycle {
         let (exits, leases) = stopped
             .ended
             .settled(Some(resolved.telemetry(&subject, &cause)));
-        let (pr_number, event) = if shutdown {
-            (None, None)
+        let (pr_number, open_head, event) = if shutdown {
+            (None, None, None)
         } else {
-            (resolved.pr(), Some(resolved.event(&subject, exit, now)))
+            (
+                resolved.pr(),
+                resolved.open_pr_head().map(str::to_owned),
+                Some(resolved.event(&subject, exit, now)),
+            )
         };
         if !is_unspawned(lane) {
             self.withdraw_handoffs(&subject).await;
@@ -1500,11 +1588,14 @@ impl LaneLifecycle {
                 ended_at: now,
             }
         } else {
-            LaneTransition::Exited {
-                exit_cause: Some(cause),
+            exited_transition(ExitTransitionSpec {
+                exit_cause: Some(cause.clone()),
+                rejected_exit_cause: Some(cause),
                 ended_at: now,
-                pr_number,
-            }
+                recorded_pr: lane.pr_number,
+                resolved_pr: pr_number,
+                open_pr_head: open_head.as_deref(),
+            })
         };
         self.commit_lane_transition(id, transition.ending(exits), event, leases)
             .await
@@ -1729,10 +1820,52 @@ fn exit_pull(
         })
 }
 
+pub(super) struct ExitTransitionSpec<'a> {
+    pub exit_cause: Option<String>,
+    pub rejected_exit_cause: Option<String>,
+    pub ended_at: i64,
+    pub recorded_pr: Option<u64>,
+    pub resolved_pr: Option<u64>,
+    pub open_pr_head: Option<&'a str>,
+}
+
+pub(super) fn exited_transition(spec: ExitTransitionSpec<'_>) -> LaneTransition {
+    if spec.recorded_pr.is_none()
+        && let (Some(pr_number), Some(head)) = (spec.resolved_pr, spec.open_pr_head)
+    {
+        return LaneTransition::ExitedBindingOpenPr {
+            exit_cause: spec.exit_cause,
+            rejected_exit_cause: spec.rejected_exit_cause,
+            ended_at: spec.ended_at,
+            pr_number,
+            expected_head_sha: head.to_owned(),
+        };
+    }
+    LaneTransition::Exited {
+        exit_cause: spec.exit_cause,
+        ended_at: spec.ended_at,
+        pr_number: spec.resolved_pr,
+    }
+}
+
 pub(super) fn format_exit_outcome(outcome: LaneExitOutcome) -> String {
     match outcome {
         LaneExitOutcome::Exited { code } => format!("exited({code})"),
         LaneExitOutcome::Signaled { signal } => format!("signaled({signal})"),
         LaneExitOutcome::Unknown => "unknown".to_owned(),
+    }
+}
+
+fn lane_result_notice(lane: &ExitLane<'_>, message: &str, now: i64) -> NoticeRecord {
+    NoticeRecord {
+        notice_id: format!("lane-result:{}", lane.id),
+        repo: lane.repo.to_owned(),
+        kind: NoticeKind::ActionRequired,
+        message: message.to_owned(),
+        issue: Some(lane.issue),
+        pr: None,
+        acknowledged: false,
+        created_at: now,
+        updated_at: now,
     }
 }

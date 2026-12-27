@@ -3,9 +3,9 @@ use foreman_contract::body::{
 };
 use foreman_contract::config::{MergeMethod, parse_config};
 use foreman_contract::evidence::EvidenceRepeat;
-use foreman_protocol::{LaneState, MergeableLocal};
+use foreman_protocol::{LaneState, MergeableLocal, NoticeKind};
 use foreman_runtime::BoxFuture;
-use foreman_store::{IssueRecord, LaneRecord, PullRecord};
+use foreman_store::{IssueRecord, LaneRecord, NoticeRecord, PullRecord};
 use tracing::{debug, info};
 
 use super::TrackerStateEngine;
@@ -149,6 +149,9 @@ impl TrackerStateEngine<'_> {
                     reason = gate.reason,
                     "post-approval arming skipped"
                 );
+                if gate.uncorroborated {
+                    record_uncorroborated_notice(core, name, pr, gate.issue, &gate.reason).await?;
+                }
                 return Ok(None);
             }
         };
@@ -187,13 +190,41 @@ impl TrackerStateEngine<'_> {
     }
 }
 
+async fn record_uncorroborated_notice(
+    core: &DaemonCore,
+    repo: &str,
+    pr: u64,
+    issue: Option<u64>,
+    reason: &str,
+) -> ForemandResult<()> {
+    let notice_id = format!("uncorroborated-pr:{repo}#{pr}");
+    if core.store.get_notice(&notice_id).await?.is_some() {
+        return Ok(());
+    }
+    let now = core.clock.now_unix();
+    core.persist_notice(NoticeRecord {
+        notice_id,
+        repo: repo.to_owned(),
+        kind: NoticeKind::ActionRequired,
+        message: format!(
+            "Skipped auto-arming PR #{pr} because it is not corroborated by a local foreman-reviewerd job: {reason}"
+        ),
+        issue,
+        pr: Some(pr),
+        acknowledged: false,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+}
+
 async fn refresh_approval_pull(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
     pull: &mut PullRecord,
 ) -> ForemandResult<Option<(LivePull, DisarmState)>> {
     let (live, disarm) = github.arming_pull(pull.number).await?;
-    if !is_current_open_pull(&live, &pull.head_sha) || live.closing_issues_truncated {
+    if !is_current_open_pull(&live, &pull.head_sha) || !live.closing_issues_complete {
         debug!(
             repo = pull.repo,
             pr = pull.number,
@@ -345,7 +376,7 @@ async fn arm_or_confirm(
         || !live.auto_merge
         || live.draft
         || live.mergeable == MergeableLocal::Conflicting
-        || live.closing_issues_truncated
+        || !live.closing_issues_complete
         || live.closing_issues.len() != pull.closing_issues.len()
         || !live
             .closing_issues

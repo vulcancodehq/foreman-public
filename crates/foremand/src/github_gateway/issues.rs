@@ -21,7 +21,7 @@ use super::{
 
 const ISSUE_ID_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id } } }";
 const OPEN_MILESTONES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { milestones(states: [OPEN], first: 100) { nodes { number title } } } }";
-const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason body labels(first: 100) { nodes { name } } } } } } }";
+const LIVE_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { issue(number: $number) { id number repository { nameWithOwner } state stateReason updatedAt title body issueType { name } milestone { title } labels(first: 100) { pageInfo { hasNextPage } nodes { name } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } duplicateOf { ... on Issue { number } } subIssues(first: 100) { nodes { number state stateReason body labels(first: 100) { nodes { name } } } } } } }";
 const RECENT_ISSUES_QUERY: &str = "query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { issues(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number state body } } } }";
 const CLOSURE_FIELDS: &str = "number state stateReason title body issueType { name } milestone { title state } parent { number repository { nameWithOwner } } labels(first: 100) { totalCount nodes { name } pageInfo { hasNextPage } }";
 const CLOSURE_MILESTONE_QUERY: &str = "query($owner: String!, $repo: String!, $title: String!) { repository(owner: $owner, name: $repo) { milestones(query: $title, states: [OPEN, CLOSED], first: 100) { nodes { number title } } } }";
@@ -65,6 +65,7 @@ pub(crate) struct LiveIssue {
     pub issue_type: Option<String>,
     pub milestone: Option<String>,
     pub labels: Vec<String>,
+    pub labels_complete: bool,
     pub blocked_by: Vec<(String, u64)>,
     pub sub_issues: Vec<LiveSubIssue>,
     /// GitHub's time for the last update, or 0 when it sent none.
@@ -219,8 +220,17 @@ struct LiveIssueNode {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LabelNodes {
+    #[serde(default)]
+    page_info: Option<StrictPageInfo>,
     nodes: Vec<Option<Name>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StrictPageInfo {
+    has_next_page: bool,
 }
 
 #[derive(Deserialize)]
@@ -320,6 +330,8 @@ impl IssueNode {
 
 impl LiveIssueNode {
     fn into_issue(self, repo: &str) -> LiveIssue {
+        let labels_complete = self.labels.page_info.is_some_and(|p| !p.has_next_page)
+            && self.labels.nodes.iter().all(Option::is_some);
         LiveIssue {
             state: match self.state {
                 IssueState::Open => "open".to_owned(),
@@ -341,6 +353,7 @@ impl LiveIssueNode {
                 .flatten()
                 .map(|label| label.name)
                 .collect(),
+            labels_complete,
             blocked_by: decode_items::<IssueReference>(&self.blocked_by.nodes)
                 .map(|issue| {
                     let repo = issue.repository.map_or_else(
@@ -432,6 +445,54 @@ pub(crate) async fn store_issue(
     store_issue_version(core, &repo, number, move |_| issue)
         .await
         .map(StoredIssue::into_record)
+}
+
+/// Stores `issue` unless foremand holds a newer version, returning the stored copy together with
+/// whether `labels` on that exact version were proven complete from GraphQL.
+pub(crate) async fn store_issue_checked(
+    core: &DaemonCore,
+    issue: IssueRecord,
+    labels_complete: bool,
+) -> ForemandResult<(IssueRecord, bool)> {
+    let repo = issue.repo.clone();
+    let number = issue.number;
+    for _ in 0..MAX_ISSUE_COMPARISONS {
+        let candidate = issue.clone();
+        let write = core
+            .store
+            .store_issue_version(&repo, number, move |_| candidate)
+            .await?;
+        let snapshot = match write {
+            IssueVersionWrite::Stored(stored) => return Ok((stored, labels_complete)),
+            IssueVersionWrite::Outdated(newer) => return Ok((newer, false)),
+            IssueVersionWrite::Undecided(snapshot) => snapshot,
+        };
+        let github = GitHubGateway::for_repo(core, &repo)?;
+        let (answer, tie_complete) = match (github.live_issue(number).await, &snapshot.issue) {
+            (Err(ForemandError::NotFound { .. }), Some(removed))
+                if removed.state.eq_ignore_ascii_case("closed") =>
+            {
+                return Ok((removed.clone(), false));
+            }
+            (live, _) => {
+                let live = live?;
+                let complete = live.labels_complete;
+                let rec = dated("issue read", live.into_record(&repo, number))?;
+                (rec, complete)
+            }
+        };
+        if is_older(&answer, &snapshot) {
+            return Err(ForemandError::Plan(format!(
+                "GitHub returned an out-of-date copy of {repo}#{number}"
+            )));
+        }
+        if core.store.replace_issue(snapshot, answer.clone()).await? {
+            return Ok((answer, tie_complete));
+        }
+    }
+    Err(ForemandError::Conflict(format!(
+        "{repo}#{number} kept changing while it was read from GitHub; try again"
+    )))
 }
 
 /// Stores the version of an issue that `version` builds on top of foremand's copy, unless that
@@ -668,23 +729,23 @@ impl GitHubGateway<'_> {
     }
 
     /// Reads the issue and stores it, for changes whose reply carries no time. Returns the copy
-    /// foremand then holds.
-    pub(crate) async fn refresh_issue(
+    /// foremand then holds together with whether the GitHub label list was complete.
+    pub(crate) async fn refresh_issue_checked(
         &self,
         core: &DaemonCore,
         number: u64,
-    ) -> ForemandResult<IssueRecord> {
-        let snapshot = core
-            .store
-            .issue_snapshot(self.slug()?.as_str(), number)
-            .await?;
-        let current = self.current_issue(number).await?;
+    ) -> ForemandResult<(IssueRecord, bool)> {
+        let slug = self.slug()?;
+        let snapshot = core.store.issue_snapshot(slug.as_str(), number).await?;
+        let live = self.live_issue(number).await?;
+        let labels_complete = live.labels_complete;
+        let current = dated("issue read", live.into_record(slug.as_str(), number))?;
         if !is_older(&current, &snapshot)
             && core.store.replace_issue(snapshot, current.clone()).await?
         {
-            return Ok(current);
+            return Ok((current, labels_complete));
         }
-        store_issue(core, current).await
+        store_issue_checked(core, current, labels_complete).await
     }
 
     pub(crate) async fn recent_issues(&self) -> ForemandResult<Vec<(u64, String, String)>> {

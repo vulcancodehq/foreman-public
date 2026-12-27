@@ -129,6 +129,9 @@ pub async fn handle_refine_next(
     let goal = parse_goal_param(p.goal.as_ref())?;
     let today = resolve_today(core, p.today.as_deref())?;
     let (_repo_rec, cfg, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
+    let excluded_labels = core.effective_exclude_labels(&repo, goal.as_ref());
+    let excluded_issues =
+        core.excluded_snapshot_issue_numbers(&repo, &snapshot.issues, goal.as_ref());
     let scope = goal
         .as_ref()
         .map(|goal| resolve_goal(&snapshot, goal).map_err(|e| ForemandError::Plan(e.to_string())))
@@ -137,33 +140,25 @@ pub async fn handle_refine_next(
     let mut inputs = PlanInputs::new(today);
     inputs.running = running.clone();
     inputs.scope = scope;
+    inputs.exclude_issues = excluded_issues.clone();
     let (plan, states) =
         plan_with_states(&snapshot, &inputs).map_err(|e| ForemandError::Plan(e.to_string()))?;
     let lint_report = lint_snapshot(&snapshot, None);
-
-    let mut raw_candidates = adoption_repairs(
+    let issues: HashMap<_, _> = snapshot.issues.iter().map(|i| (i.number, i)).collect();
+    let states: HashMap<_, _> = states.iter().map(|s| (s.number, s)).collect();
+    let repairs = adoption_repairs(
         &snapshot,
         &plan,
         &running,
         cfg.as_ref(),
         &lint_report.findings,
     );
-    raw_candidates.extend(plan.refinement.candidates.iter().copied());
-
-    let issues: HashMap<_, _> = snapshot
-        .issues
-        .iter()
-        .map(|issue| (issue.number, issue))
-        .collect();
-    let states: HashMap<_, _> = states.iter().map(|state| (state.number, state)).collect();
-    let candidates: Vec<_> = raw_candidates
-        .into_iter()
-        .filter(|n| {
-            issues
-                .get(n)
-                .is_none_or(|issue| verification_marker(&issue.body).is_none())
-        })
-        .collect();
+    let candidates = collect_next_candidates(
+        repairs,
+        &plan.refinement.candidates,
+        &excluded_issues,
+        &issues,
+    );
     let count = p.count.unwrap_or(plan.refinement.count as i64);
     let mut reason = wake.stop_reason(&plan, count, &running, &issues);
     let slots = if reason.is_none() {
@@ -201,7 +196,26 @@ pub async fn handle_refine_next(
         complete: next.is_empty() && wake.in_progress.is_empty(),
         next,
         reason: reason.map(str::to_owned),
+        excluded_labels,
     })
+}
+
+fn collect_next_candidates(
+    repairs: Vec<u64>,
+    planned: &[u64],
+    excluded_issues: &HashSet<u64>,
+    issues: &HashMap<u64, &Issue>,
+) -> Vec<u64> {
+    repairs
+        .into_iter()
+        .filter(|number| !excluded_issues.contains(number))
+        .chain(planned.iter().copied())
+        .filter(|n| {
+            issues
+                .get(n)
+                .is_none_or(|issue| verification_marker(&issue.body).is_none())
+        })
+        .collect()
 }
 
 struct WakeState {

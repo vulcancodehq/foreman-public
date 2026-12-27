@@ -11,7 +11,7 @@ const MAX_GOAL_FILE_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Default, Args)]
 #[command(group(ArgGroup::new("goal_selectors")
-    .args(["goal_types", "goal_priorities", "goal_labels", "goal_milestones", "goal_issues", "goal_under"])
+    .args(["goal_types", "goal_priorities", "goal_labels", "goal_exclude_labels", "goal_milestones", "goal_issues", "goal_under"])
     .multiple(true)
     .conflicts_with("goal_file")))]
 pub(crate) struct GoalFlags {
@@ -24,6 +24,9 @@ pub(crate) struct GoalFlags {
     /// Select issues with this label, case-insensitive (repeatable).
     #[arg(long = "label", value_name = "LABEL")]
     goal_labels: Vec<String>,
+    /// Exclude issues with this label, case-insensitive (repeatable).
+    #[arg(long = "exclude-label", value_name = "LABEL")]
+    goal_exclude_labels: Vec<String>,
     /// Select issues in the milestone with this exact title (repeatable).
     #[arg(long = "milestone", value_name = "TITLE")]
     goal_milestones: Vec<String>,
@@ -45,6 +48,7 @@ impl GoalFlags {
             types: self.goal_types,
             priorities: self.goal_priorities,
             labels: self.goal_labels,
+            exclude_labels: self.goal_exclude_labels,
             milestones: self.goal_milestones,
             issues: self.goal_issues,
             under: self.goal_under,

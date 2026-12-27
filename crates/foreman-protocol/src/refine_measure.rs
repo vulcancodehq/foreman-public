@@ -68,6 +68,8 @@ pub struct RefineNextResult {
     pub complete: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_labels: Vec<String>,
 }
 
 /// Request parameters for `refine.brief`.

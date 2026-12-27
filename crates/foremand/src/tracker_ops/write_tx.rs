@@ -11,6 +11,7 @@ use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{
     GitHubGateway, LiveIssue, LivePull, PullWrite, body_conflict, github_step, store_issue,
+    store_issue_checked,
 };
 
 use super::{has_label, load_repo};
@@ -197,6 +198,46 @@ pub(crate) async fn load_pull_for_write(
 }
 
 /// Stores a body change GitHub confirmed in `written`, or GitHub's current issue if that is newer,
+/// and returns the issue foremand then holds together with whether `labels` on that exact stored
+/// version were proven complete from GraphQL.
+pub(crate) async fn verify_live_body_checked(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    written: IssueRecord,
+    expected_body: &str,
+) -> ForemandResult<Result<(IssueRecord, bool), String>> {
+    let live_raw = match github.live_issue(written.number).await {
+        Ok(live) => live,
+        Err(error) => {
+            store_issue(core, written).await?;
+            return Err(error);
+        }
+    };
+    let live_complete = live_raw.labels_complete;
+    let live = live_raw.into_record(&written.repo, written.number);
+    if live.updated_at <= 0 {
+        store_issue(core, written).await?;
+        return Err(ForemandError::Plan(
+            "GitHub issue read reply has no valid update time, so the change is unconfirmed"
+                .to_owned(),
+        ));
+    }
+    let conflict = body_conflict(&live, expected_body);
+    let (newest, newest_complete) = if live.updated_at < written.updated_at {
+        (written, false)
+    } else {
+        (live, live_complete)
+    };
+    let (stored, stored_complete) = store_issue_checked(core, newest, newest_complete).await?;
+    Ok(
+        match conflict.or_else(|| body_conflict(&stored, expected_body)) {
+            Some(conflict) => Err(conflict),
+            None => Ok((stored, stored_complete)),
+        },
+    )
+}
+
+/// Stores a body change GitHub confirmed in `written`, or GitHub's current issue if that is newer,
 /// and returns the issue foremand then holds. Refuses if either GitHub's current issue or the
 /// stored one has another body.
 pub(crate) async fn verify_live_body(
@@ -205,25 +246,10 @@ pub(crate) async fn verify_live_body(
     written: IssueRecord,
     expected_body: &str,
 ) -> ForemandResult<Result<IssueRecord, String>> {
-    let live = match github.current_issue(written.number).await {
-        Ok(live) => live,
-        Err(error) => {
-            store_issue(core, written).await?;
-            return Err(error);
-        }
-    };
-    let conflict = body_conflict(&live, expected_body);
-    let newest = if live.updated_at < written.updated_at {
-        written
-    } else {
-        live
-    };
-    let stored = store_issue(core, newest).await?;
     Ok(
-        match conflict.or_else(|| body_conflict(&stored, expected_body)) {
-            Some(conflict) => Err(conflict),
-            None => Ok(stored),
-        },
+        verify_live_body_checked(core, github, written, expected_body)
+            .await?
+            .map(|(record, _)| record),
     )
 }
 
@@ -308,6 +334,33 @@ impl LabelWrite<'_> {
     }
 }
 
+/// Changes labels and returns the issue foremand then holds together with whether GitHub returned
+/// a complete label list. A change it cannot read back is stored before the error is returned,
+/// on top of foremand's copy, so `issue` must already be stored.
+pub(crate) async fn write_label_checked(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    issue: &IssueRecord,
+    write: LabelWrite<'_>,
+) -> ForemandResult<(IssueRecord, bool)> {
+    let number = issue.number;
+    let before = core.store.issue_snapshot(&issue.repo, number).await?;
+    match write {
+        LabelWrite::Add(labels) => github.add_labels(number, labels).await?,
+        LabelWrite::Remove(label) | LabelWrite::RemoveGate(label) => {
+            github.remove_label(number, label, &issue.labels).await?;
+        }
+    }
+    let refreshed = github.refresh_issue_checked(core, number).await;
+    if refreshed.is_err()
+        && let Some(mut changed) = before.issue.clone()
+    {
+        write.apply_to(&mut changed.labels);
+        core.store.replace_issue(before, changed).await?;
+    }
+    refreshed
+}
+
 /// Changes labels and returns the issue foremand then holds. GitHub's reply carries no time, so
 /// this reads the issue again. A change it cannot read back is stored before the error is returned,
 /// on top of foremand's copy, so `issue` must already be stored.
@@ -317,22 +370,9 @@ pub(crate) async fn write_label(
     issue: &IssueRecord,
     write: LabelWrite<'_>,
 ) -> ForemandResult<IssueRecord> {
-    let number = issue.number;
-    let before = core.store.issue_snapshot(&issue.repo, number).await?;
-    match write {
-        LabelWrite::Add(labels) => github.add_labels(number, labels).await?,
-        LabelWrite::Remove(label) | LabelWrite::RemoveGate(label) => {
-            github.remove_label(number, label, &issue.labels).await?;
-        }
-    }
-    let refreshed = github.refresh_issue(core, number).await;
-    if refreshed.is_err()
-        && let Some(mut changed) = before.issue.clone()
-    {
-        write.apply_to(&mut changed.labels);
-        core.store.replace_issue(before, changed).await?;
-    }
-    refreshed
+    write_label_checked(core, github, issue, write)
+        .await
+        .map(|(record, _)| record)
 }
 
 /// Persists each confirmed write to one issue before starting the next one.
@@ -453,7 +493,7 @@ mod tests {
                 updated_at: 0,
                 auto_merge: false,
                 closing_issues: Vec::new(),
-                closing_issues_truncated: false,
+                closing_issues_complete: true,
             };
             apply_live_pull(&mut pull, &live);
             assert_eq!(pull.head_sha, expected_head);

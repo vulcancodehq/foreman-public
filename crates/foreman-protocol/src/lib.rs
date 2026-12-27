@@ -129,18 +129,18 @@ pub use sockets::{
     SidecarDirs, SocketEndpoint,
 };
 pub use tracker::{
-    AppendQuestionTarget, AuthorityBasis, BlockerRef, BodyWriteStep, DecideBodyStep,
-    DecideGateStep, DecideParams, DecideResult, DecideStatus, DecideSteps, DecisionAuthor,
-    DesignAction, DesignEligibility, DesignIssueView, DesignLaneView, DesignMode, DesignParams,
-    DesignResult, DesignWouldCreate, DisarmAction, DisarmEntry, DisarmParams, DisarmResult,
-    FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps,
-    HoldSummary, IncidentBinding, IssueCloseMode, IssueIntakeAction, IssueIntakeCandidate,
-    IssueIntakeCreation, IssueIntakeParams, IssueIntakeResult, IssueIntakeTarget, IssueLinkage,
-    IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep, IssueWriteOp, IssueWriteParams,
-    IssueWriteResult, IssueWriteSteps, PrBatchResult, PrCloseAction, PrCloseParams, PrCloseResult,
-    PrReadyAction, PrReadyParams, PrReadyResult, QuestionOwner, RearmAction, RearmEntry,
-    RearmParams, RearmResult, RetireAction, RetireParams, RetireResult, TrackerAuthorityView,
-    TrackerFounderNotice, TrackerIssueState, TrackerKind,
+    AppendQuestionTarget, AuthorityBasis, BlockerRef, BodyWriteStep, ConfirmUnlinked,
+    DecideBodyStep, DecideGateStep, DecideParams, DecideResult, DecideStatus, DecideSteps,
+    DecisionAuthor, DesignAction, DesignEligibility, DesignIssueView, DesignLaneView, DesignMode,
+    DesignParams, DesignResult, DesignWouldCreate, DisarmAction, DisarmEntry, DisarmParams,
+    DisarmResult, FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus,
+    HoldSteps, HoldSummary, IncidentBinding, IssueCloseMode, IssueIntakeAction,
+    IssueIntakeCandidate, IssueIntakeCreation, IssueIntakeParams, IssueIntakeResult,
+    IssueIntakeTarget, IssueLinkage, IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep,
+    IssueWriteOp, IssueWriteParams, IssueWriteResult, IssueWriteSteps, PrBatchResult,
+    PrCloseAction, PrCloseParams, PrCloseResult, PrReadyAction, PrReadyParams, PrReadyResult,
+    QuestionOwner, RearmAction, RearmEntry, RearmParams, RearmResult, RetireAction, RetireParams,
+    RetireResult, TrackerAuthorityView, TrackerFounderNotice, TrackerIssueState, TrackerKind,
 };
 pub use transcript::{DisplayKind, DisplayLine, bound_display_lines, format_agent_record};
 pub use types::{

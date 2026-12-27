@@ -27,7 +27,8 @@ use foreman_store::{
 use foreman_test_support::AtomicClock as TestClock;
 use foremand::admin::handle_authority_grant;
 use foremand::test_support::{
-    MockIssue, MockPull, MockTrackerClient, RecordedCall, test_daemon_config,
+    InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall,
+    test_daemon_config,
 };
 use foremand::tracker_ops::{
     handle_decide, handle_design, handle_disarm, handle_hold, handle_issue_intake,
@@ -63,10 +64,11 @@ fn sample_body() -> String {
     "## Goal\nShip tracker writes.\n\n## Done when\n- [ ] Works end-to-end across live tracker writes.\n\n## Out of scope\nNone.\n\n## Choices made\n- Use REST and GraphQL.\n".to_owned()
 }
 
-fn make_core(
+fn make_core_with_provenance(
     dir: &TempDir,
     clock: Arc<TestClock>,
     writer: Option<Arc<MockTrackerClient>>,
+    provenance: Arc<InMemoryReviewerProvenance>,
 ) -> Arc<DaemonCore> {
     let cfg = test_daemon_config(dir.path(), None);
     let store = Store::open_with_config(
@@ -84,11 +86,25 @@ fn make_core(
         clock,
         SidecarEndpoints::with_broker(dir.path().join("broker.sock")),
     )
-    .unwrap();
+    .unwrap()
+    .with_reviewer_provenance(provenance);
     if let Some(w) = writer {
         core = core.with_tracker_write(w);
     }
     Arc::new(core)
+}
+
+fn make_core(
+    dir: &TempDir,
+    clock: Arc<TestClock>,
+    writer: Option<Arc<MockTrackerClient>>,
+) -> Arc<DaemonCore> {
+    make_core_with_provenance(
+        dir,
+        clock,
+        writer,
+        Arc::new(InMemoryReviewerProvenance::new()),
+    )
 }
 
 fn missing_github_issue(writer: &MockTrackerClient, number: u64) {
@@ -269,8 +285,14 @@ async fn seed_lane(
 async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
     let tmp = TempDir::new().unwrap();
     let writer = Arc::new(MockTrackerClient::new(1));
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
     let clock = TestClock::arc(1_800_000_000);
-    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let core = make_core_with_provenance(
+        &tmp,
+        clock.clone(),
+        Some(writer.clone()),
+        provenance.clone(),
+    );
     let repo = "acme/app";
     seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
     seed_issue(
@@ -281,8 +303,9 @@ async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
         &sample_body(),
     )
     .await;
-    seed_lane(&core, (repo, 42), LaneState::Running, clock.get(), None).await;
+    let lane_id = seed_lane(&core, (repo, 42), LaneState::Running, clock.get(), None).await;
     let head = "c".repeat(40);
+    provenance.record(repo, 7, &head, &lane_id);
     let earlier_head = "b".repeat(40);
     let config = format!("{BASE_CONFIG_YAML}\npair:\n  evidence_repeat: once-per-pr\n");
 
@@ -328,6 +351,7 @@ async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
                 pr: None,
                 environment_resolved: false,
                 performance_measured: false,
+                confirm_unlinked: false.into(),
                 dry_run,
             },
         )
@@ -353,8 +377,14 @@ async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
 async fn rearm_requires_design_authority_on_the_linked_product_issue() {
     let tmp = TempDir::new().unwrap();
     let writer = Arc::new(MockTrackerClient::new(1));
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
     let clock = TestClock::arc(1_800_000_000);
-    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let core = make_core_with_provenance(
+        &tmp,
+        clock.clone(),
+        Some(writer.clone()),
+        provenance.clone(),
+    );
     let repo = "acme/app";
     let (design, product, pr) = (42, 43, 7);
     seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
@@ -377,7 +407,7 @@ async fn rearm_requires_design_authority_on_the_linked_product_issue() {
         &sample_body(),
     )
     .await;
-    seed_lane(&core, (repo, design), LaneState::Running, clock.get(), None).await;
+    let lane_id = seed_lane(&core, (repo, design), LaneState::Running, clock.get(), None).await;
     seed_pull(
         &core,
         Some(&writer),
@@ -389,6 +419,14 @@ async fn rearm_requires_design_authority_on_the_linked_product_issue() {
         },
     )
     .await;
+    let head = core
+        .store
+        .get_pull(repo, pr)
+        .await
+        .unwrap()
+        .unwrap()
+        .head_sha;
+    provenance.record(repo, pr, &head, &lane_id);
     for (subject, expected) in [
         (design, RearmAction::Skipped),
         (product, RearmAction::Armed),
@@ -420,6 +458,7 @@ async fn rearm_requires_design_authority_on_the_linked_product_issue() {
                 pr: Some(pr),
                 environment_resolved: false,
                 performance_measured: false,
+                confirm_unlinked: false.into(),
                 dry_run: false,
             },
         )
@@ -442,8 +481,14 @@ async fn rearm_requires_design_authority_on_the_linked_product_issue() {
 async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
     let tmp = TempDir::new().unwrap();
     let writer = Arc::new(MockTrackerClient::new(1));
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
     let clock = TestClock::arc(1_800_000_000);
-    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    let core = make_core_with_provenance(
+        &tmp,
+        clock.clone(),
+        Some(writer.clone()),
+        provenance.clone(),
+    );
     let repo = "acme/app";
     seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
 
@@ -521,6 +566,7 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
         .await;
         let before = core.store.get_pull(repo, pr).await.unwrap().unwrap();
         let head = "c".repeat(40);
+        provenance.record(repo, pr, &head, &lane);
         writer.seed_pull(repo, pr, MockPull::open(&before.branch, &head, vec![issue]));
         clock.advance(1);
         writer.clear();
@@ -533,6 +579,7 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
                 pr: Some(pr),
                 environment_resolved: false,
                 performance_measured: false,
+                confirm_unlinked: false.into(),
                 dry_run: false,
             },
         )
@@ -1997,7 +2044,13 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(TestClock::new(1_800_000_000));
     let writer = Arc::new(MockTrackerClient::new(100));
-    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
+    let core = make_core_with_provenance(
+        &dir,
+        Arc::clone(&clock),
+        Some(Arc::clone(&writer)),
+        Arc::clone(&provenance),
+    );
     seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
     seed_repo(&core, "acme/other", Some(BASE_CONFIG_YAML)).await;
 
@@ -2163,6 +2216,14 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
     .await
     .unwrap();
     assert_eq!(ready.action, PrReadyAction::Ready);
+    let pr20_head = core
+        .store
+        .get_pull("acme/app", 20)
+        .await
+        .unwrap()
+        .unwrap()
+        .head_sha;
+    provenance.record("acme/app", 20, &pr20_head, &lane12);
 
     let rearm = handle_rearm(
         &core,
@@ -2171,6 +2232,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             pr: Some(20),
             environment_resolved: false,
             performance_measured: false,
+            confirm_unlinked: false.into(),
             dry_run: false,
         },
     )
@@ -2725,7 +2787,13 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(TestClock::new(1_800_000_000));
     let writer = Arc::new(MockTrackerClient::new(400));
-    let core = make_core(&dir, Arc::clone(&clock), Some(Arc::clone(&writer)));
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
+    let core = make_core_with_provenance(
+        &dir,
+        Arc::clone(&clock),
+        Some(Arc::clone(&writer)),
+        Arc::clone(&provenance),
+    );
     seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
     seed_repo(&core, "acme/other", Some(BASE_CONFIG_YAML)).await;
 
@@ -2909,6 +2977,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
             pr: Some(60),
             environment_resolved: false,
             performance_measured: false,
+            confirm_unlinked: false.into(),
             dry_run: false,
         },
     )
@@ -2927,7 +2996,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
             &sample_body(),
         )
         .await;
-        let _ = seed_lane(
+        let lane_id = seed_lane(
             &core,
             ("acme/app", issue),
             LaneState::Running,
@@ -2946,6 +3015,14 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
             },
         )
         .await;
+        let head = core
+            .store
+            .get_pull("acme/app", number)
+            .await
+            .unwrap()
+            .unwrap()
+            .head_sha;
+        provenance.record("acme/app", number, &head, &lane_id);
     }
     writer.fail_when(|call| matches!(call, RecordedCall::GraphqlMutation { query, variables }
         if query.contains("enablePullRequestAutoMerge") && variables["pullRequestId"] == "PR_acme/app#61"));
@@ -2956,6 +3033,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
             pr: None,
             environment_resolved: false,
             performance_measured: false,
+            confirm_unlinked: false.into(),
             dry_run: false,
         },
     )

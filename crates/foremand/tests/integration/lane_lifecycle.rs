@@ -33,7 +33,7 @@ use foreman_test_support::{
     git as run_git, rpc_call as rpc, rpc_ok, wait_until_async,
 };
 use foremand::config::VisualQaMode;
-use foremand::test_support::{MockPull, MockTrackerClient, WhClient};
+use foremand::test_support::{InMemoryReviewerProvenance, MockPull, MockTrackerClient, WhClient};
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, DaemonConfig,
     ERR_CONCURRENCY_LIMIT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_PARAMS, EnvMirrorAuthProvider,
@@ -116,6 +116,7 @@ struct RecordingBroker {
     stall_revokes: AtomicBool,
     revoke_entered: Notify,
     revoke_release: Notify,
+    revoke_finished: Notify,
     revoked: Mutex<Vec<Uuid>>,
     events: Mutex<Vec<String>>,
 }
@@ -199,6 +200,8 @@ impl BrokerClient for RecordingBroker {
             if !g.contains(&id) {
                 g.push(id);
             }
+            drop(g);
+            self.revoke_finished.notify_waiters();
             Ok(true)
         })
     }
@@ -510,11 +513,16 @@ fn builder(
             PressureLevel::Normal,
         )))
 }
-async fn start_env(
+async fn start_env_with_provenance(
     d: &Path,
     git: bool,
     port: u16,
-) -> (ForemandDaemon, Arc<RecordingBroker>, Arc<GatedPosixRuntime>) {
+) -> (
+    ForemandDaemon,
+    Arc<RecordingBroker>,
+    Arc<GatedPosixRuntime>,
+    Arc<InMemoryReviewerProvenance>,
+) {
     let prov = if git {
         WorkspaceProvisioningMode::GitCow
     } else {
@@ -524,10 +532,21 @@ async fn start_env(
         RecordingBroker::new(),
         GatedPosixRuntime::new(port, 8, None),
     );
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
     let h = builder(d, test_cfg(d, prov), Arc::clone(&b), Arc::clone(&rt), T0)
+        .with_reviewer_provenance(provenance.clone())
         .start()
         .await
         .unwrap();
+    (h, b, rt, provenance)
+}
+
+async fn start_env(
+    d: &Path,
+    git: bool,
+    port: u16,
+) -> (ForemandDaemon, Arc<RecordingBroker>, Arc<GatedPosixRuntime>) {
+    let (h, b, rt, _) = start_env_with_provenance(d, git, port).await;
     (h, b, rt)
 }
 fn sv(xs: &[&str]) -> Vec<String> {
@@ -1878,6 +1897,7 @@ async fn leader_exit_cleans_up_pgid_survivors_or_retains_stop_target_on_failure(
     let base = "a".repeat(40);
     let clock = AtomicClock::arc(T0);
     let rt = GatedPosixRuntime::new(50_800, 8, None);
+    let provenance = Arc::new(InMemoryReviewerProvenance::new());
     let h = builder(
         tmp.path(),
         test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests),
@@ -1886,6 +1906,7 @@ async fn leader_exit_cleans_up_pgid_survivors_or_retains_stop_target_on_failure(
         T0,
     )
     .with_clock(clock.clone())
+    .with_reviewer_provenance(provenance.clone())
     .start()
     .await
     .unwrap();
@@ -1929,11 +1950,9 @@ async fn leader_exit_cleans_up_pgid_survivors_or_retains_stop_target_on_failure(
     .await;
     let mut events = h.core().subscribe_events();
     let (aid2, _, mut fifo2, child2) = spawn_fifo_survivor_lane(sock, tmp.path(), "surv2").await;
-    put_pull(
-        &h,
-        make_pull(78, "OPEN", &base, vec![1], MergeableLocal::Clean),
-    )
-    .await;
+    let pull78 = make_pull(78, "OPEN", &base, vec![1], MergeableLocal::Clean);
+    provenance.record("acme/app", 78, &pull78.head_sha, &aid2);
+    put_pull(&h, pull78).await;
     fifo2.signal().unwrap();
     let exit = wait_for_event(&mut events, |e| matches!(e, WatchEvent::LaneExited { attempt_id, .. } if attempt_id.to_string() == aid2)).await;
     assert!(
@@ -1953,7 +1972,7 @@ async fn leader_exit_cleans_up_pgid_survivors_or_retains_stop_target_on_failure(
 #[tokio::test]
 async fn lane_exit_ignores_historical_merges_and_prefers_an_open_pull() {
     let tmp = TempDir::new().unwrap();
-    let (h, _, runtime) = start_env(tmp.path(), false, 50_820).await;
+    let (h, _, runtime, provenance) = start_env_with_provenance(tmp.path(), false, 50_820).await;
     let sock = h.socket_path();
     let base = "a".repeat(40);
     register_repo(sock, None, &base, CFG_YAML).await;
@@ -1974,6 +1993,9 @@ async fn lane_exit_ignores_historical_merges_and_prefers_an_open_pull() {
                 let mut merged = make_pull(94, "merged", &base, vec![issue], MergeableLocal::Clean);
                 merged.updated_at = T0;
                 put_pull(&h, merged).await;
+                let open_head =
+                    make_pull(pr, "open", &base, vec![issue], MergeableLocal::Clean).head_sha;
+                provenance.record("acme/app", pr, &open_head, &id);
             }
             for state in ["open", state] {
                 record_pull(&h, pr, issue, "main", (state, T0)).await;
@@ -2062,15 +2084,28 @@ impl ExitCase {
         ]
     }
 
-    async fn store(&self, h: &ForemandDaemon, id: &str, issue: u64) {
+    async fn store(
+        &self,
+        h: &ForemandDaemon,
+        provenance: &InMemoryReviewerProvenance,
+        id: &str,
+        issue: u64,
+    ) {
         let first = issue * 10;
+        let base = "a".repeat(40);
         if self.bound {
             let store = &h.core().store;
             assert!(store.bind_armed_lane_pr(id, first).await.unwrap());
         }
         for (offset, base_ref, states) in self.pulls {
+            let pr = first + offset;
+            if states.last().is_some_and(|(state, _)| *state == "open") {
+                let head =
+                    make_pull(pr, "open", &base, vec![issue], MergeableLocal::Clean).head_sha;
+                provenance.record("acme/app", pr, &head, id);
+            }
             for (state, at) in *states {
-                record_pull(h, first + offset, issue, base_ref, (state, *at)).await;
+                record_pull(h, pr, issue, base_ref, (state, *at)).await;
             }
         }
         if self.issue_closed {
@@ -2124,7 +2159,8 @@ async fn record_pull(
 #[tokio::test]
 async fn an_exit_or_stop_records_only_a_merge_that_settles_the_lane() {
     let tmp = TempDir::new().unwrap();
-    let (h, broker, runtime) = start_env(tmp.path(), false, 53_100).await;
+    let (h, broker, runtime, provenance) =
+        start_env_with_provenance(tmp.path(), false, 53_100).await;
     let sock = h.socket_path();
     let store = &h.core().store;
     let base = "a".repeat(40);
@@ -2138,7 +2174,7 @@ async fn an_exit_or_stop_records_only_a_merge_that_settles_the_lane() {
         let release = (!stopped).then(|| runtime.gate_next_successful_exit());
         let launched = launch_one(sock, issue).await;
         let id = jstr(&launched, "attempt_id");
-        case.store(&h, &id, issue).await;
+        case.store(&h, &provenance, &id, issue).await;
         if let Some(release) = release {
             release.send(true).unwrap();
             wait_for_event(&mut events, |event| {
@@ -2179,7 +2215,7 @@ async fn an_exit_or_stop_records_only_a_merge_that_settles_the_lane() {
 #[tokio::test]
 async fn a_restart_records_only_a_merge_that_settles_the_lane() {
     let tmp = TempDir::new().unwrap();
-    let (h, _) = start_pr_binding_daemon(tmp.path()).await;
+    let (h, _, provenance) = start_pr_binding_daemon(tmp.path()).await;
     let workspaces = h.try_lifecycle().unwrap().workspaces_root().to_path_buf();
     let mut lanes = Vec::new();
     for (case, issue) in ExitCase::all().into_iter().zip(1..) {
@@ -2192,12 +2228,12 @@ async fn a_restart_records_only_a_merge_that_settles_the_lane() {
             ..lane_row(&id, issue, LaneState::Running, Uuid::new_v4())
         };
         h.core().store.insert_lane(lane).await.unwrap();
-        case.store(&h, &id, issue).await;
+        case.store(&h, &provenance, &id, issue).await;
         lanes.push((case, id, issue));
     }
     h.shutdown().await.unwrap();
 
-    let (h, _) = start_pr_binding_daemon(tmp.path()).await;
+    let (h, _, _) = start_pr_binding_daemon_with_provenance(tmp.path(), provenance).await;
     for (case, id, issue) in &lanes {
         case.assert_settled(&h, id, *issue).await;
     }
@@ -3201,7 +3237,24 @@ async fn a_restricted_lane_stopped_before_spawn_reclaims_its_prepared_files() {
 
 const PR_BINDING_WEBHOOK_SECRET: &str = "lane-pr-binding-test";
 
-async fn start_pr_binding_daemon(root: &Path) -> (ForemandDaemon, Arc<RecordingBroker>) {
+async fn start_pr_binding_daemon(
+    root: &Path,
+) -> (
+    ForemandDaemon,
+    Arc<RecordingBroker>,
+    Arc<InMemoryReviewerProvenance>,
+) {
+    start_pr_binding_daemon_with_provenance(root, Arc::new(InMemoryReviewerProvenance::new())).await
+}
+
+async fn start_pr_binding_daemon_with_provenance(
+    root: &Path,
+    provenance: Arc<InMemoryReviewerProvenance>,
+) -> (
+    ForemandDaemon,
+    Arc<RecordingBroker>,
+    Arc<InMemoryReviewerProvenance>,
+) {
     let broker = RecordingBroker::new();
     let mut cfg = test_cfg(root, WorkspaceProvisioningMode::EmptyDirForTests);
     cfg.webhook.secret = Some(SecretString::from(PR_BINDING_WEBHOOK_SECRET));
@@ -3212,11 +3265,12 @@ async fn start_pr_binding_daemon(root: &Path) -> (ForemandDaemon, Arc<RecordingB
         GatedPosixRuntime::new(51_400, 4, None),
         T0,
     )
+    .with_reviewer_provenance(provenance.clone())
     .start()
     .await
     .unwrap();
     register_repo(h.socket_path(), None, &"a".repeat(40), CFG_YAML).await;
-    (h, broker)
+    (h, broker, provenance)
 }
 
 async fn ingest_linked_pull(h: &ForemandDaemon, action: &str, pr: u64, issue: u64) {
@@ -3239,10 +3293,11 @@ async fn ingest_linked_pull(h: &ForemandDaemon, action: &str, pr: u64, issue: u6
 #[tokio::test]
 async fn pull_ingest_binds_a_lane_when_its_concurrent_exit_has_no_pr() {
     let tmp = TempDir::new().unwrap();
-    let (h, broker) = start_pr_binding_daemon(tmp.path()).await;
+    let (h, broker, provenance) = start_pr_binding_daemon(tmp.path()).await;
     let store = &h.core().store;
     let id = Uuid::new_v4().to_string();
     let cap = Uuid::new_v4();
+    provenance.record("acme/app", 51, &"b".repeat(40), &id);
     store
         .insert_lane(lane_row(&id, 41, LaneState::Running, cap))
         .await
@@ -3291,7 +3346,7 @@ async fn pull_ingest_binds_a_lane_when_its_concurrent_exit_has_no_pr() {
 #[tokio::test]
 async fn a_merge_delivered_during_an_exit_settles_the_lane_once() {
     let tmp = TempDir::new().unwrap();
-    let (h, broker) = start_pr_binding_daemon(tmp.path()).await;
+    let (h, broker, _provenance) = start_pr_binding_daemon(tmp.path()).await;
     let store = &h.core().store;
     let id = Uuid::new_v4().to_string();
     let cap = Uuid::new_v4();
@@ -3346,12 +3401,13 @@ async fn a_merge_delivered_during_an_exit_settles_the_lane_once() {
 #[tokio::test]
 async fn verify_preserves_a_lane_newly_bound_to_a_reopened_pull() {
     let tmp = TempDir::new().unwrap();
-    let (h, broker) = start_pr_binding_daemon(tmp.path()).await;
+    let (h, broker, provenance) = start_pr_binding_daemon(tmp.path()).await;
     let store = &h.core().store;
     let base = "a".repeat(40);
     let cap = Uuid::new_v4();
     let blocking = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().to_string();
+    provenance.record("acme/app", 52, &"b".repeat(40), &id);
     let ws = h
         .try_lifecycle()
         .unwrap()
@@ -4456,22 +4512,15 @@ async fn parking_a_lane_without_a_port_lease_stops_its_process_before_forgetting
         let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
         assert!(!cfg.stop_running_lanes_on_shutdown);
         let rt = GatedPosixRuntime::new(52_900, 1, None);
-        let start = |ts| {
-            builder(
-                tmp.path(),
-                cfg.clone(),
-                RecordingBroker::new(),
-                rt.clone(),
-                ts,
-            )
-            .start()
-        };
+        let broker = RecordingBroker::new();
+        let start = |ts| builder(tmp.path(), cfg.clone(), broker.clone(), rt.clone(), ts).start();
         let h = start(T0).await.unwrap();
         register_repo(h.socket_path(), None, &"a".repeat(40), CFG_YAML).await;
         let slot_outside_pool = rt.port_allocator().config().max_slots;
         let (row, child, exited) = reattach_test_lane(&h, &rt, slot_outside_pool).await;
         assert_eq!(rt.port_allocator().allocated_count(), 0);
         let id = row.attempt_id.clone();
+        let cap = Uuid::parse_str(row.capability_id.as_deref().unwrap()).unwrap();
         let selector = foremand::LaneSelector::AttemptId(id.clone());
         let lifecycle = h.try_lifecycle().unwrap();
 
@@ -4493,6 +4542,7 @@ async fn parking_a_lane_without_a_port_lease_stops_its_process_before_forgetting
             }
             assert_eq!(get_lane(&h, &id).await, row);
             if case == CallerCancelledThenExits {
+                let revoke = broker.gate_revoke(cap);
                 let writer = BlockedWriter::block(&h).await;
                 stop.release.send(()).unwrap();
                 tokio::time::pause();
@@ -4504,6 +4554,11 @@ async fn parking_a_lane_without_a_port_lease_stops_its_process_before_forgetting
                 assert_eq!(get_lane(&h, &id).await, row);
                 drop(parking);
                 writer.release().await;
+                revoke.entered.await.unwrap();
+                let finished = broker.revoke_finished.notified();
+                revoke.release.send(()).unwrap();
+                finished.await;
+                assert!(broker.is_revoked(cap));
             } else {
                 stop.release.send(()).unwrap();
                 parking.await.unwrap();
@@ -4853,10 +4908,12 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
             let github = Arc::new(MockTrackerClient::new(1));
             let clock = AtomicClock::arc(T0);
             let broker = Arc::new(InMemoryBrokerClient::with_clock(clock.clone()));
+            let provenance = Arc::new(InMemoryReviewerProvenance::new());
             let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt.clone(), T0)
                 .with_clock(clock.clone())
                 .with_broker(broker)
                 .with_tracker_write(github.clone())
+                .with_reviewer_provenance(provenance.clone())
                 .start()
                 .await
                 .unwrap();
@@ -4871,6 +4928,7 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
             let exit = rt.gate_next_exit();
             let launched = launch_one(sock, 42).await;
             let id = jstr(&launched, "attempt_id");
+            provenance.record(name, 52, &head, &id);
             let running = get_lane(&h, &id).await;
             let pid = running.pid.unwrap();
             let stop = rt.gate_stop(ProcessIdentity {
@@ -4957,10 +5015,12 @@ async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
         cfg.webhook.secret = Some(SecretString::from("approval-test"));
         let rt = GatedPosixRuntime::new(52_500, 2, None);
         let github = Arc::new(MockTrackerClient::new(1));
+        let provenance = Arc::new(InMemoryReviewerProvenance::new());
         let clock = AtomicClock::arc(T0);
         let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt.clone(), T0)
             .with_clock(clock.clone())
             .with_tracker_write(github.clone())
+            .with_reviewer_provenance(provenance.clone())
             .with_merge_planner(Arc::new(crate::webhooks_sync::ApproveMergePlan))
             .start()
             .await
@@ -4976,6 +5036,7 @@ async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
             rt.gate_next_exit()
         };
         let id = jstr(&launch_one(sock, 42).await, "attempt_id");
+        provenance.record(name, 52, &head, &id);
 
         let mut pull = store_pull(name, 52, &head, &base);
         pull.closing_issues = vec![42];

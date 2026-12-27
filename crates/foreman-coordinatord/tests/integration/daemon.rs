@@ -18,7 +18,7 @@ use foreman_coordinatord::state::{Reservation, Work, WorkState};
 use serde_json::{Value, json};
 
 use crate::support::{
-    DRAFT, Facts, HEAD, ISSUE, JUDGE, Launch, MAIN, NOW, PR, REPO_CONFIG, World, check, file,
+    DRAFT, Facts, HEAD, ISSUE, JUDGE, Launch, MAIN, NOW, PR, REPO, REPO_CONFIG, World, check, file,
     issue, pass_verdict,
 };
 
@@ -1511,6 +1511,200 @@ fn any_armed_pull_request_halts_admissions() {
         assert_eq!(world.facts().launches(), 0, "{name}");
         assert_eq!(world.facts().count("stop"), stops, "{name}");
         assert_eq!(world.alerts(), ["pre_armed_pr_halted"], "{name}");
+    }
+}
+
+#[test]
+fn scoped_pr_only_protection_ignores_proven_unrelated_armed_prs_and_fails_closed() {
+    type Setup = fn(&mut Facts);
+    let foreign_pr = 88_u64;
+    fn unrelated_armed_pr(facts: &mut Facts) {
+        facts.issues.insert(
+            9001,
+            issue(9001, "Normal bug", &["area: web", "priority: p2"], ""),
+        );
+        facts.pulls.insert(
+            88,
+            json!({
+                "number": 88, "state": "open", "draft": false,
+                "auto_merge": {"merge_method": "squash"},
+                "mergeable": true, "changed_files": 1,
+                "updated_at": "2027-01-15T08:05:00Z",
+                "head": {"sha": HEAD, "ref": "fix/9001-unrelated"}, "base": {"ref": "main"},
+                "body": "Closes #9001",
+            }),
+        );
+        facts.closing_links.insert(
+            88,
+            json!({
+                "state": "OPEN", "headRefOid": HEAD, "headRefName": "fix/9001-unrelated",
+                "updatedAt": "2027-01-15T08:05:00Z",
+                "closingIssuesReferences": {
+                    "pageInfo": {"hasNextPage": false},
+                    "nodes": [{"number": 9001, "repository": {"nameWithOwner": REPO}}],
+                }
+            }),
+        );
+    }
+
+    let cases: [(&str, Setup, bool); 14] = [
+        ("proven unrelated armed PR", |_| {}, false),
+        (
+            "no local lane but perf-regression closing issue",
+            |facts| {
+                facts.pulls.get_mut(&88).unwrap()["head"]["ref"] = json!("fix/3576-perf");
+                facts.closing_links.get_mut(&88).unwrap()["headRefName"] = json!("fix/3576-perf");
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["nodes"] =
+                    json!([{"number": ISSUE, "repository": {"nameWithOwner": REPO}}]);
+            },
+            true,
+        ),
+        (
+            "unbound live local lane matching unrelated issue",
+            |facts| {
+                facts.lanes.push(json!({
+                    "attempt_id": "attempt-unbound", "repo": REPO, "issue": 9001,
+                    "attempt_num": 1, "state": "running", "route": "claude", "account": "primary",
+                    "pr_number": null, "started_at": "2027-01-15T08:00:00Z",
+                }));
+            },
+            true,
+        ),
+        (
+            "multiple closing issues where one is perf-regression",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["nodes"] = json!([
+                    {"number": 9001, "repository": {"nameWithOwner": REPO}},
+                    {"number": ISSUE, "repository": {"nameWithOwner": REPO}},
+                ]);
+            },
+            true,
+        ),
+        (
+            "truncated closing links fail closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["pageInfo"]
+                    ["hasNextPage"] = json!(true);
+            },
+            true,
+        ),
+        (
+            "failed GraphQL closing-link read fails closed",
+            |facts| {
+                facts.graphql_down = true;
+            },
+            true,
+        ),
+        (
+            "empty closing links with branch hint fail closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["nodes"] =
+                    json!([]);
+            },
+            true,
+        ),
+        (
+            "cross-repo-only closing links with branch hint fail closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["nodes"] =
+                    json!([{"number": 9001, "repository": {"nameWithOwner": "other/repo"}}]);
+            },
+            true,
+        ),
+        (
+            "conflicting observed and live branch names fail closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["headRefName"] =
+                    json!("fix/9001-different");
+            },
+            true,
+        ),
+        (
+            "stale same-SHA GraphQL updatedAt fails closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["updatedAt"] =
+                    json!("2027-01-15T08:04:00Z");
+            },
+            true,
+        ),
+        (
+            "null node in closing links fails closed",
+            |facts| {
+                facts.closing_links.get_mut(&88).unwrap()["closingIssuesReferences"]["nodes"] = json!([
+                    {"number": 9001, "repository": {"nameWithOwner": REPO}},
+                    null
+                ]);
+            },
+            true,
+        ),
+        (
+            "missing labels field on live issue fails closed",
+            |facts| {
+                facts.issues.insert(
+                    9001,
+                    json!({
+                        "number": 9001,
+                        "title": "Normal bug",
+                        "state": "open",
+                        "body": "",
+                    }),
+                );
+            },
+            true,
+        ),
+        (
+            "missing freshness timestamps fail closed",
+            |facts| {
+                facts
+                    .pulls
+                    .get_mut(&88)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("updated_at");
+                facts
+                    .closing_links
+                    .get_mut(&88)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("updatedAt");
+            },
+            true,
+        ),
+        (
+            "missing branch identity fails closed",
+            |facts| {
+                facts.pulls.get_mut(&88).unwrap()["head"]["ref"] = json!("");
+                facts.closing_links.get_mut(&88).unwrap()["headRefName"] = json!("");
+            },
+            true,
+        ),
+    ];
+
+    for (name, setup, should_halt) in cases {
+        let mut world = World::new();
+        world.protect_labels = vec!["perf-regression".into()];
+        {
+            let mut facts = world.facts();
+            facts.refined("web/server/listing.ts#readPage");
+            unrelated_armed_pr(&mut facts);
+            setup(&mut facts);
+        }
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        if should_halt {
+            assert_eq!(world.facts().launches(), 0, "{name}");
+            assert_eq!(world.alerts(), ["pre_armed_pr_halted"], "{name}");
+        } else {
+            assert_eq!(world.facts().launches(), 1, "{name}");
+            assert_eq!(world.alerts(), Vec::<String>::new(), "{name}");
+            let report = world.rt.block_on(engine.emergency_stop());
+            assert!(
+                report.armed_pull_requests.contains(&foreign_pr),
+                "{name}: emergency_stop still inventories all armed PRs"
+            );
+        }
     }
 }
 

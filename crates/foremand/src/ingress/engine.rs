@@ -19,9 +19,10 @@ pub(super) use self::pulls::{
     ConflictOutcome, HeadObservation, PullTransition, PullUpdate, VisualQaInputs,
 };
 pub use self::verification::is_required_check;
-use self::verification::wake_still_applies;
 pub(super) use self::verification::{CheckUpdate, PrHydrationUpdate, VerificationResult};
-pub(crate) use self::verification::{required_checks, verification_blocks_parking};
+pub(crate) use self::verification::{
+    required_checks, verification_blocks_parking, wake_still_applies,
+};
 
 pub(super) struct TrackerStateEngine<'a> {
     ctx: &'a SyncContext,

@@ -1,8 +1,8 @@
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::{GitHubGateway, body_conflict, github_step};
+use crate::github_gateway::{GitHubGateway, LiveIssue, body_conflict, github_step};
 use crate::tracker_body::body_revision;
-use crate::tracker_ops::{LabelWrite, verify_live_body, write_label};
+use crate::tracker_ops::{LabelWrite, verify_live_body_checked, write_label_checked};
 use foreman_protocol::{RefineAction, RefineChoiceChanges, RefineLabelChanges, RefineResult};
 use foreman_store::IssueRecord;
 use serde_json::json;
@@ -28,6 +28,23 @@ pub(super) fn empty_refine_result(issue: u64, base: String, dry_run: bool) -> Re
         warnings: Vec::new(),
         founder_notices: Vec::new(),
     }
+}
+
+pub(super) fn check_live_record_exclusion(
+    core: &DaemonCore,
+    record: &IssueRecord,
+    live_meta: Option<&LiveIssue>,
+    goal: Option<&foreman_contract::goal::GoalInput>,
+) -> Option<String> {
+    if !core.effective_exclude_labels(&record.repo, goal).is_empty()
+        && live_meta.is_some_and(|meta| !meta.labels_complete)
+    {
+        return Some(format!(
+            "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
+            record.number
+        ));
+    }
+    core.excluded_issue_reason(&record.repo, record.number, &record.labels, goal)
 }
 
 pub(super) fn no_config() -> ForemandError {
@@ -61,6 +78,29 @@ pub(super) fn record_gap_findings(result: &mut RefineResult) {
         .collect();
 }
 
+pub(super) async fn publish_body_checked(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    issue: &mut IssueRecord,
+    body: String,
+    result: &mut RefineResult,
+) -> ForemandResult<Option<bool>> {
+    let written = github
+        .patch_issue(issue.number, json!({ "body": body }))
+        .await?;
+    match verify_live_body_checked(core, github, written, &body).await? {
+        Ok((stored, labels_complete)) => {
+            *issue = stored;
+            Ok(Some(labels_complete))
+        }
+        Err(mismatch) => {
+            result.action = RefineAction::Failed;
+            result.reasons.push(mismatch);
+            Ok(None)
+        }
+    }
+}
+
 pub(super) async fn publish_body(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
@@ -68,29 +108,36 @@ pub(super) async fn publish_body(
     body: String,
     result: &mut RefineResult,
 ) -> ForemandResult<bool> {
-    let written = github
-        .patch_issue(issue.number, json!({ "body": body }))
-        .await?;
-    match verify_live_body(core, github, written, &body).await? {
-        Ok(stored) => {
-            *issue = stored;
-            Ok(true)
-        }
-        Err(mismatch) => {
-            result.action = RefineAction::Failed;
-            result.reasons.push(mismatch);
-            Ok(false)
-        }
-    }
+    Ok(publish_body_checked(core, github, issue, body, result)
+        .await?
+        .is_some())
 }
 
 pub(super) async fn promote_labels(
     core: &DaemonCore,
     github: &GitHubGateway<'_>,
     mut issue: IssueRecord,
+    (goal, labels_complete): (Option<&foreman_contract::goal::GoalInput>, bool),
     result: &mut RefineResult,
 ) -> ForemandResult<()> {
     let judged_body = issue.body.clone();
+    if !core.effective_exclude_labels(&issue.repo, goal).is_empty() && !labels_complete {
+        result.action = RefineAction::Partial;
+        result.reasons.push(format!(
+            "spec-label-write-aborted: #{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
+            issue.number
+        ));
+        return Ok(());
+    }
+    if let Some(excluded) =
+        core.excluded_issue_reason(&issue.repo, issue.number, &issue.labels, goal)
+    {
+        result.action = RefineAction::Partial;
+        result
+            .reasons
+            .push(format!("spec-label-write-aborted: {excluded}"));
+        return Ok(());
+    }
     for (label, wanted) in [("spec: ready", true), ("spec: draft", false)] {
         let added = [label.to_owned()];
         let write = if wanted {
@@ -98,14 +145,28 @@ pub(super) async fn promote_labels(
         } else {
             LabelWrite::Remove(label)
         };
-        let written = write_label(core, github, &issue, write).await;
+        let written = write_label_checked(core, github, &issue, write).await;
         let failure = match github_step(written)? {
-            Ok(current) => {
+            Ok((current, labels_complete)) => {
                 issue = current;
-                body_conflict(&issue, &judged_body).or_else(|| {
-                    (has_spec_label(&issue.labels, label) != wanted)
-                        .then(|| format!("GitHub does not show the change to {label:?}"))
-                })
+                body_conflict(&issue, &judged_body)
+                    .or_else(|| {
+                        (!core.effective_exclude_labels(&issue.repo, goal).is_empty()
+                            && !labels_complete)
+                            .then(|| {
+                                format!(
+                                    "#{} labels are incomplete on GitHub; cannot verify default_exclude_labels",
+                                    issue.number
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        core.excluded_issue_reason(&issue.repo, issue.number, &issue.labels, goal)
+                    })
+                    .or_else(|| {
+                        (has_spec_label(&issue.labels, label) != wanted)
+                            .then(|| format!("GitHub does not show the change to {label:?}"))
+                    })
             }
             Err(err) => Some(err.to_string()),
         };

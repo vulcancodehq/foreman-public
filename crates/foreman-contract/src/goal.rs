@@ -119,6 +119,7 @@ pub struct GoalSelectors {
     pub types: Vec<String>,
     pub priorities: Vec<String>,
     pub labels: Vec<String>,
+    pub exclude_labels: Vec<String>,
     pub milestones: Vec<String>,
     pub issues: Vec<u64>,
     pub under: Vec<u64>,
@@ -129,6 +130,7 @@ impl GoalSelectors {
         self.types.is_empty()
             && self.priorities.is_empty()
             && self.labels.is_empty()
+            && self.exclude_labels.is_empty()
             && self.milestones.is_empty()
             && self.issues.is_empty()
             && self.under.is_empty()
@@ -146,7 +148,7 @@ pub fn goal_from_selectors(selectors: &GoalSelectors) -> Result<Option<GoalInput
             serde_json::json!({ "any": values.iter().map(|v| serde_json::json!({ key: v })).collect::<Vec<_>>() })
         })
     }
-    let dimensions: Vec<Value> = [
+    let mut dimensions: Vec<Value> = [
         strings("type", &selectors.types),
         strings("priority", &selectors.priorities),
         strings("label", &selectors.labels),
@@ -157,6 +159,9 @@ pub fn goal_from_selectors(selectors: &GoalSelectors) -> Result<Option<GoalInput
     .into_iter()
     .flatten()
     .collect();
+    for label in &selectors.exclude_labels {
+        dimensions.push(serde_json::json!({ "not": { "label": label } }));
+    }
     if dimensions.is_empty() {
         return Ok(None);
     }

@@ -156,7 +156,7 @@ async fn resolve_confirm(
     if !pull.state.eq_ignore_ascii_case("merged") {
         return Ok(Err("pr-not-merged"));
     }
-    if live.as_ref().is_some_and(|l| l.closing_issues_truncated) {
+    if live.as_ref().is_some_and(|l| !l.closing_issues_complete) {
         return Ok(Err("closing-issues-truncated"));
     }
     let Some((merge, _)) = merged_revision(&pull, live.as_ref()) else {

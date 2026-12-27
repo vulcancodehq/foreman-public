@@ -32,8 +32,14 @@ pub(super) async fn handle_handover_generate(
         .load_repo_state_with_freshness(&record, true, None)
         .await?;
     let snapshot = loaded.build_snapshot(&record);
+    let exclude_issues = core.excluded_issue_numbers(name, &loaded.issues, goal.as_ref());
     let plan = loaded
-        .plan(&record, goal.as_ref(), p.today.as_deref())?
+        .plan(
+            &record,
+            goal.as_ref(),
+            Some(&exclude_issues),
+            p.today.as_deref(),
+        )?
         .plan;
     let scoped: Option<BTreeSet<u64>> = plan.scope.as_ref().map(|scope| {
         let mut set: BTreeSet<_> = effective_goal(scope).into_iter().collect();

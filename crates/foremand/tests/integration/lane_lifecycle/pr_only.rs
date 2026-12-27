@@ -67,6 +67,7 @@ struct Rig {
     daemon: ForemandDaemon,
     runtime: Arc<GatedPosixRuntime>,
     github: Arc<MockTrackerClient>,
+    provenance: Arc<InMemoryReviewerProvenance>,
     clock: Arc<AtomicClock>,
     head: String,
     base: String,
@@ -74,6 +75,21 @@ struct Rig {
 
 impl Rig {
     async fn start(root: &Path, cfg: DaemonConfig, config_yaml: &str) -> Self {
+        Self::start_with_provenance(
+            root,
+            cfg,
+            config_yaml,
+            Arc::new(InMemoryReviewerProvenance::new()),
+        )
+        .await
+    }
+
+    async fn start_with_provenance(
+        root: &Path,
+        cfg: DaemonConfig,
+        config_yaml: &str,
+        provenance: Arc<InMemoryReviewerProvenance>,
+    ) -> Self {
         let runtime = GatedPosixRuntime::new(52_700, 4, None);
         let github = Arc::new(MockTrackerClient::new(1));
         let clock = AtomicClock::arc(T0);
@@ -82,6 +98,7 @@ impl Rig {
             .with_clock(clock.clone())
             .with_broker(broker)
             .with_tracker_write(github.clone())
+            .with_reviewer_provenance(provenance.clone())
             .with_merge_planner(Arc::new(crate::webhooks_sync::ApproveMergePlan))
             .start()
             .await
@@ -93,6 +110,7 @@ impl Rig {
             daemon,
             runtime,
             github,
+            provenance,
             clock,
             head,
             base,
@@ -343,6 +361,7 @@ fn pr_only_approval_ends_in_an_unarmed_hand_back_and_never_arms_or_merges() {
         let lane_sock = rig.daemon.lane_socket_path().unwrap().to_owned();
         let exit = rig.runtime.gate_next_successful_exit();
         let id = jstr(&launch_one(&sock, 42).await, "attempt_id");
+        rig.provenance.record(NAME, PR, &rig.head, &id);
         rig.open_pull(false).await;
 
         rig.check("approval", "Pair review", "success").await;
@@ -363,6 +382,7 @@ fn pr_only_approval_ends_in_an_unarmed_hand_back_and_never_arms_or_merges() {
                 dry_run,
                 environment_resolved: false,
                 performance_measured: false,
+                confirm_unlinked: false.into(),
             };
             let result = handle_rearm(rig.daemon.core(), params).await.unwrap();
             assert_eq!(result.results.len(), 1);
@@ -639,6 +659,7 @@ fn an_exit_hands_over_a_ready_pull_and_still_asks_what_it_must() {
             let rig = Rig::start(tmp.path(), harness_cfg(tmp.path(), &script), CFG_YAML).await;
             let launched = launch_one(rig.daemon.socket_path(), 42).await;
             let id = jstr(&launched, "attempt_id");
+            rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
             rig.pull_event("state", "edited", |pull| pull["draft"] = json!(draft))
                 .await;
@@ -704,6 +725,7 @@ fn a_resumed_lane_that_ends_otherwise_takes_its_hand_back_with_it() {
             let mut rig = Rig::start(tmp.path(), cfg(), CFG_YAML).await;
             let launched = launch_one(rig.daemon.socket_path(), 42).await;
             let id = jstr(&launched, "attempt_id");
+            rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
             rig.check("approval", "Pair review", "success").await;
             gate.signal().unwrap();
@@ -770,8 +792,10 @@ fn an_exit_with_several_open_pulls_hands_back_only_the_one_it_names() {
             let mut rig = Rig::start(tmp.path(), cfg(), CFG_YAML).await;
             let launched = launch_one(rig.daemon.socket_path(), 42).await;
             let id = jstr(&launched, "attempt_id");
+            rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
             let sibling = "d".repeat(40);
+            rig.provenance.record(NAME, 53, &sibling, &id);
             rig.other_pull_event("sibling", "opened", 53, |pull| {
                 pull["head"] = json!({ "sha": sibling, "ref": "feat/42-again" });
             })
@@ -867,16 +891,25 @@ fn a_lane_that_ended_while_the_daemon_was_down_is_handed_over_at_startup() {
             };
             persist_test_lane_process(&rig.daemon, lane, gone, 0, 52_700).await;
             rig.open_pull(false).await;
+            let provenance = Arc::clone(&rig.provenance);
+            provenance.record(NAME, PR, &rig.head, &id);
             if several {
                 let mut sibling = store_pull(NAME, 53, &"d".repeat(40), &rig.base);
                 sibling.closing_issues = vec![42];
+                provenance.record(NAME, 53, &sibling.head_sha, &id);
                 put_pull(&rig.daemon, sibling).await;
             }
             rig.check("approval", "Pair review", "success").await;
             assert!(rig.notices("").await.is_empty());
             rig.daemon.shutdown().await.unwrap();
 
-            rig = Rig::start(tmp.path(), pr_only_cfg(tmp.path()), CFG_YAML).await;
+            rig = Rig::start_with_provenance(
+                tmp.path(),
+                pr_only_cfg(tmp.path()),
+                CFG_YAML,
+                provenance,
+            )
+            .await;
             let lane = get_lane(&rig.daemon, &id).await;
             assert_eq!((lane.state, lane.pr_number), (LaneState::Exited, bound));
             rig.check("replay", "Pair review", "success").await;
@@ -899,6 +932,7 @@ fn only_a_handed_back_pull_leaves_the_disarm_alerts() {
             let sock = rig.daemon.socket_path();
             let exit = rig.runtime.gate_next_successful_exit();
             let id = jstr(&launch_one(sock, 42).await, "attempt_id");
+            rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
             rig.pull_event("bound", "edited", |_| {}).await;
             if pr_only {
@@ -959,7 +993,11 @@ fn a_clean_pull_is_merged_directly_only_outside_pr_only_mode() {
                     Err(ForemandError::GitHub(GitHubError::GraphQl { errors }))
                 })
             }));
-            launch_one(rig.daemon.socket_path(), 42).await;
+            let id = jstr(
+                &launch_one(rig.daemon.socket_path(), 42).await,
+                "attempt_id",
+            );
+            rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
             rig.check("approval", "Pair review", "success").await;
             let params = RearmParams {
@@ -968,6 +1006,7 @@ fn a_clean_pull_is_merged_directly_only_outside_pr_only_mode() {
                 dry_run: false,
                 environment_resolved: false,
                 performance_measured: false,
+                confirm_unlinked: false.into(),
             };
             if pr_only {
                 let rearmed = handle_rearm(rig.daemon.core(), params).await.unwrap();
@@ -1084,6 +1123,7 @@ async fn without_visual_qa_an_approval_still_settles_and_nothing_asks_foreman_qa
     let sock = rig.daemon.socket_path();
     let _exit = rig.runtime.gate_next_exit();
     let id = jstr(&launch_one(sock, 42).await, "attempt_id");
+    rig.provenance.record(NAME, PR, &rig.head, &id);
     rig.open_pull(false).await;
     rig.check("approval", "Pair review", "success").await;
     assert_eq!(

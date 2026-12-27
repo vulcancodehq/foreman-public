@@ -16,7 +16,7 @@ use foreman_runtime::PrivilegeStrategy;
 use foreman_store::{LaneRecord, LaneRoleSelection, PullRecord, RepoRecord, is_active_lane_state};
 use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
-use crate::core::LoadedRepoState;
+use crate::core::{DaemonCore, LoadedRepoState};
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
     LaneInvocationMode, LaneRole, NativeHarnessInvocation, NativeInvocationRequest,
@@ -64,6 +64,23 @@ impl AdmissionContext {
             let scope = resolve_goal_with_config(&self.snapshot, goal, self.settings.as_ref().ok())
                 .map_err(|e| ForemandError::Plan(e.to_string()))?;
             if let Some(reason) = issues.iter().find_map(|&issue| outside_goal(&scope, issue)) {
+                return Err(ForemandError::OutsideGoal(reason));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_default_exclude_labels(
+        &self,
+        core: &DaemonCore,
+        goal: Option<&GoalInput>,
+        issues: &[u64],
+    ) -> ForemandResult<()> {
+        let repo = &self.snapshot.repo;
+        for &number in issues {
+            if let Some(issue) = self.snapshot.issues.iter().find(|row| row.number == number)
+                && let Some(reason) = core.excluded_issue_reason(repo, number, &issue.labels, goal)
+            {
                 return Err(ForemandError::OutsideGoal(reason));
             }
         }

@@ -414,6 +414,25 @@ impl Store {
             .await
     }
 
+    /// Inserts a notice and its event atomically only when `notice.notice_id` is not already
+    /// present, so concurrent reconciliation cannot overwrite richer notes or emit a duplicate.
+    pub async fn insert_notice_if_absent_with_event(
+        &self,
+        notice: NoticeRecord,
+        event: NewEvent,
+        now: i64,
+    ) -> StoreResult<Option<(i64, EventPruneStats)>> {
+        self.write_tx_with_optional_event(now, move |tx| {
+            if Self::notice_exists_on(tx, &notice.notice_id)? {
+                return Ok(None);
+            }
+            Self::upsert_notice_in_tx(tx, notice)?;
+            Ok(Some(((), event)))
+        })
+        .await
+        .map(|opt| opt.map(|((), seq, stats)| (seq, stats)))
+    }
+
     /// Commits a parked lane's resume notice and event together with the lanes that `settled`
     /// lists, so repeating an interrupted wake cannot announce the lane again.
     pub async fn upsert_notice_settling_lanes(
@@ -430,7 +449,49 @@ impl Store {
         .await
     }
 
-    fn upsert_notice_in_tx(tx: &Transaction<'_>, notice: NoticeRecord) -> StoreResult<()> {
+    /// Like [`Self::upsert_notice_settling_lanes`], but verifies `predicate` against the current
+    /// pull and lane rows inside the same write transaction before persisting anything.
+    pub async fn upsert_notice_settling_lanes_if<P>(
+        &self,
+        notice: NoticeRecord,
+        settled: OwedFollowUp,
+        event: NewEvent,
+        (attempt_id, now, predicate): (String, i64, P),
+    ) -> StoreResult<Option<(i64, EventPruneStats)>>
+    where
+        P: FnOnce(&crate::PullRecord, &crate::LaneRecord) -> bool + Send + 'static,
+    {
+        self.write_tx_with_optional_event(now, move |tx| {
+            let Some(lane) = crate::lanes::select_lane_tx(tx, &attempt_id)? else {
+                return Ok(None);
+            };
+            let Some(pull) = Self::get_pull_on(tx, &notice.repo, settled.pr)? else {
+                return Ok(None);
+            };
+            if !predicate(&pull, &lane) {
+                return Ok(None);
+            }
+            settle_lanes_on(tx, &notice.repo, settled, now)?;
+            Self::upsert_notice_in_tx(tx, notice)?;
+            Ok(Some(((), event)))
+        })
+        .await
+        .map(|opt| opt.map(|((), seq, stats)| (seq, stats)))
+    }
+
+    pub(crate) fn notice_exists_on(tx: &Transaction<'_>, notice_id: &str) -> StoreResult<bool> {
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notices WHERE notice_id = ?1)",
+            params![notice_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub(crate) fn upsert_notice_in_tx(
+        tx: &Transaction<'_>,
+        notice: NoticeRecord,
+    ) -> StoreResult<()> {
         let issue = opt_u64_to_sql(notice.issue, "notices.issue")?;
         let pr = opt_u64_to_sql(notice.pr, "notices.pr")?;
         tx.execute(

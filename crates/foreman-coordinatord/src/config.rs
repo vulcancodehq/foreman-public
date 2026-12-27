@@ -62,6 +62,10 @@ pub struct CoordinatorConfig {
     /// Globs of files that change a schema. A pull request that touches one goes to the founder.
     #[serde(default = "default_migration_paths")]
     pub migration_paths: Vec<String>,
+    /// Opt-in protective labels for PR-only armed-PR alerts and admission halts. Empty (default)
+    /// protects every armed open pull request in the repository.
+    #[serde(default)]
+    pub pr_only_protect_labels: Vec<String>,
     /// Longest time between two checks without an event.
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u64,
@@ -172,6 +176,14 @@ impl CoordinatorConfig {
         }
         if self.reviewer_app_id == 0 || self.heartbeat_secs == 0 || self.heartbeat_secs > 3_600 {
             return refuse("reviewer_app_id and heartbeat_secs (1..=3600) must be set".into());
+        }
+        for label in &self.pr_only_protect_labels {
+            if label.trim().is_empty() || label.len() > 256 {
+                return refuse(
+                    "pr_only_protect_labels entries must be non-empty strings of at most 256 bytes"
+                        .into(),
+                );
+            }
         }
         for url in [&self.github_api_url, &self.telegram.api_url] {
             require_http(url)?;

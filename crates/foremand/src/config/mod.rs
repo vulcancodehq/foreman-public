@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
@@ -11,7 +11,9 @@ use foreman_ipc::{
     read_trusted_bytes,
 };
 use foreman_protocol::observability::LANE_LOG_DIR;
-use foreman_protocol::{BROKER_SOCKET, FOREMAND_SOCKET_FILENAME, HarnessKind, LaneAccount};
+use foreman_protocol::{
+    BROKER_SOCKET, FOREMAND_SOCKET_FILENAME, HarnessKind, LaneAccount, RepoSlug,
+};
 use foreman_runtime::seatbelt::validate_cache_root_path;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -202,6 +204,65 @@ pub enum ResumeThreadPolicy {
     FreshOnCleanCheckpoint,
 }
 
+/// Opt-in protective label scope for PR-only armed-PR notices. Empty (default) protects every
+/// armed open pull request in each repository.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(untagged)]
+pub enum PrOnlyProtectLabels {
+    Global(Vec<String>),
+    PerRepo(BTreeMap<String, Vec<String>>),
+    #[default]
+    None,
+}
+
+impl PrOnlyProtectLabels {
+    pub fn labels_for(&self, repo: &str) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Global(labels) => dedup_labels(labels),
+            Self::PerRepo(map) => repo_labels_for(map, repo),
+        }
+    }
+}
+
+/// Whether this host schedules and publishes configured `pr_check` Check Runs, read from the
+/// boolean `disable_pr_check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(from = "bool")]
+pub enum PrCheckMode {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+impl From<bool> for PrCheckMode {
+    fn from(disabled: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
+impl PrCheckMode {
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+}
+
+/// Scope of pull-request Visual QA reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualQaScope {
+    /// Reconcile Visual QA for every open pull request in tracked repositories.
+    #[default]
+    Repo,
+    /// Reconcile Visual QA only for pull requests positively owned by a local lane.
+    /// Refused if any tracked repository requires a Visual QA check to merge.
+    OwnedLanes,
+}
+
 /// Whether this host runs `foreman-qad`, read from the boolean `disable_visual_qa`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(from = "bool")]
@@ -384,6 +445,21 @@ pub struct DaemonConfig {
     /// Runs without `foreman-qad`: schedules, polls and publishes no Visual QA.
     #[serde(default, rename = "disable_visual_qa")]
     pub visual_qa: VisualQaMode,
+    /// Scope of pull-request Visual QA reconciliation (`repo` or `owned_lanes`).
+    #[serde(default)]
+    pub visual_qa_scope: VisualQaScope,
+    /// Disables configured PR diagnostic checks (`pr_check`): schedules, retries, and publishes no
+    /// Check Runs for `pr_check`.
+    #[serde(default, rename = "disable_pr_check")]
+    pub pr_check: PrCheckMode,
+    /// Per-repository labels excluded by default from planning, refinement, launch, and automatic
+    /// reconciliation/resume pickups unless explicitly overridden by a goal selector.
+    #[serde(default)]
+    pub default_exclude_labels: BTreeMap<String, Vec<String>>,
+    /// Opt-in protective labels for PR-only armed-PR alerts (either a flat list or a per-repo map).
+    /// Empty (default) protects every armed open PR in the repository.
+    #[serde(default)]
+    pub pr_only_protect_labels: PrOnlyProtectLabels,
     /// Global resource governor, build semaphore, and cross-repo quota router settings.
     pub governor: GovernorConfig,
 }
@@ -462,6 +538,10 @@ impl DaemonConfig {
             seatbelt_write_fence: false,
             disable_auto_merge: false,
             visual_qa: VisualQaMode::default(),
+            visual_qa_scope: VisualQaScope::default(),
+            pr_check: PrCheckMode::default(),
+            default_exclude_labels: BTreeMap::new(),
+            pr_only_protect_labels: PrOnlyProtectLabels::None,
             governor: GovernorConfig::default(),
         }
     }
@@ -535,6 +615,8 @@ impl DaemonConfig {
             )));
         }
         self.validate_lane_commands()?;
+        self.validate_repo_label_map("default_exclude_labels", &self.default_exclude_labels)?;
+        self.validate_pr_only_protect_labels()?;
         #[cfg(not(target_os = "macos"))]
         if self.seatbelt_write_fence {
             return Err(cfg_err("seatbelt_write_fence is only supported on macOS"));
@@ -563,6 +645,60 @@ impl DaemonConfig {
                     "caches_root must be disjoint from {}",
                     path.display()
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn default_exclude_labels_for(&self, repo: &str) -> Vec<String> {
+        repo_labels_for(&self.default_exclude_labels, repo)
+    }
+
+    pub fn pr_only_protect_labels_for(&self, repo: &str) -> Vec<String> {
+        self.pr_only_protect_labels.labels_for(repo)
+    }
+
+    fn validate_pr_only_protect_labels(&self) -> ForemandResult<()> {
+        match &self.pr_only_protect_labels {
+            PrOnlyProtectLabels::None => Ok(()),
+            PrOnlyProtectLabels::Global(labels) => {
+                for label in labels {
+                    if label.trim().is_empty() || label.len() > 256 {
+                        return Err(cfg_err(
+                            "pr_only_protect_labels entries must be non-empty strings of at most 256 bytes",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            PrOnlyProtectLabels::PerRepo(map) => {
+                self.validate_repo_label_map("pr_only_protect_labels", map)
+            }
+        }
+    }
+
+    fn validate_repo_label_map(
+        &self,
+        field: &str,
+        map: &BTreeMap<String, Vec<String>>,
+    ) -> ForemandResult<()> {
+        let mut seen = BTreeSet::new();
+        for (repo, labels) in map {
+            let slug = RepoSlug::parse(repo).map_err(|err| {
+                cfg_err(format!("{field} key {repo:?} is not a valid repo: {err}"))
+            })?;
+            let canonical = slug.canonical_key();
+            if !seen.insert(canonical.clone()) {
+                return Err(cfg_err(format!(
+                    "{field} contains duplicate repository {canonical}"
+                )));
+            }
+            for label in labels {
+                if label.trim().is_empty() || label.len() > 256 {
+                    return Err(cfg_err(format!(
+                        "{field}.{repo} labels must be non-empty strings of at most 256 bytes"
+                    )));
+                }
             }
         }
         Ok(())
@@ -619,4 +755,42 @@ fn cfg_err(reason: impl Into<String>) -> ForemandError {
     ForemandError::InvalidConfig {
         reason: reason.into(),
     }
+}
+
+fn dedup_labels(configured: &[String]) -> Vec<String> {
+    let mut labels = Vec::new();
+    for label in configured {
+        let trimmed = label.trim();
+        if !trimmed.is_empty()
+            && !labels
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            labels.push(trimmed.to_owned());
+        }
+    }
+    labels
+}
+
+pub(crate) fn repo_labels_for(map: &BTreeMap<String, Vec<String>>, repo: &str) -> Vec<String> {
+    let canonical = RepoSlug::parse(repo)
+        .map(|slug| slug.canonical_key())
+        .unwrap_or_else(|_| repo.to_ascii_lowercase());
+    let mut labels = Vec::new();
+    for (key, configured) in map {
+        let key_canon = RepoSlug::parse(key)
+            .map(|slug| slug.canonical_key())
+            .unwrap_or_else(|_| key.to_ascii_lowercase());
+        if key_canon == canonical {
+            for label in dedup_labels(configured) {
+                if !labels
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&label))
+                {
+                    labels.push(label);
+                }
+            }
+        }
+    }
+    labels
 }

@@ -284,6 +284,61 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn write_tx_with_optional_event<T, F>(
+        &self,
+        now_unix: i64,
+        mutate: F,
+    ) -> StoreResult<Option<(T, i64, EventPruneStats)>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> StoreResult<Option<(T, NewEvent)>> + Send + 'static,
+    {
+        let retention_secs = self.config().event_retention_secs;
+        let max_rows = self.config().event_max_rows;
+        self.write_tx(move |tx| {
+            let Some((value, event)) = mutate(tx)? else {
+                return Ok(None);
+            };
+            let seq = insert_event_in_tx(tx, &event)?;
+            let stats = prune_events_in_tx(tx, now_unix, retention_secs, max_rows)?;
+            Ok(Some((value, seq, stats)))
+        })
+        .await
+    }
+
+    pub(crate) async fn write_tx_with_derived_events<T, F>(
+        &self,
+        now_unix: i64,
+        mutate: F,
+    ) -> StoreResult<(T, Vec<(i64, WatchEvent)>, EventPruneStats)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> StoreResult<(T, Vec<(NewEvent, WatchEvent)>)>
+            + Send
+            + 'static,
+    {
+        let retention_secs = self.config().event_retention_secs;
+        let max_rows = self.config().event_max_rows;
+        self.write_tx(move |tx| {
+            let (value, events) = mutate(tx)?;
+            let mut committed = Vec::with_capacity(events.len());
+            for (row, event) in events {
+                let seq = insert_event_in_tx(tx, &row)?;
+                committed.push((seq, event));
+            }
+            let stats = if committed.is_empty() {
+                EventPruneStats {
+                    deleted_by_age: 0,
+                    deleted_by_cap: 0,
+                }
+            } else {
+                prune_events_in_tx(tx, now_unix, retention_secs, max_rows)?
+            };
+            Ok((value, committed, stats))
+        })
+        .await
+    }
+
     /// Returns the highest persisted `events.seq` (or `0` when the log is empty).
     pub async fn latest_event_cursor(&self) -> StoreResult<i64> {
         self.latest_event_cursor_for_repo(None).await

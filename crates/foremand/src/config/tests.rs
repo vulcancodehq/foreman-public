@@ -424,3 +424,52 @@ fn validate_production_policy_rejects_test_only_bypasses_and_accepts_isolated_mo
         assert!(ok || matches!(res, Err(ForemandError::InvalidConfig { .. })));
     }
 }
+
+#[test]
+fn multi_host_isolation_config_parses_and_validates() {
+    let yaml = "\
+disable_auto_merge: true
+disable_visual_qa: true
+disable_pr_check: true
+visual_qa_scope: owned_lanes
+default_exclude_labels:
+  Acme/App: [perf-regression, Perf-Regression]
+pr_only_protect_labels: [perf-regression]
+";
+    let cfg = DaemonConfig::from_yaml_str(yaml).unwrap();
+    assert!(cfg.pr_check.is_disabled());
+    assert_eq!(cfg.visual_qa_scope, VisualQaScope::OwnedLanes);
+    assert_eq!(
+        cfg.default_exclude_labels_for("acme/app"),
+        vec!["perf-regression".to_owned()]
+    );
+    assert_eq!(
+        cfg.pr_only_protect_labels_for("acme/app"),
+        vec!["perf-regression".to_owned()]
+    );
+
+    let per_repo = DaemonConfig::from_yaml_str(
+        "pr_only_protect_labels:\n  vulcancodehq/prospector: [perf-regression]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        per_repo.pr_only_protect_labels_for("vulcancodehq/prospector"),
+        vec!["perf-regression".to_owned()]
+    );
+    assert!(per_repo.pr_only_protect_labels_for("acme/other").is_empty());
+
+    for invalid in [
+        "default_exclude_labels:\n  not-a-repo: [perf-regression]\n",
+        "default_exclude_labels:\n  acme/app: ['   ']\n",
+        "default_exclude_labels:\n  acme/app: [a]\n  Acme/App: [b]\n",
+        "pr_only_protect_labels: ['']\n",
+    ] {
+        assert!(
+            matches!(
+                DaemonConfig::from_yaml_str(invalid),
+                Err(ForemandError::InvalidConfig { .. })
+            ),
+            "expected invalid config for:\n{invalid}"
+        );
+    }
+}

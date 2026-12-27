@@ -107,8 +107,7 @@ pub(super) fn pull_scope_refusal(
     if !pr_target_matches(live, repo, branch) {
         Some("pr-target-mismatch")
     } else {
-        live.closing_issues_truncated
-            .then_some("closing-issues-truncated")
+        (!live.closing_issues_complete).then_some("closing-issues-truncated")
     }
 }
 

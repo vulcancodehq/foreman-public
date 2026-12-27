@@ -210,7 +210,7 @@ async fn resolve_subject(
     pr: u64,
     live: &LivePull,
 ) -> ForemandResult<Option<u64>> {
-    if live.closing_issues_truncated {
+    if !live.closing_issues_complete {
         return Ok(None);
     }
     match live.closing_issues.as_slice() {

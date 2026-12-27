@@ -37,9 +37,9 @@ pub use lane_generations::{
     LaneDetailPosition, LaneLogUse, LaneTelemetry, NewLaneGeneration,
 };
 pub use lanes::{
-    ActivatedLane, DepartingProcess, FieldUpdate, LaneBindingUpdate, LaneRecord, LaneRetirement,
-    LaneRoleSelection, LaneThreadIdUpdate, LaneTransition, can_transition_lane_state,
-    is_active_lane_state,
+    ActivatedLane, DepartingProcess, ExitHandoffCommit, FieldUpdate, LaneBindingUpdate, LaneRecord,
+    LaneRetirement, LaneRoleSelection, LaneThreadIdUpdate, LaneTransition,
+    can_transition_lane_state, is_active_lane_state,
 };
 pub use migrations::{
     AppliedMigration, BUILTIN_MIGRATIONS, Migration, SchemaProfile, list_applied_migrations,

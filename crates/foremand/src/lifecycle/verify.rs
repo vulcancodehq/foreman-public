@@ -497,7 +497,7 @@ impl LaneLifecycle {
         now: i64,
         ended: EndedGenerations,
     ) -> ForemandResult<LaneState> {
-        self.settle_interrupted_lane(lane, now, None, ended).await?;
+        Box::pin(self.settle_interrupted_lane(lane, now, None, ended)).await?;
         self.settle_exit_after_merge(&lane.attempt_id).await
     }
 
@@ -536,32 +536,54 @@ impl LaneLifecycle {
             self.try_reclaim_workspace(Path::new(ws), lane.account)
                 .await;
         }
-        let cause = interrupted_exit_cause(lane, outcome);
+        let raw_cause = interrupted_exit_cause(lane, outcome);
         let subject = ExitLane::from_record(lane, attempt_uuid);
         let exit = outcome.unwrap_or(LaneExitOutcome::Unknown);
         let resolved = self
-            .resolve_exit(&subject, exit, &cause, LaneResultFile::Absent)
+            .resolve_exit(&subject, exit, &raw_cause, LaneResultFile::Absent)
             .await;
-        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &cause)));
-        let tr = if is_unspawned(lane) {
-            LaneTransition::RetiredWithoutProcess {
+        let (exits, leases) = ended.settled(Some(resolved.telemetry(&subject, &raw_cause)));
+        if is_unspawned(lane) {
+            let tr = LaneTransition::RetiredWithoutProcess {
                 ended_at: now,
-                exit_cause: cause,
-            }
-        } else {
-            LaneTransition::Exited {
-                exit_cause: Some(resolved.exit_cause(cause, self.core.config.disable_auto_merge)),
-                ended_at: now,
-                pr_number: resolved.pr(),
-            }
-        };
-        if !is_unspawned(lane) {
-            self.hand_to_founder(&subject, &resolved).await;
+                exit_cause: raw_cause,
+            };
+            let event = resolved.event(&subject, exit, now);
+            let updated = self
+                .commit_lane_transition(&lane.attempt_id, tr.ending(exits), Some(event), leases)
+                .await?;
+            return Ok(updated.state);
         }
+        let inferred = resolved.inferred_hand_back();
+        let handoff_fallback = resolved.exit_cause(raw_cause.clone(), false);
+        let handoff = self
+            .prepare_exit_handoff(&subject, &resolved, (handoff_fallback, None, now))
+            .await;
+        if handoff.is_none() {
+            self.withdraw_handoffs(&subject).await;
+        }
+        let tr = super::supervisor::exited_transition(super::supervisor::ExitTransitionSpec {
+            exit_cause: Some(
+                resolved.exit_cause(raw_cause.clone(), self.core.config.disable_auto_merge),
+            ),
+            rejected_exit_cause: Some(raw_cause),
+            ended_at: now,
+            recorded_pr: lane.pr_number,
+            resolved_pr: resolved.pr(),
+            open_pr_head: resolved.open_pr_head(),
+        });
+        let attempted_handoff = handoff.is_some();
         let event = resolved.event(&subject, exit, now);
-        let updated = self
-            .commit_lane_transition(&lane.attempt_id, tr.ending(exits), Some(event), leases)
-            .await?;
+        let (updated, handoff_recorded) = Box::pin(self.commit_exit_transition(
+            &lane.attempt_id,
+            tr.ending(exits),
+            handoff,
+            (event, inferred, leases),
+        ))
+        .await?;
+        if attempted_handoff && !handoff_recorded {
+            self.withdraw_handoffs(&subject).await;
+        }
         Ok(updated.state)
     }
     pub async fn verify_repo(&self, repo: &str, dry_run: bool) -> ForemandResult<VerifyResult> {

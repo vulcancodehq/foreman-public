@@ -942,6 +942,61 @@ fn bootstrap_startup_selects_the_digest_and_reports_errors_atomically()
 }
 
 #[test]
+fn online_plan_emits_excluded_labels_inside_plan_payload() -> Result<(), Box<dyn std::error::Error>>
+{
+    let server = MockUnixRpcServer::start("plan-exclude.sock", |op, params| {
+        assert_eq!(op, "plan");
+        assert_eq!(params["repo"], "acme/app");
+        Ok(json!({
+            "repo": "acme/app",
+            "has_invalid": false,
+            "pr_attention": [],
+            "excluded_labels": ["perf-regression"],
+            "plan": {
+                "recovery": {
+                    "stopped": false,
+                    "stops": [],
+                    "incidents": [],
+                    "associated": false,
+                    "eligible": [],
+                    "excluded": [],
+                },
+                "repo": "acme/app",
+                "today": "2027-01-15",
+                "paused": false,
+                "goal_pauses": [],
+                "max_parallel": 2,
+                "refine_ahead": 2,
+                "running": [],
+                "ready": [],
+                "batch": [],
+                "refinable": [],
+                "refine_ahead_candidates": [],
+                "refinement": { "count": 0, "candidates": [] },
+                "paused_refinable": [],
+                "human": [],
+                "excluded_labels": ["perf-regression"],
+            }
+        }))
+    });
+    let output = Command::new(foreman_bin())
+        .arg("--socket")
+        .arg(&server.socket_path)
+        .args(["plan", "acme/app", "--json"])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_OK),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let emitted: Value = serde_json::from_slice(&output.stdout)?;
+    validate_command_result("plan", &emitted)?;
+    assert_eq!(emitted["excluded_labels"], json!(["perf-regression"]));
+    Ok(())
+}
+
+#[test]
 fn reconcile_prints_info_without_reporting_findings() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockUnixRpcServer::start("reconcile.sock", |op, params| {
         if op != "reconcile" {

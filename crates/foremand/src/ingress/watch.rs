@@ -321,9 +321,10 @@ impl SyncContext {
             .as_deref()
             .and_then(|yaml| parse_config(yaml).ok());
         let snapshot = rows.build_snapshot_with_config(record, config.as_ref());
+        let exclude_issues = core.excluded_issue_numbers(repo, &rows.issues, None);
         let mut computed = config
             .as_ref()
-            .map(|_| rows.plan(record, None, None))
+            .map(|_| rows.plan(record, None, Some(&exclude_issues), None))
             .transpose()?;
         let findings = computed.as_mut().map(|plan| &mut plan.pr_attention);
         core.settle_pr_only(record, &notices, &rows, findings)

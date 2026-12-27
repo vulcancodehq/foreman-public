@@ -9,6 +9,7 @@ use super::visual::{MAX_SCENARIO_BYTES, scenario_owned_by};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
+use crate::snapshot_builder::parse_goal_param;
 use crate::tracker_ops::{norm_repo, require_pos};
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy};
 use foreman_contract::planner::state::{derive_states, lane_spec, stale_reasons};
@@ -142,9 +143,15 @@ pub async fn handle_refine_brief(
     if let Some(outside) = check_goal_scope(&snapshot, p.goal.as_ref(), p.issue)? {
         return Ok(refuse(vec![outside]));
     }
+    let goal = parse_goal_param(p.goal.as_ref())?;
     let Some(issue) = snapshot.issues.iter().find(|i| i.number == p.issue) else {
         return Ok(refuse(vec!["issue is not open".to_owned()]));
     };
+    if let Some(excluded) =
+        core.excluded_issue_reason(&repo, issue.number, &issue.labels, goal.as_ref())
+    {
+        return Ok(refuse(vec![excluded]));
+    }
     if !p.force {
         let reasons = issue_refusal(Some(issue), &running, &snapshot, Some(&cfg), true);
         if !reasons.is_empty() {

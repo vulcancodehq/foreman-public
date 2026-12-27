@@ -537,3 +537,37 @@ fn routes_rejects_duplicate_host_config_keys_at_any_depth() {
         );
     }
 }
+
+#[test]
+fn exclude_label_and_confirm_unlinked_cli_flags() {
+    let snap = repo_path("contract/examples/snapshot.json");
+    let ok = run_foreman(&[
+        "plan",
+        "--snapshot",
+        &snap,
+        "--exclude-label",
+        "priority: p1",
+        "--json",
+    ]);
+    assert_eq!(ok.status.code(), Some(EXIT_OK), "{ok:?}");
+    let planned: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    validate_command_result("plan", &planned).expect("plan conforms to schema");
+    assert!(planned["ready"].as_array().unwrap().is_empty());
+
+    let conflict = run_foreman(&[
+        "plan",
+        "--snapshot",
+        &snap,
+        "--exclude-label",
+        "priority: p2",
+        "--goal",
+        "/nonexistent.json",
+    ]);
+    assert_eq!(conflict.status.code(), Some(EXIT_USAGE_OR_ERROR));
+
+    let missing_pr = run_foreman(&["rearm", "acme/app", "--confirm-unlinked"]);
+    assert_eq!(missing_pr.status.code(), Some(EXIT_USAGE_OR_ERROR));
+    assert!(
+        String::from_utf8_lossy(&missing_pr.stderr).contains("--confirm-unlinked requires --pr")
+    );
+}

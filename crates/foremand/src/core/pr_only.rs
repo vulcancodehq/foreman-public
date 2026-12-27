@@ -11,13 +11,16 @@ use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION, RelayPolicy};
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind, PrAttentionReason, SocketEndpoint};
-use foreman_store::{LaneRecord, NoticeRecord, PullRecord, RepoRecord};
+use foreman_store::{ExitHandoffCommit, LaneRecord, NoticeRecord, PullRecord, RepoRecord};
 use serde_json::Value;
 
 use super::{DaemonCore, LoadedRepoState};
+use crate::config::VisualQaScope;
 use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::GitHubGateway;
 use crate::ingress::{required_checks, verification_blocks_parking};
 use crate::lifecycle::linked_pull;
+use crate::tracker_body::branch_issue;
 use crate::tracker_ops::approved_at_head;
 
 const POLICY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -39,6 +42,33 @@ fn handoff_id(pull: &PullRecord) -> String {
         "{HANDOFF_NOTICE}{repo}#{number}:{}",
         head_sha.to_ascii_lowercase()
     )
+}
+
+fn build_handoff_notice(pull: &PullRecord, notes: Option<&str>, now: i64) -> NoticeRecord {
+    let PullRecord {
+        repo,
+        number,
+        head_sha,
+        ..
+    } = pull;
+    let mut message = format!(
+        "PR #{number} is approved at {head_sha} and unarmed. It waits for the founder to merge it."
+    );
+    if let Some(notes) = notes {
+        message.push_str("\nNotes: ");
+        message.push_str(notes);
+    }
+    NoticeRecord {
+        notice_id: handoff_id(pull),
+        repo: repo.clone(),
+        kind: NoticeKind::Info,
+        message,
+        issue: None,
+        pr: Some(*number),
+        acknowledged: false,
+        created_at: now,
+        updated_at: now,
+    }
 }
 
 fn is_open(pull: &PullRecord) -> bool {
@@ -235,28 +265,42 @@ impl DaemonCore {
         Ok(record.is_some_and(|record| ready_for_founder(&record, pull)))
     }
 
-    /// Records that a lane left pull request `pr` to the founder. Returns false if the pull request
-    /// is no longer ready. The watch lock keeps a reconciliation from passing between the two.
-    pub(crate) async fn record_handoff(
+    /// Builds an atomic founder handoff commit checked inside the lane exit transaction against
+    /// the live stored pull row. Returns `None` if PR-only mode is disabled or the repository row
+    /// is missing.
+    pub(crate) async fn build_exit_handoff(
         &self,
         repo: &str,
         pr: u64,
-        notes: Option<&str>,
-    ) -> ForemandResult<bool> {
-        let lock = self.watch_reconcile_lock(repo);
-        let _guard = lock.lock().await;
-        let record = self.store.get_repo(repo).await?;
-        let pull = self.store.get_pull(repo, pr).await?;
-        let Some((record, pull)) = record.zip(pull) else {
-            return Ok(false);
+        expected_head: Option<String>,
+        (notes, rejected_exit_cause): (Option<String>, Option<String>),
+    ) -> ForemandResult<Option<ExitHandoffCommit>> {
+        if !self.config.disable_auto_merge {
+            return Ok(None);
+        }
+        let Some(record) = self.store.get_repo(repo).await? else {
+            return Ok(None);
         };
-        if !ready_for_founder(&record, &pull) {
-            return Ok(false);
-        }
-        if !self.is_handed_back(&pull).await? {
-            self.raise_handoff(&pull, notes).await?;
-        }
-        Ok(true)
+        let now = self.clock.now_unix();
+        Ok(Some(ExitHandoffCommit {
+            pr,
+            rejected_exit_cause,
+            fallback_notice: None,
+            build_notice: Box::new(move |pull| {
+                if let Some(head) = expected_head.as_deref()
+                    && !pull.head_sha.eq_ignore_ascii_case(head)
+                {
+                    return Ok(None);
+                }
+                if !ready_for_founder(&record, pull) {
+                    return Ok(None);
+                }
+                let notice = build_handoff_notice(pull, notes.as_deref(), now);
+                let event = super::notice_event(&notice);
+                let row = super::build_new_event(&event)?;
+                Ok(Some((notice, row, event)))
+            }),
+        }))
     }
 
     /// Withdraws the hand-back of each pull request that a lane may own, because the lane ended without
@@ -280,22 +324,9 @@ impl DaemonCore {
     }
 
     async fn raise_handoff(&self, pull: &PullRecord, notes: Option<&str>) -> ForemandResult<()> {
-        let PullRecord {
-            repo,
-            number,
-            head_sha,
-            ..
-        } = pull;
-        let mut message = format!(
-            "PR #{number} is approved at {head_sha} and unarmed. It waits for the founder to merge it."
-        );
-        if let Some(notes) = notes {
-            message.push_str("\nNotes: ");
-            message.push_str(notes);
-        }
-        let notice = (NoticeKind::Info, message);
-        self.raise_pr_only(handoff_id(pull), repo, Some(*number), notice)
-            .await
+        let now = self.clock.now_unix();
+        Box::pin(self.persist_notice_if_absent(build_handoff_notice(pull, notes, now))).await?;
+        Ok(())
     }
 
     /// Drops the disarm findings of the handed-back pull requests among `pulls`. Writes nothing.
@@ -318,6 +349,84 @@ impl DaemonCore {
         Ok(())
     }
 
+    /// Fail-closed check of whether an armed open PR falls within this host's PR-only protective
+    /// scope. When `protect_labels` is empty (default), every armed PR in the repository is
+    /// protected.
+    async fn should_protect_armed_pull(
+        &self,
+        repo: &str,
+        pull: &PullRecord,
+        rows: &LoadedRepoState,
+        protect_labels: &[String],
+    ) -> bool {
+        let issues = &rows.issues;
+        let lanes = &rows.lanes;
+        if protect_labels.is_empty() {
+            return true;
+        }
+        if lanes
+            .iter()
+            .filter(|lane| !lane.retired_without_process())
+            .any(|lane| may_own(lane.issue, lane.pr_number, pull))
+        {
+            return true;
+        }
+        let Ok(github) = GitHubGateway::for_repo(self, repo) else {
+            return true;
+        };
+        let Ok(live) = github.live_pull(pull.number).await else {
+            return true;
+        };
+        if !live.state.eq_ignore_ascii_case("open")
+            || !live.head_sha.eq_ignore_ascii_case(&pull.head_sha)
+            || !live.closing_issues_complete
+            || pull.updated_at <= 0
+            || live.updated_at < pull.updated_at
+            || live.branch.is_empty()
+            || pull.branch.is_empty()
+            || live.branch != pull.branch
+            || live.closing_issues.is_empty()
+        {
+            return true;
+        }
+        let mut linked: BTreeSet<u64> = live.closing_issues.into_iter().collect();
+        linked.extend(pull.closing_issues.iter().copied());
+        if let Some(branch_num) = branch_issue(&live.branch) {
+            linked.insert(branch_num);
+        }
+        if let Some(branch_num) = branch_issue(&pull.branch) {
+            linked.insert(branch_num);
+        }
+        if lanes.iter().any(|lane| {
+            !lane.retired_without_process()
+                && lane.pr_number.is_none()
+                && linked.contains(&lane.issue)
+        }) {
+            return true;
+        }
+        let has_protected_label = |labels: &[String]| {
+            protect_labels
+                .iter()
+                .any(|target| labels.iter().any(|lbl| lbl.eq_ignore_ascii_case(target)))
+        };
+        for number in linked {
+            if issues
+                .iter()
+                .find(|issue| issue.number == number)
+                .is_some_and(|issue| has_protected_label(&issue.labels))
+            {
+                return true;
+            }
+            let Ok(live_issue) = github.live_issue(number).await else {
+                return true;
+            };
+            if !live_issue.labels_complete || has_protected_label(&live_issue.labels) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Records each approved head that a lane left to the founder, alerts on each pull request that
     /// is armed anyway, and withdraws what no longer holds. Returns the handed-back pull requests.
     /// `known` must be read before `pulls` and `lanes`, so that a newer notice is never withdrawn.
@@ -325,10 +434,12 @@ impl DaemonCore {
         &self,
         record: &RepoRecord,
         known: &[NoticeRecord],
-        pulls: &[PullRecord],
-        lanes: &[LaneRecord],
+        rows: &LoadedRepoState,
     ) -> ForemandResult<BTreeSet<u64>> {
+        let pulls = &rows.pulls;
+        let lanes = &rows.lanes;
         let repo = &record.repo;
+        let protect_labels = self.config.pr_only_protect_labels_for(repo);
         let known: BTreeSet<_> = known
             .iter()
             .map(|notice| notice.notice_id.as_str())
@@ -338,6 +449,12 @@ impl DaemonCore {
         for pull in pulls.iter().filter(|pull| is_open(pull)) {
             let number = pull.number;
             if pull.auto_merge {
+                if !self
+                    .should_protect_armed_pull(repo, pull, rows, &protect_labels)
+                    .await
+                {
+                    continue;
+                }
                 let id = format!("{ARMED_NOTICE}{repo}#{number}");
                 if !known.contains(id.as_str()) {
                     let message = format!(
@@ -382,9 +499,7 @@ impl DaemonCore {
         if !self.config.disable_auto_merge {
             return Ok(());
         }
-        let handed_back = self
-            .reconcile_pr_only(record, known, &rows.pulls, &rows.lanes)
-            .await?;
+        let handed_back = Box::pin(self.reconcile_pr_only(record, known, rows)).await?;
         if let Some(findings) = findings {
             drop_disarmed(findings, &handed_back);
         }
@@ -452,21 +567,28 @@ impl DaemonCore {
         self.report_refusal(id, repo, failure.as_ref()).await
     }
 
-    /// Refuses a repository that arms auto-merge and requires a check nobody here publishes.
+    /// Refuses a repository that arms auto-merge and requires a check nobody here publishes, or
+    /// that requires Visual QA while `visual_qa_scope` is restricted to `owned_lanes`.
     pub(crate) fn refuse_unmergeable_visual_qa(
         &self,
         repo: &str,
         config_yaml: Option<&str>,
     ) -> ForemandResult<()> {
-        if self.config.visual_qa.is_disabled()
-            && !self.config.disable_auto_merge
-            && requires_visual_qa(config_yaml)
-        {
-            return Err(ForemandError::InvalidConfig {
-                reason: format!(
-                    "disable_visual_qa is set, but {repo} requires a Visual QA check to merge, so auto-merge would wait forever. Set disable_auto_merge too, or stop requiring the check"
-                ),
-            });
+        if requires_visual_qa(config_yaml) {
+            if self.config.visual_qa.is_disabled() && !self.config.disable_auto_merge {
+                return Err(ForemandError::InvalidConfig {
+                    reason: format!(
+                        "disable_visual_qa is set, but {repo} requires a Visual QA check to merge, so auto-merge would wait forever. Set disable_auto_merge too, or stop requiring the check"
+                    ),
+                });
+            }
+            if self.config.visual_qa_scope == VisualQaScope::OwnedLanes {
+                return Err(ForemandError::InvalidConfig {
+                    reason: format!(
+                        "visual_qa_scope `owned_lanes` is refused because {repo} requires a Visual QA check to merge; set visual_qa_scope to `repo` or make Visual QA advisory"
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -574,5 +696,293 @@ mod tests {
         }
         assert!(hand_back_holds(&[], &pull, true));
         assert!(!hand_back_holds(&[], &pull, false));
+    }
+
+    #[test]
+    fn concurrent_watch_reconcile_preserves_exit_handoff_notes_and_bound_lane_rejects_stale_head() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use foreman_protocol::observability::GenerationOutcome;
+        use foreman_protocol::{HarnessKind, WatchEvent};
+        use foreman_store::GenerationFilter;
+        use foreman_store::test_support::{make_issue, make_repo};
+        use foreman_test_support::{AtomicClock, FifoRendezvous, MockUnixRpcServer, rpc_ok};
+        use serde_json::json;
+        use tempfile::TempDir;
+
+        use crate::broker::InMemoryBrokerClient;
+        use crate::daemon::ForemandBuilder;
+        use crate::sidecar::SidecarEndpoints;
+        use crate::test_support::{InMemoryReviewerProvenance, test_daemon_config};
+
+        const REPO: &str = "acme/app";
+        const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const CFG: &str = "\
+contract: 2
+areas: [core]
+control_issue: 1
+merge:
+  method: squash
+  auto: true
+  required_checks: [Pair review]
+";
+        let tmp = TempDir::new().unwrap();
+        let relay_sock = tmp.path().join("relay.sock");
+        let _relay = MockUnixRpcServer::start_at(relay_sock.clone(), |_op, _| {
+            Ok(json!({ "status": "ok", "policy_version": 1, "pr_only": true }))
+        });
+        let mut gate1 = FifoRendezvous::open(tmp.path().join("gate-watch-race")).unwrap();
+        let mut gate2 = FifoRendezvous::open(tmp.path().join("gate-bound-race")).unwrap();
+        let marker = tmp.path().join("second-run");
+        let harness = tmp.path().join("fake-codex");
+        std::fs::write(
+            &harness,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{m}' ]; then\n  : > '{m}'\n  read -r _ < '{g1}'\n  printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Distinctive founder notes\"}}' > \"$FOREMAN_RESULT\"\nelse\n  read -r _ < '{g2}'\n  printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Notes for A\",\"findings\":[\"bound-resolved-a\"]}}' > \"$FOREMAN_RESULT\"\nfi\nexit 0\n",
+                m = marker.display(),
+                g1 = gate1.path().display(),
+                g2 = gate2.path().display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let clock = AtomicClock::arc(1_800_000_000);
+            let provenance = Arc::new(InMemoryReviewerProvenance::new());
+            let mut endpoints = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
+            endpoints.relay = relay_sock;
+            let mut cfg = test_daemon_config(tmp.path(), None);
+            std::fs::create_dir_all(cfg.roles_file_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &cfg.roles_file_path,
+                r#"{"version":1,"revision":1,"updated_at":"2026-12-10T00:00:00Z","roles":{"implementer":{"model":"gpt-6.3-astra","effort":"high"},"designer":{"model":"fable","effort":"medium"}}}"#,
+            )
+            .unwrap();
+            cfg.disable_auto_merge = true;
+            cfg.visual_qa = crate::config::VisualQaMode::Disabled;
+            cfg.default_lane_program = None;
+            cfg.default_lane_args.clear();
+            cfg.harness_commands.insert(HarnessKind::Codex, harness);
+            let daemon = ForemandBuilder::new(cfg)
+                .with_broker(Arc::new(InMemoryBrokerClient::with_clock(clock.clone())))
+                .with_clock(clock.clone())
+                .with_sidecar_endpoints(endpoints)
+                .with_reviewer_provenance(provenance.clone())
+                .start()
+                .await
+                .unwrap();
+            let core = daemon.core();
+            let sock = daemon.socket_path();
+            let repo_rec = RepoRecord {
+                default_sha: Some(BASE.into()),
+                config_yaml: Some(CFG.into()),
+                ..make_repo(REPO)
+            };
+            core.store.upsert_repo(repo_rec.clone()).await.unwrap();
+            for num in [71_u64, 72] {
+                core.store
+                    .upsert_issue(foreman_store::IssueRecord {
+                        issue_type: Some("Task".into()),
+                        milestone: Some("v1".into()),
+                        labels: vec![
+                            "area: core".into(),
+                            "priority: p1".into(),
+                            "spec: ready".into(),
+                        ],
+                        body: format!(
+                            "## Goal\nShip #{num}.\n\n## Done when\n- [ ] done\n\n## Out of scope\nNone.\n\n## Choices made\n- ok\n\n## Foreman\n```yaml\nlane:\n  base: \"{}\"\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [src/p{num}.rs]\n  reads: []\n  resources: []\n  run_surface: none\n```\n",
+                            &BASE[..7]
+                        ),
+                        ..make_issue(REPO, num, "open")
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let launched1 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [71] })).await;
+            let id1 = launched1["launched"][0]["attempt_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let head1 = "1".repeat(40);
+            let pull1 = PullRecord {
+                closing_issues: vec![71],
+                checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
+                updated_at: 1_800_000_010,
+                ..make_pull(REPO, 101, &head1, BASE)
+            };
+            core.store.upsert_pull(pull1.clone()).await.unwrap();
+            core.store
+                .set_pr_files(foreman_store::PrFilesUpdate {
+                    repo: REPO,
+                    pr_number: 101,
+                    head_sha: &head1,
+                    files: vec!["src/p71.rs".into()],
+                    updated_at: 1_800_000_010,
+                })
+                .await
+                .unwrap();
+            provenance.record(REPO, 101, &head1, &id1);
+
+            let stale_known = core.pr_only_notices(REPO).await.unwrap();
+            assert!(stale_known.is_empty());
+
+            let mut events = core.subscribe_events();
+            gate1.signal().unwrap();
+            loop {
+                if let WatchEvent::LaneExited { attempt_id, .. } = events.recv().await.unwrap().event
+                    && attempt_id.to_string() == id1
+                {
+                    break;
+                }
+            }
+            let expected_id = handoff_id(&pull1);
+            assert!(
+                core.store
+                    .acknowledge_notice(&expected_id, 1_800_000_020)
+                    .await
+                    .unwrap()
+            );
+            let rows = core.load_repo_state(&repo_rec, false).await.unwrap();
+            core.settle_pr_only(&repo_rec, &stale_known, &rows, None)
+                .await
+                .unwrap();
+
+            let notice = core.store.get_notice(&expected_id).await.unwrap().unwrap();
+            assert!(
+                notice.message.contains("Distinctive founder notes"),
+                "reconcile must preserve lane notes: {}",
+                notice.message
+            );
+            assert!(notice.acknowledged, "reconcile must preserve acknowledgment");
+            let stored_events = core.store.query_events_since(Some(REPO), 0, 100).await.unwrap();
+            let handoff_events = stored_events
+                .iter()
+                .filter(|ev| {
+                    ev.event_type == "notice_emitted" && ev.payload_json.contains(&expected_id)
+                })
+                .count();
+            assert_eq!(handoff_events, 1, "must not emit duplicate handoff event");
+
+            let launched2 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [72] })).await;
+            let id2 = launched2["launched"][0]["attempt_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let head_a = "2".repeat(39) + "a";
+            let head_b = "2".repeat(39) + "b";
+            core.store
+                .upsert_pull(PullRecord {
+                    closing_issues: vec![72],
+                    checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
+                    updated_at: 1_800_000_030,
+                    ..make_pull(REPO, 102, &head_a, BASE)
+                })
+                .await
+                .unwrap();
+            let id2_for_bind = id2.clone();
+            core.store
+                .write_tx(move |tx| {
+                    tx.execute(
+                        "UPDATE lanes SET pr_number = 102 WHERE attempt_id = ?1",
+                        (id2_for_bind,),
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            let mut events2 = core.subscribe_events();
+            let publish_guard = core.event_publish_lock.lock().await;
+            gate2.signal().unwrap();
+            loop {
+                let findings = core
+                    .store
+                    .list_findings(Some(REPO), Some(72), None)
+                    .await
+                    .unwrap();
+                if findings.iter().any(|f| f.message == "bound-resolved-a") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            core.store
+                .upsert_pull(PullRecord {
+                    closing_issues: vec![72],
+                    checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
+                    updated_at: 1_800_000_031,
+                    ..make_pull(REPO, 102, &head_b, BASE)
+                })
+                .await
+                .unwrap();
+            drop(publish_guard);
+
+            loop {
+                match events2.recv().await.unwrap().event {
+                    WatchEvent::NoticeEmitted { notice_id, .. } => {
+                        assert!(
+                            !notice_id.starts_with("pr-only-handoff:acme/app#102:"),
+                            "bound lane must not emit stale handoff notice for head B: {notice_id}"
+                        );
+                    }
+                    WatchEvent::LaneExited { attempt_id, pr, .. }
+                        if attempt_id.to_string() == id2 =>
+                    {
+                        assert_eq!(pr, Some(102));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let lane2 = core.store.get_lane(&id2).await.unwrap().unwrap();
+            assert_eq!(lane2.pr_number, Some(102));
+            assert!(
+                !lane2
+                    .exit_cause
+                    .as_deref()
+                    .unwrap_or_default()
+                    .ends_with(FOUNDER_HAND_BACK),
+                "stale bound handoff must drop founder marker: {:?}",
+                lane2.exit_cause
+            );
+            let notices2 = core.store.list_notices(Some(REPO), true).await.unwrap();
+            assert!(
+                !notices2
+                    .iter()
+                    .any(|n| n.notice_id.starts_with("pr-only-handoff:acme/app#102:")),
+                "must not create handoff notice for head B with notes from A: {notices2:?}"
+            );
+            assert!(
+                notices2
+                    .iter()
+                    .any(|n| n.notice_id == format!("lane-result:{id2}")),
+                "rejected bound handoff should record fallback lane-result notice: {notices2:?}"
+            );
+            let gens = core
+                .store
+                .list_lane_generations(
+                    GenerationFilter {
+                        attempt_id: Some(id2.clone()),
+                        ..GenerationFilter::default()
+                    },
+                    i64::MAX,
+                    None,
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(gens.len(), 1);
+            assert_eq!(gens[0].outcome, Some(GenerationOutcome::HandBack));
+            assert!(
+                !gens[0]
+                    .exit_cause
+                    .as_deref()
+                    .unwrap_or_default()
+                    .ends_with(FOUNDER_HAND_BACK)
+            );
+            daemon.shutdown().await.unwrap();
+        });
     }
 }

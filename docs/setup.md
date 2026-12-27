@@ -731,11 +731,17 @@ A host can prepare pull requests and leave every merge to the founder. It can al
 - Both daemons refuse on their own to merge a pull request or arm auto-merge. For lanes, the relay allows only `gh pr merge <pr> --disable-auto` and the GraphQL mutation `disablePullRequestAutoMerge`.
 - `foremand` asks the relay for its policy at startup, every few seconds, and before each launch and resume. If the relay is unreachable, too old or not PR-only, launches and resumes fail with `pr_only`, and one `action_required` notice in each repository says why.
 - A lane whose pull request passes Pair review exits unarmed, with the outcome `hand_back` and the cause `founder_step`. An `info` notice then marks that head as waiting for the founder. A new head, a conflict, a failed required check, a review change or a return to draft withdraws it. A draft is never handed back. Nothing is handed back either if the lane asks a question, its report disagrees with GitHub, it exits with an error, or several open pull requests name its issue and its report names none of them.
-- If someone arms a pull request on GitHub, `foremand` raises an `action_required` notice, stops the running lanes of that pull request, and refuses to launch or resume them until it is disarmed.
+- If someone arms a pull request on GitHub, `foremand` raises an `action_required` notice, stops the running lanes of that pull request, and refuses to launch or resume them until it is disarmed. When sharing a repository with another host that merges other issues, set `pr_only_protect_labels` (a label list or per-repository map) in `foremand.yml` to scope armed-PR notices to local or plausibly unbound lanes, pull requests linked to those labels, and any pull request whose live closing-issue links are missing, stale, truncated or unreadable (fail-closed).
 
 **Without Visual QA.** Set `disable_visual_qa: true` in `foremand.yml` to run without the `vulcan-qa` account and `foreman-qad`. Set `"qa_user": ""` in `diagd.json`. If `qa_user` is omitted, `foreman-diagd` also accepts a host that has no `vulcan-qa` account. `foremand` then schedules, polls and publishes no Visual QA, and `pair status-qa` reports `disabled` in its lanes.
 
 `foremand` refuses to start with `disable_visual_qa` if a registered repository lists `Visual QA` in `merge.required_checks`, because auto-merge would wait forever. If a synced configuration adds the check later, launches and resumes in that repository fail, and an `action_required` notice says why. It accepts the setting together with `disable_auto_merge`. `foreman doctor` then notes that another host must publish the check.
+
+**Multi-host isolation.** When two `foremand` hosts share a repository:
+
+- Set `default_exclude_labels: { "<owner>/<repo>": ["<label>"] }` in `foremand.yml` to exclude another host's label partition across `bootstrap`, `plan`, `refine`, `launch`, queued launches, `reconcile`, and automatic resumes without affecting global `lint`, `status` or open-PR footprint conflict checks. Explicit `--issue <N>` or `--label <LABEL>` goal selectors override the default exclusion for that command.
+- Set `disable_pr_check: true` on secondary hosts so only one host schedules, retries and publishes configured `pr_check` Check Runs.
+- Set `visual_qa_scope: owned_lanes` (default `repo`) on hosts running advisory Visual QA so they reconcile Visual QA only on pull requests positively owned by a local lane. `foremand` refuses `visual_qa_scope: owned_lanes` for any tracked repository that lists `Visual QA` in `merge.required_checks`.
 
 ## 13. Delegated authority
 

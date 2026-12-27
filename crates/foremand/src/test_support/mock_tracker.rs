@@ -53,7 +53,7 @@ impl MockIssue {
             "state": "OPEN", "title": title, "body": body,
             "issueType": kind.map(|name| json!({ "name": name })),
             "milestone": milestone.map(|title| json!({ "title": title })),
-            "labels": { "nodes": label_nodes(&labels) }, "blockedBy": { "nodes": [] },
+            "labels": { "pageInfo": { "hasNextPage": false }, "nodes": label_nodes(&labels) }, "blockedBy": { "nodes": [] },
             "updatedAt": format_rfc3339_utc(LATER_THAN_SEEDED_ROWS)
         });
         Self {

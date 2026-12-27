@@ -1,5 +1,6 @@
 use foreman_protocol::LaneState;
 use foreman_store::PullRecord;
+use tracing::debug;
 
 use crate::error::ForemandResult;
 use crate::tracker_body::branch_issue;
@@ -41,11 +42,17 @@ pub(super) fn linked_issues(pr: &PullRecord) -> impl Iterator<Item = u64> + '_ {
 
 impl LaneLifecycle {
     pub(crate) async fn bind_linked_pull(&self, pull: &PullRecord) -> ForemandResult<()> {
+        if pull.number == 0
+            || !pull.state.eq_ignore_ascii_case("open")
+            || pull.head_sha.trim().is_empty()
+        {
+            return Ok(());
+        }
         let mut issues = linked_issues(pull);
         let Some(issue) = issues.next() else {
             return Ok(());
         };
-        if pull.number == 0 || issues.any(|other| other != issue) {
+        if issues.any(|other| other != issue) {
             return Ok(());
         }
         let store = &self.core.store;
@@ -56,7 +63,7 @@ impl LaneLifecycle {
             }
         }
         let lanes = store.list_lanes_for_issue(&pull.repo, issue).await?;
-        if let Some(lane) = lanes
+        let Some(lane) = lanes
             .iter()
             .max_by_key(|lane| (!lane.retired_without_process(), lane.attempt_num))
             .filter(|lane| {
@@ -64,11 +71,45 @@ impl LaneLifecycle {
                     && lane.pr_number.is_none()
                     && lane.started_at <= pull.updated_at
             })
+        else {
+            return Ok(());
+        };
+        let corroborated = match self
+            .core
+            .review_corroborates_attempt(&pull.repo, pull.number, &pull.head_sha, &lane.attempt_id)
+            .await
         {
-            let lock = self.attempt_locks.get(lane.attempt_id.clone());
-            let _guard = lock.lock().await;
-            store.bind_lane_pr(&lane.attempt_id, pull.number).await?;
+            Ok(yes) => yes,
+            Err(error) => {
+                debug!(
+                    repo = %pull.repo,
+                    pr = pull.number,
+                    attempt_id = %lane.attempt_id,
+                    %error,
+                    "skipping PR binding because local reviewer provenance could not be verified"
+                );
+                return Ok(());
+            }
+        };
+        if !corroborated {
+            return Ok(());
         }
+        let lock = self.attempt_locks.get(lane.attempt_id.clone());
+        let _guard = lock.lock().await;
+        let still_matches = store
+            .get_pull(&pull.repo, pull.number)
+            .await?
+            .is_some_and(|current| {
+                current.state.eq_ignore_ascii_case("open")
+                    && current.head_sha.eq_ignore_ascii_case(&pull.head_sha)
+                    && linked_issues(&current).any(|n| n == issue)
+            });
+        if !still_matches {
+            return Ok(());
+        }
+        store
+            .bind_lane_pr(&lane.attempt_id, pull.number, &pull.head_sha)
+            .await?;
         Ok(())
     }
 }

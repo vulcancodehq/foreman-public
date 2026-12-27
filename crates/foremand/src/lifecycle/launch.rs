@@ -430,6 +430,10 @@ impl LaneLifecycle {
         let (repo, state) = self.load_admission_state(slug.as_str()).await?;
         let context = AdmissionContext::new(&repo, state);
         context.check_goal(goal.as_ref(), &req.issues)?;
+        context.check_default_exclude_labels(&self.core, goal.as_ref(), &req.issues)?;
+        self.core
+            .check_live_exclude_labels(&repo.repo, &req.issues, goal.as_ref())
+            .await?;
         self.core
             .refuse_unmergeable_visual_qa(&repo.repo, repo.config_yaml.as_deref())?;
         self.refuse_armed_pulls(&context, &req.issues)?;
@@ -542,6 +546,14 @@ impl LaneLifecycle {
             .check_launch_admission(repo, req.issues.len())
             .await?;
         let changed = admitted.context.refresh(&fresh_repo, state);
+        admitted.context.check_default_exclude_labels(
+            &self.core,
+            admitted.goal.as_ref(),
+            &req.issues,
+        )?;
+        self.core
+            .check_live_exclude_labels(repo, &req.issues, admitted.goal.as_ref())
+            .await?;
         self.core.require_relay_policy().await?;
         self.core
             .refuse_unmergeable_visual_qa(repo, fresh_repo.config_yaml.as_deref())?;

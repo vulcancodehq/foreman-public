@@ -95,6 +95,9 @@ pub(super) struct PrCheckJobs {
 }
 
 pub(super) fn schedule_pr_check(ctx: &SyncContext, repo: &str, pr: u64) {
+    if ctx.core.config.pr_check.is_disabled() {
+        return;
+    }
     ctx.pr_check_jobs.schedule(PullKey {
         repo: repo.to_owned(),
         pr,
@@ -102,6 +105,9 @@ pub(super) fn schedule_pr_check(ctx: &SyncContext, repo: &str, pr: u64) {
 }
 
 pub(super) fn sync_pr_checks(ctx: &SyncContext, repo: &str, open: &[PullRecord]) {
+    if ctx.core.config.pr_check.is_disabled() {
+        return;
+    }
     for pr in open {
         schedule_pr_check(ctx, repo, pr.number);
     }
@@ -153,6 +159,10 @@ impl PrCheckJobs {
     }
 
     pub(super) fn due(&self, now: i64) -> Vec<PullKey> {
+        if self.core.config.pr_check.is_disabled() {
+            self.jobs().retry_at.clear();
+            return Vec::new();
+        }
         let mut due = Vec::new();
         self.jobs().retry_at.retain(|key, at| {
             if now < *at {
@@ -165,6 +175,9 @@ impl PrCheckJobs {
     }
 
     fn defer(&self, key: &PullKey, at: i64) {
+        if self.core.config.pr_check.is_disabled() {
+            return;
+        }
         self.jobs()
             .retry_at
             .entry(key.clone())
@@ -173,7 +186,7 @@ impl PrCheckJobs {
     }
 
     pub(super) fn schedule(self: &Arc<Self>, key: PullKey) {
-        if self.stopping() {
+        if self.core.config.pr_check.is_disabled() || self.stopping() {
             return;
         }
         let jobs = Arc::downgrade(self);
@@ -185,6 +198,9 @@ impl PrCheckJobs {
     }
 
     async fn reconcile_trigger(self: &Arc<Self>, key: PullKey) {
+        if self.core.config.pr_check.is_disabled() {
+            return;
+        }
         let _guard = self.locks.get(key.clone()).lock_owned().await;
         if !self.stopping()
             && let Err(error) = self.reconcile(&key).await
@@ -198,6 +214,9 @@ impl PrCheckJobs {
     }
 
     async fn reconcile(self: &Arc<Self>, key: &PullKey) -> ForemandResult<()> {
+        if self.core.config.pr_check.is_disabled() {
+            return Ok(());
+        }
         let Some((repo, observation)) = self.observe_pull(key).await? else {
             return Ok(());
         };
@@ -653,6 +672,9 @@ impl PrCheckJobs {
         key: &PullKey,
         mut history: PullHistory,
     ) -> ForemandResult<PullHistory> {
+        if self.core.config.pr_check.is_disabled() {
+            return Ok(history);
+        }
         let Ok(github) = GitHubGateway::for_repo(&self.core, &key.repo) else {
             return Ok(history);
         };

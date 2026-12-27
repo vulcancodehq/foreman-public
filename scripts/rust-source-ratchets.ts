@@ -65,12 +65,18 @@ const ratchets = [
   },
 ] as const;
 
-export type RustSourceBudget = Record<(typeof ratchets)[number]["key"], number>;
+const OVERSIZED_TEST_LINES = 200;
+const budgetKeys = [
+  ...ratchets.map(({ key }) => key),
+  "oversizedTestFns",
+] as const;
+
+export type RustSourceBudget = Record<(typeof budgetKeys)[number], number>;
 
 export function isRustSourceBudget(
   value: Record<string, unknown>,
 ): value is Record<string, unknown> & RustSourceBudget {
-  return ratchets.every(({ key }) => {
+  return budgetKeys.every((key) => {
     const count = value[key];
 
     return typeof count === "number" && Number.isInteger(count) && count >= 0;
@@ -109,21 +115,91 @@ function splitRustSource(source: string) {
   const tokens = new RegExp(rustTokens);
   const code: string[] = [];
   const comments: string[] = [];
+  const masked: string[] = [];
   let end = 0;
   for (let token = tokens.exec(source); token; token = tokens.exec(source)) {
     const start = token.index;
-    code.push(source.slice(end, start));
+    const before = source.slice(end, start);
     if (token[0] === "/*")
       tokens.lastIndex = blockCommentEnd(source, tokens.lastIndex);
     end = tokens.lastIndex;
-    if (token[0].startsWith("/")) comments.push(source.slice(start, end));
+    const text = source.slice(start, end);
+    code.push(before);
+    masked.push(before, text.replace(/[^\n]/g, " "));
+    if (token[0].startsWith("/")) comments.push(text);
   }
   code.push(source.slice(end));
+  masked.push(source.slice(end));
 
   return {
     code: code.join(" "),
     comments: comments.join("\n"),
+    masked: masked.join(""),
   };
+}
+
+function groupEnd(masked: string, open: number): number {
+  const delimiters = /[([{]|[)\]}]/g;
+  delimiters.lastIndex = open;
+  let depth = 0;
+  for (
+    let token = delimiters.exec(masked);
+    token;
+    token = delimiters.exec(masked)
+  ) {
+    depth += "([{".includes(token[0]) ? 1 : -1;
+    if (depth === 0) return delimiters.lastIndex;
+  }
+
+  return masked.length;
+}
+
+function bodyStart(masked: string, signature: number): number | undefined {
+  const tokens = /->|\p{XID_Continue}\s*!\s*\{|[<>([{;]/gu;
+  tokens.lastIndex = signature;
+  let generics = 0;
+  for (let token = tokens.exec(masked); token; token = tokens.exec(masked)) {
+    if (token[0] === ";") return undefined;
+    if (token[0] === "{" && generics === 0) return token.index;
+    if (token[0] === "<") generics += 1;
+    else if (token[0] === ">") generics -= 1;
+    else if (token[0] !== "->")
+      tokens.lastIndex = groupEnd(masked, tokens.lastIndex - 1);
+  }
+
+  return undefined;
+}
+
+function lineCount(text: string): number {
+  return text.split("\n").length;
+}
+
+function oversizedTestFns(masked: string): string[] {
+  const testAttribute =
+    /#\s*\[\s*(?:::\s*)?(?:[\p{XID_Continue}#$]+\s*::\s*)*(?:r#)?test\s*(?=[\]([{])/gu;
+  const attribute = /\s*#\s*(?=\[)/y;
+  const signature =
+    /\s*(?:pub\s*\([^)]*\)\s*|(?:pub|const|async|unsafe|extern)\s+)*fn\s+(?<name>[^\s(<]+)/y;
+  const findings = new Set<string>();
+  for (const { index } of masked.matchAll(testAttribute)) {
+    attribute.lastIndex = index;
+    while (attribute.test(masked)) {
+      signature.lastIndex = groupEnd(masked, attribute.lastIndex);
+      attribute.lastIndex = signature.lastIndex;
+    }
+    const name = signature.exec(masked)?.groups?.["name"];
+    if (name === undefined) continue;
+    const open = bodyStart(masked, signature.lastIndex);
+    if (open === undefined) continue;
+    const span = lineCount(masked.slice(open, groupEnd(masked, open)));
+    if (span < OVERSIZED_TEST_LINES) continue;
+    const line = lineCount(masked.slice(0, signature.lastIndex));
+    findings.add(
+      `${line} ${name} (${span}-line body, limit ${OVERSIZED_TEST_LINES - 1})`,
+    );
+  }
+
+  return [...findings];
 }
 
 function scanRustSourceRatchets(cratesDir: string) {
@@ -132,6 +208,7 @@ function scanRustSourceRatchets(cratesDir: string) {
 
     return { ...rule, total: 0, files };
   });
+  const oversized: string[] = [];
   const entries = readdirSync(cratesDir, { recursive: true, encoding: "utf8" })
     .filter((e) => e.endsWith(".rs") && !e.startsWith("target/"))
     .sort((a, b) => a.localeCompare(b, "en"));
@@ -143,9 +220,19 @@ function scanRustSourceRatchets(cratesDir: string) {
       scan.total += count;
       scan.files.push(`crates/${rel} (${count})`);
     }
+    for (const finding of oversizedTestFns(parts.masked))
+      oversized.push(`crates/${rel}:${finding}`);
   }
 
-  return scans;
+  return [
+    ...scans,
+    {
+      key: "oversizedTestFns" as const,
+      label: `Rust test functions with bodies of ${OVERSIZED_TEST_LINES} or more lines`,
+      total: oversized.length,
+      files: oversized,
+    },
+  ];
 }
 
 export function checkRustSourceBudget(
@@ -159,6 +246,7 @@ export function checkRustSourceBudget(
     allowTypeComplexity: 0,
     rustfmtSkip: 0,
     fossilComments: 0,
+    oversizedTestFns: 0,
   };
   let over = false;
   let under = false;

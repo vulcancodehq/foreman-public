@@ -248,6 +248,10 @@ pub struct JobPayload {
     /// How a review of the whole PR ran, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_mode: Option<ModeSelection>,
+    /// Additions plus deletions of the whole PR at the reviewed head. A retry that keeps an earlier
+    /// mode still measures them again, so they can differ from the lines in `review_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_lines: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification: Vec<VerifiedCandidate>,
 }
@@ -310,6 +314,7 @@ pub struct LoopRound {
     /// have seen its findings, but an approval does not count.
     pub completed: bool,
     pub posted: bool,
+    pub changed_lines: Option<u64>,
     pub turns: Vec<DiscussionTurnRecord>,
 }
 

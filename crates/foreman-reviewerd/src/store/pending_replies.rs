@@ -111,11 +111,19 @@ impl ReviewerStore {
             .await
     }
 
-    pub async fn record_review_mode(&self, job_id: &str, mode: ModeSelection) -> StoreResult<()> {
+    pub async fn record_review_mode(
+        &self,
+        job_id: &str,
+        mode: ModeSelection,
+        changed_lines: Option<u64>,
+    ) -> StoreResult<()> {
         let job_id = job_id.to_owned();
         self.store
             .write_tx(move |tx| {
-                edit_payload(tx, &job_id, |payload| payload.review_mode = Some(mode))
+                edit_payload(tx, &job_id, |payload| {
+                    payload.review_mode = Some(mode);
+                    payload.changed_lines = changed_lines;
+                })
             })
             .await
     }

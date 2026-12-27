@@ -20,7 +20,7 @@ use super::review_track::{PreparedReview, ReviewMaterials, ReviewRun, ReviewTrac
 use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
 use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
-use crate::decision::after_review;
+use crate::decision::{DiffGrowth, after_review};
 use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
 use crate::prompt::{ReviewTask, build_verification_prompt};
 use crate::rpc::{
@@ -212,7 +212,7 @@ impl ReviewRun<'_> {
 
         if let Some(mode) = task.mode() {
             svc.store
-                .record_review_mode(&job.job_id, mode.clone())
+                .record_review_mode(&job.job_id, mode.clone(), task.changed_lines())
                 .await
                 .map_err(store_failed)?;
         }
@@ -239,6 +239,7 @@ impl ReviewRun<'_> {
         let result = self.settle(&inputs, &open, (out, verification))?;
         let success = self.publish(&inputs, result, &cancel).await?;
         self.record_oscillation(&success.payload);
+        self.record_diff_growth(&success.payload);
         Ok(success)
     }
 
@@ -256,6 +257,30 @@ impl ReviewRun<'_> {
                 "round": round,
                 "consecutive_heads": consecutive_heads,
                 "findings_count": findings_count,
+            }),
+        );
+    }
+
+    fn record_diff_growth(&self, payload: &JobPayload) {
+        let Some(DiffGrowth {
+            initial_lines,
+            current_lines,
+            delta_lines,
+            growth_pct,
+        }) = payload.decision.as_ref().and_then(|d| d.diff_growth)
+        else {
+            return;
+        };
+        let round = self.job.round;
+        tracing::info!(job_id = %self.job.job_id, round, initial_lines, current_lines, delta_lines, growth_pct, "review_diff_growth");
+        self.telemetry.job_scope().event(
+            "review_diff_growth",
+            json!({
+                "round": round,
+                "initial_lines": initial_lines,
+                "current_lines": current_lines,
+                "delta_lines": delta_lines,
+                "growth_pct": growth_pct,
             }),
         );
     }
@@ -312,7 +337,11 @@ impl ReviewRun<'_> {
                 .collect(),
             decision: Some(after_review(
                 history,
-                (params.scope, &inputs.prepared.anchor.head_sha),
+                (
+                    params.scope,
+                    &inputs.prepared.anchor.head_sha,
+                    inputs.task.changed_lines(),
+                ),
                 job.round,
                 &settled,
                 svc.config.max_rounds,
@@ -324,12 +353,14 @@ impl ReviewRun<'_> {
                 .map(PendingReply::of)
                 .collect(),
             review_mode: inputs.task.mode().cloned(),
+            changed_lines: inputs.task.changed_lines(),
             verification,
         };
         if svc.ensure_readable(&summary, &payload).is_err()
             && let Some(decision) = payload.decision.as_mut()
         {
             decision.oscillation_warning = None;
+            decision.diff_growth = None;
         }
         svc.ensure_readable(&summary, &payload)?;
         Ok(PanelResult {

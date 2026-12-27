@@ -2899,6 +2899,7 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
             json!({ "mode": "single", "by": "lines", "threshold": 4, "lines": 2 }),
             "{scope}"
         );
+        assert_eq!(recorded_lines(&h, &retry).await.last(), Some(&Some(4)));
 
         let (head, base) = h.pull.lock().unwrap().clone();
         let params = json!({
@@ -2920,6 +2921,161 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
         );
         h.svc.store().shutdown().await.unwrap();
     }
+}
+
+/// The changed lines that each round of the loop of `job` recorded.
+async fn recorded_lines(h: &LoopHarness, job: &Value) -> Vec<Option<u64>> {
+    let track = ReviewTrackKey::primary("acme/loop", 5);
+    let loop_id = job["loop_id"].as_str().unwrap();
+    let history = h.svc.store().loop_history(track, loop_id).await.unwrap();
+    history.rounds.iter().map(|r| r.changed_lines).collect()
+}
+
+#[tokio::test]
+async fn a_growing_pr_reports_its_growth_and_then_gets_a_boundary_audit() {
+    const BAN: &str = "do not reopen other code";
+    let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
+        cfg.review_mode = ReviewMode::Split;
+    })
+    .await;
+    let raise = |path: &str| ReviewFinding {
+        path: Some(path.to_owned()),
+        ..blocking("Found")
+    };
+    let answer = |path| {
+        let findings = vec![raise(path)];
+        Some(reviewed(ReviewVerdict::RequestChanges, "s", findings))
+    };
+    let push = |content: &str| {
+        let content = content.as_bytes();
+        let pushed = h
+            .repo
+            .commit_on_branch("feat/review", "big.txt", content, "more");
+        h.pull.lock().unwrap().0 = pushed;
+    };
+    let verified = ReviewBackendOutput {
+        answer: ReviewerAnswer::Verification {
+            summary: "verified".into(),
+            findings: vec![raise("a.txt")],
+            verification: vec![decided("correctness.1", CandidateDecision::Kept, Some(1))],
+        },
+        session_id: None,
+    };
+    let approve = || reviewed(ReviewVerdict::Approve, "fine", vec![]);
+    h.roles.lock().unwrap().extend([
+        ("correctness", Ok(answer("a.txt").unwrap())),
+        ("security", Ok(approve())),
+        ("compatibility", Ok(approve())),
+        ("verifier", Ok(verified)),
+    ]);
+    let first = h.review("full", None).await;
+    assert_eq!(first["review_mode"]["mode"], "split");
+    push(&"line\n".repeat(500));
+    let second = h.review("follow_up", answer("b.txt")).await;
+    assert!(h.last_prompt().contains(BAN));
+    push(&"line\n".repeat(501));
+    let third = h.review("follow_up", answer("c.txt")).await;
+    let prompt = h.last_prompt();
+    assert!(!prompt.contains(BAN) && prompt.contains("needs a boundary audit"));
+    assert_eq!(
+        recorded_lines(&h, &first).await,
+        [Some(2), Some(502), Some(503)]
+    );
+
+    for (job, growth) in [
+        (&first, Value::Null),
+        (
+            &second,
+            json!({ "initial_lines": 2, "current_lines": 502, "delta_lines": 500, "growth_pct": 25_000 }),
+        ),
+        (
+            &third,
+            json!({ "initial_lines": 2, "current_lines": 503, "delta_lines": 501, "growth_pct": 25_050 }),
+        ),
+    ] {
+        assert_eq!(job["loop"]["diff_growth"], growth);
+        let params = json!({ "job_id": job["job_id"], "mode": "head", "max_lines": 100 });
+        let page = h.call("reviewer.transcript", params).await;
+        assert_eq!(page["has_more"], false);
+        let mut events = page["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line.as_str().unwrap()).unwrap())
+            .filter(|record| record["event"] == "review_diff_growth");
+        let event = events.next().unwrap_or_default();
+        assert!(events.next().is_none());
+        assert_eq!(event["round"].is_null(), growth.is_null());
+        for field in [
+            "initial_lines",
+            "current_lines",
+            "delta_lines",
+            "growth_pct",
+        ] {
+            assert_eq!(event[field], growth[field], "{field}");
+        }
+        assert!(!event.to_string().contains(".txt"));
+    }
+
+    let db = rusqlite::Connection::open(h.svc.config().db_path()).unwrap();
+    let set_payload = |job: &Value, payload: &str| {
+        let sql = format!("UPDATE review_jobs SET payload_json = {payload} WHERE job_id = ?1");
+        let changed = db.execute(&sql, (job["job_id"].as_str().unwrap(),));
+        assert_eq!(changed.unwrap(), 1);
+    };
+    let with_mode = |size: &str| {
+        format!(
+            r#"'{{"findings":[],"resolutions":[],{size}"review_mode":{{"mode":"single","by":"later_review","lines":7}}}}'"#
+        )
+    };
+    let (legacy, not_utf8) = (with_mode(""), "CAST(X'FF' AS TEXT)");
+    for (payload, lines) in [
+        (legacy.as_str(), Some(7)),
+        (&with_mode(r#""changed_lines":9,"#), Some(9)),
+        (&with_mode(r#""changed_lines":null,"#), None),
+        (&with_mode(r#""changed_lines":"bad","#), None),
+        (&with_mode(r#""changed_lines":-1,"#), None),
+        (&with_mode(r#""changed_lines":1.5,"#), None),
+        ("'[]'", None),
+        ("NULL", None),
+        ("X'FF'", None),
+        (not_utf8, None),
+        ("'{'", None),
+    ] {
+        set_payload(&first, payload);
+        let recorded = recorded_lines(&h, &first).await;
+        assert_eq!(recorded, [lines, Some(502), Some(503)], "{payload}");
+    }
+    let fourth = h.review("follow_up", answer("d.txt")).await;
+    assert_eq!(fourth["state"], "completed");
+    assert_eq!(fourth["loop"]["diff_growth"], Value::Null);
+    assert!(h.last_prompt().contains(BAN));
+
+    db.execute(
+        "UPDATE review_jobs SET state = 'stale' WHERE job_id = ?1",
+        (fourth["job_id"].as_str().unwrap(),),
+    )
+    .unwrap();
+    for (payload, lines) in [
+        (legacy.as_str(), Some(7)),
+        ("'{'", None),
+        ("NULL", None),
+        ("X'FF'", None),
+        (not_utf8, None),
+    ] {
+        set_payload(&fourth, payload);
+        let recorded = recorded_lines(&h, &first).await;
+        assert_eq!(recorded, [None, Some(502), Some(503), lines], "{payload}");
+        let track = ReviewTrackKey::primary("acme/loop", 5);
+        let loop_id = first["loop_id"].as_str().unwrap();
+        let history = h.svc.store().loop_history(track, loop_id).await.unwrap();
+        let stale = history
+            .stale_review
+            .map(|(scope, mode)| (scope, mode.lines));
+        let expected = lines.map(|lines| (ReviewScope::FollowUp, lines));
+        assert_eq!(stale, expected, "{payload}");
+    }
+    h.svc.store().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -3104,7 +3260,9 @@ async fn a_review_after_an_approval_sees_only_what_the_approval_does_not_cover()
     *h.pull.lock().unwrap() = (rebased, base);
     assert_eq!(h.calls.lock().unwrap().len(), calls);
 
-    assert_eq!(h.review("rebase", approve()).await["verdict"], "approve");
+    let rebase = h.review("rebase", approve()).await;
+    assert_eq!(rebase["verdict"], "approve");
+    assert_eq!(recorded_lines(&h, &rebase).await, [Some(2), None, None]);
     let prompt = h.last_prompt();
     assert!(block(&prompt, "approved diff").contains("+v2-from-pr"));
     let base_changes = block(&prompt, "base changes");

@@ -25,6 +25,9 @@ const MAX_ALL_CARRIED_BYTES: usize = 128 * 1024;
 /// How far apart two findings in a file can be and still concern the same code.
 const MAX_HOTSPOT_LINES: u32 = 20;
 
+const MIN_BLOAT_ROUNDS: u32 = 2;
+const MIN_BLOAT_LINES: u64 = 400;
+
 const CARRIED_OVER: &str = "This review did not settle the finding, so it stays open.";
 
 /// A finding that the reviewer has neither closed nor raised again since its last approval.
@@ -163,7 +166,7 @@ pub struct Recurrence<'a> {
     pub by_lineage: bool,
 }
 
-const fn reviews_whole_pr(scope: ReviewScope) -> bool {
+pub const fn reviews_whole_pr(scope: ReviewScope) -> bool {
     matches!(
         scope,
         ReviewScope::Full | ReviewScope::FollowUp | ReviewScope::NewLoop
@@ -191,12 +194,12 @@ struct Lineage<'a> {
 }
 
 impl<'a> Lineage<'a> {
-    fn trace(rounds: &'a [LoopRound], settled: &'a SettledReview) -> Vec<Self> {
+    fn trace(rounds: &'a [LoopRound], settled: Option<&'a SettledReview>) -> Vec<Self> {
         let is_withdrawn = |index: usize, finding: &ReviewFinding| {
             rounds.get(index).is_some_and(|round| {
                 let now = settled
-                    .resolutions
-                    .iter()
+                    .into_iter()
+                    .flat_map(|settled| &settled.resolutions)
                     .find(|s| s.round == round.record.round && s.finding_id == finding.id);
                 let last = turns_of(round, finding)
                     .filter(|turn| turn.actor == DiscussionActor::Reviewer)
@@ -210,7 +213,8 @@ impl<'a> Lineage<'a> {
         let mut by_id: HashMap<&str, (usize, usize)> = HashMap::new();
         let mut by_label = HashMap::new();
         let answers = rounds.iter().map(|r| r.record.findings.as_slice());
-        for (round, findings) in answers.chain([settled.raised_findings()]).enumerate() {
+        let current = settled.map(SettledReview::raised_findings);
+        for (round, findings) in answers.chain(current).enumerate() {
             let first = all.len();
             all.extend(findings.iter().map(|finding| {
                 let parent = finding.previous.as_deref().and_then(|label| {
@@ -260,6 +264,24 @@ impl<'a> Lineage<'a> {
     }
 }
 
+/// The indices of the completed whole-PR reviews since the last approval.
+fn whole_pr_reviews(rounds: &[LoopRound]) -> Vec<usize> {
+    let since = rounds
+        .iter()
+        .rposition(LoopRound::approves)
+        .map_or(0, |i| i + 1);
+    (since..rounds.len())
+        .filter(|&i| rounds[i].completed && reviews_whole_pr(rounds[i].scope))
+        .collect()
+}
+
+/// The changed lines at the first completed whole-PR review since the last approval. `None` when no
+/// review qualifies, or when that one has no known, positive size.
+pub fn initial_lines(rounds: &[LoopRound]) -> Option<u64> {
+    let first = *whole_pr_reviews(rounds).first()?;
+    rounds[first].changed_lines.filter(|&lines| lines > 0)
+}
+
 /// Compares the review that `rounds` does not hold yet with the ones since the last approval.
 /// Reviews of one head in a row count once. Findings that a review only carried over, or that the
 /// reviewer withdrew, never count, but the ones that they raise again are still traced.
@@ -269,18 +291,43 @@ pub fn recurring_findings<'a>(
     head: &str,
     settled: &'a SettledReview,
 ) -> Option<Recurrence<'a>> {
-    if !reviews_whole_pr(scope) || head.is_empty() {
+    if !reviews_whole_pr(scope) {
         return None;
     }
-    let since = rounds
-        .iter()
-        .rposition(LoopRound::approves)
-        .map_or(0, |i| i + 1);
-    let compared: Vec<_> = (since..rounds.len())
-        .filter(|&i| rounds[i].completed && reviews_whole_pr(rounds[i].scope))
-        .collect();
+    let all = Lineage::trace(rounds, Some(settled));
+    trace_recurrence(
+        rounds,
+        &all,
+        &whole_pr_reviews(rounds),
+        (head, &[rounds.len()]),
+    )
+}
+
+/// The heads on which the blocking findings of the latest completed whole-PR review recurred.
+fn prior_oscillation_heads(rounds: &[LoopRound]) -> Option<u32> {
+    let reviews = whole_pr_reviews(rounds);
     let head_of = |index: usize| rounds[index].record.head_sha.as_str();
-    let all = Lineage::trace(rounds, settled);
+    let head = head_of(*reviews.last()?);
+    let newest = reviews
+        .iter()
+        .rposition(|&i| !head_of(i).eq_ignore_ascii_case(head))
+        .map_or(0, |i| i + 1);
+    let (older, newest) = reviews.split_at(newest);
+    let all = Lineage::trace(rounds, None);
+    trace_recurrence(rounds, &all, older, (head, newest)).map(|found| found.heads)
+}
+
+/// Follows the active findings of the `newest` reviews, all of one head, back through `compared`.
+fn trace_recurrence<'a>(
+    rounds: &[LoopRound],
+    all: &[Lineage<'a>],
+    compared: &[usize],
+    (head, newest): (&str, &[usize]),
+) -> Option<Recurrence<'a>> {
+    if head.is_empty() {
+        return None;
+    }
+    let head_of = |index: usize| rounds[index].record.head_sha.as_str();
     let active_in = |wanted: &[usize]| -> Vec<usize> {
         let found = all.iter().enumerate();
         found
@@ -288,7 +335,7 @@ pub fn recurring_findings<'a>(
             .map(|(index, _)| index)
             .collect()
     };
-    let mut newer = active_in(&[rounds.len()]);
+    let mut newer = active_in(newest);
     let mut heads = vec![head];
     let mut recurrence = None;
     let same_head = |a: &usize, b: &usize| head_of(*a).eq_ignore_ascii_case(head_of(*b));
@@ -325,6 +372,38 @@ pub fn recurring_findings<'a>(
         newer = older.into_iter().filter(|i| hits.contains(i)).collect();
     }
     recurrence
+}
+
+/// Why the next review should look for a shared cause across the whole diff. Counts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryAuditContext {
+    pub prior_oscillation_heads: Option<u32>,
+    pub initial_lines: Option<u64>,
+    pub current_lines: u64,
+    /// Completed whole-PR reviews since the last approval.
+    pub prior_whole_rounds: u32,
+}
+
+impl BoundaryAuditContext {
+    /// Due when the latest whole-PR review already saw blocking findings recur, or when the PR
+    /// ballooned over at least two of them.
+    pub fn due(rounds: &[LoopRound], current_lines: u64) -> Option<Self> {
+        let context = Self {
+            prior_oscillation_heads: prior_oscillation_heads(rounds),
+            initial_lines: initial_lines(rounds),
+            current_lines,
+            prior_whole_rounds: u32::try_from(whole_pr_reviews(rounds).len()).unwrap_or(u32::MAX),
+        };
+        (context.prior_oscillation_heads.is_some() || context.is_bloated()).then_some(context)
+    }
+
+    fn is_bloated(&self) -> bool {
+        self.prior_whole_rounds >= MIN_BLOAT_ROUNDS
+            && self.initial_lines.is_some_and(|initial| {
+                u128::from(self.current_lines) * 2 >= u128::from(initial) * 3
+                    && self.current_lines.saturating_sub(initial) >= MIN_BLOAT_LINES
+            })
+    }
 }
 
 pub fn open_findings(rounds: &[LoopRound]) -> Vec<OpenFinding<'_>> {
@@ -670,6 +749,7 @@ pub(crate) mod tests {
             scope: ReviewScope::Full,
             completed: true,
             posted: true,
+            changed_lines: None,
             turns,
         }
     }
@@ -930,6 +1010,129 @@ pub(crate) mod tests {
                 assert_eq!(findings[0]["exchanges"][1]["position"], "withdrawn");
             }
             assert_eq!(findings[1]["status"], "open");
+        }
+    }
+
+    #[test]
+    fn a_boundary_audit_is_due_after_a_prior_recurrence_or_a_ballooning_pr() {
+        use DiscussionActor::Reviewer;
+        use FindingDisposition::Withdrawn;
+        let raised = |number: u32, line, lines| {
+            let finding = ReviewFinding {
+                line: Some(line),
+                ..finding(&format!("{number}.1"), FindingSeverity::High, None)
+            };
+            LoopRound {
+                changed_lines: Some(lines),
+                ..round(number, ReviewVerdict::RequestChanges, vec![finding], vec![])
+            }
+        };
+        let apart = |lines| vec![raised(1, 100, lines), raised(2, 900, lines)];
+        let recurring = || vec![raised(1, 3, 10), raised(2, 4, 10)];
+        let and = |mut rounds: Vec<LoopRound>, more: Vec<LoopRound>| {
+            rounds.extend(more);
+            rounds
+        };
+        let scoped = |scope, round| LoopRound { scope, ..round };
+        let unfinished = |round| LoopRound {
+            completed: false,
+            ..round
+        };
+        let approval = || round(3, ReviewVerdict::Approve, vec![], vec![]);
+        let on_head2 = |mut round: LoopRound| {
+            round.record.head_sha = "HEAD2".to_owned();
+            round
+        };
+        let mut withdrawn = recurring();
+        withdrawn[1].turns = vec![turn("2.1", Reviewer, Withdrawn, "right")];
+        let mut unsized_first = apart(1_000);
+        unsized_first[0].changed_lines = None;
+        let one = || vec![raised(1, 100, 1_000)];
+        let odd = apart(1_001);
+        for (name, rounds, lines, expected) in [
+            ("no earlier round", vec![], 9_000, None),
+            ("recurring", recurring(), 10, Some((Some(2), 2))),
+            (
+                "recurring on three heads",
+                and(recurring(), vec![raised(3, 5, 10)]),
+                10,
+                Some((Some(3), 3)),
+            ),
+            (
+                "the recurring head reviewed again",
+                and(recurring(), vec![on_head2(raised(3, 5, 10))]),
+                10,
+                Some((Some(2), 3)),
+            ),
+            (
+                "one head reviewed twice",
+                vec![raised(2, 3, 10), on_head2(raised(3, 3, 10))],
+                10,
+                None,
+            ),
+            (
+                "the latest review ended the recurrence",
+                and(recurring(), vec![raised(3, 900, 10)]),
+                10,
+                None,
+            ),
+            ("withdrawn since", withdrawn, 10, None),
+            (
+                "only an unfinished review recurred",
+                vec![raised(1, 3, 10), unfinished(raised(2, 3, 10))],
+                10,
+                None,
+            ),
+            (
+                "scoped and unfinished reviews after it",
+                and(
+                    recurring(),
+                    vec![
+                        scoped(ReviewScope::CiFix, raised(3, 900, 10)),
+                        unfinished(raised(4, 900, 10)),
+                    ],
+                ),
+                10,
+                Some((Some(2), 2)),
+            ),
+            (
+                "approved since",
+                and(recurring(), vec![approval()]),
+                9_000,
+                None,
+            ),
+            ("bloat", apart(1_000), 1_500, Some((None, 2))),
+            ("below 1.5 times", apart(1_000), 1_499, None),
+            ("odd size below 1.5 times", odd.clone(), 1_501, None),
+            ("odd size at 1.5 times", odd, 1_502, Some((None, 2))),
+            ("400 lines", apart(100), 500, Some((None, 2))),
+            ("399 lines", apart(100), 499, None),
+            ("shrunk", apart(1_000), 10, None),
+            ("one earlier review", one(), 9_000, None),
+            (
+                "one eligible review among several rounds",
+                and(
+                    one(),
+                    vec![
+                        unfinished(raised(2, 900, 1_000)),
+                        scoped(ReviewScope::Rebase, raised(3, 500, 1_000)),
+                    ],
+                ),
+                9_000,
+                None,
+            ),
+            ("unknown first size", unsized_first, 9_000, None),
+            ("no first size", apart(0), 9_000, None),
+            ("largest size", apart(u64::MAX), u64::MAX, None),
+            ("overflow", apart(u64::MAX - 400), u64::MAX, None),
+            ("largest bloat", apart(400), u64::MAX, Some((None, 2))),
+        ] {
+            let got = BoundaryAuditContext::due(&rounds, lines).map(|audit| {
+                assert_eq!(audit.current_lines, lines, "{name}");
+                assert_eq!(audit.initial_lines, initial_lines(&rounds), "{name}");
+                (audit.prior_oscillation_heads, audit.prior_whole_rounds)
+            });
+            assert_eq!(got, expected, "{name}");
         }
     }
 

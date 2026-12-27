@@ -21,7 +21,7 @@ use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest};
 use crate::comparison::JobComparisonAnchor;
 use crate::config::ReviewerProfile;
 use crate::context::ReviewContext;
-use crate::history::render_history;
+use crate::history::{BoundaryAuditContext, render_history};
 use crate::prompt::{
     Blocks, ChangedRange, EarlierRounds, MAX_RANGE_BYTES, MAX_REBASE_DIFF_BYTES, ReviewTask,
     build_review_prompt,
@@ -208,13 +208,13 @@ impl ReviewRun<'_> {
             ..
         } = setup;
         let (base, head) = (&anchor.merge_base_sha, &anchor.head_sha);
-        let earlier = self.earlier_rounds(setup, open_findings).await?;
         let lines = self
             .svc
             .workspaces
             .changed_lines(&workspace.mirror_path, base, head)
             .await
             .map_err(workspace_failed)?;
+        let earlier = self.earlier_rounds(setup, open_findings, lines).await?;
         let scope = self.params.scope;
         let first = matches!(scope, ReviewScope::Full | ReviewScope::NewLoop);
         let mut docs_only = None;
@@ -251,6 +251,7 @@ impl ReviewRun<'_> {
             diff,
             earlier,
             mode,
+            changed_lines: lines,
         })
     }
 
@@ -322,6 +323,7 @@ impl ReviewRun<'_> {
         &self,
         setup: &'a PreparedReview,
         open_findings: usize,
+        changed_lines: u64,
     ) -> Result<Option<EarlierRounds<'a>>, JobFailure> {
         let PreparedReview {
             history,
@@ -364,6 +366,7 @@ impl ReviewRun<'_> {
             history: render_history(&history.rounds),
             open_findings,
             range,
+            boundary_audit: BoundaryAuditContext::due(&history.rounds, changed_lines),
         }))
     }
 

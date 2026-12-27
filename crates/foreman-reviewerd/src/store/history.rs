@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use foreman_store::StoreResult;
 use foreman_store::sql::{RowExt, query_opt, query_vec};
 use rusqlite::{Connection, Row};
+use serde_json::Value;
 
 use super::admission::{ReviewTrackKey, TrackInDb};
 use super::discussions::{TURN_COLUMNS, decode_turn};
@@ -16,6 +17,7 @@ pub(crate) struct ReviewedJob {
     pub(super) scope: ReviewScope,
     completed: bool,
     posted: bool,
+    changed_lines: Option<u64>,
     pub(super) record: Option<ReviewRoundRecord>,
 }
 
@@ -93,10 +95,20 @@ const REVIEWED_JOBS: &str =
             j.loop_id, j.head_sha, j.scope, j.state = 'completed',
             j.review_url IS NOT NULL OR r.review_url IS NOT NULL, r.job_id IS NOT NULL,
             j.kind = 'discuss', j.round, j.job_id, j.base_sha, j.base_ref_name,
-            j.merge_base_sha, j.review_url, j.updated_at
+            j.merge_base_sha, j.review_url, j.updated_at, j.payload_json
      FROM review_jobs j LEFT JOIN review_rounds r ON r.job_id = j.job_id
      WHERE j.repo = ?1 AND j.pr_number = ?2 AND j.reviewer_id = ?3
        AND (j.review_url IS NOT NULL OR r.job_id IS NOT NULL)";
+
+/// Admission shares these rows, so a payload that cannot be read only leaves the size unknown. Only a
+/// legacy payload, without the field, takes the size that selected its mode.
+fn decode_changed_lines(row: &Row<'_>) -> Option<u64> {
+    let payload: Value = serde_json::from_str(&row.get::<_, String>(26).ok()?).ok()?;
+    payload
+        .get("changed_lines")
+        .or_else(|| payload.get("review_mode")?.get("lines"))?
+        .as_u64()
+}
 
 fn decode_reviewed_job(row: &Row<'_>) -> StoreResult<ReviewedJob> {
     let loop_id: String = row.get(12)?;
@@ -125,6 +137,7 @@ fn decode_reviewed_job(row: &Row<'_>) -> StoreResult<ReviewedJob> {
         scope: row.get_enum(14)?,
         completed: row.get(15)?,
         posted: row.get(16)?,
+        changed_lines: decode_changed_lines(row),
         record,
     })
 }
@@ -194,6 +207,7 @@ impl ReviewerStore {
                             scope: job.scope,
                             completed: job.completed,
                             posted: job.posted,
+                            changed_lines: job.changed_lines,
                             turns: Vec::new(),
                         })
                     })
@@ -256,11 +270,12 @@ fn last_stale_mode(
         track.params(),
         |row| {
             if row.get_enum::<JobState>(0)? == JobState::Stale
-                && let Some(payload) = row.get::<_, Option<String>>(2)?
+                && let Ok(payload) = row.get::<_, String>(2)
             {
                 let scope = row.get_enum(1)?;
-                return Ok(JobPayload::parse(&payload)?
-                    .review_mode
+                return Ok(JobPayload::parse(&payload)
+                    .ok()
+                    .and_then(|payload| payload.review_mode)
                     .map(|mode| (scope, mode)));
             }
             Ok(None)

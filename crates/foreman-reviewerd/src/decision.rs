@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::clip_middle;
 use crate::history::{
-    SettledReview, disputed_before, normalized_path, open_findings, recurring_findings, turns_of,
+    SettledReview, disputed_before, initial_lines, normalized_path, open_findings,
+    recurring_findings, reviews_whole_pr, turns_of,
 };
 use crate::store::{
     DiscussionActor, DiscussionTurnRecord, FindingCategory, FindingDisposition, LoopHistory,
@@ -55,6 +56,34 @@ pub struct LoopDecision {
     /// Advice only: it never changes `next` or the verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oscillation_warning: Option<OscillationWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_growth: Option<DiffGrowth>,
+}
+
+/// How the PR's changed lines grew since the first completed whole-PR review after the last
+/// approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffGrowth {
+    pub initial_lines: u64,
+    pub current_lines: u64,
+    pub delta_lines: i64,
+    pub growth_pct: i64,
+}
+
+impl DiffGrowth {
+    /// `None` without a positive `initial_lines` to compare with.
+    fn between(initial_lines: u64, current_lines: u64) -> Option<Self> {
+        let saturated = |value: i128| {
+            i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+        };
+        let delta = i128::from(current_lines) - i128::from(initial_lines);
+        Some(Self {
+            initial_lines,
+            current_lines,
+            delta_lines: saturated(delta),
+            growth_pct: saturated((delta * 100).checked_div(i128::from(initial_lines))?),
+        })
+    }
 }
 
 /// Blocking findings that keep coming back on new heads, so the fixes may be oscillating.
@@ -105,6 +134,7 @@ impl LoopDecision {
             maintained: Vec::new(),
             repeated_disputes: Vec::new(),
             oscillation_warning: None,
+            diff_growth: None,
         }
     }
 
@@ -179,13 +209,16 @@ fn oscillation(
 /// Decides after a review that `history` does not hold yet.
 pub fn after_review(
     history: &LoopHistory,
-    (scope, current_head_sha): (ReviewScope, &str),
+    (scope, current_head_sha, changed_lines): (ReviewScope, &str, Option<u64>),
     round: u32,
     settled: &SettledReview,
     max_rounds: u32,
 ) -> LoopDecision {
     LoopDecision {
         oscillation_warning: oscillation(history, scope, current_head_sha, settled),
+        diff_growth: changed_lines
+            .filter(|_| reviews_whole_pr(scope))
+            .and_then(|lines| DiffGrowth::between(initial_lines(&history.rounds)?, lines)),
         ..review_decision(history, scope, round, settled, max_rounds)
     }
 }
@@ -509,7 +542,7 @@ mod tests {
             };
             let open = open_findings(&history.rounds);
             let settled = settle_review(9, findings, vec![], &open);
-            let got = after_review(&history, (scope, "head9"), 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9", None), 9, &settled, 3);
             assert_eq!((got.next, named(&got)), (next, ids), "{name}");
             let free = scope == CiFix && settled.verdict == ReviewVerdict::Approve;
             assert_eq!(got.rounds_left, 3 - spent - u32::from(!free), "{name}");
@@ -922,7 +955,7 @@ mod tests {
             };
             let open = open_findings(&history.rounds);
             let settled = settle_review(9, findings, vec![], &open);
-            let got = after_review(&history, (scope, "head9"), 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9", None), 9, &settled, 3);
             assert_eq!(got.next, next, "{name}");
             let warning = got.oscillation_warning.map(|warning| {
                 assert!(!warning.reason.is_empty(), "{name}");
@@ -935,7 +968,7 @@ mod tests {
             assert_eq!(warning, expected, "{name}");
 
             history.spent.rounds = 2;
-            let spent = after_review(&history, (scope, "head9"), 9, &settled, 3);
+            let spent = after_review(&history, (scope, "head9", None), 9, &settled, 3);
             let at_cap = if next == ReReview { HandBack } else { next };
             assert_eq!(spent.next, at_cap, "{name} at the cap");
             assert_eq!(
@@ -959,7 +992,7 @@ mod tests {
                 ..LoopHistory::default()
             };
             let settled = settle_review(2, vec![at("", new, line)], vec![], &[]);
-            let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+            let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
             got.oscillation_warning.map(|warning| warning.paths)
         };
         let lib = "src/lib.rs";
@@ -1004,7 +1037,7 @@ mod tests {
         };
         let open = open_findings(&history.rounds);
         let settled = settle_review(2, vec![blank("", "./", Some("1.1"))], vec![], &open);
-        let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+        let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
         let warning = got.oscillation_warning.unwrap();
         assert_eq!(warning.finding_ids, ["2.1"]);
         assert!(warning.paths.is_empty(), "{:?}", warning.paths);
@@ -1033,7 +1066,7 @@ mod tests {
         };
         let open = open_findings(&history.rounds);
         let settled = settle_review(2, findings(2), vec![], &open);
-        let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+        let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
         let expected: Vec<_> = (2..=COUNT).step_by(2).map(|n| format!("2.{n}")).collect();
         assert_eq!(got.oscillation_warning.unwrap().finding_ids, expected);
     }
@@ -1053,7 +1086,7 @@ mod tests {
             };
             let raised = vec![finding("", High, None)];
             let settled = settle_review(2, raised, vec![resolution], &open_findings(&rounds));
-            let got = after_review(&history, (Full, "head2"), 2, &settled, 3);
+            let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
             assert_eq!(got.oscillation_warning.is_some(), warns, "{disposition:?}");
         }
     }
@@ -1063,7 +1096,142 @@ mod tests {
         let stored = r#"{"next":"re_review","reason":"findings remain","round":2,"max_rounds":5,"rounds_left":3}"#;
         let decision: LoopDecision = serde_json::from_str(stored).unwrap();
         assert_eq!(decision.oscillation_warning, None);
+        assert_eq!(decision.diff_growth, None);
         assert_eq!(serde_json::to_string(&decision).unwrap(), stored);
+    }
+
+    #[test]
+    fn growth_compares_whole_pr_reviews_with_the_first_since_the_last_approval() {
+        use ReviewScope::{FollowUp, NewLoop, Rebase};
+        let sized = |number, changed_lines| LoopRound {
+            changed_lines,
+            ..refused(number, vec![finding("", High, None)], vec![])
+        };
+        let scoped = |scope, round| LoopRound { scope, ..round };
+        let unfinished = |round| LoopRound {
+            completed: false,
+            ..round
+        };
+        let approval = || LoopRound {
+            changed_lines: Some(50),
+            ..round(2, ReviewVerdict::Approve, vec![], vec![])
+        };
+        let thousand = || vec![sized(1, Some(1_000))];
+        for (name, rounds, scope, lines, expected) in [
+            (
+                "grown",
+                thousand(),
+                FollowUp,
+                Some(1_500),
+                Some((1_000, 500, 50)),
+            ),
+            (
+                "shrunk",
+                thousand(),
+                Full,
+                Some(800),
+                Some((1_000, -200, -20)),
+            ),
+            (
+                "unchanged",
+                thousand(),
+                NewLoop,
+                Some(1_000),
+                Some((1_000, 0, 0)),
+            ),
+            (
+                "emptied",
+                thousand(),
+                FollowUp,
+                Some(0),
+                Some((1_000, -1_000, -100)),
+            ),
+            ("size unknown now", thousand(), FollowUp, None, None),
+            ("CI fix", thousand(), CiFix, Some(1_500), None),
+            ("rebase", thousand(), Rebase, Some(1_500), None),
+            ("first review", vec![], Full, Some(1_500), None),
+            (
+                "unknown first size",
+                vec![sized(1, None), sized(2, Some(1_000))],
+                FollowUp,
+                Some(1_500),
+                None,
+            ),
+            (
+                "zero first size",
+                vec![sized(1, Some(0))],
+                FollowUp,
+                Some(9),
+                None,
+            ),
+            (
+                "compared with the first of several",
+                vec![sized(1, Some(100)), sized(2, Some(300))],
+                FollowUp,
+                Some(400),
+                Some((100, 300, 300)),
+            ),
+            (
+                "skipped rounds",
+                vec![
+                    scoped(CiFix, sized(1, Some(1))),
+                    scoped(Rebase, sized(2, Some(2))),
+                    unfinished(sized(3, Some(3))),
+                    sized(4, Some(100)),
+                ],
+                FollowUp,
+                Some(150),
+                Some((100, 50, 50)),
+            ),
+            (
+                "only an approval before",
+                vec![sized(1, Some(10)), approval()],
+                Full,
+                Some(100),
+                None,
+            ),
+            (
+                "unknown size after an approval",
+                vec![sized(1, Some(10)), approval(), sized(3, None)],
+                FollowUp,
+                Some(100),
+                None,
+            ),
+            (
+                "known size after an approval",
+                vec![sized(1, Some(10)), approval(), sized(3, Some(80))],
+                FollowUp,
+                Some(100),
+                Some((80, 20, 25)),
+            ),
+            (
+                "largest growth",
+                vec![sized(1, Some(1))],
+                FollowUp,
+                Some(u64::MAX),
+                Some((1, i64::MAX, i64::MAX)),
+            ),
+            (
+                "largest shrinkage",
+                vec![sized(1, Some(u64::MAX))],
+                FollowUp,
+                Some(0),
+                Some((u64::MAX, i64::MIN, -100)),
+            ),
+        ] {
+            let history = LoopHistory {
+                rounds,
+                ..LoopHistory::default()
+            };
+            let settled = settle_review(9, vec![finding("", High, None)], vec![], &[]);
+            let got = after_review(&history, (scope, "head9", lines), 9, &settled, 3);
+            assert_eq!(got.next, ReReview, "{name}");
+            let growth = got.diff_growth.map(|growth| {
+                assert_eq!(Some(growth.current_lines), lines, "{name}");
+                (growth.initial_lines, growth.delta_lines, growth.growth_pct)
+            });
+            assert_eq!(growth, expected, "{name}");
+        }
     }
 
     #[test]

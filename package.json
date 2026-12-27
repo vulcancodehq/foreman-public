@@ -31,6 +31,7 @@
     "check": "pnpm format:check && pnpm lint:code && pnpm typecheck && pnpm test",
     "distribute": "node scripts/distribution/generate.ts",
     "test:changed": "node scripts/test-changed.ts",
+    "test:rust:changed": "node scripts/test-rust-changed.ts",
     "verify:formal": "node scripts/verify-formal.ts",
     "verify:formal:drift": "node scripts/verify-formal.ts --check-drift",
     "test:hosts": "node --test --test-concurrency=1 test/hosts/*.test.ts"

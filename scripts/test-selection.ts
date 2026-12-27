@@ -90,6 +90,14 @@ const inventoryTests = [
     prefix: "scripts/rust-source-ratchets.ts",
     tests: ["test/rust-source-ratchets.test.ts"],
   },
+  {
+    exact: "scripts/rust-test-selection.ts",
+    tests: ["test/rust-test-selection.test.ts"],
+  },
+  {
+    exact: "scripts/test-rust-changed.ts",
+    tests: ["test/rust-test-selection.test.ts"],
+  },
   { prefix: "docs/", tests: ["test/docs.test.ts"] },
   { prefix: "README.md", tests: ["test/docs.test.ts"] },
   { prefix: "AGENTS.md", tests: ["test/docs.test.ts"] },

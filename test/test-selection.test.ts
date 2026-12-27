@@ -192,11 +192,12 @@ const cases: {
     paths: ["scripts/check-rust-invariants.ts"],
     expected: ["test/rust-source-ratchets.test.ts"],
   },
-  {
-    name: "Rust source scanner edit",
-    paths: ["scripts/rust-source-ratchets.ts"],
-    expected: ["test/rust-source-ratchets.test.ts"],
-  },
+  edited("scripts/rust-source-ratchets.ts", [
+    "test/rust-source-ratchets.test.ts",
+  ]),
+  ...["scripts/rust-test-selection.ts", "scripts/test-rust-changed.ts"].map(
+    (path) => edited(path, ["test/rust-test-selection.test.ts"]),
+  ),
   {
     name: "docs and top-level markdown edits",
     paths: ["docs/testing.md", "README.md", "AGENTS.md"],

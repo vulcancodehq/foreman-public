@@ -77,7 +77,7 @@ impl Phase {
         Self::exited(Some(outcome), cause, pr)
     }
 
-    const fn state(&self) -> (AgentState, Option<BlockedKind>) {
+    pub(super) const fn state(&self) -> (AgentState, Option<BlockedKind>) {
         match self {
             Self::Working { .. } => (AgentState::Working, None),
             Self::AskUser | Self::FounderStep | Self::HandBack { .. } | Self::NotActionable => {

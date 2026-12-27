@@ -1,8 +1,8 @@
-use foreman_protocol::LaneState;
+use foreman_protocol::{DisplayKind, LaneState};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::model::{LogEnding, LogStream, ObserverEvent, WarningKind};
+use crate::model::{LogEnding, LogLine, LogStream, ObserverEvent, WarningKind};
 
 const REPO: &str = "acme/app";
 const ID: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
@@ -155,8 +155,8 @@ fn log_records_are_parsed_whole_and_then_cut() {
     let record = log(json!({"v": 1, "gen": 2, "seq": 5, "stream": "stdout", "text": long}));
     let record = record.unwrap();
     assert_eq!(record.position, Some((2, 5)));
-    assert!(record.line.text.len() <= 4096 && record.line.text.len() > 4090);
-    assert!(record.line.text.starts_with("\"␛é"));
+    assert!(record.lines[0].text.len() <= 4096 && record.lines[0].text.len() > 4090);
+    assert!(record.lines[0].text.starts_with("\"␛é"));
 
     for (event, status, text, ending) in [
         (
@@ -177,8 +177,11 @@ fn log_records_are_parsed_whole_and_then_cut() {
         let record = log(json!({"gen": 1, "seq": 1, "stream": "meta", "event": event,
             "capture_status": status}));
         let record = record.unwrap();
-        assert_eq!((record.line.text.as_str(), record.ending), (text, ending));
-        assert_eq!(record.line.stream, LogStream::Meta);
+        assert_eq!(
+            (record.lines[0].text.as_str(), record.ending),
+            (text, ending)
+        );
+        assert_eq!(record.lines[0].stream, LogStream::Meta);
     }
 
     let start = log(
@@ -192,8 +195,8 @@ fn log_records_are_parsed_whole_and_then_cut() {
     );
     let command = log(json!({"stream": "command", "text": "no log", "event": null})).unwrap();
     assert_eq!(
-        (command.position, command.line.text),
-        (None, "no log".to_owned())
+        (command.position, command.lines[0].text.as_str()),
+        (None, "no log")
     );
     assert_eq!(log(json!({"stream": "stdout", "text": "x"})), None);
 }
@@ -243,7 +246,7 @@ fn both_sources_give_the_same_jobs() {
 }
 
 #[test]
-fn every_sidecar_record_is_one_inert_line() {
+fn a_sidecar_record_without_agent_output_is_one_inert_line() {
     let long = "\"\u{1b}é".repeat(5_000);
     for (record, stream, text) in [
         (
@@ -268,7 +271,9 @@ fn every_sidecar_record_is_one_inert_line() {
         ),
         (json!("text"), LogStream::Meta, "[record_suppressed]"),
     ] {
-        let line = records::sidecar_line(record.to_string().as_bytes());
+        let [line] = &records::sidecar_lines(record.to_string().as_bytes())[..] else {
+            panic!("not one line: {record}");
+        };
         assert_eq!(
             (line.stream, line.text.as_str()),
             (stream, text),
@@ -276,6 +281,103 @@ fn every_sidecar_record_is_one_inert_line() {
         );
     }
     let record = json!({"stream": "stdout", "text": long}).to_string();
-    let line = records::sidecar_line(record.as_bytes());
-    assert!(line.text.len() <= 4096 && line.text.len() > 4090);
+    let lines = records::sidecar_lines(record.as_bytes());
+    assert!(lines[0].text.len() <= 4096 && lines[0].text.len() > 4090);
+}
+
+#[test]
+fn agent_records_are_formatted_before_they_are_cut_from_both_sources() {
+    let prose = format!("First\u{240a}\u{1b}]52;c;x\u{240a}{}", "word ".repeat(2000));
+    let agent = json!({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": prose},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}},
+    ]}});
+    let telemetry = json!({"type": "turn.started"}).to_string();
+    let display =
+        json!([{"kind": "tool_error", "text": "a\u{1b}[2J"}, {"kind": "meta", "text": "b"}]);
+    let styles = |lines: &[LogLine]| -> Vec<_> { lines.iter().map(LogLine::style).collect() };
+    use DisplayKind::{Assistant, Meta, Plain, Stderr, ToolError, ToolUse};
+    for (fields, expected) in [
+        (
+            json!({"text": agent.to_string()}),
+            &[Assistant, Assistant, Assistant, ToolUse][..],
+        ),
+        (json!({"text": telemetry}), &[]),
+        (json!({"text": null, "event": null}), &[]),
+        (
+            json!({"text": null, "event": null, "display": display}),
+            &[ToolError, Meta],
+        ),
+        (json!({"text": r#"{"a":1}"#}), &[Plain]),
+        (json!({"stream": "stderr", "text": telemetry}), &[Stderr]),
+    ] {
+        let mut record = json!({"gen": 1, "seq": 4, "stream": "stdout"});
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let lane = records::log(record.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            (lane.position, styles(&lane.lines)),
+            (Some((1, 4)), expected.to_vec())
+        );
+        assert_eq!(
+            records::sidecar_lines(record.to_string().as_bytes()),
+            lane.lines
+        );
+        let answer = json!({"status": "eof", "records": [record, record]});
+        let transcript = records::transcript(answer.to_string().as_bytes()).unwrap();
+        assert_eq!(transcript.records, [lane.lines.clone(), lane.lines.clone()]);
+        let has_escape = |line: &LogLine| line.text.contains('\u{1b}');
+        assert!(!lane.lines.iter().any(has_escape), "{record}");
+    }
+}
+
+#[test]
+fn display_lines_from_a_helper_share_the_limits_of_one_record() {
+    let wide = "é".repeat(1500);
+    let exact = "é".repeat(1024);
+    for (sent, is_kept) in [
+        (vec![wide.clone(), wide, "z".to_owned()], false),
+        (vec![format!("a{}", "🦀".repeat(3000))], false),
+        (vec!["\u{1b}".repeat(3000), "z".to_owned()], false),
+        (vec!["é".to_owned(); 40], false),
+        (vec![String::new(); 17], false),
+        (vec![exact.clone(), exact.clone(), "z".to_owned()], false),
+        (vec![exact.clone(), exact, String::new()], true),
+        (vec!["a".to_owned(); 16], true),
+    ] {
+        let display = sent
+            .iter()
+            .map(|text| json!({"kind": "assistant", "text": text}));
+        let record = json!({"gen": 1, "seq": 1, "stream": "stdout", "text": null, "event": null,
+            "display": display.collect::<Vec<_>>()});
+        let lane = records::log(record.to_string().as_bytes()).unwrap().lines;
+        assert_eq!(records::sidecar_lines(record.to_string().as_bytes()), lane);
+        let answer = json!({"status": "eof", "records": [record]}).to_string();
+        let transcript = records::transcript(answer.as_bytes()).unwrap();
+        assert_eq!(transcript.records, std::slice::from_ref(&lane));
+        let texts: Vec<_> = lane.into_iter().map(|line| line.text).collect();
+        assert!(!texts.is_empty() && texts.len() <= 16);
+        assert!(texts.iter().map(String::len).sum::<usize>() <= 4096);
+        assert!(!texts.concat().contains(['\u{1b}', 'z']));
+        assert_eq!(texts == sent, is_kept);
+    }
+}
+
+#[test]
+fn a_malformed_record_keeps_its_place_in_a_whole_transcript() {
+    let text = |text: &str| json!({"stream": "stdout", "text": text});
+    let unknown = json!([{"kind": "from_the_future", "text": "x"}]);
+    for malformed in [
+        json!({"stream": "stdout", "text": 7}),
+        json!({"stream": "stdout", "display": unknown}),
+        json!(null),
+    ] {
+        let answer = json!({"status": "eof", "records": [text("a"), malformed, text("b")]});
+        let transcript = records::transcript(answer.to_string().as_bytes()).unwrap();
+        let shown = transcript.records.concat();
+        let texts: Vec<_> = shown.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["a", "[record_suppressed]", "b"], "{malformed}");
+    }
 }

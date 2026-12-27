@@ -1,6 +1,6 @@
-use foreman_protocol::OutputStream;
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
 use foreman_protocol::telemetry::{ExportErrorCode, ExportJobKind, ExportJobState, ExportVerdict};
+use foreman_protocol::{DisplayLine, OutputStream};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -120,6 +120,20 @@ struct Record {
     stream: &'static str,
     text: Option<String>,
     event: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    display: Vec<DisplayLine>,
+}
+
+impl Record {
+    /// Stands for a malformed record, so that readers can count on one answer for each.
+    fn suppressed() -> Self {
+        Self {
+            stream: "meta",
+            text: None,
+            event: Some("record_suppressed".to_owned()),
+            display: Vec::new(),
+        }
+    }
 }
 
 /// All records that the service stored until now, oldest first.
@@ -137,24 +151,32 @@ struct Scrubbers {
 
 impl Scrubbers {
     fn record(&mut self, record: Fields<'_>) -> Option<Record> {
-        let (stream, scrubber) = match record.text("stream")? {
-            "stdout" => ("stdout", &mut self.stdout),
-            "stderr" => ("stderr", &mut self.stderr),
-            "meta" => {
-                return Some(Record {
-                    stream: "meta",
-                    text: None,
-                    event: Some(record.text("event").and_then(word)?),
-                });
+        Some(match record.text("stream")? {
+            "stdout" => {
+                let output = self.stdout.scrub_agent_output(record.text("text")?);
+                Record {
+                    stream: "stdout",
+                    text: output.text,
+                    event: output.event,
+                    display: output.display,
+                }
             }
+            "stderr" => {
+                let text = self.stderr.scrub_whole(record.text("text")?);
+                Record {
+                    stream: "stderr",
+                    event: text.is_none().then(|| "text_withheld".to_owned()),
+                    text,
+                    display: Vec::new(),
+                }
+            }
+            "meta" => Record {
+                stream: "meta",
+                text: None,
+                event: Some(record.text("event").and_then(word)?),
+                display: Vec::new(),
+            },
             _ => return None,
-        };
-        let text = scrubber.scrub_whole(record.text("text")?);
-        let event = text.is_none().then(|| "text_withheld".to_owned());
-        Some(Record {
-            stream,
-            text,
-            event,
         })
     }
 }
@@ -210,7 +232,65 @@ fn project(kind: SidecarKind, id: &RecordId, output: &[u8]) -> Option<Answer> {
         capture_status: answer.variant("capture_status"),
         records: answer
             .array("records")?
-            .filter_map(|record| scrubbers.record(record))
+            .map(|record| scrubbers.record(record).unwrap_or_else(Record::suppressed))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn every_stored_record_gives_exactly_one() {
+        let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        let text = |text: &str| json!({"stream": "stdout", "text": text});
+        let answer = json!({"job": {"job_id": id, "repo": REPO}, "status": "eof", "records": [
+            text(r#"{"type":"turn.started"}"#),
+            text(r#"{"type":"item.completed","item":{"type":"agent_message","text":"a\nb"}}"#),
+            text("plain"),
+        ]});
+        let id = serde_json::from_value(json!(id)).unwrap();
+        let answer = project(SidecarKind::Review, &id, answer.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&answer.records).unwrap(),
+            json!([
+                {"stream": "stdout", "text": null, "event": null},
+                {"stream": "stdout", "text": null, "event": null, "display": [
+                    {"kind": "assistant", "text": "a"}, {"kind": "assistant", "text": "b"}]},
+                {"stream": "stdout", "text": "plain", "event": null},
+            ])
+        );
+    }
+    #[test]
+    fn a_malformed_record_keeps_its_place_and_shows_nothing_of_itself() {
+        let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        let text = |text: &str| json!({"stream": "stdout", "text": text});
+        for malformed in [
+            json!({"stream": "meta", "event": "bad event"}),
+            json!({"stream": "meta"}),
+            json!({"stream": "bad", "text": "bad"}),
+            json!({"stream": "stdout", "text": 7, "event": "bad"}),
+            json!({"stream": "stderr"}),
+            json!({"text": "bad"}),
+            json!("bad"),
+            json!(null),
+        ] {
+            let answer = json!({"job": {"job_id": id, "repo": REPO}, "status": "eof",
+                "records": [text("a"), malformed, text("b")]});
+            let id = serde_json::from_value(json!(id)).unwrap();
+            let answer = project(SidecarKind::Review, &id, answer.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&answer.records).unwrap(),
+                json!([
+                    {"stream": "stdout", "text": "a", "event": null},
+                    {"stream": "meta", "text": null, "event": "record_suppressed"},
+                    {"stream": "stdout", "text": "b", "event": null},
+                ]),
+                "{malformed}"
+            );
+        }
+    }
 }

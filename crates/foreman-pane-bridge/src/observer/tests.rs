@@ -1,8 +1,9 @@
-use foreman_protocol::LaneState;
+use foreman_protocol::{DisplayKind, LaneState};
 
 use super::*;
 use crate::model::{AgentState, BlockedKind, LogEnding, LogStream, WarningKind};
 
+mod coordinator;
 mod sidecars;
 
 const REPO: &str = "acme/app";
@@ -166,10 +167,7 @@ fn follow_token(effects: &[Effect]) -> u64 {
 fn record(generation: u32, seq: u64, text: &str) -> LogRecord {
     LogRecord {
         position: Some((generation, seq)),
-        line: LogLine {
-            stream: LogStream::Stdout,
-            text: text.to_owned(),
-        },
+        lines: vec![LogLine::plain(LogStream::Stdout, text)],
         ending: None,
         designer: false,
         model: None,
@@ -189,6 +187,30 @@ fn texts(effects: &[Effect]) -> Vec<&str> {
         _ => None,
     });
     lines.collect()
+}
+
+#[test]
+fn a_record_shows_all_its_lines_and_a_silent_one_still_advances() {
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    let token = follow_token(&rig.send(snapshot(10, running(&[1]))));
+    let with_lines = |seq, texts: &[&str]| LogRecord {
+        lines: texts
+            .iter()
+            .map(|text| LogLine::styled(DisplayKind::Assistant, *text))
+            .collect(),
+        ..record(1, seq, "")
+    };
+    for (seq, sent, expected) in [
+        (1, &["a", "b"][..], &["a", "b"][..]),
+        (2, &[], &[]),
+        (2, &["replayed"], &[]),
+        (1, &["replayed"], &[]),
+        (3, &["c"], &["c"]),
+    ] {
+        let effects = rig.send(Input::Log(token, with_lines(seq, sent)));
+        assert_eq!(texts(&effects), expected, "{seq} {sent:?}");
+    }
 }
 
 #[test]

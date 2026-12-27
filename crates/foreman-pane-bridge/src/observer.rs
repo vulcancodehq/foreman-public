@@ -1,6 +1,7 @@
 //! The state machine between Foreman and the panes. It is pure: inputs carry the time, and
 //! every action is returned as an [`Effect`].
 
+mod coordinator;
 mod entry;
 mod follow;
 mod health;
@@ -147,6 +148,8 @@ pub struct Observer {
     ended: VecDeque<Uuid>,
     asked_lanes: Vec<String>,
     health: Option<CoordinatorHealth>,
+    /// The status that the pane of the coordinator printed last.
+    reported: Option<health::Status>,
     /// Lanes nest under the coordinator, so nothing is shown before its health was asked once.
     awaits_coordinator: bool,
     health_due_at: Option<i64>,
@@ -174,6 +177,7 @@ impl Observer {
             ended: VecDeque::new(),
             asked_lanes: Vec::new(),
             health: None,
+            reported: None,
             next_token: 0,
             effects: Vec::new(),
         };
@@ -199,10 +203,9 @@ impl Observer {
     pub fn views(&self, now_ms: i64) -> BTreeMap<AgentId, AgentView> {
         let lanes = self.ledger.entries.values().map(Entry::view);
         let coordinator = self.health.as_ref().zip(self.config.coordinator.as_ref());
-        let coordinator = coordinator.map(|(health, (id, _))| {
-            let repo = id.as_str().trim_start_matches("coord:");
-            health::view(id.clone(), repo, health, now_ms / 1000)
-        });
+        let coordinator = coordinator.zip(self.coordinator_repo());
+        let coordinator = coordinator
+            .map(|((health, (id, _)), repo)| health::view(id.clone(), repo, health, now_ms / 1000));
         let sidecars = self.ledger.sidecars.values().map(SidecarEntry::view);
         lanes
             .chain(sidecars)
@@ -219,6 +222,7 @@ impl Observer {
             Input::Lanes(repo, rows) => self.on_lanes(&repo, rows, now),
             Input::Health(health) => {
                 self.health = health.or(self.health.take());
+                self.report_health(now);
                 self.awaits_coordinator = false;
                 let interval = self.config.coordinator.as_ref().map(|(_, every)| *every);
                 self.health_due_at = interval.map(|every| now + every);
@@ -312,6 +316,7 @@ impl Observer {
         self.sidecars_due_at = self.config.sidecar_ms.map(|every| now + every);
         let Some(snapshot) = snapshot else { return };
         let mut listed = BTreeSet::new();
+        let mut changed = Vec::new();
         for row in snapshot.rows {
             let id = row.agent_id();
             if !self.wants(&row.repo) {
@@ -320,12 +325,17 @@ impl Observer {
             listed.insert(id.clone());
             if let Some(entry) = self.ledger.sidecars.get_mut(&id) {
                 let before = (entry.is_live(), entry.is_lost);
+                let headline = entry.headline();
                 entry.update(row, now);
+                if entry.headline() != headline {
+                    changed.push(id.clone());
+                }
                 if before != (entry.is_live(), entry.is_lost) {
                     self.polls.hurry(&id, now);
                 }
             } else if row.is_active() {
                 self.polls.start(id.clone(), now);
+                changed.push(id.clone());
                 self.ledger.sidecars.insert(id, SidecarEntry::new(row));
             }
         }
@@ -334,7 +344,15 @@ impl Observer {
                 entry.miss(now);
                 if !entry.is_live() {
                     self.polls.hurry(id, now);
+                    changed.push(id.clone());
                 }
+            }
+        }
+        for id in changed {
+            if let Some(entry) = self.ledger.sidecars.get(&id) {
+                let line = coordinator::sidecar_line(entry);
+                let repo = entry.row.repo.clone();
+                self.report_activity(&repo, line);
             }
         }
     }
@@ -560,7 +578,9 @@ impl Observer {
         if let Some(entry) = self.ledger.entries.get_mut(&id) {
             entry.designer |= record.designer;
             entry.model = record.model.or(entry.model.take());
-            self.effects.push(Effect::Show(id, record.line));
+            let shown = record.lines.into_iter();
+            self.effects
+                .extend(shown.map(|line| Effect::Show(id.clone(), line)));
         }
     }
 
@@ -581,6 +601,9 @@ impl Observer {
         }
         if self.wants(&event.repo) {
             let is_missed = event.seq <= boundary;
+            if !is_missed {
+                self.report_event(&event.repo, &event.event);
+            }
             self.apply(&event.repo, event.event, is_missed, now);
         }
     }

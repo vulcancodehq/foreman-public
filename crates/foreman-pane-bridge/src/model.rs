@@ -2,7 +2,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
-use foreman_protocol::{LaneAccount, LaneState};
+use foreman_protocol::{DisplayKind, LaneAccount, LaneState};
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant};
 
@@ -97,6 +97,10 @@ impl AgentId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn is_coordinator(&self) -> bool {
+        self.0.starts_with("coord:")
     }
 }
 
@@ -319,13 +323,37 @@ pub enum LogStream {
 pub struct LogLine {
     pub stream: LogStream,
     pub text: String,
+    #[serde(default)]
+    pub kind: DisplayKind,
 }
 
 impl LogLine {
-    pub fn meta(text: impl Into<String>) -> Self {
+    /// A line without a style of its own. It looks like the other lines of its stream.
+    pub fn plain(stream: LogStream, text: impl Into<String>) -> Self {
         Self {
-            stream: LogStream::Meta,
+            stream,
             text: text.into(),
+            kind: DisplayKind::Plain,
+        }
+    }
+
+    pub fn styled(kind: DisplayKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            ..Self::plain(LogStream::Stdout, text)
+        }
+    }
+
+    pub fn meta(text: impl Into<String>) -> Self {
+        Self::plain(LogStream::Meta, text)
+    }
+
+    /// The style of the line, which its stream decides if it has none.
+    pub const fn style(&self) -> DisplayKind {
+        match (self.kind, self.stream) {
+            (DisplayKind::Plain, LogStream::Stderr) => DisplayKind::Stderr,
+            (DisplayKind::Plain, LogStream::Meta) => DisplayKind::Meta,
+            (kind, _) => kind,
         }
     }
 }
@@ -343,7 +371,8 @@ pub enum LogEnding {
 pub struct LogRecord {
     /// Generation and sequence number. Messages of the `foreman` command have none.
     pub position: Option<(u32, u64)>,
-    pub line: LogLine,
+    /// Empty if the record only carries telemetry.
+    pub lines: Vec<LogLine>,
     pub ending: Option<LogEnding>,
     pub designer: bool,
     pub model: Option<String>,
@@ -451,10 +480,10 @@ pub struct SidecarSnapshot {
 pub struct SidecarTranscript {
     pub status: TranscriptStatus,
     pub capture_status: Option<CaptureStatus>,
-    /// One line for each stored record.
-    pub lines: Vec<LogLine>,
+    /// The lines of each stored record, which can be none.
+    pub records: Vec<Vec<LogLine>>,
     pub next_cursor: Option<String>,
-    /// Whether `lines` starts at the first record, whatever cursor was given.
+    /// Whether `records` starts at the first record, whatever cursor was given.
     pub full_snapshot: bool,
 }
 
@@ -462,11 +491,11 @@ impl SidecarTranscript {
     /// Whether the next read after this answer to `cursor` can go on without a repeated record.
     pub fn advances_from(&self, cursor: Option<&str>) -> bool {
         let next = self.next_cursor.as_deref();
-        let passes_lines = self.lines.is_empty() || (next.is_some() && next != cursor);
+        let passes_records = self.records.is_empty() || (next.is_some() && next != cursor);
         match self.status {
             _ if self.full_snapshot => true,
-            TranscriptStatus::Ok => next.is_some() && passes_lines,
-            TranscriptStatus::Eof => passes_lines,
+            TranscriptStatus::Ok => next.is_some() && passes_records,
+            TranscriptStatus::Eof => passes_records,
             TranscriptStatus::StaleCursor
             | TranscriptStatus::Pruned
             | TranscriptStatus::Unavailable => true,

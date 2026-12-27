@@ -29,7 +29,8 @@ pub struct PaneKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubEvent {
-    /// The follower of this pane is connected and proved its nonce.
+    /// The follower of this pane is connected and proved its nonce. The pane of a coordinator then
+    /// has no queued lines left, because it is about to get its whole status.
     Ready { key: PaneKey, nonce: String },
     /// The follower left without being told to.
     Gone { key: PaneKey, nonce: String },
@@ -151,6 +152,14 @@ impl Hub {
             if key.id == *id {
                 queue.push(line.clone());
             }
+        }
+        self.shared.wake();
+    }
+
+    /// Queues lines for one pane only.
+    pub fn show_in(&self, key: &PaneKey, lines: Vec<LogLine>) {
+        if let Some(queue) = lock(&self.shared.queues).get_mut(key) {
+            lines.into_iter().for_each(|line| queue.push(line));
         }
         self.shared.wake();
     }
@@ -286,7 +295,15 @@ impl<F: FnMut(HubEvent)> Server<F> {
         let key = key.clone();
         match pane.receive(&key.id) {
             Received::Nothing => {}
-            Received::Hello => (self.on_event)(HubEvent::Ready { key, nonce }),
+            Received::Hello => {
+                if key.id.is_coordinator()
+                    && let Some(queue) = lock(&self.shared.queues).get_mut(&key)
+                {
+                    queue.lines.clear();
+                    queue.dropped = 0;
+                }
+                (self.on_event)(HubEvent::Ready { key, nonce });
+            }
             Received::End => {
                 let was_told = pane.is_closing;
                 self.panes.remove(&key);

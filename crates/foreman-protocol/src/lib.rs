@@ -24,6 +24,7 @@ pub mod sidecar_watch;
 pub mod sockets;
 pub mod telemetry;
 pub mod tracker;
+pub mod transcript;
 pub mod types;
 
 pub use admin::{
@@ -141,6 +142,7 @@ pub use tracker::{
     RearmParams, RearmResult, RetireAction, RetireParams, RetireResult, TrackerAuthorityView,
     TrackerFounderNotice, TrackerIssueState, TrackerKind,
 };
+pub use transcript::{DisplayKind, DisplayLine, bound_display_lines, format_agent_record};
 pub use types::{
     EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, ExitCode, IssueRelationKind, LaneState,
     MergeableLocal, OutputStream, ParseEnumError, PeerRole, PrAttentionReason,

@@ -167,8 +167,8 @@ impl SidecarSockets {
         let transcript = SidecarTranscript {
             status: page.status,
             capture_status: Some(page.capture_status),
-            lines: lines
-                .map(|line| records::sidecar_line(line.as_bytes()))
+            records: lines
+                .map(|line| records::sidecar_lines(line.as_bytes()))
                 .collect(),
             next_cursor: page.next_cursor,
             full_snapshot: false,

@@ -190,6 +190,7 @@ impl Bridge {
         let now = now_ms();
         let mut effects = Vec::new();
         let mut actions = Vec::new();
+        let mut greetings = Vec::new();
         for input in std::mem::take(&mut self.local) {
             effects.extend(self.observer.handle(input, now));
         }
@@ -201,6 +202,9 @@ impl Bridge {
                 }
                 Message::Hub(event) => {
                     let (HubEvent::Ready { key, .. } | HubEvent::Gone { key, .. }) = &event;
+                    if let HubEvent::Ready { key, .. } = &event {
+                        greetings.push((key.clone(), self.observer.greeting(&key.id, now)));
+                    }
                     let views = self.observer.views(now);
                     let is_live = views.get(&key.id).is_some_and(|view| view.live);
                     actions.extend(self.fleet.on_hub(event, is_live, now));
@@ -216,6 +220,9 @@ impl Bridge {
             .save(self.observer.ledger(), &self.fleet.records())?;
         for action in actions {
             self.act(action);
+        }
+        for (key, lines) in greetings {
+            self.hub.show_in(&key, lines);
         }
         for effect in effects {
             self.apply(effect);

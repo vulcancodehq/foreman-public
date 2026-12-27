@@ -1,5 +1,5 @@
-use foreman_protocol::OutputStream;
 use foreman_protocol::observability::CaptureStatus;
+use foreman_protocol::{DisplayLine, OutputStream};
 use serde::{Deserialize, Serialize};
 
 use super::docker;
@@ -131,6 +131,8 @@ struct LaneRecord {
     event: Option<String>,
     #[serde(default)]
     capture_status: Option<CaptureStatus>,
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    display: Vec<DisplayLine>,
 }
 
 /// Lane records on stdout, and the messages of the `foreman` command itself on stderr.
@@ -154,17 +156,23 @@ impl Lane {
 
 fn project(line: &[u8], stdout: &mut Scrubber, stderr: &mut Scrubber) -> Option<LaneRecord> {
     let mut record: LaneRecord = serde_json::from_slice(line).ok()?;
-    let scrubber = match record.stream {
-        LaneStream::Stdout => stdout,
-        LaneStream::Stderr => stderr,
+    match record.stream {
+        LaneStream::Stdout => {
+            let output = stdout.scrub_agent_output(record.text.as_deref()?);
+            record.text = output.text;
+            record.event = output.event;
+            record.display = output.display;
+        }
+        LaneStream::Stderr => {
+            record.text = stderr.scrub_whole(record.text.as_deref()?);
+            record.event = record.text.is_none().then(|| "text_withheld".to_owned());
+        }
         LaneStream::Meta => {
             record.text = None;
             record.event = Some(word(record.event.as_deref()?)?);
             return Some(record);
         }
-    };
-    record.text = scrubber.scrub_whole(record.text.as_deref()?);
-    record.event = record.text.is_none().then(|| "text_withheld".to_owned());
+    }
     record.capture_status = None;
     Some(record)
 }
@@ -272,6 +280,81 @@ mod tests {
         assert_eq!((texts[1], texts[2]), (&Value::Null, &Value::Null));
         assert_eq!(records[1]["event"], "text_withheld");
         assert_eq!(texts[3], "two␊lines");
+    }
+
+    #[test]
+    fn an_agent_record_is_redacted_whole_and_then_formatted() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let agent = |content: Value| {
+            json!({"type": "assistant", "message": {"content": content}}).to_string()
+        };
+        let filler = "word ".repeat(1200);
+        let init = json!({"type": "system", "subtype": "init", "model": "opus",
+            "tools": vec!["Bash"; 2000], "zz": token});
+        let output = json!({"type": "user", "message": {"content": [{"type": "tool_result",
+            "content": format!("\u{1b}[2J {token}\nb\nc\nd\n{filler}")}]}});
+        let used = json!([{"type": "text", "text": "a\nb"},
+            {"type": "tool_use", "name": "Bash", "input": {"aa": filler,
+                "command": format!("curl -H 'X: {token}'")}}]);
+        let spoofed = json!([{"kind": "error", "text": "\u{1b}[2J"}]);
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIsecret";
+        let records = shown(&[
+            record("stdout", json!({"text": init.to_string()})),
+            record("stdout", json!({"text": agent(used)})),
+            record("stdout", json!({"text": output.to_string()})),
+            record(
+                "stdout",
+                json!({"text": json!({"type": "turn.started"}).to_string()}),
+            ),
+            record("stdout", json!({"text": "plain", "display": spoofed})),
+            record("stderr", json!({"text": "plain", "display": spoofed})),
+            record(
+                "meta",
+                json!({"event": "generation_end", "display": spoofed}),
+            ),
+            record(
+                "stdout",
+                json!({"text": agent(json!([{"type": "text", "text": key}]))}),
+            ),
+            record(
+                "stdout",
+                json!({"text": agent(json!([{"type": "text", "text": "MIImore"}]))}),
+            ),
+        ]);
+        let line = |kind: &str, text: &str| json!({"kind": kind, "text": text});
+        assert_eq!(
+            records[0]["display"],
+            json!([line("heading", "Session · opus")])
+        );
+        assert_eq!(
+            records[1]["display"],
+            json!([
+                line("assistant", "a"),
+                line("assistant", "b"),
+                line("tool_use", "Bash(curl -H 'X: [REDACTED]')"),
+            ])
+        );
+        assert_eq!(
+            records[2]["display"],
+            json!([
+                line("tool_result", "␛[2J [REDACTED]"),
+                line("tool_result", "b"),
+                line("tool_result", "c (+2 more lines)"),
+            ])
+        );
+        for silent in &records[..4] {
+            assert_eq!(
+                (&silent["text"], &silent["event"]),
+                (&Value::Null, &Value::Null)
+            );
+        }
+        for plain in &records[3..] {
+            assert!(plain.get("display").is_none(), "{plain}");
+        }
+        assert_eq!(records[7]["text"], "[REDACTED_PEM_BLOCK]");
+        assert_eq!(records[8]["event"], "text_withheld");
+        let all = serde_json::to_string(&records).unwrap();
+        assert!(!all.contains("ghp_") && !all.contains("MII"), "{all}");
     }
 
     #[test]

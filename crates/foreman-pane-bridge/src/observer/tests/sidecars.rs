@@ -35,11 +35,11 @@ fn qa(n: u8, status: AssessmentStatus) -> SidecarRow {
 }
 
 fn page(status: TranscriptStatus, texts: &[&str], cursor: Option<&str>) -> SidecarTranscript {
-    let lines = texts.iter().map(|text| record(1, 1, text).line);
+    let records = texts.iter().map(|text| record(1, 1, text).lines);
     SidecarTranscript {
         status,
         capture_status: Some(CaptureStatus::Complete),
-        lines: lines.collect(),
+        records: records.collect(),
         next_cursor: cursor.map(str::to_owned),
         full_snapshot: false,
     }
@@ -302,6 +302,24 @@ fn whole_transcripts_show_each_record_once() {
         assert_eq!(asked(&rig.wait(EVERY)), [None]);
     }
     assert_eq!(seen, ["a", "a", "b"]);
+}
+
+#[test]
+fn records_and_not_their_lines_are_counted_between_whole_transcripts() {
+    let mut rig = Rig::with_sidecars();
+    rig.list(&[review(1, ReviewState::Running)]);
+    let stored: [&[&str]; 5] = [&[], &["one"], &["p1", "", "p2", "tool"], &[], &["last"]];
+    let mut seen = Vec::new();
+    for count in [0, 1, 1, 2, 3, 3, 4, 2, 5, 5] {
+        let mut answer = whole(&[]);
+        answer.records = stored[..count]
+            .iter()
+            .map(|lines| lines.iter().map(|text| LogLine::meta(*text)).collect())
+            .collect();
+        seen.extend(texts(&rig.answer(answer)).into_iter().map(str::to_owned));
+        rig.wait(EVERY);
+    }
+    assert_eq!(seen, stored.concat());
 }
 
 #[test]

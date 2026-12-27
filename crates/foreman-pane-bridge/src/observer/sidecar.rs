@@ -150,6 +150,41 @@ impl SidecarEntry {
         }
     }
 
+    /// The job and its outcome, without the details that change while it runs.
+    pub(super) fn headline(&self) -> String {
+        let pr = self.row.pr.map_or(String::new(), |pr| format!(" PR #{pr}"));
+        let (job, outcome) = match &self.row.status {
+            SidecarStatus::Review {
+                is_discussion,
+                round,
+                state,
+                verdict,
+                ..
+            } => {
+                let name = if *is_discussion { "discuss" } else { "review" };
+                let verdict = verdict.as_deref();
+                let verdict = verdict.filter(|_| *state == ReviewState::Completed);
+                let outcome = verdict.unwrap_or(state.as_str()).to_owned();
+                (format!("{name}{pr} r{round}"), outcome)
+            }
+            SidecarStatus::Qa {
+                status,
+                passed,
+                total,
+                ..
+            } => {
+                let is_running = *status == AssessmentStatus::Running;
+                let passed = (!is_running).then(|| format!("{passed}/{total}"));
+                let outcome = with(&status.to_string(), passed.as_deref());
+                (format!("QA{pr}"), outcome)
+            }
+        };
+        if self.is_lost {
+            return format!("{job} not listed any more");
+        }
+        with(&format!("{job} {outcome}"), self.row.error.as_deref())
+    }
+
     pub(super) fn view(&self) -> AgentView {
         let row = &self.row;
         let (role, slug, what) = match row.status {
@@ -242,10 +277,10 @@ impl Poll {
             self.at = 0;
         }
         let known = self.shown.saturating_sub(self.at);
-        self.at += page.lines.len();
+        self.at += page.records.len();
         self.shown = self.shown.max(self.at);
         self.cursor = page.next_cursor.or(self.cursor.take());
-        page.lines.into_iter().skip(known).collect()
+        page.records.into_iter().skip(known).flatten().collect()
     }
 
     fn on_page(

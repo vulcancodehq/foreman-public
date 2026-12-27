@@ -97,13 +97,17 @@ fn a_sidecar_transcript_is_projected_and_scrubbed() {
         {"stream": "meta", "event": "SECRET prose"},
         "SECRET",
     ]);
+    let suppressed = json!({"stream": "meta", "text": null, "event": "record_suppressed"});
     let shown = json!({"status": "eof", "capture_status": "active", "records": [
         {"stream": "stdout", "text": "␛]52;c;QQ==␇\u{fffd}\u{fffd}␡ [REDACTED]", "event": null},
         {"stream": "stdout", "text": "[REDACTED_PEM_BLOCK]", "event": null},
         {"stream": "stderr", "text": "é".repeat(2048), "event": null},
         {"stream": "stdout", "text": null, "event": "text_withheld"},
         {"stream": "stdout", "text": null, "event": "text_withheld"},
+        suppressed,
         {"stream": "meta", "text": null, "event": "transcript_end"},
+        suppressed,
+        suppressed,
     ]});
     let review = log("eof", &records);
     let mut qa = review.clone();

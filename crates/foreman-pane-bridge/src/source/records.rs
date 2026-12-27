@@ -2,7 +2,9 @@
 
 use chrono::DateTime;
 use foreman_protocol::observability::{AssessmentStatus, CaptureStatus, TranscriptStatus};
-use foreman_protocol::{LaneAccount, LaneState};
+use foreman_protocol::{
+    DisplayLine, LaneAccount, LaneState, bound_display_lines, format_agent_record,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -105,6 +107,27 @@ struct Record {
     capture_status: Option<String>,
     role: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    display: Vec<DisplayLine>,
+}
+
+/// The lines of a record with content. Agent output is parsed before it is cut.
+fn content(stream: LogStream, text: Option<&str>, display: &[DisplayLine]) -> Option<Vec<LogLine>> {
+    let styled = |lines: Vec<DisplayLine>| {
+        let lines = lines.into_iter();
+        lines
+            .map(|line| LogLine::styled(line.kind, line.text))
+            .collect()
+    };
+    if !display.is_empty() {
+        return Some(styled(bound_display_lines(display)));
+    }
+    let text = text?;
+    let agent = (stream == LogStream::Stdout).then(|| format_agent_record(text));
+    Some(match agent.flatten() {
+        Some(lines) => styled(lines),
+        None => vec![LogLine::plain(stream, clean(text, MAX_DISPLAY_BYTES))],
+    })
 }
 
 /// Parses the whole record first, so that a cut never falls inside its JSON.
@@ -121,18 +144,22 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
         return None;
     }
     let event = record.event.as_deref().and_then(code);
-    let line = match (&record.text, &event) {
-        (Some(text), _) => LogLine {
-            stream,
-            text: clean(text, MAX_DISPLAY_BYTES),
-        },
-        (None, Some(event)) => LogLine::meta(capture_line(event, record.capture_status.as_deref())),
+    let lines = match (
+        content(stream, record.text.as_deref(), &record.display),
+        &event,
+    ) {
+        (Some(lines), _) => lines,
+        (None, Some(event)) => {
+            let line = capture_line(event, record.capture_status.as_deref());
+            vec![LogLine::meta(line)]
+        }
+        (None, None) if record.event.is_none() && position.is_some() => Vec::new(),
         (None, None) => return None,
     };
     let starts = event.as_deref() == Some("generation_start");
     Some(LogRecord {
         position,
-        line,
+        lines,
         ending: match event.as_deref() {
             Some("generation_end" | "capture_interrupted") => Some(LogEnding::Generation),
             Some("cap_reached") => Some(LogEnding::Cap),
@@ -153,7 +180,7 @@ fn capture_line(event: &str, status: Option<&str>) -> String {
 pub(super) fn oversized() -> LogRecord {
     LogRecord {
         position: None,
-        line: suppressed(),
+        lines: vec![suppressed()],
         ending: None,
         designer: false,
         model: None,
@@ -250,43 +277,51 @@ struct SidecarRecord {
     text: Option<String>,
     event: Option<String>,
     capture_status: Option<String>,
+    #[serde(default)]
+    display: Vec<DisplayLine>,
 }
 
-/// Shows every record as one line, so that lines count records.
-pub(super) fn sidecar_line(record: &[u8]) -> LogLine {
-    serde_json::from_slice(record).map_or_else(|_| suppressed(), |record| sidecar_display(&record))
+/// The lines of one stored record. A malformed one also counts, and shows as suppressed.
+pub(super) fn sidecar_lines(record: &[u8]) -> Vec<LogLine> {
+    sidecar_record(serde_json::from_slice(record))
 }
 
-fn sidecar_display(record: &SidecarRecord) -> LogLine {
+fn sidecar_record(record: serde_json::Result<SidecarRecord>) -> Vec<LogLine> {
+    record.map_or_else(|_| vec![suppressed()], |record| sidecar_display(&record))
+}
+
+fn sidecar_display(record: &SidecarRecord) -> Vec<LogLine> {
     let stream = match record.stream.as_str() {
         "stdout" => LogStream::Stdout,
         "stderr" => LogStream::Stderr,
         _ => LogStream::Meta,
     };
-    if let Some(text) = &record.text {
-        let text = clean(text, MAX_DISPLAY_BYTES);
-        return LogLine { stream, text };
+    if let Some(lines) = content(stream, record.text.as_deref(), &record.display) {
+        return lines;
+    }
+    if stream == LogStream::Stdout && record.event.is_none() {
+        return Vec::new();
     }
     let event = record.event.as_deref().and_then(code);
-    event.map_or_else(suppressed, |event| {
+    vec![event.map_or_else(suppressed, |event| {
         LogLine::meta(capture_line(&event, record.capture_status.as_deref()))
-    })
+    })]
 }
 
 #[derive(Deserialize)]
 struct TranscriptAnswer {
     status: TranscriptStatus,
     capture_status: Option<CaptureStatus>,
-    records: Vec<SidecarRecord>,
+    records: Vec<Value>,
 }
 
 pub(super) fn transcript(answer: &[u8]) -> Option<SidecarTranscript> {
     let answer: TranscriptAnswer = serde_json::from_slice(answer).ok()?;
-    let records = answer.records.iter();
+    let records = answer.records.into_iter().map(serde_json::from_value);
     Some(SidecarTranscript {
         status: answer.status,
         capture_status: answer.capture_status,
-        lines: records.map(sidecar_display).collect(),
+        records: records.map(sidecar_record).collect(),
         next_cursor: None,
         full_snapshot: true,
     })

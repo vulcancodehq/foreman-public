@@ -1,11 +1,11 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use foreman_protocol::OutputStream;
 use foreman_protocol::redact::{
     MAX_ENCODED_RECORD_BYTES, RecordSink, SecretScrubber, StreamingLineScrubber, WithheldOutput,
     neutralize_controls, redact_secrets,
 };
+use foreman_protocol::{DisplayLine, OutputStream, format_agent_record};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -150,8 +150,10 @@ pub(crate) enum Scrubbed {
     Withheld(&'static str),
 }
 
-#[derive(Default)]
-struct Collector(Vec<Scrubbed>);
+struct Collector {
+    lines: Vec<Scrubbed>,
+    max_bytes: usize,
+}
 
 impl RecordSink for Collector {
     fn encode(&mut self, _: OutputStream, text: &str) -> Vec<u8> {
@@ -161,17 +163,25 @@ impl RecordSink for Collector {
     fn append(&mut self, record: Vec<u8>, _: u64) {
         let text = String::from_utf8_lossy(&record);
         let safe = neutralize_controls(&text);
-        let end = safe.floor_char_boundary(MAX_TEXT_BYTES);
-        self.0.push(Scrubbed::Text(safe[..end].to_owned()));
+        let end = safe.floor_char_boundary(self.max_bytes);
+        self.lines.push(Scrubbed::Text(safe[..end].to_owned()));
     }
 
     fn withheld(&mut self, _: OutputStream, output: WithheldOutput, _: u64) {
-        self.0.push(Scrubbed::Withheld(match output {
+        self.lines.push(Scrubbed::Withheld(match output {
             WithheldOutput::RecordSuppressed(_) => "record_suppressed",
             WithheldOutput::FragmentDiscarded(_) => "fragment_discarded",
             WithheldOutput::TextWithheld(_) => "text_withheld",
         }));
     }
+}
+
+/// One stored stdout record. `display` replaces the text of an agent record, and is empty for one
+/// that only carries telemetry. `event` tells why text is missing.
+pub(crate) struct AgentOutput {
+    pub(crate) text: Option<String>,
+    pub(crate) event: Option<String>,
+    pub(crate) display: Vec<DisplayLine>,
 }
 
 /// Redacts credentials, neutralizes controls and then bounds each line of one stream.
@@ -190,22 +200,50 @@ impl Scrubber {
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Scrubbed> {
-        let mut collected = Collector::default();
+        self.push_with_limit(bytes, MAX_TEXT_BYTES)
+    }
+
+    fn push_with_limit(&mut self, bytes: &[u8], max_bytes: usize) -> Vec<Scrubbed> {
+        let lines = Vec::new();
+        let mut collected = Collector { lines, max_bytes };
         let text = self.decoder.decode(bytes);
         self.lines.push(text.as_bytes(), &mut collected);
-        collected.0
+        collected.lines
     }
 
     pub(crate) fn finish(&mut self) -> Vec<Scrubbed> {
-        let mut collected = Collector::default();
+        let mut collected = Collector {
+            lines: Vec::new(),
+            max_bytes: MAX_TEXT_BYTES,
+        };
         self.lines.finish(false, &mut collected);
-        collected.0
+        collected.lines
     }
 
     /// Scrubs one complete text, which stays one record. `None` means that it is withheld.
     pub(crate) fn scrub_whole(&mut self, text: &str) -> Option<String> {
+        self.scrub_whole_with_limit(text, MAX_TEXT_BYTES)
+    }
+
+    /// Redacts all of `text` before anything reads its structure or cuts it.
+    pub(crate) fn scrub_agent_output(&mut self, text: &str) -> AgentOutput {
+        let scrubbed = self.scrub_whole_with_limit(text, MAX_ENCODED_RECORD_BYTES);
+        let event = scrubbed.is_none().then(|| "text_withheld".to_owned());
+        let display = scrubbed.as_deref().and_then(format_agent_record);
+        let text = scrubbed.filter(|_| display.is_none()).map(|mut text| {
+            text.truncate(text.floor_char_boundary(MAX_TEXT_BYTES));
+            text
+        });
+        AgentOutput {
+            text,
+            event,
+            display: display.unwrap_or_default(),
+        }
+    }
+
+    fn scrub_whole_with_limit(&mut self, text: &str, max_bytes: usize) -> Option<String> {
         let mut shown = String::new();
-        for part in self.push(format!("{text}\n").as_bytes()) {
+        for part in self.push_with_limit(format!("{text}\n").as_bytes(), max_bytes) {
             let Scrubbed::Text(line) = part else {
                 return None;
             };
@@ -217,7 +255,7 @@ impl Scrubber {
         if shown.is_empty() && !text.is_empty() {
             return None;
         }
-        shown.truncate(shown.floor_char_boundary(MAX_TEXT_BYTES));
+        shown.truncate(shown.floor_char_boundary(max_bytes));
         Some(shown)
     }
 }

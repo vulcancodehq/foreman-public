@@ -8,11 +8,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use foreman_ipc::{IpcError, current_euid, verify_peer_uid_std};
+use foreman_protocol::DisplayKind;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::backend::BackendKind;
-use crate::model::{AgentId, LogLine, LogStream};
+use crate::model::{AgentId, LogLine};
 use crate::osc;
 use crate::text::{MAX_DISPLAY_BYTES, clean};
 use crate::wire::{Decoder, Frame, Hello, encode};
@@ -52,12 +53,23 @@ impl<W: Write> Screen<W> {
     }
 }
 
+/// Adds the only styles of the terminal around text that is already inert.
 fn printed(line: &LogLine) -> String {
-    let mark = match line.stream {
-        LogStream::Stdout | LogStream::Meta => "",
-        LogStream::Stderr => "! ",
+    let text = clean(&line.text, MAX_DISPLAY_BYTES);
+    let prefix = match line.style() {
+        DisplayKind::Plain | DisplayKind::Assistant => return format!("{text}\n"),
+        DisplayKind::Heading => "\x1b[1;36m",
+        DisplayKind::ToolUse => "\x1b[1;36m● \x1b[0m\x1b[1m",
+        DisplayKind::ToolResult => "\x1b[2m  ⎿  ",
+        DisplayKind::ToolError => "\x1b[31m  ⎿  ",
+        DisplayKind::Progress => "\x1b[2m  … ",
+        DisplayKind::Success => "\x1b[32m",
+        DisplayKind::Warning => "\x1b[33m",
+        DisplayKind::Error => "\x1b[1;31m",
+        DisplayKind::Meta => "\x1b[2m",
+        DisplayKind::Stderr => "\x1b[31m! ",
     };
-    format!("{mark}{}\n", clean(&line.text, MAX_DISPLAY_BYTES))
+    format!("{prefix}{text}\x1b[0m\n")
 }
 
 fn connect(socket: &Path) -> Result<UnixStream, FollowerError> {
@@ -145,7 +157,7 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::AgentState;
+    use crate::model::{AgentState, LogStream};
     use crate::wire::StateUpdate;
 
     fn shown(backend: BackendKind, frames: &[Frame]) -> String {
@@ -159,12 +171,7 @@ mod tests {
 
     #[test]
     fn untrusted_lines_cannot_forge_a_sequence() {
-        let line = |stream, text: &str| {
-            Frame::LogLine(LogLine {
-                stream,
-                text: text.to_owned(),
-            })
-        };
+        let line = |stream, text| Frame::LogLine(LogLine::plain(stream, text));
         let frames = [
             line(LogStream::Stdout, "a\x1b]7501;state=error\x07\r\nb"),
             Frame::StateUpdate(StateUpdate {
@@ -177,7 +184,10 @@ mod tests {
             line(LogStream::Stderr, "\u{9d}52;c;QQ=="),
             Frame::Clear,
         ];
-        let lines = ["a␛]7501;state=error␇␍␊b\n", "! \u{fffd}52;c;QQ==\n"];
+        let lines = [
+            "a␛]7501;state=error␇␍␊b\n",
+            "\x1b[31m! \u{fffd}52;c;QQ==\x1b[0m\n",
+        ];
         assert_eq!(shown(BackendKind::Herdr, &frames), lines.concat());
         let status = "\x1b]7501;state=working:app=foreman\x1b\\";
         let clear = "\x1b]7501;state=clear\x1b\\";
@@ -185,5 +195,32 @@ mod tests {
             shown(BackendKind::Hc, &frames),
             [lines[0], status, lines[1], clear].concat()
         );
+    }
+    #[test]
+    fn every_kind_adds_only_its_own_fixed_style() {
+        let hostile =
+            "x\x1b[0m\x1b]7501;state=done\x1b\\\x1b]52;c;QQ==\x07\u{9b}2J\u{9d}\u{202e}\n";
+        let inert = "x␛[0m␛]7501;state=done␛\\␛]52;c;QQ==␇\u{fffd}2J\u{fffd}\u{fffd}␊";
+        for (kind, prefix) in [
+            (DisplayKind::Plain, ""),
+            (DisplayKind::Assistant, ""),
+            (DisplayKind::Meta, "\x1b[2m"),
+            (DisplayKind::Stderr, "\x1b[31m! "),
+            (DisplayKind::Heading, "\x1b[1;36m"),
+            (DisplayKind::ToolUse, "\x1b[1;36m● \x1b[0m\x1b[1m"),
+            (DisplayKind::ToolResult, "\x1b[2m  ⎿  "),
+            (DisplayKind::ToolError, "\x1b[31m  ⎿  "),
+            (DisplayKind::Progress, "\x1b[2m  … "),
+            (DisplayKind::Success, "\x1b[32m"),
+            (DisplayKind::Warning, "\x1b[33m"),
+            (DisplayKind::Error, "\x1b[1;31m"),
+        ] {
+            let reset = if prefix.is_empty() { "" } else { "\x1b[0m" };
+            let frame = Frame::LogLine(LogLine::styled(kind, hostile));
+            for backend in [BackendKind::Hc, BackendKind::Herdr] {
+                let shown = shown(backend, std::slice::from_ref(&frame));
+                assert_eq!(shown, format!("{prefix}{inert}{reset}\n"), "{kind:?}");
+            }
+        }
     }
 }

@@ -158,7 +158,9 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
     host.write("health.json", &health.to_string());
     let shouted = REPO.to_ascii_uppercase();
     let bridge = host.start(&["--source", "vps-observe", "--repo", &shouted]);
-    let shown = host.hc.until("transcript disabled by host policy\n");
+    let shown = host
+        .hc
+        .until("transcript disabled by host policy\u{1b}[0m\n");
     let shown = if shown.contains("state=error") {
         shown
     } else {

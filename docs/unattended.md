@@ -168,6 +168,8 @@ It reads one JSON object from stdin, up to the end of input: at most 4 KiB withi
 
 `docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
 
+In a `foreman-log-*` answer, a `stdout` record of Claude or Codex has its formatted lines in `display`, each with a `kind` and a `text`, and `null` as `text`. Without `display`, `text` and `event`, it only carried telemetry. Secrets are removed from the whole record before it is formatted.
+
 Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input, produce a summary or read a review or QA transcript. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
 
 ## Pane bridge
@@ -178,7 +180,7 @@ Six streams can run at once: one of events, one lane log and four other transcri
 foreman-pane-bridge run --backend hc --backend herdr --parent "$HC_TERMINAL_ID"
 ```
 
-On an unattended host, the observer account reads through `vps-observe` instead. A pane then also shows the last reported health of `foreman-coordinatord`, and the judge while one is open:
+On an unattended host, the observer account reads through `vps-observe` instead. The pane of the coordinator then shows the last reported health of `foreman-coordinatord`, the judge while one is open, and the tracked lanes, reviews and assessments. It prints this status when its terminal connects. After that, it prints a line only if the status changes in more than its ages, or if a lane, pull request, review or assessment of the repository starts, ends or needs attention:
 
 ```sh
 foreman-pane-bridge run --source vps-observe
@@ -209,7 +211,8 @@ The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the 
 
 - A pane of a finished lane or job stays for 30 minutes. A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
 - `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
-- Lines are free of terminal controls and cut to 4 KiB. A slow pane loses old lines and says how many.
+- The JSON records of Claude and Codex show as styled text: prose, one line for each tool call and the first lines of its result. A record gives at most 16 lines and 4 KiB, and tells how many lines it left out. Records that only carry telemetry show nothing. All other output stays as it is.
+- Lines are free of terminal controls and cut to 4 KiB; only the bridge adds colors. A slow pane loses old lines and says how many.
 - `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
 
 Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, review or assessment under the first of these that is live:

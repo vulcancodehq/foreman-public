@@ -14,6 +14,11 @@ struct Rig {
     dir: TempDir,
 }
 
+fn coordinator(backend: BackendKind) -> PaneKey {
+    let id = AgentId::coordinator("acme/app").unwrap();
+    PaneKey { backend, id }
+}
+
 fn key(backend: BackendKind) -> PaneKey {
     let attempt = canonical_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
     let id = AgentId::lane(attempt);
@@ -40,11 +45,16 @@ impl Rig {
 
     /// Opens a pane whose nonce is the name of its multiplexer.
     fn open(&self, backend: BackendKind) -> UnixStream {
+        self.open_pane(key(backend))
+    }
+
+    fn open_pane(&self, key: PaneKey) -> UnixStream {
+        let backend = key.backend;
         let dir = ensure_private_dir_tree(&self.dir.path().join("s")).unwrap();
         let path = dir.join(backend.as_str());
         let socket = bind_unix_socket(&path, 0o600, None, None).unwrap();
         let nonce = backend.as_str().to_owned();
-        self.hub.open(key(backend), nonce, socket);
+        self.hub.open(key, nonce, socket);
         UnixStream::connect(&path).unwrap()
     }
 
@@ -107,6 +117,34 @@ fn one_line_reaches_both_multiplexers_while_one_of_them_is_stuck() {
         .len();
     assert_eq!(queued, MAX_QUEUED_LINES);
     drop(stuck);
+}
+
+#[test]
+fn a_coordinator_pane_starts_with_its_greeting_alone() {
+    let line = |text: &str| LogLine::meta(text);
+    for (backend, id) in [
+        (BackendKind::Hc, coordinator(BackendKind::Hc).id),
+        (BackendKind::Herdr, key(BackendKind::Herdr).id),
+    ] {
+        let rig = Rig::new();
+        let key = PaneKey { backend, id };
+        let nonce = backend.as_str().to_owned();
+        let mut stream = rig.open_pane(key.clone());
+        rig.hub.show_line(&key.id, &line("earlier"));
+        let (id, pid) = (key.id.clone(), 1);
+        let hello = Hello { id, nonce, pid };
+        stream.write_all(&encode(&hello).unwrap()).unwrap();
+        assert!(matches!(rig.events.recv(), Ok(HubEvent::Ready { .. })));
+        rig.hub.show_in(&key, vec![line("status")]);
+        let is_kept = !key.id.is_coordinator();
+        let expected = is_kept.then(|| line("earlier")).into_iter();
+        let expected: Vec<_> = expected
+            .chain([line("status")])
+            .map(Frame::LogLine)
+            .collect();
+        let shown: Vec<_> = frames(&mut stream).take(expected.len()).collect();
+        assert_eq!(shown, expected);
+    }
 }
 
 #[test]

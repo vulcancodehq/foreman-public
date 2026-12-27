@@ -111,7 +111,7 @@ fn the_local_source_asks_each_sidecar_on_its_own_socket() {
     let id: Uuid = ATTEMPT.parse().unwrap();
     let read = |kind, cursor| source.sidecar_transcript(kind, id, cursor).unwrap();
     let head = read(SidecarKind::Review, None);
-    assert_eq!(head.lines[0].text, "␛[2Ja");
+    assert_eq!(head.records[0][0].text, "␛[2Ja");
     assert_eq!(head.next_cursor.as_deref(), Some("c1"));
     assert!(!head.full_snapshot);
     let stale = read(SidecarKind::Review, Some("c1"));
@@ -157,7 +157,7 @@ fn a_local_page_that_cannot_be_continued_is_refused() {
             let id = ATTEMPT.parse().unwrap();
             let read = source.sidecar_transcript(kind, id, Some("c1"));
             let is_expected = match &read {
-                Ok(page) => is_valid && page.lines.len() == texts.len(),
+                Ok(page) => is_valid && page.records.len() == texts.len(),
                 Err(error) => !is_valid && matches!(error, SourceError::Sidecar(_)),
             };
             assert!(is_expected, "{status} {texts:?} {next:?}: {read:?}");
@@ -270,7 +270,11 @@ fn the_vps_source_shows_jobs_and_asks_once_for_a_refused_transcript() {
     let jobs = |assessments: Value| json!({"repo": REPO, "reviews": [job("running")], "assessments": assessments});
     host.write("sidecars.json", &jobs(json!([])).to_string());
     let bridge = host.start(&["--source", "vps-observe", "--sidecar-interval-secs", "1"]);
-    host.hc.until("transcript disabled by host policy\n");
+    let shown = host
+        .hc
+        .until("transcript disabled by host policy\u{1b}[0m\n");
+    assert_eq!(shown.matches("━━ Foreman Coordinator").count(), 1);
+    assert!(shown.contains("⚡ JUDGE wake #7 · "), "{shown}");
     host.write(
         "qa_log.json",
         &json!({"status": "eof", "capture_status": "active",

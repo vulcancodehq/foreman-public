@@ -19,8 +19,9 @@ export interface LanePlan {
   note: string;
   /**
    * What follows the pull request. `hold` leaves the review to the suite, `review` asks for it and
-   * waits to be parked, and `hand-back` exits once the suite releases the lane. An `idle` lane
-   * opens no pull request and only holds its capability.
+   * waits to be parked, and `hand-back` requests one round that leaves the pull request open and
+   * exits once the suite releases the lane. An `idle` lane opens no pull request and only holds its
+   * capability.
    */
   after: "hold" | "review" | "hand-back" | "idle";
   requestChanges?: boolean;
@@ -226,13 +227,15 @@ function publish(plan: LanePlan, note: string, expected: string): string {
 
 function describe(plan: LanePlan, head: string): string {
   const { issue, file, supersedes, requestChanges = false } = plan;
+  const refusesFirstRound =
+    requestChanges || (plan.after === "hand-back" && supersedes === undefined);
 
   return pullBody({
     issue,
     head,
     screens: file.endsWith(".html"),
     notes: [
-      ...(requestChanges ? ["FOREMAN_E2E_REVIEW=request-changes-once"] : []),
+      ...(refusesFirstRound ? ["FOREMAN_E2E_REVIEW=request-changes-once"] : []),
       ...(supersedes === undefined
         ? []
         : [`Supersedes #${String(supersedes.pull)}.`]),
@@ -352,6 +355,22 @@ export const recordCapability = () =>
     throw new LaneError("capability", String(error));
   });
 
+async function handBackPull(
+  pull: number,
+  revision: { head: string; base: string },
+): Promise<boolean> {
+  const reviewed = review(pull, revision);
+  if (reviewed.verdict !== "request_changes")
+    throw new LaneError(
+      "review_rejected",
+      "The scripted reviewer did not leave the hand-back pull request open",
+    );
+  while (!existsSync(".foreman-e2e-release")) await delay(200);
+  writeResult(pull, "The pull request is open.");
+
+  return false;
+}
+
 /** Runs the whole plan. Returns true when the lane must now wait to be stopped. */
 export async function implement(): Promise<boolean> {
   const plan = readPlan();
@@ -376,12 +395,8 @@ export async function implement(): Promise<boolean> {
     live: await recordCapability(),
   });
   if (plan.after === "hold") return true;
-  if (plan.after === "hand-back" && supersedes === undefined) {
-    while (!existsSync(".foreman-e2e-release")) await delay(200);
-    writeResult(pull, "The pull request is open.");
-
-    return false;
-  }
+  if (plan.after === "hand-back" && supersedes === undefined)
+    return handBackPull(pull, { head, base });
 
   let reviewed = review(pull, { head, base });
   if (reviewed.verdict === "request_changes") {

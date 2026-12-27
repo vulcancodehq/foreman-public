@@ -295,6 +295,7 @@ async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
       FIXTURE_REPO,
       "--pr",
       String(pull.number),
+      "--confirm-unlinked",
     ]);
     await merged(pull);
     check(

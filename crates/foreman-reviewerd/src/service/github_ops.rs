@@ -20,11 +20,11 @@ use crate::rpc::{
 };
 use crate::store::{
     DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, FindingCategory, JobState, ReviewFinding,
-    ReviewVerdict,
+    ReviewJobRecord, ReviewVerdict,
 };
 
 const PAIR_REVIEW_CHECK: &str = "Pair review";
-const CHECK_FINALIZE_WAIT: Duration = Duration::from_secs(2);
+pub(super) const CHECK_FINALIZE_WAIT: Duration = Duration::from_secs(2);
 const MAX_CHECK_RUN_PAGES: usize = 5;
 const MAX_FINAL_PR_READS: usize = 4;
 pub(crate) const MAX_GITHUB_TEXT_BYTES: usize = 65_000;
@@ -34,6 +34,23 @@ pub(super) struct PullHead {
     pub(super) sha: String,
     pub(super) branch: String,
     pub(super) is_cross_repository: bool,
+}
+
+pub(super) struct CheckWrite<'a> {
+    /// `None` keeps the check open.
+    pub(super) conclusion: Option<&'static str>,
+    pub(super) output: (&'a str, &'a str),
+}
+
+impl CheckWrite<'_> {
+    fn body(&self) -> Value {
+        let mut body = json!({ "status": "in_progress", "output": check_output(self.output) });
+        if let Some(conclusion) = self.conclusion {
+            body["status"] = json!("completed");
+            body["conclusion"] = json!(conclusion);
+        }
+        body
+    }
 }
 
 impl ReviewerService {
@@ -326,117 +343,79 @@ impl ReviewerService {
             .map(ToOwned::to_owned))
     }
 
-    pub(super) async fn start_check(
+    /// Returns `false` when GitHub refuses to reopen the run, which it answers with 422 once the run is
+    /// completed.
+    pub(super) async fn update_check(
+        &self,
+        token: &SecretString,
+        (repo, id): (&str, u64),
+        check: &CheckWrite<'_>,
+    ) -> Result<bool, GitHubError> {
+        let path = format!("/repos/{repo}/check-runs/{id}");
+        let (body, options) = (check.body(), RequestOptions::default());
+        match self.github.patch(token, &path, &body, options).await {
+            Err(error) if check.conclusion.is_none() && is_unprocessable(&error) => Ok(false),
+            updated => updated.map(|_: Value| true),
+        }
+    }
+
+    pub(super) async fn create_check(
         &self,
         token: &SecretString,
         (repo, head_sha): (&str, &str),
-        job_id: &str,
-        output: (&str, &str),
+        job_id: Option<&str>,
+        check: &CheckWrite<'_>,
     ) -> Result<u64, GitHubError> {
         #[derive(Deserialize)]
         struct CheckRun {
             id: u64,
         }
-        let check: CheckRun = self
-            .github
-            .post(
-                token,
-                &format!("/repos/{repo}/check-runs"),
-                &json!({
-                    "name": PAIR_REVIEW_CHECK,
-                    "head_sha": head_sha,
-                    "external_id": job_id,
-                    "status": "in_progress",
-                    "output": check_output(output),
-                }),
-                RequestOptions::default(),
-            )
-            .await?;
-        Ok(check.id)
+        let mut body = check.body();
+        body["name"] = json!(PAIR_REVIEW_CHECK);
+        body["head_sha"] = json!(head_sha);
+        if let Some(job_id) = job_id {
+            body["external_id"] = json!(job_id);
+        }
+        let path = format!("/repos/{repo}/check-runs");
+        let options = RequestOptions::default();
+        let created: CheckRun = self.github.post(token, &path, &body, options).await?;
+        Ok(created.id)
     }
 
-    pub(super) async fn update_check(
-        &self,
-        token: &SecretString,
-        (repo, check_run_id): (&str, u64),
-        output: (&str, &str),
-        conclusion: &str,
-    ) -> Result<(), GitHubError> {
-        self.github
-            .patch(
-                token,
-                &format!("/repos/{repo}/check-runs/{check_run_id}"),
-                &json!({
-                    "status": "completed",
-                    "conclusion": conclusion,
-                    "output": check_output(output),
-                }),
-                RequestOptions::default(),
-            )
-            .await
-            .map(|_: Value| ())
-    }
-
-    pub(super) async fn finalize_incomplete_check(
-        &self,
-        (repo, check_run_id): (&str, u64),
-        (job_id, round): (&str, u32),
-        state: JobState,
-        (code, message): (&'static str, &str),
-    ) {
-        let (conclusion, details) = match state {
-            JobState::Failed => ("failure", failed_check_details(code)),
-            JobState::Stale | JobState::Cancelled => ("cancelled", message),
-            _ => return,
-        };
-        let title = format!("{PAIR_REVIEW_CHECK} round {round}: {}", state.as_str());
-        let summary = format!("{code}: {details}");
+    /// Completes the check of a job that a restart interrupted and that belongs to no panel.
+    pub(super) async fn fail_orphaned_check(&self, job: &ReviewJobRecord, check_run_id: u64) {
+        let title = format!("{PAIR_REVIEW_CHECK} round {}: failed", job.round);
+        let summary = incomplete_job_details(job);
         let result = tokio::time::timeout(CHECK_FINALIZE_WAIT, async {
             let token = self
                 .broker
-                .reviewer_token(repo)
+                .reviewer_token(&job.repo)
                 .await
                 .map_err(|e| e.to_string())?;
-            self.update_check(
-                &token.token,
-                (repo, check_run_id),
-                (&title, &summary),
-                conclusion,
-            )
-            .await
-            .map_err(|e| e.to_string())
+            let check = CheckWrite {
+                conclusion: Some("failure"),
+                output: (&title, &summary),
+            };
+            self.update_check(&token.token, (&job.repo, check_run_id), &check)
+                .await
+                .map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(error) = result {
-            tracing::warn!(%repo, %job_id, check_run_id, %error, "could not finalize the Pair review check");
+            tracing::warn!(repo = %job.repo, job_id = %job.job_id, check_run_id, %error, "could not finalize the Pair review check");
         }
     }
+}
 
-    pub(super) async fn post_check(
-        &self,
-        token: &SecretString,
-        (repo, head_sha): (&str, &str),
-        output: (&str, &str),
-        verdict: ReviewVerdict,
-    ) -> Result<Option<u64>, GitHubError> {
-        let check: Value = self
-            .github
-            .post(
-                token,
-                &format!("/repos/{repo}/check-runs"),
-                &json!({
-                    "name": PAIR_REVIEW_CHECK,
-                    "head_sha": head_sha,
-                    "status": "completed",
-                    "conclusion": verdict.github_check_conclusion(),
-                    "output": check_output(output),
-                }),
-                RequestOptions::default(),
-            )
-            .await?;
-        Ok(check.get("id").and_then(Value::as_u64))
-    }
+/// Failure messages can hold private diagnostics, so a failed job shows only its code.
+pub(super) fn incomplete_job_details(job: &ReviewJobRecord) -> String {
+    let code = job.error_code.as_deref().unwrap_or_default();
+    let details = match job.state {
+        JobState::Failed => failed_check_details(code),
+        _ => job.error_message.as_deref().unwrap_or_default(),
+    };
+    format!("{code}: {details}")
 }
 
 fn failed_check_details(code: &str) -> &'static str {
@@ -457,6 +436,10 @@ fn check_output((title, summary): (&str, &str)) -> Value {
         "title": clip(title, MAX_TITLE_BYTES),
         "summary": clip(summary, MAX_GITHUB_TEXT_BYTES),
     })
+}
+
+fn is_unprocessable(error: &GitHubError) -> bool {
+    matches!(error.root_cause(), GitHubError::Api { status: 422, .. })
 }
 
 pub(crate) fn was_refused(error: &GitHubError) -> bool {

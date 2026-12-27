@@ -6,21 +6,27 @@ use foreman_contract::evidence::{
 use foreman_git::{DiffTreeOptions, MirrorManager, RepoSlug};
 use foreman_github::{PaginatedGetRequest, RequestOptions};
 use foreman_protocol::{RpcError, RpcResponse};
+use foreman_store::StoreResult;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::lane_auth::{Caller, PullTarget};
+use super::panel_owner::{approved_comparisons, comparison};
 use super::{ReviewerService, job_status::serialize_result};
 use crate::comparison::{
     ComparisonOutcome, JobComparisonAnchor, PerformanceGateInput, PerformanceGateOutcome,
     PrComparisonSnapshot, combined_issues_block_digest, evaluate_performance_gate_with_decision,
 };
+use crate::panel_authority::{AggregatePanelState, evaluate_panel};
 use crate::rpc::{
     ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_STALE_PR, MergePlanParams,
     MergePlanResponse, parse_merge_plan_params,
 };
-use crate::store::{ReviewRoundRecord, ReviewVerdict, StoredPerformanceDecision};
+use crate::store::{
+    JobState, PanelHeadRecord, ReviewRoundRecord, ReviewTrackKey, ReviewVerdict,
+    StoredPerformanceDecision,
+};
 use crate::workspace::DEFAULT_GIT_DIFF_TIMEOUT;
 
 /// GitHub lists at most this many commits of a pull request and does not report a cut.
@@ -59,12 +65,14 @@ impl ReviewerService {
             Err(e) => return RpcResponse::err(id, RpcError::new(ERR_INTERNAL, e.to_string())),
         };
         let review_verdict = latest_round.as_ref().map(|round| round.verdict);
-        let mut reasons: Vec<_> = self
-            .review_refusal(&parsed, &slug, latest_round.as_ref())
+        let refusal = match self
+            .panel_refusal(&parsed, &slug, latest_round.as_ref())
             .await
-            .map(ToOwned::to_owned)
-            .into_iter()
-            .collect();
+        {
+            Ok(refusal) => refusal,
+            Err(e) => return RpcResponse::err(id, RpcError::new(ERR_INTERNAL, e.to_string())),
+        };
+        let mut reasons: Vec<_> = refusal.map(ToOwned::to_owned).into_iter().collect();
         if let PerformanceGateOutcome::Blocked { reasons: ref pr } = perf {
             reasons.extend(pr.iter().map(|r| format!("performance:{}", r.as_str())));
         }
@@ -272,6 +280,99 @@ impl ReviewerService {
         Ok(perf)
     }
 
+    /// Why the required reviewers do not let this head be merged. A head reviewed before panels were
+    /// recorded is judged by its only reviewer.
+    async fn panel_refusal(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        latest_round: Option<&ReviewRoundRecord>,
+    ) -> StoreResult<Option<&'static str>> {
+        let Ok(policy) = self.panel_policy() else {
+            return Ok(Some("review-policy-unavailable"));
+        };
+        let panels = self
+            .store
+            .panel_heads_for_head(&parsed.repo, parsed.pr, &parsed.head_sha)
+            .await?;
+        let record = match <[PanelHeadRecord; 1]>::try_from(panels) {
+            Ok([only]) => only,
+            Err(panels) if panels.is_empty() => {
+                return self.unrecorded_refusal(parsed, slug, latest_round).await;
+            }
+            Err(panels) => match self.requested_panel(parsed, slug, panels).await {
+                Ok(record) => record,
+                Err(refusal) => return Ok(Some(refusal)),
+            },
+        };
+        if record.policy.policy_rev != policy.policy_rev {
+            return Ok(Some("review-policy-changed"));
+        }
+        let statuses = self.store.summarize_panel_tracks(&record.anchor).await?;
+        let decision = evaluate_panel(&record.policy.tracks, &statuses);
+        if let Some(refusal) = decision.merge_plan_refusal() {
+            return Ok(Some(refusal));
+        }
+        if record.published_state != Some(AggregatePanelState::Approved) {
+            return Ok(Some("review-check-unreconciled"));
+        }
+        let Some(comparisons) = approved_comparisons(&record, &statuses) else {
+            return Ok(Some("review-pending"));
+        };
+        for (base_sha, base_ref_name) in comparisons {
+            let approved = comparison(&record.anchor, base_sha, base_ref_name);
+            let refusal = self.comparison_refusal(parsed, slug, approved).await;
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The panel of the requested comparison, when the head was compared with several bases.
+    async fn requested_panel(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        panels: Vec<PanelHeadRecord>,
+    ) -> Result<PanelHeadRecord, &'static str> {
+        let token = self.broker.reviewer_token(&parsed.repo).await.ok();
+        let token = token.as_ref().map(|token| &token.token);
+        let merge_base = self
+            .merge_base(slug, &requested_comparison(parsed), token)
+            .await
+            .map_err(|_| "review-comparison-unverified")?;
+        panels
+            .into_iter()
+            .find(|panel| Some(&panel.anchor.merge_base_sha) == merge_base.as_ref())
+            .ok_or("review-missing")
+    }
+
+    /// Judges a head without a panel by its only reviewer. A newer job that has not created its panel
+    /// yet, or that failed before it could, refuses.
+    async fn unrecorded_refusal(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        latest_round: Option<&ReviewRoundRecord>,
+    ) -> StoreResult<Option<&'static str>> {
+        if !self.config.secondary_panel.is_empty() {
+            return Ok(Some("review-missing"));
+        }
+        let primary = ReviewTrackKey::primary(&parsed.repo, parsed.pr);
+        let newest = self
+            .store
+            .latest_job_state_for_head(primary, &parsed.head_sha)
+            .await?;
+        Ok(match newest {
+            Some(state) if !state.is_terminal() => Some("review-pending"),
+            Some(JobState::Completed) | None => {
+                self.review_refusal(parsed, slug, latest_round).await
+            }
+            Some(_) => Some("review-failed-closed"),
+        })
+    }
+
     async fn review_refusal(
         &self,
         parsed: &MergePlanParams,
@@ -288,11 +389,26 @@ impl ReviewerService {
                 "review-not-approved"
             });
         }
-        if round.base_ref_name != parsed.base_ref_name {
+        let approved = JobComparisonAnchor {
+            head_sha: round.head_sha.clone(),
+            base_sha: round.base_sha.clone(),
+            base_ref_name: round.base_ref_name.clone(),
+            merge_base_sha: round.merge_base_sha.clone(),
+        };
+        self.comparison_refusal(parsed, slug, approved).await
+    }
+
+    async fn comparison_refusal(
+        &self,
+        parsed: &MergePlanParams,
+        slug: &RepoSlug,
+        approved: JobComparisonAnchor,
+    ) -> Option<&'static str> {
+        if approved.base_ref_name != parsed.base_ref_name {
             return Some("review-base-ref-changed");
         }
         let mirror_exists = self.workspaces.mirror_path(slug).join("HEAD").is_file();
-        let base_changed = !round.base_sha.eq_ignore_ascii_case(&parsed.base_sha);
+        let base_changed = !approved.base_sha.eq_ignore_ascii_case(&parsed.base_sha);
         if !base_changed && !mirror_exists {
             return None;
         }
@@ -310,24 +426,22 @@ impl ReviewerService {
             return Some("review-comparison-unverified");
         };
 
-        let anchor = JobComparisonAnchor {
-            head_sha: round.head_sha.clone(),
-            base_sha: round.base_sha.clone(),
-            base_ref_name: round.base_ref_name.clone(),
-            merge_base_sha: round.merge_base_sha.clone(),
-        };
-        let current = PrComparisonSnapshot {
-            repo: parsed.repo.clone(),
-            pr_number: parsed.pr,
-            head_sha: parsed.head_sha.clone(),
-            base_sha: parsed.base_sha.clone(),
-            base_ref_name: parsed.base_ref_name.clone(),
-        };
-        match self.compare_commits(mirror, anchor, current).await {
+        let current = requested_comparison(parsed);
+        match self.compare_commits(mirror, approved, current).await {
             Ok(ComparisonOutcome::Valid { .. }) => None,
             Ok(ComparisonOutcome::Stale(_)) => Some("review-comparison-stale"),
             Err(_) => Some("review-comparison-unverified"),
         }
+    }
+}
+
+fn requested_comparison(parsed: &MergePlanParams) -> PrComparisonSnapshot {
+    PrComparisonSnapshot {
+        repo: parsed.repo.clone(),
+        pr_number: parsed.pr,
+        head_sha: parsed.head_sha.clone(),
+        base_sha: parsed.base_sha.clone(),
+        base_ref_name: parsed.base_ref_name.clone(),
     }
 }
 

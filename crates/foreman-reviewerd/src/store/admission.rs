@@ -60,23 +60,31 @@ impl TrackInDb {
         )
     }
 
-    /// Refuses another job once the jobs of every loop and reviewer spent the pull request's allowance.
+    /// Refuses another job once the jobs of every loop spent what the pull request may start, or what
+    /// this reviewer may start on it.
     fn allowance_refusal<T>(
         &self,
         conn: &Connection,
-        allowance: Option<u32>,
+        (per_pr, per_track): (Option<u32>, Option<u32>),
     ) -> StoreResult<Option<AdmitOutcome<T>>> {
-        let Some(allowance) = allowance else {
+        if per_pr.is_none() && per_track.is_none() {
             return Ok(None);
-        };
-        let spent = query_opt(
+        }
+        let (all, own) = query_opt(
             conn,
-            "SELECT COUNT(*) FROM review_jobs WHERE repo = ?1 AND pr_number = ?2",
-            (&self.repo, self.pr_number),
-            |row| row.get_u32(0, "spent"),
+            "SELECT COUNT(*), COALESCE(SUM(reviewer_id = ?3), 0) FROM review_jobs
+             WHERE repo = ?1 AND pr_number = ?2",
+            self.params(),
+            |row| Ok((row.get_u32(0, "spent")?, row.get_u32(1, "spent")?)),
         )?
-        .unwrap_or(0);
-        Ok((spent >= allowance).then_some(AdmitOutcome::PrAllowanceSpent { allowance }))
+        .unwrap_or_default();
+        let spent = |spent, allowance: &u32| spent >= *allowance;
+        Ok(per_pr
+            .filter(|allowance| spent(all, allowance))
+            .map(|allowance| AdmitOutcome::PrAllowanceSpent { allowance })
+            .or(per_track
+                .filter(|allowance| spent(own, allowance))
+                .map(|allowance| AdmitOutcome::TrackAllowanceSpent { allowance })))
     }
 
     pub(super) fn loop_refusal<T>(
@@ -278,13 +286,13 @@ impl ReviewerStore {
             facts,
             ..
         } = input;
-        let allowance = self.pr_job_allowance;
+        let allowances = (self.pr_job_allowance, self.pr_track_job_allowance);
         self.store
             .write_tx(move |tx| {
                 if let Some(existing_job_id) = track.active_job(tx)? {
                     return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
                 }
-                if let Some(refusal) = track.allowance_refusal(tx, allowance)? {
+                if let Some(refusal) = track.allowance_refusal(tx, allowances)? {
                     return Ok(refusal);
                 }
                 let latest = latest_reviewed_job(tx, &track, None)?;
@@ -352,7 +360,7 @@ impl ReviewerStore {
         let lid = target.loop_id.to_owned();
         let fid = target.finding_id.to_owned();
         let round = target.round;
-        let allowance = self.pr_job_allowance;
+        let allowances = (self.pr_job_allowance, self.pr_track_job_allowance);
         self.store
             .write_tx(move |tx| {
                 if let Some(refusal) = track.loop_refusal(tx, &lid)? {
@@ -361,7 +369,7 @@ impl ReviewerStore {
                 if let Some(existing_job_id) = track.active_job(tx)? {
                     return Ok(AdmitOutcome::ActiveJobExists { existing_job_id });
                 }
-                if let Some(refusal) = track.allowance_refusal(tx, allowance)? {
+                if let Some(refusal) = track.allowance_refusal(tx, allowances)? {
                     return Ok(refusal);
                 }
                 let Some(round_record) = round_record(tx, &lid, round)? else {
@@ -475,6 +483,7 @@ pub enum AdmitOutcome<T> {
     ScopeLimitReached { scope: ReviewScope, limit: u32 },
     MaxExchangesReached { max_exchanges: u32 },
     PrAllowanceSpent { allowance: u32 },
+    TrackAllowanceSpent { allowance: u32 },
 }
 
 #[derive(Debug, Clone)]

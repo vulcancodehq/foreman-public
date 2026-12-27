@@ -71,13 +71,7 @@ const PANEL_AUTHORITY: Migration = Migration::from_static(
 pub struct ReviewerStore {
     store: Store,
     pr_job_allowance: Option<u32>,
-}
-
-pub(crate) struct OrphanedCheck {
-    pub repo: String,
-    pub job_id: String,
-    pub round: u32,
-    pub check_run_id: u64,
+    pr_track_job_allowance: Option<u32>,
 }
 
 impl ReviewerStore {
@@ -96,6 +90,7 @@ impl ReviewerStore {
         Ok(Self {
             store: Store::open_with_config(path, cfg)?,
             pr_job_allowance: None,
+            pr_track_job_allowance: None,
         })
     }
 
@@ -104,6 +99,13 @@ impl ReviewerStore {
     #[must_use]
     pub fn with_pr_job_allowance(mut self, allowance: Option<u32>) -> Self {
         self.pr_job_allowance = allowance;
+        self
+    }
+
+    /// Caps the reviews and discussions that each reviewer may ever start on one pull request.
+    #[must_use]
+    pub fn with_pr_track_job_allowance(mut self, allowance: Option<u32>) -> Self {
+        self.pr_track_job_allowance = allowance;
         self
     }
 
@@ -123,43 +125,35 @@ impl ReviewerStore {
     /// crash/restart to `failed` (`daemon_restarted`), returning how many rows were recovered.
     /// Transcripts that were still open, even of settled jobs, become `interrupted`.
     pub async fn recover_orphaned_jobs(&self, now_unix: i64) -> StoreResult<usize> {
-        self.recover_orphaned_jobs_returning_checks(now_unix)
+        self.recover_orphaned_jobs_returning_ids(now_unix)
             .await
-            .map(|(count, _)| count)
+            .map(|orphans| orphans.len())
     }
 
-    pub(crate) async fn recover_orphaned_jobs_returning_checks(
+    pub(crate) async fn recover_orphaned_jobs_returning_ids(
         &self,
         now_unix: i64,
-    ) -> StoreResult<(usize, Vec<OrphanedCheck>)> {
+    ) -> StoreResult<Vec<String>> {
         self.store
             .write_tx(move |tx| {
-                let recovered = query_vec(
+                let recovered: Vec<(String, String, i64, String)> = query_vec(
                     tx,
                     "UPDATE review_jobs
                      SET state = ?1, error_code = ?2, error_message = ?3,
                          updated_at = ?4, completed_at = ?4, completed_at_ms = ?4 * 1000
                      WHERE state IN ('queued', 'running')
-                     RETURNING repo, job_id, round, check_run_id",
+                     RETURNING job_id, repo, pr_number, head_sha",
                     (
                         JobState::Failed.as_str(),
                         DAEMON_RESTARTED,
                         DAEMON_RESTARTED_MESSAGE,
                         now_unix,
                     ),
-                    |row| {
-                        row.get_opt_u64(3, "check_run_id")?
-                            .map(|check_run_id| {
-                                Ok(OrphanedCheck {
-                                    repo: row.get(0)?,
-                                    job_id: row.get(1)?,
-                                    round: row.get_u32(2, "round")?,
-                                    check_run_id,
-                                })
-                            })
-                            .transpose()
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?;
+                for (_, repo, pr, head) in &recovered {
+                    panel::recompute_head(tx, (repo, *pr, head), now_unix)?;
+                }
                 tx.execute(
                     "UPDATE review_jobs SET capture_status = ?1 WHERE capture_status = ?2",
                     (
@@ -167,7 +161,7 @@ impl ReviewerStore {
                         CaptureStatus::Active.as_str(),
                     ),
                 )?;
-                Ok((recovered.len(), recovered.into_iter().flatten().collect()))
+                Ok(recovered.into_iter().map(|(job_id, ..)| job_id).collect())
             })
             .await
     }
@@ -184,7 +178,7 @@ impl ReviewerStore {
             .write_tx(move |tx| {
                 let changed = tx.execute(
                     "UPDATE review_jobs SET check_run_id = ?1, updated_at = ?2
-                     WHERE job_id = ?3 AND state IN ('queued', 'running')",
+                     WHERE job_id = ?3",
                     (id, now_unix, job_id),
                 )?;
                 Ok(changed > 0)
@@ -254,6 +248,7 @@ impl ReviewerStore {
     /// Transitions a non-terminal (`queued` or `running`) job to a terminal state. Returns
     /// `false` if the job was already terminal, preventing overwritten verdicts/cancel states. Keeps
     /// the payload, review URL and check run ID that the job recorded earlier when the update has none.
+    /// The panels of the job's head change with it.
     pub async fn complete_job(&self, u: JobCompletionUpdate) -> StoreResult<bool> {
         let check_run = opt_u64_to_sql(u.check_run_id, "check_run_id")?;
         let duration_ms = opt_u64_to_sql(u.timing.duration_ms, "duration_ms")?;
@@ -264,7 +259,8 @@ impl ReviewerStore {
             .transpose()?;
         self.store
             .write_tx(move |tx| {
-                let changed = tx.execute(
+                let ended: Option<(String, i64, String)> = query_opt(
+                    tx,
                     "UPDATE review_jobs
                      SET state = ?1, verdict = ?2, summary = ?3,
                          review_url = COALESCE(?4, review_url),
@@ -272,7 +268,8 @@ impl ReviewerStore {
                          payload_json = COALESCE(?8, payload_json), updated_at = ?9, completed_at = ?10,
                          completed_at_ms = ?12, duration_ms = ?13, phases_json = ?14,
                          current_phase = CASE WHEN ?1 = 'completed' THEN NULL ELSE current_phase END
-                     WHERE job_id = ?11 AND state IN ('queued', 'running')",
+                     WHERE job_id = ?11 AND state IN ('queued', 'running')
+                     RETURNING repo, pr_number, head_sha",
                     params![
                         u.state.as_str(),
                         u.verdict.map(ReviewVerdict::as_str),
@@ -289,8 +286,35 @@ impl ReviewerStore {
                         duration_ms,
                         &phases_json,
                     ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
-                Ok(changed > 0)
+                let Some((repo, pr, head)) = ended else {
+                    return Ok(false);
+                };
+                panel::recompute_head(tx, (&repo, pr, &head), u.updated_at)?;
+                Ok(true)
+            })
+            .await
+    }
+
+    /// The state of the reviewer's newest job for this head, including one that recorded no round.
+    pub async fn latest_job_state_for_head(
+        &self,
+        track: ReviewTrackKey<'_>,
+        head_sha: &str,
+    ) -> StoreResult<Option<JobState>> {
+        let (track, head) = (track.db()?, head_sha.to_ascii_lowercase());
+        self.store
+            .read(move |conn| {
+                let (repo, pr, reviewer) = track.params();
+                query_opt(
+                    conn,
+                    "SELECT state FROM review_jobs
+                     WHERE repo = ?1 AND pr_number = ?2 AND reviewer_id = ?3 AND head_sha = ?4
+                     ORDER BY rowid DESC LIMIT 1",
+                    (repo, pr, reviewer, &head),
+                    |row| row.get_enum(0),
+                )
             })
             .await
     }
@@ -693,11 +717,13 @@ mod tests {
         };
         store.complete_job(update).await.unwrap();
 
-        let recovered = store.recover_orphaned_jobs_returning_checks(8);
-        let (count, checks) = recovered.await.unwrap();
-        assert_eq!(count, 3);
-        let checks: Vec<_> = checks.iter().map(|c| (&c.job_id, c.check_run_id)).collect();
-        assert_eq!(checks, [(&running, 77)]);
+        let mut recovered = store.recover_orphaned_jobs_returning_ids(8).await.unwrap();
+        recovered.sort();
+        let mut orphans = [queued.clone(), running.clone(), "legacy-b".to_owned()];
+        orphans.sort();
+        assert_eq!(recovered, orphans);
+        let kept = store.get_job(&running).await.unwrap().unwrap();
+        assert_eq!(kept.check_run_id, Some(77));
         let jobs = store.list_jobs(JobFilter::default(), 9_000, None, 9).await;
         let jobs = jobs.unwrap();
         let job = |id: &str| jobs.iter().find(|job| job.job_id == id).unwrap();

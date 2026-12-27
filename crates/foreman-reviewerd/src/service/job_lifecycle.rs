@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::ActiveJobHandle;
 use super::ReviewerService;
+use super::github_ops::CHECK_FINALIZE_WAIT;
 use super::telemetry::JobTelemetry;
 use crate::backend::BackendError;
 use crate::comparison::JobComparisonAnchor;
@@ -189,10 +190,11 @@ impl ReviewerService {
             drop(tasks);
             let failure = JobFailure::cancelled(Some("reviewer daemon shutting down".to_owned()));
             let telemetry = self.job_telemetry(&job_id);
-            let mut update = failure.into_update(job_id, self.clock.now_unix());
+            let mut update = failure.into_update(job_id.clone(), self.clock.now_unix());
             telemetry.end(&mut update);
             self.store_outcome(update).await;
             telemetry.close().await;
+            self.publish_job_outcome(&job_id).await;
             return RpcResponse::err(
                 id,
                 RpcError::new(ERR_SHUTTING_DOWN, "reviewer daemon is shutting down"),
@@ -211,7 +213,6 @@ impl ReviewerService {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let mut panic_guard = ActiveJobPanicGuard::new(Arc::clone(&svc), job_id.clone());
-            let round = admitted.round;
             let check_run_id = Arc::new(OnceLock::new());
             let telemetry = Arc::new(svc.job_telemetry(&job_id));
             let run = JobRun {
@@ -223,30 +224,27 @@ impl ReviewerService {
             };
             let result = Box::pin(work(Arc::clone(&svc), run)).await;
             let now = svc.clock.now_unix();
-            let (mut update, incomplete_check) = match result {
-                Ok(done) => (done.into_update(job_id.clone(), now), None),
-                Err(fail) => {
-                    let id = check_run_id.get().copied();
-                    let check = id.map(|id| (id, fail.code, fail.message.clone()));
-                    let mut update = fail.into_update(job_id.clone(), now);
-                    update.check_run_id = id;
-                    (update, check)
-                }
+            let mut update = match result {
+                Ok(done) => done.into_update(job_id.clone(), now),
+                Err(fail) => fail.into_update(job_id.clone(), now),
             };
+            update.check_run_id = check_run_id.get().copied();
             let state = update.state;
             telemetry.end(&mut update);
             svc.store_outcome(update).await;
             telemetry.close().await;
             drop(permits);
-            if let Some((id, code, message)) = incomplete_check {
-                svc.finalize_incomplete_check(
-                    (&repo, id),
-                    (&job_id, round),
-                    state,
-                    (code, &message),
-                )
-                .await;
-            }
+            let publisher = (Arc::clone(&svc), job_id.clone());
+            let mut check = tokio::spawn(async move {
+                let (svc, job_id) = publisher;
+                svc.publish_job_outcome(&job_id).await;
+            });
+            let wait = if state == JobState::Completed {
+                Duration::MAX
+            } else {
+                CHECK_FINALIZE_WAIT
+            };
+            let published = tokio::time::timeout(wait, &mut check).await.is_ok();
             let mut replies = std::pin::pin!(svc.post_pending_replies(Some((&repo, pr))));
             let posted = tokio::select! {
                 () = &mut replies => true,
@@ -255,6 +253,9 @@ impl ReviewerService {
             };
             svc.announce_outcome(&job_id, state);
             panic_guard.disarm();
+            if !published {
+                let _ = check.await;
+            }
             if !posted {
                 replies.await;
             }
@@ -268,7 +269,6 @@ pub(super) struct JobSuccess {
     pub(super) summary: String,
     pub(super) payload: JobPayload,
     pub(super) review_url: Option<String>,
-    pub(super) check_run_id: Option<u64>,
 }
 
 impl JobSuccess {
@@ -279,7 +279,7 @@ impl JobSuccess {
             verdict: Some(self.verdict),
             summary: Some(self.summary),
             review_url: self.review_url,
-            check_run_id: self.check_run_id,
+            check_run_id: None,
             error_code: None,
             error_message: None,
             payload_json: serde_json::to_string(&self.payload).ok(),
@@ -427,6 +427,12 @@ pub(super) fn map_admit_error<T>(outcome: AdmitOutcome<T>) -> RpcError {
             ERR_INVALID_PARAMS,
             format!(
                 "the pull request spent its allowance of {allowance} reviews and discussions (pr_job_allowance)"
+            ),
+        ),
+        AdmitOutcome::TrackAllowanceSpent { allowance } => RpcError::new(
+            ERR_INVALID_PARAMS,
+            format!(
+                "the reviewer spent its allowance of {allowance} reviews and discussions on this pull request (pr_track_job_allowance)"
             ),
         ),
         AdmitOutcome::ApprovalRequired => RpcError::new(

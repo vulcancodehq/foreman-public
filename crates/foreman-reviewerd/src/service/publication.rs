@@ -7,9 +7,9 @@ use tokio::sync::watch;
 use super::github_ops::{place_findings, review_body, was_refused};
 use super::job_lifecycle::{JobFailure, JobSuccess, check_not_cancelled, store_failed};
 use super::review_panel::PanelResult;
-use super::review_track::{PreparedReview, ReviewMaterials, ReviewRun};
+use super::review_track::{ReviewMaterials, ReviewRun};
 use crate::rpc::{ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL};
-use crate::store::{ReviewRoundRecord, ReviewVerdict, RoundPublication};
+use crate::store::{ReviewRoundRecord, RoundPublication};
 
 struct ReadyReview {
     token: SecretString,
@@ -79,46 +79,12 @@ impl ReviewRun<'_> {
             .map_err(store_failed)
             .map_err(after_post)?;
 
-        let verdict = settled.verdict;
-        let check_run_id = self
-            .publish_verdict_check(&ready.token, inputs.prepared, verdict, &summary)
-            .await
-            .map_err(after_post)?;
         Ok(JobSuccess {
-            verdict,
+            verdict: settled.verdict,
             summary,
             payload,
             review_url,
-            check_run_id,
         })
-    }
-
-    async fn publish_verdict_check(
-        &self,
-        token: &SecretString,
-        prepared: &PreparedReview,
-        verdict: ReviewVerdict,
-        summary: &str,
-    ) -> Result<Option<u64>, JobFailure> {
-        if !self.track.is_primary() {
-            return Ok(None);
-        }
-        let repo = self.params.repo.as_str();
-        let title = format!("Pair review round {}: {}", self.job.round, verdict.as_str());
-        let output = (title.as_str(), summary);
-        match prepared.check_run_id {
-            Some(id) => self
-                .svc
-                .update_check(token, (repo, id), output, verdict.github_check_conclusion())
-                .await
-                .map(|()| Some(id)),
-            None => {
-                self.svc
-                    .post_check(token, (repo, &prepared.anchor.head_sha), output, verdict)
-                    .await
-            }
-        }
-        .map_err(|error| JobFailure::failed(ERR_GITHUB_ERROR, error.to_string()))
     }
 
     async fn stage(

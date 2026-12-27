@@ -5,6 +5,7 @@ mod job_status;
 mod lane_auth;
 mod merge_plan;
 mod observability;
+mod panel_owner;
 mod publication;
 #[path = "../replies.rs"]
 mod replies;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use self::job_lifecycle::JobFailure;
 use self::lane_auth::{Caller, VerifiedPulls};
 use self::observability::founder_only;
+use self::panel_owner::PanelLocks;
 use crate::backend::{
     BackendError, ReviewBackend, ReviewBackendOutput, ReviewBackendRequest,
     sensitive_credential_values,
@@ -38,9 +40,7 @@ use crate::broker::ReviewerBrokerClient;
 use crate::config::ReviewerConfig;
 use crate::peer::{Clock, SystemClock, is_peer_role_allowed};
 use crate::rpc::{ERR_BACKEND_ERROR, ERR_FORBIDDEN, ERR_UNKNOWN_OP, ReviewerOp, parse_ping_params};
-use crate::store::{
-    DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE, JobOrigin, JobPayload, JobState, ReviewerStore,
-};
+use crate::store::{JobOrigin, JobPayload, JobState, ReviewerStore};
 use crate::workspace::ReviewerWorkspaceManager;
 
 pub use rpc_server::{
@@ -82,6 +82,8 @@ pub struct ReviewerService {
     total_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
     repo_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
+    /// At most one write per comparison to its `Pair review` check is in flight.
+    panel_locks: PanelLocks,
     active_jobs: Mutex<HashMap<String, ActiveJobHandle>>,
     /// The stored IDs of the replies that are being posted. Two attempts at once would post one twice.
     posting: Mutex<HashSet<String>>,
@@ -123,7 +125,9 @@ impl ReviewerService {
             RevocationPolicy::AskBroker,
         );
         let transcripts = Arc::new(TranscriptDir::new(config.state_dir.join("transcripts")));
-        let store = store.with_pr_job_allowance(config.pr_job_allowance);
+        let store = store
+            .with_pr_job_allowance(config.pr_job_allowance)
+            .with_pr_track_job_allowance(config.pr_track_job_allowance);
         Self {
             config,
             limits,
@@ -140,6 +144,7 @@ impl ReviewerService {
             total_slots,
             session_slots,
             repo_slots: Mutex::new(HashMap::new()),
+            panel_locks: PanelLocks::default(),
             active_jobs: Mutex::new(HashMap::new()),
             posting: Mutex::new(HashSet::new()),
             job_tasks: tokio::sync::Mutex::new(JoinSet::new()),
@@ -231,27 +236,20 @@ impl ReviewerService {
     }
 
     /// Marks any persisted `queued`/`running` jobs from a previous daemon run as `failed`
-    /// (`daemon_restarted`) and sweeps orphaned job directories under `workspaces_root`.
+    /// (`daemon_restarted`), publishes the `Pair review` checks that lag behind their panels, and
+    /// sweeps orphaned job directories under `workspaces_root`.
     /// Must be invoked at startup before serving requests.
     pub async fn recover_orphaned_jobs(&self) -> foreman_store::StoreResult<usize> {
-        let (recovered, checks) = self
+        let orphans = self
             .store
-            .recover_orphaned_jobs_returning_checks(self.clock.now_unix())
+            .recover_orphaned_jobs_returning_ids(self.clock.now_unix())
             .await?;
-        for check in checks {
-            self.finalize_incomplete_check(
-                (&check.repo, check.check_run_id),
-                (&check.job_id, check.round),
-                JobState::Failed,
-                (DAEMON_RESTARTED, DAEMON_RESTARTED_MESSAGE),
-            )
-            .await;
-        }
+        self.recover_panels(&orphans).await?;
         let swept = self.workspaces.sweep_orphaned_job_dirs().await;
         if swept > 0 {
             tracing::warn!(swept, "reclaimed orphaned reviewer workspace directories");
         }
-        Ok(recovered)
+        Ok(orphans.len())
     }
 
     /// Gracefully stops active jobs, shuts down the SQLite store, and stops the workspace reaper.
@@ -369,6 +367,7 @@ impl ReviewerService {
                 "leftover_role_keys": self.config.leftover_role_keys,
                 "active_jobs": active,
                 "pr_job_allowance": self.config.pr_job_allowance,
+                "pr_track_job_allowance": self.config.pr_track_job_allowance,
                 "max_concurrent_per_repo": self.config.max_concurrent_per_repo,
                 "max_concurrent_total": self.config.max_concurrent_total,
                 "max_concurrent_sessions": self.config.max_concurrent_sessions,

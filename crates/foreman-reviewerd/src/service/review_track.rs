@@ -15,6 +15,7 @@ use super::github_ops::ensure_pr_matches;
 use super::job_lifecycle::{
     JobFailure, JobRun, map_backend_failure, run_cancellable, store_failed,
 };
+use super::panel_owner::CheckCause;
 use super::telemetry::JobTelemetry;
 use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest};
 use crate::comparison::JobComparisonAnchor;
@@ -93,7 +94,6 @@ pub(super) struct PreparedReview {
     pub anchor: JobComparisonAnchor,
     pub token: SecretString,
     pub labels: Vec<String>,
-    pub check_run_id: Option<u64>,
 }
 
 pub(super) struct ReviewMaterials<'a> {
@@ -141,11 +141,7 @@ impl ReviewRun<'_> {
         self.svc
             .mark_running(run, &anchor, &anchor.base_sha)
             .await?;
-        let check_run_id = if self.track.is_primary() {
-            self.start_check_run(run, &token, &anchor).await
-        } else {
-            None
-        };
+        self.start_check_run(run, &anchor).await?;
         let history = self
             .svc
             .store
@@ -158,49 +154,41 @@ impl ReviewRun<'_> {
             anchor,
             token,
             labels,
-            check_run_id,
         })
     }
 
     async fn start_check_run(
         &self,
         run: &JobRun,
-        token: &SecretString,
         anchor: &JobComparisonAnchor,
-    ) -> Option<u64> {
-        let job = self.job;
+    ) -> Result<(), JobFailure> {
+        let (svc, params, job) = (self.svc, self.params, self.job);
         let job_id = &job.job_id;
-        let title = format!("Pair review round {}: in progress", job.round);
-        let summary = format!(
-            "Job `{job_id}` · Loop `{}` · Round {} · Scope `{}`\n\nHead `{}`",
-            job.loop_id,
-            job.round,
-            self.params.scope.as_str(),
-            anchor.head_sha,
-        );
-        let id = self
-            .svc
-            .start_check(
-                token,
-                (&self.params.repo, &anchor.head_sha),
-                job_id,
-                (&title, &summary),
-            )
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(%job_id, %error, "could not start the Pair review check");
-            })
-            .ok()?;
+        let cause = CheckCause {
+            job_id: Some(job_id),
+            compared: true,
+            note: format!(
+                "Reviewer `{}` · Job `{job_id}` · Loop `{}` · Round {} · Scope `{}`\n\nHead `{}`",
+                self.track.key.reviewer_id,
+                job.loop_id,
+                job.round,
+                params.scope.as_str(),
+                anchor.head_sha,
+            ),
+        };
+        let panel = anchor.panel(&params.repo, params.pr);
+        let Some(id) = svc.ensure_panel_check_started(&panel, &cause).await? else {
+            return Ok(());
+        };
         let _ = run.check_run_id.set(id);
-        let recorded = self
-            .svc
+        let recorded = svc
             .store
-            .record_check_run_id(job_id, id, self.svc.clock.now_unix())
+            .record_check_run_id(job_id, id, svc.clock.now_unix())
             .await;
         if !matches!(recorded, Ok(true)) {
             tracing::warn!(%job_id, check_run_id = id, ?recorded, "could not record the Pair review check");
         }
-        Some(id)
+        Ok(())
     }
 
     pub(super) async fn task<'a>(

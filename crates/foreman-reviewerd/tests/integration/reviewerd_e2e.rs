@@ -1,7 +1,9 @@
 mod observability;
 
 use foreman_reviewerd::ReviewerDependencies;
-use foreman_reviewerd::store::{FindingTarget, ReviewAdmission, ReviewTrackKey};
+use foreman_reviewerd::store::{
+    AdmissionFacts, AdmittedReviewJob, FindingTarget, ReviewAdmission, ReviewTrackKey,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
@@ -280,6 +282,7 @@ pub(super) fn test_config(
         max_rounds: 5,
         max_exchanges: 3,
         pr_job_allowance: None,
+        pr_track_job_allowance: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -925,20 +928,16 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
         .expect(1)
         .mount(&gh_mock)
         .await;
-    let check_ids = AtomicUsize::new(888);
     Mock::given(method("POST"))
         .and(path("/repos/acme/e2e/check-runs"))
-        .respond_with(move |_: &wiremock::Request| {
-            let id = check_ids.fetch_add(1, Ordering::Relaxed);
-            ResponseTemplate::new(201).set_body_json(json!({ "id": id }))
-        })
-        .expect(3)
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 888 })))
+        .expect(1)
         .mount(&gh_mock)
         .await;
     Mock::given(method("PATCH"))
-        .and(path_regex(r"^/repos/acme/e2e/check-runs/\d+$"))
+        .and(path("/repos/acme/e2e/check-runs/888"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(3)
+        .expect(5)
         .mount(&gh_mock)
         .await;
 
@@ -1220,7 +1219,7 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
         ERR_STALE_PR
     );
     let stale = rpc_ok(&sock, "reviewer.result", json!({ "job_id": stale_id })).await;
-    assert_eq!(stale["check_run_id"], 889);
+    assert_eq!(stale["check_run_id"], 888);
 
     pr_state.lock().unwrap().0 = pr_head_sha.clone();
     let c_job = rpc_ok(
@@ -1275,26 +1274,19 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
         wait_done.result().unwrap()["error_message"],
         "superseded by new commit"
     );
-    assert_eq!(wait_done.result().unwrap()["check_run_id"], 890);
+    assert_eq!(wait_done.result().unwrap()["check_run_id"], 888);
     let requests = gh_mock.received_requests().await.unwrap();
-    for (id, message) in [(889, "head moved"), (890, "superseded by new commit")] {
-        let check = requests
-            .iter()
-            .find(|r| {
-                r.method.as_str() == "PATCH"
-                    && r.url.path() == format!("/repos/acme/e2e/check-runs/{id}")
-            })
-            .expect("interrupted review must complete its original check")
-            .body_json::<Value>()
-            .unwrap();
-        assert_eq!(check["status"], "completed");
-        assert_eq!(check["conclusion"], "cancelled");
-        assert!(
-            check["output"]["summary"]
-                .as_str()
-                .unwrap()
-                .contains(message)
-        );
+    let updates: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .map(|r| r.body_json::<Value>().unwrap())
+        .collect();
+    for (index, message) in [(2, "head moved"), (4, "superseded by new commit")] {
+        assert_eq!(updates[index - 1]["status"], "in_progress");
+        assert_eq!(updates[index]["status"], "completed");
+        assert_eq!(updates[index]["conclusion"], "failure");
+        let summary = updates[index]["output"]["summary"].as_str().unwrap();
+        assert!(summary.contains(message), "{summary}");
     }
 
     let _ = stop_tx.send(true);
@@ -1491,8 +1483,8 @@ async fn github_failures_stop_a_review_before_it_posts_and_degrade_what_is_optio
     assert_eq!(failed["review_url"], Value::Null);
 
     let done = review().await;
-    assert_eq!(done["state"], "failed");
-    assert_eq!(done["error_code"], "github_error");
+    assert_eq!(done["state"], "completed");
+    assert_eq!(done["check_run_id"], Value::Null);
     assert_eq!(done["review_url"], "https://gh/pr5#r1");
 
     let review = gh_mock
@@ -1578,7 +1570,7 @@ fi
     Mock::given(method("POST"))
         .and(path("/repos/acme/agy-e2e/check-runs"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 909 })))
-        .expect(2)
+        .expect(1)
         .mount(&gh_mock)
         .await;
     Mock::given(method("PATCH"))
@@ -1602,6 +1594,7 @@ fi
         max_rounds: 5,
         max_exchanges: 3,
         pr_job_allowance: None,
+        pr_track_job_allowance: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -1916,9 +1909,20 @@ impl LoopHarness {
             })
             .mount(&gh_mock)
             .await;
+        let completed = Mutex::new(HashSet::new());
         Mock::given(method("PATCH"))
             .and(path_regex(r"^/repos/acme/loop/check-runs/\d+$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .respond_with(move |request: &wiremock::Request| {
+                let run = request.url.path().to_owned();
+                let mut completed = completed.lock().unwrap();
+                if request.body_json::<Value>().unwrap()["status"] == "completed" {
+                    completed.insert(run);
+                } else if completed.contains(&run) {
+                    return ResponseTemplate::new(422)
+                        .set_body_json(json!({ "message": "completed" }));
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            })
             .mount(&gh_mock)
             .await;
         Mock::given(method("GET"))
@@ -2171,6 +2175,12 @@ async fn retired_role_settings_cannot_replace_the_roles_file_for_reviews_and_dis
     h.svc.shutdown().await;
 }
 
+/// The conclusion that a check write gives, or the status of an open check.
+fn shown_by(write: &Value) -> String {
+    let shown = write.get("conclusion").unwrap_or(&write["status"]);
+    shown.as_str().unwrap().to_owned()
+}
+
 fn blocking(title: &str) -> ReviewFinding {
     ReviewFinding {
         id: String::new(),
@@ -2254,10 +2264,10 @@ async fn a_later_round_settles_the_open_findings_of_its_loop() {
     assert_eq!(third["verdict"], "approve");
     let checks = h.posted("/check-runs").await;
     assert_eq!(checks.len(), 3);
-    for (index, (job, conclusion)) in [
-        (&first, "action_required"),
-        (&second, "action_required"),
-        (&third, "success"),
+    for (index, (job, shown)) in [
+        (&first, vec!["action_required"]),
+        (&second, vec!["action_required", "in_progress"]),
+        (&third, vec!["success"]),
     ]
     .into_iter()
     .enumerate()
@@ -2267,9 +2277,8 @@ async fn a_later_round_settles_the_open_findings_of_its_loop() {
         assert_eq!(checks[index]["head_sha"], job["head_sha"]);
         assert_eq!(job["check_run_id"], index + 1);
         let updates = h.check_updates(&job["check_run_id"]).await;
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0]["status"], "completed");
-        assert_eq!(updates[0]["conclusion"], conclusion);
+        let updates: Vec<_> = updates.iter().map(shown_by).collect();
+        assert_eq!(updates, shown);
     }
     let prompt = h.last_prompt();
     let history: Value = serde_json::from_str(block(&prompt, "earlier rounds")).unwrap();
@@ -2341,7 +2350,7 @@ async fn an_oscillation_warning_reaches_the_result_and_the_transcript_but_not_gi
     assert_eq!(warned["loop"]["next"], "re_review");
     assert_eq!(warned["verdict"], "request_changes");
     let updates = h.check_updates(&warned["check_run_id"]).await;
-    assert_eq!(updates[0]["conclusion"], "action_required");
+    assert_eq!(shown_by(updates.last().unwrap()), "action_required");
     for request in h.gh_mock.received_requests().await.unwrap() {
         let body = String::from_utf8_lossy(&request.body).to_lowercase();
         assert!(!body.contains("oscillat"), "{body}");
@@ -2379,12 +2388,18 @@ async fn an_oscillation_warning_follows_a_finding_through_a_review_that_failed_a
         2
     );
     push(b"three\n");
-    h.refuse_next_with_status("PATCH", "/repos/acme/loop/check-runs/3", 422)
-        .await;
+    rusqlite::Connection::open(h.svc.config().db_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE UPDATE OF review_url ON review_rounds WHEN NEW.round = 3
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
     let failed = h
         .review("follow_up", raise("c.txt", None, Some("2.1")))
         .await;
     assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["review_url"], "https://gh/r");
     push(b"four\n");
     let fourth = h
         .review("follow_up", raise("d.txt", None, Some("3.1")))
@@ -2793,7 +2808,7 @@ async fn a_split_review_names_a_failed_reviewer_first_and_keeps_sanitized_diagno
         assert!(h.posted("/pulls/5/reviews").await.is_empty(), "{name}");
         let plan = h.merge_plan().await;
         assert_eq!(plan["arm"], false, "{name}: {plan}");
-        assert_eq!(plan["reasons"], json!(["review-missing"]), "{name}");
+        assert_eq!(plan["reasons"], json!(["review-failed-closed"]), "{name}");
     }
     h.svc.store().shutdown().await.unwrap();
 }
@@ -3232,33 +3247,13 @@ async fn a_failed_publication_keeps_the_findings_that_the_author_may_have_seen()
         let findings = vec![blocking("First")];
         Some(reviewed(ReviewVerdict::RequestChanges, "s", findings))
     };
-    for (name, route, status, kept) in [
-        (
-            "check refused",
-            "/repos/acme/loop/check-runs/1",
-            422u16,
-            true,
-        ),
-        (
-            "review refused (422)",
-            "/repos/acme/loop/pulls/5/reviews",
-            422,
-            false,
-        ),
-        (
-            "review gateway error (502)",
-            "/repos/acme/loop/pulls/5/reviews",
-            502,
-            true,
-        ),
+    for (name, status, kept) in [
+        ("review refused (422)", 422, false),
+        ("review gateway error (502)", 502, true),
     ] {
         let h = LoopHarness::start().await;
-        let verb = if route.ends_with("reviews") {
-            "POST"
-        } else {
-            "PATCH"
-        };
-        h.refuse_next_with_status(verb, route, status).await;
+        h.refuse_next_with_status("POST", "/repos/acme/loop/pulls/5/reviews", status)
+            .await;
         let failed = h.review("full", refusal()).await;
         assert_eq!(failed["state"], "failed", "{name}");
         assert_eq!(failed["check_run_id"], 1, "{name}");
@@ -3421,7 +3416,10 @@ async fn a_review_publishes_its_verdict_even_if_check_start_fails() {
     assert_eq!(checks[0]["status"], "in_progress");
     assert_eq!(checks[1]["status"], "completed");
     assert_eq!(checks[1]["conclusion"], "success");
-    assert_eq!(checks[1]["output"]["summary"], "Approved");
+    let summary = checks[1]["output"]["summary"].as_str().unwrap();
+    assert!(summary.ends_with("Approved"), "{summary}");
+    let polled = json!({ "job_id": done["job_id"] });
+    assert_eq!(h.call("reviewer.result", polled).await["check_run_id"], 1);
     assert!(h.check_updates(&done["check_run_id"]).await.is_empty());
     h.svc.store().shutdown().await.unwrap();
 }
@@ -3504,7 +3502,7 @@ impl LoopHarness {
         let (head, base) = self.pull.lock().unwrap().clone();
         json!({
             "repo": "acme/loop", "pr": 5, "head_sha": head, "base_sha": base,
-            "base_ref_name": "main", "default_branch": "main",
+            "base_ref_name": *self.base_ref.lock().unwrap(), "default_branch": "main",
             "declaration_identity": "1".repeat(64), "issues": []
         })
     }
@@ -3517,6 +3515,28 @@ impl LoopHarness {
     /// Whether `pair merge-plan` lets the current head be armed.
     async fn arms(&self) -> bool {
         self.merge_plan().await["arm"].as_bool().unwrap()
+    }
+
+    /// The first reason that `pair merge-plan` gives against the current head.
+    async fn refusal(&self) -> String {
+        let plan = self.merge_plan().await;
+        assert_eq!(plan["arm"], false, "{plan}");
+        plan["reasons"][0].as_str().unwrap().to_owned()
+    }
+
+    /// Every write to a check run, as its ID and the state it shows.
+    async fn check_writes(&self) -> Vec<String> {
+        let mut created = 0;
+        let requests = self.gh_mock.received_requests().await.unwrap();
+        let writes = requests.iter().filter_map(|r| {
+            let (_, id) = r.url.path().split_once("/loop/check-runs")?;
+            let id = id.trim_start_matches('/').parse().unwrap_or_else(|_| {
+                created += 1;
+                created
+            });
+            Some(format!("{id} {}", shown_by(&r.body_json().unwrap())))
+        });
+        writes.collect()
     }
 
     /// The bodies POSTed to routes that end with `suffix`.
@@ -3844,7 +3864,10 @@ async fn reviewer_roles_file_supplies_the_discussion_and_closing_approval_profil
     assert_eq!(h.posted("/check-runs").await.len(), 1);
     assert!(!h.arms().await);
 
+    h.write_roles_file("{", 0o644);
+    assert_eq!(h.refusal().await, "review-policy-unavailable");
     h.write_roles_file(&reviewer_roles("opus", "xhigh"), 0o644);
+    assert_eq!(h.refusal().await, "review-policy-changed");
     let settled = h.discuss(&review, "1.2", Resolved).await;
     assert_eq!(settled["loop"]["next"], "stop");
     assert_eq!(settled["verdict"], "approve");
@@ -3869,9 +3892,13 @@ async fn reviewer_roles_file_supplies_the_discussion_and_closing_approval_profil
         !body.contains("First") && !body.contains("Second"),
         "{body}"
     );
-    let check = h.posted("/check-runs").await.pop().unwrap();
-    assert_eq!(check["head_sha"], json!(head));
-    assert_eq!(check["conclusion"], "success");
+    assert_eq!(h.refusal().await, "review-failed-closed");
+    assert!(!h.check_writes().await.contains(&"1 success".to_owned()));
+
+    let approve = || Some(reviewed(ReviewVerdict::Approve, "s", vec![]));
+    h.review("new_loop", approve()).await;
+    let writes = h.check_writes().await;
+    assert_eq!(writes.last().unwrap(), "2 success");
     let plan = h.merge_plan().await;
     assert_eq!(plan["arm"], true);
     assert!(plan.get("panel").is_none());
@@ -3883,13 +3910,13 @@ async fn reviewer_roles_file_supplies_the_discussion_and_closing_approval_profil
     let request = RpcRequest::new("reviewer.discuss", params);
     let refused = h.svc.handle_request(Some(PeerRole::Founder), request);
     assert_eq!(refused.await.error().unwrap().code, ERR_INVALID_PARAMS);
+    assert_eq!(h.posted("/check-runs").await.len(), 2);
 
     h.pull.lock().unwrap().0 = h
         .repo
         .commit_on_branch("feat/review", "ci.txt", b"ci-fix\n", "ci");
     assert!(!h.arms().await);
-    let approve = reviewed(ReviewVerdict::Approve, "s", vec![]);
-    let fixed = h.review("ci_fix", Some(approve)).await;
+    let fixed = h.review("ci_fix", approve()).await;
     assert_eq!(fixed["loop"]["next"], "stop");
     assert_eq!(fixed["loop"]["rounds_left"], 4);
     assert_eq!(fixed["loop"]["ci_fix"], 1);
@@ -3903,123 +3930,728 @@ async fn reviewer_roles_file_supplies_the_discussion_and_closing_approval_profil
     h.svc.store().shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn secondary_reviews_and_discussions_leave_the_pair_review_check_to_primary() {
-    let profile = ReviewerProfile {
+const TRACKS: [&str; 2] = ["primary", "secondary"];
+
+fn secondary_profile() -> ReviewerProfile {
+    ReviewerProfile {
         reviewer_id: "secondary".into(),
         backend: HarnessKind::Claude,
         model: "opus".into(),
         effort: ReviewerEffort::Medium,
-    };
-    let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
-        cfg.secondary_panel.push(profile.clone());
-    })
-    .await;
-    let (head, base) = h.pull.lock().unwrap().clone();
-    let refusal = || {
-        reviewed(
-            ReviewVerdict::RequestChanges,
-            "s",
-            vec![blocking("Finding")],
-        )
-    };
-    let secondary = h
-        .job(
-            "reviewer.review",
-            json!({
-                "repo": "acme/loop", "pr": 5, "reviewer_id": "secondary",
-                "head_sha": head, "base_sha": base, "base_ref_name": "main"
-            }),
-            vec![Ok(refusal())],
-        )
-        .await;
-    assert_eq!(secondary["verdict"], "request_changes");
-    assert!(secondary["check_run_id"].is_null());
-    assert!(h.posted("/check-runs").await.is_empty());
-
-    let primary = h.review("full", Some(refusal())).await;
-    assert_eq!(primary["check_run_id"], 1);
-    let checks = h.posted("/check-runs").await;
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0]["name"], "Pair review");
-    assert_eq!(checks[0]["head_sha"], head);
-    assert_eq!(checks[0]["status"], "in_progress");
-
-    h.respond(&secondary, "1.1", "discuss").await;
-    let settled = h
-        .discuss(&secondary, "1.1", FindingDisposition::Resolved)
-        .await;
-    assert_eq!(settled["verdict"], "approve");
-    assert!(settled["check_run_id"].is_null());
-    assert_eq!(settled["review_url"], "https://gh/r");
-    let posts = h.posted("/reviews").await;
-    assert_eq!(posts.len(), 3);
-    let attribution =
-        foreman_host_config::models::reviewer_attribution(&profile.model, profile.effort.as_str());
-    for comment in [&posts[0], &posts[2]] {
-        assert_eq!(comment["event"], "COMMENT");
-        let body = comment["body"].as_str().unwrap();
-        assert!(body.starts_with("Pair review [secondary]"));
-        assert!(body.contains(&attribution));
     }
-    let sent = h.gh_mock.received_requests().await.unwrap();
-    let mut check_writes = sent.iter().filter(|request| {
-        request.url.path().contains("/check-runs") && request.method.as_str() != "GET"
-    });
-    assert_eq!(
-        check_writes.next().unwrap().body_json::<Value>().unwrap(),
-        checks[0]
-    );
-    let update = check_writes.next().unwrap();
-    assert_eq!(update.method.as_str(), "PATCH");
-    assert!(update.url.path().ends_with("/check-runs/1"));
-    assert_eq!(
-        update.body_json::<Value>().unwrap()["conclusion"],
-        "action_required"
-    );
-    assert!(check_writes.next().is_none());
+}
 
-    let plan = h.merge_plan().await;
-    assert_eq!(plan["arm"], false);
-    assert_eq!(plan["review_verdict"], "request_changes");
-    assert_eq!(
-        plan["panel"],
-        json!({
-            "tracks": [
-                { "reviewer_id": "primary", "verdict": "request_changes" },
-                { "reviewer_id": "secondary", "verdict": "approve" }
-            ],
-            "approvals": 1
+fn approval() -> Result<ReviewBackendOutput, BackendError> {
+    Ok(reviewed(ReviewVerdict::Approve, "s", vec![]))
+}
+
+fn request_for_changes() -> Result<ReviewBackendOutput, BackendError> {
+    let findings = vec![blocking("Finding")];
+    Ok(reviewed(ReviewVerdict::RequestChanges, "s", findings))
+}
+
+impl LoopHarness {
+    /// Requires the primary reviewer and `secondary`.
+    async fn with_panel(configure: impl FnOnce(&mut ReviewerConfig)) -> Self {
+        Self::configured(create_pr_repo("acme", "loop"), |cfg| {
+            cfg.secondary_panel.push(secondary_profile());
+            configure(cfg);
         })
+        .await
+    }
+
+    fn track_params(&self, reviewer: &str) -> Value {
+        let (head, base) = self.pull.lock().unwrap().clone();
+        json!({
+            "repo": "acme/loop", "pr": 5, "reviewer_id": reviewer,
+            "head_sha": head, "base_sha": base, "base_ref_name": *self.base_ref.lock().unwrap()
+        })
+    }
+
+    async fn track(
+        &self,
+        reviewer: &str,
+        answer: Result<ReviewBackendOutput, BackendError>,
+    ) -> Value {
+        let params = self.track_params(reviewer);
+        self.job("reviewer.review", params, vec![answer]).await
+    }
+
+    /// Admits a review of `reviewer` that the service does not run.
+    async fn admit(&self, reviewer: &str) -> AdmittedReviewJob {
+        let (head, base) = self.pull.lock().unwrap().clone();
+        let (harness, model, effort) = match reviewer {
+            "primary" => (HarnessKind::Codex, "gpt-6.2-sol", "high"),
+            _ => (HarnessKind::Claude, "opus", "medium"),
+        };
+        let admitted = self.svc.store().admit_review_job(ReviewAdmission {
+            track: ReviewTrackKey {
+                repo: "acme/loop",
+                pr_number: 5,
+                reviewer_id: reviewer,
+            },
+            scope: ReviewScope::Full,
+            loop_id: None,
+            head_sha: &head,
+            base_sha: &base,
+            base_ref_name: "main",
+            max_rounds: 5,
+            now: 1_700_000_000,
+            origin: None,
+            facts: AdmissionFacts {
+                harness: Some(harness),
+                model: Some(model.to_owned()),
+                effort: Some(effort.to_owned()),
+                ..AdmissionFacts::default()
+            },
+        });
+        let foreman_reviewerd::AdmitOutcome::Admitted(job) = admitted.await.unwrap() else {
+            panic!("expected admission");
+        };
+        job
+    }
+
+    /// Leaves a review of `reviewer` running, as a daemon that died would.
+    async fn abandon_review(&self, reviewer: &str) -> AdmittedReviewJob {
+        let job = self.admit(reviewer).await;
+        let (head, base) = self.pull.lock().unwrap().clone();
+        let shas = (head.as_str(), base.as_str(), base.as_str());
+        let store = self.svc.store();
+        let running = store.mark_job_running(&job.job_id, shas, 1_700_000_000);
+        assert!(running.await.unwrap());
+        job
+    }
+
+    /// Stores the end of a job, as a daemon that died right after it would.
+    async fn store_end(&self, job: &AdmittedReviewJob, state: JobState) {
+        let ended = self.svc.store().complete_job(JobCompletionUpdate {
+            job_id: job.job_id.clone(),
+            state,
+            verdict: None,
+            summary: None,
+            review_url: None,
+            check_run_id: None,
+            error_code: None,
+            error_message: None,
+            payload_json: None,
+            updated_at: 1_700_000_000,
+            completed_at: Some(1_700_000_000),
+            timing: Default::default(),
+        });
+        assert!(ended.await.unwrap());
+    }
+
+    async fn lagging(&self) -> Vec<String> {
+        let panels = self.svc.store().list_unreconciled_panel_heads().await;
+        let heads = panels.unwrap().into_iter();
+        heads.map(|panel| panel.anchor.merge_base_sha).collect()
+    }
+
+    /// Makes the database refuse the changes of a panel's check run that match `when`.
+    fn refuse_run_changes(&self, when: Option<&str>) {
+        let database = rusqlite::Connection::open(self.svc.config().db_path()).unwrap();
+        let trigger = when.map_or("DROP TRIGGER refuse_run".to_owned(), |when| {
+            format!(
+                "CREATE TRIGGER refuse_run BEFORE UPDATE OF check_run_id ON review_panel_heads
+                 WHEN {when} BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+        });
+        database.execute_batch(&trigger).unwrap();
+    }
+
+    /// Puts a second commit on the PR. The first becomes `release`, so the PR has another merge base
+    /// there than on `main`. Returns both bases.
+    async fn with_release_branch(&self) -> [(&'static str, String); 2] {
+        let (first, main) = self.pull.lock().unwrap().clone();
+        let head = self
+            .repo
+            .commit_on_branch("feat/review", "second.txt", b"2\n", "second");
+        self.pull.lock().unwrap().0 = head;
+        [("main", main), ("release", first)]
+    }
+
+    fn retarget(&self, (branch, base): &(&'static str, String)) {
+        *self.base_ref.lock().unwrap() = branch;
+        self.pull.lock().unwrap().1.clone_from(base);
+    }
+}
+
+#[tokio::test]
+async fn the_check_succeeds_only_after_every_required_reviewer_approved_the_head() {
+    for order in [TRACKS, ["secondary", "primary"]] {
+        let h = LoopHarness::with_panel(|_| {}).await;
+        for id in 1..=2 {
+            let first = h.track(order[0], approval()).await;
+            assert_eq!(first["check_run_id"], id, "{order:?}");
+            assert_eq!(h.refusal().await, "review-pending", "{order:?}");
+            let second = h.track(order[1], approval()).await;
+            assert_eq!(second["check_run_id"], id, "{order:?}");
+            assert!(h.arms().await, "{order:?}");
+            let writes = h.check_writes().await;
+            let expected = [format!("{id} in_progress"), format!("{id} success")];
+            assert_eq!(writes[writes.len() - 2..], expected, "{order:?}");
+
+            h.svc.recover_orphaned_jobs().await.unwrap();
+            assert_eq!(h.check_writes().await.len(), 2 * id, "{order:?}");
+
+            h.pull.lock().unwrap().0 =
+                h.repo
+                    .commit_on_branch("feat/review", "next.txt", &[b'0' + id as u8], "next");
+            assert_eq!(h.refusal().await, "review-missing", "{order:?}");
+        }
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_approval_from_before_panels_counts_only_while_one_reviewer_is_required() {
+    for (h, reason) in [
+        (LoopHarness::start().await, None),
+        (
+            LoopHarness::with_panel(|_| {}).await,
+            Some("review-missing"),
+        ),
+    ] {
+        let (head, base) = h.pull.lock().unwrap().clone();
+        seed_approved_round(&h.svc, ("acme/loop", 5), &head, &base, 1_700_000_000).await;
+        assert_plan(&h.merge_plan().await, reason, "before panels");
+        if reason.is_none() {
+            for state in [JobState::Failed, JobState::Cancelled, JobState::Stale] {
+                let newer = h.admit("primary").await;
+                assert_eq!(h.refusal().await, "review-pending", "{state:?}");
+                h.store_end(&newer, state).await;
+                assert_eq!(h.refusal().await, "review-failed-closed", "{state:?}");
+            }
+        }
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_new_review_of_an_approved_head_continues_on_a_check_run_that_github_lets_it_open() {
+    let h = LoopHarness::with_panel(|_| {}).await;
+    for reviewer in TRACKS {
+        h.track(reviewer, approval()).await;
+    }
+    assert!(h.arms().await);
+
+    let broken = Err(BackendError::InvalidParameter("broken".into()));
+    let failed = h.track("secondary", broken).await;
+    assert_eq!(failed["check_run_id"], 2);
+    assert_eq!(h.refusal().await, "review-failed-closed");
+    let again = h.track("secondary", approval()).await;
+    assert_eq!(again["check_run_id"], 3);
+    assert!(h.arms().await);
+    assert_eq!(
+        h.check_writes().await,
+        [
+            "1 in_progress",
+            "1 success",
+            "1 in_progress",
+            "2 in_progress",
+            "2 failure",
+            "2 in_progress",
+            "3 in_progress",
+            "3 success",
+        ]
     );
-    {
-        let calls = h.calls.lock().unwrap();
-        let expected = (profile.backend, profile.model, profile.effort);
-        for job in [&secondary, &settled] {
-            let job_id = job["job_id"].as_str().unwrap();
-            let call = calls.iter().find(|call| call.job_id == job_id).unwrap();
-            assert_eq!(call.profile, expected);
+    let lagging = h.svc.store().list_unreconciled_panel_heads().await.unwrap();
+    assert_eq!(lagging, []);
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_approval_beside_any_other_outcome_fails_closed() {
+    let broken = || Err(BackendError::InvalidParameter("broken".into()));
+    for (name, other, shown, reason) in [
+        (
+            "changes requested",
+            request_for_changes as fn() -> _,
+            "1 action_required",
+            "review-changes-requested",
+        ),
+        ("failed", broken, "1 failure", "review-failed-closed"),
+    ] {
+        for approves_first in [true, false] {
+            let h = LoopHarness::with_panel(|_| {}).await;
+            let answers = if approves_first {
+                [approval(), other()]
+            } else {
+                [other(), approval()]
+            };
+            for (reviewer, answer) in TRACKS.into_iter().zip(answers) {
+                h.track(reviewer, answer).await;
+            }
+            let writes = h.check_writes().await;
+            assert_eq!(writes, ["1 in_progress", shown], "{name} {approves_first}");
+            assert_eq!(h.refusal().await, reason, "{name} {approves_first}");
+            h.svc.store().shutdown().await.unwrap();
         }
     }
+}
 
-    let approved = h
-        .discuss(&primary, "1.1", FindingDisposition::Resolved)
-        .await;
-    assert_eq!(approved["check_run_id"], 2);
-    let plan = h.merge_plan().await;
-    assert_eq!(plan["arm"], true);
-    assert_eq!(plan["panel"]["approvals"], 2);
+#[tokio::test]
+async fn reviewers_that_start_and_finish_together_share_one_check_run_even_after_a_role_change() {
+    let together = Arc::new(Barrier::new(2));
+    let h = LoopHarness::with_backend_gate(
+        create_pr_repo("acme", "loop"),
+        |cfg| cfg.secondary_panel.push(secondary_profile()),
+        move |_| {
+            let together = Arc::clone(&together);
+            async move {
+                together.wait().await;
+            }
+        },
+    )
+    .await;
+    for (model, check) in [("gpt-6.2-sol", 1), ("opus", 2)] {
+        h.write_roles_file(&reviewer_roles(model, "high"), 0o644);
+        if check == 2 {
+            assert_eq!(h.refusal().await, "review-policy-changed");
+        }
+        h.answers.lock().unwrap().extend([approval(), approval()]);
+        let start = |reviewer| h.call("reviewer.review", h.track_params(reviewer));
+        let (one, other) = tokio::join!(start("primary"), start("secondary"));
+        for job in [one, other] {
+            let wait = json!({ "job_id": job["job_id"] });
+            let done = h.call("reviewer.wait", wait).await;
+            assert_eq!(done["state"], "completed", "{model}");
+            assert_eq!(done["check_run_id"], check, "{model}");
+        }
+        assert!(h.arms().await, "{model}");
+    }
+    assert_eq!(
+        h.check_writes().await,
+        [
+            "1 in_progress",
+            "1 success",
+            "1 in_progress",
+            "2 in_progress",
+            "2 success"
+        ]
+    );
     h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_publishes_the_check_that_github_refused() {
+    const CHECK: &str = "/repos/acme/loop/check-runs/1";
+    let h = LoopHarness::with_panel(|_| {}).await;
+    let blocked = h.track("secondary", request_for_changes()).await;
+    h.track("primary", approval()).await;
+    h.refuse_next_with_status("PATCH", CHECK, 422).await;
+    let settled = h
+        .discuss(&blocked, "1.1", FindingDisposition::Resolved)
+        .await;
+    assert_eq!(settled["state"], "completed");
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
+
+    h.refuse_next_with_status("PATCH", CHECK, 422).await;
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
+    let lagging = h.svc.store().list_unreconciled_panel_heads().await.unwrap();
+    assert_eq!(lagging.len(), 1);
+
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert!(h.arms().await);
+    let lagging = h.svc.store().list_unreconciled_panel_heads().await.unwrap();
+    assert_eq!(lagging, []);
+
+    h.abandon_review("secondary").await;
+    assert_eq!(h.refusal().await, "review-pending");
+    assert_eq!(h.svc.recover_orphaned_jobs().await.unwrap(), 1);
+    assert_eq!(h.refusal().await, "review-failed-closed");
+    let updates = h.check_updates(&json!(1)).await;
+    let failure = updates.last().unwrap();
+    assert_eq!(failure["conclusion"], "failure");
+    let summary = failure["output"]["summary"].as_str().unwrap();
+    assert!(summary.contains("daemon_restarted"), "{summary}");
+    assert_eq!(h.posted("/check-runs").await.len(), 1);
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_publishes_an_outcome_that_was_stored_right_before_a_crash() {
+    for (state, shown) in [
+        (JobState::Completed, "1 success"),
+        (JobState::Failed, "1 failure"),
+    ] {
+        let h = LoopHarness::with_panel(|_| {}).await;
+        h.track("primary", approval()).await;
+        let (head, base) = h.pull.lock().unwrap().clone();
+        let last = h.abandon_review("secondary").await;
+        assert!(h.lagging().await.is_empty(), "{state:?}");
+        let round = ReviewRoundRecord {
+            loop_id: last.loop_id.clone(),
+            round: last.round,
+            job_id: last.job_id.clone(),
+            head_sha: head,
+            base_sha: base.clone(),
+            base_ref_name: "main".into(),
+            merge_base_sha: base.clone(),
+            verdict: ReviewVerdict::Approve,
+            findings: vec![],
+            review_url: None,
+            session_id: None,
+            created_at: 1_700_000_000,
+        };
+        h.svc.store().insert_round(round).await.unwrap();
+        h.store_end(&last, state).await;
+        assert_eq!(h.lagging().await, [base], "{state:?}");
+        assert!(!h.arms().await, "{state:?}");
+
+        assert_eq!(h.svc.recover_orphaned_jobs().await.unwrap(), 0);
+        assert_eq!(h.check_writes().await, ["1 in_progress", shown]);
+        assert_eq!(h.arms().await, state == JobState::Completed, "{state:?}");
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn merge_plan_and_restart_follow_the_comparison_that_the_pr_has_now() {
+    let h = LoopHarness::with_panel(|_| {}).await;
+    let [main, release] = h.with_release_branch().await;
+    for _ in 0..2 {
+        h.refuse_next("/repos/acme/loop/check-runs").await;
+    }
+    h.track("primary", request_for_changes()).await;
+    assert_eq!(h.lagging().await, [main.1.as_str()]);
+
+    h.retarget(&release);
+    assert!(!h.arms().await);
+    h.track("secondary", approval()).await;
+    let settled = closing(ReviewVerdict::Approve, &["1.1"]);
+    h.track("primary", Ok(settled)).await;
+    assert!(h.arms().await);
+    let written = h.check_writes().await;
+    assert!(written.last().unwrap().ends_with("success"));
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(h.check_writes().await, written);
+    assert!(h.arms().await);
+
+    h.retarget(&main);
+    assert_eq!(h.refusal().await, "review-changes-requested");
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(h.check_writes().await.len(), written.len() + 1);
+    assert_eq!(h.lagging().await, [release.1.as_str()]);
+    h.retarget(&release);
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    let republished = h.check_writes().await;
+    assert_eq!(republished.len(), written.len() + 2);
+    assert!(republished.last().unwrap().ends_with("success"));
+    assert!(h.arms().await);
+
+    let unrelated = h
+        .repo
+        .commit_on_branch("feat/review", "third.txt", b"3\n", "third");
+    let head = h.pull.lock().unwrap().0.clone();
+    h.retarget(&("release", head));
+    assert_eq!(h.refusal().await, "review-missing");
+    h.pull.lock().unwrap().0 = unrelated;
+    assert_eq!(h.refusal().await, "review-missing");
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_after_a_retarget_back_decides_the_newest_check_run_of_the_head() {
+    for refused in [false, true] {
+        let h = LoopHarness::with_panel(|_| {}).await;
+        let [main, release] = h.with_release_branch().await;
+        h.track("primary", approval()).await;
+        h.retarget(&release);
+        for reviewer in TRACKS {
+            h.track(reviewer, approval()).await;
+        }
+        assert!(h.arms().await);
+        let mut expected = vec!["1 in_progress", "2 in_progress", "2 success"];
+        assert_eq!(h.check_writes().await, expected);
+
+        h.retarget(&main);
+        assert_eq!(h.refusal().await, "review-pending");
+        if refused {
+            for _ in 0..2 {
+                h.refuse_next("/repos/acme/loop/check-runs").await;
+            }
+            h.track("primary", approval()).await;
+            expected.extend(["3 in_progress", "4 in_progress"]);
+            assert_eq!(h.check_writes().await, expected);
+            expected.push("5 in_progress");
+        } else {
+            let done = h.track("secondary", request_for_changes()).await;
+            assert_eq!(done["check_run_id"], 3);
+            assert_eq!(h.refusal().await, "review-changes-requested");
+            expected.extend(["3 in_progress", "3 action_required"]);
+        }
+        for _ in 0..2 {
+            h.svc.recover_orphaned_jobs().await.unwrap();
+            assert_eq!(h.check_writes().await, expected);
+            assert_eq!(h.lagging().await, [release.1.as_str()]);
+        }
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_failed_handover_leaves_no_comparison_with_an_outranked_check_run() {
+    for (fails, handover, review) in [
+        (
+            "OLD.check_run_id = 3 AND NEW.check_run_id IS NULL",
+            &[][..],
+            &["3 action_required"][..],
+        ),
+        (
+            "NEW.check_run_id = 4",
+            &["4 success"],
+            &["5 in_progress", "5 action_required"],
+        ),
+    ] {
+        let h = LoopHarness::with_panel(|_| {}).await;
+        let [main, release] = h.with_release_branch().await;
+        h.track("primary", approval()).await;
+        h.retarget(&release);
+        for reviewer in TRACKS {
+            h.track(reviewer, approval()).await;
+        }
+        h.retarget(&main);
+        h.svc.recover_orphaned_jobs().await.unwrap();
+        let mut expected = vec!["1 in_progress", "2 in_progress", "2 success"];
+        expected.push("3 in_progress");
+        assert_eq!(h.check_writes().await, expected, "{fails}");
+
+        h.retarget(&release);
+        h.refuse_run_changes(Some(fails));
+        h.svc.recover_orphaned_jobs().await.unwrap();
+        h.refuse_run_changes(None);
+        expected.extend(handover);
+        assert_eq!(h.check_writes().await, expected, "{fails}");
+        assert_eq!(h.refusal().await, "review-check-unreconciled", "{fails}");
+
+        h.retarget(&main);
+        h.track("secondary", request_for_changes()).await;
+        assert_eq!(h.refusal().await, "review-changes-requested", "{fails}");
+        expected.extend(review);
+        h.svc.recover_orphaned_jobs().await.unwrap();
+        assert_eq!(h.check_writes().await, expected, "{fails}");
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_reopened_check_that_was_not_stored_is_followed_by_a_newer_run() {
+    let h = LoopHarness::with_panel(|_| {}).await;
+    for reviewer in TRACKS {
+        h.track(reviewer, approval()).await;
+    }
+    h.refuse_run_changes(Some("NEW.check_run_id = 2"));
+    let again = h.track("secondary", approval()).await;
+    assert_eq!(again["check_run_id"], 3);
+    assert!(h.arms().await);
+    assert_eq!(
+        h.check_writes().await,
+        [
+            "1 in_progress",
+            "1 success",
+            "1 in_progress",
+            "2 in_progress",
+            "3 success"
+        ]
+    );
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_that_outlived_its_comparison_opens_no_check_run() {
+    let retargeted = Arc::new(Barrier::new(2));
+    let running = Arc::clone(&retargeted);
+    let h = LoopHarness::with_backend_gate(
+        create_pr_repo("acme", "loop"),
+        |_| {},
+        move |_| {
+            let running = Arc::clone(&running);
+            async move {
+                running.wait().await;
+                running.wait().await;
+            }
+        },
+    )
+    .await;
+    let [_, release] = h.with_release_branch().await;
+    h.refuse_next("/repos/acme/loop/check-runs").await;
+    h.answers.lock().unwrap().push_back(approval());
+    let job = h.call("reviewer.review", h.track_params("primary")).await;
+    retargeted.wait().await;
+    h.retarget(&release);
+    retargeted.wait().await;
+    let job = json!({ "job_id": job["job_id"] });
+    let request = RpcRequest::new("reviewer.wait", job.clone());
+    h.svc.handle_request(Some(PeerRole::Founder), request).await;
+    assert_eq!(h.call("reviewer.result", job).await["state"], "stale");
+    assert_eq!(h.check_writes().await.len(), 1);
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(h.check_writes().await.len(), 1);
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_leaves_superseded_heads_and_older_policies_alone() {
+    const CHECK: &str = "/repos/acme/loop/check-runs/";
+    let h = LoopHarness::start().await;
+    let old = h.pull.lock().unwrap().0.clone();
+    h.refuse_next_with_status("PATCH", &format!("{CHECK}1"), 422)
+        .await;
+    h.track("primary", approval()).await;
+    let new = h
+        .repo
+        .commit_on_branch("feat/review", "next.txt", b"n\n", "next");
+    h.pull.lock().unwrap().0 = new.clone();
+    h.refuse_next_with_status("PATCH", &format!("{CHECK}2"), 422)
+        .await;
+    h.track("primary", request_for_changes()).await;
+    assert_eq!(h.lagging().await.len(), 1);
+
+    let reads = async || h.gh_mock.received_requests().await.unwrap().len();
+    let before = reads().await;
+    h.write_roles_file(&reviewer_roles("opus", "high"), 0o644);
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(reads().await, before);
+    assert_eq!(h.refusal().await, "review-policy-changed");
+
+    h.write_roles_file(&reviewer_roles("gpt-6.2-sol", "high"), 0o644);
+    h.pull.lock().unwrap().0 =
+        h.repo
+            .commit_on_branch("feat/review", "unreviewed.txt", b"u\n", "unreviewed");
+    let written = h.check_writes().await;
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(h.check_writes().await, written);
+    assert_eq!(h.lagging().await.len(), 1);
+
+    h.pull.lock().unwrap().0 = new;
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(
+        h.check_writes().await[written.len()..],
+        ["2 action_required"]
+    );
+    assert_eq!(h.refusal().await, "review-changes-requested");
+    let before = reads().await;
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    assert_eq!(reads().await, before);
+    h.pull.lock().unwrap().0 = old;
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_success_is_published_for_a_pr_that_moved_or_a_policy_that_changed_after_the_review() {
+    for moved in ["head", "retargeted", "conflict", "policy"] {
+        let h = LoopHarness::start().await;
+        let base = h
+            .repo
+            .commit_on_branch("main", "feature.txt", b"base\n", "base");
+        let (pull, shown_ref) = (Arc::clone(&h.pull), Arc::clone(&h.base_ref));
+        let roles = h.svc.config().roles_path.clone();
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/loop/pulls/5/reviews"))
+            .respond_with(move |_: &wiremock::Request| {
+                match moved {
+                    "head" => pull.lock().unwrap().0 = "d".repeat(40),
+                    "retargeted" => *shown_ref.lock().unwrap() = "release",
+                    "conflict" => pull.lock().unwrap().1 = base.clone(),
+                    _ => fs::write(&roles, reviewer_roles("opus", "high")).unwrap(),
+                }
+                ResponseTemplate::new(201).set_body_json(json!({ "html_url": "https://gh/r" }))
+            })
+            .with_priority(1)
+            .mount(&h.gh_mock)
+            .await;
+        let before = h.pull.lock().unwrap().clone();
+        let done = h.track("primary", approval()).await;
+        assert_eq!(done["state"], "completed", "{moved}");
+        h.svc.recover_orphaned_jobs().await.unwrap();
+        assert_eq!(h.check_writes().await, ["1 in_progress"], "{moved}");
+        *h.pull.lock().unwrap() = before;
+        let reason = if moved == "policy" {
+            "review-policy-changed"
+        } else {
+            "review-check-unreconciled"
+        };
+        assert_eq!(h.refusal().await, reason, "{moved}");
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_discussion_flips_the_check_once_no_required_reviewer_blocks() {
+    let profile = secondary_profile();
+    for order in [TRACKS, ["secondary", "primary"]] {
+        let h = LoopHarness::with_panel(|_| {}).await;
+        let mut reviews = HashMap::new();
+        for reviewer in order {
+            let review = h.track(reviewer, request_for_changes()).await;
+            assert_eq!(review["verdict"], "request_changes");
+            reviews.insert(reviewer, review);
+        }
+        for (settled, reviewer) in order.into_iter().enumerate() {
+            let approved = h
+                .discuss(&reviews[reviewer], "1.1", FindingDisposition::Resolved)
+                .await;
+            assert_eq!(approved["verdict"], "approve");
+            assert_eq!(approved["review_url"], "https://gh/r");
+            assert_eq!(approved["check_run_id"], 1);
+            let plan = h.merge_plan().await;
+            assert_eq!(plan["arm"], settled == 1, "{plan}");
+            assert_eq!(plan["panel"]["approvals"], settled + 1);
+            let shown = ["1 in_progress", "1 action_required", "1 success"];
+            assert_eq!(h.check_writes().await, shown[..2 + settled], "{order:?}");
+        }
+
+        let attribution = foreman_host_config::models::reviewer_attribution(
+            &profile.model,
+            profile.effort.as_str(),
+        );
+        let posts = h.posted("/reviews").await;
+        assert_eq!(posts.len(), 4);
+        for (post, reviewer) in posts.iter().zip(order.into_iter().cycle()) {
+            let body = post["body"].as_str().unwrap();
+            let secondary = reviewer == "secondary";
+            assert_eq!(post["event"] == "COMMENT", secondary);
+            assert_eq!(body.starts_with("Pair review [secondary]"), secondary);
+            assert_eq!(body.contains(&attribution), secondary);
+        }
+        h.svc.store().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn each_reviewer_spends_its_own_allowance_within_that_of_the_pull_request() {
+    for (per_pr, reviews, spent) in [
+        (None, 4, "pr_track_job_allowance"),
+        (Some(3), 3, "pr_job_allowance"),
+    ] {
+        let h = LoopHarness::with_panel(|cfg| {
+            cfg.pr_job_allowance = per_pr;
+            cfg.pr_track_job_allowance = Some(2);
+        })
+        .await;
+        for reviewer in TRACKS.into_iter().cycle().take(reviews) {
+            assert_eq!(h.track(reviewer, approval()).await["state"], "completed");
+        }
+        for reviewer in TRACKS {
+            let request = RpcRequest::new("reviewer.review", h.track_params(reviewer));
+            let refused = h.svc.handle_request(Some(PeerRole::Founder), request).await;
+            let message = &refused.error().unwrap().message;
+            assert!(message.contains(&format!("({spent})")), "{message}");
+        }
+        h.svc.store().shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
 async fn a_closing_approval_that_is_not_fully_published_does_not_count() {
     const REVIEWS: &str = "/repos/acme/loop/pulls/5/reviews";
-    const CHECKS: &str = "/repos/acme/loop/check-runs";
-    for (name, route, posted, checks) in [
-        ("review refused", Some(REVIEWS), false, 1),
-        ("review not recorded", None, true, 1),
-        ("check refused", Some(CHECKS), true, 2),
+    for (name, route, posted) in [
+        ("review refused", Some(REVIEWS), false),
+        ("review not recorded", None, true),
     ] {
         let h = LoopHarness::start().await;
         let refusal = reviewed(ReviewVerdict::RequestChanges, "s", vec![blocking("First")]);
@@ -4046,8 +4678,13 @@ async fn a_closing_approval_that_is_not_fully_published_does_not_count() {
             failed["resolutions"][0]["disposition"], "withdrawn",
             "{name}"
         );
-        assert_eq!(h.posted("/check-runs").await.len(), checks, "{name}");
-        assert!(!h.arms().await, "{name}");
+        let writes = h.check_writes().await;
+        assert_eq!(
+            writes,
+            ["1 in_progress", "1 action_required", "1 failure"],
+            "{name}"
+        );
+        assert_eq!(h.refusal().await, "review-failed-closed", "{name}");
 
         let approve = reviewed(ReviewVerdict::Approve, "s", vec![]);
         let next = h.review("follow_up", Some(approve)).await;
@@ -4108,8 +4745,8 @@ async fn a_change_while_the_closing_approval_is_posted_gets_no_check() {
             "{name}"
         );
         assert_eq!(result["loop"].is_null(), !approved, "{name}");
-        let checks = h.posted("/check-runs").await.len();
-        assert_eq!(checks, 1 + usize::from(approved), "{name}");
+        let shown = if approved { "1 success" } else { "1 failure" };
+        assert_eq!(h.check_writes().await[2..], [shown], "{name}");
         *h.base_ref.lock().unwrap() = "main";
         assert_eq!(h.arms().await, approved, "{name}");
         h.svc.store().shutdown().await.unwrap();
@@ -4610,12 +5247,13 @@ async fn a_review_whose_check_fails_still_answers_the_findings_it_settled() {
     h.respond(&review, "1.1", "discuss").await;
     h.refuse_next_with_status("PATCH", "/repos/acme/loop/check-runs/2", 422)
         .await;
-    let failed = h
+    let done = h
         .review("follow_up", Some(closing(ReviewVerdict::Approve, &["1.1"])))
         .await;
-    assert_eq!(failed["state"], "failed");
-    assert_eq!(failed["loop"], Value::Null);
-    assert_eq!(failed["resolutions"][0]["finding"], "1.1");
+    assert_eq!(done["state"], "completed");
+    assert_eq!(done["loop"]["next"], "stop");
+    assert_eq!(done["resolutions"][0]["finding"], "1.1");
+    assert_eq!(h.refusal().await, "review-check-unreconciled");
     assert_eq!(comments.replies().len(), 1);
     h.svc.store().shutdown().await.unwrap();
 }

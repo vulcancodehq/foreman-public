@@ -1,0 +1,549 @@
+//! Owns the `Pair review` check of every head. One check run says what all required reviewers decided
+//! together about the comparison that the PR has, and only this module writes it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use foreman_git::{ConflictCandidate, RepoSlug};
+use foreman_github::GitHubError;
+use foreman_store::StoreResult;
+use secrecy::SecretString;
+
+use super::ReviewerService;
+use super::github_ops::{CheckWrite, incomplete_job_details};
+use super::job_lifecycle::{JobFailure, store_failed};
+use super::review_track::workspace_failed;
+use crate::comparison::{JobComparisonAnchor, PrComparisonSnapshot};
+use crate::config::RolesFileIssue;
+use crate::panel_authority::{
+    AggregateDecision, PanelHeadAnchor, PanelPolicySnapshot, TrackHeadStatus,
+};
+use crate::rpc::{ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_ROLES_FILE};
+use crate::store::{JobKind, JobState, PanelHeadRecord, ReviewJobRecord};
+
+/// Startup waits this long for one check before it leaves the check to the next job or restart.
+const RECOVERY_WAIT: Duration = Duration::from_secs(10);
+
+/// Comparisons of one head share a lock, because the newest check run of a commit outranks the others.
+type HeadKey = (String, u64, String);
+pub(super) type PanelLocks = Mutex<HashMap<HeadKey, Weak<tokio::sync::Mutex<()>>>>;
+type TrackStatuses = BTreeMap<String, TrackHeadStatus>;
+
+/// The job that a check write follows.
+#[derive(Default)]
+pub(super) struct CheckCause<'a> {
+    pub job_id: Option<&'a str>,
+    pub note: String,
+    /// The caller has just seen that the PR still compares as the panel does.
+    pub compared: bool,
+}
+
+impl JobComparisonAnchor {
+    pub(super) fn panel(&self, repo: &str, pr_number: u64) -> PanelHeadAnchor {
+        PanelHeadAnchor {
+            repo: repo.to_ascii_lowercase(),
+            pr_number,
+            head_sha: self.head_sha.to_ascii_lowercase(),
+            merge_base_sha: self.merge_base_sha.to_ascii_lowercase(),
+        }
+    }
+}
+
+impl ReviewerService {
+    pub(super) fn panel_policy(&self) -> Result<PanelPolicySnapshot, RolesFileIssue> {
+        Ok(PanelPolicySnapshot::from_profiles(
+            &self.config.select_reviewer(None)?,
+            &self.config.secondary_panel,
+            self.config.review_mode,
+            self.config.split_min_lines,
+        ))
+    }
+
+    async fn lock_head(&self, anchor: &PanelHeadAnchor) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = (
+            anchor.repo.to_ascii_lowercase(),
+            anchor.pr_number,
+            anchor.head_sha.to_ascii_lowercase(),
+        );
+        let lock = {
+            let mut locks = self.panel_locks.lock().unwrap_or_else(|p| p.into_inner());
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let entry = locks.entry(key).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::default();
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    /// Records what the comparison requires now, before a job adds to it.
+    pub(super) async fn require_panel(&self, anchor: &PanelHeadAnchor) -> Result<(), JobFailure> {
+        let _held = self.lock_head(anchor).await;
+        self.upsert_panel(anchor).await
+    }
+
+    async fn upsert_panel(&self, anchor: &PanelHeadAnchor) -> Result<(), JobFailure> {
+        let policy = self
+            .panel_policy()
+            .map_err(|issue| JobFailure::failed(ERR_ROLES_FILE, issue.message))?;
+        self.store
+            .upsert_panel_head(anchor, &policy, self.clock.now_unix())
+            .await
+            .map(|_| ())
+            .map_err(store_failed)
+    }
+
+    /// Opens the comparison's check for a running review, or reopens the one it has. A review goes on
+    /// without a check that GitHub refused, because the outcome is published again when it ends.
+    pub(super) async fn ensure_panel_check_started(
+        &self,
+        anchor: &PanelHeadAnchor,
+        cause: &CheckCause<'_>,
+    ) -> Result<Option<u64>, JobFailure> {
+        let _held = self.lock_head(anchor).await;
+        self.upsert_panel(anchor).await?;
+        let started = self.reconcile_held(anchor, cause).await;
+        Ok(started.unwrap_or_else(|error| {
+            tracing::warn!(job_id = cause.job_id, error = %error.message, "could not start the Pair review check");
+            None
+        }))
+    }
+
+    /// Makes the check show what the required reviewers say now. Returns the check run, or `None` when
+    /// the comparison has no panel.
+    async fn reconcile_panel_check(
+        &self,
+        anchor: &PanelHeadAnchor,
+        cause: &CheckCause<'_>,
+    ) -> Result<Option<u64>, JobFailure> {
+        let _held = self.lock_head(anchor).await;
+        self.reconcile_held(anchor, cause).await
+    }
+
+    async fn reconcile_held(
+        &self,
+        anchor: &PanelHeadAnchor,
+        cause: &CheckCause<'_>,
+    ) -> Result<Option<u64>, JobFailure> {
+        let now = self.clock.now_unix();
+        let Some((record, decision)) = self
+            .store
+            .recompute_and_persist_panel_state(anchor, now)
+            .await
+            .map_err(store_failed)?
+        else {
+            return Ok(None);
+        };
+        if record.published_state == Some(record.aggregate_state) {
+            return Ok(record.check_run_id);
+        }
+        self.write_panel_check(&record, &decision, cause)
+            .await
+            .map(Some)
+    }
+
+    async fn write_panel_check(
+        &self,
+        record: &PanelHeadRecord,
+        decision: &AggregateDecision,
+        cause: &CheckCause<'_>,
+    ) -> Result<u64, JobFailure> {
+        let (anchor, now) = (&record.anchor, self.clock.now_unix());
+        let statuses = self
+            .store
+            .summarize_panel_tracks(anchor)
+            .await
+            .map_err(store_failed)?;
+        let token = self
+            .broker
+            .reviewer_token(&anchor.repo)
+            .await
+            .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
+            .token;
+        if *decision == AggregateDecision::Approved {
+            self.confirm_panel_approval(&token, record, &statuses)
+                .await?;
+        } else if !cause.compared && may_create_check(record, decision) {
+            self.confirm_current(&token, anchor).await?;
+        }
+        let (title, summary) = describe(record, (decision, &statuses), &cause.note);
+        let check = CheckWrite {
+            conclusion: decision.github_check_conclusion(),
+            output: (title, &summary),
+        };
+        let updated_run = match record.check_run_id {
+            Some(id) => {
+                let updated = self.update_check(&token, (&anchor.repo, id), &check).await;
+                updated.map_err(github_failed)?.then_some(id)
+            }
+            None => None,
+        };
+        let written = match updated_run {
+            Some(id) => id,
+            None => {
+                self.open_check_run(&token, anchor, cause.job_id, &check)
+                    .await?
+            }
+        };
+        let marked = self
+            .store
+            .mark_panel_published(
+                anchor,
+                (&record.policy.policy_rev, record.state_rev),
+                (record.aggregate_state, written),
+                now,
+            )
+            .await
+            .map_err(store_failed)?;
+        if !marked {
+            let reason = "the panel changed while its check was written";
+            return Err(JobFailure::stale(reason.to_owned()));
+        }
+        Ok(written)
+    }
+
+    /// Opens a run, which outranks every earlier one of the head. The comparisons give up theirs first,
+    /// so that none can still own an outranked run if the new one is never stored.
+    async fn open_check_run(
+        &self,
+        token: &SecretString,
+        anchor: &PanelHeadAnchor,
+        job_id: Option<&str>,
+        check: &CheckWrite<'_>,
+    ) -> Result<u64, JobFailure> {
+        let cleared = self.store.clear_head_check_runs(anchor);
+        cleared.await.map_err(store_failed)?;
+        let id = self
+            .create_check(token, (&anchor.repo, &anchor.head_sha), job_id, check)
+            .await
+            .map_err(github_failed)?;
+        let now = self.clock.now_unix();
+        let owned = self.store.own_panel_check_run(anchor, id, now);
+        if owned.await.map_err(store_failed)? {
+            return Ok(id);
+        }
+        let reason = "the head owns another check run";
+        Err(JobFailure::stale(reason.to_owned()))
+    }
+
+    /// An approval is published only for the policy in force and for a PR that still compares as every
+    /// reviewer saw it.
+    async fn confirm_panel_approval(
+        &self,
+        token: &SecretString,
+        record: &PanelHeadRecord,
+        statuses: &TrackStatuses,
+    ) -> Result<(), JobFailure> {
+        let policy = self
+            .panel_policy()
+            .map_err(|issue| JobFailure::failed(ERR_ROLES_FILE, issue.message))?;
+        if policy.policy_rev != record.policy.policy_rev {
+            return Err(JobFailure::stale("the review policy changed".to_owned()));
+        }
+        let anchor = &record.anchor;
+        let slug = RepoSlug::parse(&anchor.repo)
+            .map_err(|error| JobFailure::failed(ERR_INTERNAL, error.to_string()))?;
+        let comparisons = approved_comparisons(record, statuses)
+            .ok_or_else(|| JobFailure::stale("another review started".to_owned()))?;
+        for (base_sha, base_ref_name) in comparisons {
+            let mirror = self
+                .workspaces
+                .ensure_commit_in_mirror(&slug, anchor.pr_number, base_sha, Some(token))
+                .await
+                .map_err(workspace_failed)?;
+            let compared = comparison(anchor, base_sha, base_ref_name);
+            self.confirm_current_comparison(token, (&slug, anchor.pr_number), (&mirror, &compared))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A new run outranks every other one on the head, so it may only show the comparison that the PR
+    /// has now.
+    async fn confirm_current(
+        &self,
+        token: &SecretString,
+        anchor: &PanelHeadAnchor,
+    ) -> Result<(), JobFailure> {
+        let pull = (anchor.repo.as_str(), anchor.pr_number);
+        let current = self.current_panel(token, pull, std::slice::from_ref(anchor));
+        if current.await?.is_some() {
+            return Ok(());
+        }
+        let reason = "the PR no longer has the reviewed comparison";
+        Err(JobFailure::stale(reason.to_owned()))
+    }
+
+    /// The one of `panels` that the PR compares as on GitHub now.
+    async fn current_panel<'a>(
+        &self,
+        token: &SecretString,
+        (repo, pr): (&str, u64),
+        panels: &'a [PanelHeadAnchor],
+    ) -> Result<Option<&'a PanelHeadAnchor>, JobFailure> {
+        let live = self.fetch_pr_comparison(token, repo, pr).await?;
+        if panels.iter().all(|at| at.head_sha != live.head_sha) {
+            return Ok(None);
+        }
+        let slug = RepoSlug::parse(repo)
+            .map_err(|error| JobFailure::failed(ERR_INTERNAL, error.to_string()))?;
+        let merge_base = self.merge_base(&slug, &live, Some(token)).await?;
+        Ok(panels.iter().find(|at| {
+            at.head_sha == live.head_sha && Some(&at.merge_base_sha) == merge_base.as_ref()
+        }))
+    }
+
+    pub(super) async fn merge_base(
+        &self,
+        slug: &RepoSlug,
+        compared: &PrComparisonSnapshot,
+        token: Option<&SecretString>,
+    ) -> Result<Option<String>, JobFailure> {
+        let (pr, base) = (compared.pr_number, compared.base_sha.clone());
+        let mirror = self
+            .workspaces
+            .ensure_commit_in_mirror(slug, pr, &base, token)
+            .await
+            .map_err(workspace_failed)?;
+        self.workspaces
+            .ensure_commit_in_mirror(slug, pr, &compared.head_sha, token)
+            .await
+            .map_err(workspace_failed)?;
+        let (oracle, head) = (self.oracle.clone(), compared.head_sha.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            oracle.check_one(&mirror, &base, &ConflictCandidate::new(pr, &head))
+        });
+        let checked = checked
+            .await
+            .map_err(|error| JobFailure::failed(ERR_INTERNAL, error.to_string()))?
+            .map_err(|error| workspace_failed(error.into()))?;
+        Ok(checked.merge_base_sha)
+    }
+
+    /// Publishes what a finished job changed. It runs once the job's outcome is stored, because only a
+    /// completed job approves.
+    pub(super) async fn publish_job_outcome(&self, job_id: &str) {
+        if let Err(error) = self.try_publish_job_outcome(job_id).await {
+            tracing::warn!(%job_id, code = error.code, error = %error.message, "the Pair review check is left to the next job or restart");
+        }
+    }
+
+    async fn try_publish_job_outcome(&self, job_id: &str) -> Result<(), JobFailure> {
+        let found = self.job_with_panels(job_id).await.map_err(store_failed)?;
+        let Some((job, anchors)) = found else {
+            return Ok(());
+        };
+        let mut published = Ok(());
+        for anchor in &anchors {
+            published = published.and(self.publish_outcome_of(&job, anchor).await);
+        }
+        published
+    }
+
+    async fn publish_outcome_of(
+        &self,
+        job: &ReviewJobRecord,
+        anchor: &PanelHeadAnchor,
+    ) -> Result<(), JobFailure> {
+        let cause = CheckCause {
+            job_id: Some(&job.job_id),
+            note: outcome_note(job),
+            compared: false,
+        };
+        let check = self.reconcile_panel_check(anchor, &cause).await?;
+        if let Some(id) = check.filter(|id| job.check_run_id != Some(*id)) {
+            self.store
+                .record_check_run_id(&job.job_id, id, self.clock.now_unix())
+                .await
+                .map_err(store_failed)?;
+        }
+        Ok(())
+    }
+
+    /// The panels that a job belongs to. One that ended before it had a merge base belongs to every
+    /// panel of its head.
+    async fn job_with_panels(
+        &self,
+        job_id: &str,
+    ) -> StoreResult<Option<(ReviewJobRecord, Vec<PanelHeadAnchor>)>> {
+        let Some(job) = self.store.get_job(job_id).await? else {
+            return Ok(None);
+        };
+        let panels = self
+            .store
+            .panel_heads_for_head(&job.repo, job.pr_number, &job.head_sha)
+            .await?;
+        let anchors = panels
+            .into_iter()
+            .map(|panel| panel.anchor)
+            .filter(|at| job.merge_base_sha.is_empty() || job.merge_base_sha == at.merge_base_sha)
+            .collect();
+        Ok(Some((job, anchors)))
+    }
+
+    /// Publishes the checks that do not show their panel's state. An orphan from before panels existed
+    /// completes its own check.
+    pub(super) async fn recover_panels(&self, orphans: &[String]) -> StoreResult<()> {
+        self.fail_unrecorded_orphans(orphans).await?;
+        for ((repo, pr), anchors) in self.lagging_panels().await? {
+            let published = self.publish_lagging_check((&repo, pr), &anchors);
+            let error = match tokio::time::timeout(RECOVERY_WAIT, published).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error.message,
+                Err(elapsed) => elapsed.to_string(),
+            };
+            tracing::warn!(%repo, pr, %error, "could not reconcile the Pair review check");
+        }
+        Ok(())
+    }
+
+    async fn fail_unrecorded_orphans(&self, orphans: &[String]) -> StoreResult<()> {
+        for job_id in orphans {
+            if let Some((job, anchors)) = self.job_with_panels(job_id).await?
+                && let Some(check_run_id) = job.check_run_id.filter(|_| anchors.is_empty())
+            {
+                self.fail_orphaned_check(&job, check_run_id).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The panels of each PR whose check may be written again under the policy in force.
+    async fn lagging_panels(&self) -> StoreResult<BTreeMap<(String, u64), Vec<PanelHeadAnchor>>> {
+        let policy = self.panel_policy().ok();
+        let mut lagging = BTreeMap::<_, Vec<_>>::new();
+        for PanelHeadRecord {
+            anchor, policy: of, ..
+        } in self.store.list_unreconciled_panel_heads().await?
+        {
+            if policy
+                .as_ref()
+                .is_none_or(|now| now.policy_rev == of.policy_rev)
+            {
+                let pull = (anchor.repo.clone(), anchor.pr_number);
+                lagging.entry(pull).or_default().push(anchor);
+            }
+        }
+        Ok(lagging)
+    }
+
+    /// Publishes the panel that the PR compares as now. The others are superseded and stay as they are.
+    async fn publish_lagging_check(
+        &self,
+        (repo, pr): (&str, u64),
+        anchors: &[PanelHeadAnchor],
+    ) -> Result<(), JobFailure> {
+        let token = self
+            .broker
+            .reviewer_token(repo)
+            .await
+            .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
+            .token;
+        let Some(anchor) = self.current_panel(&token, (repo, pr), anchors).await? else {
+            return Ok(());
+        };
+        let cause = CheckCause {
+            compared: true,
+            ..CheckCause::default()
+        };
+        self.reconcile_panel_check(anchor, &cause).await.map(|_| ())
+    }
+}
+
+fn github_failed(error: GitHubError) -> JobFailure {
+    JobFailure::failed(ERR_GITHUB_ERROR, error.to_string())
+}
+
+/// GitHub does not reopen a completed run, so a write that keeps the check open may need a new one.
+fn may_create_check(record: &PanelHeadRecord, decision: &AggregateDecision) -> bool {
+    record.check_run_id.is_none() || decision.github_check_conclusion().is_none()
+}
+
+pub(super) fn comparison(
+    anchor: &PanelHeadAnchor,
+    base_sha: &str,
+    base_ref_name: &str,
+) -> JobComparisonAnchor {
+    JobComparisonAnchor {
+        head_sha: anchor.head_sha.clone(),
+        base_sha: base_sha.to_owned(),
+        base_ref_name: base_ref_name.to_owned(),
+        merge_base_sha: anchor.merge_base_sha.clone(),
+    }
+}
+
+/// The distinct bases, as SHA and branch, that the required reviewers approved against. `None` unless
+/// all of them approved.
+pub(super) fn approved_comparisons<'a>(
+    record: &PanelHeadRecord,
+    statuses: &'a TrackStatuses,
+) -> Option<BTreeSet<(&'a str, &'a str)>> {
+    let approved = |track: &crate::panel_authority::RequiredTrackSpec| match statuses
+        .get(&track.reviewer_id)?
+    {
+        TrackHeadStatus::Approved {
+            base_sha,
+            base_ref_name,
+            ..
+        } => Some((base_sha.as_str(), base_ref_name.as_str())),
+        _ => None,
+    };
+    record.policy.tracks.iter().map(approved).collect()
+}
+
+fn outcome_note(job: &ReviewJobRecord) -> String {
+    let (reviewer, round) = (&job.reviewer_id, job.round);
+    match (job.state, job.kind) {
+        (JobState::Completed, JobKind::Discuss) => {
+            format!("Reviewer `{reviewer}` finished a discussion of round {round}.")
+        }
+        (JobState::Completed, JobKind::Review) => format!(
+            "Reviewer `{reviewer}`, round {round}:\n\n{}",
+            job.summary.as_deref().unwrap_or_default()
+        ),
+        _ => format!(
+            "Reviewer `{reviewer}`, round {round}: {}",
+            incomplete_job_details(job)
+        ),
+    }
+}
+
+fn describe(
+    record: &PanelHeadRecord,
+    (decision, statuses): (&AggregateDecision, &TrackStatuses),
+    note: &str,
+) -> (&'static str, String) {
+    let title = match decision {
+        AggregateDecision::Approved => "Pair review: approved",
+        AggregateDecision::ChangesRequested { .. } => "Pair review: changes requested",
+        AggregateDecision::FailedClosed { .. } => "Pair review: failed",
+        AggregateDecision::InProgress { .. } => "Pair review: in progress",
+    };
+    let mut summary = format!("State: `{}`\n\n", decision.state().as_str());
+    for track in &record.policy.tracks {
+        let status = match statuses.get(&track.reviewer_id) {
+            None | Some(TrackHeadStatus::Missing) => "pending".to_owned(),
+            Some(TrackHeadStatus::Active { .. }) => "in progress".to_owned(),
+            Some(TrackHeadStatus::Approved { round, .. }) => format!("approved in round {round}"),
+            Some(TrackHeadStatus::ChangesRequested { round }) => {
+                format!("requested changes in round {round}")
+            }
+            Some(TrackHeadStatus::CommentOnly { round }) => {
+                format!("did not approve in round {round}")
+            }
+            Some(TrackHeadStatus::Failed { error_code, .. }) => match error_code {
+                Some(code) => format!("failed (`{code}`)"),
+                None => "failed: its last job is no valid evidence for this comparison".to_owned(),
+            },
+        };
+        summary.push_str(&format!("- `{}`: {status}\n", track.reviewer_id));
+    }
+    if !note.is_empty() {
+        summary.push('\n');
+        summary.push_str(note);
+    }
+    (title, summary)
+}

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt, query_vec};
+use foreman_store::sql::{RowExt, query_opt, query_vec};
 use foreman_store::{StoreResult, u64_to_sql};
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
@@ -31,8 +31,7 @@ pub struct PanelHeadRecord {
     pub published_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
-    /// The `rowid` of the newest job when the policy last changed. Jobs up to it ran under another
-    /// policy, so they say nothing about this one.
+    /// Jobs up to this `rowid` ended before the policy last changed, so they say nothing about it.
     evidence_after: i64,
 }
 
@@ -79,6 +78,25 @@ impl AnchorInDb {
             params_from_iter(key.iter().chain(values)),
             decode_head,
         )
+    }
+
+    /// A new state forgets the published one, because a publication that is still under way may change
+    /// the check after the state has changed back.
+    fn recompute(
+        &self,
+        conn: &Connection,
+        now: i64,
+    ) -> StoreResult<Option<(PanelHeadRecord, AggregateDecision)>> {
+        let Some(record) = self.load(conn)? else {
+            return Ok(None);
+        };
+        let statuses = self.track_statuses(conn, &record)?;
+        let decision = evaluate_panel(&record.policy.tracks, &statuses);
+        let change = "aggregate_state = ?5, updated_at = ?6, state_rev = state_rev + 1,
+             published_state = NULL, published_at = NULL";
+        let state = decision.state().as_str();
+        let changed = self.update(conn, (change, "aggregate_state != ?5"), &[&state, &now])?;
+        Ok(Some((changed.unwrap_or(record), decision)))
     }
 
     fn track_statuses(
@@ -277,10 +295,36 @@ fn decode_head(row: &Row<'_>) -> StoreResult<PanelHeadRecord> {
     })
 }
 
+/// Brings every panel of a head up to date with its jobs. A caller that ends a job runs it in the same
+/// transaction, so no crash can leave a panel behind an outcome that is already stored.
+pub(super) fn recompute_head(
+    conn: &Connection,
+    (repo, pr_number, head): (&str, i64, &str),
+    now: i64,
+) -> StoreResult<()> {
+    let merge_bases = query_vec(
+        conn,
+        "SELECT merge_base_sha FROM review_panel_heads
+         WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3",
+        (repo, pr_number, head),
+        |row| Ok(row.get::<_, String>(0)?),
+    )?;
+    for merge_base in merge_bases {
+        let key = AnchorInDb {
+            repo: repo.to_owned(),
+            pr_number,
+            head: head.to_owned(),
+            merge_base,
+        };
+        key.recompute(conn, now)?;
+    }
+    Ok(())
+}
+
 impl ReviewerStore {
-    /// Starts the panel of a comparison, or restarts it when the policy changed, after which only jobs
-    /// admitted from then on count. The check run is kept either way, so the comparison never gets a
-    /// second one.
+    /// Starts the panel of a comparison, or restarts it when the policy changed. After a restart only
+    /// jobs from the PR's oldest active one on count, or only later ones when none is active, and each
+    /// must still match the new policy. The check run is kept either way.
     pub async fn upsert_panel_head(
         &self,
         anchor: &PanelHeadAnchor,
@@ -303,7 +347,11 @@ impl ReviewerStore {
                          policy_rev = excluded.policy_rev,
                          required_tracks_json = excluded.required_tracks_json,
                          mode_policy_json = excluded.mode_policy_json,
-                         evidence_after = (SELECT COALESCE(MAX(rowid), 0) FROM review_jobs),
+                         evidence_after = COALESCE(
+                             (SELECT MIN(rowid) - 1 FROM review_jobs
+                              WHERE repo = excluded.repo AND pr_number = excluded.pr_number
+                                AND state IN ('queued', 'running')),
+                             (SELECT MAX(rowid) FROM review_jobs), 0),
                          aggregate_state = excluded.aggregate_state,
                          state_rev = state_rev + 1,
                          published_state = NULL, published_at = NULL,
@@ -327,24 +375,43 @@ impl ReviewerStore {
             .await
     }
 
-    /// Returns the check run that the comparison owns, which is the first one recorded. `None` means
-    /// that the comparison has no panel. A run recorded late has not been shown the published state.
-    pub async fn record_panel_check_run(
+    /// Takes their check run from all comparisons of the head, and none of them counts as published
+    /// until its state is written again. It must precede every new run, because GitHub follows only the
+    /// newest run of a commit.
+    pub async fn clear_head_check_runs(&self, anchor: &PanelHeadAnchor) -> StoreResult<()> {
+        let key = AnchorInDb::new(anchor)?;
+        self.store
+            .write_tx(move |tx| {
+                tx.execute(
+                    "UPDATE review_panel_heads
+                     SET check_run_id = NULL, published_state = NULL, published_at = NULL
+                     WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3",
+                    (&key.repo, key.pr_number, &key.head),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Gives the comparison a new check run. Returns `false` and changes nothing when it has no panel,
+    /// or when any comparison of the head still owns a run.
+    pub async fn own_panel_check_run(
         &self,
         anchor: &PanelHeadAnchor,
         check_run_id: u64,
         now: i64,
-    ) -> StoreResult<Option<u64>> {
+    ) -> StoreResult<bool> {
         let key = AnchorInDb::new(anchor)?;
         let id = u64_to_sql(check_run_id, "check_run_id")?;
         self.store
             .write_tx(move |tx| {
-                let change = "check_run_id = COALESCE(check_run_id, ?5),
-                     updated_at = IIF(check_run_id IS NULL, ?6, updated_at),
-                     published_state = IIF(check_run_id IS NULL, NULL, published_state),
-                     published_at = IIF(check_run_id IS NULL, NULL, published_at)";
-                let record = key.update(tx, (change, "TRUE"), &[&id, &now])?;
-                Ok(record.and_then(|record| record.check_run_id))
+                let change = "check_run_id = ?5, updated_at = ?6,
+                     published_state = NULL, published_at = NULL";
+                let unowned = "NOT EXISTS (
+                     SELECT 1 FROM review_panel_heads
+                     WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3
+                       AND check_run_id IS NOT NULL)";
+                Ok(key.update(tx, (change, unowned), &[&id, &now])?.is_some())
             })
             .await
     }
@@ -357,22 +424,23 @@ impl ReviewerStore {
         self.store.read(move |conn| key.load(conn)).await
     }
 
-    pub async fn latest_panel_head_for_head(
+    /// The panels of every comparison that reviewed this head.
+    pub async fn panel_heads_for_head(
         &self,
         repo: &str,
         pr_number: u64,
         head_sha: &str,
-    ) -> StoreResult<Option<PanelHeadRecord>> {
+    ) -> StoreResult<Vec<PanelHeadRecord>> {
         let (repo, head) = (repo.to_ascii_lowercase(), head_sha.to_ascii_lowercase());
         let pr = u64_to_sql(pr_number, "pr_number")?;
         self.store
             .read(move |conn| {
-                query_opt(
+                query_vec(
                     conn,
                     &format!(
                         "SELECT {COLUMNS} FROM review_panel_heads
                          WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3
-                         ORDER BY updated_at DESC, merge_base_sha DESC LIMIT 1"
+                         ORDER BY merge_base_sha"
                     ),
                     (&repo, pr, &head),
                     decode_head,
@@ -396,50 +464,35 @@ impl ReviewerStore {
             .await
     }
 
-    /// Returns `None` when the comparison has no panel. A new state forgets the published one, because
-    /// a publication that is still under way may change the check after the state has changed back.
+    /// Returns `None` when the comparison has no panel.
     pub async fn recompute_and_persist_panel_state(
         &self,
         anchor: &PanelHeadAnchor,
         now: i64,
     ) -> StoreResult<Option<(PanelHeadRecord, AggregateDecision)>> {
         let key = AnchorInDb::new(anchor)?;
-        self.store
-            .write_tx(move |tx| {
-                let Some(record) = key.load(tx)? else {
-                    return Ok(None);
-                };
-                let statuses = key.track_statuses(tx, &record)?;
-                let decision = evaluate_panel(&record.policy.tracks, &statuses);
-                let change = "aggregate_state = ?5, updated_at = ?6, state_rev = state_rev + 1,
-                     published_state = NULL, published_at = NULL";
-                let state = decision.state().as_str();
-                let changed = key.update(tx, (change, "aggregate_state != ?5"), &[&state, &now])?;
-                Ok(Some((changed.unwrap_or(record), decision)))
-            })
-            .await
+        self.store.write_tx(move |tx| key.recompute(tx, now)).await
     }
 
     /// Records that check run `check_run_id` shows the state that the caller read. Returns `false` and
     /// records nothing when the policy or the state changed since, even if it changed back, or when
-    /// the comparison owns another check run.
+    /// the comparison does not own that run.
     pub async fn mark_panel_published(
         &self,
         anchor: &PanelHeadAnchor,
         (expected_policy_rev, expected_state_rev): (&str, u64),
-        (state, check_run_id): (AggregatePanelState, Option<u64>),
+        (state, check_run_id): (AggregatePanelState, u64),
         now: i64,
     ) -> StoreResult<bool> {
         let key = AnchorInDb::new(anchor)?;
         let policy_rev = expected_policy_rev.to_owned();
         let state_rev = u64_to_sql(expected_state_rev, "state_rev")?;
-        let check_run_id = opt_u64_to_sql(check_run_id, "check_run_id")?;
+        let check_run_id = u64_to_sql(check_run_id, "check_run_id")?;
         self.store
             .write_tx(move |tx| {
-                let change = "published_state = ?6, published_at = ?8,
-                     check_run_id = COALESCE(check_run_id, ?7)";
+                let change = "published_state = ?6, published_at = ?8";
                 let current = "policy_rev = ?5 AND aggregate_state = ?6 AND state_rev = ?9
-                     AND (check_run_id IS NULL OR check_run_id = ?7)";
+                     AND check_run_id = ?7";
                 let values: [&dyn ToSql; 5] = [
                     &policy_rev,
                     &state.as_str(),
@@ -452,15 +505,22 @@ impl ReviewerStore {
             .await
     }
 
-    /// The panels whose check does not show their current state, longest unchanged first.
+    /// The panels whose check does not show their current state, longest unchanged first. Only the head
+    /// of a PR's newest job that ran counts, so a superseded head is never listed.
     pub async fn list_unreconciled_panel_heads(&self) -> StoreResult<Vec<PanelHeadRecord>> {
         self.store
             .read(|conn| {
                 query_vec(
                     conn,
                     &format!(
-                        "SELECT {COLUMNS} FROM review_panel_heads
-                         WHERE published_state IS NULL OR published_state != aggregate_state
+                        "SELECT {COLUMNS} FROM review_panel_heads p
+                         WHERE (published_state IS NULL OR published_state != aggregate_state)
+                           AND head_sha = COALESCE(
+                               (SELECT j.head_sha FROM review_jobs j
+                                WHERE j.repo = p.repo AND j.pr_number = p.pr_number
+                                  AND j.merge_base_sha != ''
+                                ORDER BY j.rowid DESC LIMIT 1),
+                               head_sha)
                          ORDER BY updated_at, repo, pr_number, head_sha, merge_base_sha"
                     ),
                     (),
@@ -481,7 +541,8 @@ mod tests {
     use super::*;
     use crate::config::{ReviewMode, ReviewerEffort, ReviewerProfile};
     use crate::store::{
-        INITIAL_SCHEMA, JOB_OBSERVABILITY, JOB_ORIGIN, REVIEW_TRACKS, SHADOW_TRIAGE,
+        INITIAL_SCHEMA, JOB_OBSERVABILITY, JOB_ORIGIN, JobCompletionUpdate, JobTiming,
+        REVIEW_TRACKS, SHADOW_TRIAGE,
     };
 
     const SINGLE: &str = r#"{"findings":[],"resolutions":[],"review_mode":{"mode":"single","by":"config","lines":9}}"#;
@@ -660,8 +721,13 @@ mod tests {
             let state = recompute(&store, &other, 6).await.1;
             assert_eq!(state, AggregatePanelState::InProgress, "{repo} {pr_number}");
         }
-        let latest = store.latest_panel_head_for_head("acme/test", 1, "H1").await;
-        assert_eq!(latest.unwrap().unwrap().anchor.merge_base_sha, "mb1");
+        let panels = store.panel_heads_for_head("Acme/Test", 1, "H1").await;
+        let merge_bases: Vec<_> = panels
+            .unwrap()
+            .into_iter()
+            .map(|panel| panel.anchor.merge_base_sha)
+            .collect();
+        assert_eq!(merge_bases, ["", "mb1", "mb2"]);
         store.shutdown().await.unwrap();
     }
 
@@ -669,22 +735,19 @@ mod tests {
     async fn tracks_that_race_to_record_a_check_run_agree_on_one() {
         let (_temp, store) = open();
         let at = anchor("h1", "mb1");
-        assert_eq!(store.record_panel_check_run(&at, 7, 1).await.unwrap(), None);
+        assert!(!store.own_panel_check_run(&at, 7, 1).await.unwrap());
         store
             .upsert_panel_head(&at, &policy("opus"), 1)
             .await
             .unwrap();
         let (one, other) = tokio::join!(
-            store.record_panel_check_run(&at, 7, 2),
-            store.record_panel_check_run(&at, 8, 3)
+            store.own_panel_check_run(&at, 7, 2),
+            store.own_panel_check_run(&at, 8, 3)
         );
-        let owned = one.unwrap();
-        assert!(matches!(owned, Some(7 | 8)));
-        assert_eq!(other.unwrap(), owned);
-        assert_eq!(
-            store.record_panel_check_run(&at, 9, 4).await.unwrap(),
-            owned
-        );
+        let (one, other) = (one.unwrap(), other.unwrap());
+        assert_ne!(one, other);
+        let panel = store.load_panel_head(&at).await.unwrap().unwrap();
+        assert_eq!(panel.check_run_id, Some(if one { 7 } else { 8 }));
         store.shutdown().await.unwrap();
     }
 
@@ -770,6 +833,49 @@ mod tests {
             );
             store.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_changed_policy_counts_the_jobs_that_were_active_when_it_changed() {
+        let (_temp, store) = open();
+        let at = anchor("h1", "mb1");
+        store
+            .upsert_panel_head(&at, &policy("opus"), 1)
+            .await
+            .unwrap();
+        add_approvals(&store).await;
+        for reviewer in ["primary", "second"] {
+            let job = format!("{reviewer}2 review 2 running mb1 - approve");
+            add_job(&store, reviewer, &job).await;
+        }
+        let stamp = "UPDATE review_jobs SET model = 'sonnet' WHERE state = 'running'";
+        run_sql(&store, stamp.to_owned()).await;
+        for finished in ["primary2", "second2"] {
+            store
+                .upsert_panel_head(&at, &policy("sonnet"), 2)
+                .await
+                .unwrap();
+            let state = recompute(&store, &at, 3).await.1;
+            assert_eq!(state, AggregatePanelState::InProgress, "{finished}");
+            let done =
+                format!("UPDATE review_jobs SET state = 'completed' WHERE job_id = '{finished}'");
+            run_sql(&store, done).await;
+        }
+        let state = recompute(&store, &at, 4).await.1;
+        assert_eq!(state, AggregatePanelState::Approved);
+
+        let elsewhere = "UPDATE review_jobs SET state = 'running', pr_number = 2
+             WHERE job_id = 'primary'";
+        run_sql(&store, elsewhere.to_owned()).await;
+        for model in ["opus", "sonnet"] {
+            store
+                .upsert_panel_head(&at, &policy(model), 5)
+                .await
+                .unwrap();
+        }
+        let state = recompute(&store, &at, 6).await.1;
+        assert_eq!(state, AggregatePanelState::InProgress);
+        store.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1079,23 +1185,126 @@ mod tests {
             let left = store.list_unreconciled_panel_heads().await.unwrap().len();
             (marked.unwrap(), left)
         };
-        assert_eq!(mark(None, 2).await, (true, 0));
-        assert_eq!(
-            store.record_panel_check_run(&at, 7, 3).await.unwrap(),
-            Some(7)
-        );
+        assert_eq!(mark(7, 2).await, (false, 1));
+        assert!(store.own_panel_check_run(&at, 7, 3).await.unwrap());
         let before = store.load_panel_head(&at).await.unwrap().unwrap();
         assert_eq!((before.published_state, before.published_at), (None, None));
-        for other in [Some(8), None] {
-            assert_eq!(mark(other, 4).await, (false, 1), "{other:?}");
-        }
+        assert_eq!(mark(8, 4).await, (false, 1));
         assert_eq!(store.load_panel_head(&at).await.unwrap(), Some(before));
-        assert_eq!(mark(Some(7), 5).await, (true, 0));
-        assert_eq!(
-            store.record_panel_check_run(&at, 8, 6).await.unwrap(),
-            Some(7)
-        );
+        assert_eq!(mark(7, 5).await, (true, 0));
+        assert!(!store.own_panel_check_run(&at, 8, 6).await.unwrap());
         assert_eq!(store.list_unreconciled_panel_heads().await.unwrap(), []);
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_updates_the_panels_of_its_head_with_it() {
+        for restarted in [false, true] {
+            for (merge_base, updated) in [("-", vec!["mb1", "mb2"]), ("mb1", vec!["mb1"])] {
+                let (_temp, store) = open();
+                for at in [
+                    anchor("h1", "mb1"),
+                    anchor("h1", "mb2"),
+                    anchor("h2", "mb1"),
+                ] {
+                    store
+                        .upsert_panel_head(&at, &policy("opus"), 1)
+                        .await
+                        .unwrap();
+                }
+                let job = format!("last review 1 running {merge_base} - -");
+                add_job(&store, "second", &job).await;
+                if restarted {
+                    assert_eq!(store.recover_orphaned_jobs(2).await.unwrap(), 1);
+                } else {
+                    let failed = JobCompletionUpdate {
+                        job_id: "last".to_owned(),
+                        state: JobState::Failed,
+                        verdict: None,
+                        summary: None,
+                        review_url: None,
+                        check_run_id: None,
+                        error_code: None,
+                        error_message: None,
+                        payload_json: None,
+                        updated_at: 2,
+                        completed_at: Some(2),
+                        timing: JobTiming::default(),
+                    };
+                    assert!(store.complete_job(failed).await.unwrap());
+                }
+                let panels = store.panel_heads_for_head("acme/test", 1, "h1").await;
+                let failed: Vec<_> = panels
+                    .unwrap()
+                    .into_iter()
+                    .filter(|panel| {
+                        let failed = panel.aggregate_state == AggregatePanelState::FailedClosed;
+                        assert_eq!(panel.state_rev, 1 + u64::from(failed));
+                        failed
+                    })
+                    .map(|panel| panel.anchor.merge_base_sha)
+                    .collect();
+                assert_eq!(failed, updated, "{restarted} {merge_base}");
+                store.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_has_one_check_run_that_only_a_cleared_head_replaces() {
+        let (_temp, store) = open();
+        let (at, policy) = (anchor("h1", "mb1"), policy("opus"));
+        let sibling = anchor("h1", "mb2");
+        let elsewhere = [
+            anchor("h2", "mb1"),
+            PanelHeadAnchor {
+                pr_number: 2,
+                ..at.clone()
+            },
+            PanelHeadAnchor {
+                repo: "acme/other".to_owned(),
+                ..at.clone()
+            },
+        ];
+        let load = async |at| store.load_panel_head(at).await.unwrap().unwrap();
+        let own = async |at, id| store.own_panel_check_run(at, id, 2).await.unwrap();
+        let mark = async |read: &PanelHeadRecord| {
+            let revs = (read.policy.policy_rev.as_str(), read.state_rev);
+            let shown = (read.aggregate_state, read.check_run_id.unwrap());
+            let marked = store.mark_panel_published(&read.anchor, revs, shown, 3);
+            marked.await.unwrap()
+        };
+        for panel in elsewhere.iter().chain([&at, &sibling]) {
+            store.upsert_panel_head(panel, &policy, 1).await.unwrap();
+        }
+        for panel in elsewhere.iter().chain([&at]) {
+            assert!(own(panel, 7).await);
+            assert!(mark(&load(panel).await).await);
+        }
+        let owner = load(&at).await;
+        for refused in [&sibling, &at] {
+            assert!(!own(refused, 8).await);
+        }
+        assert_eq!(load(&at).await, owner);
+
+        store.clear_head_check_runs(&sibling).await.unwrap();
+        let cleared = PanelHeadRecord {
+            check_run_id: None,
+            published_state: None,
+            published_at: None,
+            ..owner.clone()
+        };
+        assert_eq!(load(&at).await, cleared);
+        assert!(!mark(&owner).await);
+        assert!(own(&sibling, 8).await);
+        assert!(!mark(&owner).await);
+        assert_eq!(load(&at).await, cleared);
+        assert_eq!(load(&sibling).await.check_run_id, Some(8));
+        for other in &elsewhere {
+            let panel = load(other).await;
+            assert_eq!(panel.check_run_id, Some(7), "{other:?}");
+            assert!(panel.published_state.is_some(), "{other:?}");
+        }
         store.shutdown().await.unwrap();
     }
 
@@ -1106,7 +1315,7 @@ mod tests {
         let at = anchor("h1", "mb1");
         let mark = async |read: &PanelHeadRecord| {
             let revs = (read.policy.policy_rev.as_str(), read.state_rev);
-            let state = (read.aggregate_state, Some(7));
+            let state = (read.aggregate_state, 7);
             let marked = store.mark_panel_published(&at, revs, state, 9).await;
             let left = store.list_unreconciled_panel_heads().await.unwrap().len();
             (marked.unwrap(), left)
@@ -1115,6 +1324,7 @@ mod tests {
             .upsert_panel_head(&at, &policy("opus"), 1)
             .await
             .unwrap();
+        assert!(store.own_panel_check_run(&at, 7, 1).await.unwrap());
         assert_eq!((opened.state_rev, mark(&opened).await), (1, (true, 0)));
 
         add_job(&store, "second", "s review 1 completed mb1 - approve").await;
@@ -1191,6 +1401,7 @@ mod tests {
         let old = ReviewerStore {
             store: Store::open_with_config(&db, cfg).unwrap(),
             pr_job_allowance: None,
+            pr_track_job_allowance: None,
         };
         add_approvals(&old).await;
         let before = old.get_job("primary").await.unwrap();

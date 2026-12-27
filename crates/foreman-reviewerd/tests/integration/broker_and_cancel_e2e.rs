@@ -289,6 +289,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         max_rounds: 3,
         max_exchanges: 3,
         pr_job_allowance: None,
+        pr_track_job_allowance: None,
         max_concurrent_per_repo: active_limit as usize + 1,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -385,7 +386,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
     let scoped = rpc_call(
         &sock,
         "reviewer.cancel",
-        json!({ "repo": format!("{owner}/{name}"), "pr": 42, "reviewer_id": "secondary" }),
+        json!({ "repo": format!("{owner}/{name}"), "pr": 42, "reviewer_id": "secondary", "reason": "merge_conflict" }),
     )
     .await;
     assert_eq!(
@@ -399,13 +400,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
     assert_eq!(primary.result().unwrap()["check_run_id"], 5001);
     let secondary_status =
         rpc_call(&sock, "reviewer.status", json!({ "job_id": secondary_id })).await;
-    assert!(
-        secondary_status
-            .result()
-            .unwrap()
-            .get("check_run_id")
-            .is_none()
-    );
+    assert_eq!(secondary_status.result().unwrap()["check_run_id"], 5001);
     let started = gh_mock.received_requests().await.unwrap();
     let checks: Vec<_> = started
         .iter()
@@ -423,11 +418,11 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         job_id.as_str(),
         start_val["loop_id"].as_str().unwrap(),
         head_sha.as_str(),
+        "Round 1",
         "full",
     ] {
         assert!(summary.contains(metadata), "{metadata}");
     }
-    assert!(check["output"]["title"].as_str().unwrap().contains("1"));
 
     let cancel_resp = rpc_call(
         &sock,
@@ -454,7 +449,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
     assert!(terminal[0].url.path().ends_with("/check-runs/5001"));
     let cancelled_check = terminal[0].body_json::<Value>().unwrap();
     assert_eq!(cancelled_check["status"], "completed");
-    assert_eq!(cancelled_check["conclusion"], "cancelled");
+    assert_eq!(cancelled_check["conclusion"], "failure");
     assert!(
         cancelled_check["output"]["summary"]
             .as_str()

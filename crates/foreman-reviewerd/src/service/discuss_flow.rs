@@ -174,6 +174,8 @@ impl ReviewerService {
             return Err(JobFailure::stale(format_stale_reason(params.pr, &reason)));
         }
         self.mark_running(run, &anchor, &current_base).await?;
+        self.require_panel(&anchor.panel(&params.repo, params.pr))
+            .await?;
         Ok(DiscussionWorkspace {
             workspace,
             anchor,
@@ -300,10 +302,9 @@ impl ReviewerService {
             summary,
             payload,
             review_url: None,
-            check_run_id: None,
         };
         if approves {
-            let (url, check) = self
+            let url = self
                 .post_closing_approval(
                     &fresh_token.token,
                     discussion,
@@ -313,25 +314,23 @@ impl ReviewerService {
                 .await?;
             done.verdict = ReviewVerdict::Approve;
             done.review_url = Some(url);
-            done.check_run_id = check;
         }
         Ok(done)
     }
 
-    /// Approves the head that the discussion settled. The review is recorded before the check is
-    /// posted, so a successful check never stands for an approval that the daemon does not know. The
-    /// check belongs to the head alone, so the comparison is confirmed once more before it.
+    /// Approves the head that the discussion settled. The comparison is confirmed once more after the
+    /// review is recorded, so a PR that moved meanwhile fails the job, which then approves nothing.
     async fn post_closing_approval(
         &self,
         token: &SecretString,
         discussion: &Discussion<'_>,
         base_sha: &str,
         (mirror_path, anchor): (&Path, &JobComparisonAnchor),
-    ) -> Result<(String, Option<u64>), JobFailure> {
+    ) -> Result<String, JobFailure> {
         let github_failed = |e: GitHubError| JobFailure::failed(ERR_GITHUB_ERROR, e.to_string());
         let track = discussion.track;
         let (repo, pr) = (track.key.repo, track.key.pr_number);
-        let (slug, round) = (discussion.slug, discussion.params.round);
+        let round = discussion.params.round;
         let job_id = &discussion.admitted.job_id;
         let head_sha = &anchor.head_sha;
         let approval = if track.is_primary() {
@@ -376,26 +375,10 @@ impl ReviewerService {
             .await
             .map_err(|e| JobFailure::failed(ERR_INTERNAL, e.to_string()))
             .map_err(after_posting)?;
-        if !track.is_primary() {
-            return Ok((url, None));
-        }
-        self.confirm_current_comparison(token, (slug, pr), (mirror_path, anchor))
+        self.confirm_current_comparison(token, (discussion.slug, pr), (mirror_path, anchor))
             .await
             .map_err(after_posting)?;
-        let check = self
-            .post_check(
-                token,
-                (repo, head_sha),
-                (
-                    &format!("Pair review round {round}: approve after discussion"),
-                    &summary,
-                ),
-                ReviewVerdict::Approve,
-            )
-            .await
-            .map_err(github_failed)
-            .map_err(after_posting)?;
-        Ok((url, check))
+        Ok(url)
     }
 
     pub(super) async fn handle_respond(

@@ -422,6 +422,7 @@ fn config_isolation_user_layer_nonblock_fifo_and_ancestor_checks() {
         br#"{"review_mode":"single"}"#.as_slice(),
         br#"{"split_min_lines":1}"#.as_slice(),
         br#"{"pr_job_allowance":9}"#.as_slice(),
+        br#"{"pr_track_job_allowance":9}"#.as_slice(),
     ] {
         fs::write(&ucfg, bad_user).unwrap();
         assert!(matches!(

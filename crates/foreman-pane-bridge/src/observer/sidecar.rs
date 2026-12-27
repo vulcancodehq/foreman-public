@@ -65,8 +65,8 @@ impl SidecarEntry {
         }
     }
 
-    pub(super) fn expires_at(&self) -> Option<i64> {
-        expires_at(self.state(), self.retained_at)
+    pub(super) fn expires_at(&self, done_retention_ms: i64) -> Option<i64> {
+        expires_at(self.state(), self.retained_at, done_retention_ms)
     }
 
     pub fn state(&self) -> AgentState {

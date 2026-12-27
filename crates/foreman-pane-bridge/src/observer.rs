@@ -13,7 +13,9 @@ use foreman_protocol::LaneState;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use entry::{Entry, Gate, Phase, Warning};
+pub use entry::{
+    DEFAULT_DONE_RETENTION_MS, DEFAULT_DONE_RETENTION_SECS, Entry, Gate, Phase, Warning,
+};
 use follow::Follows;
 pub use sidecar::{SidecarEntry, TranscriptAnswer};
 
@@ -50,6 +52,8 @@ pub struct ObserverConfig {
     pub reconcile_ms: i64,
     /// The interval of reading review jobs, assessments and their transcripts, if they are shown.
     pub sidecar_ms: Option<i64>,
+    /// How long finished (`done`) lane and sidecar panes stay open after ending.
+    pub done_retention_ms: i64,
 }
 
 /// A retained pane that had to make room.
@@ -377,11 +381,12 @@ impl Observer {
     }
 
     fn expire(&mut self, now: i64) {
+        let done_retention_ms = self.config.done_retention_ms;
         let lanes = self.ledger.entries.iter();
         let sidecars = self.ledger.sidecars.iter();
         let expired: Vec<_> = lanes
-            .map(|(id, entry)| (id, entry.expires_at()))
-            .chain(sidecars.map(|(id, entry)| (id, entry.expires_at())))
+            .map(|(id, entry)| (id, entry.expires_at(done_retention_ms)))
+            .chain(sidecars.map(|(id, entry)| (id, entry.expires_at(done_retention_ms))))
             .filter(|(_, expires_at)| expires_at.is_some_and(|at| at <= now))
             .map(|(id, _)| id.clone())
             .collect();

@@ -8,7 +8,8 @@ use crate::model::{
 };
 use crate::text::{clean, code};
 
-const DONE_RETENTION_MS: i64 = 30 * 60 * 1000;
+pub const DEFAULT_DONE_RETENTION_SECS: i64 = 5 * 60;
+pub const DEFAULT_DONE_RETENTION_MS: i64 = DEFAULT_DONE_RETENTION_SECS * 1000;
 const OPEN_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What Foreman last said about a lane.
@@ -290,8 +291,8 @@ impl Entry {
         }
     }
 
-    pub fn expires_at(&self) -> Option<i64> {
-        expires_at(self.state().0, self.retained_at)
+    pub fn expires_at(&self, done_retention_ms: i64) -> Option<i64> {
+        expires_at(self.state().0, self.retained_at, done_retention_ms)
     }
 
     pub fn message(&self) -> String {
@@ -357,10 +358,14 @@ impl Entry {
 }
 
 /// When the pane of an agent goes away that ended at `retained_at` in this state.
-pub(super) fn expires_at(state: AgentState, retained_at: Option<i64>) -> Option<i64> {
+pub(super) fn expires_at(
+    state: AgentState,
+    retained_at: Option<i64>,
+    done_retention_ms: i64,
+) -> Option<i64> {
     let kept = match state {
         AgentState::Blocked | AgentState::Error => OPEN_RETENTION_MS,
-        AgentState::Done | AgentState::Working | AgentState::Idle => DONE_RETENTION_MS,
+        AgentState::Done | AgentState::Working | AgentState::Idle => done_retention_ms,
     };
     retained_at.map(|at| at.saturating_add(kept))
 }

@@ -9,7 +9,7 @@ use crate::backend::{BackendKind, HcBackend, HerdrBackend, PaneBackend, opaque};
 use crate::bridge::{self, BridgeConfig, BridgeError};
 use crate::follower::{self, FollowerError};
 use crate::model::{AgentId, is_repo};
-use crate::observer::ObserverConfig;
+use crate::observer::{DEFAULT_DONE_RETENTION_SECS, ObserverConfig};
 use crate::signals;
 use crate::source::{
     ForemanSource, LocalForemanSource, SidecarSockets, VPS_REPO, VpsObserveSource,
@@ -80,6 +80,14 @@ struct RunArgs {
     /// Seconds between reads of the review jobs and the Visual QA assessments.
     #[arg(long, value_name = "N", default_value_t = 12, value_parser = seconds())]
     sidecar_interval_secs: i64,
+    /// Seconds to keep finished (`done`) lane and sidecar panes open before closing them.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = DEFAULT_DONE_RETENTION_SECS,
+        value_parser = done_retention_seconds()
+    )]
+    done_retention_secs: i64,
 }
 
 /// Programs are never looked up in `PATH`.
@@ -133,6 +141,10 @@ pub enum CliError {
 
 fn seconds() -> clap::builder::RangedI64ValueParser<i64> {
     clap::value_parser!(i64).range(1..=3600)
+}
+
+fn done_retention_seconds() -> clap::builder::RangedI64ValueParser<i64> {
+    clap::value_parser!(i64).range(0..=86_400)
 }
 
 fn repo(text: &str) -> Result<String, &'static str> {
@@ -260,6 +272,7 @@ impl RunArgs {
                 coordinator: coordinator.map(|id| (id, self.coord_health_interval_secs * 1000)),
                 reconcile_ms: self.reconcile_interval_secs * 1000,
                 sidecar_ms: Some(self.sidecar_interval_secs * 1000),
+                done_retention_ms: self.done_retention_secs * 1000,
             },
             health_file: self.coord_health_file.take(),
         })
@@ -286,5 +299,54 @@ impl RunArgs {
                 Ok((kind, installed(kind.as_str(), given)?))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<RunArgs, clap::Error> {
+        Cli::try_parse_from(args).map(|cli| match cli.command {
+            Command::Run(run) => *run,
+            Command::Follower(_) => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn done_retention_flag_defaults_to_five_minutes_and_bounds_values() {
+        assert_eq!(
+            parse(&["foreman-pane-bridge", "run"])
+                .unwrap()
+                .done_retention_secs,
+            300
+        );
+        assert_eq!(
+            parse(&["foreman-pane-bridge", "run", "--done-retention-secs", "0"])
+                .unwrap()
+                .done_retention_secs,
+            0
+        );
+        assert_eq!(
+            parse(&[
+                "foreman-pane-bridge",
+                "run",
+                "--done-retention-secs",
+                "86400"
+            ])
+            .unwrap()
+            .done_retention_secs,
+            86_400
+        );
+        assert!(parse(&["foreman-pane-bridge", "run", "--done-retention-secs", "-1"]).is_err());
+        assert!(
+            parse(&[
+                "foreman-pane-bridge",
+                "run",
+                "--done-retention-secs",
+                "86401"
+            ])
+            .is_err()
+        );
     }
 }

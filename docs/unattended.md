@@ -197,6 +197,7 @@ foreman-pane-bridge run --source vps-observe
 | `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
 | `--coord-health-file`                                        | Read the coordinator's `health.json` directly; needs `--repo`                                                                                                                               |
 | `--coord-health-interval-secs`, `--reconcile-interval-secs`  | Seconds between reads of the health (`12`) and of the lanes (`60`)                                                                                                                          |
+| `--done-retention-secs`                                      | Seconds to keep finished (`done`) lane and sidecar panes open before closing them (`300`, 5 minutes; `0` closes immediately)                                                                |
 | `--sidecar-interval-secs`                                    | Seconds between reads of the review jobs, the assessments and their transcripts (`12`)                                                                                                      |
 | `--foreman-bin`, `--hc-bin`, `--herdr-bin`, `--follower-bin` | Absolute paths. By default the bridge looks beside itself, then in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`, never in `PATH`. The follower is the bridge itself |
 | `--sudo-bin`, `--vps-observe-bin`                            | Absolute paths (`/usr/bin/sudo`, `/usr/local/libexec/vps-observe`)                                                                                                                          |
@@ -209,7 +210,7 @@ Locally, the bridge reads review jobs and assessments from the sockets of `forem
 
 The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the state of its lane or job:
 
-- A pane of a finished lane or job stays for 30 minutes. A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
+- A pane of a finished lane or job stays for 5 minutes by default (configurable with `--done-retention-secs`). A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
 - `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
 - The JSON records of Claude and Codex show as styled text: prose, one line for each tool call and the first lines of its result. A record gives at most 16 lines and 4 KiB, and tells how many lines it left out. Records that only carry telemetry show nothing. All other output stays as it is.
 - Lines are free of terminal controls and cut to 4 KiB; only the bridge adds colors. A slow pane loses old lines and says how many.

@@ -92,6 +92,7 @@ impl Rig {
             coordinator: None,
             reconcile_ms: MINUTE,
             sidecar_ms: None,
+            done_retention_ms: DONE_MS,
         };
         Self {
             observer: Observer::new(config, ledger),
@@ -381,7 +382,7 @@ fn a_resume_reads_the_newer_generation_in_the_same_pane() {
     assert_eq!(rig.shown(1), working("resumed (conflict)"), "never expires");
 }
 
-const DONE_MS: i64 = 30 * MINUTE;
+const DONE_MS: i64 = DEFAULT_DONE_RETENTION_MS;
 
 #[test]
 fn a_log_without_records_is_retried_within_bounds() {
@@ -650,12 +651,35 @@ fn a_restart_for_another_repository_forgets_the_lanes_of_the_first() {
 }
 
 #[test]
+fn done_retention_is_configurable_down_to_immediate_reap() {
+    let mut rig = Rig::with_lanes(&[1, 2]);
+    rig.observer.config.done_retention_ms = 0;
+    rig.event(11, exited(1, "hand_back", Some(9)));
+    assert_eq!(rig.panes(), 2, "blocked hand-back stays open");
+    rig.event(12, ObserverEvent::PrMerged { pr: 9 });
+    assert_eq!(
+        (rig.panes(), rig.shown(1)),
+        (1, None),
+        "merged lane expires immediately when done_retention_ms is 0"
+    );
+
+    let mut custom = Rig::with_lanes(&[3]);
+    custom.observer.config.done_retention_ms = 2 * MINUTE;
+    custom.event(11, exited(3, "exited_with_pr", Some(10)));
+    custom.wait(2 * MINUTE - 1);
+    assert_eq!(custom.panes(), 1);
+    custom.wait(1);
+    assert_eq!(custom.panes(), 0);
+}
+
+#[test]
 fn nothing_is_asked_or_shown_before_the_health_of_the_coordinator_was_read() {
     let config = ObserverConfig {
         repo: Some(REPO.to_owned()),
         coordinator: Some((AgentId::coordinator(REPO).unwrap(), MINUTE)),
         reconcile_ms: MINUTE,
         sidecar_ms: None,
+        done_retention_ms: DONE_MS,
     };
     let mut observer = Observer::new(config, Ledger::default());
     assert_eq!(

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use foreman_git::{BaseTreeManager, MirrorManager, RepoSlug};
+use foreman_protocol::observability::LiveOccupancy;
 use foreman_protocol::{LaneAccount, LaneExitOutcome, LaneResumeReason, LaneState, WatchEvent};
 pub use foreman_protocol::{
     LaneSelector, LaunchBatchResult, LaunchEntry, LaunchParams as LaunchRequest,
@@ -145,6 +146,7 @@ struct GenerationHandle {
     watch_generation: u64,
     bound: Option<BoundGeneration>,
     metrics: Option<MetricsFeed>,
+    live_occupancy: Option<watch::Receiver<LiveOccupancy>>,
     phase: GenerationPhase,
 }
 
@@ -169,6 +171,12 @@ impl ActiveLane {
             .iter()
             .chain(&self.departing)
             .find(|generation| generation.watch_generation == watch_generation)
+    }
+
+    fn live_occupancy(&self) -> Option<(Uuid, LiveOccupancy)> {
+        let live = self.live.as_ref()?;
+        let occupancy = *live.live_occupancy.as_ref()?.borrow();
+        (!occupancy.is_empty()).then_some((live.capability_id?, occupancy))
     }
 }
 

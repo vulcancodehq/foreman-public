@@ -16334,7 +16334,22 @@
         "started_at": { "type": "integer" },
         "ended_at": { "type": ["integer", "null"] },
         "retirement": { "enum": ["closed", "without_process", null] },
-        "spawn_attempted": { "type": "boolean" }
+        "spawn_attempted": { "type": "boolean" },
+        "live_occupancy": {
+          "type": "object",
+          "properties": {
+            "peak_input_tokens": { "type": "integer", "minimum": 0 },
+            "context_window": { "type": "integer", "minimum": 1 },
+            "compaction_count": { "type": "integer", "minimum": 0 },
+            "peak_utilization_pct": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        }
       },
       "required": [
         "attempt_id",

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,21 +10,23 @@ use foreman_ipc::{
     BoxFuture as IpcBoxFuture, PeerAuthenticator, PeerCredentials, RpcAction, RpcConnection,
     RpcHandler, serve_unix_rpc_with_authenticator,
 };
+use foreman_protocol::observability::LiveOccupancy;
 use foreman_protocol::{
     AuthorityAction, AuthorityDecisionKind, AuthorityReadinessParams, AuthorityReadinessProfile,
     AuthorityReadinessResult, AuthorityRefusalEntry, AuthorityShowParams, ERR_SHUTTING_DOWN,
-    LaunchParams, LaunchQueueCancelParams, LaunchQueueParams, MAX_STOP_GRACE_MS, ParkArmedParams,
-    ReconcileParams, RegisterRepoParams, RepoScopeParams, ResumeParams, RpcError, RpcRequest,
-    SidecarHealthState, StatusParams, StopParams, VerifyParams, WireStopAction, parse_empty_params,
-    resolve_lane_selector,
+    LaneState, LaunchParams, LaunchQueueCancelParams, LaunchQueueParams, MAX_STOP_GRACE_MS,
+    ParkArmedParams, ReconcileParams, RegisterRepoParams, RepoScopeParams, ResumeParams, RpcError,
+    RpcRequest, SidecarHealthState, StatusParams, StopParams, VerifyParams, WireStopAction,
+    parse_empty_params, resolve_lane_selector,
 };
 use foreman_runtime::StopAction;
 use foreman_store::snapshots::{RepoSnapshot, StatusSnapshot};
-use foreman_store::{NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_state};
+use foreman_store::{LaneRecord, NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_state};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::warn;
+use uuid::Uuid;
 
 use super::events::{handle_events_subscribe_conn, parse_subscribe_params};
 use super::observability::dispatch_observability;
@@ -387,7 +389,9 @@ async fn dispatch_command(
             let p = parse(params).map_err(|error| startup_error("bootstrap", error))?;
             handle_bootstrap_startup(core, lifecycle, p).await
         }
-        "status" => handle_status(core, parse(params)?).await.map_err(map_err),
+        "status" => handle_status(core, lifecycle, parse(params)?)
+            .await
+            .map_err(map_err),
         "plan" => handle_plan(core, parse(params)?).await.map_err(map_err),
         "reconcile" => handle_reconcile(core, lifecycle, parse(params)?)
             .await
@@ -839,7 +843,31 @@ fn startup_error(part: &str, mut error: RpcError) -> RpcError {
     error
 }
 
-async fn handle_status(core: &DaemonCore, p: StatusParams) -> ForemandResult<Value> {
+fn status_lanes(
+    lanes: &[LaneRecord],
+    occupancies: &HashMap<String, (Uuid, LiveOccupancy)>,
+) -> Vec<Value> {
+    lanes
+        .iter()
+        .map(|lane| {
+            let mut entry = json!(lane);
+            let recorded = lane.capability_id.as_deref().map(Uuid::parse_str);
+            if lane.state == LaneState::Running
+                && let Some((live, occupancy)) = occupancies.get(&lane.attempt_id)
+                && recorded == Some(Ok(*live))
+            {
+                entry["live_occupancy"] = json!(occupancy);
+            }
+            entry
+        })
+        .collect()
+}
+
+async fn handle_status(
+    core: &DaemonCore,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    p: StatusParams,
+) -> ForemandResult<Value> {
     const RECENT_LAUNCH_FAILURES_WINDOW_SECS: i64 = 24 * 60 * 60;
 
     let filter = p
@@ -866,11 +894,16 @@ async fn handle_status(core: &DaemonCore, p: StatusParams) -> ForemandResult<Val
     if let Some(repo) = filter.as_deref() {
         active_lanes.retain(|lane| lane.repo == repo);
     }
+    let sidecars = core.probe_sidecars().await;
+    let occupancies = match lifecycle {
+        Some(lifecycle) => lifecycle.live_occupancies().await,
+        None => HashMap::new(),
+    };
     let mut status = json!({
         "repos": repos.iter().map(RepoSummary::from).collect::<Vec<_>>(),
-        "lanes": active_lanes,
+        "lanes": status_lanes(&active_lanes, &occupancies),
         "open_notices": open_notices,
-        "sidecars": core.probe_sidecars().await,
+        "sidecars": sidecars,
         "governor": governor,
         "recent_launch_failures": recent_launch_failures,
         "event_cursor": event_cursor,
@@ -909,11 +942,42 @@ mod tests {
     use foreman_contract::schema::validate_command_result;
     use foreman_protocol::PressureLevel;
     use foreman_runtime::StaticPressureProbe;
-    use foreman_store::test_support::{TempStore, make_pull, make_repo};
+    use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
     use foreman_test_support::FixedClock;
 
     use super::*;
     use crate::{DaemonConfig, InMemoryBrokerClient, SidecarEndpoints};
+
+    #[test]
+    fn status_gives_occupancy_only_to_the_running_row_of_the_live_generation() {
+        let (attempt, live, earlier) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let occupancy = LiveOccupancy {
+            compaction_count: Some(1),
+            ..LiveOccupancy::default()
+        };
+        let occupancies = HashMap::from([(attempt.to_string(), (live, occupancy))]);
+        for (state, id, capability, shown) in [
+            (LaneState::Running, attempt, Some(live), true),
+            (LaneState::Running, attempt, Some(earlier), false),
+            (LaneState::Running, attempt, None, false),
+            (LaneState::Running, Uuid::new_v4(), Some(live), false),
+            (LaneState::ParkedArmed, attempt, Some(live), false),
+            (LaneState::ParkedArmed, attempt, Some(earlier), false),
+            (LaneState::Resuming, attempt, Some(live), false),
+            (LaneState::Starting, attempt, Some(live), false),
+        ] {
+            let lane = LaneRecord {
+                state,
+                capability_id: capability.map(|id| id.to_string()),
+                ..starting_lane(&id.to_string(), "acme/app", 1, 1)
+            };
+            let mut expected = json!(lane);
+            if shown {
+                expected["live_occupancy"] = json!({"compaction_count": 1});
+            }
+            assert_eq!(status_lanes(&[lane], &occupancies), [expected], "{state:?}");
+        }
+    }
 
     #[tokio::test]
     async fn founder_status_reports_caches_dir_only_when_configured() {
@@ -945,7 +1009,9 @@ mod tests {
             .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
                 PressureLevel::Normal,
             )));
-            let status = handle_status(&core, StatusParams::default()).await.unwrap();
+            let status = handle_status(&core, None, StatusParams::default())
+                .await
+                .unwrap();
             assert_eq!(status.get("caches_dir"), expected.as_ref());
             validate_command_result("v2-status", &status).unwrap();
         }

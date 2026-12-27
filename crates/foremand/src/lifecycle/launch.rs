@@ -59,7 +59,9 @@ use super::admission::{
 };
 use super::mirror_auth::{AuthoritativeRepoPair, GitCowContext, LoadedRepoPair};
 use super::output_log::CaptureStart;
-use super::supervisor::{GenerationAttachment, LoginCheck, OutputPumpConfig, WatchTarget};
+use super::supervisor::{
+    GenerationAttachment, LoginCheck, OccupancyFeed, OutputPumpConfig, WatchTarget,
+};
 use super::telemetry::BoundGeneration;
 use super::{
     GenerationPhase, LaneLifecycle, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchRequest,
@@ -1445,6 +1447,7 @@ impl LaneLifecycle {
     ) -> OutputPumpConfig {
         let harness = facts.harness;
         let started_at_ms = facts.started_at_ms;
+        let occupancy = OccupancyFeed::new(facts.context_window_tokens);
         let start = CaptureStart {
             attempt_id: target.attempt_id,
             repo: target.repo.clone(),
@@ -1465,6 +1468,7 @@ impl LaneLifecycle {
                 attempt_spent,
             }),
             active_harness: harness,
+            occupancy,
             previous_thread: activated.lane.thread_id.clone(),
             expected_route: activated.lane.route.clone(),
             expected_capability_id: minted.cap_id.to_string(),

@@ -603,6 +603,15 @@ JSON `repos[]` entries use the same metadata fields as `bootstrap.repo`. Use `fo
 
 With or without `[REPO]`, `--json` includes the top-level boolean `github_sync_configured`. It reports whether `foremand` has a GitHub sync client. A value of `true` does not verify token permissions or indicate that a repository has finished syncing.
 
+In `--json`, a `lanes[]` entry has a `live_occupancy` object while its process runs and has reported context use or has a configured window. The object holds what is known so far:
+
+- `peak_input_tokens` is the largest input of a single model call. It does not drop after a compaction, so it is not the current occupancy.
+- `context_window` is the configured window, or without one the window that Claude reports in a result.
+- `compaction_count` counts the compactions observed.
+- `peak_utilization_pct` is the peak as a whole percent of the window, from 0 to 100.
+
+An unknown value is absent, never `0`. Codex reports no peak, and Antigravity reports neither a window nor compactions. Lost output removes the peak, its percentage and the compaction count. A lane that `foremand` reattached after a restart has no `live_occupancy`. On `foremand-lane.sock`, `status` returns the same object as `occupancy`, only for the attempt that the caller's capability names.
+
 `recent_launch_failures` counts attempts that failed before creating a lane process in the last 24 hours. With `[REPO]`, the summary covers that repository. Intentional stops, retirements, shutdowns and restart cancellations are excluded. The summary contains `count`, `latest_issue` in `OWNER/REPO#ISSUE` form, `latest_at` in Unix seconds, and `latest_cause`. When the count is zero the three latest fields are `null`.
 
 `governor.pressure` includes `cpu_load_1m` and `cpu_cores` when available. The governor uses the higher of current kernel memory pressure and confirmed CPU pressure. It applies memory pressure immediately on each successful sample.

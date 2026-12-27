@@ -193,6 +193,49 @@ pub struct StreamMetrics {
     pub output_tokens: Option<u64>,
 }
 
+impl StreamMetrics {
+    /// Occupancy so far. A configured window replaces the reported one, and zero is no window.
+    pub fn live_occupancy(self, configured_window: Option<u64>) -> LiveOccupancy {
+        let known = |window: Option<u64>| window.filter(|&tokens| tokens > 0);
+        let context_window = known(configured_window).or(known(self.context_window_tokens));
+        LiveOccupancy {
+            peak_input_tokens: self.peak_input_tokens,
+            context_window,
+            compaction_count: self.compaction_count,
+            peak_utilization_pct: self
+                .peak_input_tokens
+                .zip(context_window)
+                .map(|(peak, window)| utilization_pct(peak, window)),
+        }
+    }
+}
+
+fn utilization_pct(peak: u64, window: u64) -> u8 {
+    let pct = u128::from(peak) * 100 / u128::from(window);
+    u8::try_from(pct).map_or(100, |pct| pct.min(100))
+}
+
+/// Peak context occupancy and observed compactions of a running generation. The peak never drops
+/// after a compaction, so it is not the current occupancy. Unknown values are absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveOccupancy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_count: Option<u64>,
+    /// Whole percent of the window, rounded down and at most 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_utilization_pct: Option<u8>,
+}
+
+impl LiveOccupancy {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One activated generation of a lane attempt. Unmeasured and unknown values are `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationSummary {
@@ -300,4 +343,73 @@ pub struct LaneDetailResult {
     pub findings: Vec<LaneFinding>,
     pub notices: Vec<LaneNotice>,
     pub next_cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn live_occupancy_prefers_the_configured_window_and_omits_unknown_values() {
+        for (peak, reported, compactions, configured, expected) in [
+            (None, None, None, None, json!({})),
+            (None, None, None, Some(200), json!({"context_window": 200})),
+            (None, None, Some(2), None, json!({"compaction_count": 2})),
+            (
+                None,
+                Some(200),
+                Some(0),
+                None,
+                json!({"context_window": 200, "compaction_count": 0}),
+            ),
+            (Some(50), None, None, None, json!({"peak_input_tokens": 50})),
+            (
+                Some(50),
+                Some(0),
+                None,
+                Some(0),
+                json!({"peak_input_tokens": 50}),
+            ),
+            (
+                Some(50),
+                Some(200),
+                None,
+                Some(0),
+                json!({"peak_input_tokens": 50, "context_window": 200, "peak_utilization_pct": 25}),
+            ),
+            (
+                Some(199),
+                Some(1_000),
+                None,
+                Some(200),
+                json!({"peak_input_tokens": 199, "context_window": 200, "peak_utilization_pct": 99}),
+            ),
+            (
+                Some(u64::MAX),
+                None,
+                None,
+                Some(1),
+                json!({"peak_input_tokens": u64::MAX, "context_window": 1, "peak_utilization_pct": 100}),
+            ),
+            (
+                Some(u64::MAX),
+                None,
+                None,
+                Some(u64::MAX),
+                json!({"peak_input_tokens": u64::MAX, "context_window": u64::MAX, "peak_utilization_pct": 100}),
+            ),
+        ] {
+            let metrics = StreamMetrics {
+                peak_input_tokens: peak,
+                context_window_tokens: reported,
+                compaction_count: compactions,
+                ..StreamMetrics::default()
+            };
+            let live = metrics.live_occupancy(configured);
+            assert_eq!(live.is_empty(), expected == json!({}));
+            assert_eq!(serde_json::to_value(live).unwrap(), expected);
+        }
+    }
 }

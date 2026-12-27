@@ -63,7 +63,7 @@ impl RpcHandler for LaneRpcHandler {
             };
             let result = match op {
                 "ping" => handle_ping(&self.core, params),
-                "status" => handle_status(lane, params).await,
+                "status" => handle_status(lane, self.lifecycle.as_ref(), params).await,
                 "events.subscribe" => match lane.subscribe_params(params).await {
                     Ok((params, capability)) => {
                         handle_events_subscribe_conn(
@@ -308,7 +308,11 @@ fn handle_ping(core: &DaemonCore, params: Value) -> Result<Value, RpcError> {
     }))
 }
 
-async fn handle_status(lane: LanePeer<'_>, params: Value) -> Result<Value, RpcError> {
+async fn handle_status(
+    lane: LanePeer<'_>,
+    lifecycle: Option<&Arc<LaneLifecycle>>,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: LaneStatusParams = parse(params)?;
     let claims = lane.verify_capability(p.capability.expose_secret()).await?;
     let bound_repo = capability_repo(&claims)?;
@@ -318,10 +322,18 @@ async fn handle_status(lane: LanePeer<'_>, params: Value) -> Result<Value, RpcEr
         .latest_event_cursor_for_repo(Some(&bound_repo))
         .await
         .map_err(map_err)?;
-    Ok(json!({
+    let mut status = json!({
         "repo": bound_repo,
         "event_cursor": event_cursor,
-    }))
+    });
+    if let Some(lifecycle) = lifecycle
+        && let Some(occupancy) = lifecycle
+            .live_occupancy(claims.attempt_id, claims.cap_id)
+            .await
+    {
+        status["occupancy"] = json!(occupancy);
+    }
+    Ok(status)
 }
 
 async fn handle_park_armed(

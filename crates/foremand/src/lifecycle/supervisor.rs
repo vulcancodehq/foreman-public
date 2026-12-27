@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use foreman_protocol::observability::StreamMetrics;
+use foreman_protocol::observability::{LiveOccupancy, StreamMetrics};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind};
 use foreman_runtime::{
     OutputChunk, OutputStream, OutputTailBuffer, PortLease, ProcessIdentity, RuntimeError,
@@ -202,9 +202,35 @@ pub(super) struct OutputPumpConfig {
     pub(super) capture: GenerationCapture,
     pub(super) login_check: Option<LoginCheck>,
     pub(super) active_harness: Option<HarnessKind>,
+    pub(super) occupancy: OccupancyFeed,
     pub(super) previous_thread: Option<String>,
     pub(super) expected_route: String,
     pub(super) expected_capability_id: String,
+}
+
+pub(super) struct OccupancyFeed {
+    configured_window: Option<u64>,
+    published: LiveOccupancy,
+    sender: watch::Sender<LiveOccupancy>,
+}
+
+impl OccupancyFeed {
+    pub(super) fn new(configured_window: Option<u64>) -> Self {
+        let published = StreamMetrics::default().live_occupancy(configured_window);
+        Self {
+            configured_window,
+            published,
+            sender: watch::Sender::new(published),
+        }
+    }
+
+    fn publish(&mut self, metrics: StreamMetrics) {
+        let next = metrics.live_occupancy(self.configured_window);
+        if next != self.published {
+            self.published = next;
+            self.sender.send_replace(next);
+        }
+    }
 }
 
 struct ThreadIdTarget {
@@ -265,6 +291,25 @@ impl LaneLifecycle {
             .collect();
         set.extend(self.in_flight_attempts.lock().await.iter().cloned());
         set
+    }
+    /// Occupancy that the attempt's live generation has reported so far, if `capability_id` is the
+    /// capability of that generation.
+    pub async fn live_occupancy(
+        &self,
+        attempt_id: Uuid,
+        capability_id: Uuid,
+    ) -> Option<LiveOccupancy> {
+        let lanes = self.active_lanes.lock().await;
+        let (live, occupancy) = lanes.get(&attempt_id.to_string())?.live_occupancy()?;
+        (live == capability_id).then_some(occupancy)
+    }
+    /// Occupancy of every live generation that has one, with its capability ID, by attempt ID.
+    pub async fn live_occupancies(&self) -> HashMap<String, (Uuid, LiveOccupancy)> {
+        let lanes = self.active_lanes.lock().await;
+        lanes
+            .iter()
+            .filter_map(|(id, lane)| Some((id.clone(), lane.live_occupancy()?)))
+            .collect()
     }
     pub(super) async fn live_phase(&self, attempt_id: &str) -> Option<GenerationPhase> {
         self.active_lanes
@@ -586,6 +631,9 @@ impl LaneLifecycle {
             watch_generation: generation,
             bound,
             metrics: output_pump.is_some().then(|| metrics.clone()),
+            live_occupancy: output_pump
+                .as_ref()
+                .map(|pump| pump.occupancy.sender.subscribe()),
             phase: target.phase,
         };
         self.active_lanes
@@ -611,7 +659,7 @@ impl LaneLifecycle {
                 let mut tasks = JoinSet::new();
                 let (lc, feed) = (Arc::clone(self), Arc::clone(&capture));
                 tasks.spawn(async move {
-                    let scan = (target, scanner, scan_done);
+                    let scan = (target, scanner, pump.occupancy, scan_done);
                     lc.pump_output(scan, &feed, (pump.output_rx, tail)).await;
                 });
                 let output = WatchedOutput {
@@ -646,9 +694,10 @@ impl LaneLifecycle {
     /// Scans the output for the thread ID and metrics, and feeds every chunk to the log.
     async fn pump_output(
         &self,
-        (target, mut scanner, scan_done): (
+        (target, mut scanner, mut occupancy, scan_done): (
             ThreadIdTarget,
             ThreadIdStreamScanner,
+            OccupancyFeed,
             watch::Sender<Option<StreamMetrics>>,
         ),
         capture: &GenerationCapture,
@@ -658,8 +707,12 @@ impl LaneLifecycle {
         while let Some(chunk) = output.recv().await {
             skipped += chunk.seq.saturating_sub(next_seq);
             next_seq = chunk.seq + 1;
-            if let Some(tid) = scanner.push_chunk(chunk.stream, &chunk.bytes, chunk.truncated) {
-                self.persist_generation_thread_id(&target, tid).await;
+            let captured = scanner
+                .push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
+                .map(str::to_owned);
+            occupancy.publish(scanner.metrics());
+            if let Some(tid) = captured {
+                self.persist_generation_thread_id(&target, &tid).await;
             }
             capture.offer(chunk, self.now_ms());
         }
@@ -667,8 +720,10 @@ impl LaneLifecycle {
         if dropped_at_end {
             scanner.push_chunk(OutputStream::Stdout, &[], true);
         }
-        if let Some(tid) = scanner.finish() {
-            self.persist_generation_thread_id(&target, tid).await;
+        let captured = scanner.finish().map(str::to_owned);
+        occupancy.publish(scanner.metrics());
+        if let Some(tid) = captured {
+            self.persist_generation_thread_id(&target, &tid).await;
         }
         scan_done.send_replace(Some(scanner.metrics()));
     }

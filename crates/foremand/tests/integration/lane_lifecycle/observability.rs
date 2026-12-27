@@ -2,6 +2,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Condvar;
 
+use foreman_contract::schema::validate_command_result;
 use foreman_protocol::observability::{
     CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationExitCode, GenerationOutcome, GenerationRole,
     GenerationRoute, GenerationSummary, LANE_LOG_DIR, LaneDetailResult, ListGenerationsResult,
@@ -259,6 +260,285 @@ echo "{\"type\":\"result\",\"session_id\":\"s-1\",$usage,\"modelUsage\":{\"m\":{
         ..ended
     };
     assert_eq!([rows[0].metrics, rows[1].metrics], [stopped, ended]);
+    h.shutdown().await.unwrap();
+}
+
+struct Feed(FifoRendezvous);
+
+impl Feed {
+    fn open(path: PathBuf) -> Self {
+        Self(FifoRendezvous::open(path).unwrap())
+    }
+
+    fn print(&self, line: impl std::fmt::Display) {
+        use std::io::Write;
+
+        let mut fifo = fs::OpenOptions::new()
+            .write(true)
+            .open(self.0.path())
+            .unwrap();
+        fifo.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn env(&self) -> Value {
+        json!({"LANE_FEED": self.0.path()})
+    }
+}
+
+async fn fed_env(
+    tmp: &TempDir,
+    port: u16,
+) -> (
+    DaemonConfig,
+    ForemandDaemon,
+    Arc<GatedPosixRuntime>,
+    Arc<RecordingBroker>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = tmp.path().join("fake-harness");
+    fs::write(&script, "#!/bin/sh\nexec cat \"$LANE_FEED\"\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = logged_cfg(tmp.path());
+    cfg.lane_socket_path = Some(tmp.path().join("run/foremand-lane.sock"));
+    cfg.default_lane_program = None;
+    cfg.default_lane_args.clear();
+    for &harness in HarnessKind::ALL {
+        cfg.harness_commands.insert(harness, script.clone());
+    }
+    write_roles_file(
+        &cfg.roles_file_path,
+        json!({"implementer": {
+            "agy": {"model": "gemini-4-neon", "effort": "high"},
+            "claude": {"model": "sonnet", "effort": "high"},
+            "codex": {"model": "gpt-6.2-sol", "effort": "high"},
+        }}),
+    );
+    let rt = GatedPosixRuntime::new(port, 8, None);
+    let broker = RecordingBroker::signed(CapabilitySecret::new([42; 32]));
+    let h = builder(tmp.path(), cfg.clone(), broker.clone(), rt.clone(), T0)
+        .with_workspace_access(LaneCredentials::new(
+            tmp.path(),
+            Some(r#"{"CLAUDE_CODE_OAUTH_TOKEN":"lane-token"}"#),
+            Some(r#"{"OPENROUTER_API_KEY":"route-key"}"#),
+        ))
+        .start()
+        .await
+        .unwrap();
+    let sha = "a".repeat(40);
+    let config = format!(
+        "{CFG_YAML}implementer:\n  fallbacks:\n    - name: deepseek\n      provider: openrouter\n      harness: claude\n      model: deepseek/deepseek-v4.1\n      effort: high\n      context_window_tokens: 128000\n"
+    );
+    register_repo(h.socket_path(), None, &sha, &config).await;
+    for issue in 1..=4 {
+        put_issue(&h, ready_issue(issue, &sha, &[&format!("src/{issue}.rs")])).await;
+    }
+    (cfg, h, rt, broker)
+}
+
+async fn launch_fed(sock: &Path, issue: u64, route: &str, feed: &Feed) -> String {
+    let request = json!({
+        "repo": "acme/app", "issues": [issue], "route": route, "env": feed.env(),
+    });
+    let launched = rpc_ok(sock, "launch", request).await;
+    jstr(&launched["launched"][0], "attempt_id")
+}
+
+async fn founder_occupancy(sock: &Path, id: &str) -> Value {
+    let status = rpc_ok(sock, "status", json!({"repo": "acme/app"})).await;
+    validate_command_result("v2-status", &status).unwrap();
+    let lanes = status["lanes"].as_array().unwrap();
+    let lane = lanes.iter().find(|lane| lane["attempt_id"] == id).unwrap();
+    assert!(lane["live_occupancy"].is_object() || lane.get("live_occupancy").is_none());
+    lane["live_occupancy"].clone()
+}
+
+async fn await_occupancy(sock: &Path, id: &str, expected: &Value) {
+    wait_until(
+        || async { founder_occupancy(sock, id).await == *expected },
+        &format!("live occupancy {expected}"),
+    )
+    .await;
+}
+
+fn claude_call(id: &str, input: u64) -> Value {
+    json!({"type": "assistant", "message": {"id": id, "usage": {"input_tokens": input}}})
+}
+
+fn claude_result(window: u64) -> Value {
+    json!({
+        "type": "result", "usage": {"input_tokens": 9, "output_tokens": 1},
+        "modelUsage": {"m": {"contextWindow": window}},
+    })
+}
+
+#[tokio::test]
+async fn live_occupancy_follows_what_each_harness_reports_until_output_is_lost() {
+    let init = json!({"type": "system", "subtype": "init", "session_id": "s-1"});
+    let compacted = json!({"type": "system", "subtype": "compact_boundary"});
+    let codex_turn = json!({
+        "type": "turn.completed", "usage": {"input_tokens": 900_000, "output_tokens": 1},
+    });
+    let agy_step = |input: u64| {
+        json!({"event": "step_update", "step_update": {
+            "step_type": "agent_response",
+            "usage": {"input_tokens": input, "output_tokens": 1, "cache_read_tokens": 20},
+        }})
+    };
+    let cases = [
+        (
+            "claude",
+            Value::Null,
+            vec![
+                (vec![init.clone()], json!({"compaction_count": 0})),
+                (
+                    vec![claude_call("m1", 50_000)],
+                    json!({"peak_input_tokens": 50_000, "compaction_count": 0}),
+                ),
+                (
+                    vec![compacted, claude_call("m2", 10)],
+                    json!({"peak_input_tokens": 50_000, "compaction_count": 1}),
+                ),
+                (
+                    vec![claude_result(200_000)],
+                    json!({
+                        "peak_input_tokens": 50_000, "context_window": 200_000,
+                        "compaction_count": 1, "peak_utilization_pct": 25,
+                    }),
+                ),
+            ],
+            json!({"context_window": 200_000}),
+        ),
+        (
+            "codex",
+            Value::Null,
+            vec![
+                (
+                    vec![json!({"type": "context_compacted"})],
+                    json!({"compaction_count": 1}),
+                ),
+                (
+                    vec![codex_turn, json!({"type": "context_compacted"})],
+                    json!({"compaction_count": 2}),
+                ),
+            ],
+            Value::Null,
+        ),
+        (
+            "agy",
+            Value::Null,
+            vec![
+                (vec![agy_step(80)], json!({"peak_input_tokens": 100})),
+                (
+                    vec![agy_step(5), agy_step(180)],
+                    json!({"peak_input_tokens": 200}),
+                ),
+            ],
+            Value::Null,
+        ),
+        (
+            "deepseek",
+            json!({"context_window": 128_000}),
+            vec![(
+                vec![init, claude_call("m1", 64_000), claude_result(1_000_000)],
+                json!({
+                    "peak_input_tokens": 64_000, "context_window": 128_000,
+                    "compaction_count": 0, "peak_utilization_pct": 50,
+                }),
+            )],
+            json!({"context_window": 128_000}),
+        ),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let (_, h, _, _) = fed_env(&tmp, 64_300).await;
+    let sock = h.socket_path();
+    for (issue, (route, at_launch, steps, after_loss)) in (1..).zip(cases) {
+        let feed = Feed::open(tmp.path().join(format!("{route}.fifo")));
+        let id = launch_fed(sock, issue, route, &feed).await;
+        assert_eq!(founder_occupancy(sock, &id).await, at_launch, "{route}");
+        for (lines, expected) in steps {
+            for line in lines {
+                feed.print(line);
+            }
+            await_occupancy(sock, &id, &expected).await;
+        }
+        let bootstrap = rpc_ok(sock, "bootstrap", json!({"repo": "acme/app"})).await;
+        validate_command_result("bootstrap", &bootstrap).unwrap();
+        let mut lanes = bootstrap["lanes"].as_array().unwrap().iter();
+        assert!(lanes.any(|lane| lane["attempt_id"] == id && lane.get("live_occupancy").is_none()));
+        feed.print("{malformed");
+        await_occupancy(sock, &id, &after_loss).await;
+        stop_kill(sock, &id).await;
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn occupancy_covers_only_the_live_generation_of_the_callers_own_attempt() {
+    let tmp = TempDir::new().unwrap();
+    let (cfg, h, rt, broker) = fed_env(&tmp, 64_400).await;
+    let sock = h.socket_path();
+    let token = |spec: usize| {
+        let specs = rt.captured_specs.lock().unwrap();
+        specs[spec].capability_token.clone().unwrap()
+    };
+    let lane_status = async |h: &ForemandDaemon, token: &str| {
+        let params = json!({"capability": token});
+        rpc_ok(h.lane_socket_path().unwrap(), "status", params).await
+    };
+    let feeds = ["one", "two", "resumed"].map(|name| Feed::open(tmp.path().join(name)));
+    let first = launch_fed(sock, 1, "claude", &feeds[0]).await;
+    let second = launch_fed(sock, 2, "claude", &feeds[1]).await;
+    assert!(lane_status(&h, &token(0)).await.get("occupancy").is_none());
+    for (spec, id, input) in [(0, &first, 100), (1, &second, 200)] {
+        feeds[spec].print(claude_call("m1", input));
+        let own = json!({"peak_input_tokens": input});
+        await_occupancy(sock, id, &own).await;
+        assert_eq!(lane_status(&h, &token(spec)).await["occupancy"], own);
+    }
+    let own = json!({"peak_input_tokens": 100});
+    assert_eq!(lane_status(&h, &token(0)).await["occupancy"], own);
+    let foreign = json!({"capability": token(0), "attempt_id": second});
+    let refused = rpc(h.lane_socket_path().unwrap(), "status", foreign).await;
+    assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS);
+
+    let parked = juuid(&json!(get_lane(&h, &first).await), "capability_id");
+    park_ok(sock, &first, 52).await;
+    assert_eq!(departing(&h, &first).await, 1);
+    assert_eq!(founder_occupancy(sock, &first).await, Value::Null);
+    let resume = json!({"attempt_id": first, "reason": "manual", "env": feeds[2].env()});
+    rpc_ok(sock, "resume", resume).await;
+    assert_eq!(departing(&h, &first).await, 1);
+    assert_eq!(founder_occupancy(sock, &first).await, Value::Null);
+    feeds[0].print(claude_call("m2", 900));
+    feeds[2].print(claude_call("m1", 30));
+    let live = json!({"peak_input_tokens": 30});
+    await_occupancy(sock, &first, &live).await;
+    assert_eq!(lane_status(&h, &token(2)).await["occupancy"], live);
+    let lifecycle = h.try_lifecycle().unwrap();
+    let ended = Uuid::parse_str(&first).unwrap();
+    let resumed = juuid(&json!(get_lane(&h, &first).await), "capability_id");
+    assert!(lifecycle.live_occupancy(ended, resumed).await.is_some());
+    assert_eq!(lifecycle.live_occupancy(ended, parked).await, None);
+
+    stop_kill(sock, &first).await;
+    assert_eq!(lifecycle.live_occupancy(ended, resumed).await, None);
+    let remaining: Vec<_> = lifecycle.live_occupancies().await.into_keys().collect();
+    assert_eq!(remaining, [second.as_str()]);
+    h.shutdown().await.unwrap();
+
+    let h = builder(tmp.path(), cfg, broker, rt.clone(), T0 + 1)
+        .start()
+        .await
+        .unwrap();
+    let reattached = tracked(&h).await;
+    assert!(reattached.contains(&second), "{reattached:?}");
+    assert_eq!(
+        founder_occupancy(h.socket_path(), &second).await,
+        Value::Null
+    );
+    assert!(lane_status(&h, &token(1)).await.get("occupancy").is_none());
+    stop_kill(h.socket_path(), &second).await;
     h.shutdown().await.unwrap();
 }
 

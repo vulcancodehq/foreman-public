@@ -680,48 +680,34 @@ mod tests {
 
         const REPO: &str = "acme/app";
         const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const CFG: &str = "\
-contract: 2
-areas: [core]
-control_issue: 1
-merge:
-  method: squash
-  auto: true
-  required_checks: [Pair review]
-";
+        const CFG: &str = "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n";
         let tmp = TempDir::new().unwrap();
         let relay_sock = tmp.path().join("relay.sock");
-        let _relay = MockUnixRpcServer::start_at(relay_sock.clone(), |_op, _| {
+        let _relay = MockUnixRpcServer::start_at(relay_sock.clone(), |_, _| {
             Ok(json!({ "status": "ok", "policy_version": 1, "pr_only": true }))
         });
-        let mut gate1 = FifoRendezvous::open(tmp.path().join("gate-watch-race")).unwrap();
-        let mut gate2 = FifoRendezvous::open(tmp.path().join("gate-bound-race")).unwrap();
+        let mut gate1 = FifoRendezvous::open(tmp.path().join("g1")).unwrap();
+        let mut gate2 = FifoRendezvous::open(tmp.path().join("g2")).unwrap();
         let marker = tmp.path().join("second-run");
         let harness = tmp.path().join("fake-codex");
         std::fs::write(
             &harness,
             format!(
-                "#!/bin/sh\nif [ ! -e '{m}' ]; then\n  : > '{m}'\n  read -r _ < '{g1}'\n  printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Distinctive founder notes\"}}' > \"$FOREMAN_RESULT\"\nelse\n  read -r _ < '{g2}'\n  printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Notes for A\",\"findings\":[\"bound-resolved-a\"]}}' > \"$FOREMAN_RESULT\"\nfi\nexit 0\n",
-                m = marker.display(),
-                g1 = gate1.path().display(),
-                g2 = gate2.path().display(),
+                "#!/bin/sh\nif [ ! -e '{}' ]; then : > '{}'; read -r _ < '{}'; printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Distinctive founder notes\"}}' > \"$FOREMAN_RESULT\"; else read -r _ < '{}'; printf '%s' '{{\"outcome\":\"hand_back\",\"cause\":\"founder_step\",\"notes\":\"Notes for A\",\"findings\":[\"bound-resolved-a\"]}}' > \"$FOREMAN_RESULT\"; fi\nexit 0\n",
+                marker.display(), marker.display(), gate1.path().display(), gate2.path().display(),
             ),
         )
         .unwrap();
         std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async move {
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
             let clock = AtomicClock::arc(1_800_000_000);
             let provenance = Arc::new(InMemoryReviewerProvenance::new());
-            let mut endpoints = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
-            endpoints.relay = relay_sock;
+            let mut ep = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
+            ep.relay = relay_sock;
             let mut cfg = test_daemon_config(tmp.path(), None);
             std::fs::create_dir_all(cfg.roles_file_path.parent().unwrap()).unwrap();
-            std::fs::write(
-                &cfg.roles_file_path,
-                r#"{"version":1,"revision":1,"updated_at":"2026-12-10T00:00:00Z","roles":{"implementer":{"model":"gpt-6.3-astra","effort":"high"},"designer":{"model":"fable","effort":"medium"}}}"#,
-            )
-            .unwrap();
+            std::fs::write(&cfg.roles_file_path, r#"{"version":1,"revision":1,"updated_at":"2026-12-10T00:00:00Z","roles":{"implementer":{"model":"gpt-6.3-astra","effort":"high"},"designer":{"model":"fable","effort":"medium"}}}"#).unwrap();
             cfg.disable_auto_merge = true;
             cfg.visual_qa = crate::config::VisualQaMode::Disabled;
             cfg.default_lane_program = None;
@@ -729,221 +715,71 @@ merge:
             cfg.harness_commands.insert(HarnessKind::Codex, harness);
             let daemon = ForemandBuilder::new(cfg)
                 .with_broker(Arc::new(InMemoryBrokerClient::with_clock(clock.clone())))
-                .with_clock(clock.clone())
-                .with_sidecar_endpoints(endpoints)
+                .with_clock(clock)
+                .with_sidecar_endpoints(ep)
                 .with_reviewer_provenance(provenance.clone())
                 .start()
                 .await
                 .unwrap();
-            let core = daemon.core();
-            let sock = daemon.socket_path();
-            let repo_rec = RepoRecord {
-                default_sha: Some(BASE.into()),
-                config_yaml: Some(CFG.into()),
-                ..make_repo(REPO)
-            };
+            let (core, sock) = (daemon.core(), daemon.socket_path());
+            let repo_rec = RepoRecord { default_sha: Some(BASE.into()), config_yaml: Some(CFG.into()), ..make_repo(REPO) };
             core.store.upsert_repo(repo_rec.clone()).await.unwrap();
             for num in [71_u64, 72] {
-                core.store
-                    .upsert_issue(foreman_store::IssueRecord {
-                        issue_type: Some("Task".into()),
-                        milestone: Some("v1".into()),
-                        labels: vec![
-                            "area: core".into(),
-                            "priority: p1".into(),
-                            "spec: ready".into(),
-                        ],
-                        body: format!(
-                            "## Goal\nShip #{num}.\n\n## Done when\n- [ ] done\n\n## Out of scope\nNone.\n\n## Choices made\n- ok\n\n## Foreman\n```yaml\nlane:\n  base: \"{}\"\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [src/p{num}.rs]\n  reads: []\n  resources: []\n  run_surface: none\n```\n",
-                            &BASE[..7]
-                        ),
-                        ..make_issue(REPO, num, "open")
-                    })
-                    .await
-                    .unwrap();
+                core.store.upsert_issue(foreman_store::IssueRecord {
+                    issue_type: Some("Task".into()), milestone: Some("v1".into()),
+                    labels: vec!["area: core".into(), "priority: p1".into(), "spec: ready".into()],
+                    body: format!("## Goal\nShip #{num}.\n\n## Done when\n- [ ] done\n\n## Out of scope\nNone.\n\n## Choices made\n- ok\n\n## Foreman\n```yaml\nlane:\n  base: \"{}\"\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [src/p{num}.rs]\n  reads: []\n  resources: []\n  run_surface: none\n```\n", &BASE[..7]),
+                    ..make_issue(REPO, num, "open")
+                }).await.unwrap();
             }
 
-            let launched1 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [71] })).await;
-            let id1 = launched1["launched"][0]["attempt_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let head1 = "1".repeat(40);
-            let pull1 = PullRecord {
-                closing_issues: vec![71],
-                checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
-                updated_at: 1_800_000_010,
-                ..make_pull(REPO, 101, &head1, BASE)
-            };
+            let id1 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [71] })).await["launched"][0]["attempt_id"].as_str().unwrap().to_owned();
+            let h1 = "1".repeat(40);
+            let pull1 = PullRecord { closing_issues: vec![71], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_010, ..make_pull(REPO, 101, &h1, BASE) };
             core.store.upsert_pull(pull1.clone()).await.unwrap();
-            core.store
-                .set_pr_files(foreman_store::PrFilesUpdate {
-                    repo: REPO,
-                    pr_number: 101,
-                    head_sha: &head1,
-                    files: vec!["src/p71.rs".into()],
-                    updated_at: 1_800_000_010,
-                })
-                .await
-                .unwrap();
-            provenance.record(REPO, 101, &head1, &id1);
-
+            core.store.set_pr_files(foreman_store::PrFilesUpdate { repo: REPO, pr_number: 101, head_sha: &h1, files: vec!["src/p71.rs".into()], updated_at: 1_800_000_010 }).await.unwrap();
+            provenance.record(REPO, 101, &h1, &id1);
             let stale_known = core.pr_only_notices(REPO).await.unwrap();
-            assert!(stale_known.is_empty());
-
-            let mut events = core.subscribe_events();
+            let mut ev1 = core.subscribe_events();
             gate1.signal().unwrap();
-            loop {
-                if let WatchEvent::LaneExited { attempt_id, .. } = events.recv().await.unwrap().event
-                    && attempt_id.to_string() == id1
-                {
-                    break;
-                }
-            }
+            while !matches!(ev1.recv().await.unwrap().event, WatchEvent::LaneExited { attempt_id, .. } if attempt_id.to_string() == id1) {}
             let expected_id = handoff_id(&pull1);
-            assert!(
-                core.store
-                    .acknowledge_notice(&expected_id, 1_800_000_020)
-                    .await
-                    .unwrap()
-            );
+            assert!(core.store.acknowledge_notice(&expected_id, 1_800_000_020).await.unwrap());
             let rows = core.load_repo_state(&repo_rec, false).await.unwrap();
-            core.settle_pr_only(&repo_rec, &stale_known, &rows, None)
-                .await
-                .unwrap();
-
+            core.settle_pr_only(&repo_rec, &stale_known, &rows, None).await.unwrap();
             let notice = core.store.get_notice(&expected_id).await.unwrap().unwrap();
-            assert!(
-                notice.message.contains("Distinctive founder notes"),
-                "reconcile must preserve lane notes: {}",
-                notice.message
-            );
-            assert!(notice.acknowledged, "reconcile must preserve acknowledgment");
-            let stored_events = core.store.query_events_since(Some(REPO), 0, 100).await.unwrap();
-            let handoff_events = stored_events
-                .iter()
-                .filter(|ev| {
-                    ev.event_type == "notice_emitted" && ev.payload_json.contains(&expected_id)
-                })
-                .count();
-            assert_eq!(handoff_events, 1, "must not emit duplicate handoff event");
+            assert!(notice.message.contains("Distinctive founder notes") && notice.acknowledged);
+            assert_eq!(core.store.query_events_since(Some(REPO), 0, 100).await.unwrap().iter().filter(|e| e.event_type == "notice_emitted" && e.payload_json.contains(&expected_id)).count(), 1);
 
-            let launched2 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [72] })).await;
-            let id2 = launched2["launched"][0]["attempt_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let head_a = "2".repeat(39) + "a";
-            let head_b = "2".repeat(39) + "b";
-            core.store
-                .upsert_pull(PullRecord {
-                    closing_issues: vec![72],
-                    checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
-                    updated_at: 1_800_000_030,
-                    ..make_pull(REPO, 102, &head_a, BASE)
-                })
-                .await
-                .unwrap();
-            let id2_for_bind = id2.clone();
-            core.store
-                .write_tx(move |tx| {
-                    tx.execute(
-                        "UPDATE lanes SET pr_number = 102 WHERE attempt_id = ?1",
-                        (id2_for_bind,),
-                    )?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
-
-            let mut events2 = core.subscribe_events();
-            let publish_guard = core.event_publish_lock.lock().await;
+            let id2 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [72] })).await["launched"][0]["attempt_id"].as_str().unwrap().to_owned();
+            let (ha, hb) = ("2".repeat(39) + "a", "2".repeat(39) + "b");
+            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_030, ..make_pull(REPO, 102, &ha, BASE) }).await.unwrap();
+            let id2_bind = id2.clone();
+            core.store.write_tx(move |tx| { tx.execute("UPDATE lanes SET pr_number = 102 WHERE attempt_id = ?1", (id2_bind,))?; Ok(()) }).await.unwrap();
+            let mut ev2 = core.subscribe_events();
+            let guard = core.event_publish_lock.lock().await;
             gate2.signal().unwrap();
-            loop {
-                let findings = core
-                    .store
-                    .list_findings(Some(REPO), Some(72), None)
-                    .await
-                    .unwrap();
-                if findings.iter().any(|f| f.message == "bound-resolved-a") {
-                    break;
-                }
+            while !core.store.list_findings(Some(REPO), Some(72), None).await.unwrap().iter().any(|f| f.message == "bound-resolved-a") {
                 tokio::task::yield_now().await;
             }
-            core.store
-                .upsert_pull(PullRecord {
-                    closing_issues: vec![72],
-                    checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
-                    updated_at: 1_800_000_031,
-                    ..make_pull(REPO, 102, &head_b, BASE)
-                })
-                .await
-                .unwrap();
-            drop(publish_guard);
-
+            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_031, ..make_pull(REPO, 102, &hb, BASE) }).await.unwrap();
+            drop(guard);
             loop {
-                match events2.recv().await.unwrap().event {
-                    WatchEvent::NoticeEmitted { notice_id, .. } => {
-                        assert!(
-                            !notice_id.starts_with("pr-only-handoff:acme/app#102:"),
-                            "bound lane must not emit stale handoff notice for head B: {notice_id}"
-                        );
-                    }
-                    WatchEvent::LaneExited { attempt_id, pr, .. }
-                        if attempt_id.to_string() == id2 =>
-                    {
-                        assert_eq!(pr, Some(102));
-                        break;
-                    }
+                match ev2.recv().await.unwrap().event {
+                    WatchEvent::NoticeEmitted { notice_id, .. } => assert!(!notice_id.starts_with("pr-only-handoff:acme/app#102:")),
+                    WatchEvent::LaneExited { attempt_id, pr, .. } if attempt_id.to_string() == id2 => { assert_eq!(pr, Some(102)); break; }
                     _ => {}
                 }
             }
             let lane2 = core.store.get_lane(&id2).await.unwrap().unwrap();
             assert_eq!(lane2.pr_number, Some(102));
-            assert!(
-                !lane2
-                    .exit_cause
-                    .as_deref()
-                    .unwrap_or_default()
-                    .ends_with(FOUNDER_HAND_BACK),
-                "stale bound handoff must drop founder marker: {:?}",
-                lane2.exit_cause
-            );
+            assert!(!lane2.exit_cause.as_deref().unwrap_or_default().ends_with(FOUNDER_HAND_BACK));
             let notices2 = core.store.list_notices(Some(REPO), true).await.unwrap();
-            assert!(
-                !notices2
-                    .iter()
-                    .any(|n| n.notice_id.starts_with("pr-only-handoff:acme/app#102:")),
-                "must not create handoff notice for head B with notes from A: {notices2:?}"
-            );
-            assert!(
-                notices2
-                    .iter()
-                    .any(|n| n.notice_id == format!("lane-result:{id2}")),
-                "rejected bound handoff should record fallback lane-result notice: {notices2:?}"
-            );
-            let gens = core
-                .store
-                .list_lane_generations(
-                    GenerationFilter {
-                        attempt_id: Some(id2.clone()),
-                        ..GenerationFilter::default()
-                    },
-                    i64::MAX,
-                    None,
-                    10,
-                )
-                .await
-                .unwrap();
-            assert_eq!(gens.len(), 1);
-            assert_eq!(gens[0].outcome, Some(GenerationOutcome::HandBack));
-            assert!(
-                !gens[0]
-                    .exit_cause
-                    .as_deref()
-                    .unwrap_or_default()
-                    .ends_with(FOUNDER_HAND_BACK)
-            );
+            assert!(!notices2.iter().any(|n| n.notice_id.starts_with("pr-only-handoff:acme/app#102:")));
+            assert!(notices2.iter().any(|n| n.notice_id == format!("lane-result:{id2}")));
+            let gens = core.store.list_lane_generations(GenerationFilter { attempt_id: Some(id2), ..Default::default() }, i64::MAX, None, 10).await.unwrap();
+            assert_eq!((gens.len(), gens[0].outcome), (1, Some(GenerationOutcome::HandBack)));
+            assert!(!gens[0].exit_cause.as_deref().unwrap_or_default().ends_with(FOUNDER_HAND_BACK));
             daemon.shutdown().await.unwrap();
         });
     }

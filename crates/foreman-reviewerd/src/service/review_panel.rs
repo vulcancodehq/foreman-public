@@ -20,7 +20,7 @@ use super::review_track::{PreparedReview, ReviewMaterials, ReviewRun, ReviewTrac
 use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
 use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
-use crate::decision::{DiffGrowth, after_review};
+use crate::decision::{DiffGrowth, LoopStopCause, after_review};
 use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
 use crate::prompt::{ReviewTask, build_verification_prompt};
 use crate::rpc::{
@@ -244,19 +244,23 @@ impl ReviewRun<'_> {
     }
 
     fn record_oscillation(&self, payload: &JobPayload) {
-        let decision = payload.decision.as_ref();
-        let Some(warning) = decision.and_then(|d| d.oscillation_warning.as_ref()) else {
+        let Some(decision) = payload.decision.as_ref() else {
             return;
         };
+        let Some(warning) = decision.oscillation_warning.as_ref() else {
+            return;
+        };
+        let hand_back_triggered = decision.stop_cause == Some(LoopStopCause::Oscillation);
         let (round, consecutive_heads) = (self.job.round, warning.consecutive_heads);
         let findings_count = warning.finding_ids.len();
-        tracing::info!(job_id = %self.job.job_id, round, consecutive_heads, findings_count, "oscillation_warning_shadow");
+        tracing::info!(job_id = %self.job.job_id, round, consecutive_heads, findings_count, hand_back_triggered, "oscillation_warning_shadow");
         self.telemetry.job_scope().event(
             "oscillation_warning_shadow",
             json!({
                 "round": round,
                 "consecutive_heads": consecutive_heads,
                 "findings_count": findings_count,
+                "hand_back_triggered": hand_back_triggered,
             }),
         );
     }
@@ -344,7 +348,10 @@ impl ReviewRun<'_> {
                 ),
                 job.round,
                 &settled,
-                svc.config.max_rounds,
+                (
+                    svc.config.max_rounds,
+                    svc.config.oscillation_hand_back_heads,
+                ),
             )),
             pending_replies: settled
                 .resolutions

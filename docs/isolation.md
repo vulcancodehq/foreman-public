@@ -258,6 +258,8 @@ If the last update did not reach GitHub, the job keeps its outcome and `pair mer
 
 Secondary tracks publish review comments. A discussion that settles a reviewer's last open finding approves the head for that reviewer. A mismatch between the backend-reported models and the configured model fails the review before publication. [Reviewer identity and model checks](../packages/pair/README.md#reviewer-identity-and-model-checks)
 
+When blocking findings recur on consecutive heads, the decision of a review carries `loop.oscillation_warning`, which is only advice by default. To make it stop the lane, set `oscillation_hand_back_heads` to an integer of at least 2 in the root-owned `/etc/pair/reviewerd.json`; the reviewer account's config refuses the key. Once findings recur on that many heads, a review that would answer `loop.next: "re_review"` answers `"hand_back"` with `loop.stop_cause: "oscillation"`, and the implementer stops so that the shared boundary can be simplified first. Approvals, divergences, repeated disputes and spent rounds keep their own decision without a `stop_cause`. The setting changes no admission allowance and does not govern independent `hc` reviews.
+
 QA repairs use the same bounded code-review loop: only `changes_requested` from `status-qa` enters repair, and a push requires a continued full review and fresh independent QA evidence for its head. Findings, acceptance references and earlier rounds stay with the QA App's GitHub records. Code discussions and cancellation leave QA outcomes intact; resumed merge planning and landing recompute both roles. Missing evidence and QA disagreements hand back; QA failures never enter CI reruns or scoped CI-fix reviews.
 
 ## Merge gate

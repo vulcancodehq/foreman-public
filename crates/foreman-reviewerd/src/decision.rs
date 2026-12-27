@@ -28,10 +28,21 @@ pub enum NextStep {
     Respond,
 }
 
+/// Why the daemon ended a loop that still had rounds left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStopCause {
+    Oscillation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopDecision {
     pub next: NextStep,
     pub reason: String,
+    /// Set only when it replaced `ReReview` with `HandBack`. It stays when the size limit drops
+    /// `oscillation_warning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<LoopStopCause>,
     pub round: u32,
     pub max_rounds: u32,
     /// Round numbers also count failed jobs and approving reviews after an approval, so this does not
@@ -53,7 +64,7 @@ pub struct LoopDecision {
     pub maintained: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeated_disputes: Vec<RepeatedDispute>,
-    /// Advice only: it never changes `next` or the verdict.
+    /// Advice only, unless `stop_cause` is `Oscillation`. It never changes the verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oscillation_warning: Option<OscillationWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +134,7 @@ impl LoopDecision {
         Self {
             next: NextStep::Stop,
             reason: String::new(),
+            stop_cause: None,
             round,
             max_rounds,
             rounds_left: max_rounds.saturating_sub(spent.rounds),
@@ -179,6 +191,24 @@ impl LoopDecision {
             self.then(NextStep::ReReview, "findings remain")
         }
     }
+
+    fn stops_oscillating(self, hand_back_heads: Option<u32>) -> Self {
+        let Some(warning) = self.oscillation_warning.as_ref().filter(|warning| {
+            self.next == NextStep::ReReview
+                && hand_back_heads.is_some_and(|limit| warning.consecutive_heads >= limit)
+        }) else {
+            return self;
+        };
+        let reason = format!(
+            "{}; simplify the shared boundary before another fix",
+            warning.reason
+        );
+        Self {
+            stop_cause: Some(LoopStopCause::Oscillation),
+            ..self
+        }
+        .then(NextStep::HandBack, reason)
+    }
 }
 
 fn oscillation(
@@ -212,7 +242,7 @@ pub fn after_review(
     (scope, current_head_sha, changed_lines): (ReviewScope, &str, Option<u64>),
     round: u32,
     settled: &SettledReview,
-    max_rounds: u32,
+    (max_rounds, oscillation_hand_back_heads): (u32, Option<u32>),
 ) -> LoopDecision {
     LoopDecision {
         oscillation_warning: oscillation(history, scope, current_head_sha, settled),
@@ -221,6 +251,7 @@ pub fn after_review(
             .and_then(|lines| DiffGrowth::between(initial_lines(&history.rounds)?, lines)),
         ..review_decision(history, scope, round, settled, max_rounds)
     }
+    .stops_oscillating(oscillation_hand_back_heads)
 }
 
 fn review_decision(
@@ -542,7 +573,7 @@ mod tests {
             };
             let open = open_findings(&history.rounds);
             let settled = settle_review(9, findings, vec![], &open);
-            let got = after_review(&history, (scope, "head9", None), 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9", None), 9, &settled, (3, None));
             assert_eq!((got.next, named(&got)), (next, ids), "{name}");
             let free = scope == CiFix && settled.verdict == ReviewVerdict::Approve;
             assert_eq!(got.rounds_left, 3 - spent - u32::from(!free), "{name}");
@@ -955,7 +986,7 @@ mod tests {
             };
             let open = open_findings(&history.rounds);
             let settled = settle_review(9, findings, vec![], &open);
-            let got = after_review(&history, (scope, "head9", None), 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9", None), 9, &settled, (3, None));
             assert_eq!(got.next, next, "{name}");
             let warning = got.oscillation_warning.map(|warning| {
                 assert!(!warning.reason.is_empty(), "{name}");
@@ -968,7 +999,7 @@ mod tests {
             assert_eq!(warning, expected, "{name}");
 
             history.spent.rounds = 2;
-            let spent = after_review(&history, (scope, "head9", None), 9, &settled, 3);
+            let spent = after_review(&history, (scope, "head9", None), 9, &settled, (3, None));
             let at_cap = if next == ReReview { HandBack } else { next };
             assert_eq!(spent.next, at_cap, "{name} at the cap");
             assert_eq!(
@@ -976,6 +1007,114 @@ mod tests {
                 expected.is_some(),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_configured_recurrence_limit_replaces_only_another_review() {
+        let streak = |heads: u32| -> Vec<_> {
+            (1..heads)
+                .map(|n| refused(n, vec![finding(&format!("{n}.1"), High, None)], vec![]))
+                .collect()
+        };
+        let disputed = || {
+            let turns = vec![turn("1.1", Implementer, Discuss, "by design")];
+            vec![refused(1, vec![finding("1.1", High, None)], turns)]
+        };
+        let again = || vec![finding("", High, None)];
+        let oscillation = Some(LoopStopCause::Oscillation);
+        for (name, rounds, spent, findings, limit, heads, next, cause) in [
+            ("off", streak(3), 0, again(), None, Some(3), ReReview, None),
+            (
+                "off, last round",
+                streak(3),
+                2,
+                again(),
+                None,
+                Some(3),
+                HandBack,
+                None,
+            ),
+            (
+                "below the limit",
+                streak(2),
+                0,
+                again(),
+                Some(3),
+                Some(2),
+                ReReview,
+                None,
+            ),
+            (
+                "at the limit",
+                streak(3),
+                0,
+                again(),
+                Some(3),
+                Some(3),
+                HandBack,
+                oscillation,
+            ),
+            (
+                "above the limit",
+                streak(3),
+                0,
+                again(),
+                Some(2),
+                Some(3),
+                HandBack,
+                oscillation,
+            ),
+            (
+                "last round",
+                streak(3),
+                2,
+                again(),
+                Some(2),
+                Some(3),
+                HandBack,
+                None,
+            ),
+            ("approval", streak(3), 0, vec![], Some(2), None, Stop, None),
+            (
+                "divergence",
+                streak(3),
+                0,
+                vec![finding("", High, None), divergence("")],
+                Some(2),
+                Some(3),
+                HandBack,
+                None,
+            ),
+            (
+                "repeated dispute",
+                disputed(),
+                0,
+                vec![finding("", High, Some("1.1"))],
+                Some(2),
+                Some(2),
+                AskUser,
+                None,
+            ),
+        ] {
+            let history = LoopHistory {
+                spent: SpentReviews {
+                    rounds: spent,
+                    ..SpentReviews::default()
+                },
+                rounds,
+                ..LoopHistory::default()
+            };
+            let open = if findings.is_empty() {
+                vec![]
+            } else {
+                open_findings(&history.rounds)
+            };
+            let settled = settle_review(9, findings, vec![], &open);
+            let got = after_review(&history, (Full, "head9", None), 9, &settled, (3, limit));
+            assert_eq!((got.next, got.stop_cause), (next, cause), "{name}");
+            let warned = got.oscillation_warning.map(|w| w.consecutive_heads);
+            assert_eq!(warned, heads, "{name}");
         }
     }
 
@@ -992,7 +1131,7 @@ mod tests {
                 ..LoopHistory::default()
             };
             let settled = settle_review(2, vec![at("", new, line)], vec![], &[]);
-            let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
+            let got = after_review(&history, (Full, "head2", None), 2, &settled, (3, None));
             got.oscillation_warning.map(|warning| warning.paths)
         };
         let lib = "src/lib.rs";
@@ -1037,7 +1176,7 @@ mod tests {
         };
         let open = open_findings(&history.rounds);
         let settled = settle_review(2, vec![blank("", "./", Some("1.1"))], vec![], &open);
-        let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
+        let got = after_review(&history, (Full, "head2", None), 2, &settled, (3, None));
         let warning = got.oscillation_warning.unwrap();
         assert_eq!(warning.finding_ids, ["2.1"]);
         assert!(warning.paths.is_empty(), "{:?}", warning.paths);
@@ -1066,7 +1205,7 @@ mod tests {
         };
         let open = open_findings(&history.rounds);
         let settled = settle_review(2, findings(2), vec![], &open);
-        let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
+        let got = after_review(&history, (Full, "head2", None), 2, &settled, (3, None));
         let expected: Vec<_> = (2..=COUNT).step_by(2).map(|n| format!("2.{n}")).collect();
         assert_eq!(got.oscillation_warning.unwrap().finding_ids, expected);
     }
@@ -1086,7 +1225,7 @@ mod tests {
             };
             let raised = vec![finding("", High, None)];
             let settled = settle_review(2, raised, vec![resolution], &open_findings(&rounds));
-            let got = after_review(&history, (Full, "head2", None), 2, &settled, 3);
+            let got = after_review(&history, (Full, "head2", None), 2, &settled, (3, None));
             assert_eq!(got.oscillation_warning.is_some(), warns, "{disposition:?}");
         }
     }
@@ -1097,6 +1236,7 @@ mod tests {
         let decision: LoopDecision = serde_json::from_str(stored).unwrap();
         assert_eq!(decision.oscillation_warning, None);
         assert_eq!(decision.diff_growth, None);
+        assert_eq!(decision.stop_cause, None);
         assert_eq!(serde_json::to_string(&decision).unwrap(), stored);
     }
 
@@ -1224,7 +1364,7 @@ mod tests {
                 ..LoopHistory::default()
             };
             let settled = settle_review(9, vec![finding("", High, None)], vec![], &[]);
-            let got = after_review(&history, (scope, "head9", lines), 9, &settled, 3);
+            let got = after_review(&history, (scope, "head9", lines), 9, &settled, (3, None));
             assert_eq!(got.next, ReReview, "{name}");
             let growth = got.diff_growth.map(|growth| {
                 assert_eq!(Some(growth.current_lines), lines, "{name}");

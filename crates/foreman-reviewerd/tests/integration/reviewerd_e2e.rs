@@ -283,6 +283,7 @@ pub(super) fn test_config(
         max_exchanges: 3,
         pr_job_allowance: None,
         pr_track_job_allowance: None,
+        oscillation_hand_back_heads: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -1595,6 +1596,7 @@ fi
         max_exchanges: 3,
         pr_job_allowance: None,
         pr_track_job_allowance: None,
+        oscillation_hand_back_heads: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -2410,6 +2412,135 @@ async fn an_oscillation_warning_follows_a_finding_through_a_review_that_failed_a
     assert_eq!(warning["finding_ids"], json!(["4.1"]));
     assert_eq!(warning["paths"], json!(["d.txt"]));
     h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_configured_oscillation_stop_hands_back_and_survives_the_result_size_limit() {
+    let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
+        cfg.oscillation_hand_back_heads = Some(3);
+    })
+    .await;
+    let push = |content: &[u8]| {
+        let head = h
+            .repo
+            .commit_on_branch("feat/review", "fix.txt", content, "fix");
+        h.pull.lock().unwrap().0 = head;
+    };
+    let answer = |finding| Some(reviewed(ReviewVerdict::RequestChanges, "s", vec![finding]));
+    h.review("full", answer(blocking("Again"))).await;
+    push(b"two\n");
+    let second = h.review("follow_up", answer(blocking("Again"))).await;
+    push(b"three\n");
+    let third = h.review("follow_up", answer(blocking("Again"))).await;
+    push(b"four\n");
+    let oversized = ReviewFinding {
+        path: Some("p".repeat(100_000)),
+        body: "b".repeat(850_000),
+        previous: Some("3.1".to_owned()),
+        ..blocking("Again")
+    };
+    let clipped = h.review("follow_up", answer(oversized)).await;
+
+    let stop = json!("oscillation");
+    for (job, next, cause, heads) in [
+        (&second, "re_review", &Value::Null, json!(2)),
+        (&third, "hand_back", &stop, json!(3)),
+        (&clipped, "hand_back", &stop, Value::Null),
+    ] {
+        let decision = &job["loop"];
+        assert_eq!(job["state"], "completed");
+        assert_eq!(decision["next"], next);
+        assert_eq!(&decision["stop_cause"], cause);
+        assert_eq!(decision["oscillation_warning"]["consecutive_heads"], heads);
+        assert_eq!(decision["diff_growth"].is_null(), heads.is_null());
+        assert_ne!(decision["rounds_left"], 0);
+    }
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_oscillation_stop_never_replaces_another_decision() {
+    let raise = |findings| reviewed(ReviewVerdict::RequestChanges, "s", findings);
+    let again = || raise(vec![blocking("Again")]);
+    let diverging = ReviewFinding {
+        category: FindingCategory::Divergence,
+        ..blocking("Other intent")
+    };
+    let disputed = ReviewFinding {
+        previous: Some("1.1".to_owned()),
+        ..blocking("Again")
+    };
+    for (name, limit, max_rounds, disposition, answer, next, heads) in [
+        (
+            "off, last round",
+            None,
+            2,
+            "resolved",
+            again(),
+            "hand_back",
+            json!(2),
+        ),
+        (
+            "last round",
+            Some(2),
+            2,
+            "resolved",
+            again(),
+            "hand_back",
+            json!(2),
+        ),
+        (
+            "divergence",
+            Some(2),
+            5,
+            "resolved",
+            raise(vec![blocking("Again"), diverging]),
+            "hand_back",
+            json!(2),
+        ),
+        (
+            "repeated dispute",
+            Some(2),
+            5,
+            "discuss",
+            raise(vec![disputed]),
+            "ask_user",
+            json!(2),
+        ),
+        (
+            "approval",
+            Some(2),
+            5,
+            "resolved",
+            closing(ReviewVerdict::Approve, &["1.1"]),
+            "stop",
+            Value::Null,
+        ),
+    ] {
+        let h = LoopHarness::configured(create_pr_repo("acme", "loop"), |cfg| {
+            cfg.oscillation_hand_back_heads = limit;
+            cfg.max_rounds = max_rounds;
+        })
+        .await;
+        let first = h.review("full", Some(again())).await;
+        assert_eq!(first["loop"]["next"], "re_review", "{name}");
+        h.respond(&first, "1.1", disposition).await;
+        h.pull.lock().unwrap().0 =
+            h.repo
+                .commit_on_branch("feat/review", "fix.txt", b"two\n", "fix");
+        let second = h.review("follow_up", Some(answer)).await;
+
+        let decision = &second["loop"];
+        assert_eq!(second["state"], "completed", "{name}");
+        assert_eq!(decision["next"], next, "{name}");
+        assert_eq!(decision.get("stop_cause"), None, "{name}");
+        assert_eq!(decision["rounds_left"], max_rounds - 2, "{name}");
+        assert_eq!(
+            decision["oscillation_warning"]["consecutive_heads"], heads,
+            "{name}"
+        );
+        h.svc.store().shutdown().await.unwrap();
+    }
 }
 
 fn decided(id: &str, decision: CandidateDecision, merged_into: Option<u32>) -> VerifiedCandidate {

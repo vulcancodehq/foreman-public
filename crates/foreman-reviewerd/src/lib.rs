@@ -41,7 +41,7 @@ pub use config::{
     PairConfigLayer, ReviewMode, ReviewerConfig, ReviewerConfigError, ReviewerEffort,
     ReviewerProfile, UserPairConfigLayer,
 };
-pub use decision::{LoopDecision, NextStep, RepeatedDispute};
+pub use decision::{LoopDecision, LoopStopCause, NextStep, RepeatedDispute};
 pub use panel_authority::{
     AggregateDecision, AggregatePanelState, PanelHeadAnchor, PanelModePolicy, PanelPolicySnapshot,
     RequiredTrackSpec, TrackHeadStatus, evaluate_panel,

@@ -78,6 +78,10 @@ pub struct PairConfigLayer {
     /// Caps the reviews and discussions of each reviewer on one pull request, over every loop.
     #[serde(default)]
     pub pr_track_job_allowance: Option<u32>,
+    /// Hands a loop back once blocking findings recur on this many consecutive heads. At least 2;
+    /// unset, recurrence only warns.
+    #[serde(default)]
+    pub oscillation_hand_back_heads: Option<u32>,
     #[serde(default)]
     pub max_concurrent_per_repo: Option<usize>,
     #[serde(default)]
@@ -182,6 +186,7 @@ pub struct ReviewerConfig {
     pub max_exchanges: u32,
     pub pr_job_allowance: Option<u32>,
     pub pr_track_job_allowance: Option<u32>,
+    pub oscillation_hand_back_heads: Option<u32>,
     pub max_concurrent_per_repo: usize,
     pub max_concurrent_total: usize,
     pub max_concurrent_sessions: usize,
@@ -316,6 +321,7 @@ impl ReviewerConfig {
             max_exchanges: usr.max_exchanges.or(sys.max_exchanges).unwrap_or(3),
             pr_job_allowance: sys.pr_job_allowance,
             pr_track_job_allowance: sys.pr_track_job_allowance,
+            oscillation_hand_back_heads: sys.oscillation_hand_back_heads,
             max_concurrent_per_repo: usr
                 .max_concurrent_per_repo
                 .or(sys.max_concurrent_per_repo)
@@ -406,6 +412,14 @@ impl ReviewerConfig {
         {
             return Err(ReviewerConfigError::Invalid(
                 "limits and timeouts must be >= 1".to_owned(),
+            ));
+        }
+        if self
+            .oscillation_hand_back_heads
+            .is_some_and(|heads| heads < 2)
+        {
+            return Err(ReviewerConfigError::Invalid(
+                "oscillation_hand_back_heads must be >= 2".to_owned(),
             ));
         }
         if self.max_concurrent_sessions > tokio::sync::Semaphore::MAX_PERMITS {
@@ -638,6 +652,52 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn oscillation_hand_back_is_a_system_only_limit_of_at_least_two_heads() {
+        let home = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let uid = current_euid();
+        let load = |system: &str, user: &str| {
+            let [sys, usr] = [("sys.json", system, 0o644), ("usr.json", user, 0o600)].map(
+                |(name, content, mode)| {
+                    let path = home.path().join(name);
+                    fs::write(&path, content).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                    path
+                },
+            );
+            let roles = home.path().join("roles.json");
+            ReviewerConfig::load_from_paths(
+                (&sys, uid),
+                Some((&usr, uid)),
+                home.path(),
+                (&roles, uid),
+            )
+        };
+        let limit = |heads: u32| format!(r#"{{"oscillation_hand_back_heads":{heads}}}"#);
+
+        let unset = load("{}", "{}").unwrap();
+        assert_eq!(unset.oscillation_hand_back_heads, None);
+        for heads in [2, 3] {
+            let config = load(&limit(heads), "{}").unwrap();
+            assert_eq!(config.oscillation_hand_back_heads, Some(heads));
+        }
+        for heads in [0, 1] {
+            let refused = load(&limit(heads), "{}");
+            assert!(
+                matches!(refused, Err(ReviewerConfigError::Invalid(_))),
+                "{heads}"
+            );
+        }
+        let in_user_config = load("{}", &limit(3));
+        assert!(matches!(
+            in_user_config,
+            Err(ReviewerConfigError::Json { .. })
+        ));
     }
 
     #[test]

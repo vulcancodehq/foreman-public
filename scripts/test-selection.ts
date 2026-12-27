@@ -13,6 +13,11 @@ const noticesTests = [
   "test/notices-inventory.test.ts",
 ];
 
+const loopbackTests = [
+  "test/macos-e2e-loopback.test.ts",
+  "test/macos-e2e-loopback-steps.test.ts",
+];
+
 const macosE2eTests = [
   "test/macos-e2e.test.ts",
   "test/macos-e2e-fake-github.test.ts",
@@ -21,8 +26,7 @@ const macosE2eTests = [
   "test/macos-e2e-fence.test.ts",
   "test/macos-e2e-fence-release.test.ts",
   "test/macos-e2e-lanes.test.ts",
-  "test/macos-e2e-loopback.test.ts",
-  "test/macos-e2e-loopback-steps.test.ts",
+  ...loopbackTests,
   "test/macos-e2e-relay-gh.test.ts",
   "test/macos-e2e-upgrade.test.ts",
   "test/macos-e2e-verify-summary.test.ts",
@@ -158,6 +162,14 @@ const inventoryTests = [
       "test/entry-skill.test.ts",
       "test/prose-consistency.test.ts",
     ],
+  },
+  {
+    prefix: "crates/foremand/src/tracker_ops/rearm_disarm/",
+    tests: loopbackTests,
+  },
+  {
+    exact: "crates/foremand/src/lifecycle/supervisor.rs",
+    tests: loopbackTests,
   },
   {
     prefix: "crates/",

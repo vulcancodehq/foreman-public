@@ -1,5 +1,7 @@
 [
   "test/hermetic.test.ts",
+  "test/macos-e2e-loopback-steps.test.ts",
+  "test/macos-e2e-loopback.test.ts",
   "test/mirror-ci.test.ts",
   "test/native-packaging.test.ts"
 ]

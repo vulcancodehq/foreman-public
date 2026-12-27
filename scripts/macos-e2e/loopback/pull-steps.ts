@@ -127,6 +127,19 @@ export async function reviewPull(
   return text(review, "verdict");
 }
 
+/** Rearms a pull request that the founder reviewed, which no lane attempt is linked to. */
+export const rearmReviewed = (
+  stage: Pick<Stage, "foreman">,
+  { number }: Pick<Pull, "number">,
+) =>
+  stage.foreman([
+    "rearm",
+    FIXTURE_REPO,
+    "--pr",
+    String(number),
+    "--confirm-unlinked",
+  ]);
+
 export const mergePlan = (
   stage: Stage,
   pull: Pull,

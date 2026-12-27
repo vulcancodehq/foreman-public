@@ -35,6 +35,7 @@ import {
   armed,
   finishCi,
   merged,
+  rearmReviewed,
   reviewPull,
   checkDelivered,
   reviewedWebhooks,
@@ -290,13 +291,7 @@ async function mergeAlreadyClean(stage: Stage, check: Check): Promise<void> {
     await checkOwnership(stage, check, { lane, pull });
     await setHold(stage, issue, false);
     const reviewed = pull.headSha;
-    const report = await stage.foreman([
-      "rearm",
-      FIXTURE_REPO,
-      "--pr",
-      String(pull.number),
-      "--confirm-unlinked",
-    ]);
+    const report = await rearmReviewed(stage, pull);
     await merged(pull);
     check(
       "clean: rearm merged the reviewed head without arming auto-merge",

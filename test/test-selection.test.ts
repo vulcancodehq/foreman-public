@@ -5,6 +5,11 @@ import { inventoryTestsForPaths } from "../scripts/test-selection.ts";
 const formalVerificationTest = "test/formal-verification.test.ts";
 const impactMapTest = "test/impact-map.test.ts";
 const rustInventory = [formalVerificationTest, impactMapTest];
+const crateTests = ["test/coordinator-enforcers.test.ts", ...rustInventory];
+const loopbackTests = [
+  "test/macos-e2e-loopback.test.ts",
+  "test/macos-e2e-loopback-steps.test.ts",
+];
 
 const skillTests = [
   "test/coordinator-enforcers.test.ts",
@@ -129,11 +134,6 @@ const cases: {
     ],
   },
   {
-    name: "Rust lint rule table edit",
-    paths: ["crates/foreman-contract/src/lint/mod.rs"],
-    expected: ["test/coordinator-enforcers.test.ts", ...rustInventory],
-  },
-  {
     name: "Rust refine parser edit",
     paths: ["crates/foremand/src/refine/draft.rs"],
     expected: [
@@ -153,16 +153,24 @@ const cases: {
       ...rustInventory,
     ],
   },
-  {
-    name: "general Rust crate edit",
-    paths: ["crates/foremand/Cargo.toml"],
-    expected: ["test/coordinator-enforcers.test.ts", ...rustInventory],
-  },
-  {
-    name: "test file edit",
-    paths: ["test/docs.test.ts"],
-    expected: ["test/coordinator-enforcers.test.ts"],
-  },
+  ...[
+    "tracker_ops/rearm_disarm/nested/confirm.rs",
+    "lifecycle/supervisor.rs",
+  ].map((path) =>
+    edited(`crates/foremand/src/${path}`, [...loopbackTests, ...crateTests]),
+  ),
+  ...[
+    "foreman-contract/src/lint/mod.rs",
+    "foremand/Cargo.toml",
+    "foremand/src/lifecycle/other.rs",
+    "foremand/src/tracker_ops/rearm_disarm.rs",
+  ].map((path) => edited(`crates/${path}`, crateTests)),
+  ...["SKILL.md", "removed.md"].map((name) =>
+    edited(`packages/workflow/skills/example/${name}`, [
+      "test/workspace.test.ts",
+    ]),
+  ),
+  edited("test/docs.test.ts", ["test/coordinator-enforcers.test.ts"]),
   {
     name: "pair asset change",
     paths: ["packages/pair/skills/implement/SKILL.md"],
@@ -272,16 +280,6 @@ const example = 'import "./support/skill-text.ts";';`,
       },
     ],
     expected: ["test/coordinator-enforcers.test.ts"],
-  },
-  {
-    name: "workflow asset addition",
-    paths: ["packages/workflow/skills/example/SKILL.md"],
-    expected: ["test/workspace.test.ts"],
-  },
-  {
-    name: "deleted workflow asset",
-    paths: ["packages/workflow/skills/example/removed.md"],
-    expected: ["test/workspace.test.ts"],
   },
   {
     name: "multiple changes in one tree",

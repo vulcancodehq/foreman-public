@@ -46,7 +46,10 @@ Start with the task's issue, the relevant code, and the adjacent tests. Issues t
 - **SQLite.** Migrations in `crates/foreman-store/migrations/` are append-only.
   Before adding a migration or a parallel boolean or sub-state column for
   an edge case, exhaust ways to simplify the state machine or transaction.
-  Persist each multi-step transition in one atomic `write_tx`.
+  Gather async I/O inputs first, then derive state with pure code and persist
+  each multi-step transition once, inside one atomic `write_tx`. Never derive
+  events, notices or telemetry from a snapshot read before the transaction and
+  reconcile them afterwards.
   `Store::shutdown()` must never wait on unpolled futures. Never reserve
   the entire queue with `reserve_many(max_capacity())` during shutdown.
 
@@ -66,7 +69,7 @@ Start with the task's issue, the relevant code, and the adjacent tests. Issues t
 - **Node tooling (`scripts/`, `test/`, `packages/workflow/`).** Node 26, pnpm, TypeScript run directly: erasable syntax only, `.ts` import specifiers, no build step. Use Node's built-ins before adding a dependency; `package.json` lists what is installed.
 - `pnpm lint:code` fails when a file gains an Oxlint warning: fix new warnings instead of raising `scripts/lint-budget.json`, and run `pnpm lint:budget` when a change removes warnings. Prefer discriminated unions over optional fields, boolean flags and status strings.
 - `pnpm check:rust-invariants` (`scripts/check-rust-invariants.ts` and `scripts/rust-source-ratchets.ts`) enforces zero-Tokio normal dependency trees, banned TLS/crypto crates across targets, feature gates and the `--force-warn` Clippy, suppression-attribute and fossil-comment ratchets in `scripts/rust-lint-budget.json`. Fix new findings in source, never raise the budget, and run `pnpm lint:rust-budget` to record lower counts.
-- **Refactor PR discipline.** Sequence shared abstractions before consumers, keep refactor PRs within `≤ 600–800` `+insertions`, and keep every crate's `Cargo.toml` dependencies and `tokio` features minimal to what it uses.
+- **PR discipline.** Keep every PR (`feat`, `fix` or `refactor`) within `≤ 600–800` `+insertions` unless an explicit split is impossible. Land a multi-proposal specification as stacked or dependent PRs, one proposal each. Sequence shared abstractions before consumers, and keep every crate's `Cargo.toml` dependencies and `tokio` features minimal to what it uses.
 - **Code comments.** Default to zero comments; express intent through types, naming, assertions and tests. Only five categories are allowed in executable source and test code:
   1. **Legal/license and immutable migration headers** (SPDX/copyright headers and append-only `crates/foreman-store/migrations/*.sql` comments — never edit existing migration SQL).
   2. **Verified external constraints** forced by an OS/kernel, filesystem, dependency, vendor or protocol that code cannot reshape (e.g., macOS APFS `clonefile`, `LOCAL_PEERCRED`, BSD `chmod --`, `P_SUGID`/`EVFILT_PROC`, GitHub API quirks, or sound `// SAFETY:` proofs on unavoidable `unsafe` FFI).
@@ -128,6 +131,13 @@ Tests stop a later change from breaking a critical path. A test that restates th
   explicit founder approval.
 - **Review.** Freeze scope once reviewers approve. Every subsequent commit
   resets approval. Merge only the exact head commit reviewers approved.
+- **Review fixes.** Reshape the existing boundary or parameterize existing
+  functions; never clone twin APIs (`*_checked`, `*_if`, `*_with_derived_*`).
+  At Round 2, Stop-and-Simplify when the same subsystem or file attracts
+  consecutive blocking findings or a fix regresses a sibling invariant: stop
+  patching and simplify the shared boundary first. From Round 3, never run a
+  targeted-only `hc` re-review without auditing cumulative diff growth and
+  duplication.
 - **CI flakes.** If a failure passes on rerun and cannot be reproduced
   locally, get founder sign-off before fixing it forward.
 - **Rust builds.** Before reporting success, verify that `cargo` from the

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { jsonRecord } from "../scripts/distribution/json.ts";
+import { planEnvironment } from "../scripts/macos-e2e/drivers/implement-lane.ts";
 import { scriptedReview } from "../scripts/macos-e2e/drivers/scripted-reviewer.ts";
 import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
 import { planScenarios, suiteOf } from "../scripts/macos-e2e/lib/plan.ts";
@@ -23,7 +25,10 @@ import {
   playwrightPaths,
 } from "../scripts/macos-e2e/loopback/playwright.ts";
 import { startFixtureGithub } from "../scripts/macos-e2e/loopback/fixture-github.ts";
-import { reviewedWebhooks } from "../scripts/macos-e2e/loopback/pull-steps.ts";
+import {
+  rearmReviewed,
+  reviewedWebhooks,
+} from "../scripts/macos-e2e/loopback/pull-steps.ts";
 import {
   WebhookSender,
   areDelivered,
@@ -322,4 +327,93 @@ test("the founder's launchd job gains HOME and keeps everything else", () => {
       /no single environment/,
       environment,
     );
+});
+
+test("the founder confirms the rearm of a pull request that no lane is linked to", async () => {
+  const commands: (readonly string[])[] = [];
+
+  const foreman = (args: readonly string[]) => {
+    commands.push(args);
+
+    return Promise.resolve({});
+  };
+
+  await rearmReviewed({ foreman }, { number: 7 });
+  assert.deepEqual(commands, [
+    ["rearm", FIXTURE_REPO, "--pr", "7", "--confirm-unlinked"],
+  ]);
+});
+
+const FAKE_SERVICES = String.raw`#!/bin/sh
+state=open
+[ ! -e "$FOREMAN_RESULT" ] || state=handed-back
+printf '%s\0' "$state" "$(basename "$0")" "$@" >> "$FAKE_CALLS"
+printf '\036' >> "$FAKE_CALLS"
+case "$1" in
+  push) echo '{"oid":"head"}' ;;
+  review) echo '{"job_id":"job","loop_id":"loop"}' ;;
+  wait) echo '{"verdict":"request_changes"}' ;;
+  relay-gh) echo 'https://github.com/fixture/pull/7' ;;
+esac
+`;
+
+test("a lane has its pull request refused once before it hands back, and never arms it", (t) => {
+  const root = temporaryDirectory(t);
+  const workspace = join(root, "workspace");
+  const result = join(root, "result.json");
+  const calls = join(root, "calls");
+  const mirror = bareRepository(root, "mirror", { f: "old\n" });
+  execFileSync("git", ["clone", "--quiet", mirror, workspace]);
+  for (const program of ["pair", "foreman"])
+    writeFileSync(join(root, program), FAKE_SERVICES, { mode: 0o755 });
+  writeFileSync(join(workspace, ".foreman-e2e-release"), "");
+  const [name = "", plan] = planEnvironment({
+    issue: 28,
+    branch: "b",
+    file: "f",
+    note: "n",
+    after: "hand-back",
+  }).split(/=(.*)/s);
+  const driver = "../scripts/macos-e2e/drivers/scripted-lane.ts";
+  const { status, stderr } = spawnSync(
+    process.execPath,
+    [resolve(import.meta.dirname, driver)],
+    {
+      cwd: workspace,
+      encoding: "utf8",
+      env: {
+        PATH: `${root}:${process.env.PATH ?? ""}`,
+        FAKE_CALLS: calls,
+        FOREMAN_E2E_CAPABILITY_FILE: join(root, "capability"),
+        FOREMAN_E2E_LANE: "implement",
+        FOREMAN_E2E_REPO: FIXTURE_REPO,
+        FOREMAN_E2E_RUN_DIR: root,
+        FOREMAN_RESULT: result,
+        [name]: plan,
+      },
+    },
+  );
+  assert.equal(status, 0, stderr);
+  const called = readFileSync(calls, "utf8")
+    .split("\u001e")
+    .slice(0, -1)
+    .map((call) => call.split("\0"));
+  assert.deepEqual(
+    called.map(([state, program, ...args]) =>
+      [state, program, ...args.slice(0, program === "pair" ? 1 : 3)].join(" "),
+    ),
+    [
+      "open pair push",
+      "open foreman relay-gh pr create",
+      "open pair review",
+      "open pair wait",
+    ],
+  );
+  const body = called[1]?.find((arg) => arg.startsWith("--body=")) ?? "";
+  assert.equal(
+    scriptedReview(`Review PR #7 in fixture round 1\n${body}`, []).verdict,
+    "request_changes",
+  );
+  const { outcome, pr } = jsonRecord(JSON.parse(readFileSync(result, "utf8")));
+  assert.deepEqual({ outcome, pr }, { outcome: "hand_back", pr: 7 });
 });

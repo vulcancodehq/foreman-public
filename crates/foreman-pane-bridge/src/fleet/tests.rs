@@ -8,6 +8,7 @@ fn view(state: AgentState, live: bool) -> AgentView {
     let attempt = canonical_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301").unwrap();
     AgentView {
         id: AgentId::lane(attempt),
+        repo: "acme/app".to_owned(),
         slug: "fm-app-1-3f2504".to_owned(),
         role: AgentRole::Lane,
         title: "app#1".to_owned(),
@@ -133,6 +134,61 @@ fn herdr_reports_only_after_the_follower_is_ready_and_renews_the_metadata() {
     assert!(jobs(&rig.done(HERDR[0], Outcome::Failed)).is_empty());
     rig.now += 2_000;
     assert_eq!(reports_metadata(&rig.step()), Some(true));
+}
+
+#[test]
+fn the_coordinator_is_created_before_what_nests_under_it() {
+    let mut rig = Rig::new(&[BackendKind::Hc], PaneRecords::new());
+    let lane = view(AgentState::Working, true);
+    let uuid = lane.id.as_str().trim_start_matches("lane:").to_owned();
+    let others = [
+        (lane.id.clone(), AgentRole::Lane),
+        (format!("review:{uuid}").parse().unwrap(), AgentRole::Review),
+        (format!("qa:{uuid}").parse().unwrap(), AgentRole::Qa),
+        (
+            AgentId::coordinator("acme/app").unwrap(),
+            AgentRole::Coordinator,
+        ),
+    ];
+    for (id, role) in others {
+        let view = AgentView {
+            id: id.clone(),
+            role,
+            ..lane.clone()
+        };
+        rig.views.insert(id, view);
+    }
+    let actions = rig.step();
+    let created = jobs(&actions).into_iter().map(|job| match job {
+        Job::Create(launch) => (launch.role, launch.repo.as_str()),
+        _ => panic!("{job:?}"),
+    });
+    let created: Vec<_> = created.collect();
+    assert_eq!(created.len(), 4);
+    assert_eq!(created[0], (AgentRole::Coordinator, "acme/app"));
+    assert!(created.iter().all(|(_, repo)| *repo == "acme/app"));
+}
+
+#[test]
+fn a_recorded_coordinator_in_another_spelling_is_removed_before_the_new_one() {
+    let hc = BackendKind::Hc;
+    let mut view = view(AgentState::Idle, true);
+    view.role = AgentRole::Coordinator;
+    view.id = AgentId::coordinator("ACME/App").unwrap();
+    assert_eq!(view.id.as_str(), "coord:acme/app");
+    let record = PaneRecord {
+        nonce: format!("{OWNER}01"),
+        target: Some(target(hc)),
+        role: AgentRole::Coordinator,
+        is_dismissed: false,
+    };
+    let old = BTreeMap::from([("coord:ACME/App".parse().unwrap(), record)]);
+    let mut rig = Rig::new(&[hc], PaneRecords::from([(hc, old)]));
+    let actions = rig.show(view.clone());
+    let [Job::Remove(..), Job::Create(launch)] = jobs(&actions)[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(launch.id, view.id);
 }
 
 #[test]

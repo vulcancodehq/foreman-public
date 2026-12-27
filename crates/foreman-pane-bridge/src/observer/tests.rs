@@ -626,3 +626,23 @@ fn a_restart_for_another_repository_forgets_the_lanes_of_the_first() {
         assert_eq!((rig.panes(), follows.count()), (panes, panes), "{repo:?}");
     }
 }
+
+#[test]
+fn nothing_is_asked_or_shown_before_the_health_of_the_coordinator_was_read() {
+    let config = ObserverConfig {
+        repo: Some(REPO.to_owned()),
+        coordinator: Some((AgentId::coordinator(REPO).unwrap(), MINUTE)),
+        reconcile_ms: MINUTE,
+        sidecar_ms: None,
+    };
+    let mut observer = Observer::new(config, Ledger::default());
+    assert_eq!(
+        observer.handle(Input::Tick, 1),
+        [Effect::Ask(Query::Health)]
+    );
+    assert_eq!(observer.handle(Input::Tick, 2), []);
+    assert!(observer.awaits_coordinator());
+    let effects = observer.handle(Input::Health(None), 3);
+    assert_eq!(effects, [Effect::Ask(Query::Status)]);
+    assert!(!observer.awaits_coordinator(), "a failure hides no lane");
+}

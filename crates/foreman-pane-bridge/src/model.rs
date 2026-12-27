@@ -90,8 +90,9 @@ impl AgentId {
         Self(format!("qa:{assessment}"))
     }
 
+    /// Every spelling of a repository gives the same identifier. A parsed one keeps its case.
     pub fn coordinator(repo: &str) -> Result<Self, InvalidId> {
-        format!("coord:{repo}").parse()
+        format!("coord:{}", repo.to_ascii_lowercase()).parse()
     }
 
     pub fn as_str(&self) -> &str {
@@ -156,6 +157,7 @@ pub fn is_repo(text: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentView {
     pub id: AgentId,
+    pub repo: String,
     pub slug: String,
     pub role: AgentRole,
     pub title: String,

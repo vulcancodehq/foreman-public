@@ -154,7 +154,8 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
         "wakes_today": 3, "open_judges": 0, "open_lanes": 1, "undelivered_alerts": 0,
         "uncertain_alerts": 0, "oldest_undelivered_at": null});
     host.write("health.json", &health.to_string());
-    let bridge = host.start(&["--source", "vps-observe"]);
+    let shouted = REPO.to_ascii_uppercase();
+    let bridge = host.start(&["--source", "vps-observe", "--repo", &shouted]);
     let shown = host.hc.until("transcript disabled by host policy\n");
     let shown = if shown.contains("state=error") {
         shown
@@ -171,6 +172,14 @@ fn the_vps_source_sends_one_request_on_stdin_and_accepts_a_refusal() {
     bridge.stop();
 
     let calls = host.calls.call("hc.screen exit 0");
+    let runs: Vec<_> = calls.iter().filter(|c| c.starts_with("hc run")).collect();
+    let coordinator = host.owned_terminal_of("coord:");
+    assert!(
+        runs[0].contains(" --no-parent --name fm-pros-coord "),
+        "{runs:#?}"
+    );
+    let nested = format!(" --parent {coordinator} --name fm-pros-3576-a1b2c3 ");
+    assert!(runs[1].contains(&nested), "{runs:#?}");
     let helper = "sudo -n /usr/local/libexec/vps-observe";
     for request in [
         r#"{"verb":"foreman-status"}"#.to_owned(),

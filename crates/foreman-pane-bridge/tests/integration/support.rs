@@ -168,13 +168,30 @@ impl Host {
         self.write(&format!("terminals/{address}.state"), "finished");
     }
 
+    /// Adds a running terminal of a human. `facts` extends its JSON description.
+    pub fn live_terminal(&self, address: &str, labels: &str, facts: &str) {
+        self.write(&format!("terminals/{address}.labels"), labels);
+        self.write(&format!("terminals/{address}.state"), "live");
+        self.write(&format!("terminals/{address}.facts"), facts);
+    }
+
     /// The address of the terminal that the bridge created.
     pub fn owned_terminal(&self) -> String {
+        self.owned_terminal_of("")
+    }
+
+    /// The address of the terminal that the bridge created for an agent whose identifier starts
+    /// with `id`.
+    pub fn owned_terminal_of(&self, id: &str) -> String {
         let files = fs::read_dir(self.root.join("terminals")).unwrap();
         let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
-        let mut names = names.filter(|name| name.starts_with("t1") && name.len() > 9);
-        let name = names.find(|name| name.ends_with(".labels")).unwrap();
-        name.trim_end_matches(".labels").to_owned()
+        let mut owned = names.filter_map(|name| {
+            let address = name.strip_suffix(".labels")?;
+            let labels = fs::read_to_string(self.root.join("terminals").join(&name)).unwrap();
+            let is_owned = address.starts_with("t1") && address.len() > 2;
+            (is_owned && labels.contains(&format!("foreman_id={id}"))).then(|| address.to_owned())
+        });
+        owned.next().unwrap()
     }
 
     pub fn has_pane(&self, pane: &str) -> bool {

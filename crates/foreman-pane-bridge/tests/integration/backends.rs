@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 use std::thread;
 
@@ -6,7 +7,7 @@ use foreman_pane_bridge::backend::{
 };
 use foreman_pane_bridge::model::{AgentId, AgentRole, AgentState, AgentView};
 
-use crate::support::{ATTEMPT, Host};
+use crate::support::{ATTEMPT, Host, REPO};
 
 const OWNER: &str = "00000000000000aa";
 const ROLE: AgentRole = AgentRole::Lane;
@@ -18,6 +19,8 @@ fn id() -> AgentId {
 fn launch(host: &Host, nonce: &str) -> Launch {
     Launch {
         id: id(),
+        repo: REPO.to_owned(),
+        role: ROLE,
         nonce: format!("{OWNER}{nonce}"),
         slug: "fm-pros-1-a1b2c3".to_owned(),
         socket: host.root.join("a.sock"),
@@ -25,10 +28,58 @@ fn launch(host: &Host, nonce: &str) -> Launch {
 }
 
 fn hc(host: &Host) -> HcBackend {
+    placed_hc(host, Some("t2b2"), None)
+}
+
+fn placed_hc(host: &Host, parent: Option<&str>, space: Option<&str>) -> HcBackend {
     let (program, follower) = (host.root.join("hc"), PathBuf::from("/usr/bin/true"));
-    let mut backend = HcBackend::new(program, follower, Some("t2b2".to_owned()), OWNER.to_owned());
+    let [parent, space] = [parent, space].map(|given| given.map(str::to_owned));
+    let mut backend = HcBackend::new(program, follower, parent, space, OWNER.to_owned());
     backend.pause = |_| thread::yield_now();
     backend
+}
+
+/// Where each `hc run` asked for its terminal.
+fn placements(host: &mut Host) -> Vec<String> {
+    placed(&host.rest_of_calls())
+}
+
+fn placed(calls: &[String]) -> Vec<String> {
+    let runs = calls.iter().filter(|call| call.starts_with("hc run "));
+    runs.map(|run| {
+        let words: Vec<_> = run.split(' ').collect();
+        let parent = words.windows(2).find(|pair| pair[0] == "--parent");
+        assert_ne!(parent.is_some(), words.contains(&"--no-parent"), "{run}");
+        let space = words
+            .iter()
+            .find_map(|word| word.strip_prefix("herdr.space="));
+        match (parent, space) {
+            (Some(parent), None) => parent[1].to_owned(),
+            (None, Some(space)) => format!("space {space}"),
+            (None, None) => "nowhere".to_owned(),
+            (Some(_), Some(_)) => panic!("a nested terminal has a space: {run}"),
+        }
+    })
+    .collect()
+}
+
+fn mirrored_coordinator() -> String {
+    format!("foreman_mirror=1\nforeman_id=coord:{REPO}\nforeman_nonce={OWNER}c0\n")
+}
+
+/// Two human coordinators, a mirrored one and a space, from the first choice to the last.
+fn coordinated_host() -> Host {
+    let host = Host::new();
+    host.write("no_follower", "");
+    let human = format!("foreman_coordinator={REPO}\n");
+    host.live_terminal("t1", &human, ",\"created_ms\":10");
+    host.live_terminal("t2", &human, ",\"created_ms\":30");
+    host.live_terminal("t3", &human, ",\"created_ms\":30");
+    host.terminal("t4", &human);
+    host.live_terminal("t5", "foreman_coordinator=acme/b\n", ",\"created_ms\":90");
+    host.live_terminal("t6", &mirrored_coordinator(), "");
+    host.live_terminal("t7", "where=prospector / main\nherdr.space=sp1\n", "");
+    host
 }
 
 fn herdr(host: &Host, workspace: Option<&str>) -> HerdrBackend {
@@ -66,6 +117,261 @@ fn hc_drops_a_taken_name_and_replaces_what_an_interrupted_launch_left() {
     let check = |nonce: &str| backend.check(&second, &id(), nonce).unwrap();
     assert_eq!(check(&format!("{OWNER}02")), Found::Running);
     assert_eq!(check(&format!("{OWNER}01")), Found::Gone);
+}
+
+#[test]
+fn hc_nests_under_the_best_live_coordinator() {
+    let mut host = coordinated_host();
+    let lane = launch(&host, "01");
+    let mut coordinator = launch(&host, "02");
+    coordinator.id = AgentId::coordinator(REPO).unwrap();
+    coordinator.role = AgentRole::Coordinator;
+
+    placed_hc(&host, Some("t9"), Some("sp9"))
+        .create(&lane)
+        .unwrap();
+    assert_eq!(placements(&mut host), ["t9"]);
+    for role in [
+        AgentRole::Lane,
+        AgentRole::Design,
+        AgentRole::Review,
+        AgentRole::Qa,
+    ] {
+        let launch = Launch {
+            role,
+            ..lane.clone()
+        };
+        placed_hc(&host, None, Some("sp9")).create(&launch).unwrap();
+        assert_eq!(placements(&mut host), ["t3"], "{role:?}");
+    }
+    for human in ["t1", "t2", "t3"] {
+        host.write(&format!("terminals/{human}.state"), "finished");
+    }
+    placed_hc(&host, None, None).create(&lane).unwrap();
+    assert_eq!(placements(&mut host), ["t6"]);
+
+    host.write("terminals/t1.state", "live");
+    placed_hc(&host, None, None).create(&coordinator).unwrap();
+    assert_eq!(placements(&mut host), ["space sp1"]);
+    host.write("terminals/t1.state", "finished");
+    let mirror = host.owned_terminal_of("coord:");
+    placed_hc(&host, None, None).create(&lane).unwrap();
+    assert_eq!(placements(&mut host), [mirror.as_str()]);
+    host.write(&format!("terminals/{mirror}.state"), "finished");
+    placed_hc(&host, None, None).create(&lane).unwrap();
+    assert_eq!(placements(&mut host), ["space sp1"]);
+
+    placed_hc(&host, None, None).sweep(&[]).unwrap();
+    assert!(!host.has_terminal(&mirror));
+    assert!(
+        ["t1", "t2", "t3", "t4", "t5", "t7"]
+            .iter()
+            .all(|at| host.has_terminal(at))
+    );
+}
+
+#[test]
+fn hc_nests_a_lane_in_any_spelling_under_its_own_coordinator() {
+    let labels = |id: &AgentId, nonce: &str| {
+        format!("foreman_mirror=1\nforeman_id={id}\nforeman_nonce={nonce}\n")
+    };
+    let own = format!("{OWNER}c0");
+    let shouted = REPO.to_ascii_uppercase();
+    let coordinator = AgentId::coordinator(&shouted).unwrap();
+    let other = AgentId::coordinator("vulcancodehq/other").unwrap();
+    for (labels, expected) in [
+        (labels(&coordinator, &own), "t1"),
+        (labels(&other, &own), "nowhere"),
+        (labels(&coordinator, "ffffffffffffffffc0"), "nowhere"),
+        (
+            labels(&coordinator, &own).replace("mirror=1", "mirror=0"),
+            "nowhere",
+        ),
+    ] {
+        for repo in [REPO, &shouted] {
+            let mut host = Host::new();
+            host.write("no_follower", "");
+            host.live_terminal("t1", &labels, "");
+            let lane = Launch {
+                repo: repo.to_owned(),
+                ..launch(&host, "01")
+            };
+            placed_hc(&host, None, None).create(&lane).unwrap();
+            assert_eq!(placements(&mut host), [expected], "{repo} {labels}");
+        }
+    }
+}
+
+#[test]
+fn hc_falls_back_only_from_a_parent_that_it_found_itself() {
+    for (name_taken, lost, expected) in [
+        (false, "t3\n", &["t3", "t6"][..]),
+        (false, "t3\nt6\n", &["t3", "t6", "space sp1"]),
+        (true, "t3\n", &["t3", "t6", "t6"]),
+    ] {
+        let mut host = coordinated_host();
+        host.write("lost_parents", lost);
+        if name_taken {
+            host.write("name_taken", "");
+        }
+        placed_hc(&host, None, None)
+            .create(&launch(&host, "01"))
+            .unwrap();
+        assert_eq!(placements(&mut host), expected);
+
+        let error = placed_hc(&host, Some("t3"), None).create(&launch(&host, "02"));
+        let Err(BackendError::Refused { code, .. }) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(code, "not_found");
+        assert_eq!(placements(&mut host), ["t3"]);
+    }
+}
+
+#[test]
+fn hc_finds_the_space_of_the_repository_or_the_only_one() {
+    let here = |place: &str, space: &str| (format!("where={place}\nherdr.space={space}\n"), "");
+    let cwd = |space: &str| {
+        let facts = ",\"cwd\":\"/x/Prospector\"";
+        (format!("herdr.space={space}\n"), facts)
+    };
+    let mirror = (format!("foreman_mirror=1\n{}", cwd("sp1").0), cwd("sp1").1);
+    for (terminals, expected) in [
+        (
+            vec![here("foreman / a", "sp1"), here("Prospector / b", "sp2")],
+            "space sp2",
+        ),
+        (vec![here("foreman / a", "sp1"), cwd("sp2")], "space sp2"),
+        (vec![cwd("sp1"), here("prospector/b", "sp2")], "space sp2"),
+        (
+            vec![here("prospector / a", "sp1"), here("prospector", "sp2")],
+            "space sp2",
+        ),
+        (
+            vec![here("prospector / a", "sp2"), here("prospector b", "sp1")],
+            "nowhere",
+        ),
+        (
+            vec![here("prospector", "sp1"), here("Prospector", "sp2")],
+            "nowhere",
+        ),
+        (vec![cwd("sp1"), cwd("sp2")], "nowhere"),
+        (
+            vec![
+                here("prospector", "sp1"),
+                here("prospector", "sp2"),
+                here("prospector / a", "sp3"),
+            ],
+            "nowhere",
+        ),
+        (
+            vec![
+                here("prospector / a", "sp1"),
+                here("prospector / b", "sp1"),
+                here("foreman", "sp2"),
+            ],
+            "space sp1",
+        ),
+        (
+            vec![
+                here("prospector / a", "sp1"),
+                here("prospector / a", "sp2"),
+                here("prospector", "sp2"),
+            ],
+            "space sp2",
+        ),
+        (
+            vec![here("vps-observer", "sp1"), here("vps-observer", "sp1")],
+            "space sp1",
+        ),
+        (
+            vec![
+                here("foreman / a", "sp1"),
+                here("prospector-web / b", "sp2"),
+            ],
+            "nowhere",
+        ),
+        (vec![mirror, here("foreman / a", "sp2")], "nowhere"),
+        (vec![here("prospector", "sp 1")], "nowhere"),
+        (vec![], "nowhere"),
+    ] {
+        let mut host = Host::new();
+        host.write("no_follower", "");
+        for (at, (labels, facts)) in (1..).zip(&terminals) {
+            host.live_terminal(&format!("t{at}"), labels, facts);
+        }
+        host.terminal("t9", &here("prospector", "sp9").0);
+        placed_hc(&host, None, None)
+            .create(&launch(&host, "01"))
+            .unwrap();
+        assert_eq!(placements(&mut host), [expected], "{terminals:?}");
+    }
+}
+
+/// Lists a live terminal of another machine that carries every label the bridge looks for.
+fn add_remote_terminal(host: &Host, id: &AgentId) {
+    host.write("remote_rows", "{\"address\":\"ovh-vps4/t10\"}");
+    fs::create_dir(host.root.join("terminals/ovh-vps4")).unwrap();
+    let labels = format!(
+        "foreman_coordinator={REPO}\nwhere=prospector\nherdr.space=sp7\n\
+         foreman_mirror=1\nforeman_id={id}\nforeman_nonce={OWNER}c1\n"
+    );
+    host.live_terminal("ovh-vps4/t10", &labels, "");
+}
+
+#[test]
+fn hc_never_reads_or_removes_a_terminal_of_another_machine() {
+    let coordinator = AgentId::coordinator(REPO).unwrap();
+    for is_unreachable in [true, false] {
+        for remote in [id(), coordinator.clone()] {
+            for (has_coordinator, space, expected) in [
+                (true, Some("sp9"), "t6"),
+                (false, Some("sp9"), "space sp9"),
+                (false, None, "nowhere"),
+            ] {
+                let mut host = Host::new();
+                host.write("no_follower", "");
+                add_remote_terminal(&host, &remote);
+                if is_unreachable {
+                    host.write("unreachable", "");
+                }
+                if has_coordinator {
+                    host.live_terminal("t6", &mirrored_coordinator(), "");
+                }
+                let backend = placed_hc(&host, None, space);
+                backend.create(&launch(&host, "01")).unwrap();
+                let left = host.owned_terminal_of("lane:");
+                host.write(&format!("terminals/{left}.state"), "finished");
+                backend
+                    .sweep(&[(coordinator.clone(), format!("{OWNER}c0"))])
+                    .unwrap();
+                assert!(!host.has_terminal(&left));
+                assert!(host.has_terminal("ovh-vps4/t10"));
+                let calls = host.rest_of_calls();
+                assert!(
+                    !calls.iter().any(|call| call.contains("ovh-vps4")),
+                    "{calls:#?}"
+                );
+                assert_eq!(placed(&calls), [expected]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_given_space_is_not_looked_up() {
+    let mut host = Host::new();
+    host.write("no_follower", "");
+    host.write("note_ls", "");
+    let backend = placed_hc(&host, None, Some("sp9"));
+    backend.create(&launch(&host, "01")).unwrap();
+    let calls = host.rest_of_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("--no-parent --label herdr.space=sp9 "))
+    );
+    assert!(!calls.contains(&"hc ls --json".to_owned()), "{calls:#?}");
 }
 
 #[test]
@@ -123,6 +429,7 @@ fn herdr_maps_states_and_touches_only_the_pane_with_its_terminal() {
     ] {
         let view = AgentView {
             id: id(),
+            repo: REPO.to_owned(),
             slug: String::new(),
             role: ROLE,
             title: "app#1".to_owned(),

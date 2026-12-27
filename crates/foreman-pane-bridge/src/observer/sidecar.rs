@@ -165,6 +165,7 @@ impl SidecarEntry {
         let title = with(&format!("{name}{pr} {what}"), row.model.as_deref());
         AgentView {
             id: row.agent_id(),
+            repo: row.repo.clone(),
             slug,
             role,
             title: clean(&title, crate::osc::MAX_TITLE_BYTES),

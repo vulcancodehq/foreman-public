@@ -209,7 +209,9 @@ impl Bridge {
             }
         }
         effects.extend(self.observer.handle(Input::Tick, now));
-        actions.extend(self.fleet.advance(&self.observer.views(now), now));
+        if !self.observer.awaits_coordinator() {
+            actions.extend(self.fleet.advance(&self.observer.views(now), now));
+        }
         self.store
             .save(self.observer.ledger(), &self.fleet.records())?;
         for action in actions {

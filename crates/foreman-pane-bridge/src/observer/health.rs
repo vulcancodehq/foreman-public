@@ -29,6 +29,7 @@ pub fn view(id: AgentId, repo: &str, health: &CoordinatorHealth, now: i64) -> Ag
     let name = repo.rsplit('/').next().unwrap_or(repo);
     AgentView {
         id,
+        repo: repo.to_owned(),
         slug: coordinator_slug(name),
         role: AgentRole::Coordinator,
         title: format!("{name} coordinator (last reported)"),

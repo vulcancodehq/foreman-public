@@ -147,6 +147,8 @@ pub struct Observer {
     ended: VecDeque<Uuid>,
     asked_lanes: Vec<String>,
     health: Option<CoordinatorHealth>,
+    /// Lanes nest under the coordinator, so nothing is shown before its health was asked once.
+    awaits_coordinator: bool,
     health_due_at: Option<i64>,
     polls: sidecar::Polls,
     sidecars_due_at: Option<i64>,
@@ -158,6 +160,7 @@ impl Observer {
     /// Continues from `ledger`, without the lanes of repositories that are not wanted now.
     pub fn new(config: ObserverConfig, ledger: Ledger) -> Self {
         let mut observer = Self {
+            awaits_coordinator: config.coordinator.is_some(),
             health_due_at: config.coordinator.as_ref().map(|_| 0),
             sidecars_due_at: config.sidecar_ms.map(|_| 0),
             polls: sidecar::Polls::default(),
@@ -181,6 +184,11 @@ impl Observer {
         sidecars.retain(|_, entry| observer.wants(&entry.row.repo));
         observer.ledger.sidecars = sidecars;
         observer
+    }
+
+    /// Whether it is still unknown if the coordinator gets a pane.
+    pub const fn awaits_coordinator(&self) -> bool {
+        self.awaits_coordinator
     }
 
     pub const fn ledger(&self) -> &Ledger {
@@ -211,6 +219,7 @@ impl Observer {
             Input::Lanes(repo, rows) => self.on_lanes(&repo, rows, now),
             Input::Health(health) => {
                 self.health = health.or(self.health.take());
+                self.awaits_coordinator = false;
                 let interval = self.config.coordinator.as_ref().map(|(_, every)| *every);
                 self.health_due_at = interval.map(|every| now + every);
             }
@@ -257,6 +266,13 @@ impl Observer {
 
     /// Runs everything whose time has come.
     fn settle(&mut self, now: i64) {
+        if self.health_due_at.is_some_and(|due| due <= now) {
+            self.health_due_at = None;
+            self.effects.push(Effect::Ask(Query::Health));
+        }
+        if self.awaits_coordinator {
+            return;
+        }
         self.expire(now);
         self.evict(now);
         let connect = match self.link {
@@ -270,10 +286,6 @@ impl Observer {
             }
             self.snapshots.asked_at_seq = Some(self.ledger.last_applied_seq);
             self.effects.push(Effect::Ask(Query::Status));
-        }
-        if self.health_due_at.is_some_and(|due| due <= now) {
-            self.health_due_at = None;
-            self.effects.push(Effect::Ask(Query::Health));
         }
         self.follow_entries(now);
         self.poll_sidecars(now);

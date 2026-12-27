@@ -54,9 +54,14 @@ struct RunArgs {
     /// state directory].
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
-    /// Terminal that the `hc` terminals are nested under.
+    /// Terminal that the `hc` terminals are nested under [default: the coordinator of the
+    /// repository].
     #[arg(long, value_name = "HC_TERMINAL_ID", value_parser = identifier)]
     parent: Option<String>,
+    /// Herdr Desktop space of the `hc` terminals that have no parent [default: the space of the
+    /// repository, or the only one].
+    #[arg(long, value_name = "SPACE_ID", value_parser = identifier)]
+    hc_space: Option<String>,
     /// Pane that `herdr` splits.
     #[arg(long, value_name = "PANE_ID", value_parser = identifier, conflicts_with = "herdr_workspace")]
     herdr_pane: Option<String>,
@@ -218,8 +223,9 @@ impl RunArgs {
                 let follower = follower.clone();
                 let backend: Box<dyn PaneBackend> = match kind {
                     BackendKind::Hc => {
-                        let (parent, owner) = (self.parent.clone(), owner.to_owned());
-                        Box::new(HcBackend::new(program, follower, parent, owner))
+                        let (parent, space) = (self.parent.clone(), self.hc_space.clone());
+                        let owner = owner.to_owned();
+                        Box::new(HcBackend::new(program, follower, parent, space, owner))
                     }
                     BackendKind::Herdr => {
                         let (pane, space) = (self.herdr_pane.clone(), self.herdr_workspace.clone());

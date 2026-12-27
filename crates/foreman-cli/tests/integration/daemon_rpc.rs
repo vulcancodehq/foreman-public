@@ -919,6 +919,7 @@ fn bootstrap_startup_selects_the_digest_and_reports_errors_atomically()
             .arg(&server.socket_path)
             .args(["bootstrap", repo, "--json"])
             .args(&flags)
+            .env_remove("HC_TERMINAL_ID")
             .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         if let Some(expected) = expected {

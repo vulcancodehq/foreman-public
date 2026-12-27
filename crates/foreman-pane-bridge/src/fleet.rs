@@ -112,6 +112,7 @@ struct Reported {
 
 struct Pane {
     record: PaneRecord,
+    repo: String,
     stage: Stage,
     attempts: u32,
     /// Panes of `herdr` in a row whose follower never connected.
@@ -128,6 +129,7 @@ impl Pane {
     fn new(record: PaneRecord, stage: Stage) -> Self {
         Self {
             record,
+            repo: String::new(),
             stage,
             attempts: 0,
             unconnected: 0,
@@ -142,6 +144,8 @@ impl Pane {
     fn launch(&self, key: &PaneKey, slug: &str, sockets: &Path) -> Launch {
         Launch {
             id: key.id.clone(),
+            repo: self.repo.clone(),
+            role: self.record.role,
             nonce: self.record.nonce.clone(),
             slug: slug.to_owned(),
             socket: socket_path(sockets, &self.record.nonce),
@@ -313,6 +317,7 @@ impl Fleet {
             if pane.is_due(view, now) {
                 pane.record.nonce = format!("{}{:016x}", self.owner, fastrand::u64(..));
                 pane.record.role = view.role;
+                pane.repo.clone_from(&view.repo);
                 pane.record.is_dismissed = false;
                 pane.is_ready = false;
                 pane.stage = Stage::Creating;

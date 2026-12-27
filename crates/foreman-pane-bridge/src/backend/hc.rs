@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ use super::{
 use crate::model::{AgentId, AgentRole, AgentView};
 
 const MIRROR_LABEL: &str = "foreman_mirror=1";
+const SPACE_LABEL: &str = "herdr.space";
+const COORDINATOR_LABEL: &str = "foreman_coordinator";
 const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Looks at a terminal while its follower ends by itself, and again after `hc kill`.
 const SHUTDOWN_LOOKS: u32 = 20;
@@ -20,10 +23,18 @@ pub struct HcBackend {
     pub program: PathBuf,
     pub follower: PathBuf,
     pub parent: Option<String>,
+    pub space: Option<String>,
     /// Start of every nonce of this bridge.
     pub owner: String,
     /// Waits between two looks at a terminal that should end.
     pub pause: fn(Duration),
+}
+
+/// Herdr Desktop shows a terminal below its parent, or as a tab of its space. It hides a terminal
+/// that has neither.
+enum Placement {
+    Parent(String),
+    TopLevel { space: Option<String> },
 }
 
 struct Terminal {
@@ -39,12 +50,42 @@ impl Terminal {
     }
 }
 
+fn label<'a>(terminal: &'a Value, key: &str) -> Option<&'a str> {
+    terminal.get("labels")?.get(key)?.as_str()
+}
+
+/// Ranks how well a terminal shows that its space belongs to a repository. Lower is better.
+fn space_rank(terminal: &Value, repo_name: &str) -> Option<u8> {
+    let place = label(terminal, "where").unwrap_or_default();
+    let place = place.to_ascii_lowercase();
+    if let Some(rest) = place.strip_prefix(repo_name) {
+        if rest.is_empty() {
+            return Some(0);
+        }
+        if rest.starts_with([' ', '/']) {
+            return Some(1);
+        }
+    }
+    // A mirror runs where the bridge was started, whatever repository it shows.
+    let is_mirror = label(terminal, "foreman_mirror").is_some();
+    let cwd = terminal.get("cwd").and_then(Value::as_str);
+    let dir = Path::new(cwd.filter(|_| !is_mirror)?).file_name()?;
+    dir.eq_ignore_ascii_case(repo_name).then_some(2)
+}
+
 impl HcBackend {
-    pub fn new(program: PathBuf, follower: PathBuf, parent: Option<String>, owner: String) -> Self {
+    pub fn new(
+        program: PathBuf,
+        follower: PathBuf,
+        parent: Option<String>,
+        space: Option<String>,
+        owner: String,
+    ) -> Self {
         Self {
             program,
             follower,
             parent,
+            space,
             owner,
             pause: thread::sleep,
         }
@@ -59,8 +100,7 @@ impl HcBackend {
         };
         let state = answer.get("state").and_then(Value::as_str);
         let state = state.ok_or(BackendError::Invalid("hc get"))?;
-        let label = |key: &str| answer.get("labels")?.get(key)?.as_str();
-        if label("foreman_mirror") != Some("1")
+        if label(&answer, "foreman_mirror") != Some("1")
             || answer.get("address").and_then(Value::as_str) != Some(address)
         {
             return Ok(None);
@@ -68,9 +108,81 @@ impl HcBackend {
         Ok(Some(Terminal {
             address: address.to_owned(),
             is_finished: state == "finished",
-            id: label("foreman_id").and_then(|id| id.parse().ok()),
-            nonce: label("foreman_nonce").unwrap_or_default().to_owned(),
+            id: label(&answer, "foreman_id").and_then(|id| id.parse().ok()),
+            nonce: label(&answer, "foreman_nonce")
+                .unwrap_or_default()
+                .to_owned(),
         }))
+    }
+
+    /// Lists terminals of this machine only. The address of one on another machine starts with the
+    /// name of that machine, which may not answer, and no pane of this bridge is there.
+    fn list(&self, args: &[&str]) -> Result<Vec<String>, BackendError> {
+        let answer = call(&self.program, args)?;
+        let rows = answer.get("terminals").and_then(Value::as_array);
+        let rows = rows.ok_or(BackendError::Invalid("hc ls"))?.iter();
+        let addresses = rows.filter_map(|row| row.get("address")?.as_str().and_then(opaque));
+        Ok(addresses.filter(|at| !at.contains('/')).collect())
+    }
+
+    /// Describes the live terminals, whoever owns them. One that cannot be read is left out,
+    /// because it may have ended since it was listed.
+    fn live(&self, filter: &[&str]) -> Result<Vec<(String, Value)>, BackendError> {
+        let addresses = self.list(&[&["ls"], filter, &["--json"]].concat())?;
+        let terminals = addresses.into_iter().filter_map(|address| {
+            let terminal = call(&self.program, &["get", &address, "--json"]).ok()?;
+            let is_live = terminal.get("state").and_then(Value::as_str) == Some("live");
+            is_live.then_some((address, terminal))
+        });
+        Ok(terminals.collect())
+    }
+
+    /// Finds the newest terminal in which someone coordinates this repository.
+    fn interactive_coordinator(&self, repo: &str) -> Result<Option<String>, BackendError> {
+        let wanted = format!("{COORDINATOR_LABEL}={}", repo.to_ascii_lowercase());
+        let found = self.live(&["--label", &wanted])?.into_iter();
+        let newest = found
+            .filter(|(_, terminal)| {
+                label(terminal, COORDINATOR_LABEL).is_some_and(|of| of.eq_ignore_ascii_case(repo))
+            })
+            .max_by_key(|(address, terminal)| {
+                let created = terminal.get("created_ms").and_then(Value::as_i64);
+                (created, address.clone())
+            });
+        Ok(newest.map(|(address, _)| address))
+    }
+
+    fn mirrored_coordinator(&self, repo: &str) -> Result<Option<String>, BackendError> {
+        let Ok(id) = AgentId::coordinator(repo) else {
+            return Ok(None);
+        };
+        let mut found = self.owned(Some(&id))?.into_iter();
+        let live = found.find(|terminal| !terminal.is_finished);
+        Ok(live.map(|terminal| terminal.address))
+    }
+
+    /// Finds the one space that matches a repository best. Without a match it settles for the
+    /// only space there is. It never guesses between several.
+    fn resolve_space(&self, repo: &str) -> Result<Option<String>, BackendError> {
+        if self.space.is_some() {
+            return Ok(self.space.clone());
+        }
+        let repo_name = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+        let mut spaces = BTreeSet::new();
+        let mut matches = BTreeSet::new();
+        for (_, terminal) in self.live(&[])? {
+            let Some(space) = label(&terminal, SPACE_LABEL).and_then(opaque) else {
+                continue;
+            };
+            matches.extend(space_rank(&terminal, &repo_name).map(|rank| (rank, space.clone())));
+            spaces.insert(space);
+        }
+        if let Some(best) = matches.first().map(|(rank, _)| *rank) {
+            matches.retain(|(rank, _)| *rank == best);
+            spaces = matches.into_iter().map(|(_, space)| space).collect();
+        }
+        let only = spaces.pop_first();
+        Ok(only.filter(|_| spaces.is_empty()))
     }
 
     /// Lists the terminals of this bridge, of one agent or of all.
@@ -80,13 +192,8 @@ impl HcBackend {
         if let Some(label) = &id_label {
             args.extend(["--label", label]);
         }
-        let answer = call(&self.program, &args)?;
-        let rows = answer.get("terminals").and_then(Value::as_array);
-        let rows = rows.ok_or(BackendError::Invalid("hc ls"))?;
         let mut owned = Vec::new();
-        for row in rows {
-            let address = row.get("address").and_then(Value::as_str).and_then(opaque);
-            let Some(address) = address else { continue };
+        for address in self.list(&args)? {
             owned.extend(self.get(&address)?.filter(|terminal| {
                 terminal.id.is_some()
                     && terminal.nonce.starts_with(&self.owner)
@@ -116,11 +223,30 @@ impl HcBackend {
         Err(BackendError::StillRunning(address.to_owned()))
     }
 
-    fn run(&self, launch: &Launch, name: Option<&str>) -> Result<Target, BackendError> {
+    fn place(&self, launch: &Launch, placement: &Placement) -> Result<Target, BackendError> {
+        match self.run(launch, placement, Some(&launch.slug)) {
+            Err(error) if error.code() == Some("name_taken") => self.run(launch, placement, None),
+            target => target,
+        }
+    }
+
+    fn run(
+        &self,
+        launch: &Launch,
+        placement: &Placement,
+        name: Option<&str>,
+    ) -> Result<Target, BackendError> {
         let mut args = vec!["run", "--bg", "--no-notify", "--outlive-parent"];
-        match &self.parent {
-            Some(parent) => args.extend(["--parent", parent]),
-            None => args.push("--no-parent"),
+        let space_label;
+        match placement {
+            Placement::Parent(parent) => args.extend(["--parent", parent]),
+            Placement::TopLevel { space } => {
+                args.push("--no-parent");
+                if let Some(space) = space {
+                    space_label = format!("{SPACE_LABEL}={space}");
+                    args.extend(["--label", &space_label]);
+                }
+            }
         }
         if let Some(name) = name {
             args.extend(["--name", name]);
@@ -148,10 +274,22 @@ impl PaneBackend for HcBackend {
         for left in self.owned(Some(&launch.id))? {
             self.retire(&left.address, &launch.id, &left.nonce)?;
         }
-        match self.run(launch, Some(&launch.slug)) {
-            Err(error) if error.code() == Some("name_taken") => self.run(launch, None),
-            target => target,
+        if let Some(parent) = &self.parent {
+            return self.place(launch, &Placement::Parent(parent.clone()));
         }
+        if launch.role != AgentRole::Coordinator {
+            for find in [Self::interactive_coordinator, Self::mirrored_coordinator] {
+                let Some(parent) = find(self, &launch.repo)? else {
+                    continue;
+                };
+                match self.place(launch, &Placement::Parent(parent)) {
+                    Err(error) if error.code() == Some("not_found") => {}
+                    target => return target,
+                }
+            }
+        }
+        let space = self.resolve_space(&launch.repo)?;
+        self.place(launch, &Placement::TopLevel { space })
     }
 
     fn start(&self, _: &Target, _: &Launch) -> Result<(), BackendError> {

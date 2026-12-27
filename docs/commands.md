@@ -48,7 +48,7 @@ Exit status follows the Foreman CLI contract:
 | Setup       | [lint](#foreman-lint)                         | Offline / RPC | None; checks tracker or fixture/snapshot against Contract v2                               | Read-only   |
 | Setup       | [context](#foreman-context)                   | Offline       | None; detects local git checkout/origin and reads bounded `--args-file`                    | Read-only   |
 | Setup       | [routes](#foreman-routes)                     | Offline       | None; resolves host routes, skill locations and plugin enablement                          | Read-only   |
-| Main loop   | [bootstrap](#foreman-bootstrap)               | Daemon RPC    | None; single-call warm coordinator startup bundle and event cursor                         | Read-only   |
+| Main loop   | [bootstrap](#foreman-bootstrap)               | Daemon RPC    | Labels its `hc` terminal with `--startup` (best effort); otherwise none                    | None        |
 | Main loop   | [state](#foreman-state)                       | Offline / RPC | None; derives per-issue workflow state                                                     | Read-only   |
 | Main loop   | [refine](#foreman-refine)                     | Daemon RPC    | `--next` and briefs are read-only; `--apply` and `--refresh` update GitHub issues          | `--dry-run` |
 | Main loop   | [plan](#foreman-plan)                         | Offline / RPC | None; computes ready queues, parallel batches, and refinement candidates                   | Read-only   |
@@ -340,7 +340,7 @@ Single-call warm coordinator startup for `<REPO>`. Returns repository metadata, 
 
 Use the returned `plan` for the first admission pass. The `event_cursor` includes repository events and host-wide `_global` events. The `repo` object contains `repo`, `checkout_path`, `default_branch`, `default_sha`, `config_sha`, and `last_sync_at`. `--json` emits a single compact line by default. Set `FOREMAN_PRETTY_JSON=1` to indent shared CLI JSON results.
 
-`--startup` selects a compact coordinator digest with active authority roles and grants, routine readiness, and owed reconcile actions. Readiness reports covering grant IDs and uncovered action and subject pairs. The digest drops the repeated input goal and puts each notice message in `notices`, where actions can find it by `notice_id`. Healthy probes collapse to `"reachable"` for sidecars and `"available"` for the broker. Unhealthy probes retain their full detail.
+`--startup` selects a compact coordinator digest with active authority roles and grants, routine readiness, and owed reconcile actions. Readiness reports covering grant IDs and uncovered action and subject pairs. The digest drops the repeated input goal and puts each notice message in `notices`, where actions can find it by `notice_id`. Healthy probes collapse to `"reachable"` for sidecars and `"available"` for the broker. Unhealthy probes retain their full detail. Inside an `hc` terminal (`HC_TERMINAL_ID` is set), a successful `--startup` also labels that terminal `foreman_coordinator=<repo>`, so that [`foreman-pane-bridge`](unattended.md#pane-bridge) nests panes under it. A failure to set the label is ignored.
 
 The digest makes no GitHub reads. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
 

@@ -30,7 +30,8 @@ follow() {
 terminal() {
   [ -f "$dir/terminals/$1.labels" ] || fail not_found
   labels=$(sed 's/\([^=]*\)=\(.*\)/"\1":"\2"/' "$dir/terminals/$1.labels" | paste -s -d , -)
-  echo "{\"address\":\"$1\",\"state\":\"$(cat "$dir/terminals/$1.state")\",\"labels\":{$labels}}"
+  facts=$(cat "$dir/terminals/$1.facts" 2>/dev/null)
+  echo "{\"address\":\"$1\",\"state\":\"$(cat "$dir/terminals/$1.state")\",\"labels\":{$labels}$facts}"
 }
 
 hc_run() {
@@ -38,6 +39,7 @@ hc_run() {
   labels=
   while [ "$1" != -- ]; do
     case $1 in
+      --parent) [ ! -f "$dir/lost_parents" ] || ! grep -qxF -- "$2" "$dir/lost_parents" || fail not_found ;;
       --name) given=$2 ;;
       --label) labels="$labels$2
 " ;;
@@ -57,6 +59,7 @@ hc_run() {
 
 hc_ls() {
   rows=
+  [ ! -f "$dir/remote_rows" ] || rows=",$(cat "$dir/remote_rows")"
   for file in "$dir"/terminals/*.labels; do
     [ -f "$file" ] || continue
     matches=1
@@ -129,7 +132,15 @@ case "$name $1 $2" in
     shift
     hc_run "$@"
     ;;
-  "hc ls "*) hc_ls "$@" ;;
+  "hc ls "*)
+    [ ! -f "$dir/note_ls" ] || note "$name $*"
+    hc_ls "$@"
+    ;;
+  "hc get "*/*)
+    note "$name $*"
+    [ ! -f "$dir/unreachable" ] || fail unavailable
+    terminal "$2"
+    ;;
   "hc get "*) terminal "$2" ;;
   "hc kill "*)
     note "$name $*"

@@ -332,6 +332,7 @@ impl Entry {
         let model = self.model.as_ref().map(|model| format!(" ({model})"));
         AgentView {
             id: self.id(),
+            repo: self.repo.clone(),
             slug: lane_slug(&self.repo, self.issue, self.attempt),
             role: if self.designer {
                 AgentRole::Design

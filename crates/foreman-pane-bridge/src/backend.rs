@@ -66,6 +66,8 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub id: AgentId,
+    pub repo: String,
+    pub role: AgentRole,
     pub nonce: String,
     pub slug: String,
     pub socket: PathBuf,

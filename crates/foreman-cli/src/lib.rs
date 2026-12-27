@@ -5,6 +5,7 @@
 
 mod admin;
 mod atomic_rename;
+mod coordinator_label;
 mod debug_bundle;
 mod doctor;
 mod exec;
@@ -1056,7 +1057,7 @@ fn run_bootstrap(rpc: RpcOptions<'_>, args: BootstrapArgs) -> Result<i32, CliErr
     };
     if args.startup {
         let result = rpc.call_unary("bootstrap.startup", &params)?;
-        return emit_json_or(rpc.json, &result, || {
+        let code = emit_json_or(rpc.json, &result, || {
             let v = JsonView(&result);
             format!(
                 "foreman bootstrap {}: lanes={} notices={} actions={} ready={} cursor={}",
@@ -1067,7 +1068,9 @@ fn run_bootstrap(rpc: RpcOptions<'_>, args: BootstrapArgs) -> Result<i32, CliErr
                 JsonView(&result["readiness"]).bool("ready", false),
                 v.i64("event_cursor")
             )
-        });
+        })?;
+        coordinator_label::label_this_terminal(&params.repo);
+        return Ok(code);
     }
     let result = rpc.call_unary("bootstrap", &params)?;
     emit_result(rpc.json, &result, || {

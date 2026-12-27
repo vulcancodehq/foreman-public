@@ -190,7 +190,8 @@ foreman-pane-bridge run --source vps-observe
 | `--repo`                                                     | Show only this repository. `vps-observe` always reads `vulcancodehq/prospector`                                                                                                             |
 | `--backend`                                                  | `hc` (default) or `herdr`; repeat it for both                                                                                                                                               |
 | `--state-dir`                                                | Private directory for one bridge (default `$XDG_STATE_HOME/foreman-pane-bridge` or `~/.local/state/foreman-pane-bridge`)                                                                    |
-| `--parent`                                                   | `hc` terminal to nest the panes under                                                                                                                                                       |
+| `--parent`                                                   | `hc` terminal to nest every pane under (default: the coordinator of the repository, see below)                                                                                              |
+| `--hc-space`                                                 | Herdr Desktop space of the `hc` terminals without a parent (default: found as described below)                                                                                              |
 | `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
 | `--coord-health-file`                                        | Read the coordinator's `health.json` directly; needs `--repo`                                                                                                                               |
 | `--coord-health-interval-secs`, `--reconcile-interval-secs`  | Seconds between reads of the health (`12`) and of the lanes (`60`)                                                                                                                          |
@@ -210,6 +211,16 @@ The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the 
 - `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
 - Lines are free of terminal controls and cut to 4 KiB. A slow pane loses old lines and says how many.
 - `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
+
+Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, review or assessment under the first of these that is live:
+
+1. The terminal given with `--parent`. If it is gone, no pane is created.
+2. The newest terminal of this machine with the label `foreman_coordinator=<owner>/<repo>`. `foreman bootstrap <repo> --startup` sets this label on the `hc` terminal that it runs in.
+3. The bridge's own pane of the coordinator, if it shows one. The bridge reads the coordinator's health once before it creates any pane, so that this pane comes first.
+
+Herdr Desktop shows a nested pane as a collapsible sub-agent of its parent in the **Agents** sidebar, under its own name and without a tab. A pane without a parent, such as the one of the coordinator, becomes a tab in the space of `--hc-space`. Without that flag, the bridge takes the space with a terminal whose `where` label or working directory names the repository, or else the only space there is. If several match equally well, or there are several and none matches, the pane gets no space.
+
+The parent is chosen when a pane is created. Existing panes do not move when a coordinator starts or ends.
 
 After a restart with the same `--source` and `--repo`, the bridge shows the lanes and jobs it still tracks again. With another source or repository it starts without them.
 

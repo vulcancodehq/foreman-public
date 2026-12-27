@@ -1,5 +1,6 @@
 //! Reads of GitHub. Nothing here writes, although the broker's control-plane token could.
 
+use foreman_contract::pr_attention::decode_closing_issues_connection;
 use foreman_contract::snapshot::{Issue, IssueMilestone, IssueState};
 use foreman_github::{GitHubClient, PaginatedGetRequest, Priority, RequestOptions, SecretString};
 use foreman_ipc::BrokerRpcClient;
@@ -340,13 +341,31 @@ impl GitHubReader {
             .ok_or_else(|| CoordError::Config(format!("invalid repo {}", self.repo)))?;
         let token = self.token().await?;
         let vars = json!({ "owner": owner, "repo": name, "number": pr });
-        let data: ClosingIssuesResponse =
-            self.client.graphql(&token, QUERY, &vars, options()).await?;
+        let data: serde_json::Value = self.client.graphql(&token, QUERY, &vars, options()).await?;
         let node = data
-            .repository
-            .and_then(|repo| repo.pull_request)
+            .get("repository")
+            .and_then(|repo| repo.get("pullRequest"))
+            .and_then(serde_json::Value::as_object)
             .ok_or_else(|| CoordError::answer("GitHub", "missing pull request in GraphQL reply"))?;
-        Ok(node.into_links(&self.repo))
+        let (issues, complete) =
+            decode_closing_issues_connection(node.get("closingIssuesReferences"), &self.repo);
+        let str_field = |key: &str| {
+            node.get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok(PullClosingLinks {
+            open: str_field("state").eq_ignore_ascii_case("open"),
+            head_sha: str_field("headRefOid"),
+            head_ref: str_field("headRefName"),
+            updated_at: node
+                .get("updatedAt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            issues,
+            complete,
+        })
     }
 
     /// The changed files, or `None` if GitHub cut the list. Compare its length with
@@ -436,103 +455,4 @@ fn keep_latest(checks: impl Iterator<Item = Check>) -> Vec<Check> {
         }
     }
     latest
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingIssuesResponse {
-    repository: Option<ClosingRepoNode>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingRepoNode {
-    pull_request: Option<ClosingPullNode>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingPullNode {
-    state: String,
-    head_ref_oid: String,
-    #[serde(default)]
-    head_ref_name: String,
-    #[serde(default)]
-    updated_at: Option<String>,
-    closing_issues_references: Option<ClosingRefs>,
-}
-
-impl ClosingPullNode {
-    fn into_links(self, repo: &str) -> PullClosingLinks {
-        let open = self.state.eq_ignore_ascii_case("open");
-        let Some(refs) = self.closing_issues_references else {
-            return PullClosingLinks {
-                open,
-                head_sha: self.head_ref_oid,
-                head_ref: self.head_ref_name,
-                updated_at: self.updated_at,
-                issues: Vec::new(),
-                complete: false,
-            };
-        };
-        let mut complete = !refs.page_info.has_next_page;
-        let mut issues = Vec::new();
-        for item in refs.nodes {
-            let Some(issue) = item else {
-                complete = false;
-                continue;
-            };
-            let Some(repo_name) = issue
-                .repository
-                .map(|r| r.name_with_owner)
-                .filter(|name| !name.is_empty())
-            else {
-                complete = false;
-                continue;
-            };
-            if issue.number == 0 {
-                complete = false;
-                continue;
-            }
-            if repo_name.eq_ignore_ascii_case(repo) {
-                issues.push(issue.number);
-            }
-        }
-        issues.sort_unstable();
-        issues.dedup();
-        PullClosingLinks {
-            open,
-            head_sha: self.head_ref_oid,
-            head_ref: self.head_ref_name,
-            updated_at: self.updated_at,
-            issues,
-            complete,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingRefs {
-    page_info: ClosingPageInfo,
-    nodes: Vec<Option<ClosingIssueRefNode>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingPageInfo {
-    has_next_page: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingIssueRefNode {
-    number: u64,
-    repository: Option<ClosingRepoName>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClosingRepoName {
-    name_with_owner: String,
 }

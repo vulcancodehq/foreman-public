@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use foreman_contract::body::section;
 use foreman_contract::evidence::{EvidenceRepeat, failure_reasons};
 use foreman_contract::health::VISUAL_QA_CONTEXTS;
-use foreman_contract::pr_attention::branch_issue;
+use foreman_contract::pr_attention::{ArmedPullLive, ArmedPullObserved, armed_pull_linked_issues};
 use foreman_protocol::{LaneState, RepoLaneRow};
 
 use super::lanes::{gate_status, occupies_slot};
@@ -87,50 +87,59 @@ impl Engine {
     /// empty (default), every armed PR in the repository is protected.
     async fn should_protect_armed_pull(&self, pass: &Pass, pull: &Pull) -> bool {
         let protect_labels = &self.config.pr_only_protect_labels;
-        if protect_labels.is_empty() {
-            return true;
-        }
-        if pass
-            .lanes
-            .iter()
-            .any(|lane| lane.pr_number == Some(pull.number))
+        if protect_labels.is_empty()
+            || pass
+                .lanes
+                .iter()
+                .any(|lane| lane.pr_number == Some(pull.number))
         {
             return true;
         }
         let Ok(links) = self.github.closing_issues(pull.number).await else {
             return true;
         };
-        if !links.open
-            || !links.complete
-            || !links.head_sha.eq_ignore_ascii_case(&pull.head.sha)
-            || is_stale_pull_links(pull.updated_at.as_deref(), links.updated_at.as_deref())
-            || links.head_ref.is_empty()
-            || pull.head.name.is_empty()
-            || links.head_ref != pull.head.name
-            || links.issues.is_empty()
-        {
+        let unbound_lanes: BTreeSet<u64> = pass
+            .lanes
+            .iter()
+            .filter(|lane| {
+                lane.pr_number.is_none()
+                    && !matches!(lane.state, LaneState::Retired | LaneState::Merged)
+            })
+            .map(|lane| lane.issue)
+            .collect();
+        let observed = ArmedPullObserved {
+            head_sha: &pull.head.sha,
+            branch: &pull.head.name,
+            updated_at: pull
+                .updated_at
+                .as_deref()
+                .and_then(foreman_store::parse_rfc3339_to_unix)
+                .unwrap_or_default(),
+            closing_issues: &[],
+        };
+        let live = ArmedPullLive {
+            open: links.open,
+            head_sha: &links.head_sha,
+            branch: &links.head_ref,
+            updated_at: links
+                .updated_at
+                .as_deref()
+                .and_then(foreman_store::parse_rfc3339_to_unix)
+                .unwrap_or_default(),
+            closing_issues: &links.issues,
+            complete: links.complete,
+        };
+        let Some(linked) = armed_pull_linked_issues(&observed, &live, &unbound_lanes) else {
             return true;
-        }
-        let mut linked: BTreeSet<u64> = links.issues.into_iter().collect();
-        if let Some(num) = branch_issue(&links.head_ref) {
-            linked.insert(num);
-        }
-        if let Some(num) = branch_issue(&pull.head.name) {
-            linked.insert(num);
-        }
-        if pass.lanes.iter().any(|lane| {
-            lane.pr_number.is_none()
-                && !matches!(lane.state, LaneState::Retired | LaneState::Merged)
-                && linked.contains(&lane.issue)
-        }) {
-            return true;
-        }
+        };
         for number in linked {
-            let Ok(live) = self.github.issue(number).await else {
+            let Ok(live_issue) = self.github.issue(number).await else {
                 return true;
             };
-            if protect_labels.iter().any(|lbl| live.issue.has_label(lbl))
-                || self.goal.admit(&live.issue).is_ok()
+            if protect_labels
+                .iter()
+                .any(|lbl| live_issue.issue.has_label(lbl))
+                || self.goal.admit(&live_issue.issue).is_ok()
             {
                 return true;
             }
@@ -309,16 +318,6 @@ fn has_receipts(pass: &Pass, pull: &Pull) -> bool {
         && !is_clear(&as_failures, EvidenceRepeat::EveryHead)
         && is_clear(body, EvidenceRepeat::EveryHead)
         && is_clear(body, EvidenceRepeat::from_config(&pass.repo_config))
-}
-
-fn is_stale_pull_links(observed_at: Option<&str>, live_at: Option<&str>) -> bool {
-    let Some(observed_unix) = observed_at.and_then(foreman_store::parse_rfc3339_to_unix) else {
-        return true;
-    };
-    let Some(live_unix) = live_at.and_then(foreman_store::parse_rfc3339_to_unix) else {
-        return true;
-    };
-    live_unix < observed_unix
 }
 
 fn diff_status(pass: &Pass, files: &[PullFile]) -> Option<AlertStatus> {

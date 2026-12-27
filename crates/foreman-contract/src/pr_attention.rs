@@ -1,6 +1,6 @@
 //! Evaluates pull-request attention from current evidence and an injected clock.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use foreman_protocol::gates::{GateState, GateStatus, VerificationGate, all_gates_passed};
@@ -33,6 +33,118 @@ pub fn is_gate_label(label: &str) -> bool {
 pub fn branch_issue(head_ref_name: &str) -> Option<u64> {
     let caps = static_regex!(r"^[a-z]+/([1-9]\d*)-[^/]+$").captures(head_ref_name)?;
     caps[1].parse::<u64>().ok()
+}
+
+/// Decodes a GraphQL `closingIssuesReferences` connection for `repo`.
+///
+/// Returns `(same_repo_issues, complete)`. `complete` is `true` only when `pageInfo.hasNextPage`
+/// is explicitly `false` and every node is a valid non-null issue reference with `number > 0` and
+/// a non-empty `repository.nameWithOwner`.
+pub fn decode_closing_issues_connection(
+    raw: Option<&serde_json::Value>,
+    repo: &str,
+) -> (Vec<u64>, bool) {
+    let Some(obj) = raw.and_then(serde_json::Value::as_object) else {
+        return (Vec::new(), false);
+    };
+    let has_next_page = obj
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(serde_json::Value::as_bool);
+    let Some(nodes) = obj.get("nodes").and_then(serde_json::Value::as_array) else {
+        return (Vec::new(), false);
+    };
+    let mut complete = has_next_page == Some(false);
+    let mut issues = Vec::new();
+    for item in nodes {
+        let Some(node) = item.as_object() else {
+            complete = false;
+            continue;
+        };
+        let Some(number) = node
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+        else {
+            complete = false;
+            continue;
+        };
+        match node
+            .get("repository")
+            .and_then(|r| r.get("nameWithOwner"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            Some(owner_repo) => {
+                if owner_repo.eq_ignore_ascii_case(repo) {
+                    issues.push(number);
+                }
+            }
+            None => {
+                complete = false;
+                issues.push(number);
+            }
+        }
+    }
+    issues.sort_unstable();
+    issues.dedup();
+    (issues, complete)
+}
+
+/// Previously observed open armed pull request metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct ArmedPullObserved<'a> {
+    pub head_sha: &'a str,
+    pub branch: &'a str,
+    pub updated_at: i64,
+    pub closing_issues: &'a [u64],
+}
+
+/// Live GitHub pull request metadata used to verify protective scope fail-closed.
+#[derive(Debug, Clone, Copy)]
+pub struct ArmedPullLive<'a> {
+    pub open: bool,
+    pub head_sha: &'a str,
+    pub branch: &'a str,
+    pub updated_at: i64,
+    pub closing_issues: &'a [u64],
+    pub complete: bool,
+}
+
+/// Fail-closed protective scope check shared by `foremand` and `foreman-coordinatord`.
+///
+/// Returns `None` when the armed PR must be protected immediately (stale, incomplete, missing
+/// links, mismatched head/branch, or plausibly matching an unbound local lane). Returns
+/// `Some(linked)` with the complete union of closing and branch issues when the caller only needs
+/// to check those issues' live labels against its protective scope.
+pub fn armed_pull_linked_issues(
+    observed: &ArmedPullObserved<'_>,
+    live: &ArmedPullLive<'_>,
+    unbound_lane_issues: &BTreeSet<u64>,
+) -> Option<BTreeSet<u64>> {
+    if !live.open
+        || !live.complete
+        || live.head_sha.is_empty()
+        || observed.head_sha.is_empty()
+        || !live.head_sha.eq_ignore_ascii_case(observed.head_sha)
+        || observed.updated_at <= 0
+        || live.updated_at < observed.updated_at
+        || live.branch.is_empty()
+        || observed.branch.is_empty()
+        || live.branch != observed.branch
+        || live.closing_issues.is_empty()
+    {
+        return None;
+    }
+    let mut linked: BTreeSet<u64> = live.closing_issues.iter().copied().collect();
+    linked.extend(observed.closing_issues.iter().copied());
+    if let Some(num) = branch_issue(live.branch) {
+        linked.insert(num);
+    }
+    if linked.iter().any(|num| unbound_lane_issues.contains(num)) {
+        return None;
+    }
+    Some(linked)
 }
 
 /// Discriminated lifecycle view of a lane for PR attention evaluation.
@@ -688,4 +800,158 @@ pub fn attention_fingerprint(record: &PrAttention, input: &AttentionInput) -> St
         }
     };
     format!("{}:{}:{discriminator}", record.pr, record.reason().as_str())
+}
+
+#[cfg(test)]
+mod armed_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decode_closing_issues_connection_handles_completeness_and_filtering() {
+        let same = |n: u64| json!({ "number": n, "repository": { "nameWithOwner": "acme/app" } });
+        let other = json!({ "number": 9, "repository": { "nameWithOwner": "other/repo" } });
+        for (label, raw, expected_issues, expected_complete) in [
+            ("missing", None, vec![], false),
+            (
+                "complete_dedup",
+                Some(
+                    json!({ "pageInfo": { "hasNextPage": false }, "nodes": [same(20), same(10), same(10), other] }),
+                ),
+                vec![10, 20],
+                true,
+            ),
+            (
+                "truncated",
+                Some(json!({ "pageInfo": { "hasNextPage": true }, "nodes": [same(10)] })),
+                vec![10],
+                false,
+            ),
+            (
+                "null_node",
+                Some(json!({ "pageInfo": { "hasNextPage": false }, "nodes": [same(10), null] })),
+                vec![10],
+                false,
+            ),
+            (
+                "missing_repo",
+                Some(json!({ "pageInfo": { "hasNextPage": false }, "nodes": [{ "number": 10 }] })),
+                vec![10],
+                false,
+            ),
+            (
+                "zero_number",
+                Some(json!({ "pageInfo": { "hasNextPage": false }, "nodes": [same(0)] })),
+                vec![],
+                false,
+            ),
+        ] {
+            assert_eq!(
+                decode_closing_issues_connection(raw.as_ref(), "acme/app"),
+                (expected_issues, expected_complete),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn armed_pull_linked_issues_fails_closed_on_stale_incomplete_or_unbound_lane() {
+        let base_obs = ArmedPullObserved {
+            head_sha: "aaaa",
+            branch: "fix/10-bug",
+            updated_at: 100,
+            closing_issues: &[10],
+        };
+        let base_live = ArmedPullLive {
+            open: true,
+            head_sha: "AAAA",
+            branch: "fix/10-bug",
+            updated_at: 100,
+            closing_issues: &[10],
+            complete: true,
+        };
+        assert_eq!(
+            armed_pull_linked_issues(&base_obs, &base_live, &BTreeSet::new()),
+            Some(BTreeSet::from([10]))
+        );
+        assert_eq!(
+            armed_pull_linked_issues(&base_obs, &base_live, &BTreeSet::from([10])),
+            None
+        );
+        for (label, obs, live) in [
+            (
+                "closed",
+                base_obs,
+                ArmedPullLive {
+                    open: false,
+                    ..base_live
+                },
+            ),
+            (
+                "incomplete",
+                base_obs,
+                ArmedPullLive {
+                    complete: false,
+                    ..base_live
+                },
+            ),
+            (
+                "head_mismatch",
+                base_obs,
+                ArmedPullLive {
+                    head_sha: "bbbb",
+                    ..base_live
+                },
+            ),
+            (
+                "empty_head_sha",
+                ArmedPullObserved {
+                    head_sha: "",
+                    ..base_obs
+                },
+                ArmedPullLive {
+                    head_sha: "",
+                    ..base_live
+                },
+            ),
+            (
+                "non_positive_observed_updated_at",
+                ArmedPullObserved {
+                    updated_at: 0,
+                    ..base_obs
+                },
+                base_live,
+            ),
+            (
+                "stale",
+                base_obs,
+                ArmedPullLive {
+                    updated_at: 99,
+                    ..base_live
+                },
+            ),
+            (
+                "branch_mismatch",
+                base_obs,
+                ArmedPullLive {
+                    branch: "fix/11-other",
+                    ..base_live
+                },
+            ),
+            (
+                "empty_closing",
+                base_obs,
+                ArmedPullLive {
+                    closing_issues: &[],
+                    ..base_live
+                },
+            ),
+        ] {
+            assert_eq!(
+                armed_pull_linked_issues(&obs, &live, &BTreeSet::new()),
+                None,
+                "{label}"
+            );
+        }
+    }
 }

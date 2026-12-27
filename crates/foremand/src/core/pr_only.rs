@@ -7,6 +7,7 @@ use std::time::Duration;
 use foreman_contract::config::parse_config;
 use foreman_contract::health::VISUAL_QA_CONTEXTS;
 use foreman_contract::pr_attention::PrAttention;
+use foreman_contract::pr_attention::{ArmedPullLive, ArmedPullObserved, armed_pull_linked_issues};
 use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
 use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION, RelayPolicy};
@@ -20,7 +21,6 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::ingress::{required_checks, verification_blocks_parking};
 use crate::lifecycle::linked_pull;
-use crate::tracker_body::branch_issue;
 use crate::tracker_ops::approved_at_head;
 
 const POLICY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -361,13 +361,11 @@ impl DaemonCore {
     ) -> bool {
         let issues = &rows.issues;
         let lanes = &rows.lanes;
-        if protect_labels.is_empty() {
-            return true;
-        }
-        if lanes
-            .iter()
-            .filter(|lane| !lane.retired_without_process())
-            .any(|lane| may_own(lane.issue, lane.pr_number, pull))
+        if protect_labels.is_empty()
+            || lanes
+                .iter()
+                .filter(|lane| !lane.retired_without_process())
+                .any(|lane| may_own(lane.issue, lane.pr_number, pull))
         {
             return true;
         }
@@ -377,33 +375,28 @@ impl DaemonCore {
         let Ok(live) = github.live_pull(pull.number).await else {
             return true;
         };
-        if !live.state.eq_ignore_ascii_case("open")
-            || !live.head_sha.eq_ignore_ascii_case(&pull.head_sha)
-            || !live.closing_issues_complete
-            || pull.updated_at <= 0
-            || live.updated_at < pull.updated_at
-            || live.branch.is_empty()
-            || pull.branch.is_empty()
-            || live.branch != pull.branch
-            || live.closing_issues.is_empty()
-        {
+        let unbound_lanes: BTreeSet<u64> = lanes
+            .iter()
+            .filter(|lane| !lane.retired_without_process() && lane.pr_number.is_none())
+            .map(|lane| lane.issue)
+            .collect();
+        let observed = ArmedPullObserved {
+            head_sha: &pull.head_sha,
+            branch: &pull.branch,
+            updated_at: pull.updated_at,
+            closing_issues: &pull.closing_issues,
+        };
+        let live_view = ArmedPullLive {
+            open: live.state.eq_ignore_ascii_case("open"),
+            head_sha: &live.head_sha,
+            branch: &live.branch,
+            updated_at: live.updated_at,
+            closing_issues: &live.closing_issues,
+            complete: live.closing_issues_complete,
+        };
+        let Some(linked) = armed_pull_linked_issues(&observed, &live_view, &unbound_lanes) else {
             return true;
-        }
-        let mut linked: BTreeSet<u64> = live.closing_issues.into_iter().collect();
-        linked.extend(pull.closing_issues.iter().copied());
-        if let Some(branch_num) = branch_issue(&live.branch) {
-            linked.insert(branch_num);
-        }
-        if let Some(branch_num) = branch_issue(&pull.branch) {
-            linked.insert(branch_num);
-        }
-        if lanes.iter().any(|lane| {
-            !lane.retired_without_process()
-                && lane.pr_number.is_none()
-                && linked.contains(&lane.issue)
-        }) {
-            return true;
-        }
+        };
         let has_protected_label = |labels: &[String]| {
             protect_labels
                 .iter()

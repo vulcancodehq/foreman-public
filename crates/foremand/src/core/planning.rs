@@ -9,7 +9,7 @@ use foreman_contract::goal::{
     resolve_goal, resolve_goal_including_closed, under_only_roots,
 };
 use foreman_contract::planner::GoalOutcome;
-use foreman_contract::snapshot::{BaseComparison, Issue, MainCommit, Snapshot};
+use foreman_contract::snapshot::{BaseComparison, MainCommit, Snapshot};
 use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureReview, goal_closure_review};
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
@@ -162,22 +162,83 @@ fn positive_goal_overrides(goal: Option<&GoalInput>) -> GoalOverrides {
     out
 }
 
+/// Effective `default_exclude_labels` policy for one `(repo, goal)` evaluation, computed in a
+/// single pass over the goal AST.
+pub(crate) struct LabelExclusionPolicy {
+    labels: Vec<String>,
+    overridden_issues: HashSet<u64>,
+}
+
+impl LabelExclusionPolicy {
+    pub(crate) fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub(crate) fn into_labels(self) -> Vec<String> {
+        self.labels
+    }
+
+    fn matching_label(&self, issue: u64, labels: &[String]) -> Option<&str> {
+        if self.labels.is_empty() || self.overridden_issues.contains(&issue) {
+            return None;
+        }
+        self.labels
+            .iter()
+            .find(|target| labels.iter().any(|lbl| lbl.eq_ignore_ascii_case(target)))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn reason_for(&self, issue: u64, labels: &[String]) -> Option<String> {
+        self.matching_label(issue, labels)
+            .map(|label| format!("#{issue} is excluded by default_exclude_labels (`{label}`)"))
+    }
+
+    pub(crate) fn excluded_numbers<'a>(
+        &self,
+        issues: impl IntoIterator<Item = (u64, &'a [String])>,
+    ) -> HashSet<u64> {
+        if self.labels.is_empty() {
+            return HashSet::new();
+        }
+        issues
+            .into_iter()
+            .filter(|(number, labels)| self.matching_label(*number, labels).is_some())
+            .map(|(number, _)| number)
+            .collect()
+    }
+}
+
 impl DaemonCore {
+    pub(crate) fn label_exclusion_policy(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+    ) -> LabelExclusionPolicy {
+        let configured = self.config.default_exclude_labels_for(repo);
+        if configured.is_empty() {
+            return LabelExclusionPolicy {
+                labels: Vec::new(),
+                overridden_issues: HashSet::new(),
+            };
+        }
+        let overrides = positive_goal_overrides(goal);
+        let labels = configured
+            .into_iter()
+            .filter(|label| !overrides.labels.contains(&label.to_ascii_lowercase()))
+            .collect();
+        LabelExclusionPolicy {
+            labels,
+            overridden_issues: overrides.issues,
+        }
+    }
+
     /// Active `default_exclude_labels` for `repo` after removing labels explicitly selected by `goal`.
     pub(crate) fn effective_exclude_labels(
         &self,
         repo: &str,
         goal: Option<&GoalInput>,
     ) -> Vec<String> {
-        let configured = self.config.default_exclude_labels_for(repo);
-        if configured.is_empty() {
-            return Vec::new();
-        }
-        let overrides = positive_goal_overrides(goal);
-        configured
-            .into_iter()
-            .filter(|label| !overrides.labels.contains(&label.to_ascii_lowercase()))
-            .collect()
+        self.label_exclusion_policy(repo, goal).into_labels()
     }
 
     /// Returns a human-readable refusal reason if `issue` carries an active excluded label not
@@ -189,15 +250,8 @@ impl DaemonCore {
         labels: &[String],
         goal: Option<&GoalInput>,
     ) -> Option<String> {
-        let overrides = positive_goal_overrides(goal);
-        if overrides.issues.contains(&issue) {
-            return None;
-        }
-        let excluded = self.effective_exclude_labels(repo, goal);
-        excluded
-            .into_iter()
-            .find(|target| labels.iter().any(|lbl| lbl.eq_ignore_ascii_case(target)))
-            .map(|label| format!("#{issue} is excluded by default_exclude_labels (`{label}`)"))
+        self.label_exclusion_policy(repo, goal)
+            .reason_for(issue, labels)
     }
 
     /// Verifies live GitHub labels for `issues` whenever `default_exclude_labels` is active for
@@ -208,14 +262,14 @@ impl DaemonCore {
         issues: &[u64],
         goal: Option<&GoalInput>,
     ) -> ForemandResult<()> {
-        if self.effective_exclude_labels(repo, goal).is_empty() {
+        let policy = self.label_exclusion_policy(repo, goal);
+        if policy.labels().is_empty() {
             return Ok(());
         }
-        let overrides = positive_goal_overrides(goal);
         let to_check: Vec<u64> = issues
             .iter()
             .copied()
-            .filter(|number| !overrides.issues.contains(number))
+            .filter(|number| !policy.overridden_issues.contains(number))
             .collect();
         if to_check.is_empty() {
             return Ok(());
@@ -228,7 +282,7 @@ impl DaemonCore {
                     "#{number} labels are incomplete on GitHub; cannot verify default_exclude_labels"
                 )));
             }
-            if let Some(reason) = self.excluded_issue_reason(repo, number, &live.labels, goal) {
+            if let Some(reason) = policy.reason_for(number, &live.labels) {
                 return Err(ForemandError::OutsideGoal(reason));
             }
         }
@@ -241,45 +295,8 @@ impl DaemonCore {
         issues: &[IssueRecord],
         goal: Option<&GoalInput>,
     ) -> HashSet<u64> {
-        let excluded = self.effective_exclude_labels(repo, goal);
-        if excluded.is_empty() {
-            return HashSet::new();
-        }
-        let overrides = positive_goal_overrides(goal);
-        issues
-            .iter()
-            .filter(|issue| {
-                !overrides.issues.contains(&issue.number)
-                    && excluded.iter().any(|target| {
-                        issue
-                            .labels
-                            .iter()
-                            .any(|lbl| lbl.eq_ignore_ascii_case(target))
-                    })
-            })
-            .map(|issue| issue.number)
-            .collect()
-    }
-
-    pub(crate) fn excluded_snapshot_issue_numbers(
-        &self,
-        repo: &str,
-        issues: &[Issue],
-        goal: Option<&GoalInput>,
-    ) -> HashSet<u64> {
-        let excluded = self.effective_exclude_labels(repo, goal);
-        if excluded.is_empty() {
-            return HashSet::new();
-        }
-        let overrides = positive_goal_overrides(goal);
-        issues
-            .iter()
-            .filter(|issue| {
-                !overrides.issues.contains(&issue.number)
-                    && excluded.iter().any(|target| issue.has_label(target))
-            })
-            .map(|issue| issue.number)
-            .collect()
+        self.label_exclusion_policy(repo, goal)
+            .excluded_numbers(issues.iter().map(|i| (i.number, i.labels.as_slice())))
     }
     pub fn relation_completeness(&self, repo: &str) -> RelationCompleteness {
         let key = canonical_repo_key(repo);

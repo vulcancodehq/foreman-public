@@ -129,9 +129,14 @@ pub async fn handle_refine_next(
     let goal = parse_goal_param(p.goal.as_ref())?;
     let today = resolve_today(core, p.today.as_deref())?;
     let (_repo_rec, cfg, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
-    let excluded_labels = core.effective_exclude_labels(&repo, goal.as_ref());
-    let excluded_issues =
-        core.excluded_snapshot_issue_numbers(&repo, &snapshot.issues, goal.as_ref());
+    let policy = core.label_exclusion_policy(&repo, goal.as_ref());
+    let excluded_issues = policy.excluded_numbers(
+        snapshot
+            .issues
+            .iter()
+            .map(|i| (i.number, i.labels.as_slice())),
+    );
+    let excluded_labels = policy.into_labels();
     let scope = goal
         .as_ref()
         .map(|goal| resolve_goal(&snapshot, goal).map_err(|e| ForemandError::Plan(e.to_string())))

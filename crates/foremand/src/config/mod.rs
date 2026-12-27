@@ -219,7 +219,7 @@ impl PrOnlyProtectLabels {
     pub fn labels_for(&self, repo: &str) -> Vec<String> {
         match self {
             Self::None => Vec::new(),
-            Self::Global(labels) => dedup_labels(labels),
+            Self::Global(labels) => dedup_labels(labels.iter().map(String::as_str)),
             Self::PerRepo(map) => repo_labels_for(map, repo),
         }
     }
@@ -662,14 +662,7 @@ impl DaemonConfig {
         match &self.pr_only_protect_labels {
             PrOnlyProtectLabels::None => Ok(()),
             PrOnlyProtectLabels::Global(labels) => {
-                for label in labels {
-                    if label.trim().is_empty() || label.len() > 256 {
-                        return Err(cfg_err(
-                            "pr_only_protect_labels entries must be non-empty strings of at most 256 bytes",
-                        ));
-                    }
-                }
-                Ok(())
+                validate_label_list("pr_only_protect_labels entries", labels)
             }
             PrOnlyProtectLabels::PerRepo(map) => {
                 self.validate_repo_label_map("pr_only_protect_labels", map)
@@ -693,13 +686,7 @@ impl DaemonConfig {
                     "{field} contains duplicate repository {canonical}"
                 )));
             }
-            for label in labels {
-                if label.trim().is_empty() || label.len() > 256 {
-                    return Err(cfg_err(format!(
-                        "{field}.{repo} labels must be non-empty strings of at most 256 bytes"
-                    )));
-                }
-            }
+            validate_label_list(&format!("{field}.{repo} labels"), labels)?;
         }
         Ok(())
     }
@@ -757,7 +744,19 @@ fn cfg_err(reason: impl Into<String>) -> ForemandError {
     }
 }
 
-fn dedup_labels(configured: &[String]) -> Vec<String> {
+fn validate_label_list(subject: &str, labels: &[String]) -> ForemandResult<()> {
+    if labels
+        .iter()
+        .any(|label| label.trim().is_empty() || label.len() > 256)
+    {
+        return Err(cfg_err(format!(
+            "{subject} must be non-empty strings of at most 256 bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn dedup_labels<'a>(configured: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut labels = Vec::new();
     for label in configured {
         let trimmed = label.trim();
@@ -773,24 +772,15 @@ fn dedup_labels(configured: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn repo_labels_for(map: &BTreeMap<String, Vec<String>>, repo: &str) -> Vec<String> {
-    let canonical = RepoSlug::parse(repo)
-        .map(|slug| slug.canonical_key())
-        .unwrap_or_else(|_| repo.to_ascii_lowercase());
-    let mut labels = Vec::new();
-    for (key, configured) in map {
-        let key_canon = RepoSlug::parse(key)
+    let canonical = |name: &str| {
+        RepoSlug::parse(name)
             .map(|slug| slug.canonical_key())
-            .unwrap_or_else(|_| key.to_ascii_lowercase());
-        if key_canon == canonical {
-            for label in dedup_labels(configured) {
-                if !labels
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(&label))
-                {
-                    labels.push(label);
-                }
-            }
-        }
-    }
-    labels
+            .unwrap_or_else(|_| name.to_ascii_lowercase())
+    };
+    let target = canonical(repo);
+    dedup_labels(
+        map.iter()
+            .filter(|(key, _)| canonical(key) == target)
+            .flat_map(|(_, configured)| configured.iter().map(String::as_str)),
+    )
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use foreman_contract::config::MergeMethod;
+use foreman_contract::pr_attention::decode_closing_issues_connection;
 use foreman_contract::snapshot::{BaseComparison, ComparisonStatus};
 use foreman_github::GitHubError;
 use foreman_protocol::{MergeableLocal, is_zero_sha, validate_commit_sha};
@@ -11,8 +12,8 @@ use serde_json::{Value, json};
 use crate::error::{ForemandError, ForemandResult};
 
 use super::{
-    GitHubGateway, IssueReference, NumberedItem, RepositoryName, WriteMethod, decode_items,
-    default_if_invalid, response_at,
+    GitHubGateway, NumberedItem, RepositoryName, WriteMethod, decode_items, default_if_invalid,
+    response_at,
 };
 
 const PULL_ID_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { id } } }";
@@ -424,7 +425,7 @@ impl Comparison {
 impl PullNode {
     fn into_pull(self, repo: &str) -> LivePull {
         let (closing_issues, closing_issues_complete) =
-            decode_closing_issues(self.closing_issues_references, repo);
+            decode_closing_issues_connection(self.closing_issues_references.as_ref(), repo);
         LivePull {
             state: self
                 .state
@@ -461,47 +462,6 @@ impl PullNode {
             closing_issues_complete,
         }
     }
-}
-
-fn decode_closing_issues(raw: Option<Value>, repo: &str) -> (Vec<u64>, bool) {
-    let Some(Value::Object(obj)) = raw else {
-        return (Vec::new(), false);
-    };
-    let has_next_page = obj
-        .get("pageInfo")
-        .and_then(|p| p.get("hasNextPage"))
-        .and_then(Value::as_bool);
-    let Some(nodes) = obj.get("nodes").and_then(Value::as_array) else {
-        return (Vec::new(), false);
-    };
-    let mut complete = has_next_page == Some(false);
-    let mut issues = Vec::new();
-    for item in nodes {
-        let Ok(issue) = IssueReference::deserialize(item) else {
-            complete = false;
-            continue;
-        };
-        if issue.number == 0 {
-            complete = false;
-            continue;
-        }
-        match issue
-            .repository
-            .as_ref()
-            .map(|r| r.name_with_owner.as_str())
-        {
-            Some(owner_repo) if !owner_repo.is_empty() => {
-                if owner_repo.eq_ignore_ascii_case(repo) {
-                    issues.push(issue.number);
-                }
-            }
-            _ => {
-                complete = false;
-                issues.push(issue.number);
-            }
-        }
-    }
-    (issues, complete)
 }
 
 impl GitHubGateway<'_> {

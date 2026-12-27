@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::support::{
     DRAFT, Facts, HEAD, ISSUE, JUDGE, Launch, MAIN, NOW, PR, REPO, REPO_CONFIG, World, check, file,
-    issue, pass_verdict,
+    issue, pass_verdict, verdict,
 };
 
 fn refused(world: &World) -> bool {
@@ -94,11 +94,18 @@ fn a_filed_bug_becomes_one_verified_lane_and_one_handoff() {
             .calls
             .iter()
             .filter(|(op, _)| op == "refine.apply")
-            .map(|(_, params)| (params["dry_run"].clone(), params["draft_body"].clone()))
+            .map(|(_, params)| {
+                let fields = ["dry_run", "draft_body", "verified_sha256"];
+                fields.map(|field| params[field].clone())
+            })
             .collect();
+        let sha256 = foreman_contract::sha256::sha256_hex(DRAFT.as_bytes());
         assert_eq!(
             applied,
-            [(json!(true), json!(DRAFT)), (json!(false), json!(DRAFT))]
+            [
+                [json!(true), json!(DRAFT), Value::Null],
+                [json!(false), json!(DRAFT), json!(sha256)],
+            ]
         );
         let refined = facts.issues[&ISSUE]["body"].as_str().unwrap();
         assert!(valid_foreman_block(refined).unwrap().lane.is_some());
@@ -168,10 +175,14 @@ fn nothing_actionable_in_scope_asks_no_judge() {
 #[test]
 fn a_draft_that_cannot_be_trusted_is_never_applied() {
     let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
-    let revise =
-        json!({"verdict": "revise", "findings": [finding], "touches": [], "open_questions": false});
-    let touching = |path: &str| json!({"verdict": "pass", "findings": [], "touches": [path], "open_questions": false});
-    let blocked = json!({"verdict": "pass", "findings": [], "touches": [], "open_questions": true});
+    let revise = verdict(json!({"verdict": "revise", "findings": [finding]}));
+    let touching = |path: &str| verdict(json!({"touches": [path]}));
+    let blocked = verdict(json!({"founder_questions": true, "questions": ["Which limit?"]}));
+    let unflagged = verdict(json!({
+        "investigation_questions": true, "questions": ["Who calls it? Founder call: which limit?"],
+    }));
+    let blocked_revise =
+        verdict(json!({"verdict": "revise", "findings": [finding], "founder_questions": true}));
     let drafted = json!({"draft_markdown": DRAFT});
     let without_lane = json!({"draft_markdown": "## Choices made\n\n- x"});
     for (name, draft, verdict, wakes, alert) in [
@@ -186,7 +197,7 @@ fn a_draft_that_cannot_be_trusted_is_never_applied() {
             "no lane block",
             without_lane,
             pass_verdict(),
-            2,
+            3,
             "needs_decision",
         ),
         (
@@ -204,9 +215,23 @@ fn a_draft_that_cannot_be_trusted_is_never_applied() {
             "needs_decision",
         ),
         (
-            "open question",
+            "founder question",
             drafted.clone(),
             blocked,
+            2,
+            "needs_decision",
+        ),
+        (
+            "founder question flagged as an investigation",
+            drafted.clone(),
+            unflagged,
+            2,
+            "needs_decision",
+        ),
+        (
+            "founder question beside findings",
+            drafted.clone(),
+            blocked_revise,
             2,
             "needs_decision",
         ),
@@ -277,20 +302,25 @@ fn record_logs() {
     LOG.take();
 }
 
-fn verifications() -> Vec<Value> {
+fn refinements(message: &str) -> Vec<Value> {
     String::from_utf8(LOG.take())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|event| event["target"] == "foreman_coordinatord::refine")
         .map(|mut event| event["fields"].take())
+        .filter(|fields| fields["message"] == message)
         .collect()
 }
 
 #[test]
 fn each_verification_logs_what_only_the_verifier_found() {
     let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
-    let answer = |verdict: &str, findings: &[&Value], touches: &[&str], open_questions: bool| json!({"verdict": verdict, "findings": findings, "touches": touches, "open_questions": open_questions});
+    let answer = |result: &str, findings: &[&Value], touches: &[&str], founder: bool| {
+        verdict(json!({
+            "verdict": result, "findings": findings, "touches": touches, "founder_questions": founder,
+        }))
+    };
     let logged =
         |round: u8, verdict: &str, findings: u8, only: u8, gates: [bool; 2], open: bool| {
             let [visual, migration] = gates;
@@ -307,28 +337,22 @@ fn each_verification_logs_what_only_the_verifier_found() {
                 "verifier_only_gate_hit": visual || migration,
                 "verifier_only_visual_gate_hit": visual,
                 "verifier_only_migration_gate_hit": migration,
-                "open_questions": open,
+                "founder_questions": open,
+                "investigation_questions": false,
+                "lint_repairs_used": 0,
             })
         };
     let drafted = "web/server/listing.ts";
     let (ui, sql) = ("web/app/page.tsx", "db/migrations/2.sql");
     let no_gate = [false, false];
-    for (name, touch, answers, expected) in [
+    for (name, answers, expected) in [
         (
-            "drafted at the migration gate, held at the visual gate",
-            sql,
+            "held at the visual gate",
             vec![answer("pass", &[], &[ui], false)],
             vec![logged(1, "pass", 0, 1, [true, false], false)],
         ),
         (
-            "drafted at the visual gate, held at the migration gate too",
-            ui,
-            vec![answer("pass", &[], &[sql], false)],
-            vec![logged(1, "pass", 0, 1, [false, true], false)],
-        ),
-        (
             "revised, then passed",
-            drafted,
             vec![
                 answer("revise", &[&finding], &["web/server/cache.ts"], false),
                 answer("pass", &[], &["./web//server/listing.ts"], false),
@@ -339,14 +363,12 @@ fn each_verification_logs_what_only_the_verifier_found() {
             ],
         ),
         (
-            "held at a gate",
-            drafted,
+            "held at the migration gate",
             vec![answer("pass", &[], &[sql], false)],
             vec![logged(1, "pass", 0, 1, [false, true], false)],
         ),
         (
             "held for a question",
-            drafted,
             vec![answer("pass", &[], &[drafted], true)],
             vec![logged(1, "pass", 0, 0, no_gate, true)],
         ),
@@ -354,17 +376,16 @@ fn each_verification_logs_what_only_the_verifier_found() {
         let world = World::new();
         world.facts().candidates = vec![ISSUE];
         let answers = Mutex::new(answers.into_iter());
-        let draft = DRAFT.replacen("web/server/listing.ts", touch, 1);
         world.answer(move |request| {
             Ok(match request.role {
-                JudgeRole::Drafter => json!({"draft_markdown": draft}),
+                JudgeRole::Drafter => json!({"draft_markdown": DRAFT}),
                 _ => answers.lock().unwrap().next().unwrap(),
             })
         });
         let engine = world.started();
         record_logs();
         world.pass(&engine).unwrap();
-        assert_eq!(verifications(), expected, "{name}");
+        assert_eq!(refinements("verified a draft"), expected, "{name}");
     }
 }
 
@@ -399,7 +420,8 @@ fn a_draft_needs_no_refresh_time_but_every_other_lane_field_is_checked() {
         });
         let engine = world.started();
         world.pass(&engine).unwrap();
-        assert_eq!(world.wakes(), 2, "{name}");
+        let wakes = if alert.is_some() { 1 } else { 2 };
+        assert_eq!(world.wakes(), wakes, "{name}");
         let applied: Vec<_> = world
             .facts()
             .calls
@@ -470,6 +492,558 @@ fn a_draft_needs_no_refresh_time_but_every_other_lane_field_is_checked() {
         assert_eq!(correction["draft_markdown"], draft, "{name}");
         let evidence = correction["findings"][0]["evidence"].as_str().unwrap();
         assert!(evidence.contains(reason), "{name}: {evidence}");
+    }
+}
+
+fn gap(rule: &str) -> Value {
+    json!({"section": "Choices made", "rule": rule, "message": format!("{rule} fixture")})
+}
+
+/// The refusal that `foremand` answers for `gaps`, which it repeats as findings.
+fn gaps(rules: &[&str]) -> Value {
+    let findings = rules
+        .iter()
+        .map(|rule| format!("Choices made: {rule} fixture"));
+    json!({
+        "gaps": rules.iter().map(|rule| gap(rule)).collect::<Vec<_>>(),
+        "findings": findings.collect::<Vec<_>>(),
+    })
+}
+
+/// Answers with `drafts` in turn, and with `verdicts` in turn. The last one of each repeats.
+fn scripted(world: &World, drafts: Vec<String>, verdicts: Vec<Value>) {
+    let next = |used: &Mutex<usize>, len: usize| {
+        let mut used = used.lock().unwrap();
+        let index = (*used).min(len - 1);
+        *used += 1;
+        index
+    };
+    let (drafted, verified) = (Mutex::new(0), Mutex::new(0));
+    world.answer(move |request| {
+        Ok(match request.role {
+            JudgeRole::Drafter => {
+                json!({"draft_markdown": drafts[next(&drafted, drafts.len())]})
+            }
+            _ => verdicts[next(&verified, verdicts.len())].clone(),
+        })
+    });
+}
+
+fn roles(world: &World) -> Vec<JudgeRole> {
+    let asked = world.judge.asked.lock().unwrap();
+    asked.iter().map(|(role, _)| *role).collect()
+}
+
+fn hold_reasons() -> Vec<Value> {
+    let held = refinements("held a draft");
+    held.iter()
+        .map(|fields| fields["hold_reason"].clone())
+        .collect()
+}
+
+#[test]
+fn mechanical_refusals_are_repaired_before_one_verifier_sees_the_passing_bytes() {
+    use JudgeRole::{Drafter, Verifier};
+    let mut cases = vec![
+        (
+            "rule",
+            vec![gaps(&["evidence-plan"])],
+            None,
+            vec![Drafter, Drafter, Verifier],
+        ),
+        (
+            "two in a row",
+            vec![
+                gaps(&["refinement-path"]),
+                gaps(&["choice-contradiction", "scope-fanout"]),
+            ],
+            None,
+            vec![Drafter, Drafter, Drafter, Verifier],
+        ),
+        (
+            "exhausted",
+            vec![gaps(&["evidence-plan"]); 3],
+            None,
+            vec![Drafter; 3],
+        ),
+        (
+            "none allowed",
+            vec![gaps(&["evidence-plan"])],
+            Some(0),
+            vec![Drafter],
+        ),
+    ];
+    for finding in [
+        "missing or empty Choices made",
+        "missing Foreman",
+        "Foreman needs one yaml fence",
+        "draft Foreman must contain only lane",
+        "draft lane must not declare not_before or deadline",
+        "draft lane needs a quoted base SHA",
+        "draft contains HTML-escaped &lt; outside code; unescape the draft and apply again",
+        "invalid YAML: did not find expected key at line 3",
+        "invalid lane: reads is missing",
+        "draft has an unclosed fence at line 3 (```yaml); close it and apply again",
+        "unknown section: Notes",
+        "duplicate section: Foreman",
+        "malformed decision heading: Decision, soon",
+        "missing existing choice: \"Keep it\"; keep it or declare a Dropped choice with a reason",
+    ] {
+        let refusals = vec![json!({"findings": [finding]})];
+        cases.push((finding, refusals, None, vec![Drafter, Drafter, Verifier]));
+    }
+    for (name, refusals, allowed, asked) in cases {
+        let mut world = World::new();
+        if let Some(allowed) = allowed {
+            world.budgets["max_lint_repairs"] = json!(allowed);
+        }
+        {
+            let mut facts = world.facts();
+            facts.candidates = vec![ISSUE];
+            facts.preview_refusals = refusals.clone().into();
+        }
+        let drafts: Vec<_> = (0..4)
+            .map(|n| format!("{DRAFT}- Note: draft {n}.\n"))
+            .collect();
+        scripted(&world, drafts.clone(), vec![pass_verdict()]);
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        record_logs();
+        world.pass(&engine).unwrap();
+        let held = hold_reasons();
+        world.pass(&engine).unwrap();
+        assert_eq!(roles(&world), asked, "{name}");
+        let judged = world.judge.asked.lock().unwrap();
+        assert_eq!(judged.get(1).is_some(), asked.len() > 1);
+        if let Some((_, context)) = judged.get(1) {
+            assert_eq!(context["correction"]["draft_markdown"], drafts[0], "{name}");
+            let findings = context["correction"]["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), 1, "{name}: a gap is reported once");
+        }
+        let state = work_state(&world, &engine, &revision);
+        if asked.last() == Some(&Verifier) {
+            let passing = &drafts[refusals.len()];
+            assert_eq!(
+                judged.last().unwrap().1["draft_markdown"],
+                *passing,
+                "{name}"
+            );
+            let facts = world.facts();
+            let live = facts
+                .calls
+                .iter()
+                .rfind(|(op, _)| op == "refine.apply")
+                .unwrap();
+            assert_eq!(live.1["draft_body"], *passing, "{name}");
+            assert_eq!(live.1["dry_run"], false, "{name}");
+            assert_eq!(state, Some(WorkState::Done), "{name}");
+            assert_eq!(held, Vec::<Value>::new(), "{name}");
+        } else {
+            assert_eq!(state, Some(WorkState::Failed), "{name}");
+            assert_eq!(held, ["lint_repairs_exhausted"], "{name}");
+            assert_eq!(live_applies(&world), 0, "{name}");
+            assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+        }
+    }
+}
+
+#[test]
+fn lint_repairs_are_counted_over_all_draft_rounds() {
+    use JudgeRole::{Drafter, Verifier};
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    world.facts().preview_refusals = [gaps(&["evidence-plan"]), gaps(&["evidence-plan"])].into();
+    let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+    let broken = "## Choices made\n\n- x\n".to_owned();
+    let good = DRAFT.to_owned();
+    scripted(
+        &world,
+        vec![good.clone(), good.clone(), good, broken],
+        vec![verdict(json!({"verdict": "revise", "findings": [finding]}))],
+    );
+    let engine = world.started();
+    record_logs();
+    world.pass(&engine).unwrap();
+    assert_eq!(
+        roles(&world),
+        [Drafter, Drafter, Drafter, Verifier, Drafter]
+    );
+    assert_eq!(
+        refinements("held a draft"),
+        [json!({
+            "message": "held a draft", "issue": ISSUE, "draft_round": 2, "lint_repairs_used": 2,
+            "hold_reason": "lint_repairs_exhausted",
+        })]
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Between {
+    Passes,
+    Restart,
+    Edit,
+    Midnight,
+}
+
+#[test]
+fn a_revision_pays_for_each_repair_whose_wake_was_granted() {
+    use Between::{Edit, Midnight, Passes, Restart};
+    let (lint, stale) = (|| gaps(&["evidence-plan"]), || gaps(&["draft-stale"]));
+    let spent = || vec![lint(), lint(), stale(), lint()];
+    let left = || vec![lint(), stale(), lint()];
+    let edited = vec![lint(), lint(), stale(), lint(), lint()];
+    let denied = vec![stale(), lint(), lint(), lint()];
+    for (name, refusals, stopped_wake, passes, between, paid, drafts, applied) in [
+        ("spent", spent(), None, 1, Passes, 2, 4, 0),
+        ("spent, restarted", spent(), None, 1, Restart, 2, 4, 0),
+        ("one left", left(), None, 1, Passes, 1, 4, 1),
+        ("one left, restarted", left(), None, 1, Restart, 1, 4, 1),
+        ("new revision", edited, None, 1, Edit, 2, 6, 1),
+        (
+            "denied by the daily cap",
+            denied,
+            None,
+            3,
+            Midnight,
+            1,
+            5,
+            1,
+        ),
+        ("stopped", vec![lint(); 3], Some(2), 1, Restart, 1, 4, 0),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_wakes_per_issue"] = json!(7);
+        if between == Midnight {
+            world.budgets["max_daily_wakes"] = json!(3);
+        }
+        world.facts().candidates = vec![ISSUE];
+        world.facts().preview_refusals = refusals.into();
+        let wake = Mutex::new(0);
+        world.answer(move |request| {
+            let mut wake = wake.lock().unwrap();
+            *wake += 1;
+            if Some(*wake) == stopped_wake {
+                return Err(JudgeError::Stopped);
+            }
+            Ok(match request.role {
+                JudgeRole::Drafter => json!({"draft_markdown": DRAFT}),
+                _ => pass_verdict(),
+            })
+        });
+        let key = format!("refine:{ISSUE}:{}", issue_revision(&world));
+        let mut engine = world.started();
+        record_logs();
+        for _ in 0..passes {
+            world.pass(&engine).unwrap();
+        }
+        let work = world.rt.block_on(engine.state().work(&key)).unwrap();
+        let work = work.unwrap();
+        assert_eq!(work.state, WorkState::Active, "{name}");
+        let payload: Value = serde_json::from_str(&work.payload).unwrap();
+        assert_eq!(payload, json!({"v": 1, "lint_repairs": paid}), "{name}");
+        match between {
+            Passes => {}
+            Restart => engine = world.restart(engine),
+            Edit => edit_issue_body(&world, "edited"),
+            Midnight => world.clock.advance(86_400),
+        }
+        world.pass(&engine).unwrap();
+        let drafter = |role: &&JudgeRole| **role == JudgeRole::Drafter;
+        assert_eq!(
+            roles(&world).iter().filter(drafter).count(),
+            drafts,
+            "{name}"
+        );
+        assert_eq!(world.wakes(), drafts + applied, "{name}");
+        assert_eq!(live_applies(&world), applied, "{name}");
+        let exhausted = vec!["lint_repairs_exhausted"; 1 - applied];
+        assert_eq!(hold_reasons(), exhausted, "{name}");
+    }
+}
+
+#[test]
+fn only_a_readable_or_legacy_payload_leaves_repairs() {
+    for (payload, drafts) in [
+        ("", 3),
+        (r#"{"v":1,"lint_repairs":0}"#, 3),
+        (r#"{"v":1,"lint_repairs":1,"later":true}"#, 2),
+        (r#"{"v":1,"lint_repairs":9}"#, 1),
+        (r#"{"v":2,"lint_repairs":0}"#, 1),
+        ("{", 1),
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        world.facts().preview_refusals = vec![gaps(&["evidence-plan"]); 3].into();
+        let engine = world.started();
+        let work = Work {
+            key: format!("refine:{ISSUE}:{}", issue_revision(&world)),
+            issue: ISSUE,
+            state: WorkState::Active,
+            payload: payload.to_owned(),
+        };
+        let stored = engine.state().settle_work(work, None, NOW);
+        world.rt.block_on(stored).unwrap();
+        world.pass(&engine).unwrap();
+        assert_eq!(roles(&world), vec![JudgeRole::Drafter; drafts], "{payload}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{payload}");
+    }
+}
+
+#[test]
+fn a_draft_for_the_founder_holds_before_its_preview() {
+    let gated = DRAFT.replace("web/server/listing.ts#readPage", "web/app/page.tsx");
+    let without_lane = "## Open questions\n\n* Founder call: which limit?\n".to_owned();
+    let mut cases = vec![
+        (gated, "gated_touches", "ui_qa_required"),
+        (without_lane, "founder_questions", "needs_decision"),
+    ];
+    for questions in [
+        "- Founder call: which limit?",
+        "founder CALL: which limit?",
+        "- Investigation: who calls it?\n- Founder call: which limit?",
+        "- Investigation: who calls it? Founder call: which limit?",
+        "- Investigation: who calls it? **FOUNDER  Call** : which limit?",
+        "- Investigation: who calls it? **Founder call:** which limit?",
+        "- Investigation: who calls it? (_Founder_ `call`: which limit?)",
+        "- Which limit?",
+        "- Investigation: who\n  calls it?",
+        "Investigation:",
+        "None\n\n## Open questions\n\nFounder call: which limit?",
+    ] {
+        let draft = format!("{DRAFT}\n## Open questions\n\n{questions}\n");
+        cases.push((draft, "founder_questions", "needs_decision"));
+    }
+    for (draft, reason, alert) in cases {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        scripted(&world, vec![draft.clone()], vec![pass_verdict()]);
+        let engine = world.started();
+        record_logs();
+        world.pass(&engine).unwrap();
+        assert_eq!(hold_reasons(), [reason], "{draft}");
+        world.pass(&engine).unwrap();
+        assert_eq!(roles(&world), [JudgeRole::Drafter], "{draft}");
+        assert_eq!(world.facts().count("refine.apply"), 0, "{draft}");
+        assert_eq!(world.alerts(), [alert], "{draft}");
+    }
+}
+
+#[test]
+fn a_draft_without_a_question_is_previewed() {
+    for tail in [
+        "## Open questions\n",
+        "## Open questions\n\nNone\n",
+        "## Open questions\n\nnone.\n",
+        "```md\n## Open questions\n\nFounder call: x\n```\n",
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        scripted(
+            &world,
+            vec![format!("{DRAFT}\n{tail}")],
+            vec![pass_verdict()],
+        );
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "{tail}");
+        assert_eq!(live_applies(&world), 1, "{tail}");
+    }
+}
+
+#[test]
+fn other_preview_refusals_spend_no_repair() {
+    let reasons = |reason: &str| json!({"reasons": [reason]});
+    let findings = |finding: &str| json!({"findings": [finding]});
+    let beside = |rule: &str, finding: &str| json!({"gaps": [gap(rule)], "findings": [finding]});
+    let deferred = vec![
+        gaps(&["draft-stale"]),
+        gaps(&["evidence-plan", "draft-stale"]),
+        reasons("stale issue body: expected revision a, live revision b"),
+        reasons("default branch SHA unavailable"),
+    ];
+    let decided = vec![
+        reasons("default branch SHA unavailable due to policy"),
+        reasons("stale issue body: closed by policy"),
+        findings("missing Foreman approval from founder"),
+        findings("missing or empty Choices made by the founder"),
+        findings("Foreman needs one yaml fence and a grant"),
+        findings("draft Foreman must contain only lanes of the goal"),
+        findings("draft lane must not declare this path"),
+        findings("draft lane needs a quoted base SHA and a grant"),
+        findings("empty touches needs a founder"),
+        findings("draft contains HTML-escaped &lt; that policy forbids"),
+        findings("choices-after-decision: ask the founder"),
+        findings("Decisions needs dated Decision from the founder"),
+        findings("missing existing choice: ask the founder"),
+        reasons("#3576 is outside the goal"),
+        reasons("#3576 has an excluded label"),
+        gaps(&["performance-grant-missing"]),
+        gaps(&["scope-amendment-unauthorized"]),
+        gaps(&["done-when-decision"]),
+        gaps(&["evidence-plan", "unheard-of"]),
+        gaps(&["draft-stale", "unheard-of"]),
+        findings("open questions: record a decision"),
+        findings("ambiguous Foreman sections"),
+        findings("performance-graph: x"),
+        beside("evidence-plan", "unheard of"),
+        json!({}),
+    ];
+    let designed = vec![
+        gaps(&["design-needed-existing"]),
+        gaps(&["evidence-plan", "visual-scenario-missing"]),
+        beside("design-needed", "missing Foreman"),
+    ];
+    let cases = [
+        (deferred, None),
+        (decided, Some("needs_decision")),
+        (designed, Some("ui_qa_required")),
+    ];
+    let cases = cases
+        .into_iter()
+        .flat_map(|(refusals, alert)| refusals.into_iter().map(move |refusal| (refusal, alert)));
+    for (refusal, alert) in cases {
+        let name = refusal.to_string();
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        world.facts().preview_refusals = [refusal].into();
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        record_logs();
+        world.pass(&engine).unwrap();
+        assert_eq!(roles(&world), [JudgeRole::Drafter], "{name}");
+        assert_eq!(world.alerts(), Vec::from_iter(alert), "{name}");
+        let (state, held) = if alert.is_some() {
+            (WorkState::Failed, vec![json!("preview_refused")])
+        } else {
+            (WorkState::Active, vec![])
+        };
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(state),
+            "{name}"
+        );
+        assert_eq!(hold_reasons(), held, "{name}");
+
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        let applied = usize::from(alert.is_none());
+        assert_eq!(live_applies(&world), applied, "{name}");
+        assert_eq!(world.wakes(), 1 + 2 * applied, "{name}");
+    }
+}
+
+#[test]
+fn an_issue_that_changed_before_its_preview_is_drafted_again() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    let old = issue_revision(&world);
+    let facts = Arc::clone(&world.facts);
+    let edited = Mutex::new(false);
+    world.answer(move |request| {
+        if request.role == JudgeRole::Verifier {
+            return Ok(pass_verdict());
+        }
+        if !std::mem::replace(&mut *edited.lock().unwrap(), true) {
+            let mut facts = facts.lock().unwrap();
+            let body = &mut facts.issues.get_mut(&ISSUE).unwrap()["body"];
+            *body = json!(format!("{}\nedited", body.as_str().unwrap()));
+        }
+        Ok(json!({"draft_markdown": DRAFT}))
+    });
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!(roles(&world), [JudgeRole::Drafter]);
+    assert_eq!(work_state(&world, &engine, &old), Some(WorkState::Active));
+    let new = issue_revision(&world);
+    world.pass(&engine).unwrap();
+    assert_eq!(work_state(&world, &engine, &new), Some(WorkState::Done));
+    assert!(world.alerts().is_empty());
+}
+
+#[test]
+fn an_investigation_gets_one_revision_with_its_question() {
+    use JudgeRole::{Drafter, Verifier};
+    let question = "Where is the founder callback registered, and by which founder caller: a or b?";
+    let asking = format!("{DRAFT}\n## Open questions\n\n- Investigation: {question}\n");
+    let clean = DRAFT.to_owned();
+    let flags = json!({"investigation_questions": true, "questions": [question]});
+    let asked_on_pass = verdict(flags.clone());
+    let mut asked_on_revise = asked_on_pass.clone();
+    asked_on_revise["verdict"] = json!("revise");
+    asked_on_revise["findings"] = json!([{"quote": "q", "evidence": "e", "correction": "c"}]);
+    for (name, drafts, verdicts, asked, findings) in [
+        (
+            "from the draft",
+            vec![asking.clone(), clean.clone()],
+            vec![pass_verdict()],
+            vec![Drafter, Drafter, Verifier],
+            vec![question],
+        ),
+        (
+            "from the draft, unresolved",
+            vec![asking],
+            vec![pass_verdict()],
+            vec![Drafter, Drafter],
+            vec![question],
+        ),
+        (
+            "from a pass",
+            vec![clean.clone()],
+            vec![asked_on_pass.clone(), pass_verdict()],
+            vec![Drafter, Verifier, Drafter, Verifier],
+            vec![question],
+        ),
+        (
+            "from a revise",
+            vec![clean.clone()],
+            vec![asked_on_revise, pass_verdict()],
+            vec![Drafter, Verifier, Drafter, Verifier],
+            vec!["e", question],
+        ),
+        (
+            "from a pass, unresolved",
+            vec![clean],
+            vec![asked_on_pass],
+            vec![Drafter, Verifier, Drafter, Verifier],
+            vec![question],
+        ),
+    ] {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        scripted(&world, drafts, verdicts);
+        let engine = world.started();
+        record_logs();
+        world.pass(&engine).unwrap();
+        let held = hold_reasons();
+        world.pass(&engine).unwrap();
+        assert_eq!(roles(&world), asked, "{name}");
+        let judged = world.judge.asked.lock().unwrap();
+        let revision = judged.iter().find(|(_, c)| !c["correction"].is_null());
+        let passed: Vec<_> = revision.unwrap().1["correction"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["evidence"].clone())
+            .collect();
+        assert_eq!(passed, findings, "{name}");
+        if name.ends_with("unresolved") {
+            assert_eq!(held, ["investigation_questions"], "{name}");
+            assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+            assert_eq!(live_applies(&world), 0, "{name}");
+        } else {
+            assert_eq!(held, Vec::<Value>::new(), "{name}");
+            assert_eq!(live_applies(&world), 1, "{name}");
+        }
+    }
+}
+
+#[test]
+fn lint_repairs_default_to_two_and_end_at_four() {
+    let mut world = World::new();
+    assert_eq!(world.config().budgets.max_lint_repairs, 2);
+    for (repairs, valid) in [(0, true), (4, true), (5, false)] {
+        world.budgets["max_lint_repairs"] = json!(repairs);
+        assert_eq!(world.config().validate().is_ok(), valid, "{repairs}");
     }
 }
 
@@ -784,7 +1358,7 @@ fn wakes_end_at_their_caps() {
         }
         assert_eq!(world.wakes(), wakes, "{cap}");
         assert_eq!(world.alerts(), ["budget_exhausted"], "{cap}");
-        assert_eq!(world.facts().count("refine.apply"), 0);
+        assert_eq!(live_applies(&world), 0);
     }
 }
 
@@ -1391,7 +1965,7 @@ fn an_offline_emergency_stop_runs_every_step_that_it_can() {
         world.facts().review("active", "running");
         world.rt.block_on(async {
             let state = engine.state();
-            let job = state.reserve_judge(ISSUE, (9, 9), NOW).await.unwrap();
+            let job = state.reserve_judge(ISSUE, None, (9, 9), NOW).await.unwrap();
             let Reservation::Granted(job) = job else {
                 panic!("expected a free judge slot");
             };

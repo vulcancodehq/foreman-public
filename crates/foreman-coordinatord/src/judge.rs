@@ -27,7 +27,7 @@ const VERIFIER_PROMPT: &str = include_str!("prompts/verifier.md");
 const WAKE_PROMPT: &str = include_str!("prompts/wake.md");
 
 const DRAFTER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["draft_markdown"],"properties":{"draft_markdown":{"type":"string"}}}"#;
-const VERIFIER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","findings","touches","open_questions"],"properties":{"verdict":{"type":"string","enum":["pass","revise"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["quote","evidence","correction"],"properties":{"quote":{"type":"string"},"evidence":{"type":"string"},"correction":{"type":"string"}}}},"touches":{"type":"array","items":{"type":"string"}},"open_questions":{"type":"boolean"}}}"#;
+const VERIFIER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","findings","touches","founder_questions","investigation_questions","questions"],"properties":{"verdict":{"type":"string","enum":["pass","revise"]},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["quote","evidence","correction"],"properties":{"quote":{"type":"string"},"evidence":{"type":"string"},"correction":{"type":"string"}}}},"touches":{"type":"array","items":{"type":"string"}},"founder_questions":{"type":"boolean"},"investigation_questions":{"type":"boolean"},"questions":{"type":"array","items":{"type":"string"}}}}"#;
 const WAKE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["action","reason_code"],"properties":{"action":{"type":"string","enum":["resume","escalate","wait"]},"reason_code":{"type":"string","enum":["fixable_in_scope","needs_founder","scope_change","repeated_failure","already_handled","unclear"]}}}"#;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -131,7 +131,11 @@ pub struct Verification {
     pub verdict: Verdict,
     pub findings: Vec<Finding>,
     pub touches: Vec<String>,
-    pub open_questions: bool,
+    /// Only the founder can settle one of the questions.
+    pub founder_questions: bool,
+    /// The repository can settle one of the questions.
+    pub investigation_questions: bool,
+    pub questions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -192,11 +196,24 @@ pub fn parse_verification(value: Value) -> Result<Verification, JudgeError> {
     if verification.findings.len() > MAX_FINDINGS
         || verification.touches.len() > MAX_TOUCHES
         || verification.findings.iter().any(oversized)
+        || verification.questions.len() > MAX_FINDINGS
+        || verification
+            .questions
+            .iter()
+            .any(|question| question.len() > MAX_FINDING_BYTES)
     {
         return invalid("the verification is oversized");
     }
     if (verification.verdict == Verdict::Pass) != verification.findings.is_empty() {
         return invalid("the verdict contradicts the findings");
+    }
+    let has_questions = !verification.questions.is_empty();
+    let flagged = verification.founder_questions || verification.investigation_questions;
+    if verification.questions.iter().any(|q| q.trim().is_empty())
+        || (has_questions && !flagged)
+        || (verification.investigation_questions && !has_questions)
+    {
+        return invalid("the question flags contradict the questions");
     }
     Ok(verification)
 }
@@ -236,8 +253,27 @@ mod tests {
             ("revise", json!([])),
             ("approve", json!([])),
         ] {
-            let value = json!({"verdict": verdict, "findings": findings, "touches": [], "open_questions": false});
+            let value = json!({"verdict": verdict, "findings": findings, "touches": [], "founder_questions": false, "investigation_questions": false, "questions": []});
             assert!(parse_verification(value).is_err(), "{verdict}");
+        }
+        let oversized = "x".repeat(MAX_FINDING_BYTES + 1);
+        for (founder, investigation, questions, valid) in [
+            (false, false, json!([]), true),
+            (false, true, json!(["q"]), true),
+            (true, true, json!(["q"]), true),
+            (true, false, json!([]), true),
+            (false, true, json!([]), false),
+            (false, true, json!([" "]), false),
+            (false, false, json!(["q"]), false),
+            (false, true, json!([oversized]), false),
+            (false, true, json!(vec!["q"; MAX_FINDINGS + 1]), false),
+        ] {
+            let value = json!({"verdict": "pass", "findings": [], "touches": [], "founder_questions": founder, "investigation_questions": investigation, "questions": questions});
+            assert_eq!(
+                parse_verification(value).is_ok(),
+                valid,
+                "{founder} {investigation}"
+            );
         }
         for (action, reason_code, valid) in [
             ("resume", "fixable_in_scope", true),

@@ -282,7 +282,7 @@ fn a_command_prints_only_its_result_to_stdout() {
     let engine = world.engine();
     world.rt.block_on(async {
         let state = engine.state();
-        let job = state.reserve_judge(1, (9, 9), NOW).await.unwrap();
+        let job = state.reserve_judge(1, None, (9, 9), NOW).await.unwrap();
         let Reservation::Granted(job) = job else {
             panic!("expected a free judge slot");
         };

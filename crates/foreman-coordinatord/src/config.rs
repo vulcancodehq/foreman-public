@@ -40,6 +40,12 @@ const fn default_heartbeat_secs() -> u64 {
     60
 }
 
+const fn default_max_lint_repairs() -> u32 {
+    2
+}
+
+const MAX_LINT_REPAIRS: u32 = 4;
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +107,9 @@ pub struct Budgets {
     pub max_review_rounds: u32,
     pub wake_timeout_secs: u64,
     pub max_lane_wall_secs: u64,
+    /// Extra drafts of one issue revision that only correct mechanical refusals. Zero allows none.
+    #[serde(default = "default_max_lint_repairs")]
+    pub max_lint_repairs: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,6 +236,11 @@ impl Budgets {
         ];
         if caps.contains(&0) || self.wake_timeout_secs == 0 || self.max_lane_wall_secs == 0 {
             return Err(CoordError::Config("every budget must be at least 1".into()));
+        }
+        if self.max_lint_repairs > MAX_LINT_REPAIRS {
+            return Err(CoordError::Config(format!(
+                "max_lint_repairs must be at most {MAX_LINT_REPAIRS}"
+            )));
         }
         Ok(())
     }

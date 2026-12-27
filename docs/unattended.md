@@ -41,7 +41,7 @@ telegram:
   chat_id: 1000
 ```
 
-Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command` and `telegram.api_url`. The token file needs mode `0600`.
+Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `budgets.max_lint_repairs` (`2`, from `0` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
 
@@ -82,7 +82,11 @@ The daemon exits with an error unless all of these hold:
 
 The daemon follows the events of `foremand` and derives the due work again after each one. It matches every issue with the goal itself. It escalates blockers and recovery work outside the goal and never starts them. A judge runs only for work that is new: the same issue revision, pull request head and reason is judged once.
 
-- **Refinement.** One job drafts the lane specification and a fresh job verifies it, with at most one correction. The daemon applies exactly the verified bytes to the revision that was verified.
+- **Refinement.** One job drafts the lane specification, `foremand` previews it without a write, and a fresh job verifies the draft that passed. The daemon applies exactly the verified bytes to the revision that was verified.
+  - A mechanical refusal, such as an invalid `## Foreman` block or a missing evidence plan, returns to the drafter before any verification. `max_lint_repairs` caps these repairs for each issue revision, also across passes and restarts.
+  - Findings of the verifier and `Investigation:` questions, which the repository can answer, share one further correction.
+  - A `Founder call:`, an unrecognized open question, a planned file that needs the founder and any other refusal go to the founder at once.
+  - If the issue or the default branch moved, or `foremand` does not know the default-branch commit, the daemon drafts again in a later pass.
 - **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
 - **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
 - **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.

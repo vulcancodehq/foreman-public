@@ -341,10 +341,12 @@ impl CoordinatorState {
             .await
     }
 
-    /// Spends one wake of the daily and the issue's cap and opens the only judge job.
+    /// Spends one wake of the daily and the issue's cap and opens the only judge job. Records
+    /// `work` with it, and leaves the stored work unchanged if the wake is refused.
     pub async fn reserve_judge(
         &self,
         issue: u64,
+        work: Option<Work>,
         (daily, per_issue): (u32, u32),
         now: i64,
     ) -> StoreResult<Reservation> {
@@ -362,6 +364,9 @@ impl CoordinatorState {
                 }
                 spend(tx, &day, "wake")?;
                 spend(tx, &scope, "wake")?;
+                if let Some(work) = &work {
+                    put_work(tx, work, now)?;
+                }
                 insert_job(tx, ("judge", issue), (0, 0), now).map(Reservation::Granted)
             })
             .await

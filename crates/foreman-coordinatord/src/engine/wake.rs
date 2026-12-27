@@ -208,7 +208,8 @@ impl Engine {
             .as_deref()
             .unwrap_or_default();
         let question = (JudgeRole::Wake, context);
-        let answer = self.ask(issue, question, (commit, &pass.source)).await?;
+        let checkout = (commit, &pass.source);
+        let answer = self.ask(issue, question, None, checkout).await?;
         let decision = answer.map(parse_wake).transpose()?;
         Ok(decision.map(|decision| {
             tracing::info!(issue = issue.number(), ?decision, "judged a stopped lane");

@@ -283,20 +283,41 @@ impl Services {
         self.read("refine.brief", json!(params)).await
     }
 
+    /// Asks whether `foremand` would accept an unverified draft. Writes nothing.
+    pub async fn refine_preview(
+        &self,
+        issue: u64,
+        draft_markdown: &str,
+        revision: &str,
+    ) -> CoordResult<RefineResult> {
+        self.submit_draft(issue, (draft_markdown, revision), None)
+            .await
+    }
+
     pub async fn refine_apply(
         &self,
         issue: u64,
         draft: &crate::state::VerifiedDraft,
-        dry_run: bool,
+    ) -> CoordResult<RefineResult> {
+        let verified = Some(draft.sha256.clone());
+        self.submit_draft(issue, (&draft.markdown, &draft.revision), verified)
+            .await
+    }
+
+    async fn submit_draft(
+        &self,
+        issue: u64,
+        (markdown, revision): (&str, &str),
+        verified_sha256: Option<String>,
     ) -> CoordResult<RefineResult> {
         let params = RefineApplyParams {
             repo: self.repo.clone(),
             issue,
-            draft_body: draft.markdown.clone(),
-            verified_sha256: Some(draft.sha256.clone()),
+            draft_body: markdown.to_owned(),
+            dry_run: verified_sha256.is_none(),
+            verified_sha256,
             validate_visual: true,
-            expect_revision: Some(draft.revision.clone()),
-            dry_run,
+            expect_revision: Some(revision.to_owned()),
             basis: None,
             goal: Some(self.goal.clone()),
             today: None,

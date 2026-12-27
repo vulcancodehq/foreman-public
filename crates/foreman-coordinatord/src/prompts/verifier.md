@@ -23,4 +23,6 @@ Answer with the JSON object that the schema requires:
 - `verdict` is `pass` only without findings. Otherwise it is `revise`.
 - Each finding quotes the draft text in `quote`, gives the evidence and states the exact correction.
 - `touches` lists every file that the change must edit in your own judgement, whether or not the draft names it.
-- `open_questions` is true if the draft has an open question that blocks the work.
+- `founder_questions` is true if the draft or the issue leaves a product, policy, design, migration, UI or trade-off question that only the founder can decide. Set it whatever the verdict is.
+- `investigation_questions` is true if a question about the code or the tests is still unanswered and an inspection of the repository can settle it, without a guess or a change of policy.
+- `questions` holds the full text of each such question, one per entry. It is empty if both flags are false. A question is not a finding: a draft that is correct apart from its questions has the verdict `pass`.

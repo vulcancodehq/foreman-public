@@ -82,6 +82,8 @@ pub struct Facts {
     pub refusals: u32,
     pub refusal_code: &'static str,
     pub disposition: &'static str,
+    /// Fields of the next refused previews. Later previews are judged by their parameters.
+    pub preview_refusals: VecDeque<Value>,
     pub github_down: bool,
     /// Fields of the pull request that change while its files are read.
     pub changes_during_diff: Value,
@@ -152,6 +154,7 @@ impl Facts {
             refusals: 0,
             refusal_code: "pressure_high",
             disposition: "redraft",
+            preview_refusals: VecDeque::new(),
             github_down: false,
             changes_during_diff: json!({}),
             episode: json!(null),
@@ -288,12 +291,32 @@ impl Facts {
         let number = params["issue"].as_u64().unwrap();
         let body = self.issues[&number]["body"].as_str().unwrap().to_owned();
         let draft = params["draft_body"].as_str().unwrap();
-        let accepted = params["verified_sha256"] == sha256_hex(draft.as_bytes())
-            && params["expect_revision"] == sha256_hex(body.as_bytes());
+        let live = sha256_hex(body.as_bytes());
+        let verified = if params["dry_run"] == true {
+            params["verified_sha256"].is_null()
+        } else {
+            params["verified_sha256"] == sha256_hex(draft.as_bytes())
+        };
+        let refusal = if params["dry_run"] == true {
+            self.preview_refusals.pop_front()
+        } else {
+            None
+        };
+        let current = params["expect_revision"] == live;
+        let accepted = verified && current && refusal.is_none();
         let mut result = json!({"dry_run": params["dry_run"], "issue": number, "base": "1111111",
             "action": if accepted { "applied" } else { "refused" }});
-        if !accepted {
-            result["reasons"] = json!(["stale revision"]);
+        if let Some(refusal) = refusal {
+            for (key, value) in refusal.as_object().unwrap() {
+                result[key] = value.clone();
+            }
+        } else if !verified {
+            result["reasons"] = json!(["draft-unverified: fixture"]);
+        } else if !current {
+            let expected = params["expect_revision"].as_str().unwrap();
+            result["reasons"] = json!([format!(
+                "stale issue body: expected revision {expected}, live revision {live}"
+            )]);
         } else if params["dry_run"] == false {
             self.issues.get_mut(&number).unwrap()["body"] = json!(format!("{body}\n{draft}"));
             self.candidates.clear();
@@ -469,7 +492,19 @@ impl FakeJudge {
 }
 
 pub fn pass_verdict() -> Value {
-    json!({"verdict": "pass", "findings": [], "touches": [], "open_questions": false})
+    json!({
+        "verdict": "pass", "findings": [], "touches": [],
+        "founder_questions": false, "investigation_questions": false, "questions": [],
+    })
+}
+
+/// A passing verdict with other `fields`.
+pub fn verdict(fields: Value) -> Value {
+    let mut verdict = pass_verdict();
+    for (key, value) in fields.as_object().unwrap() {
+        verdict[key] = value.clone();
+    }
+    verdict
 }
 
 fn default_answer(request: &JudgeRequest) -> Result<Value, JudgeError> {

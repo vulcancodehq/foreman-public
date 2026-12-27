@@ -27,7 +27,7 @@ use crate::judge::{JudgeError, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
 use crate::notify::{Alert, AlertStatus, Delivery, TelegramSender};
 use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
-use crate::state::{Cap, CoordinatorState, Reservation};
+use crate::state::{Cap, CoordinatorState, Reservation, Work};
 
 pub use stop::{StopReport, stop_offline};
 
@@ -414,6 +414,7 @@ impl Engine {
         &self,
         issue: &Admitted,
         (role, context): (JudgeRole, Value),
+        work: Option<Work>,
         (commit, source): (&str, &PathBuf),
     ) -> CoordResult<Option<Value>> {
         let start = match role {
@@ -433,7 +434,8 @@ impl Engine {
         let budgets = self.config.budgets;
         let caps = (budgets.max_daily_wakes, budgets.max_wakes_per_issue);
         let number = issue.number();
-        let job = match self.state.reserve_judge(number, caps, self.now()).await? {
+        let reserved = self.state.reserve_judge(number, work, caps, self.now());
+        let job = match reserved.await? {
             Reservation::Granted(job) => job,
             Reservation::Busy => return Err(CoordError::answer("judge", "a job is still open")),
             Reservation::Exhausted(cap) => {

@@ -32,8 +32,8 @@ Follow `brief.template`. The draft has these level-two sections, in this order: 
 - Cite the source of each fact as `path#symbol`, a commit or an issue number.
 - Name no test files, cases or counts beyond the evidence plan.
 
-Put each question that you cannot settle from the repository under `## Open questions`, prefixed `Founder call:` or `Investigation:`. Never guess, never widen the scope beyond the issue's Goal and Done when, and never invent a measurement.
+Put each question that you cannot settle from the repository under `## Open questions`, prefixed `Founder call:` or `Investigation:`. `Founder call:` is a decision that only the founder can make. `Investigation:` is a question about the code or the tests that the repository can answer. Write each question on one line, add no other text to the section, and leave the section out if there is no question. Never guess, never widen the scope beyond the issue's Goal and Done when, and never invent a measurement.
 
-This host accepts backend changes only. If the fix needs a UI file, an acceptance input, a migration or a schema change, say so under `## Open questions` and still name the file in `touches`.
+This host accepts backend changes only. If the fix needs a UI file, an acceptance input, a migration or a schema change, say so as a `Founder call:` under `## Open questions` and still name the file in `touches`.
 
-If the context has `correction`, start from its `draft_markdown`, change only what its `findings` require, and keep the rest.
+If the context has `correction`, start from its `draft_markdown`, change only what its `findings` require, and keep the rest. If a finding is an open question, answer it from the checkout, record the answer with its source under `## Choices made` and remove the question. If the repository cannot answer it, keep the question.

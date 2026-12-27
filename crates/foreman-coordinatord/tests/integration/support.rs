@@ -84,6 +84,7 @@ pub struct Facts {
     /// Fields of the pull request that change while its files are read.
     pub changes_during_diff: Value,
     pub episode: Value,
+    pub episode_status: u16,
     pub telegram: Vec<String>,
     /// Statuses of the next Telegram answers, then 200.
     pub telegram_status: VecDeque<u16>,
@@ -150,6 +151,7 @@ impl Facts {
             github_down: false,
             changes_during_diff: json!({}),
             episode: json!(null),
+            episode_status: 200,
             telegram: vec![],
             telegram_status: VecDeque::new(),
             calls: vec![],
@@ -392,7 +394,7 @@ impl Respond for Web {
             return ResponseTemplate::new(facts.telegram_status.pop_front().unwrap_or(200));
         }
         if path == "/episode" {
-            return ResponseTemplate::new(200).set_body_json(&facts.episode);
+            return ResponseTemplate::new(facts.episode_status).set_body_json(&facts.episode);
         }
         if request.method.as_str() != "GET" {
             facts.calls.push(("github-write".into(), json!(path)));

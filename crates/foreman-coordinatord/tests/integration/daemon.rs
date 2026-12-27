@@ -14,7 +14,7 @@ use foreman_coordinatord::engine::{Engine, Mode, stop_offline};
 use foreman_coordinatord::judge::{JudgeError, JudgeRole};
 use foreman_coordinatord::notify::is_scrubbed;
 use foreman_coordinatord::scope::GoalPolicy;
-use foreman_coordinatord::state::Reservation;
+use foreman_coordinatord::state::{Reservation, Work, WorkState};
 use serde_json::{Value, json};
 
 use crate::support::{
@@ -1631,6 +1631,246 @@ fn a_refresh_needs_an_active_episode() {
         world.pass(&engine).unwrap();
         assert_eq!(world.facts().count("refine.refresh"), usize::from(active));
         assert_eq!(world.alerts().is_empty(), active);
+    }
+}
+
+fn active_episode() -> Value {
+    json!({"issue": ISSUE, "case_id": "store_listing_page", "active": true, "expires_at": NOW + 60})
+}
+
+fn issue_revision(world: &World) -> String {
+    let body = world.facts().issues[&ISSUE]["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    foreman_contract::sha256::sha256_hex(body.as_bytes())
+}
+
+fn work_state(world: &World, engine: &Engine, revision: &str) -> Option<WorkState> {
+    let key = format!("refine:{ISSUE}:{revision}");
+    world
+        .rt
+        .block_on(engine.state().work(&key))
+        .unwrap()
+        .map(|work| work.state)
+}
+
+fn live_applies(world: &World) -> usize {
+    world
+        .facts()
+        .calls
+        .iter()
+        .filter(|(op, params)| op == "refine.apply" && params["dry_run"] == false)
+        .count()
+}
+
+fn set_admission_active(world: &World) {
+    let mut facts = world.facts();
+    facts.episode_status = 200;
+    facts.episode = active_episode();
+}
+
+#[test]
+fn an_inactive_episode_defers_refinement_without_spending_wakes_or_failing() {
+    type Deactivate = fn(&mut Facts);
+    let cases: [(&str, Deactivate); 3] = [
+        ("inactive episode", |facts| {
+            facts.episode = json!({"issue": ISSUE, "case_id": "store_listing_page", "active": false, "expires_at": NOW + 60});
+        }),
+        ("expired episode", |facts| {
+            facts.episode = json!({"issue": ISSUE, "case_id": "store_listing_page", "active": true, "expires_at": NOW});
+        }),
+        ("admission endpoint error", |facts| {
+            facts.episode = active_episode();
+            facts.episode_status = 500;
+        }),
+    ];
+    for (name, deactivate) in cases {
+        let mut world = World::new();
+        world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+        {
+            let mut facts = world.facts();
+            facts.candidates = vec![ISSUE];
+            deactivate(&mut facts);
+        }
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        for _ in 0..2 {
+            world.pass(&engine).unwrap();
+        }
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 0, "{name}");
+        assert_eq!(world.facts().count("refine.brief"), 0, "{name}");
+        assert_eq!(world.facts().count("refine.apply"), 0, "{name}");
+        assert_eq!(world.facts().launches(), 0, "{name}");
+        assert_eq!(work_state(&world, &engine, &revision), None, "{name}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+
+        set_admission_active(&world);
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "{name}");
+        assert_eq!(world.facts().count("refine.brief"), 1, "{name}");
+        assert_eq!(live_applies(&world), 1, "{name}");
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(WorkState::Done),
+            "{name}"
+        );
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "{name}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+    }
+}
+
+#[test]
+fn an_inactive_episode_before_apply_keeps_a_verified_draft_across_restarts() {
+    type Deactivate = fn(&mut Facts);
+    let cases: [(&str, Deactivate); 3] = [
+        ("inactive episode", |facts| {
+            facts.episode["active"] = json!(false);
+        }),
+        ("expired episode", |facts| {
+            facts.episode["expires_at"] = json!(NOW);
+        }),
+        ("admission endpoint error", |facts| {
+            facts.episode_status = 500;
+        }),
+    ];
+    for (name, deactivate) in cases {
+        let mut world = World::new();
+        world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+        {
+            let mut facts = world.facts();
+            facts.candidates = vec![ISSUE];
+            facts.episode = active_episode();
+        }
+        let revision = issue_revision(&world);
+        let facts = Arc::clone(&world.facts);
+        world.answer(move |request| {
+            if request.role == JudgeRole::Drafter {
+                return Ok(json!({"draft_markdown": DRAFT}));
+            }
+            deactivate(&mut facts.lock().unwrap());
+            Ok(pass_verdict())
+        });
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "{name}");
+        assert_eq!(world.facts().count("refine.brief"), 1, "{name}");
+        assert_eq!(live_applies(&world), 0, "{name}");
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(WorkState::Verified),
+            "{name}"
+        );
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+
+        set_admission_active(&world);
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "{name}");
+        assert_eq!(world.facts().count("refine.brief"), 1, "{name}");
+        assert_eq!(live_applies(&world), 1, "{name}");
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(WorkState::Done),
+            "{name}"
+        );
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "{name}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+    }
+}
+
+#[test]
+fn a_mutated_or_unadmitted_issue_before_apply_still_fails_terminally() {
+    type BreakIssue = fn(&mut Facts);
+    for (name, break_issue) in [
+        (
+            "closed during verification",
+            (|facts| {
+                facts.issues.get_mut(&ISSUE).unwrap()["state"] = json!("closed");
+                facts.episode["active"] = json!(false);
+            }) as BreakIssue,
+        ),
+        ("unadmitted during verification", |facts| {
+            facts.issues.get_mut(&ISSUE).unwrap()["labels"] = json!([]);
+            facts.episode["active"] = json!(false);
+        }),
+    ] {
+        let mut world = World::new();
+        world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+        {
+            let mut facts = world.facts();
+            facts.candidates = vec![ISSUE];
+            facts.episode = active_episode();
+        }
+        let revision = issue_revision(&world);
+        let facts = Arc::clone(&world.facts);
+        world.answer(move |request| {
+            if request.role == JudgeRole::Drafter {
+                return Ok(json!({"draft_markdown": DRAFT}));
+            }
+            break_issue(&mut facts.lock().unwrap());
+            Ok(pass_verdict())
+        });
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(live_applies(&world), 0, "{name}");
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(WorkState::Failed),
+            "{name}"
+        );
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
+    }
+
+    for (name, draft_body, stored_revision) in [
+        ("stale revision on stored draft", DRAFT.to_owned(), "stale"),
+        (
+            "corrupt draft bytes on stored draft",
+            format!("{DRAFT} "),
+            "",
+        ),
+    ] {
+        let mut world = World::new();
+        world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+        {
+            let mut facts = world.facts();
+            facts.candidates = vec![ISSUE];
+            facts.episode = json!({"issue": ISSUE, "case_id": "store_listing_page", "active": false, "expires_at": NOW + 60});
+        }
+        let revision = issue_revision(&world);
+        let payload = json!({
+            "markdown": draft_body,
+            "sha256": foreman_contract::sha256::sha256_hex(DRAFT.as_bytes()),
+            "revision": if stored_revision.is_empty() { revision.as_str() } else { stored_revision },
+        });
+        let engine = world.started();
+        let work = Work {
+            key: format!("refine:{ISSUE}:{revision}"),
+            issue: ISSUE,
+            state: WorkState::Verified,
+            payload: payload.to_string(),
+        };
+        world
+            .rt
+            .block_on(engine.state().settle_work(work, None, NOW))
+            .unwrap();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 0, "{name}");
+        assert_eq!(live_applies(&world), 0, "{name}");
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(WorkState::Failed),
+            "{name}"
+        );
+        assert_eq!(world.alerts(), ["needs_decision"], "{name}");
     }
 }
 

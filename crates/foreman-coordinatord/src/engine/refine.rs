@@ -236,10 +236,9 @@ impl Engine {
         issue: &Admitted,
         key: &str,
     ) -> CoordResult<Option<VerifiedDraft>> {
-        let failed = (WorkState::Failed, String::new());
         if !self.episode_is_active(issue).await? {
-            let status = Some(AlertStatus::NeedsDecision);
-            self.settle(issue, key, failed, status).await?;
+            self.hold(issue, "episode", AlertStatus::NeedsDecision)
+                .await?;
             return Ok(None);
         }
         let answer = self.services.refine_brief(issue.number()).await?;
@@ -253,6 +252,7 @@ impl Engine {
         let subject = subject(pass, issue, brief)?;
         self.settle(issue, key, (WorkState::Active, String::new()), None)
             .await?;
+        let failed = (WorkState::Failed, String::new());
         match Box::pin(self.draft_and_verify(&subject)).await {
             Ok(Outcome::Verified(draft)) => {
                 let payload = serde_json::to_string(&draft)
@@ -369,8 +369,13 @@ impl Engine {
             && current.open
             && current.revision == draft.revision
             && self.goal.admit(&current.issue).is_ok();
-        let refusal = if !intact || !self.episode_is_active(issue).await? {
-            "the draft, the issue or the episode changed".to_owned()
+        let refusal = if !intact {
+            "the draft or the issue changed".to_owned()
+        } else if !self.episode_is_active(issue).await? {
+            log_declined(issue.number(), "apply", &"the episode is not active");
+            return self
+                .hold(issue, "episode", AlertStatus::NeedsDecision)
+                .await;
         } else {
             let action = self.services.refine_apply(issue.number(), draft, false);
             match self.admit_action(Start::New, action).await {

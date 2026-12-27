@@ -200,6 +200,34 @@ fn issue_scope(issue: u64) -> String {
     format!("issue:{issue}")
 }
 
+fn lane_revision_key(job: i64) -> String {
+    format!("lane_revision:{job}")
+}
+
+fn hand_back_key(attempt_id: &str) -> String {
+    format!("hand_back:{attempt_id}")
+}
+
+fn latest_lane_job_id(conn: &Connection, attempt_id: &str) -> StoreResult<Option<i64>> {
+    query_opt(
+        conn,
+        "SELECT id FROM job_reservations
+         WHERE kind = 'lane' AND attempt_id = ?1
+         ORDER BY id DESC LIMIT 1",
+        (attempt_id,),
+        |row| Ok(row.get(0)?),
+    )
+}
+
+fn work_payload(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    query_opt(
+        conn,
+        "SELECT payload_json FROM pending_work WHERE work_key = ?1",
+        (key,),
+        |row| Ok(row.get(0)?),
+    )
+}
+
 fn has_open(conn: &Connection, kind: &str) -> StoreResult<bool> {
     let open = query_opt(
         conn,
@@ -384,14 +412,16 @@ impl CoordinatorState {
     }
 
     /// Spends one lane attempt and opens the only lane job before the launch is requested. The
-    /// issue's handoffs end, because the lane may change their pull requests.
+    /// issue's handoffs end, because the lane may change their pull requests. Records `revision`
+    /// atomically so a later intentional hand-back holds only that revision.
     pub async fn reserve_lane(
         &self,
-        issue: u64,
+        (issue, revision): (u64, &str),
         (baseline, review_allowance): (u32, u32),
         max_attempts: u32,
         now: i64,
     ) -> StoreResult<Reservation> {
+        let revision = revision.to_owned();
         self.store
             .write_tx(move |tx| {
                 if has_open(tx, "lane")? {
@@ -408,8 +438,15 @@ impl CoordinatorState {
                     (u64_to_sql(issue, "issue")?, now),
                 )?;
                 drop_stale_ready_alerts(tx)?;
-                insert_job(tx, ("lane", issue), (baseline, review_allowance), now)
-                    .map(Reservation::Granted)
+                let job = insert_job(tx, ("lane", issue), (baseline, review_allowance), now)?;
+                let work = Work {
+                    key: lane_revision_key(job),
+                    issue,
+                    state: WorkState::Done,
+                    payload: revision,
+                };
+                put_work(tx, &work, now)?;
+                Ok(Reservation::Granted(job))
             })
             .await
     }
@@ -455,14 +492,58 @@ impl CoordinatorState {
     pub async fn started_lane(&self, attempt_id: &str) -> StoreResult<bool> {
         let attempt_id = attempt_id.to_owned();
         self.store
+            .read(move |conn| Ok(latest_lane_job_id(conn, &attempt_id)?.is_some()))
+            .await
+    }
+
+    /// Returns the revision recorded for a coordinator-started lane attempt, preferring the
+    /// launch-time `lane_revision:<job>` row over the pre-upgrade `hand_back:<attempt>` fallback.
+    pub async fn lane_revision(&self, attempt_id: &str) -> StoreResult<Option<String>> {
+        let attempt_id = attempt_id.to_owned();
+        self.store
             .read(move |conn| {
-                let job = query_opt(
-                    conn,
-                    "SELECT 1 FROM job_reservations WHERE kind = 'lane' AND attempt_id = ?1 LIMIT 1",
-                    (&attempt_id,),
-                    |_| Ok(()),
-                )?;
-                Ok(job.is_some())
+                let Some(job) = latest_lane_job_id(conn, &attempt_id)? else {
+                    return Ok(None);
+                };
+                if let Some(revision) = work_payload(conn, &lane_revision_key(job))? {
+                    return Ok(Some(revision));
+                }
+                work_payload(conn, &hand_back_key(&attempt_id))
+            })
+            .await
+    }
+
+    /// Enqueues the lost-lane alert and, for a pre-upgrade attempt without a launch-time
+    /// revision row, records its observed hand-back revision if absent.
+    pub async fn record_lost_lane(
+        &self,
+        (issue, attempt_id): (u64, &str),
+        hand_back_revision: Option<&str>,
+        alert: Alert,
+        now: i64,
+    ) -> StoreResult<()> {
+        let attempt_id = attempt_id.to_owned();
+        let hand_back_revision = hand_back_revision.map(str::to_owned);
+        self.store
+            .write_tx(move |tx| {
+                if let Some(revision) = &hand_back_revision
+                    && let Some(job) = latest_lane_job_id(tx, &attempt_id)?
+                    && work_payload(tx, &lane_revision_key(job))?.is_none()
+                {
+                    tx.execute(
+                        "INSERT INTO pending_work (work_key, issue, state, payload_json, updated_at)
+                         VALUES (?1, ?2, 'done', ?3, ?4)
+                         ON CONFLICT (work_key) DO NOTHING",
+                        (
+                            hand_back_key(&attempt_id),
+                            u64_to_sql(issue, "issue")?,
+                            revision,
+                            now,
+                        ),
+                    )?;
+                }
+                enqueue(tx, &alert, now)?;
+                Ok(())
             })
             .await
     }
@@ -488,6 +569,10 @@ impl CoordinatorState {
                         "UPDATE budgets SET used = used - 1
                          WHERE scope = ?1 AND kind = 'lane' AND used > 0",
                         (issue_scope(issue),),
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_work WHERE work_key = ?1",
+                        (lane_revision_key(job),),
                     )?;
                 }
                 Ok(())

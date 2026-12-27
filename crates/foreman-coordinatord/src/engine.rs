@@ -423,6 +423,12 @@ impl Engine {
         if !self.allows(start) {
             return Err(CoordError::Frozen);
         }
+        if start == Start::New {
+            self.try_deliver_alerts().await;
+            if !self.allows(start) {
+                return Err(CoordError::Frozen);
+            }
+        }
         self.report_health().await?;
         let budgets = self.config.budgets;
         let caps = (budgets.max_daily_wakes, budgets.max_wakes_per_issue);
@@ -514,6 +520,12 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    async fn try_deliver_alerts(&self) {
+        if let Err(error) = self.deliver_alerts().await {
+            tracing::warn!(%error, "could not deliver alerts before a judge");
+        }
     }
 
     pub async fn health(&self) -> CoordResult<HealthReport> {

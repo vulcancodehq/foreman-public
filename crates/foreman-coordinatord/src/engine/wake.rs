@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
+
 use foreman_protocol::{LaneResumeReason, LaneState, ReconcileAction, RepoLaneRow};
 use serde_json::{Value, json};
 
-use super::lanes::{LaneStart, latest_lane};
+use super::lanes::{LaneStart, is_intentional_hand_back, latest_lane};
 use super::{Admitted, Engine, Pass, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
 use crate::github::Pull;
@@ -94,15 +96,29 @@ impl Engine {
     }
 
     async fn report_lost_lanes(&self, pass: &Pass) -> CoordResult<()> {
-        for lane in &pass.lanes {
-            let is_lost = lane.state == LaneState::Exited
-                && lane.pr_number.is_none()
-                && latest_lane(&pass.lanes, lane.issue)
-                    .is_some_and(|latest| latest.attempt_id == lane.attempt_id);
-            if is_lost && self.state.started_lane(&lane.attempt_id).await? {
-                self.report_lane(lane.issue, &lane.attempt_id, "no-pull-request")
-                    .await?;
+        let issues: BTreeSet<u64> = pass.lanes.iter().map(|lane| lane.issue).collect();
+        for issue_num in issues {
+            let Some(lane) = self.latest_owned_lane(&pass.lanes, issue_num).await? else {
+                continue;
+            };
+            if lane.state != LaneState::Exited || lane.pr_number.is_some() {
+                continue;
             }
+            let Some(issue) = self.admitted(lane.issue).await? else {
+                continue;
+            };
+            let hand_back_revision = is_intentional_hand_back(lane.exit_cause.as_deref())
+                .then_some(issue.live.revision.as_str());
+            let source = format!("lane:{}", lane.attempt_id);
+            let alert = issue.alert(AlertStatus::NeedsDecision, source, "no-pull-request");
+            self.state
+                .record_lost_lane(
+                    (lane.issue, &lane.attempt_id),
+                    hand_back_revision,
+                    alert,
+                    self.now(),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -212,7 +228,7 @@ impl Engine {
             let reserved = self
                 .state
                 .reserve_lane(
-                    issue.number(),
+                    (issue.number(), issue.live.revision.as_str()),
                     limits,
                     budgets.max_lane_attempts_per_issue,
                     self.now(),

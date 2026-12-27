@@ -22,6 +22,25 @@ pub(super) fn latest_lane(lanes: &[RepoLaneRow], issue: u64) -> Option<&RepoLane
         .max_by_key(|lane| lane.attempt_num)
 }
 
+pub(super) fn is_intentional_hand_back(exit_cause: Option<&str>) -> bool {
+    let Some(text) = exit_cause.map(str::trim) else {
+        return false;
+    };
+    let body = match text.split_once(": ") {
+        Some((prefix, rest)) => {
+            if !matches!(prefix.trim(), "exited(0)" | "unknown") {
+                return false;
+            }
+            rest.trim_start()
+        }
+        None => text,
+    };
+    let outcome = body
+        .split_once(|ch: char| ch.is_whitespace() || ch == '(' || ch == ',')
+        .map_or(body, |(head, _)| head);
+    matches!(outcome, "hand_back" | "ask_user" | "not_actionable")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LaneStart {
     Started,
@@ -140,7 +159,39 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) async fn latest_owned_lane<'a>(
+        &self,
+        lanes: &'a [RepoLaneRow],
+        issue: u64,
+    ) -> CoordResult<Option<&'a RepoLaneRow>> {
+        let mut candidates: Vec<_> = lanes.iter().filter(|lane| lane.issue == issue).collect();
+        candidates.sort_by_key(|lane| std::cmp::Reverse(lane.attempt_num));
+        for lane in candidates {
+            if self.state.started_lane(&lane.attempt_id).await? {
+                return Ok(Some(lane));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn hand_back_holds(&self, pass: &Pass, issue: &Admitted) -> CoordResult<bool> {
+        let Some(lane) = self.latest_owned_lane(&pass.lanes, issue.number()).await? else {
+            return Ok(false);
+        };
+        if lane.state != LaneState::Exited
+            || lane.pr_number.is_some()
+            || !is_intentional_hand_back(lane.exit_cause.as_deref())
+        {
+            return Ok(false);
+        }
+        let held = self.state.lane_revision(&lane.attempt_id).await?;
+        Ok(held.as_deref() == Some(issue.live.revision.as_str()))
+    }
+
     async fn may_launch(&self, pass: &Pass, issue: &Admitted) -> CoordResult<bool> {
+        if self.hand_back_holds(pass, issue).await? {
+            return Ok(false);
+        }
         let lane = valid_foreman_block(&issue.live.issue.body).and_then(|block| block.lane);
         let status = match lane {
             None => Some(AlertStatus::NeedsDecision),
@@ -197,7 +248,7 @@ impl Engine {
             let reserved = self
                 .state
                 .reserve_lane(
-                    number,
+                    (number, issue.live.revision.as_str()),
                     limits,
                     budgets.max_lane_attempts_per_issue,
                     self.now(),
@@ -294,5 +345,55 @@ fn implements_apart_from(reviewer: HarnessKind, route: &str) -> bool {
 impl From<reqwest::Error> for CoordError {
     fn from(error: reqwest::Error) -> Self {
         Self::answer("HTTP", error.without_url())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_intentional_hand_back;
+
+    #[test]
+    fn classifies_foremand_exit_causes_for_hand_back_hold() {
+        for (cause, expected) in [
+            (Some("exited(0): hand_back (spec_gap)"), true),
+            (
+                Some("exited(0): hand_back (founder_step), left to the founder"),
+                true,
+            ),
+            (Some("exited(0): hand_back"), true),
+            (Some("unknown: hand_back (spec_gap)"), true),
+            (Some("exited(0): ask_user (spec_gap)"), true),
+            (Some("exited(0): ask_user"), true),
+            (Some("exited(0): not_actionable"), true),
+            (Some("exited(0): not_actionable (other)"), true),
+            (Some("hand_back (spec_gap)"), true),
+            (Some("hand_back (founder_step), left to the founder"), true),
+            (Some("hand_back"), true),
+            (Some("ask_user (spec_gap)"), true),
+            (Some("not_actionable"), true),
+            (None, false),
+            (Some(""), false),
+            (Some("stopped"), false),
+            (Some("exited(0)"), false),
+            (Some("exited(1)"), false),
+            (Some("signaled(9)"), false),
+            (Some("exited(1): hand_back (spec_gap)"), false),
+            (Some("signaled(15): hand_back (spec_gap)"), false),
+            (Some("stopped: hand_back"), false),
+            (Some("stopped: ask_user (spec_gap)"), false),
+            (Some("exited(1): failed (spec_gap)"), false),
+            (Some("exited(1): failed"), false),
+            (Some("exited(0): failed (hand_back)"), false),
+            (Some("exited(0): merged"), false),
+            (Some("not_logged_in"), false),
+            (Some("not_logged_in: exited(1)"), false),
+            (Some("not_logged_in: hand_back (spec_gap)"), false),
+            (Some("not_logged_in: hand_back"), false),
+            (Some("exited(0): not_logged_in"), false),
+            (Some("exited(1): not_logged_in"), false),
+            (Some("hand_back_extra"), false),
+        ] {
+            assert_eq!(is_intentional_hand_back(cause), expected, "{cause:?}");
+        }
     }
 }

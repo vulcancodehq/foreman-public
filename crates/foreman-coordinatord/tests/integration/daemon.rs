@@ -2182,3 +2182,354 @@ fn every_sent_alert_is_scrubbed() {
     assert_eq!(facts.telegram, ["foreman needs_decision\nissue 3576"]);
     assert!(facts.telegram.iter().all(|text| is_scrubbed(text)));
 }
+
+fn exit_latest_lane(world: &World, exit_cause: Option<&str>) {
+    let mut facts = world.facts();
+    let lane = facts.lanes.last_mut().unwrap();
+    lane["state"] = json!("exited");
+    lane["pr_number"] = Value::Null;
+    if let Some(cause) = exit_cause {
+        lane["exit_cause"] = json!(cause);
+    }
+}
+
+fn edit_issue_body(world: &World, suffix: &str) {
+    let mut facts = world.facts();
+    let body = facts.issues[&ISSUE]["body"].as_str().unwrap().to_owned();
+    facts.issues.get_mut(&ISSUE).unwrap()["body"] = json!(format!("{body}\n{suffix}"));
+}
+
+#[test]
+fn an_intentional_hand_back_holds_the_unchanged_revision_until_edited() {
+    for cause in [
+        "exited(0): hand_back (spec_gap)",
+        "unknown: hand_back (spec_gap)",
+        "exited(0): hand_back (founder_step), left to the founder",
+        "exited(0): ask_user (spec_gap)",
+        "exited(0): not_actionable",
+        "hand_back (spec_gap)",
+    ] {
+        let world = World::new();
+        world.facts().refined("web/server/listing.ts#readPage");
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "{cause}");
+
+        exit_latest_lane(&world, Some(cause));
+        world.pass(&engine).unwrap();
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "{cause}: held across restart");
+        assert_eq!(world.alerts(), ["needs_decision"], "{cause}");
+
+        edit_issue_body(&world, "Clarification from founder.");
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 2, "{cause}: unblocked on edit");
+        assert_eq!(world.alerts(), ["needs_decision"], "{cause}");
+    }
+
+    let mut world = World::new();
+    world.budgets["max_lane_attempts_per_issue"] = json!(3);
+    world.facts().refined("web/server/listing.ts#readPage");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    world.facts().lane(2, "exited", None);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1);
+    assert_eq!(world.alerts(), ["needs_decision"]);
+
+    edit_issue_body(&world, "Edited after external attempt.");
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 2);
+    exit_latest_lane(&world, Some("exited(1)"));
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 3);
+}
+
+#[test]
+fn non_hand_back_exits_and_external_lanes_do_not_hold_relaunch() {
+    for cause in [
+        None,
+        Some("exited(1)"),
+        Some("stopped"),
+        Some("signaled(9)"),
+        Some("exited(1): hand_back (spec_gap)"),
+        Some("signaled(15): hand_back (spec_gap)"),
+        Some("stopped: hand_back"),
+        Some("exited(1): failed (spec_gap)"),
+        Some("not_logged_in: exited(1)"),
+        Some("not_logged_in: hand_back (spec_gap)"),
+    ] {
+        let world = World::new();
+        world.facts().refined("web/server/listing.ts#readPage");
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        exit_latest_lane(&world, cause);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 2, "{cause:?}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{cause:?}");
+    }
+
+    let world = World::new();
+    {
+        let mut facts = world.facts();
+        facts.refined("web/server/listing.ts#readPage");
+        facts.lane(1, "exited", None);
+        facts.lanes[0]["exit_cause"] = json!("exited(0): hand_back (spec_gap)");
+    }
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1);
+    assert!(world.alerts().is_empty());
+}
+
+#[test]
+fn a_hand_back_holds_only_its_launched_revision_including_silent_starts() {
+    for launch in [Launch::Answers, Launch::StartsSilently] {
+        let world = World::new();
+        world.facts().refined("web/server/listing.ts#readPage");
+        world.facts().launch = launch;
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1);
+
+        edit_issue_body(&world, "Edited while attempt 1 ran.");
+        exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+        let engine = world.restart(engine);
+        world.facts().launch = Launch::Answers;
+        world.pass(&engine).unwrap();
+        if launch == Launch::StartsSilently {
+            world.pass(&engine).unwrap();
+        }
+        assert_eq!(world.facts().launches(), 2);
+        assert_eq!(world.alerts(), ["needs_decision"]);
+    }
+
+    let world = World::new();
+    world.facts().refined("web/server/listing.ts#readPage");
+    world.facts().launch = Launch::StartsSilently;
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    let engine = world.restart(engine);
+    world.facts().launch = Launch::Answers;
+    for _ in 0..3 {
+        world.pass(&engine).unwrap();
+    }
+    assert_eq!(world.facts().launches(), 1);
+    assert_eq!(world.alerts(), ["needs_decision"]);
+
+    edit_issue_body(&world, "Edited after silent-start hand-back.");
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 2);
+}
+
+#[test]
+fn a_pre_upgrade_hand_back_holds_observed_revision_without_overwriting_on_edit() {
+    for with_external in [false, true] {
+        let world = World::new();
+        {
+            let mut facts = world.facts();
+            facts.refined("web/server/listing.ts#readPage");
+            facts.lane(1, "exited", None);
+            facts.lanes[0]["exit_cause"] = json!("exited(0): hand_back (spec_gap)");
+            if with_external {
+                facts.lane(2, "exited", None);
+            }
+        }
+        let engine = world.started();
+        let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+        conn.execute(
+            "INSERT INTO job_reservations
+                 (kind, issue, state, baseline_attempt, attempt_id, review_allowance, created_at, updated_at)
+             VALUES ('lane', ?1, 'released', 0, 'attempt-1', 4, ?2, ?2)",
+            (ISSUE as i64, NOW),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO budgets (scope, kind, used) VALUES (?1, 'lane', 1)",
+            (format!("issue:{ISSUE}"),),
+        )
+        .unwrap();
+        drop(conn);
+
+        world.pass(&engine).unwrap();
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 0, "external={with_external}");
+        assert_eq!(
+            world.alerts(),
+            ["needs_decision"],
+            "external={with_external}"
+        );
+
+        edit_issue_body(&world, "Edited after pre-upgrade hand-back.");
+        world.pass(&engine).unwrap();
+        assert_eq!(world.facts().launches(), 1, "external={with_external}");
+        assert_eq!(
+            world.alerts(),
+            ["needs_decision"],
+            "external={with_external}"
+        );
+    }
+}
+
+fn two_candidate_world() -> (World, u64) {
+    let second = ISSUE + 1;
+    let mut world = World::new();
+    world.goal["allowed_issues"] = json!([ISSUE, second]);
+    world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+    let body = world.facts().issues[&ISSUE]["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut facts = world.facts();
+    facts.issues.insert(
+        second,
+        issue(
+            second,
+            "Performance regression: store_listing_page",
+            &[
+                "perf-regression",
+                "area: web",
+                "priority: p1",
+                "spec: draft",
+            ],
+            &body,
+        ),
+    );
+    facts.candidates = vec![ISSUE, second];
+    facts.episode = json!({
+        "issue": second, "case_id": "store_listing_page",
+        "active": true, "expires_at": NOW + 60,
+    });
+    drop(facts);
+    (world, second)
+}
+
+#[test]
+fn pending_alerts_flush_before_refinement_judges_and_update_health() {
+    let (world, second) = two_candidate_world();
+    let facts = Arc::clone(&world.facts);
+    let path = world.config().health_file();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    world.answer(move |request| {
+        if request.role == JudgeRole::Drafter {
+            let health: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let sent = facts.lock().unwrap().telegram.clone();
+            seen.lock()
+                .unwrap()
+                .push((sent, health["undelivered_alerts"].clone()));
+            return Ok(json!({"draft_markdown": DRAFT}));
+        }
+        Ok(pass_verdict())
+    });
+    let engine = world.started();
+    world.rt.block_on(engine.pass()).unwrap();
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [(
+            vec![format!(
+                "foreman needs_decision\ncase store_listing_page\nissue {ISSUE}"
+            )],
+            json!(0),
+        )]
+    );
+    world.rt.block_on(engine.deliver_alerts()).unwrap();
+    assert_eq!(world.alerts(), ["needs_decision"]);
+    assert_eq!(live_applies(&world), 1);
+    assert_eq!(world.facts().batch, vec![second]);
+}
+
+#[test]
+fn a_hand_back_alert_flushes_before_another_issue_runs_a_refinement_judge() {
+    let second = ISSUE + 1;
+    let mut world = World::new();
+    world.goal["allowed_issues"] = json!([ISSUE, second]);
+    let raw_body = world.facts().issues[&ISSUE]["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let mut facts = world.facts();
+        facts.refined("web/server/listing.ts#readPage");
+        facts.issues.insert(
+            second,
+            issue(
+                second,
+                "Performance regression: store_listing_page",
+                &[
+                    "perf-regression",
+                    "area: web",
+                    "priority: p1",
+                    "spec: draft",
+                ],
+                &raw_body,
+            ),
+        );
+    }
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1);
+
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    world.facts().candidates = vec![second];
+    let facts = Arc::clone(&world.facts);
+    let path = world.config().health_file();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    world.answer(move |request| {
+        if request.role == JudgeRole::Drafter {
+            let health: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let locked = facts.lock().unwrap();
+            seen.lock().unwrap().push((
+                locked.launches(),
+                locked.telegram.clone(),
+                health["undelivered_alerts"].clone(),
+            ));
+            return Ok(json!({"draft_markdown": DRAFT}));
+        }
+        Ok(pass_verdict())
+    });
+    world.rt.block_on(engine.pass()).unwrap();
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [(
+            1,
+            vec![format!(
+                "foreman needs_decision\ncase store_listing_page\nissue {ISSUE}"
+            )],
+            json!(0),
+        )]
+    );
+    world.rt.block_on(engine.deliver_alerts()).unwrap();
+    assert_eq!(world.alerts(), ["needs_decision"]);
+    assert_eq!(world.facts().launches(), 1);
+    assert_eq!(live_applies(&world), 1);
+}
+
+#[test]
+fn transient_telegram_failures_during_mid_pass_flush_do_not_abort_refinement() {
+    for (status, sent, uncertain) in [(429, 2, 0), (500, 1, 1)] {
+        let (world, second) = two_candidate_world();
+        world.facts().telegram_status = [status].into();
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 2, "HTTP {status}");
+        assert_eq!(live_applies(&world), 1, "HTTP {status}");
+        assert_eq!(world.facts().batch, vec![second], "HTTP {status}");
+        assert_eq!(world.facts().telegram.len(), sent, "HTTP {status}");
+        let counters = world.rt.block_on(engine.state().counters(NOW)).unwrap();
+        assert_eq!(
+            (counters.undelivered_alerts, counters.uncertain_alerts),
+            (0, uncertain),
+            "HTTP {status}"
+        );
+    }
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.332.1 — 2026-12-27
+
+- fix(coordinatord): do not relaunch after hand\_back on unchanged revision and flush alerts between judges (#2116) ([3fcce26](https://github.com/vulcancodehq/foreman/commit/3fcce266b90b9692a62389d794f92f1433c74a74)).
+
 ## 0.332.0 — 2026-12-27
 
 ### feat(ci): scope pre-push Rust tests to impacted crates and changed targets

@@ -240,7 +240,9 @@ fn one_reader_shows_a_review_and_its_last_output_in_both_multiplexers() {
         assert_eq!(shown.matches("first call\n").count(), 1, "{shown}");
         assert!(shown.contains("not while it runs"), "{shown}");
     }
-    let calls_of_tools = host.calls.call("herdr pane report-metadata");
+    let calls_of_tools = host
+        .calls
+        .all_calls(&["hc run", "herdr pane report-metadata"]);
     let run = calls_of_tools
         .iter()
         .find(|call| call.starts_with("hc run"));

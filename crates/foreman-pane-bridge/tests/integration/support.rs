@@ -54,26 +54,21 @@ impl Pipe {
         }
     }
 
-    /// Reads calls until each of `starts` has begun one, in any order.
-    pub fn all_calls(&mut self, starts: &[&str]) {
+    /// Returns the calls up to the point where each of `starts` has begun one, in any order.
+    pub fn all_calls(&mut self, starts: &[&str]) -> Vec<String> {
         let mut missing = starts.to_vec();
+        let mut calls = Vec::new();
         while !missing.is_empty() {
-            let call = self.until("\n");
+            let call = self.until("\n").trim_end().to_owned();
             missing.retain(|start| !call.starts_with(start));
+            calls.push(call);
         }
+        calls
     }
 
     /// Returns the calls up to the first that starts with `start`.
     pub fn call(&mut self, start: &str) -> Vec<String> {
-        let mut calls = Vec::new();
-        loop {
-            let call = self.until("\n").trim_end().to_owned();
-            let is_last = call.starts_with(start);
-            calls.push(call);
-            if is_last {
-                return calls;
-            }
-        }
+        self.all_calls(&[start])
     }
 }
 

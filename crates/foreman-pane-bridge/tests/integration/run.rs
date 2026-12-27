@@ -25,7 +25,9 @@ fn count(calls: &[String], start: &str) -> usize {
 fn show_lane(host: &mut Host) -> (Bridge, Vec<String>) {
     let bridge = host.start(&BOTH);
     host.hc.until("state=working");
-    let calls = host.calls.call("herdr pane report-metadata");
+    let calls = host
+        .calls
+        .all_calls(&["hc run", "herdr pane report-metadata"]);
     (bridge, calls)
 }
 

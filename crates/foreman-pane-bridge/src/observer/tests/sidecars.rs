@@ -159,12 +159,12 @@ fn every_job_state_has_an_honest_label() {
         ),
         (
             change(ReviewState::Stale, None, None, None),
-            Error,
+            Done,
             "review stale",
         ),
         (
             change(ReviewState::Cancelled, None, None, None),
-            Error,
+            Done,
             "review cancelled",
         ),
         (

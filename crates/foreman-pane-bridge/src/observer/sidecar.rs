@@ -76,10 +76,10 @@ impl SidecarEntry {
         match &self.row.status {
             SidecarStatus::Review { state, .. } => match state {
                 ReviewState::Queued | ReviewState::Running => AgentState::Working,
-                ReviewState::Completed => AgentState::Done,
-                ReviewState::Failed | ReviewState::Stale | ReviewState::Cancelled => {
-                    AgentState::Error
+                ReviewState::Completed | ReviewState::Stale | ReviewState::Cancelled => {
+                    AgentState::Done
                 }
+                ReviewState::Failed => AgentState::Error,
             },
             SidecarStatus::Qa { status, .. } => match status {
                 AssessmentStatus::Running => AgentState::Working,

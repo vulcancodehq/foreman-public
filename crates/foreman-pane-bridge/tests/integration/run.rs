@@ -21,8 +21,14 @@ fn count(calls: &[String], start: &str) -> usize {
     calls.iter().filter(|call| call.starts_with(start)).count()
 }
 
+/// Adds a live interactive coordinator terminal for `REPO`.
+fn add_coordinator(host: &Host) {
+    host.live_terminal("t9", &format!("foreman_coordinator={REPO}\n"), "");
+}
+
 /// Shows the running lane in both multiplexers and returns the calls up to that point.
 fn show_lane(host: &mut Host) -> (Bridge, Vec<String>) {
+    add_coordinator(host);
     let bridge = host.start(&BOTH);
     host.hc.until("state=working");
     let calls = host
@@ -73,7 +79,7 @@ fn one_reader_feeds_both_multiplexers() {
         .iter()
         .find(|call| call.starts_with("hc run"))
         .unwrap();
-    let expected = "hc run --bg --no-notify --outlive-parent --no-parent \
+    let expected = "hc run --bg --no-notify --outlive-parent --parent t9 \
         --name fm-pros-3576-a1b2c3 --label foreman_mirror=1 --label foreman_id=lane:";
     assert!(run.starts_with(expected), "{run}");
     let split = calls
@@ -134,6 +140,7 @@ fn a_restart_shows_retained_lanes_again_and_touches_only_its_own_panes() {
 #[test]
 fn a_lost_event_stream_resumes_after_the_last_applied_event() {
     let mut host = Host::new();
+    add_coordinator(&host);
     let bridge = host.start(&["--backend", "hc"]);
     host.hc.until("state=working");
     let mut feed = host.feed();
@@ -281,6 +288,7 @@ fn a_running_lane_gets_a_new_herdr_pane_if_its_follower_ends() {
 #[test]
 fn another_repository_shows_and_follows_nothing_of_the_first() {
     let mut host = Host::new();
+    add_coordinator(&host);
     let start = |host: &Host, repo| host.start(&["--backend", "hc", "--repo", repo]);
     let bridge = start(&host, REPO);
     host.hc.until("state=working");
@@ -303,4 +311,16 @@ fn another_repository_shows_and_follows_nothing_of_the_first() {
     for call in ["hc run", "foreman logs"] {
         assert_eq!(count(&calls, call), 0, "{calls:#?}");
     }
+}
+
+#[test]
+fn unparented_lanes_do_not_join_a_herdr_space_without_a_coordinator() {
+    let mut host = Host::new();
+    host.live_terminal("t1", "where=prospector / main\nherdr.space=sp1\n", "");
+    let bridge = host.start(&["--backend", "hc"]);
+    let _feed = host.feed();
+    let mut calls = host.calls.call("foreman logs lane");
+    bridge.stop();
+    calls.extend(host.rest_of_calls());
+    assert_eq!(count(&calls, "hc run"), 0, "{calls:#?}");
 }

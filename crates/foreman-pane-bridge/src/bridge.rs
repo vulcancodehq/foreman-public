@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foreman_ipc::{IpcError, bind_unix_socket};
 
-use crate::backend::{BackendError, BackendKind, PaneBackend};
+use crate::backend::{BackendError, BackendKind, Created, PaneBackend};
 use crate::fleet::{Action, Fleet, Job, Outcome, socket_path};
 use crate::hub::{Hub, HubEvent, PaneKey};
 use crate::model::{AgentId, CoordinatorHealth, SidecarKind};
@@ -198,7 +198,9 @@ impl Bridge {
             match message {
                 Message::Observer(input) => effects.extend(self.observer.handle(input, now)),
                 Message::Outcome(key, outcome) => {
-                    actions.extend(self.fleet.on_outcome(&key, outcome, now));
+                    let views = self.observer.views(now);
+                    let is_live = views.get(&key.id).is_some_and(|view| view.live);
+                    actions.extend(self.fleet.on_outcome(&key, outcome, is_live, now));
                 }
                 Message::Hub(event) => {
                     let (HubEvent::Ready { key, .. } | HubEvent::Gone { key, .. }) = &event;
@@ -476,7 +478,9 @@ fn perform(backend: &dyn PaneBackend, id: &AgentId, job: Job) -> Result<Outcome,
                 warn(id.as_str(), &error);
                 Outcome::MaybeCreated
             }
-            target => Outcome::Created(target?),
+            Ok(Created::Opened(target)) => Outcome::Created(target),
+            Ok(Created::Deferred) => Outcome::Deferred,
+            Err(error) => return Err(error),
         },
         Job::Start(target, launch) => {
             backend.start(&target, &launch)?;

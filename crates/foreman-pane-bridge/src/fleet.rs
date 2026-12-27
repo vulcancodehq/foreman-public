@@ -17,6 +17,7 @@ const READY_MS: i64 = 20_000;
 /// Half of the lifetime that the metadata of `herdr` has.
 const RENEW_MS: i64 = 30 * 60 * 1000;
 const STABLE_MS: i64 = 10 * 60 * 1000;
+const DEFER_MS: i64 = 5_000;
 const MAX_BACKOFF_MS: i64 = 5 * 60 * 1000;
 /// A `herdr` pane whose follower never connected may stay open as a shell, so there are few.
 const MAX_UNCONNECTED: u32 = 3;
@@ -50,6 +51,8 @@ pub enum Job {
 pub enum Outcome {
     Checked(Found),
     Created(Target),
+    /// Creation is waiting for a coordinator parent to appear.
+    Deferred,
     /// A pane may be open, but no answer tells which.
     MaybeCreated,
     Started,
@@ -86,6 +89,10 @@ enum Stage {
     },
     Checking,
     Missing {
+        retry_at: i64,
+    },
+    /// Waiting for a coordinator parent before opening a pane.
+    Deferred {
         retry_at: i64,
     },
     Creating,
@@ -314,6 +321,10 @@ impl Fleet {
                 pane.discard(key, now, &mut actions);
                 continue;
             };
+            if matches!(pane.stage, Stage::Deferred { .. }) && !view.live {
+                pane.record.is_dismissed = true;
+                pane.stage = Stage::Dismissed;
+            }
             if pane.is_due(view, now) {
                 pane.record.nonce = format!("{}{:016x}", self.owner, fastrand::u64(..));
                 pane.record.role = view.role;
@@ -351,7 +362,13 @@ impl Fleet {
         }
     }
 
-    pub fn on_outcome(&mut self, key: &PaneKey, outcome: Outcome, now: i64) -> Vec<Action> {
+    pub fn on_outcome(
+        &mut self,
+        key: &PaneKey,
+        outcome: Outcome,
+        is_live: bool,
+        now: i64,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
         let Some(pane) = self.panes.get_mut(key) else {
             return actions;
@@ -365,6 +382,19 @@ impl Fleet {
                 let launch = pane.launch(key, "", &self.sockets);
                 actions.push(Action::Run(key.clone(), Job::Start(target, launch)));
                 pane.stage = Stage::Starting;
+            }
+            (Stage::Creating, Outcome::Deferred) => {
+                actions.push(Action::Close(key.clone()));
+                pane.is_ready = false;
+                pane.presented = None;
+                if is_live {
+                    pane.stage = Stage::Deferred {
+                        retry_at: now + DEFER_MS,
+                    };
+                } else {
+                    pane.record.is_dismissed = true;
+                    pane.stage = Stage::Dismissed;
+                }
             }
             (Stage::Creating, Outcome::MaybeCreated) => {
                 pane.never_connected(key, now, &mut actions);
@@ -436,6 +466,7 @@ impl Pane {
     fn is_due(&self, view: &AgentView, now: i64) -> bool {
         match self.stage {
             Stage::Missing { retry_at } => retry_at <= now,
+            Stage::Deferred { retry_at } => view.live && retry_at <= now,
             Stage::Dismissed => view.live,
             _ => false,
         }
@@ -513,7 +544,7 @@ impl Pane {
             Stage::RemoveFailed { retry_at, .. } if retry_at <= now => {
                 self.remove(key, Then::Drop, now, actions);
             }
-            Stage::Missing { .. } => self.stage = Stage::Dismissed,
+            Stage::Missing { .. } | Stage::Deferred { .. } => self.stage = Stage::Dismissed,
             _ => {}
         }
     }

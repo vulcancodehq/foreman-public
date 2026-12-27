@@ -58,8 +58,8 @@ struct RunArgs {
     /// repository].
     #[arg(long, value_name = "HC_TERMINAL_ID", value_parser = identifier)]
     parent: Option<String>,
-    /// Herdr Desktop space of the `hc` terminals that have no parent [default: the space of the
-    /// repository, or the only one].
+    /// Herdr Desktop space for top-level `hc` terminals without a parent [default: auto-detected
+    /// for coordinator panes only].
     #[arg(long, value_name = "SPACE_ID", value_parser = identifier)]
     hc_space: Option<String>,
     /// Pane that `herdr` splits.

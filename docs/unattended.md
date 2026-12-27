@@ -168,7 +168,7 @@ It reads one JSON object from stdin, up to the end of input: at most 4 KiB withi
 
 `docker_logs` accepts `prospector-alert-bridge`, `vmalert`, `alertmanager`, `grafana`, `victoriametrics` and `caddy`. `unit_logs` also accepts `foreman-artifacts-tunnel.service`. A missing, unsafe or invalid file grants nothing. Removing a grant ends its running transcripts within about a second.
 
-In a `foreman-log-*` answer, a `stdout` record of Claude or Codex has its formatted lines in `display`, each with a `kind` and a `text`, and `null` as `text`. Without `display`, `text` and `event`, it only carried telemetry. Secrets are removed from the whole record before it is formatted.
+In a `foreman-log-*` answer, a `stdout` record of Claude, Codex or Antigravity has its formatted lines in `display`, each with a `kind` and a `text`, and `null` as `text`. Without `display`, `text` and `event`, it only carried telemetry. Secrets are removed from the whole record before it is formatted.
 
 Six streams can run at once: one of events, one lane log and four other transcripts. Eight more requests can wait for input, produce a summary or read a review or QA transcript. A request beyond these limits, or too soon after the last start in every free slot, fails with `busy`. Failures print `vps-observe: <code>: <message>` on stderr and exit with status `2`. If the reader leaves, the status is `0`.
 
@@ -193,7 +193,7 @@ foreman-pane-bridge run --source vps-observe
 | `--backend`                                                  | `hc` (default) or `herdr`; repeat it for both                                                                                                                                               |
 | `--state-dir`                                                | Private directory for one bridge (default `$XDG_STATE_HOME/foreman-pane-bridge` or `~/.local/state/foreman-pane-bridge`)                                                                    |
 | `--parent`                                                   | `hc` terminal to nest every pane under (default: the coordinator of the repository, see below)                                                                                              |
-| `--hc-space`                                                 | Herdr Desktop space of the `hc` terminals without a parent (default: found as described below)                                                                                              |
+| `--hc-space`                                                 | Herdr Desktop space for top-level `hc` terminals without a parent (default: auto-detected for coordinator panes only)                                                                       |
 | `--herdr-pane`, `--herdr-workspace`                          | Pane to split, or workspace for new tabs                                                                                                                                                    |
 | `--coord-health-file`                                        | Read the coordinator's `health.json` directly; needs `--repo`                                                                                                                               |
 | `--coord-health-interval-secs`, `--reconcile-interval-secs`  | Seconds between reads of the health (`12`) and of the lanes (`60`)                                                                                                                          |
@@ -210,19 +210,19 @@ Locally, the bridge reads review jobs and assessments from the sockets of `forem
 
 The bridge starts `foreman-pane-bridge follower` in each pane. A pane keeps the state of its lane or job:
 
-- A pane of a finished lane or job stays for 5 minutes by default (configurable with `--done-retention-secs`). A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
+- A pane of a finished lane or job (including cancelled or stale reviews) stays for 5 minutes by default (configurable with `--done-retention-secs`). A pane that needs the founder, or that shows a failure, stays until you close it, for at most 24 hours. Only the 10 newest panes of ended lanes and jobs stay; `state.json` keeps a summary of the last 50 that had to go.
 - `PR #<N> armed` needs an event that says so. A lane that ended unseen shows `ended, outcome unknown`.
-- The JSON records of Claude and Codex show as styled text: prose, one line for each tool call and the first lines of its result. A record gives at most 16 lines and 4 KiB, and tells how many lines it left out. Records that only carry telemetry show nothing. All other output stays as it is.
+- The JSON records of Claude, Codex and Antigravity show as styled text: prose, one line for each tool call and the first lines of its result. A record gives at most 16 lines and 4 KiB, and tells how many lines it left out. Records that only carry telemetry show nothing. All other output stays as it is.
 - Lines are free of terminal controls and cut to 4 KiB; only the bridge adds colors. A slow pane loses old lines and says how many.
 - `herdr` has no `done` or `error` state. These show as `idle` with `done:` and as `blocked` with `ERROR:`.
 
-Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, review or assessment under the first of these that is live:
+Herdr Desktop hides an `hc` terminal that has neither a space nor a parent in one. The bridge therefore nests the pane of a lane, designer, review or assessment under the first of these that is live:
 
 1. The terminal given with `--parent`. If it is gone, no pane is created.
 2. The newest terminal of this machine with the label `foreman_coordinator=<owner>/<repo>`. `foreman bootstrap <repo> --startup` sets this label on the `hc` terminal that it runs in.
 3. The bridge's own pane of the coordinator, if it shows one. The bridge reads the coordinator's health once before it creates any pane, so that this pane comes first.
 
-Herdr Desktop shows a nested pane as a collapsible sub-agent of its parent in the **Agents** sidebar, under its own name and without a tab. A pane without a parent, such as the one of the coordinator, becomes a tab in the space of `--hc-space`. Without that flag, the bridge takes the space with a terminal whose `where` label or working directory names the repository, or else the only space there is. If several match equally well, or there are several and none matches, the pane gets no space.
+Herdr Desktop shows a nested pane as a collapsible sub-agent of its parent in the **Agents** sidebar, under its own name and without a tab. Without a live parent or an explicit `--hc-space`, non-coordinator `hc` panes wait rather than opening top-level space tabs, and nest automatically if a coordinator becomes live while the lane or job is still running. Only a coordinator pane (or a pane with explicit `--hc-space`) becomes a top-level tab in a Herdr Desktop space. For a coordinator pane without `--hc-space`, the bridge takes the space with a terminal whose `where` label or working directory names the repository, or else the only space there is. If several match equally well, or there are several and none matches, the pane gets no space.
 
 The parent is chosen when a pane is created. Existing panes do not move when a coordinator starts or ends.
 

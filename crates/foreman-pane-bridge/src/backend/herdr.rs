@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::{
-    BackendError, BackendKind, Found, Launch, PaneBackend, Target, call, follower, opaque,
+    BackendError, BackendKind, Created, Found, Launch, PaneBackend, Target, call, follower, opaque,
 };
 use crate::model::{AgentId, AgentRole, AgentState, AgentView};
 
@@ -152,7 +152,7 @@ fn is_shell_safe(path: &Path) -> bool {
 }
 
 impl PaneBackend for HerdrBackend {
-    fn create(&self, launch: &Launch) -> Result<Target, BackendError> {
+    fn create(&self, launch: &Launch) -> Result<Created, BackendError> {
         self.check_paths(launch)?;
         let (mut args, key) = match self.workspace {
             Some(_) => (vec!["tab", "create", "--no-focus"], "root_pane"),
@@ -169,6 +169,7 @@ impl PaneBackend for HerdrBackend {
         let answer = call(&self.program, &args)?;
         pane(&answer, key)
             .or_else(|| pane(&answer, "pane"))
+            .map(Created::Opened)
             .ok_or(BackendError::Invalid("herdr"))
     }
 

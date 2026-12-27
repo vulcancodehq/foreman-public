@@ -1,4 +1,4 @@
-//! Compact display lines for the JSON records that Claude and Codex print.
+//! Compact display lines for the JSON records that Claude, Codex and Antigravity print.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,8 +63,9 @@ pub fn bound_display_lines(lines: &[DisplayLine]) -> Vec<DisplayLine> {
 
 /// Formats one line of agent output, from which secrets must already be redacted.
 ///
-/// Returns `None` for anything but a known Claude `stream-json` or Codex JSONL record, and no
-/// lines for a record that only carries telemetry. A record gives at most 16 lines and 4096 bytes.
+/// Returns `None` for anything but a known Claude `stream-json`, Codex JSONL or Antigravity
+/// `stream-json` record, and no lines for a record that only carries telemetry. A record gives at
+/// most 16 lines and 4096 bytes.
 pub fn format_agent_record(text: &str) -> Option<Vec<DisplayLine>> {
     let text = text.trim();
     if !text.starts_with('{') {
@@ -72,7 +73,9 @@ pub fn format_agent_record(text: &str) -> Option<Vec<DisplayLine>> {
     }
     let record: Value = serde_json::from_str(text).ok()?;
     let mut block = Block::default();
-    claude(&record, &mut block).or_else(|| codex(&record, &mut block))?;
+    claude(&record, &mut block)
+        .or_else(|| codex(&record, &mut block))
+        .or_else(|| agy(&record, &mut block))?;
     Some(block.finish())
 }
 
@@ -495,6 +498,223 @@ fn command_result(item: &Value, out: &mut Block) {
     }
 }
 
+const AGY_IDENTIFIERS: [&str; 2] = ["event", "conversation_id"];
+
+fn has_only_agy(record: &Value, fields: &[&str]) -> bool {
+    let is_known = |key: &str| AGY_IDENTIFIERS.contains(&key) || fields.contains(&key);
+    let record = record.as_object();
+    record.is_some_and(|record| record.keys().all(|key| is_known(key)))
+}
+
+fn agy(record: &Value, out: &mut Block) -> Option<()> {
+    match record["event"].as_str()? {
+        "init" if record["conversation_id"].is_string() || record["init"].is_object() => {
+            let model =
+                first_line_of(&record["model"]).or_else(|| first_line_of(&record["init"]["model"]));
+            let model = model.map_or(String::new(), |model| format!(" · {model}"));
+            out.push(DisplayKind::Heading, &format!("Session · agy{model}"));
+        }
+        "step_update" if record["step_update"].is_object() => {
+            agy_step(&record["step_update"], out);
+        }
+        "result" if record["result"].is_object() => {
+            agy_result(record, &record["result"], out)?;
+        }
+        "error" if has_only_agy(record, &["error", "message"]) => {
+            if !has_agy_error(&record["error"]) && !has_agy_error(&record["message"]) {
+                return None;
+            }
+            let detail = agy_error_text(&record["error"])
+                .or_else(|| agy_error_text(&record["message"]))
+                .unwrap_or_else(|| "failed".to_owned());
+            out.push(DisplayKind::Error, &format!("✗ {detail}"));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn agy_step(step: &Value, out: &mut Block) {
+    let state = step["state"].as_str();
+    match step["step_type"].as_str() {
+        Some("tool") => agy_tool(step, state, out),
+        Some("agent_response") => {
+            let text = step["text"]
+                .as_str()
+                .or_else(|| step["response"].as_str())
+                .or_else(|| step["message"].as_str());
+            if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+                out.prose(text);
+            }
+        }
+        Some("thinking") => {
+            let value = if step["thinking"].is_string() {
+                &step["thinking"]
+            } else {
+                &step["text"]
+            };
+            if value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                thinking(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn agy_tool(step: &Value, state: Option<&str>, out: &mut Block) {
+    let info = &step["tool_info"];
+    if state == Some("ACTIVE") {
+        let name = first_line_of(&info["name"])
+            .or_else(|| first_line_of(&step["tool_name"]))
+            .unwrap_or_else(|| "tool".to_owned());
+        let detail = agy_tool_detail(&info["parameters"]).unwrap_or_default();
+        out.push(DisplayKind::ToolUse, &format!("{name}({detail})"));
+        return;
+    }
+    let has_error = has_agy_error(&info["error"]);
+    let is_error = matches!(state, Some("ERROR" | "FAILED")) || has_error;
+    if is_error {
+        let text = agy_error_text(&info["error"])
+            .or_else(|| {
+                (!has_error)
+                    .then(|| first_line_of(&info["output"]))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "failed".to_owned());
+        out.preview(DisplayKind::ToolError, &text, RESULT_LINES);
+    } else if let Some(output) = info["output"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+    {
+        out.preview(DisplayKind::ToolResult, output, RESULT_LINES);
+    }
+}
+
+fn agy_tool_detail(params: &Value) -> Option<String> {
+    const KEYS: [&str; 12] = [
+        "Path",
+        "file_path",
+        "CommandLine",
+        "command",
+        "Query",
+        "pattern",
+        "query",
+        "TargetFile",
+        "AbsolutePath",
+        "SearchPath",
+        "Url",
+        "url",
+    ];
+    KEYS.iter()
+        .find_map(|key| first_line_of(&params[*key]))
+        .or_else(|| any_detail(params))
+}
+
+fn agy_result(record: &Value, res: &Value, out: &mut Block) -> Option<()> {
+    let status = res["status"].as_str();
+    let has_error = has_agy_error(&res["error"]) || has_agy_error(&record["error"]);
+    let bad_status = status.filter(|s| !s.eq_ignore_ascii_case("SUCCESS"));
+    let is_error = has_error || bad_status.is_some();
+    let duration_ms = agy_duration_ms(res);
+    let turns = res["num_turns"].as_u64();
+    if !is_error && !has_agy_result_payload(res, status, turns, duration_ms) {
+        return res["usage"].is_object().then_some(());
+    }
+    let (kind, mut head) = if is_error {
+        let label = bad_status.unwrap_or("failed");
+        (
+            DisplayKind::Error,
+            format!("✗ {}", shorten(label, MAX_DETAIL_BYTES)),
+        )
+    } else {
+        (DisplayKind::Success, "✓ done".to_owned())
+    };
+    if let Some(turns) = turns {
+        head.push_str(&format!(" · {turns} turns"));
+    }
+    if let Some(ms) = duration_ms {
+        head.push_str(&format!(" · {}", duration(ms)));
+    }
+    out.push(kind, &head);
+    let detail = if is_error {
+        agy_error_text(&res["error"])
+            .or_else(|| agy_error_text(&record["error"]))
+            .or_else(|| {
+                (!has_error)
+                    .then(|| first_line_of(&res["response"]))
+                    .flatten()
+            })
+    } else {
+        agy_structured_summary(&res["structured_output"])
+            .or_else(|| agy_response_summary(&res["response"]))
+    };
+    if let Some(detail) = detail {
+        out.push(kind, &detail);
+    }
+    Some(())
+}
+
+fn has_agy_result_payload(
+    res: &Value,
+    status: Option<&str>,
+    turns: Option<u64>,
+    duration_ms: Option<u64>,
+) -> bool {
+    status.is_some()
+        || turns.is_some()
+        || duration_ms.is_some()
+        || res["response"].is_string()
+        || res["structured_output"].is_object()
+}
+
+fn has_agy_error(value: &Value) -> bool {
+    !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty())
+}
+
+fn agy_duration_ms(res: &Value) -> Option<u64> {
+    res["duration_ms"].as_u64().or_else(|| {
+        let secs = res["duration_seconds"].as_f64()?;
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        format!("{:.0}", (secs * 1000.0).round()).parse().ok()
+    })
+}
+
+fn agy_error_text(value: &Value) -> Option<String> {
+    first_line_of(value)
+        .or_else(|| first_line_of(&value["message"]))
+        .or_else(|| first_line_of(&value["details"]))
+}
+
+fn agy_structured_summary(value: &Value) -> Option<String> {
+    if !value.is_object() {
+        return None;
+    }
+    let verdict = first_line_of(&value["verdict"]);
+    let summary = first_line_of(&value["summary"]);
+    match (verdict, summary) {
+        (Some(verdict), Some(summary)) => {
+            Some(shorten(&format!("{verdict}: {summary}"), MAX_DETAIL_BYTES))
+        }
+        (Some(verdict), None) => Some(verdict),
+        (None, Some(summary)) => Some(summary),
+        (None, None) => None,
+    }
+}
+
+fn agy_response_summary(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Some(summary) = agy_structured_summary(&parsed)
+    {
+        return Some(summary);
+    }
+    first_line(text)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -827,6 +1047,157 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_records_become_compact_lines() {
+        let step = |body: Value| json!({"event": "step_update", "step_update": body});
+        let result = |body: Value| json!({"event": "result", "result": body});
+        assert_shown(&[
+            (
+                json!({"event": "init", "conversation_id": "c-1"}),
+                &[(Heading, "Session · agy")],
+            ),
+            (
+                json!({"event": "init", "init": {"conversation_id": "c-1", "model": "gemini-4-neon"}}),
+                &[(Heading, "Session · agy · gemini-4-neon")],
+            ),
+            (
+                step(json!({
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/src/lib.rs", "StartLine": 1}},
+                    "tool_name": "read_file",
+                })),
+                &[(ToolUse, "read_file(/repo/src/lib.rs)")],
+            ),
+            (
+                step(json!({
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"parameters": {"CommandLine": "cargo test\necho done"}},
+                })),
+                &[(ToolUse, "run_command(cargo test)")],
+            ),
+            (
+                step(json!({
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_info": {"name": "read_file", "output": "409 lines, 13228 bytes"},
+                })),
+                &[(ToolResult, "409 lines, 13228 bytes")],
+            ),
+            (
+                step(json!({
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_info": {"name": "read_file"},
+                })),
+                &[],
+            ),
+            (
+                step(json!({
+                    "state": "ERROR",
+                    "step_type": "tool",
+                    "tool_info": {"name": "read_file", "error": "permission denied"},
+                })),
+                &[(ToolError, "permission denied")],
+            ),
+            (
+                step(json!({
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                })),
+                &[],
+            ),
+            (
+                step(json!({
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text": "First line\n\nSecond line",
+                })),
+                &[
+                    (Assistant, "First line"),
+                    (Assistant, ""),
+                    (Assistant, "Second line"),
+                ],
+            ),
+            (
+                step(
+                    json!({"state": "DONE", "step_type": "thinking", "thinking": "Checking diff\nmore"}),
+                ),
+                &[(Meta, "◌ Checking diff")],
+            ),
+            (
+                step(json!({"state": "DONE", "step_type": "finish", "duration_seconds": 0.3})),
+                &[],
+            ),
+            (step(json!({"step": 1})), &[]),
+            (
+                result(json!({
+                    "conversation_id": "c-1",
+                    "duration_seconds": 212.02,
+                    "num_turns": 1,
+                    "status": "SUCCESS",
+                    "structured_output": {"verdict": "approve", "summary": "Looks solid.\nMore details"},
+                })),
+                &[
+                    (Success, "✓ done · 1 turns · 3m32s"),
+                    (Success, "approve: Looks solid."),
+                ],
+            ),
+            (
+                result(json!({
+                    "conversation_id": "c-1",
+                    "duration_seconds": 42.4,
+                    "num_turns": 2,
+                    "json_schema": {"type": "object"},
+                    "response": r#"{"verdict":"request_changes","summary":"Missing check"}"#,
+                })),
+                &[
+                    (Success, "✓ done · 2 turns · 42s"),
+                    (Success, "request_changes: Missing check"),
+                ],
+            ),
+            (
+                result(json!({"status": "SUCCESS", "response": "All clear\nNext line"})),
+                &[(Success, "✓ done"), (Success, "All clear")],
+            ),
+            (
+                result(json!({"status": "FAILED", "error": "rate limit exceeded", "num_turns": 1})),
+                &[
+                    (Error, "✗ FAILED · 1 turns"),
+                    (Error, "rate limit exceeded"),
+                ],
+            ),
+            (
+                result(json!({"status": "SUCCESS", "error": {"code": 429}, "response": "OK"})),
+                &[(Error, "✗ failed")],
+            ),
+            (
+                json!({"event": "result", "error": {"details": "quota exceeded"}, "result": {"status": "SUCCESS"}}),
+                &[(Error, "✗ failed"), (Error, "quota exceeded")],
+            ),
+            (result(json!({"usage": {"input_tokens": 9}})), &[]),
+            (
+                step(json!({
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_info": {"name": "read_file", "error": {"code": 13}, "output": "ignored"},
+                })),
+                &[(ToolError, "failed")],
+            ),
+            (
+                json!({"event": "error", "error": "auth expired"}),
+                &[(Error, "✗ auth expired")],
+            ),
+            (
+                json!({"event": "error", "error": {"code": 429}}),
+                &[(Error, "✗ failed")],
+            ),
+        ]);
+    }
+
+    #[test]
     fn other_output_is_not_recognized() {
         for text in [
             "",
@@ -861,6 +1232,14 @@ mod tests {
             r#"{"type":"item.updated","item":{"type":"book","stock":2}}"#,
             r#"{"type":"item.started","item":{"type":"book","stock":2}}"#,
             r#"{"type":"item.completed","item":{"type":"book","stock":2}}"#,
+            r#"{"event":"init","other":1}"#,
+            r#"{"event":"step_update","step_update":7}"#,
+            r#"{"event":"result","result":7}"#,
+            r#"{"event":"result","result":{}}"#,
+            r#"{"event":"error","code":7}"#,
+            r#"{"event":"error","error":"   "}"#,
+            r#"{"event":"error","message":"x","extra":1}"#,
+            r#"{"event":"click","x":1}"#,
         ] {
             assert_eq!(format_agent_record(text), None, "{text}");
         }
@@ -900,6 +1279,11 @@ mod tests {
                 json!({"type": "item.completed", "item": {"type": "command_execution", "status": text, "aggregated_output": text}}),
                 message("assistant", json!([{"type": text}])),
                 json!({"type": "error", "message": text}),
+                json!({"event": "init", "conversation_id": "c", "model": text}),
+                json!({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "tool", "tool_info": {"name": text, "parameters": {"Path": text}}}}),
+                json!({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_info": {"output": text}}}),
+                json!({"event": "result", "result": {"status": text, "error": text, "response": text}}),
+                json!({"event": "error", "error": text}),
             ] {
                 let lines = shown(&record).unwrap();
                 assert!(!lines.is_empty() && lines.len() <= 16);

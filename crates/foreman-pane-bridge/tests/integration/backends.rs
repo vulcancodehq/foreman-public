@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use foreman_pane_bridge::backend::{
-    BackendError, Found, HcBackend, HerdrBackend, Launch, PaneBackend, Target,
+    BackendError, Created, Found, HcBackend, HerdrBackend, Launch, PaneBackend, Target,
 };
 use foreman_pane_bridge::model::{AgentId, AgentRole, AgentState, AgentView};
 
@@ -88,6 +88,13 @@ fn herdr(host: &Host, workspace: Option<&str>) -> HerdrBackend {
     HerdrBackend::new(program, follower, pane, workspace.map(str::to_owned))
 }
 
+fn opened(created: Created) -> Target {
+    match created {
+        Created::Opened(target) => target,
+        Created::Deferred => panic!("expected an opened pane, got deferred"),
+    }
+}
+
 fn address(target: &Target) -> &str {
     match target {
         Target::Hc { address } => address,
@@ -101,14 +108,14 @@ fn hc_drops_a_taken_name_and_replaces_what_an_interrupted_launch_left() {
     host.write("name_taken", "");
     host.write("no_follower", "");
     let backend = hc(&host);
-    let first = backend.create(&launch(&host, "01")).unwrap();
+    let first = opened(backend.create(&launch(&host, "01")).unwrap());
     let calls = host
         .calls
         .call("hc run --bg --no-notify --outlive-parent --parent t2b2 --label");
     assert_eq!(calls.len(), 2, "{calls:#?}");
     assert!(calls[0].contains("--name fm-pros-1-a1b2c3"));
 
-    let second = backend.create(&launch(&host, "02")).unwrap();
+    let second = opened(backend.create(&launch(&host, "02")).unwrap());
     assert!(!host.has_terminal(address(&first)));
     let calls = host.calls.call("hc rm");
     let kill = format!("hc kill {}", address(&first));
@@ -158,8 +165,13 @@ fn hc_nests_under_the_best_live_coordinator() {
     placed_hc(&host, None, None).create(&lane).unwrap();
     assert_eq!(placements(&mut host), [mirror.as_str()]);
     host.write(&format!("terminals/{mirror}.state"), "finished");
-    placed_hc(&host, None, None).create(&lane).unwrap();
-    assert_eq!(placements(&mut host), ["space sp1"]);
+    assert_eq!(
+        placed_hc(&host, None, None).create(&lane).unwrap(),
+        Created::Deferred
+    );
+    assert!(placements(&mut host).is_empty());
+    placed_hc(&host, None, Some("sp9")).create(&lane).unwrap();
+    assert_eq!(placements(&mut host), ["space sp9"]);
 
     placed_hc(&host, None, None).sweep(&[]).unwrap();
     assert!(!host.has_terminal(&mirror));
@@ -180,12 +192,12 @@ fn hc_nests_a_lane_in_any_spelling_under_its_own_coordinator() {
     let coordinator = AgentId::coordinator(&shouted).unwrap();
     let other = AgentId::coordinator("vulcancodehq/other").unwrap();
     for (labels, expected) in [
-        (labels(&coordinator, &own), "t1"),
-        (labels(&other, &own), "nowhere"),
-        (labels(&coordinator, "ffffffffffffffffc0"), "nowhere"),
+        (labels(&coordinator, &own), Some("t1")),
+        (labels(&other, &own), None),
+        (labels(&coordinator, "ffffffffffffffffc0"), None),
         (
             labels(&coordinator, &own).replace("mirror=1", "mirror=0"),
-            "nowhere",
+            None,
         ),
     ] {
         for repo in [REPO, &shouted] {
@@ -196,27 +208,44 @@ fn hc_nests_a_lane_in_any_spelling_under_its_own_coordinator() {
                 repo: repo.to_owned(),
                 ..launch(&host, "01")
             };
-            placed_hc(&host, None, None).create(&lane).unwrap();
-            assert_eq!(placements(&mut host), [expected], "{repo} {labels}");
+            let created = placed_hc(&host, None, None).create(&lane).unwrap();
+            match expected {
+                Some(parent) => {
+                    assert!(matches!(created, Created::Opened(_)), "{repo} {labels}");
+                    assert_eq!(placements(&mut host), [parent], "{repo} {labels}");
+                }
+                None => {
+                    assert_eq!(created, Created::Deferred, "{repo} {labels}");
+                    assert!(placements(&mut host).is_empty(), "{repo} {labels}");
+                }
+            }
         }
     }
 }
 
 #[test]
 fn hc_falls_back_only_from_a_parent_that_it_found_itself() {
-    for (name_taken, lost, expected) in [
-        (false, "t3\n", &["t3", "t6"][..]),
-        (false, "t3\nt6\n", &["t3", "t6", "space sp1"]),
-        (true, "t3\n", &["t3", "t6", "t6"]),
+    for (name_taken, space, lost, expected, deferred) in [
+        (false, None, "t3\n", &["t3", "t6"][..], false),
+        (false, None, "t3\nt6\n", &["t3", "t6"], true),
+        (
+            false,
+            Some("sp9"),
+            "t3\nt6\n",
+            &["t3", "t6", "space sp9"],
+            false,
+        ),
+        (true, None, "t3\n", &["t3", "t6", "t6"], false),
     ] {
         let mut host = coordinated_host();
         host.write("lost_parents", lost);
         if name_taken {
             host.write("name_taken", "");
         }
-        placed_hc(&host, None, None)
+        let created = placed_hc(&host, None, space)
             .create(&launch(&host, "01"))
             .unwrap();
+        assert_eq!(created == Created::Deferred, deferred);
         assert_eq!(placements(&mut host), expected);
 
         let error = placed_hc(&host, Some("t3"), None).create(&launch(&host, "02"));
@@ -301,9 +330,10 @@ fn hc_finds_the_space_of_the_repository_or_the_only_one() {
             host.live_terminal(&format!("t{at}"), labels, facts);
         }
         host.terminal("t9", &here("prospector", "sp9").0);
-        placed_hc(&host, None, None)
-            .create(&launch(&host, "01"))
-            .unwrap();
+        let mut coordinator = launch(&host, "01");
+        coordinator.id = AgentId::coordinator(REPO).unwrap();
+        coordinator.role = AgentRole::Coordinator;
+        placed_hc(&host, None, None).create(&coordinator).unwrap();
         assert_eq!(placements(&mut host), [expected], "{terminals:?}");
     }
 }
@@ -324,10 +354,11 @@ fn hc_never_reads_or_removes_a_terminal_of_another_machine() {
     let coordinator = AgentId::coordinator(REPO).unwrap();
     for is_unreachable in [true, false] {
         for remote in [id(), coordinator.clone()] {
-            for (has_coordinator, space, expected) in [
-                (true, Some("sp9"), "t6"),
-                (false, Some("sp9"), "space sp9"),
-                (false, None, "nowhere"),
+            for (role, has_coordinator, space, expected) in [
+                (AgentRole::Lane, true, Some("sp9"), Some("t6")),
+                (AgentRole::Lane, false, Some("sp9"), Some("space sp9")),
+                (AgentRole::Lane, false, None, None),
+                (AgentRole::Coordinator, false, None, Some("nowhere")),
             ] {
                 let mut host = Host::new();
                 host.write("no_follower", "");
@@ -339,20 +370,35 @@ fn hc_never_reads_or_removes_a_terminal_of_another_machine() {
                     host.live_terminal("t6", &mirrored_coordinator(), "");
                 }
                 let backend = placed_hc(&host, None, space);
-                backend.create(&launch(&host, "01")).unwrap();
-                let left = host.owned_terminal_of("lane:");
-                host.write(&format!("terminals/{left}.state"), "finished");
-                backend
-                    .sweep(&[(coordinator.clone(), format!("{OWNER}c0"))])
-                    .unwrap();
-                assert!(!host.has_terminal(&left));
+                let mut req = launch(&host, "01");
+                req.role = role;
+                if role == AgentRole::Coordinator {
+                    req.id = coordinator.clone();
+                }
+                let created = backend.create(&req).unwrap();
+                if expected.is_some() {
+                    let prefix = if role == AgentRole::Coordinator {
+                        "coord:"
+                    } else {
+                        "lane:"
+                    };
+                    let left = host.owned_terminal_of(prefix);
+                    host.write(&format!("terminals/{left}.state"), "finished");
+                    backend
+                        .sweep(&[(coordinator.clone(), format!("{OWNER}c0"))])
+                        .unwrap();
+                    assert!(!host.has_terminal(&left));
+                } else {
+                    assert_eq!(created, Created::Deferred);
+                }
                 assert!(host.has_terminal("ovh-vps4/t10"));
                 let calls = host.rest_of_calls();
                 assert!(
                     !calls.iter().any(|call| call.contains("ovh-vps4")),
                     "{calls:#?}"
                 );
-                assert_eq!(placed(&calls), [expected]);
+                let expected: Vec<_> = expected.into_iter().collect();
+                assert_eq!(placed(&calls), expected);
             }
         }
     }
@@ -410,12 +456,12 @@ fn herdr_maps_states_and_touches_only_the_pane_with_its_terminal() {
     let mut host = Host::new();
     let backend = herdr(&host, None);
     let launch = launch(&host, "01");
-    let target = backend.create(&launch).unwrap();
+    let target = opened(backend.create(&launch).unwrap());
     assert_eq!(
         host.calls.call("h"),
         ["herdr pane split --direction down --no-focus --pane w1:p1"]
     );
-    herdr(&host, Some("w1")).create(&launch).unwrap();
+    opened(herdr(&host, Some("w1")).create(&launch).unwrap());
     let tab = "herdr tab create --no-focus --workspace w1";
     assert_eq!(host.calls.call("h"), [tab]);
 
@@ -484,7 +530,7 @@ fn herdr_types_no_path_that_a_shell_would_split() {
     let host = Host::new();
     let backend = herdr(&host, None);
     let mut launch = launch(&host, "01");
-    let target = backend.create(&launch).unwrap();
+    let target = opened(backend.create(&launch).unwrap());
     for path in ["/tmp/a b", "/tmp/$(id)", "/tmp/a;b", "/tmp/~"] {
         launch.socket = path.into();
         let refused = [

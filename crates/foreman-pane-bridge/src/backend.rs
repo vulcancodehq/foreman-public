@@ -82,6 +82,15 @@ pub enum Found {
     Gone,
 }
 
+/// What became of a request to open a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Created {
+    /// The multiplexer opened a pane.
+    Opened(Target),
+    /// No parent or explicit space is available yet.
+    Deferred,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("cannot run {program}: {source}")]
@@ -128,7 +137,7 @@ impl BackendError {
 /// Creates, reports and removes panes. No method touches a pane that it cannot prove to own.
 pub trait PaneBackend: Send {
     /// Creates a pane, after removing what an interrupted attempt for the same agent left.
-    fn create(&self, launch: &Launch) -> Result<Target, BackendError>;
+    fn create(&self, launch: &Launch) -> Result<Created, BackendError>;
 
     /// Starts the follower, if [`Self::create`] did not.
     fn start(&self, target: &Target, launch: &Launch) -> Result<(), BackendError>;

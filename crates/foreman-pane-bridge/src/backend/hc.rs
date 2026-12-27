@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::{
-    BackendError, BackendKind, Found, Launch, PaneBackend, Target, call, follower, opaque,
+    BackendError, BackendKind, Created, Found, Launch, PaneBackend, Target, call, follower, opaque,
 };
 use crate::model::{AgentId, AgentRole, AgentView};
 
@@ -270,12 +270,14 @@ impl HcBackend {
 }
 
 impl PaneBackend for HcBackend {
-    fn create(&self, launch: &Launch) -> Result<Target, BackendError> {
+    fn create(&self, launch: &Launch) -> Result<Created, BackendError> {
         for left in self.owned(Some(&launch.id))? {
             self.retire(&left.address, &launch.id, &left.nonce)?;
         }
         if let Some(parent) = &self.parent {
-            return self.place(launch, &Placement::Parent(parent.clone()));
+            return self
+                .place(launch, &Placement::Parent(parent.clone()))
+                .map(Created::Opened);
         }
         if launch.role != AgentRole::Coordinator {
             for find in [Self::interactive_coordinator, Self::mirrored_coordinator] {
@@ -284,12 +286,19 @@ impl PaneBackend for HcBackend {
                 };
                 match self.place(launch, &Placement::Parent(parent)) {
                     Err(error) if error.code() == Some("not_found") => {}
-                    target => return target,
+                    target => return target.map(Created::Opened),
                 }
             }
+            let Some(space) = self.space.clone() else {
+                return Ok(Created::Deferred);
+            };
+            return self
+                .place(launch, &Placement::TopLevel { space: Some(space) })
+                .map(Created::Opened);
         }
         let space = self.resolve_space(&launch.repo)?;
         self.place(launch, &Placement::TopLevel { space })
+            .map(Created::Opened)
     }
 
     fn start(&self, _: &Target, _: &Launch) -> Result<(), BackendError> {

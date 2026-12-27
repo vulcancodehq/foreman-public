@@ -46,7 +46,9 @@ impl Rig {
     }
 
     fn done(&mut self, backend: BackendKind, outcome: Outcome) -> Vec<Action> {
-        let mut actions = self.fleet.on_outcome(&key(backend), outcome, self.now);
+        let key = key(backend);
+        let is_live = self.views.get(&key.id).is_some_and(|view| view.live);
+        let mut actions = self.fleet.on_outcome(&key, outcome, is_live, self.now);
         actions.extend(self.step());
         actions
     }
@@ -380,4 +382,62 @@ fn only_an_unclear_creation_of_herdr_counts_as_an_open_pane() {
         }
         assert_eq!(created, expected, "{backend:?} {outcome:?}");
     }
+}
+
+#[test]
+fn a_deferred_pane_retries_while_live_and_dismisses_once_ended() {
+    let hc = BackendKind::Hc;
+    let mut rig = Rig::new(&[hc], PaneRecords::new());
+    let live = view(AgentState::Working, true);
+    rig.show(live.clone());
+
+    let actions = rig.done(hc, Outcome::Deferred);
+    assert!(actions.contains(&Action::Close(key(hc))));
+    assert!(jobs(&actions).is_empty());
+
+    rig.now += DEFER_MS - 1;
+    assert!(jobs(&rig.step()).is_empty());
+    rig.now += 1;
+    assert!(matches!(jobs(&rig.step())[..], [Job::Create(_)]));
+
+    for _ in 0..5 {
+        rig.done(hc, Outcome::Deferred);
+        rig.now += DEFER_MS;
+        assert!(
+            matches!(jobs(&rig.step())[..], [Job::Create(_)]),
+            "deferral retries at a steady interval without exponential backoff"
+        );
+    }
+
+    let ended = view(AgentState::Done, false);
+    rig.views.insert(ended.id.clone(), ended.clone());
+    let actions = rig.done(hc, Outcome::Deferred);
+    assert!(actions.contains(&Action::Close(key(hc))));
+    assert!(actions.contains(&Action::Dismissed(ended.id.clone())));
+    rig.now += MAX_BACKOFF_MS;
+    assert!(jobs(&rig.step()).is_empty());
+
+    let mut between = Rig::new(&[hc], PaneRecords::new());
+    between.show(live.clone());
+    between.done(hc, Outcome::Deferred);
+    between.now += 1;
+    let on_end = between.show(ended.clone());
+    assert!(on_end.contains(&Action::Dismissed(ended.id.clone())));
+    between.now += DEFER_MS;
+    assert!(jobs(&between.step()).is_empty());
+
+    let both = [BackendKind::Hc, BackendKind::Herdr];
+    let mut dual = Rig::new(&both, PaneRecords::new());
+    dual.show(live);
+    dual.connect(BackendKind::Herdr);
+    dual.done(hc, Outcome::Deferred);
+    dual.now += 1;
+    let on_end = dual.show(ended.clone());
+    assert!(!on_end.contains(&Action::Dismissed(ended.id)));
+    dual.now += DEFER_MS;
+    assert!(
+        !jobs(&dual.step())
+            .iter()
+            .any(|job| matches!(job, Job::Create(_)))
+    );
 }

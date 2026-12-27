@@ -234,6 +234,7 @@ fn one_reader_shows_a_review_and_its_last_output_in_both_multiplexers() {
         }
         Ok(answer)
     });
+    host.live_terminal("t9", &format!("foreman_coordinator={REPO}\n"), "");
     let bridge = host.start(&BOTH);
     for screen in [&mut host.hc, &mut host.herdr] {
         let shown = screen.until("last call\n");

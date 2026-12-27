@@ -222,6 +222,52 @@ impl Bullets<'_> {
     }
 }
 
+const MAX_TOUCH_FILES: usize = 12;
+const MAX_TOUCH_CRATES: usize = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TouchScope {
+    pub(super) files: usize,
+    pub(super) crates: usize,
+}
+
+impl TouchScope {
+    pub(super) const fn fans_out(&self) -> bool {
+        self.files > MAX_TOUCH_FILES || self.crates > MAX_TOUCH_CRATES
+    }
+}
+
+pub(super) fn touch_scope(touches: &[String]) -> TouchScope {
+    let mut files = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    for touch in touches {
+        let path = touch.split('#').next().unwrap_or(touch).trim();
+        let segments: Vec<_> = path
+            .split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .collect();
+        let Some(top) = segments.first() else {
+            continue;
+        };
+        if segments.len() > 1 || path.ends_with('/') || path.ends_with("/.") {
+            directories.insert(*top);
+        }
+        files.insert(segments);
+    }
+    let crates: BTreeSet<_> = files
+        .iter()
+        .map(|segments| match segments.as_slice() {
+            ["crates" | "packages", _, ..] => &segments[..2],
+            [top, ..] if directories.contains(top) => &segments[..1],
+            _ => &[],
+        })
+        .collect();
+    TouchScope {
+        files: files.len(),
+        crates: crates.len(),
+    }
+}
+
 pub(super) fn draft_structural_gaps(
     draft: &ParsedDraft,
     issue: &Issue,
@@ -251,6 +297,7 @@ pub(super) fn draft_structural_gaps(
     visual_bug_gap(draft, &touches, cfg.visual_qa.as_ref(), is_bug, &mut add);
     intermittent_gaps(bullets.named("Evidence plan (bug)"), &mut add);
     architecture_gaps(&bullets, path, &mut add);
+    scope_gap(&bullets, &touch_scope(&draft.lane.touches), &mut add);
     if let Some(policy) = &cfg.visual_qa {
         visual_gaps(draft, policy, issue.number, evidence, &mut add);
     }
@@ -433,6 +480,18 @@ fn intermittent_gaps(bugs: Vec<&String>, add: &mut GapSink<'_>) {
     }
 }
 
+fn scope_gap(list: &Bullets<'_>, scope: &TouchScope, add: &mut GapSink<'_>) {
+    if scope.fans_out() && !list.has("Scope rationale") {
+        add(
+            "scope-fanout",
+            format!(
+                "touches span {} distinct files (limit {MAX_TOUCH_FILES}) and {} crates, packages or top-level directories (limit {MAX_TOUCH_CRATES}); split the work into smaller blocked-by leaves, or add Scope rationale: explaining why it cannot be split",
+                scope.files, scope.crates
+            ),
+        );
+    }
+}
+
 fn architecture_gaps(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'_>) {
     if path == Some("architecture") {
         if !list.has("Callers") {
@@ -455,6 +514,13 @@ fn architecture_gaps(list: &Bullets<'_>, path: Option<&str>, add: &mut GapSink<'
             add(
                 "architecture-alternatives",
                 "architecture needs Alternatives: with Selected shape: or a Settled by: precedent"
+                    .to_owned(),
+            );
+        }
+        if !list.has("Commit boundary") {
+            add(
+                "architecture-commit-boundary",
+                "architecture needs Commit boundary: naming the async reads, the single atomic commit and the fail-closed check, or none (read-only)"
                     .to_owned(),
             );
         }
@@ -573,6 +639,46 @@ fn visual_gaps(
                     format!("visual-scenario-invalid: {sc_path}: regression_unmarked"),
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TouchScope, touch_scope};
+
+    #[test]
+    fn touch_scope_counts_distinct_files_and_buckets() {
+        for (touches, files, crates) in [
+            (&[][..], 0, 0),
+            (&["", " ", "#anchor", "./"], 0, 0),
+            (
+                &["crates/a/src/lib.rs#foo", "crates/a/src/lib.rs#bar"],
+                1,
+                1,
+            ),
+            (&["./crates/a/src/lib.rs", "crates/a/src/lib.rs "], 1, 1),
+            (&["crates/a", "crates/a/"], 1, 1),
+            (&["AGENTS.md", "Cargo.toml", "./README.md#usage"], 3, 1),
+            (&["crates/foo/src/a.rs", "crates/foo/tests/b.rs"], 2, 1),
+            (&["packages/pair/a.md", "packages/workflow/b.md"], 2, 2),
+            (&["docs/a.md", "docs/design/b.md", "scripts/b.ts"], 3, 2),
+            (&["docs/", "AGENTS.md"], 2, 2),
+            (&["docs/", "docs/.", "crates/a/x", "packages/b/y"], 3, 3),
+            (&["docs/.", "docs/", "crates/a/x", "packages/b/y"], 3, 3),
+            (&["docs/", "AGENTS.md", "crates/a/x", "packages/b/y"], 4, 4),
+            (&["docs/", "docs/.", "docs/./", "./docs/.", "docs"], 1, 1),
+            (&["docs/./", "AGENTS.md"], 2, 2),
+            (&["docs", "docs/a.md"], 2, 1),
+            (&["./AGENTS.md", "AGENTS.md", "./Cargo.toml"], 2, 1),
+            (&["crates/a/.", "crates/a/", "crates/a"], 1, 1),
+        ] {
+            let touches: Vec<_> = touches.iter().map(|touch| (*touch).to_owned()).collect();
+            assert_eq!(
+                touch_scope(&touches),
+                TouchScope { files, crates },
+                "{touches:?}"
+            );
         }
     }
 }

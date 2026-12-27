@@ -8,7 +8,7 @@ use super::edit::{
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
-    refinement_path,
+    refinement_path, touch_scope,
 };
 use super::lane::is_lane_base;
 use super::snapshot::{
@@ -135,6 +135,7 @@ const fn coordinator_route(pr_only: bool) -> &'static str {
 }
 
 fn log_apply(pr_only: bool, draft: &ParsedDraft, result: &RefineResult) {
+    let scope = touch_scope(&draft.lane.touches);
     tracing::info!(
         target: "foremand::refine",
         coordinator_route = coordinator_route(pr_only),
@@ -142,6 +143,9 @@ fn log_apply(pr_only: bool, draft: &ParsedDraft, result: &RefineResult) {
         dry_run = result.dry_run,
         refinement_path = refinement_path(&draft.bullets).unwrap_or("unknown"),
         touches_count = draft.lane.touches.len(),
+        unique_touch_files = scope.files,
+        touched_crates_count = scope.crates,
+        scope_fanout_triggered = scope.fans_out(),
         reads_count = draft.lane.reads.as_ref().map_or(0, Vec::len),
         gaps_count = result.gaps.len(),
         findings_count = result.findings.len(),

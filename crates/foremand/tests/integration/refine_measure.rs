@@ -449,6 +449,9 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
                     "dry_run": dry_run,
                     "refinement_path": path,
                     "touches_count": 1,
+                    "unique_touch_files": 1,
+                    "touched_crates_count": 1,
+                    "scope_fanout_triggered": false,
                     "reads_count": 2,
                     "gaps_count": gaps,
                     "findings_count": gaps,
@@ -457,6 +460,154 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
             })
             .collect();
         assert_eq!(REFINE_EVENTS.take(), expected, "{name}: {result:?}");
+    }
+}
+
+async fn draft_refusals(core: &Arc<DaemonCore>, request: RefineApplyParams) -> Vec<String> {
+    let result = apply_verified(core, request).await.unwrap();
+    let refusals: Vec<_> = if result.gaps.is_empty() {
+        result
+            .findings
+            .iter()
+            .map(|finding| finding.split(':').next().unwrap_or(finding).to_owned())
+            .collect()
+    } else {
+        result.gaps.iter().map(|gap| gap.rule.clone()).collect()
+    };
+    assert_eq!(
+        result.action == RefineAction::Applied,
+        refusals.is_empty(),
+        "{result:?}"
+    );
+    refusals
+}
+
+#[tokio::test]
+async fn refine_apply_requires_a_scope_rationale_beyond_the_fanout_limits() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let files = |count: usize| -> Vec<String> {
+        (0..count)
+            .map(|index| format!("crates/a/src/f{index}.rs"))
+            .collect()
+    };
+    let anchored: Vec<_> = files(12)
+        .into_iter()
+        .chain((0..3).map(|index| format!("crates/a/src/f0.rs#symbol{index}")))
+        .collect();
+    let paths = |paths: &[&str]| -> Vec<String> { paths.iter().map(|p| (*p).to_owned()).collect() };
+    for (touches, unique_files, buckets, fanout) in [
+        (anchored, 12, 1, false),
+        (files(13), 13, 1, true),
+        (
+            paths(&[
+                "crates/a/x.rs",
+                "packages/b/y.ts",
+                "AGENTS.md",
+                "Cargo.toml",
+            ]),
+            4,
+            3,
+            false,
+        ),
+        (
+            paths(&[
+                "crates/a/x.rs",
+                "crates/b/x.rs",
+                "packages/b/y.ts",
+                "AGENTS.md",
+            ]),
+            4,
+            4,
+            true,
+        ),
+    ] {
+        for rationale in ["", "- Scope rationale: one indivisible rename\n"] {
+            RefineEvents::record();
+            let refusals = draft_refusals(
+                &core,
+                visual_apply_request_with_choices(true, &touches.join(", "), rationale),
+            )
+            .await;
+            let expected: &[&str] = if fanout && rationale.is_empty() {
+                &["scope-fanout"]
+            } else {
+                &[]
+            };
+            assert_eq!(refusals, expected, "{touches:?} {rationale}");
+            let events = REFINE_EVENTS.take();
+            let [event] = events.as_slice() else {
+                panic!("expected one event: {events:?}");
+            };
+            assert_eq!(event["unique_touch_files"], unique_files, "{touches:?}");
+            assert_eq!(event["touched_crates_count"], buckets, "{touches:?}");
+            assert_eq!(event["scope_fanout_triggered"], fanout, "{touches:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_accepts_scope_and_commit_markers_only_in_choices() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let wide = visual_apply_request(
+        true,
+        "crates/a/x.rs, crates/b/x.rs, crates/c/x.rs, docs/x.md",
+        &[],
+    );
+    let mut architecture = visual_apply_request_with_choices(
+        true,
+        "src/core/engine.rs",
+        "- Callers: src/core/engine.rs#run\n- Usage sketch:\n  ```rust\n  engine.run();\n  ```\n- Settled by: AGENTS.md\n",
+    );
+    architecture.draft_body = architecture
+        .draft_body
+        .replace("path: routine", "path: architecture")
+        .replace("plan (other)", "plan (risky change)");
+    for (request, marker, rule) in [
+        (wide, "Scope rationale:", "scope-fanout"),
+        (
+            architecture,
+            "Commit boundary:",
+            "architecture-commit-boundary",
+        ),
+    ] {
+        let bullet = format!("- {marker} none (read-only)\n");
+        let dated = format!("\n### Decision, 2025-10-12 (founder; D1)\n\n{bullet}");
+        for (name, choices, footer, expected) in [
+            ("absent", String::new(), String::new(), Some(rule)),
+            (
+                "blank",
+                format!("- {marker}   \n"),
+                String::new(),
+                Some(rule),
+            ),
+            ("present", bullet.clone(), String::new(), None),
+            (
+                "dated decision in Choices made",
+                dated.clone(),
+                String::new(),
+                Some("choices-after-decision"),
+            ),
+            (
+                "dated decision in Decisions",
+                String::new(),
+                format!("\n## Decisions\n{dated}"),
+                Some(rule),
+            ),
+        ] {
+            let mut request = request.clone();
+            request.draft_body = request
+                .draft_body
+                .replace("\n## Foreman", &format!("{choices}\n## Foreman"))
+                + &footer;
+            let refusals = draft_refusals(&core, request).await;
+            assert_eq!(
+                refusals,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{marker} {name}"
+            );
+        }
     }
 }
 

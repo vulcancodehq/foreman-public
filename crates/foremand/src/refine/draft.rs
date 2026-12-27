@@ -19,7 +19,7 @@ const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
     "Open questions",
 ];
 
-const CHOICES_AFTER_DECISION_PREFIXES: [&str; 15] = [
+const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
     "Refinement path:",
     "Evidence plan (",
     "Callers:",
@@ -35,6 +35,8 @@ const CHOICES_AFTER_DECISION_PREFIXES: [&str; 15] = [
     "Empty touches:",
     "Visual scenario:",
     "Redesign proposal:",
+    "Scope rationale:",
+    "Commit boundary:",
 ];
 
 pub(super) struct ParsedDraft {

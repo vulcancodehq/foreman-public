@@ -253,6 +253,8 @@ test("refine prompt retains Rust parser markers without pinning surrounding pros
     "bounded run:",
     "Empty touches:",
     "Dropped choice:",
+    "Scope rationale:",
+    "Commit boundary:",
   ]) {
     assert.ok(parser.includes(marker), `refine parser missing ${marker}`);
     assert.ok(prompt.includes(marker), `refine_prompt.md missing ${marker}`);

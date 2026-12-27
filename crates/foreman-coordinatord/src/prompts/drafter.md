@@ -27,6 +27,8 @@ Follow `brief.template`. The draft has these level-two sections, in this order: 
 - Keep each existing choice verbatim. To remove one, add `Dropped choice: <original text>. Reason: <reason>`.
 - Keep provenance lines such as `Source:`, `Filed on commit:` and `Health reason:` verbatim.
 - Add one `Evidence plan (<type>):` bullet for each type of work. For a bug, name the smallest test command that fails at `main` before the fix, and say that it fails there. For a refactor, name the characterization check that passes before and after.
+- When `touches` spans more than 12 distinct files or more than 3 crates or packages (another top-level directory counts as one, and all root files together count as one), add `Scope rationale:` with the reason that the work cannot be split into smaller blocked-by leaves.
+- For the `architecture` path, add `Commit boundary:` with the async reads outside locks or transactions, the single atomic commit where pure state decisions run, and the check that fails closed if state moved. Write `Commit boundary: none (read-only)` when the change writes no state.
 - Cite the source of each fact as `path#symbol`, a commit or an issue number.
 - Name no test files, cases or counts beyond the evidence plan.
 

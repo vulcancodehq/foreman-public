@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { existsSync, globSync, readFileSync } from "node:fs";
 import {
   cargoTestCommands,
-  isCargoMetadata,
   selectRustTests,
   type CargoMetadata,
   type RustTestPlan,
@@ -33,6 +32,21 @@ function git(args: readonly string[], sep: "\n" | "\0"): string[] {
   }
 
   return result.stdout.split(sep).filter(Boolean);
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCargoMetadata(value: unknown): value is CargoMetadata {
+  return (
+    isObjectRecord(value) &&
+    typeof value.workspace_root === "string" &&
+    Array.isArray(value.workspace_members) &&
+    Array.isArray(value.packages) &&
+    isObjectRecord(value.resolve) &&
+    Array.isArray(value.resolve.nodes)
+  );
 }
 
 function loadCargoMetadata(): CargoMetadata {

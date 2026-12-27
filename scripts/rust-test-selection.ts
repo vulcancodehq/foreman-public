@@ -1,28 +1,25 @@
 import { posix } from "node:path";
 
-export type CargoTarget = {
-  name: string;
-  kind: readonly string[];
-  src_path: string;
-};
-
-export type CargoPackage = {
-  id: string;
-  name: string;
-  manifest_path: string;
-  targets: readonly CargoTarget[];
-};
-
-export type CargoResolveNode = {
-  id: string;
-  deps: readonly { pkg: string }[];
-};
-
 export type CargoMetadata = {
   workspace_root: string;
   workspace_members: readonly string[];
-  packages: readonly CargoPackage[];
-  resolve: { nodes: readonly CargoResolveNode[] };
+  packages: readonly {
+    id: string;
+    name: string;
+    manifest_path: string;
+    targets: readonly {
+      name: string;
+      kind: readonly string[];
+      src_path: string;
+    }[];
+  }[];
+  resolve: {
+    nodes: readonly {
+      id: string;
+      deps: readonly { pkg: string }[];
+      features?: readonly string[];
+    }[];
+  };
 };
 
 export type TargetDirectorySources = {
@@ -30,10 +27,16 @@ export type TargetDirectorySources = {
   siblingSources: readonly { relPath: string; text: string }[];
 };
 
+export type TargetDirReader = (
+  targetDir: string,
+  mainPath: string,
+) => TargetDirectorySources | undefined;
+
 export type ScopedRustTestTarget = {
   pkg: string;
   test: string;
   filters: string[];
+  features: string[];
 };
 
 export type RustTestPlan =
@@ -42,13 +45,9 @@ export type RustTestPlan =
   | {
       kind: "scoped";
       packages: string[];
+      packageFeatures: string[];
       targets: ScopedRustTestTarget[];
     };
-
-export type TargetDirReader = (
-  targetDir: string,
-  mainPath: string,
-) => TargetDirectorySources | undefined;
 
 export type RustSelectionInput = {
   changedPaths: readonly string[];
@@ -68,6 +67,7 @@ type WorkspaceIndex = {
   packages: WorkspacePackageInfo[];
   byName: Map<string, WorkspacePackageInfo>;
   reverseDeps: Map<string, string[]>;
+  workspaceFeatures: Map<string, string[]>;
 };
 
 type TargetAccumulator = Map<
@@ -105,61 +105,69 @@ const NON_CRATE_PACKAGE_TRIGGERS: readonly { path: string; pkg: string }[] = [
   { path: "docs/unattended.md", pkg: "foreman-coordinatord" },
 ];
 
-function normalizePosixPath(path: string): string {
-  return path.replaceAll("\\", "/");
+function repoRelative(workspaceRoot: string, absolutePath: string): string {
+  const root = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  const full = absolutePath.replaceAll("\\", "/");
+
+  return full.startsWith(`${root}/`)
+    ? full.slice(root.length + 1)
+    : posix.relative(root, full);
 }
 
-function repoRelative(workspaceRoot: string, absolutePath: string): string {
-  const root = normalizePosixPath(workspaceRoot).replace(/\/+$/, "");
-  const full = normalizePosixPath(absolutePath);
-  if (full.startsWith(`${root}/`)) return full.slice(root.length + 1);
+function targetDirRoot(srcPath: string): string | null {
+  if (srcPath.endsWith("/main.rs")) return posix.dirname(srcPath);
+  if (srcPath.endsWith(".rs")) return srcPath.slice(0, -3);
 
-  return posix.relative(root, full);
+  return null;
+}
+
+function indexResolveGraph(
+  metadata: CargoMetadata,
+  idToName: ReadonlyMap<string, string>,
+): Pick<WorkspaceIndex, "reverseDeps" | "workspaceFeatures"> {
+  const reverseDeps = new Map<string, string[]>(
+    [...idToName.values()].map((name) => [name, []]),
+  );
+  const workspaceFeatures = new Map<string, string[]>();
+  for (const node of metadata.resolve.nodes) {
+    const dependent = idToName.get(node.id);
+    if (dependent === undefined) continue;
+    const extra = (node.features ?? []).filter((f) => f !== "default").sort();
+    if (extra.length > 0) workspaceFeatures.set(dependent, extra);
+    for (const dep of node.deps) {
+      const dependency = idToName.get(dep.pkg);
+      if (dependency !== undefined && dependency !== dependent) {
+        reverseDeps.get(dependency)?.push(dependent);
+      }
+    }
+  }
+
+  return { reverseDeps, workspaceFeatures };
 }
 
 function buildWorkspaceIndex(metadata: CargoMetadata): WorkspaceIndex {
   const memberIds = new Set(metadata.workspace_members);
   const idToName = new Map<string, string>();
   const packages: WorkspacePackageInfo[] = [];
-
   for (const pkg of metadata.packages) {
     if (!memberIds.has(pkg.id)) continue;
     idToName.set(pkg.id, pkg.name);
-    const manifestRel = repoRelative(
-      metadata.workspace_root,
-      pkg.manifest_path,
+    const dir = posix.dirname(
+      repoRelative(metadata.workspace_root, pkg.manifest_path),
     );
-    const dir = posix.dirname(manifestRel);
     const testTargets = pkg.targets
-      .filter((target) => target.kind.includes("test"))
-      .map((target) => {
-        const srcPath = repoRelative(metadata.workspace_root, target.src_path);
-        let dirRoot: string | null = null;
-        if (srcPath.endsWith("/main.rs")) dirRoot = posix.dirname(srcPath);
-        else if (srcPath.endsWith(".rs")) dirRoot = srcPath.slice(0, -3);
+      .filter((t) => t.kind.includes("test"))
+      .map((t) => {
+        const srcPath = repoRelative(metadata.workspace_root, t.src_path);
 
-        return { name: target.name, srcPath, dirRoot };
+        return { name: t.name, srcPath, dirRoot: targetDirRoot(srcPath) };
       });
     packages.push({ id: pkg.id, name: pkg.name, dir, testTargets });
   }
-
   packages.sort((a, b) => b.dir.length - a.dir.length);
   const byName = new Map(packages.map((pkg) => [pkg.name, pkg]));
-  const reverseDeps = new Map<string, string[]>(
-    packages.map((pkg) => [pkg.name, []]),
-  );
 
-  for (const node of metadata.resolve.nodes) {
-    const dependent = idToName.get(node.id);
-    if (dependent === undefined) continue;
-    for (const dep of node.deps) {
-      const dependency = idToName.get(dep.pkg);
-      if (dependency === undefined || dependency === dependent) continue;
-      reverseDeps.get(dependency)?.push(dependent);
-    }
-  }
-
-  return { packages, byName, reverseDeps };
+  return { packages, byName, ...indexResolveGraph(metadata, idToName) };
 }
 
 function reverseClosure(
@@ -185,14 +193,6 @@ function stripRustComments(text: string): string {
   return text.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, "");
 }
 
-function isDeclaredInRoot(modName: string, mainSource: string): boolean {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(modName)) return false;
-
-  return new RegExp(`\\bmod\\s+${modName}\\s*;`).test(
-    stripRustComments(mainSource),
-  );
-}
-
 function isStandaloneTestModule(
   modName: string,
   sources: TargetDirectorySources,
@@ -206,7 +206,6 @@ function isStandaloneTestModule(
   if (wildcard.test(mainWithoutDecl) || ident.test(mainWithoutDecl)) {
     return false;
   }
-
   for (const sibling of sources.siblingSources) {
     const sameModule =
       sibling.relPath === `${modName}.rs` ||
@@ -219,15 +218,6 @@ function isStandaloneTestModule(
   return true;
 }
 
-function workspaceTriggerReason(path: string): string | null {
-  if (WORKSPACE_EXACT_TRIGGERS.has(path)) return path;
-  for (const prefix of WORKSPACE_PREFIX_TRIGGERS) {
-    if (path.startsWith(prefix)) return path;
-  }
-
-  return null;
-}
-
 type TestPathClassification =
   { kind: "package" } | { kind: "target"; test: string; filter: string | null };
 
@@ -237,13 +227,16 @@ function classifyDirRootedTest(
   ctx: { deleted: boolean; readTargetDir?: TargetDirReader },
 ): TestPathClassification {
   if (ctx.deleted || !path.endsWith(".rs")) return { kind: "package" };
-  const rel = path.slice(target.dirRoot.length + 1);
-  const first = rel.split("/")[0] ?? "";
+  const first = path.slice(target.dirRoot.length + 1).split("/")[0] ?? "";
   const modName = first.endsWith(".rs") ? first.slice(0, -3) : first;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(modName)) return { kind: "package" };
   const sources = ctx.readTargetDir?.(target.dirRoot, target.srcPath);
-  if (sources === undefined || !isDeclaredInRoot(modName, sources.mainSource)) {
-    return { kind: "package" };
-  }
+  const declared =
+    sources !== undefined &&
+    new RegExp(`\\bmod\\s+${modName}\\s*;`).test(
+      stripRustComments(sources.mainSource),
+    );
+  if (!declared) return { kind: "package" };
 
   return {
     kind: "target",
@@ -282,15 +275,9 @@ function recordTarget(
   const key = `${entry.pkg}\0${entry.test}`;
   const existing = map.get(key);
   if (existing === undefined) {
-    map.set(key, {
-      pkg: entry.pkg,
-      test: entry.test,
-      filters: entry.filter === null ? null : new Set([entry.filter]),
-    });
-
-    return;
-  }
-  if (entry.filter === null || existing.filters === null) {
+    const filters = entry.filter === null ? null : new Set([entry.filter]);
+    map.set(key, { pkg: entry.pkg, test: entry.test, filters });
+  } else if (entry.filter === null || existing.filters === null) {
     existing.filters = null;
   } else {
     existing.filters.add(entry.filter);
@@ -307,16 +294,12 @@ function findOwnerPackage(
     }
   }
   const rootPkg = packages.find((pkg) => pkg.dir === ".");
-  if (
-    rootPkg !== undefined &&
-    (path.startsWith("src/") ||
-      path.startsWith("tests/") ||
-      path === "build.rs")
-  ) {
-    return { owner: rootPkg, relInPkg: path };
-  }
+  const inRoot =
+    path.startsWith("src/") || path.startsWith("tests/") || path === "build.rs";
 
-  return undefined;
+  return rootPkg !== undefined && inRoot
+    ? { owner: rootPkg, relInPkg: path }
+    : undefined;
 }
 
 function processChangedPath(
@@ -328,45 +311,41 @@ function processChangedPath(
     state: SelectionState;
   },
 ): void {
-  const path = normalizePosixPath(rawPath);
-  const wsReason = workspaceTriggerReason(path);
-  if (wsReason !== null) {
-    ctx.state.workspaceReasons.push(wsReason);
+  const path = rawPath.replaceAll("\\", "/");
+  if (
+    WORKSPACE_EXACT_TRIGGERS.has(path) ||
+    WORKSPACE_PREFIX_TRIGGERS.some((p) => path.startsWith(p))
+  ) {
+    ctx.state.workspaceReasons.push(path);
 
     return;
   }
-
   const explicit = NON_CRATE_PACKAGE_TRIGGERS.find((t) => t.path === path);
   if (explicit !== undefined) {
-    if (index.byName.has(explicit.pkg)) {
+    if (index.byName.has(explicit.pkg))
       ctx.state.fullPackageSeeds.add(explicit.pkg);
-    } else {
-      ctx.state.workspaceReasons.push(path);
-    }
+    else ctx.state.workspaceReasons.push(path);
 
     return;
   }
-
   const matched = findOwnerPackage(path, index.packages);
   if (matched === undefined) {
     if (path.startsWith("crates/")) ctx.state.workspaceReasons.push(path);
 
     return;
   }
-
   if (!matched.relInPkg.startsWith("tests/")) {
     ctx.state.fullPackageSeeds.add(matched.owner.name);
 
     return;
   }
-
   const result = classifyIntegrationTestPath(path, matched.owner, {
     deleted: ctx.deleted.has(path),
     readTargetDir: ctx.readTargetDir,
   });
-  if (result.kind === "package") {
+  if (result.kind === "package")
     ctx.state.directPackages.add(matched.owner.name);
-  } else {
+  else {
     recordTarget(ctx.state.targetMap, {
       pkg: matched.owner.name,
       test: result.test,
@@ -380,86 +359,79 @@ export function selectRustTests(input: RustSelectionInput): RustTestPlan {
   const deleted = input.deletedPaths ?? new Set<string>();
   const state: SelectionState = {
     workspaceReasons: [],
-    fullPackageSeeds: new Set<string>(),
-    directPackages: new Set<string>(),
+    fullPackageSeeds: new Set(),
+    directPackages: new Set(),
     targetMap: new Map(),
   };
-
+  const ctx = { deleted, readTargetDir: input.readTargetDir, state };
   for (const rawPath of input.changedPaths) {
-    processChangedPath(rawPath, index, {
-      deleted,
-      readTargetDir: input.readTargetDir,
-      state,
-    });
+    processChangedPath(rawPath, index, ctx);
   }
-
   if (state.workspaceReasons.length > 0) {
     return {
       kind: "workspace",
       reasons: [...new Set(state.workspaceReasons)].sort(),
     };
   }
-
-  const impactedPackages = new Set<string>([
+  const impacted = new Set([
     ...reverseClosure([...state.fullPackageSeeds], index.reverseDeps),
     ...state.directPackages,
   ]);
-  if (
-    index.packages.length > 0 &&
-    impactedPackages.size >= index.packages.length
-  ) {
+  if (index.packages.length > 0 && impacted.size >= index.packages.length) {
     return { kind: "workspace", reasons: ["all workspace packages affected"] };
   }
 
+  const featuresFor = (pkg: string) =>
+    (index.workspaceFeatures.get(pkg) ?? []).map((f) => `${pkg}/${f}`);
+
   const targets: ScopedRustTestTarget[] = [...state.targetMap.values()]
-    .filter((entry) => !impactedPackages.has(entry.pkg))
+    .filter((entry) => !impacted.has(entry.pkg))
     .map((entry) => ({
       pkg: entry.pkg,
       test: entry.test,
       filters: entry.filters === null ? [] : [...entry.filters].sort(),
+      features: featuresFor(entry.pkg),
     }))
     .sort((a, b) => `${a.pkg}:${a.test}`.localeCompare(`${b.pkg}:${b.test}`));
+  const packages = [...impacted].sort();
+  if (packages.length === 0 && targets.length === 0) return { kind: "none" };
 
-  const sortedPackages = [...impactedPackages].sort();
-  if (sortedPackages.length === 0 && targets.length === 0) {
-    return { kind: "none" };
-  }
-
-  return { kind: "scoped", packages: sortedPackages, targets };
+  return {
+    kind: "scoped",
+    packages,
+    packageFeatures: packages.flatMap(featuresFor),
+    targets,
+  };
 }
+
+const featureFlags = (features: readonly string[]): string[] =>
+  features.length > 0 ? ["--features", features.join(",")] : [];
 
 export function cargoTestCommands(plan: RustTestPlan): string[][] {
   if (plan.kind === "none") return [];
-  if (plan.kind === "workspace") {
-    return [["test", "--locked", "--workspace"]];
-  }
-  const commands: string[][] = [];
+  if (plan.kind === "workspace") return [["test", "--locked", "--workspace"]];
+  const cmds: string[][] = [];
   if (plan.packages.length > 0) {
-    const pkgFlags = plan.packages.flatMap((pkg) => ["-p", pkg]);
-    commands.push(["test", "--locked", ...pkgFlags]);
+    const pkgArgs = plan.packages.flatMap((pkg) => ["-p", pkg]);
+    cmds.push([
+      "test",
+      "--locked",
+      ...pkgArgs,
+      ...featureFlags(plan.packageFeatures),
+    ]);
   }
-  for (const target of plan.targets) {
-    const base = ["test", "--locked", "-p", target.pkg, "--test", target.test];
-    commands.push(
-      target.filters.length > 0 ? [...base, "--", ...target.filters] : base,
-    );
+  for (const t of plan.targets) {
+    const base = [
+      "test",
+      "--locked",
+      "-p",
+      t.pkg,
+      ...featureFlags(t.features),
+      "--test",
+      t.test,
+    ];
+    cmds.push(t.filters.length > 0 ? [...base, "--", ...t.filters] : base);
   }
 
-  return commands;
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function isCargoMetadata(value: unknown): value is CargoMetadata {
-  if (!isObjectRecord(value)) return false;
-
-  return (
-    typeof value.workspace_root === "string" &&
-    Array.isArray(value.workspace_members) &&
-    Array.isArray(value.packages) &&
-    isObjectRecord(value.resolve) &&
-    Array.isArray(value.resolve.nodes)
-  );
+  return cmds;
 }

@@ -65,7 +65,7 @@ const metadata: CargoMetadata = {
   ],
   resolve: {
     nodes: [
-      { id: "pkg:protocol", deps: [] },
+      { id: "pkg:protocol", deps: [], features: ["async-io", "default"] },
       { id: "pkg:contract", deps: [{ pkg: "pkg:protocol" }] },
       {
         id: "pkg:store",
@@ -74,6 +74,7 @@ const metadata: CargoMetadata = {
       {
         id: "pkg:foremand",
         deps: [{ pkg: "pkg:protocol" }, { pkg: "pkg:store" }],
+        features: ["default", "test-support"],
       },
       {
         id: "pkg:reviewerd",
@@ -96,83 +97,76 @@ const metadata: CargoMetadata = {
   },
 };
 
-const foremandIntegrationDir: TargetDirectorySources = {
-  mainSource: `
-mod harness;
-mod brace_helper;
-mod root_used;
-mod multi_host_isolation;
-mod lane_lifecycle;
-fn main_helper() { root_used::ping(); }
-`,
-  siblingSources: [
-    { relPath: "harness.rs", text: "pub fn setup() {}" },
-    { relPath: "brace_helper.rs", text: "pub fn helper() {}" },
-    { relPath: "root_used.rs", text: "pub fn ping() {}" },
+const targetDirs = new Map<string, TargetDirectorySources>([
+  [
+    "crates/foremand/tests/integration|crates/foremand/tests/integration/main.rs",
     {
-      relPath: "multi_host_isolation.rs",
-      text: "use crate::{brace_helper, harness};\n#[test] fn isolation() { harness::setup(); brace_helper::helper(); }",
-    },
-    {
-      relPath: "lane_lifecycle.rs",
-      text: "use crate::harness::setup;\nmod pr_only;",
-    },
-    {
-      relPath: "lane_lifecycle/pr_only.rs",
-      text: "use crate::harness::setup;\n#[test] fn pr_only_case() { setup(); }",
-    },
-  ],
-};
-
-const cliIntegrationDir: TargetDirectorySources = {
-  mainSource: "mod offline_cli;\n",
-  siblingSources: [
-    { relPath: "offline_cli.rs", text: "#[test] fn cli_ok() {}" },
-    { relPath: "codex_config.rs", text: "#[test] fn lib_included() {}" },
-  ],
-};
-
-const wildcardDir: TargetDirectorySources = {
-  mainSource: "mod helper;\nmod suite;\n",
-  siblingSources: [
-    { relPath: "helper.rs", text: "pub fn setup() {}" },
-    {
-      relPath: "suite.rs",
-      text: "use super::*;\n#[test] fn runs() { helper::setup(); }",
+      mainSource:
+        "mod harness;\nmod brace_helper;\nmod root_used;\nmod multi_host_isolation;\nmod lane_lifecycle;\nfn main_helper() { root_used::ping(); }\n",
+      siblingSources: [
+        { relPath: "harness.rs", text: "pub fn setup() {}" },
+        { relPath: "brace_helper.rs", text: "pub fn helper() {}" },
+        { relPath: "root_used.rs", text: "pub fn ping() {}" },
+        {
+          relPath: "multi_host_isolation.rs",
+          text: "use crate::{brace_helper, harness};\n#[test] fn isolation() { harness::setup(); brace_helper::helper(); }",
+        },
+        {
+          relPath: "lane_lifecycle.rs",
+          text: "use crate::harness::setup;\nmod pr_only;",
+        },
+        {
+          relPath: "lane_lifecycle/pr_only.rs",
+          text: "use crate::harness::setup;\n#[test] fn pr_only_case() { setup(); }",
+        },
+      ],
     },
   ],
-};
+  [
+    "crates/foreman-cli/tests/integration|crates/foreman-cli/tests/integration/main.rs",
+    {
+      mainSource: "mod offline_cli;\n",
+      siblingSources: [
+        { relPath: "offline_cli.rs", text: "#[test] fn cli_ok() {}" },
+        { relPath: "codex_config.rs", text: "#[test] fn lib_included() {}" },
+      ],
+    },
+  ],
+  [
+    "crates/foreman-protocol/tests/launch_queue|crates/foreman-protocol/tests/launch_queue.rs",
+    {
+      mainSource: "mod helper;\nmod suite;\n",
+      siblingSources: [
+        { relPath: "helper.rs", text: "pub fn setup() {}" },
+        {
+          relPath: "suite.rs",
+          text: "use super::*;\n#[test] fn runs() { helper::setup(); }",
+        },
+      ],
+    },
+  ],
+]);
 
-function readTargetDir(
-  dir: string,
-  mainPath: string,
-): TargetDirectorySources | undefined {
-  if (
-    dir === "crates/foremand/tests/integration" &&
-    mainPath === "crates/foremand/tests/integration/main.rs"
-  ) {
-    return foremandIntegrationDir;
-  }
-  if (
-    dir === "crates/foreman-cli/tests/integration" &&
-    mainPath === "crates/foreman-cli/tests/integration/main.rs"
-  ) {
-    return cliIntegrationDir;
-  }
-  if (
-    dir === "crates/foreman-protocol/tests/launch_queue" &&
-    mainPath === "crates/foreman-protocol/tests/launch_queue.rs"
-  ) {
-    return wildcardDir;
-  }
-
-  return undefined;
-}
+const readTargetDir = (dir: string, mainPath: string) =>
+  targetDirs.get(`${dir}|${mainPath}`);
 
 const scoped = (
   packages: string[],
-  targets: { pkg: string; test: string; filters: string[] }[] = [],
-): RustTestPlan => ({ kind: "scoped", packages, targets });
+  targets: {
+    pkg: string;
+    test: string;
+    filters: string[];
+    features?: string[];
+  }[] = [],
+  packageFeatures: string[] = [],
+): RustTestPlan => ({
+  kind: "scoped",
+  packages,
+  packageFeatures,
+  targets: targets.map((t) => ({ ...t, features: t.features ?? [] })),
+});
+
+const cmd = (line: string): string[] => line.split(" ");
 
 const cases: {
   name: string;
@@ -194,7 +188,7 @@ const cases: {
       kind: "workspace",
       reasons: ["Cargo.toml", "rust-toolchain.toml"],
     },
-    expectedCommands: [["test", "--locked", "--workspace"]],
+    expectedCommands: [cmd("test --locked --workspace")],
   },
   {
     name: "shared contract and unmapped crates/ paths fail closed to workspace",
@@ -209,14 +203,20 @@ const cases: {
         "crates/new-unregistered/src/lib.rs",
       ],
     },
-    expectedCommands: [["test", "--locked", "--workspace"]],
+    expectedCommands: [cmd("test --locked --workspace")],
   },
   {
-    name: "crate src edit expands to reverse-dependency closure",
+    name: "crate src edit expands to reverse-dependency closure with workspace features",
     changedPaths: ["crates/foremand/src/lifecycle/supervisor.rs"],
-    expectedPlan: scoped(["foreman-e2e", "foremand"]),
+    expectedPlan: scoped(
+      ["foreman-e2e", "foremand"],
+      [],
+      ["foremand/test-support"],
+    ),
     expectedCommands: [
-      ["test", "--locked", "-p", "foreman-e2e", "-p", "foremand"],
+      cmd(
+        "test --locked -p foreman-e2e -p foremand --features foremand/test-support",
+      ),
     ],
   },
   {
@@ -226,7 +226,7 @@ const cases: {
       kind: "workspace",
       reasons: ["all workspace packages affected"],
     },
-    expectedCommands: [["test", "--locked", "--workspace"]],
+    expectedCommands: [cmd("test --locked --workspace")],
   },
   {
     name: "non-crate Rust inputs select their owning packages and dependents",
@@ -242,29 +242,29 @@ const cases: {
       "foreman-reviewerd",
     ]),
     expectedCommands: [
-      [
-        "test",
-        "--locked",
-        "-p",
-        "foreman-contract",
-        "-p",
-        "foreman-coordinatord",
-        "-p",
-        "foreman-e2e",
-        "-p",
-        "foreman-reviewerd",
-      ],
+      cmd(
+        "test --locked -p foreman-contract -p foreman-coordinatord -p foreman-e2e -p foreman-reviewerd",
+      ),
     ],
   },
   {
-    name: "single-file integration test narrows to that target",
+    name: "single-file integration test narrows to target preserving workspace features",
     changedPaths: ["crates/foreman-protocol/tests/launch_queue.rs"],
     expectedPlan: scoped(
       [],
-      [{ pkg: "foreman-protocol", test: "launch_queue", filters: [] }],
+      [
+        {
+          pkg: "foreman-protocol",
+          test: "launch_queue",
+          filters: [],
+          features: ["foreman-protocol/async-io"],
+        },
+      ],
     ),
     expectedCommands: [
-      ["test", "--locked", "-p", "foreman-protocol", "--test", "launch_queue"],
+      cmd(
+        "test --locked -p foreman-protocol --features foreman-protocol/async-io --test launch_queue",
+      ),
     ],
   },
   {
@@ -280,21 +280,14 @@ const cases: {
           pkg: "foremand",
           test: "integration",
           filters: ["lane_lifecycle::", "multi_host_isolation::"],
+          features: ["foremand/test-support"],
         },
       ],
     ),
     expectedCommands: [
-      [
-        "test",
-        "--locked",
-        "-p",
-        "foremand",
-        "--test",
-        "integration",
-        "--",
-        "lane_lifecycle::",
-        "multi_host_isolation::",
-      ],
+      cmd(
+        "test --locked -p foremand --features foremand/test-support --test integration -- lane_lifecycle:: multi_host_isolation::",
+      ),
     ],
   },
   {
@@ -308,33 +301,49 @@ const cases: {
     expectedPlan: scoped(
       [],
       [
-        { pkg: "foreman-protocol", test: "launch_queue", filters: [] },
-        { pkg: "foremand", test: "integration", filters: [] },
+        {
+          pkg: "foreman-protocol",
+          test: "launch_queue",
+          filters: [],
+          features: ["foreman-protocol/async-io"],
+        },
+        {
+          pkg: "foremand",
+          test: "integration",
+          filters: [],
+          features: ["foremand/test-support"],
+        },
       ],
     ),
     expectedCommands: [
-      ["test", "--locked", "-p", "foreman-protocol", "--test", "launch_queue"],
-      ["test", "--locked", "-p", "foremand", "--test", "integration"],
+      cmd(
+        "test --locked -p foreman-protocol --features foreman-protocol/async-io --test launch_queue",
+      ),
+      cmd(
+        "test --locked -p foremand --features foremand/test-support --test integration",
+      ),
     ],
   },
   {
-    name: "lib-included test under tests/integration/ falls back to full package",
+    name: "lib-included test under tests/integration/ falls back to package",
     changedPaths: ["crates/foreman-cli/tests/integration/codex_config.rs"],
     expectedPlan: scoped(["foreman-cli"]),
-    expectedCommands: [["test", "--locked", "-p", "foreman-cli"]],
+    expectedCommands: [cmd("test --locked -p foreman-cli")],
   },
   {
-    name: "non-Rust fixture inside tests/integration/ falls back to full package",
+    name: "non-Rust fixture under tests/integration/ falls back to package",
     changedPaths: ["crates/foreman-cli/tests/integration/fixtures/tool.sh"],
     expectedPlan: scoped(["foreman-cli"]),
-    expectedCommands: [["test", "--locked", "-p", "foreman-cli"]],
+    expectedCommands: [cmd("test --locked -p foreman-cli")],
   },
   {
-    name: "deleted test file falls back to full package",
+    name: "deleted test file falls back to full package with workspace features",
     changedPaths: ["crates/foremand/tests/integration/multi_host_isolation.rs"],
     deletedPaths: ["crates/foremand/tests/integration/multi_host_isolation.rs"],
-    expectedPlan: scoped(["foremand"]),
-    expectedCommands: [["test", "--locked", "-p", "foremand"]],
+    expectedPlan: scoped(["foremand"], [], ["foremand/test-support"]),
+    expectedCommands: [
+      cmd("test --locked -p foremand --features foremand/test-support"),
+    ],
   },
   {
     name: "src edit subsumes integration test edit in the same crate",
@@ -342,9 +351,15 @@ const cases: {
       "crates/foremand/src/core/pr_only.rs",
       "crates/foremand/tests/integration/multi_host_isolation.rs",
     ],
-    expectedPlan: scoped(["foreman-e2e", "foremand"]),
+    expectedPlan: scoped(
+      ["foreman-e2e", "foremand"],
+      [],
+      ["foremand/test-support"],
+    ),
     expectedCommands: [
-      ["test", "--locked", "-p", "foreman-e2e", "-p", "foremand"],
+      cmd(
+        "test --locked -p foreman-e2e -p foremand --features foremand/test-support",
+      ),
     ],
   },
 ];

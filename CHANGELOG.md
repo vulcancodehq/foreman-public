@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.333.0 — 2026-12-28
+
+- feat(coordinatord): persist transient refine retries and add same-account fallback judge (#2119) ([4f7904c](https://github.com/vulcancodehq/foreman/commit/4f7904c8ef9e05203e53460668d2ae33f9f1dbeb)).
+- feat(release): dispatch viewer sync when promotion gate is bypassed (#2117) ([044029d](https://github.com/vulcancodehq/foreman/commit/044029d3c91eadf5ffb3cbd28ab8d0b801bec2ab)).
+- feat(coordinatord): route questions and structural preview before verifier (#2118) ([6a29ed7](https://github.com/vulcancodehq/foreman/commit/6a29ed74cf32d590f3d687700b6e051d5272fe22)).
+
 ## 0.332.1 — 2026-12-27
 
 - fix(coordinatord): do not relaunch after hand\_back on unchanged revision and flush alerts between judges (#2116) ([3fcce26](https://github.com/vulcancodehq/foreman/commit/3fcce266b90b9692a62389d794f92f1433c74a74)).

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.334.1 — 2026-12-28
+
+- fix(isolation): sever macOS TCC inheritance and block lane TCC probes (#2127) ([194f619](https://github.com/vulcancodehq/foreman/commit/194f6194cd0cacb0dc7ccab4dbabfa5953ab5ddf)).
+
 ## 0.334.0 — 2026-12-28
 
 - feat(foremand): classify routed Claude provider exhaustion on terminal result errors (#2126) ([4dc3901](https://github.com/vulcancodehq/foreman/commit/4dc39018db48a9cef7180b1d291a5447f0f75268)).

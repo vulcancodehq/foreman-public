@@ -31,7 +31,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.334.0"
+version = "0.334.1"
 license = "UNLICENSED"
 publish = false
 rust-version = "1.100"

@@ -35,6 +35,7 @@ export const helperDigestConfig: HelperDigestConfig = {
         `${hostConfig}/hosts.rs`,
         `${hostConfig}/lib.rs`,
         `${hostConfig}/models.rs`,
+        `${hostConfig}/providers.rs`,
         `${hostConfig}/roles.rs`,
         `${ipc}/config.rs`,
         `${protocol}/models.rs`,
@@ -64,8 +65,6 @@ export const helperDigestConfig: HelperDigestConfig = {
     [`${hostConfig}/pair_config.rs`]: "Pair settings, which no helper reads",
     [`${hostConfig}/pair_config/files.rs`]:
       "Pair settings files, which no helper reads",
-    [`${hostConfig}/providers.rs`]:
-      "provider registry, not yet read by foreman-roles-helper",
     [`${ipc}/privilege/socket_bind.rs`]:
       "daemon socket binding, which no helper does",
   },

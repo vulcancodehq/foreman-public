@@ -7,10 +7,12 @@ use foreman_host_config::pair_config::{
     REPO_CONFIG_REL, RepoConfig, SYSTEM_CONFIG_PATH,
 };
 use foreman_host_config::roles::{
-    ROLES_FILE_PATH, Role, RolesError, RolesFile, read_roles, single_harness_choice,
+    ProviderRoleEntry, ROLES_FILE_PATH, Role, RoleChoice, RolesError, RolesFile, read_roles,
+    single_harness_choice,
 };
 use foreman_ipc::cli::{CliError, emit_json_or};
 use foreman_ipc::read_regular_file_bounded;
+use foreman_protocol::HarnessKind;
 use serde_json::{Map, Value, json};
 
 use super::resolve_cwd;
@@ -335,6 +337,7 @@ fn show_config(
     let (roles_path, roles_file) = read_pair_roles();
     let mut roles = BTreeMap::new();
     let mut implementer_harnesses = BTreeMap::new();
+    let mut implementer_providers = BTreeMap::new();
     let mut roles_error = None;
     for role in Role::DAEMON_ROLES {
         let choice = roles_file.as_ref().ok().and_then(|file| {
@@ -357,6 +360,14 @@ fn show_config(
         });
         roles.insert(role.as_str(), choice);
     }
+    if let Ok(file) = &roles_file {
+        match file.implementer_provider_routes() {
+            Ok(routes) => implementer_providers = routes,
+            Err(error) => {
+                roles_error.get_or_insert(error);
+            }
+        }
+    }
     let roles_error = roles_file.err().or(roles_error);
     let roles_state = roles_error.as_ref().map_or("ok", RolesError::file_state);
     let roles_error = roles_error.map(|error| error.to_string());
@@ -369,6 +380,7 @@ fn show_config(
         "roles_file": {"path": roles_path.display().to_string(), "state": roles_state, "error": roles_error},
         "roles": roles,
         "implementer_harnesses": implementer_harnesses,
+        "implementer_providers": implementer_providers,
         "leftover_role_keys": resolved.leftover_role_keys,
     });
     emit_json_or(json_mode, &payload, || {
@@ -385,23 +397,11 @@ fn show_config(
             "  roles file {} ({roles_state})",
             roles_path.display()
         ));
-        for (role, choice) in &roles {
-            let choices = if *role == Role::Implementer.as_str() {
-                implementer_harnesses.values().collect::<Vec<_>>()
-            } else {
-                choice.iter().collect()
-            };
-            if choices.is_empty() {
-                lines.push(format!("  {role}: unset"));
-            }
-            for choice in choices {
-                let value = choice.effort.as_ref().map_or_else(
-                    || format!("{} ({})", choice.model, choice.harness),
-                    |effort| format!("{} ({}, effort {effort})", choice.model, choice.harness),
-                );
-                lines.push(format!("  {role}: {value}"));
-            }
-        }
+        lines.extend(role_lines(
+            &roles,
+            &implementer_harnesses,
+            &implementer_providers,
+        ));
         if let Some(error) = &roles_error {
             lines.push(format!("  warning: {error}"));
         }
@@ -410,6 +410,45 @@ fn show_config(
         }
         lines.join("\n")
     })
+}
+
+fn role_lines(
+    roles: &BTreeMap<&str, Option<RoleChoice>>,
+    implementer_harnesses: &BTreeMap<HarnessKind, RoleChoice>,
+    implementer_providers: &BTreeMap<String, ProviderRoleEntry>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (role, choice) in roles {
+        let is_implementer = *role == Role::Implementer.as_str();
+        let choices = if is_implementer {
+            implementer_harnesses.values().collect::<Vec<_>>()
+        } else {
+            choice.iter().collect()
+        };
+        if choices.is_empty() && !(is_implementer && !implementer_providers.is_empty()) {
+            lines.push(format!("  {role}: unset"));
+        }
+        for choice in choices {
+            let value = choice.effort.as_ref().map_or_else(
+                || format!("{} ({})", choice.model, choice.harness),
+                |effort| format!("{} ({}, effort {effort})", choice.model, choice.harness),
+            );
+            lines.push(format!("  {role}: {value}"));
+        }
+        if is_implementer {
+            for (route, entry) in implementer_providers {
+                let effort = entry
+                    .effort
+                    .as_ref()
+                    .map_or_else(String::new, |effort| format!(", effort {effort}"));
+                lines.push(format!(
+                    "  {role} route {route}: {} ({}{effort})",
+                    entry.model, entry.provider
+                ));
+            }
+        }
+    }
+    lines
 }
 
 fn get_config(

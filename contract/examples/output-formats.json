@@ -374,7 +374,33 @@
           "effort": "high",
           "harness": "agy"
         }
+      },
+      "implementer_providers": {
+        "open-weights": {
+          "provider": "openrouter",
+          "model": "@preset/deepseek-only",
+          "max_output_tokens": 64000
+        }
       }
+    },
+    "v2-roles-set": {
+      "dry_run": false,
+      "role": "implementer",
+      "model": "@preset/deepseek-only",
+      "effort": null,
+      "harness": "claude",
+      "route": "open-weights",
+      "provider": "openrouter",
+      "max_output_tokens": 64000,
+      "revision": 9,
+      "updated_at": "2026-12-22T00:00:00Z"
+    },
+    "v2-roles-unset": {
+      "dry_run": true,
+      "role": "implementer",
+      "route": "open-weights",
+      "revision": null,
+      "updated_at": null
     },
     "refine": {
       "dry_run": true,

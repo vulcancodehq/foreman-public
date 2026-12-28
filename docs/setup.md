@@ -433,7 +433,7 @@ sudo install -o 0 -g 0 -m 0440 foreman-roles.sudoers /etc/sudoers.d/foreman-role
 
 `foreman upgrade` refreshes the installed helper when its covered sources change or it fails a trust check, including on the installed version. Run `foreman upgrade --check` to compare the installed helper with the current release.
 
-`foreman roles set` runs `sudo -n /usr/local/libexec/foreman/roles-helper` and sends one JSON request on stdin: `{"role", "model", "effort"}`, at most 4 KiB, with no other fields. The helper refuses to run unless it is root, never takes a path, an argument or an environment value, and validates the request again. It holds an exclusive lock on `/etc/foreman` while it reads the file, writes a temporary file, and renames it over `roles.json` (owner root, mode `0644`) with the revision incremented. A refused, failed or interrupted write leaves the previous file unchanged. The helper does not create `/etc/foreman`.
+`foreman roles set` runs `sudo -n /usr/local/libexec/foreman/roles-helper` and sends one JSON request on stdin, at most 4 KiB, with no unknown fields. Its `action` is `set`, `set_route` or `unset_route`. `foreman roles unset` uses the same helper. The helper refuses to run unless it is root, never takes a path, an argument or an environment value, and validates the request again. For a provider route it reads the root-owned [providers file](#providers-file) itself. It holds an exclusive lock on `/etc/foreman` while it reads the file, writes a temporary file, and renames it over `roles.json` (owner root, mode `0644`) with the revision incremented. A refused, failed or interrupted write leaves the previous file unchanged. The helper does not create `/etc/foreman`.
 
 The file format:
 
@@ -461,11 +461,40 @@ The file format:
 }
 ```
 
-`roles` may hold any of the six roles. Each model is an exact model catalogue id, and the harness comes from the catalogue. The `designer`, `reviewer` and `qa` roles each hold a single entry. An `implementer`, `drafter` or `verifier` holds either a single entry from an earlier release or a nonempty object with keys from `claude`, `codex` and `agy`. Each single entry applies to its model's harness. Setting one of these roles writes the per-harness form. Finish `foreman upgrade` with service restarts before writing an implementer harness map.
+`roles` may hold any of the six roles. Each model is an exact model catalogue id, and the harness comes from the catalogue. The `designer`, `reviewer` and `qa` roles each hold a single entry. An `implementer`, `drafter` or `verifier` holds either a single entry from an earlier release or a nonempty object with keys from `claude`, `codex` and `agy`. The `implementer` object can also hold [provider routes](#implementer-provider-routes). Each single entry applies to its model's harness. Setting one of these roles writes the per-harness form. Finish `foreman upgrade` with service restarts before writing an implementer harness map.
 
-Bad JSON, another `version`, an unknown role or field, or a malformed harness object makes the whole file invalid. An unsupported model or effort or a model stored under a different harness makes only that role invalid. The reader requires a root-owned regular file and refuses symlinks at the file path. Group and other write bits must be clear, and the file must be in a root-owned directory with trusted ancestors.
+Bad JSON, another `version`, an unknown role or field, or a malformed harness object makes the whole file invalid. An unsupported model or effort or a model stored under a different harness makes only that role invalid. An unsupported model, effort or token limit in a provider route leaves the native entries usable. The reader requires a root-owned regular file and refuses symlinks at the file path. Group and other write bits must be clear, and the file must be in a root-owned directory with trusted ancestors.
 
 The helper refuses to change a file that is a symlink, untrusted or invalid. To recover, remove it as root (`sudo rm /etc/foreman/roles.json`) and set each role again. A set can replace a stored model or effort that this build refuses. For roles configured per harness, the helper preserves entries for other harnesses and replaces a legacy single entry if its model is unknown.
+
+#### Implementer provider routes
+
+`roles.implementer` can hold named routes to Anthropic-compatible providers, alone or beside the harness entries:
+
+```json
+"implementer": {
+  "claude": { "model": "opus", "effort": "high" },
+  "open-weights": {
+    "provider": "opencode",
+    "model": "glm-5",
+    "effort": "high",
+    "context_window_tokens": 200000,
+    "auto_compact_window_tokens": 150000,
+    "max_output_tokens": 64000
+  }
+}
+```
+
+**Finish `foreman upgrade`, including the service restarts, before you write a provider route.** Older binaries reject any key other than `claude`, `codex` and `agy` in `roles.implementer` and treat the whole file as invalid, which stops native launches, reviews and Visual QA. Before a rollback to such a release, remove every provider route.
+
+Define the provider in the [providers file](#providers-file) first, unless it is the built-in `openrouter`. Then set or remove the route:
+
+```sh
+foreman roles set implementer --route open-weights --provider opencode --model glm-5 --effort high
+foreman roles unset implementer --route open-weights
+```
+
+Launches do not select these routes yet and still need a harness entry. Only `provider` and `model` are required. See the [command reference](commands.md#foreman-roles) for the accepted names and limits. Removing the last route also removes the `implementer` role from the file.
 
 #### Refinement drafter and verifier
 

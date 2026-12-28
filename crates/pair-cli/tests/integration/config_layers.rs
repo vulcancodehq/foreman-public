@@ -81,6 +81,51 @@ fn pair_config_show_reports_retired_role_settings_and_the_roles_file() {
             "codex": {"model":"gpt-6.2-sol","effort":"ultra","harness":"codex"}
         })
     );
+    assert_eq!(report["implementer_providers"], json!({}));
+
+    let glm = json!({"provider": "opencode", "model": "glm-5", "effort": "high"});
+    let native = json!({"model": "opus", "effort": "high"});
+    let choice = json!({"model": "opus", "effort": "high", "harness": "claude"});
+    let invalid = json!({"provider": "opencode", "model": "bad..model"});
+    for (implementer, state, role, routes) in [
+        (
+            json!({"claude": native, "glm": glm}),
+            "ok",
+            choice.clone(),
+            json!({"glm": glm}),
+        ),
+        (json!({"glm": glm}), "ok", Value::Null, json!({"glm": glm})),
+        (
+            json!({"claude": native, "glm": invalid}),
+            "invalid",
+            choice,
+            json!({}),
+        ),
+    ] {
+        let file = json!({
+            "version": 1, "revision": 1, "updated_at": "",
+            "roles": {"implementer": implementer},
+        });
+        fs::write(&roles, file.to_string()).unwrap();
+        let (code, stdout, stderr) = run_pair(
+            &[
+                "config",
+                "show",
+                "--config",
+                user.to_str().unwrap(),
+                "--json",
+            ],
+            &[
+                ("PAIR_TEST_SYSTEM_CONFIG", system.to_str().unwrap()),
+                ("PAIR_TEST_ROLES_FILE", roles.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{stderr}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["roles_file"]["state"], state, "{implementer}");
+        assert_eq!(report["roles"]["implementer"], role, "{implementer}");
+        assert_eq!(report["implementer_providers"], routes, "{implementer}");
+    }
 }
 
 #[test]

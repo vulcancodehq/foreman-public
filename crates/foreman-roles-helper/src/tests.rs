@@ -22,8 +22,20 @@ fn at(secs: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, 0).unwrap()
 }
 
-fn set(path: &Path, request: Value) -> Result<RoleReply, String> {
-    set_role(path, current_euid(), at(0), request.to_string().as_bytes())
+fn run(path: &Path, now: DateTime<Utc>, input: &[u8]) -> Result<RoleReply, String> {
+    let providers = path.with_file_name("providers.json");
+    run_with_paths(path, &providers, current_euid(), now, input)
+}
+
+fn set(path: &Path, mut request: Value) -> Result<RoleReply, String> {
+    if let Some(request) = request.as_object_mut() {
+        request.entry("action").or_insert_with(|| json!("set"));
+    }
+    send(path, request)
+}
+
+fn send(path: &Path, request: Value) -> Result<RoleReply, String> {
+    run(path, at(0), request.to_string().as_bytes())
 }
 
 fn dir_names(dir: &Path) -> Vec<String> {
@@ -39,11 +51,10 @@ fn dir_names(dir: &Path) -> Vec<String> {
 fn set_updates_refinement_roles_by_harness_with_mode_0644_and_new_revisions() {
     let tmp = private_tmp();
     let path = tmp.path().join("roles.json");
-    let first = set_role(
+    let first = run(
         &path,
-        current_euid(),
         at(1_800_000_000),
-        br#"{"role":"reviewer","model":"gpt-6.1-sol","effort":"high"}"#,
+        br#"{"action":"set","role":"reviewer","model":"gpt-6.1-sol","effort":"high"}"#,
     );
     assert_eq!(
         first,
@@ -157,7 +168,7 @@ fn refused_writes_leave_the_previous_file_unchanged() {
         assert!(set(&path, request.clone()).is_err(), "{request}");
         assert_eq!(fs::read(&path).unwrap(), before, "{request}");
     }
-    assert!(set_role(&path, current_euid(), at(0), b"not json").is_err());
+    assert!(run(&path, at(0), b"not json").is_err());
 
     let valid = json!({"role": "implementer", "model": "opus", "effort": "high"});
     for existing in [
@@ -206,6 +217,123 @@ fn refused_writes_leave_the_previous_file_unchanged() {
     let missing_dir = tmp.path().join("absent/roles.json");
     assert!(set(&missing_dir, valid).is_err());
     assert!(!tmp.path().join("absent").exists());
+}
+
+#[test]
+fn provider_routes_are_set_and_unset_beside_native_entries() {
+    let tmp = private_tmp();
+    let path = tmp.path().join("roles.json");
+    let roles = || {
+        let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["roles"].clone()
+    };
+    let legacy = json!({
+        "version": 1, "revision": 1, "updated_at": "",
+        "roles": {"implementer": {"model": "opus", "effort": "high"}},
+    });
+    fs::write(&path, legacy.to_string()).unwrap();
+    let native = json!({"model": "opus", "effort": "high"});
+    let router = json!({"provider": "openrouter", "model": "@preset/deepseek-only"});
+    let set_route = |route: &str, entry: &Value| json!({"action": "set_route", "role": "implementer", "route": route, "entry": entry});
+    let unset =
+        |route: &str| json!({"action": "unset_route", "role": "implementer", "route": route});
+
+    send(&path, set_route("open-weights", &router)).unwrap();
+    assert_eq!(
+        roles(),
+        json!({"implementer": {"claude": native, "open-weights": router}})
+    );
+
+    let providers = tmp.path().join("providers.json");
+    let gateway = r#"{"version":1,"providers":{"gateway":{"base_url":"https://gateway.test","credential_key":"GATEWAY_KEY"}}}"#;
+    fs::write(&providers, gateway).unwrap();
+    let glm = json!({
+        "provider": "gateway", "model": "glm-5", "effort": "high",
+        "context_window_tokens": 200_000, "auto_compact_window_tokens": 150_000,
+        "max_output_tokens": 64_000,
+    });
+    send(&path, set_route("glm", &glm)).unwrap();
+    set(
+        &path,
+        json!({"role": "implementer", "model": "gpt-6.1-sol", "effort": "high"}),
+    )
+    .unwrap();
+    send(&path, unset("open-weights")).unwrap();
+    assert_eq!(
+        roles(),
+        json!({"implementer": {
+            "claude": native,
+            "codex": {"model": "gpt-6.1-sol", "effort": "high"},
+            "glm": glm,
+        }})
+    );
+
+    let before = fs::read(&path).unwrap();
+    let mut on_qa = set_route("glm", &glm);
+    on_qa["role"] = json!("qa");
+    let mut unset_qa = unset("glm");
+    unset_qa["role"] = json!("qa");
+    let mut unset_model = unset("glm");
+    unset_model["model"] = json!("glm-5");
+    let with = |field: &str, value: Value| {
+        let mut entry = glm.clone();
+        entry[field] = value;
+        set_route("glm", &entry)
+    };
+    for request in [
+        on_qa,
+        unset_qa,
+        unset_model,
+        unset("open-weights"),
+        unset("claude"),
+        set_route("primary", &glm),
+        set_route("Glm", &glm),
+        set_route("glm", &json!(["gateway", "glm-5"])),
+        with("provider", json!("unknown")),
+        with("provider", json!("GATEWAY")),
+        with("model", json!("bad..model")),
+        with("effort", json!("ultra")),
+        with("max_output_tokens", json!(128_001)),
+        with("base_url", json!("https://other.test")),
+        json!({"role": "qa", "model": "sonnet"}),
+    ] {
+        assert!(send(&path, request.clone()).is_err(), "{request}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{request}");
+    }
+    for (body, mode) in [("{", 0o644), (gateway, 0o666)] {
+        fs::write(&providers, body).unwrap();
+        fs::set_permissions(&providers, Permissions::from_mode(mode)).unwrap();
+        for entry in [&glm, &router] {
+            assert!(
+                send(&path, set_route("glm", entry)).is_err(),
+                "{body} {entry}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), before, "{body}");
+    }
+
+    let provider_only = json!({
+        "version": 1, "revision": 6, "updated_at": "",
+        "roles": {"implementer": {"glm": glm}, "qa": {"model": "sonnet"}},
+    });
+    fs::write(&path, provider_only.to_string()).unwrap();
+    assert_eq!(
+        send(&path, unset("glm")),
+        Ok(RoleReply::Written {
+            revision: 7,
+            updated_at: "1970-01-01T00:00:00Z".into(),
+        })
+    );
+    assert_eq!(roles(), json!({"qa": {"model": "sonnet"}}));
+    assert!(send(&path, unset("glm")).is_err());
+}
+
+#[test]
+fn requests_past_the_size_limit_are_refused() {
+    let mut input = vec![b' '; MAX_ROLE_REQUEST_BYTES];
+    assert_eq!(read_request(input.as_slice()).unwrap().len(), input.len());
+    input.push(b' ');
+    assert!(read_request(input.as_slice()).is_err());
 }
 
 #[test]

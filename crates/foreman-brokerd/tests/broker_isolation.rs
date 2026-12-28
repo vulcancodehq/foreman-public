@@ -207,6 +207,137 @@ fn valid_params_for(op: BrokerOp) -> Value {
     }
 }
 
+const fn expected_op_allowed(role: PeerRole, op: BrokerOp) -> bool {
+    match role {
+        PeerRole::Relay => match op {
+            BrokerOp::Ping
+            | BrokerOp::LaneToken
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations => true,
+            BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::RateLimitSnapshot => false,
+        },
+        PeerRole::Reviewer => match op {
+            BrokerOp::Ping
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations => true,
+            BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::LaneToken
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::RateLimitSnapshot => false,
+        },
+        PeerRole::Qa => match op {
+            BrokerOp::Ping
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations => true,
+            BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::LaneToken
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::RateLimitSnapshot => false,
+        },
+        PeerRole::LanePrimary | PeerRole::LaneRouted => match op {
+            BrokerOp::Ping => true,
+            BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::LaneToken
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations
+            | BrokerOp::RateLimitSnapshot => false,
+        },
+        PeerRole::Founder => match op {
+            BrokerOp::Ping
+            | BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::RateLimitSnapshot => true,
+            BrokerOp::LaneToken
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations => false,
+        },
+        PeerRole::Diagnostic | PeerRole::Broker => match op {
+            BrokerOp::Ping
+            | BrokerOp::Restart
+            | BrokerOp::ControlPlaneToken
+            | BrokerOp::LaneToken
+            | BrokerOp::ReviewerToken
+            | BrokerOp::ReviewerCredential
+            | BrokerOp::QaToken
+            | BrokerOp::QaEvidenceToken
+            | BrokerOp::QaEvidenceReadToken
+            | BrokerOp::CapabilityMint
+            | BrokerOp::CapabilityRevoke
+            | BrokerOp::CapabilitySyncSecret
+            | BrokerOp::CapabilityIsRevoked
+            | BrokerOp::CapabilityRevocations
+            | BrokerOp::RateLimitSnapshot => false,
+        },
+    }
+}
+
+#[test]
+fn production_authorization_matches_static_expected_matrix() {
+    let roles = [
+        PeerRole::Founder,
+        PeerRole::LanePrimary,
+        PeerRole::LaneRouted,
+        PeerRole::Relay,
+        PeerRole::Broker,
+        PeerRole::Reviewer,
+        PeerRole::Qa,
+        PeerRole::Diagnostic,
+    ];
+    for role in roles {
+        for &op in BrokerOp::ALL {
+            assert_eq!(
+                is_op_allowed(role, op),
+                expected_op_allowed(role, op),
+                "role {role:?} on {}",
+                op.as_str()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn enforces_full_peercred_caller_authorization_matrix() {
     let harness = IsolationBroker::start();
@@ -222,13 +353,20 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
 
     for (uid, role) in allowed_connection_roles {
         for &op in BrokerOp::ALL {
-            if (role, op) == (PeerRole::Founder, BrokerOp::Restart) {
-                assert!(is_op_allowed(role, op));
-                continue;
-            }
-            let resp = harness
-                .call_as(uid, op.as_str(), valid_params_for(op))
-                .await;
+            let resp = if (role, op) == (PeerRole::Founder, BrokerOp::Restart) {
+                harness
+                    .broker
+                    .service()
+                    .handle_request(
+                        Some(role),
+                        RpcRequest::new(op.as_str(), valid_params_for(op)),
+                    )
+                    .await
+            } else {
+                harness
+                    .call_as(uid, op.as_str(), valid_params_for(op))
+                    .await
+            };
             let raw_resp = serde_json::to_string(&resp).unwrap();
 
             for pem in [
@@ -254,7 +392,7 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
             }
 
             if op == BrokerOp::ControlPlaneToken {
-                assert_eq!(is_op_allowed(role, op), role == PeerRole::Founder);
+                assert_eq!(expected_op_allowed(role, op), role == PeerRole::Founder);
                 assert!(!format!("{resp:?}").contains("ghs_fake_"));
             }
             if matches!(
@@ -270,7 +408,7 @@ async fn enforces_full_peercred_caller_authorization_matrix() {
                     op.as_str()
                 );
             }
-            if is_op_allowed(role, op) {
+            if expected_op_allowed(role, op) {
                 assert!(
                     resp.is_ok(),
                     "expected role {role} to succeed on {}, got {:?}",

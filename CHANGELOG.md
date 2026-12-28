@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.335.0 — 2026-12-28
+
+- feat(coordinatord): add extra\_required\_checks gate and head-bound check-failure wakes (#2173) ([0559984](https://github.com/vulcancodehq/foreman/commit/05599843269b0908d4abc4b173a4ecd973f0bbd9)).
+
 ## 0.334.1 — 2026-12-28
 
 - fix(isolation): sever macOS TCC inheritance and block lane TCC probes (#2127) ([194f619](https://github.com/vulcancodehq/foreman/commit/194f6194cd0cacb0dc7ccab4dbabfa5953ab5ddf)).

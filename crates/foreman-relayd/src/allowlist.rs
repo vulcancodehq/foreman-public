@@ -38,7 +38,6 @@ const ALLOWED_GRAPHQL_MUTATIONS: &[&str] = &[
     "createRef",
     ENABLE_AUTO_MERGE,
     "disablePullRequestAutoMerge",
-    "markPullRequestReadyForReview",
     "addPullRequestReviewThreadReply",
     "resolveReviewThread",
     "unresolveReviewThread",

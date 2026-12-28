@@ -583,6 +583,13 @@ async fn rejects_disallowed_graphql_operations_fail_closed() {
         LaneAccount::Primary,
         now + 3600,
     );
+    let (issue_zero_cap, _) = mint_cap(
+        &harness.secret,
+        CapabilityAudience::Relay,
+        (0, Uuid::new_v4()),
+        LaneAccount::Primary,
+        now + 3600,
+    );
 
     let disallowed_gql: [(&str, Value, Option<&str>); 9] = [
         (
@@ -651,6 +658,50 @@ async fn rejects_disallowed_graphql_operations_fail_closed() {
         );
     }
 
+    let mark_ready = |pull_request_id: &str| {
+        format!(
+            "mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: \"{pull_request_id}\" }}) {{ pullRequest {{ id isDraft }} }} }}"
+        )
+    };
+    for (label, capability, query) in [
+        (
+            "bound issue foreign PR",
+            cap.as_str(),
+            mark_ready("PR_other_issue"),
+        ),
+        (
+            "bound issue unresolvable PR",
+            cap.as_str(),
+            mark_ready("PR_unresolvable"),
+        ),
+        (
+            "issue zero foreign PR",
+            issue_zero_cap.as_str(),
+            mark_ready("PR_other_issue"),
+        ),
+    ] {
+        let response = harness
+            .call_as(
+                UID_LANE_PRIMARY,
+                "relay.graphql",
+                json!({
+                    "capability": capability,
+                    "repo": BOUND_REPO,
+                    "query": query,
+                    "variables": Value::Null,
+                }),
+            )
+            .await;
+        assert_eq!(
+            response
+                .error()
+                .unwrap_or_else(|| panic!("expected GraphQL refusal for {label}"))
+                .code,
+            ERR_DISALLOWED_OPERATION,
+            "{label}"
+        );
+    }
+
     let response = harness
         .call_as(
             UID_LANE_PRIMARY,
@@ -665,6 +716,14 @@ async fn rejects_disallowed_graphql_operations_fail_closed() {
         .await;
     assert_eq!(response.error().unwrap().code, ERR_INVALID_PARAMS);
     assert_eq!(harness.broker.token_fetch_count(), 0);
+    assert!(
+        harness
+            .mock_github
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     harness.stop().await;
 }

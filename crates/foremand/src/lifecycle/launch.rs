@@ -38,14 +38,14 @@ use crate::broker::{MintLaneCapRequest, MintedLaneCapability};
 use crate::config::{DaemonConfig, WorkspaceProvisioningMode};
 use crate::core::notice_event;
 use crate::error::{ForemandError, ForemandResult};
-#[cfg(target_os = "macos")]
-use crate::harness::append_harness_sandbox_write_paths;
 use crate::harness::{
     FOREMAN_RESULT_FILENAME, HOMEBREW_RUSTUP_BIN, LaneRole, LaneRoleChoices, LaneRouteTarget,
     NativeHarnessInvocation, NativeLaneEnvPaths, PAIR_LAUNCHER_FILENAME, apply_lane_toolchain_env,
     build_native_lane_env, model_credentials, prepend_lane_bin, resolve_lane_cache_directory,
     resolve_lane_home,
 };
+#[cfg(target_os = "macos")]
+use crate::harness::{append_harness_sandbox_write_paths, append_lane_sandbox_read_denials};
 use crate::scheduler::ResolvedRoute;
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
@@ -1250,9 +1250,11 @@ impl LaneLifecycle {
         let restricted = !matches!(spec.privilege, PrivilegeStrategy::CurrentUser);
         match execution {
             PreparedLaneExecution::ExplicitCommand { program, args } => {
-                if restricted {
-                    let home = resolve_lane_home(&spec.privilege)?;
-                    prepend_lane_bin(&mut spec.env_allowlist, &home);
+                let lane_home = restricted
+                    .then(|| resolve_lane_home(&spec.privilege))
+                    .transpose()?;
+                if let Some(home) = &lane_home {
+                    prepend_lane_bin(&mut spec.env_allowlist, home);
                 }
                 if matches!(spec.privilege, PrivilegeStrategy::SudoOnce { .. }) {
                     spec.env_allowlist
@@ -1260,11 +1262,21 @@ impl LaneLifecycle {
                 }
                 spec.env_allowlist
                     .insert("FOREMAN_ROUTE".to_owned(), route.to_owned());
-                (spec.program, spec.args) = if cache_dir.is_some() {
-                    lane_exec_command(None, cache_dir, &program, args)?
-                } else {
-                    (program, args)
-                };
+                (spec.program, spec.args) =
+                    if cache_dir.is_some() || (cfg!(target_os = "macos") && restricted) {
+                        lane_exec_command(None, cache_dir, &program, args)?
+                    } else {
+                        (program, args)
+                    };
+                #[cfg(target_os = "macos")]
+                if let Some(policy) = &mut spec.sandbox {
+                    let home = match lane_home {
+                        Some(home) => home,
+                        None => resolve_lane_home(&spec.privilege)?,
+                    };
+                    let founder_home = restricted.then(std::env::home_dir).flatten();
+                    append_lane_sandbox_read_denials(policy, &home, founder_home.as_deref())?;
+                }
             }
             PreparedLaneExecution::NativeHarness(inv) => {
                 Self::configure_harness_spawn(spec, *inv, route, (files, cache_dir))?;
@@ -1321,7 +1333,10 @@ impl LaneLifecycle {
                 lane_home: Some(lane_home),
             },
         );
-        (spec.program, spec.args) = if credential_home.is_some() || cache_dir.is_some() {
+        (spec.program, spec.args) = if credential_home.is_some()
+            || cache_dir.is_some()
+            || (cfg!(target_os = "macos") && !matches!(privilege, PrivilegeStrategy::CurrentUser))
+        {
             lane_exec_command(
                 credential_home.as_deref().map(|home| LaneCredentials {
                     home,
@@ -1338,6 +1353,10 @@ impl LaneLifecycle {
         #[cfg(target_os = "macos")]
         if let Some(policy) = &mut spec.sandbox {
             append_harness_sandbox_write_paths(policy, lane_home, inv.harness)?;
+            let founder_home = (!matches!(privilege, PrivilegeStrategy::CurrentUser))
+                .then(std::env::home_dir)
+                .flatten();
+            append_lane_sandbox_read_denials(policy, lane_home, founder_home.as_deref())?;
         }
         spec.stdin_bytes = inv.stdin_bytes;
         Ok(())

@@ -43,7 +43,7 @@ covered_files:
   crates/foremand/src/config/mod.rs: "ef3b9305357ad0eeb93a8ea39d415a78ef6f9203"
   crates/foremand/src/daemon/catchup.rs: "f589282208c0630f744ea0fe5920b7286e9234d9"
   crates/foremand/src/lifecycle/mod.rs: "55e0da475a58b0ac1be3c6fc82e82c4f7eb6e053"
-  crates/foremand/src/lifecycle/launch.rs: "4c2c8a2c6232bd8551260d8424fc854cf5a3a5f6"
+  crates/foremand/src/lifecycle/launch.rs: "313dff27c77ee612478b50b61fe8d50b6d902e36"
   crates/foremand/src/lifecycle/resume.rs: "c58d264c8036f7f68d3dcfa64d60a506fb205fbb"
   crates/foremand/src/lifecycle/supervisor.rs: "1c299433d62c18d874ad29c6b9a0db63188050d2"
   crates/foremand/src/lifecycle/verify.rs: "17df472ab2d64a8fd16bc4655b91e4487df2a53f"

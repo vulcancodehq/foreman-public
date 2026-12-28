@@ -1,5 +1,11 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::ffi::{CString, OsString};
 use std::fmt;
+#[cfg(target_os = "macos")]
+use std::io;
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use foreman_ipc::{TrustedFilePolicy, read_trusted_bytes};
@@ -39,8 +45,10 @@ impl CredentialMode {
 }
 
 /// Runs under the lane identity. Provisions configured caches, loads the model credentials
-/// requested as `KEY=VARIABLE` mappings, then replaces this process with `command`. Only one mode
-/// may request credentials. `provider_keys_only` applies the key rules of
+/// requested as `KEY=VARIABLE` mappings, then replaces this process with `command`. On macOS,
+/// execs via `posix_spawnp(POSIX_SPAWN_SETEXEC)` with `responsibility_spawnattrs_setdisclaim` so
+/// the lane does not inherit `foremand`'s TCC responsible-process identity. Only one mode may
+/// request credentials. `provider_keys_only` applies the key rules of
 /// [`CredentialMode::Required`] to a credential file that exists, without requesting a key.
 #[doc(hidden)]
 pub fn exec_lane_harness(
@@ -50,13 +58,10 @@ pub fn exec_lane_harness(
     provider_keys_only: bool,
     command: &[String],
 ) -> ForemandError {
-    use std::os::unix::process::CommandExt;
     let prepare = || {
         let [program, args @ ..] = command else {
             return Err(ws_err("missing harness command"));
         };
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args);
         let uid = unistd::geteuid().as_raw();
         let mut requested = requests.into_iter().filter(|(_, pairs)| !pairs.is_empty());
         let (mode, credentials) = requested.next().unwrap_or_default();
@@ -68,6 +73,7 @@ pub fn exec_lane_harness(
         if home.is_none() && (provider_keys_only || !credentials.is_empty()) {
             return Err(ws_err("model credentials need the lane home"));
         }
+        let mut extra_env = Vec::new();
         if let Some(home) = home {
             clean_abs_utf8(home)?;
             let pairs = credentials
@@ -85,22 +91,189 @@ pub fn exec_lane_harness(
             let found = read_model_env(home, uid, mode, &keys)?;
             for (key, var) in pairs {
                 if let Some(value) = found.get(key) {
-                    cmd.env(var, value);
+                    extra_env.push((var.to_owned(), value.clone()));
                 }
             }
         }
         if let Some(dir) = cache_dir {
             provision_cache_account(dir, uid)?;
         }
-        Ok(cmd)
+        Ok((program.as_str(), args, extra_env))
     };
     match prepare() {
-        Ok(mut cmd) => {
+        Ok((program, args, extra_env)) => {
             umask(Mode::S_IWGRP | Mode::S_IWOTH);
-            cmd.exec().into()
+            exec_prepared_command(program, args, extra_env)
         }
         Err(err) => err,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exec_prepared_command(
+    program: &str,
+    args: &[String],
+    extra_env: Vec<(String, String)>,
+) -> ForemandError {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    for (var, value) in extra_env {
+        cmd.env(var, value);
+    }
+    cmd.exec().into()
+}
+
+#[cfg(target_os = "macos")]
+fn build_c_env(extra_env: Vec<(String, String)>) -> Result<Vec<CString>, ForemandError> {
+    let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (var, value) in extra_env {
+        env_map.insert(OsString::from(var), OsString::from(value));
+    }
+    let mut storage = Vec::with_capacity(env_map.len());
+    for (key, value) in env_map {
+        let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
+        entry.extend_from_slice(key.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_bytes());
+        let env_c = CString::new(entry)
+            .map_err(|_| ForemandError::Io(io::Error::from_raw_os_error(libc::EINVAL)))?;
+        storage.push(env_c);
+    }
+    Ok(storage)
+}
+
+#[cfg(target_os = "macos")]
+struct SpawnAttr(libc::posix_spawnattr_t);
+
+#[cfg(target_os = "macos")]
+impl Drop for SpawnAttr {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was successfully initialized by `posix_spawnattr_init`.
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SpawnAttr {
+    fn for_disclaimed_exec() -> io::Result<Self> {
+        // macOS `<sys/spawn.h>` flag that replaces the current process in-place while applying
+        // `posix_spawnattr_t` attributes (including TCC responsibility disclaim).
+        const POSIX_SPAWN_SETEXEC: libc::c_short = 0x0040;
+        type SetDisclaimFn =
+            unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+
+        let mut raw_attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+        // SAFETY: `raw_attr` is a valid out-pointer for `posix_spawnattr_init`.
+        let init_rc = unsafe { libc::posix_spawnattr_init(&mut raw_attr) };
+        if init_rc != 0 {
+            return Err(io::Error::from_raw_os_error(init_rc));
+        }
+        let mut attr = Self(raw_attr);
+
+        // Rust sets SIGPIPE to SIG_IGN at startup; match `std::process::Command` by restoring
+        // SIG_DFL on exec so downstream pipe closures terminate child commands normally.
+        let mut sigdefault = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `sigdefault` is a valid out-pointer for `sigemptyset` and `sigaddset`.
+        let sig_rc = unsafe {
+            if libc::sigemptyset(sigdefault.as_mut_ptr()) != 0
+                || libc::sigaddset(sigdefault.as_mut_ptr(), libc::SIGPIPE) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            libc::posix_spawnattr_setsigdefault(&mut attr.0, sigdefault.as_ptr())
+        };
+        if sig_rc != 0 {
+            return Err(io::Error::from_raw_os_error(sig_rc));
+        }
+
+        // SAFETY: `attr.0` is initialized; both flags are valid macOS `posix_spawnattr_setflags` bits.
+        let flags_rc = unsafe {
+            libc::posix_spawnattr_setflags(
+                &mut attr.0,
+                POSIX_SPAWN_SETEXEC | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short,
+            )
+        };
+        if flags_rc != 0 {
+            return Err(io::Error::from_raw_os_error(flags_rc));
+        }
+
+        // Resolve private libSystem SPI dynamically so linking does not depend on SDK `.tbd` stubs.
+        // SAFETY: `RTLD_DEFAULT` and a NUL-terminated symbol name are valid inputs to `dlsym`.
+        let sym = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"responsibility_spawnattrs_setdisclaim".as_ptr(),
+            )
+        };
+        if !sym.is_null() {
+            // SAFETY: `responsibility_spawnattrs_setdisclaim` takes `(*mut posix_spawnattr_t, c_int) -> c_int`.
+            let setdisclaim: SetDisclaimFn =
+                unsafe { std::mem::transmute::<*mut libc::c_void, SetDisclaimFn>(sym) };
+            // SAFETY: `attr.0` is an initialized `posix_spawnattr_t`.
+            let disclaim_rc = unsafe { setdisclaim(&mut attr.0, 1) };
+            if disclaim_rc != 0 {
+                return Err(io::Error::from_raw_os_error(disclaim_rc));
+            }
+        }
+        Ok(attr)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exec_prepared_command(
+    program: &str,
+    args: &[String],
+    extra_env: Vec<(String, String)>,
+) -> ForemandError {
+    let einval = || ForemandError::Io(io::Error::from_raw_os_error(libc::EINVAL));
+    let Ok(program_c) = CString::new(program.as_bytes()) else {
+        return einval();
+    };
+    let mut argv_storage = Vec::with_capacity(args.len() + 1);
+    argv_storage.push(program_c.clone());
+    for arg in args {
+        let Ok(arg_c) = CString::new(arg.as_bytes()) else {
+            return einval();
+        };
+        argv_storage.push(arg_c);
+    }
+    let envp_storage = match build_c_env(extra_env) {
+        Ok(env) => env,
+        Err(err) => return err,
+    };
+    let mut argv: Vec<*mut libc::c_char> = argv_storage
+        .iter()
+        .map(|s| s.as_ptr().cast_mut())
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+    let mut envp: Vec<*mut libc::c_char> = envp_storage
+        .iter()
+        .map(|s| s.as_ptr().cast_mut())
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+
+    let attr = match SpawnAttr::for_disclaimed_exec() {
+        Ok(attr) => attr,
+        Err(err) => return err.into(),
+    };
+
+    // SAFETY: `program_c`, `argv`, and `envp` are NUL-terminated and live across `posix_spawnp`;
+    // POSIX specifies `argv`/`envp` as `*const *mut c_char` but does not mutate their contents.
+    let spawn_rc = unsafe {
+        libc::posix_spawnp(
+            std::ptr::null_mut(),
+            program_c.as_ptr(),
+            std::ptr::null(),
+            &attr.0,
+            argv.as_mut_ptr(),
+            envp.as_mut_ptr(),
+        )
+    };
+    io::Error::from_raw_os_error(spawn_rc).into()
 }
 
 fn is_env_name(name: &str) -> bool {

@@ -611,7 +611,7 @@ mod tests {
                     throttle_interval: None,
                     program_args: &["/usr/local/bin/foremand"],
                     process_type: LaunchdProcessType::Interactive,
-                    session: LaunchdSession::Inherit,
+                    session: LaunchdSession::Create,
                     env: &[("PATH", DEFAULT_LAUNCHD_PATH)],
                     stdout_path: "/Users/REPLACE_WITH_USER/Library/Logs/foreman/foremand.out.log",
                     stderr_path: "/Users/REPLACE_WITH_USER/Library/Logs/foreman/foremand.err.log",
@@ -630,7 +630,10 @@ mod tests {
                 "plist mismatch for {file}"
             );
             assert!(!expected.contains("<string>Background</string>"), "{file}");
-            if *file == "com.vulcancodehq.foreman.diagd.plist" {
+            if matches!(
+                *file,
+                "com.vulcancodehq.foreman.diagd.plist" | "com.vulcancodehq.foreman.foremand.plist"
+            ) {
                 assert!(
                     expected.contains("<key>SessionCreate</key>\n    <true/>"),
                     "{file}"

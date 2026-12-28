@@ -15,12 +15,12 @@ use foreman_runtime::{OutputStream, PrivilegeStrategy, SandboxPolicy, render_sea
 use foremand::ForemandError;
 use foremand::config::{DaemonConfig, GovernorConfig, RouteEntry, VisualQaMode};
 use foremand::harness::{
-    AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, LaneInvocationMode, LaneRole, LaneRouteTarget,
-    NativeInvocationRequest, NativeLaneEnvPaths, NativeRouteRequest, PAIR_LAUNCHER_ENV,
-    RepoPairSource, ResolvedRoleSelection, ThreadIdStreamScanner,
-    append_harness_sandbox_write_paths, build_launcher_file, build_native_lane_env,
-    build_route_env, resolve_pair_config_layers, resolve_pair_config_layers_with_source,
-    resolve_route_target,
+    AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, LANE_TCC_PROTECTED_SUBDIRS, LaneInvocationMode,
+    LaneRole, LaneRouteTarget, NativeInvocationRequest, NativeLaneEnvPaths, NativeRouteRequest,
+    PAIR_LAUNCHER_ENV, RepoPairSource, ResolvedRoleSelection, ThreadIdStreamScanner,
+    append_harness_sandbox_write_paths, append_lane_sandbox_read_denials, build_launcher_file,
+    build_native_lane_env, build_route_env, resolve_pair_config_layers,
+    resolve_pair_config_layers_with_source, resolve_route_target,
 };
 use foremand::scheduler::ResolvedRoute;
 use serde_json::{Value, json};
@@ -1740,6 +1740,45 @@ fn seatbelt_harness_extra_write_paths_scope_active_harness_and_reject_symlinks()
     std::os::unix::fs::symlink(&home, &sym_home).unwrap();
     let mut policy2 = SandboxPolicy::new(&ws, &td);
     assert!(append_harness_sandbox_write_paths(&mut policy2, &sym_home, HarnessKind::Agy).is_err());
+}
+
+#[test]
+fn append_lane_sandbox_read_denials_blocks_tcc_folders_and_distinct_founder_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let td = tmp.path().join("tmp");
+    let lane_home = tmp.path().join("lane-home");
+    let founder_home = tmp.path().join("founder-home");
+    for d in [&ws, &td, &lane_home, &founder_home] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let mut restricted = SandboxPolicy::new(&ws, &td);
+    let added =
+        append_lane_sandbox_read_denials(&mut restricted, &lane_home, Some(&founder_home)).unwrap();
+    for subdir in LANE_TCC_PROTECTED_SUBDIRS {
+        assert!(added.contains(&lane_home.join(subdir)));
+    }
+    assert!(added.contains(&founder_home));
+    assert_eq!(restricted.deny_read_paths, added);
+
+    let mut same_user = SandboxPolicy::new(&ws, &td);
+    let added_same =
+        append_lane_sandbox_read_denials(&mut same_user, &lane_home, Some(&lane_home)).unwrap();
+    assert!(!added_same.contains(&lane_home));
+    assert_eq!(added_same.len(), LANE_TCC_PROTECTED_SUBDIRS.len());
+
+    let ws_in_founder = founder_home.join("ws");
+    fs::create_dir_all(&ws_in_founder).unwrap();
+    let mut overlapping = SandboxPolicy::new(&ws_in_founder, &td);
+    let added_overlap =
+        append_lane_sandbox_read_denials(&mut overlapping, &lane_home, Some(&founder_home))
+            .unwrap();
+    assert!(!added_overlap.contains(&founder_home));
+
+    let mut invalid = SandboxPolicy::new(&ws, &td);
+    assert!(append_lane_sandbox_read_denials(&mut invalid, Path::new("relative"), None).is_err());
+    assert!(invalid.deny_read_paths.is_empty());
 }
 
 #[test]

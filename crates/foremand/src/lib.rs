@@ -63,15 +63,16 @@ pub use error::{
 };
 pub use github_auth::ControlPlaneTokenProvider;
 pub use harness::{
-    AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, FOREMAN_RESULT_FILENAME, LaneInvocationMode,
-    LaneRole, LaneRouteTarget, MAX_PAIR_CONFIG_BYTES, NativeHarnessInvocation,
-    NativeInvocationRequest, NativeLaneEnvPaths, NativeRouteRequest, PAIR_LAUNCHER_ENV,
-    PAIR_LAUNCHER_FILENAME, PairLauncherFile, PairLauncherImplementer, RepoPairSource,
-    ResolvedPairLayers, ResolvedRoleSelection, ThreadIdStreamScanner,
-    append_harness_sandbox_write_paths, build_launcher_file, build_native_lane_env,
-    build_route_env, compose_lane_prompt, encode_agy_stream_json_prompt, harness_state_subpaths,
-    infer_route_harness, parse_stream_thread_id_line, resolve_lane_home,
-    resolve_pair_config_layers, resolve_pair_config_layers_with_source, resolve_route_target,
+    AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, FOREMAN_RESULT_FILENAME,
+    LANE_TCC_PROTECTED_SUBDIRS, LaneInvocationMode, LaneRole, LaneRouteTarget,
+    MAX_PAIR_CONFIG_BYTES, NativeHarnessInvocation, NativeInvocationRequest, NativeLaneEnvPaths,
+    NativeRouteRequest, PAIR_LAUNCHER_ENV, PAIR_LAUNCHER_FILENAME, PairLauncherFile,
+    PairLauncherImplementer, RepoPairSource, ResolvedPairLayers, ResolvedRoleSelection,
+    ThreadIdStreamScanner, append_harness_sandbox_write_paths, append_lane_sandbox_read_denials,
+    build_launcher_file, build_native_lane_env, build_route_env, compose_lane_prompt,
+    encode_agy_stream_json_prompt, harness_state_subpaths, infer_route_harness,
+    parse_stream_thread_id_line, resolve_lane_home, resolve_pair_config_layers,
+    resolve_pair_config_layers_with_source, resolve_route_target,
 };
 pub use launchagent::{
     DEFAULT_FOREMAND_BIN, render_launchagent_plist, render_launchagent_plist_with_config,

@@ -64,7 +64,7 @@ pub fn render_launchagent_plist_with_config(
         throttle_interval: None,
         program_args: &program_args,
         process_type: LaunchdProcessType::Interactive,
-        session: LaunchdSession::Inherit,
+        session: LaunchdSession::Create,
         env: &[("PATH", DEFAULT_LAUNCHD_PATH)],
         stdout_path: out_str,
         stderr_path: err_str,
@@ -108,6 +108,7 @@ mod tests {
         assert!(!plist.contains('~'));
         assert!(plist.contains("com.vulcancodehq.foreman.foremand"));
         assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
+        assert!(plist.contains("<key>SessionCreate</key>\n    <true/>"));
         let log_dir = dir.path().join("Library/Logs/foreman");
         assert_eq!(
             fs::symlink_metadata(&log_dir).unwrap().permissions().mode() & 0o777,

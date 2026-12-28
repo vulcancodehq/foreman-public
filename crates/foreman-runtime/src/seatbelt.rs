@@ -173,11 +173,13 @@ fn cache_error(path: &Path, reason: impl std::fmt::Display) -> RuntimeError {
     }
 }
 
-/// Per-lane filesystem write-fence policy rendered into a macOS Seatbelt `(version 1)` profile.
+/// Per-lane filesystem write-fence and TCC read-boundary policy rendered into a macOS Seatbelt
+/// `(version 1)` profile.
 ///
 /// Denies all filesystem writes under `"/"` except minimal POSIX pseudo-devices, the lane's
 /// own `workspace_path`, its private `tmpdir`, an optional `session_dir`, and any explicit
-/// `extra_write_paths`.
+/// `extra_write_paths`. Also blocks direct `tccd` lookups, network-volume directory scans,
+/// and reads under any configured `deny_read_paths`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     /// Lane workspace directory (writable).
@@ -190,6 +192,10 @@ pub struct SandboxPolicy {
     /// Optional additional explicitly allowlisted writable directories.
     #[serde(default)]
     pub extra_write_paths: Vec<PathBuf>,
+    /// Optional directories explicitly denied for `file-read*` (e.g. founder home and
+    /// TCC-protected user folders) so `Sandbox.kext` returns `EPERM` before invoking `tccd`.
+    #[serde(default)]
+    pub deny_read_paths: Vec<PathBuf>,
     /// Optional Unix domain socket paths or directories expected for lane IPC (e.g. `/var/run/foreman`).
     ///
     /// Validated fail-closed during profile rendering for forward-compatibility; `(allow default)`
@@ -206,6 +212,7 @@ impl SandboxPolicy {
             tmpdir: tmpdir.into(),
             session_dir: None,
             extra_write_paths: Vec::new(),
+            deny_read_paths: Vec::new(),
             allowed_unix_sockets: Vec::new(),
         }
     }
@@ -219,6 +226,12 @@ impl SandboxPolicy {
     /// Appends an explicitly allowlisted writable path.
     pub fn with_extra_write_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.extra_write_paths.push(path.into());
+        self
+    }
+
+    /// Appends a path denied for `file-read*` without generating TCC prompts.
+    pub fn with_deny_read_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.deny_read_paths.push(path.into());
         self
     }
 
@@ -333,18 +346,22 @@ pub(crate) fn validate_and_resolve_sbpl_path(label: &str, path: &Path) -> Runtim
     Ok(trimmed.to_owned())
 }
 
-/// Renders a tight macOS Seatbelt `(version 1)` SBPL write-fence profile for `policy`.
+/// Renders a tight macOS Seatbelt `(version 1)` SBPL write-fence and TCC boundary profile.
 ///
 /// Denies `file-write*`, `file-link`, and `file-clone` across `"/"` (preventing cross-workspace
 /// hardlink and APFS clonefile escapes) while permitting minimal POSIX pseudo-devices and the
-/// canonicalized writable paths in `policy`. Because `(allow default)` is active, `network-outbound`
-/// Unix-socket IPC remains permitted while `allowed_unix_sockets` paths are still validated
-/// fail-closed.
+/// canonicalized writable paths in `policy`. Also blocks `file-read-data` on macOS volume/automount
+/// roots, direct `mach-lookup` to `com.apple.tccd*`, and `file-read*` on `deny_read_paths` so
+/// `Sandbox.kext` returns `EPERM` without invoking `tccd`. Because `(allow default)` is active,
+/// `network-outbound` Unix-socket IPC remains permitted while `allowed_unix_sockets` paths are
+/// still validated fail-closed.
 ///
 /// Fails closed with [`RuntimeError::InvalidConfig`] if any configured path is relative,
 /// contains traversal (`..`), resolves to `"/"`, is non-UTF-8, or contains control characters,
 /// double quotes, or backslashes.
 pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> RuntimeResult<String> {
+    const VOLUME_DENY_PREFIXES: [&str; 3] = ["/Volumes", "/Network", "/System/Volumes/Data/home"];
+
     let mut writable = BTreeSet::new();
     writable.insert(validate_and_resolve_sbpl_path(
         "sandbox.workspace_path",
@@ -365,33 +382,83 @@ pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> RuntimeResult<String> 
         writable.insert(validate_and_resolve_sbpl_path(&label, extra)?);
     }
 
+    let mut denied_reads = BTreeSet::new();
+    for (idx, denied) in policy.deny_read_paths.iter().enumerate() {
+        let label = format!("sandbox.deny_read_paths[{idx}]");
+        denied_reads.insert(validate_and_resolve_sbpl_path(&label, denied)?);
+    }
+
     for (idx, sock) in policy.allowed_unix_sockets.iter().enumerate() {
         let label = format!("sandbox.allowed_unix_sockets[{idx}]");
         let _ = validate_and_resolve_sbpl_path(&label, sock)?;
     }
 
-    let mut sbpl = String::with_capacity(512);
+    let mut sbpl = String::with_capacity(768);
+    // Blocking `com.apple.tccd*` stops direct TCC prompts (Camera/Microphone) while leaving
+    // `com.apple.windowserver.active` open because Chromium `--headless=new` segfaults without it.
+    // `file-read-data` on `/Volumes` blocks directory/network-share scans while preserving
+    // `file-read-metadata` so boot-volume symlinks like `/Volumes/Macintosh HD -> /` still resolve.
     sbpl.push_str(
         "(version 1)\n\
          (allow default)\n\
          (deny file-write* (subpath \"/\"))\n\
          (deny file-link (subpath \"/\"))\n\
          (deny file-clone (subpath \"/\"))\n\
+         (deny file-read-data (with no-report)\n\
+           (subpath \"/Volumes\")\n\
+           (subpath \"/Network\")\n\
+           (subpath \"/System/Volumes/Data/home\")\n\
+         )\n\
+         (deny mach-lookup (with no-report)\n\
+           (global-name \"com.apple.tccd\")\n\
+           (global-name \"com.apple.tccd.system\")\n\
+         )\n\
          (allow file-write*\n\
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n\
            (literal \"/dev/tty\")\n\
            (literal \"/dev/dtracehelper\")\n\
            (subpath \"/dev/fd\")\n\
-         )\n\
-         (allow file-write* file-link file-clone\n",
+         )\n",
     );
-    for path in &writable {
+    append_subpath_block(
+        &mut sbpl,
+        "(allow file-write* file-link file-clone",
+        writable.iter().map(String::as_str),
+    );
+    let volume_writable: Vec<&str> = writable
+        .iter()
+        .map(String::as_str)
+        .filter(|path| {
+            VOLUME_DENY_PREFIXES
+                .iter()
+                .any(|prefix| *path == *prefix || path.starts_with(&format!("{prefix}/")))
+        })
+        .collect();
+    append_subpath_block(&mut sbpl, "(allow file-read-data", volume_writable);
+    append_subpath_block(
+        &mut sbpl,
+        "(deny file-read* (with no-report)",
+        denied_reads.iter().map(String::as_str),
+    );
+
+    Ok(sbpl)
+}
+
+fn append_subpath_block<'a>(
+    sbpl: &mut String,
+    header: &str,
+    paths: impl IntoIterator<Item = &'a str>,
+) {
+    let mut iter = paths.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(sbpl, "{header}");
+    for path in iter {
         let _ = writeln!(sbpl, "  (subpath \"{path}\")");
     }
     sbpl.push_str(")\n");
-
-    Ok(sbpl)
 }
 
 /// Validates the launcher and renders the policy without starting a sandboxed process.
@@ -446,16 +513,27 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(&td).unwrap();
 
+        let denied = tmp.path().join("Desktop");
         let policy = SandboxPolicy::new(&ws, &td)
             .with_session_dir(&sess)
             .with_extra_write_path(&extra)
             .with_extra_write_path(&ws)
+            .with_deny_read_path(&denied)
+            .with_deny_read_path(&denied)
             .with_allowed_unix_socket("/var/run/foreman");
 
         let profile = render_seatbelt_profile(&policy).unwrap();
         assert!(profile.starts_with(
             "(version 1)\n(allow default)\n(deny file-write* (subpath \"/\"))\n(deny file-link (subpath \"/\"))\n(deny file-clone (subpath \"/\"))\n"
         ));
+        assert!(profile.contains("(deny file-read-data (with no-report)\n"));
+        assert!(profile.contains("(subpath \"/Volumes\")"));
+        assert!(profile.contains("(subpath \"/Network\")"));
+        assert!(profile.contains("(subpath \"/System/Volumes/Data/home\")"));
+        assert!(profile.contains("(deny mach-lookup (with no-report)\n"));
+        assert!(profile.contains("(global-name \"com.apple.tccd\")"));
+        assert!(profile.contains("(global-name \"com.apple.tccd.system\")"));
+        assert!(!profile.contains("com.apple.windowserver.active"));
         assert!(profile.contains("(literal \"/dev/null\")"));
         assert!(profile.contains("(literal \"/dev/zero\")"));
         assert!(profile.contains("(literal \"/dev/tty\")"));
@@ -478,7 +556,18 @@ mod tests {
             "(subpath \"{}\")",
             canon_caches.join("routed").display()
         )));
+        let canon_denied = fs::canonicalize(tmp.path()).unwrap().join("Desktop");
+        let denied_rule = format!("(subpath \"{}\")", canon_denied.display());
+        assert!(profile.contains("(deny file-read* (with no-report)\n"));
+        assert_eq!(profile.matches(&denied_rule).count(), 1);
+        assert!(!profile.contains("(allow file-read-data\n"));
         assert!(!profile.contains("network-outbound"));
+
+        let ext_policy = SandboxPolicy::new("/Volumes/WorkSSD/ws", "/Volumes/WorkSSD/tmp");
+        let ext_profile = render_seatbelt_profile(&ext_policy).unwrap();
+        assert!(ext_profile.contains(
+            "(allow file-read-data\n  (subpath \"/Volumes/WorkSSD/tmp\")\n  (subpath \"/Volumes/WorkSSD/ws\")\n)\n"
+        ));
     }
 
     #[test]
@@ -575,6 +664,10 @@ mod tests {
                 (
                     "extra_write_paths",
                     SandboxPolicy::new("/tmp/valid-ws", "/tmp/valid-tmp").with_extra_write_path(&p),
+                ),
+                (
+                    "deny_read_paths",
+                    SandboxPolicy::new("/tmp/valid-ws", "/tmp/valid-tmp").with_deny_read_path(&p),
                 ),
                 (
                     "allowed_unix_sockets",

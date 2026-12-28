@@ -78,7 +78,7 @@ enum DaemonCommand {
     },
     #[command(hide = true)]
     LaneExec {
-        #[arg(long, required_unless_present = "cache_dir")]
+        #[arg(long)]
         home: Option<PathBuf>,
         #[arg(long)]
         cache_dir: Option<PathBuf>,

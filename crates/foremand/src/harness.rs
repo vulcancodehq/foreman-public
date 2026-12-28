@@ -1798,6 +1798,87 @@ pub fn append_harness_sandbox_write_paths(
     Ok(added)
 }
 
+/// Standard macOS TCC-protected subdirectories under a user home directory.
+pub const LANE_TCC_PROTECTED_SUBDIRS: [&str; 6] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+/// Denies Seatbelt `file-read*` access to macOS TCC-protected directories under `lane_home`
+/// and (when distinct from `lane_home`) to `founder_home`, skipping any path that overlaps a
+/// configured writable path in `policy`.
+pub fn append_lane_sandbox_read_denials(
+    policy: &mut SandboxPolicy,
+    lane_home: &Path,
+    founder_home: Option<&Path>,
+) -> ForemandResult<Vec<PathBuf>> {
+    validate_lane_home_path(lane_home)?;
+    let resolved_writable: Vec<PathBuf> = std::iter::once(&policy.workspace_path)
+        .chain(std::iter::once(&policy.tmpdir))
+        .chain(policy.session_dir.iter())
+        .chain(policy.extra_write_paths.iter())
+        .map(|p| resolve_existing_prefix(p))
+        .collect();
+    let overlaps_writable = |candidate: &Path| {
+        let resolved = resolve_existing_prefix(candidate);
+        resolved_writable
+            .iter()
+            .any(|w| w.starts_with(&resolved) || resolved.starts_with(w))
+    };
+
+    let mut added = Vec::new();
+    for subdir in LANE_TCC_PROTECTED_SUBDIRS {
+        let candidate = lane_home.join(subdir);
+        if !overlaps_writable(&candidate) {
+            added.push(candidate);
+        }
+    }
+    if let Some(founder) = founder_home
+        && validate_lane_home_path(founder).is_ok()
+        && resolve_existing_prefix(founder) != resolve_existing_prefix(lane_home)
+        && !overlaps_writable(founder)
+    {
+        added.push(founder.to_path_buf());
+    }
+
+    let orig_len = policy.deny_read_paths.len();
+    policy.deny_read_paths.extend(added.iter().cloned());
+    if let Err(err) = policy.validate() {
+        policy.deny_read_paths.truncate(orig_len);
+        return Err(err.into());
+    }
+    Ok(added)
+}
+
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                cursor = cur.parent();
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 fn validate_harness_directory(path: &Path, label: &str) -> ForemandResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {

@@ -108,9 +108,12 @@ mod tests {
         let sibling = tmp.path().join("issue-2");
         let lane_tmp = tmp.path().join(".tmp-1");
         let run_dir = tmp.path().join("run");
-        for d in [&ws, &sibling, &lane_tmp, &run_dir] {
+        let denied_dir = tmp.path().join("Desktop");
+        for d in [&ws, &sibling, &lane_tmp, &run_dir, &denied_dir] {
             fs::create_dir_all(d).unwrap();
         }
+        let denied_file = denied_dir.join("private.txt");
+        fs::write(&denied_file, b"denied-data").unwrap();
         let sibling_secret = sibling.join("secret.txt");
         fs::write(&sibling_secret, b"sibling-data").unwrap();
         let own_file = ws.join("own.txt");
@@ -119,12 +122,15 @@ mod tests {
         let sock_path = run_dir.join("relay.sock");
         let _server = SocketServerGuard::start(sock_path.clone());
 
-        let policy = SandboxPolicy::new(&ws, &lane_tmp).with_allowed_unix_socket(&run_dir);
+        let policy = SandboxPolicy::new(&ws, &lane_tmp)
+            .with_deny_read_path(&denied_dir)
+            .with_allowed_unix_socket(&run_dir);
         let profile = render_seatbelt_profile(&policy).unwrap();
 
         let canon_ws = fs::canonicalize(&ws).unwrap();
         let canon_tmp = fs::canonicalize(&lane_tmp).unwrap();
         let canon_sib = fs::canonicalize(&sibling).unwrap();
+        let canon_denied = fs::canonicalize(&denied_file).unwrap();
         let canon_secret = fs::canonicalize(&sibling_secret).unwrap();
         let canon_own = fs::canonicalize(&own_file).unwrap();
         let canon_sock = fs::canonicalize(&sock_path).unwrap();
@@ -240,5 +246,14 @@ mod tests {
 
         let dev_null = run_sandbox_sh(&profile, &canon_tmp, "echo ok > /dev/null", &[]).unwrap();
         assert!(dev_null.status.success());
+
+        let deny_read = run_sandbox_sh(
+            &profile,
+            &canon_tmp,
+            "cat \"$1\"",
+            &[canon_denied.as_os_str()],
+        )
+        .unwrap();
+        assert!(!deny_read.status.success(), "denied read path must fail");
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -813,6 +813,19 @@ fn lane_exec_uses_standard_umask_with_private_caches() {
         assert!(metadata.is_dir(), "{}", dir.display());
         assert_eq!(metadata.mode() & 0o7777, 0o700, "{}", dir.display());
     }
+
+    let bare = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"))
+        .args(["lane-exec", "--", "sh", "-c", "printf ok"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success(), "{bare:?}");
+    assert_eq!(bare.stdout, b"ok");
+
+    let sigpipe = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"))
+        .args(["lane-exec", "--", "sh", "-c", "kill -PIPE $$"])
+        .output()
+        .unwrap();
+    assert_eq!(sigpipe.status.signal(), Some(libc::SIGPIPE), "{sigpipe:?}");
 }
 
 #[test]

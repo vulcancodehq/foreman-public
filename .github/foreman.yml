@@ -17,7 +17,7 @@ implementer:
       auto_compact_window_tokens: 400000
       max_output_tokens: 64000
 lanes:
-  max_parallel: 3
+  max_parallel: 4
   commit_statuses: true
   review_round_alert: 5
   disarmed_alert_minutes: 30

@@ -78,15 +78,22 @@ fn daemon_args(args: impl Iterator<Item = String>) -> Result<DaemonArgs, String>
 
 /// The daemon runs this program again as the lane account, with the arguments of `foremand`.
 fn lane_exec(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let allowed = ["--home", "--cache-dir", "--credential"];
+    let allowed = [
+        "--home",
+        "--cache-dir",
+        "--credential",
+        "--required-credential",
+    ];
     let mut flags = Flags::parse(args, &allowed)?;
     let home = flags.optional("--home")?.map(PathBuf::from);
     let cache_dir = flags.optional("--cache-dir")?.map(PathBuf::from);
     let credentials = flags.all("--credential");
+    let required_credentials = flags.all("--required-credential");
     Err(exec_lane_harness(
         home.as_deref(),
         cache_dir.as_deref(),
         &credentials,
+        &required_credentials,
         &flags.into_trailing(),
     )
     .to_string())

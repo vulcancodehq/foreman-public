@@ -48,8 +48,8 @@ use crate::harness::{
 use crate::scheduler::ResolvedRoute;
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
-    LaneFiles, LaneFilesRequest, LauncherRequest, PrepareFailure, PrepareStage,
-    RestrictedGitCheckout, RestrictedLaunch, account_dir, init_git_checkout_with,
+    CredentialMode, LaneCredentials, LaneFiles, LaneFilesRequest, LauncherRequest, PrepareFailure,
+    PrepareStage, RestrictedGitCheckout, RestrictedLaunch, account_dir, init_git_checkout_with,
     lane_exec_command, lane_tmp_prefix, repeat_error,
 };
 
@@ -1260,7 +1260,7 @@ impl LaneLifecycle {
                 spec.env_allowlist
                     .insert("FOREMAN_ROUTE".to_owned(), route.to_owned());
                 (spec.program, spec.args) = if cache_dir.is_some() {
-                    lane_exec_command(None, cache_dir, &[], &program, args)?
+                    lane_exec_command(None, cache_dir, &program, args)?
                 } else {
                     (program, args)
                 };
@@ -1314,9 +1314,12 @@ impl LaneLifecycle {
         );
         (spec.program, spec.args) = if credential_home.is_some() || cache_dir.is_some() {
             lane_exec_command(
-                credential_home.as_deref(),
+                credential_home.as_deref().map(|home| LaneCredentials {
+                    home,
+                    mode: credential_mode(&inv.target),
+                    mappings: &credentials,
+                }),
                 cache_dir,
-                &credentials,
                 &inv.program,
                 inv.args,
             )?
@@ -1732,17 +1735,7 @@ impl LaneLifecycle {
             privilege.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            let keys: Vec<&str> = launcher
-                .credential_keys
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let file = (
-                dir_owned.as_path(),
-                launcher.filename.as_str(),
-                launcher.contents.as_bytes(),
-            );
-            prep.write_launcher_file(file, &ws_root, &priv_copy, &keys)
+            prep.write_launcher_file(&dir_owned, &launcher, &ws_root, &priv_copy)
         })
         .await
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
@@ -1792,7 +1785,15 @@ fn launcher_request(inv: &NativeHarnessInvocation) -> ForemandResult<LauncherReq
             .into_iter()
             .map(|(key, _)| key.to_owned())
             .collect(),
+        credential_mode: credential_mode(&inv.target),
     })
+}
+
+const fn credential_mode(target: &LaneRouteTarget) -> CredentialMode {
+    match target {
+        LaneRouteTarget::Primary { .. } => CredentialMode::Optional,
+        LaneRouteTarget::RoutedFallback { .. } => CredentialMode::Required,
+    }
 }
 
 fn rollback_transition(

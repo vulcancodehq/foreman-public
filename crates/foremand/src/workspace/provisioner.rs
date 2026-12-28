@@ -40,8 +40,8 @@ use super::paths::{
     ws_err,
 };
 use super::prepare::{
-    BatchEntry, CheckoutSpec, LaneFilesRequest, LaunchSpec, PrepareError, PrepareErrorKind,
-    PrepareReply, PrepareStage, ResumeSpec,
+    BatchEntry, CheckoutSpec, LaneFilesRequest, LaunchSpec, LauncherRequest, PrepareError,
+    PrepareErrorKind, PrepareReply, PrepareStage, ResumeSpec,
 };
 use super::private_files::{validate_safe_lane_filename, write_local_private_file};
 use super::reclaim::WorkspaceReclaimManager;
@@ -100,17 +100,18 @@ impl From<ForemandError> for PrepareFailure {
 
 /// Strategy ensuring a lane workspace is created/owned, traversable, and writable by the lane user.
 pub trait WorkspaceAccessPreparer: Send + Sync {
-    /// Writes the launcher file `(dir, filename, contents)` and checks, as the lane, the
-    /// `credential_keys` of the lane account's own model credential file. Returns the launcher
+    /// Writes `launcher` into `dir` and checks, as the lane, the credentials it requests from the
+    /// lane account's own model credential file. Returns the launcher
     /// path and the account home whose file the lane reads again when it starts. A lane that runs
     /// as the current user has no separate account, so it gets no home.
     fn write_launcher_file(
         &self,
-        file: (&Path, &str, &[u8]),
+        dir: &Path,
+        launcher: &LauncherRequest,
         workspaces_root: &Path,
         privilege: &PrivilegeStrategy,
-        _credential_keys: &[&str],
     ) -> ForemandResult<(PathBuf, Option<PathBuf>)> {
+        let file = (dir, &*launcher.filename, launcher.contents.as_bytes());
         self.write_lane_private_file(file, workspaces_root, privilege)
             .map(|path| (path, None))
     }
@@ -522,15 +523,16 @@ fn verify_account_root_isolated(
 impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
     fn write_launcher_file(
         &self,
-        file: (&Path, &str, &[u8]),
+        dir: &Path,
+        launcher: &LauncherRequest,
         workspaces_root: &Path,
         privilege: &PrivilegeStrategy,
-        credential_keys: &[&str],
     ) -> ForemandResult<(PathBuf, Option<PathBuf>)> {
+        let file = (dir, &*launcher.filename, launcher.contents.as_bytes());
         let home = self.launcher_home(privilege)?;
         let path = match (privilege, &home) {
             (PrivilegeStrategy::DropUidGid { uid, .. }, Some(home)) => {
-                read_model_env(home, *uid, credential_keys)?;
+                read_model_env(home, *uid, launcher.credential_mode, &launcher.keys())?;
                 self.write_lane_private_file(file, workspaces_root, privilege)?
             }
             _ => self.write_lane_private_file(file, workspaces_root, privilege)?,

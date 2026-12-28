@@ -1,26 +1,52 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use foreman_ipc::{TrustedFilePolicy, read_trusted_bytes};
+use foreman_protocol::ALLOWED_AI_CREDENTIAL_ENV;
 use foreman_runtime::seatbelt::provision_cache_account;
 use nix::sys::stat::{Mode, umask};
 use nix::unistd;
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{ForemandError, ForemandResult};
-use crate::harness::OPENROUTER_KEY_ENV;
 
 use super::paths::{clean_abs_utf8, ws_err};
 use super::runner::foremand_exe;
 
 const MODEL_ENV_REL_PATH: &str = ".config/foreman-lanes/model-env.json";
 
-/// Runs under the lane identity. Provisions configured caches, loads any requested model
-/// credentials as `KEY=VARIABLE` mappings, then replaces this process with `command`.
+/// Rules for the lane account's model credential file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMode {
+    /// The account may use a stored login, so the file and each key may be absent.
+    #[default]
+    Optional,
+    /// Every key must be set, and the file must hold no primary account credential.
+    Required,
+}
+
+impl CredentialMode {
+    pub(super) fn parse(raw: &str) -> ForemandResult<Self> {
+        match raw {
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            _ => Err(ws_err("invalid credential mode")),
+        }
+    }
+}
+
+/// Runs under the lane identity. Provisions configured caches, loads the model credentials
+/// requested as `KEY=VARIABLE` mappings, then replaces this process with `command`. `optional`
+/// and `required` mappings cannot be combined.
 #[doc(hidden)]
 pub fn exec_lane_harness(
     home: Option<&Path>,
     cache_dir: Option<&Path>,
-    credentials: &[String],
+    optional: &[String],
+    required: &[String],
     command: &[String],
 ) -> ForemandError {
     use std::os::unix::process::CommandExt;
@@ -31,6 +57,18 @@ pub fn exec_lane_harness(
         let mut cmd = std::process::Command::new(program);
         cmd.args(args);
         let uid = unistd::geteuid().as_raw();
+        let (mode, credentials) = match (optional, required) {
+            (_, []) => (CredentialMode::Optional, optional),
+            ([], _) => (CredentialMode::Required, required),
+            _ => {
+                return Err(ws_err(
+                    "optional and required credentials cannot be combined",
+                ));
+            }
+        };
+        if home.is_none() && !credentials.is_empty() {
+            return Err(ws_err("model credentials need the lane home"));
+        }
         if let Some(home) = home {
             clean_abs_utf8(home)?;
             let pairs = credentials
@@ -38,13 +76,13 @@ pub fn exec_lane_harness(
                 .map(|pair| {
                     pair.split_once('=')
                         .filter(|(key, var)| is_env_name(key) && is_env_name(var))
-                        .ok_or_else(|| ws_err(format!("invalid credential mapping {pair:?}")))
+                        .ok_or_else(|| ws_err("invalid credential mapping; expected KEY=VARIABLE"))
                 })
                 .collect::<ForemandResult<Vec<_>>>()?;
             let keys: Vec<&str> = pairs.iter().map(|(key, _)| *key).collect();
-            let mut found = read_model_env(home, uid, &keys)?;
+            let found = read_model_env(home, uid, mode, &keys)?;
             for (key, var) in pairs {
-                if let Some(value) = found.remove(key) {
+                if let Some(value) = found.get(key) {
                     cmd.env(var, value);
                 }
             }
@@ -64,17 +102,22 @@ pub fn exec_lane_harness(
 }
 
 fn is_env_name(name: &str) -> bool {
-    !name.is_empty()
+    name.starts_with(|c: char| c.is_ascii_uppercase())
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+pub(crate) struct LaneCredentials<'a> {
+    pub(crate) home: &'a Path,
+    pub(crate) mode: CredentialMode,
+    pub(crate) mappings: &'a [(&'a str, &'a str)],
+}
+
 /// Starts a lane command through [`exec_lane_harness`] to prepare caches or load credentials.
 pub(crate) fn lane_exec_command(
-    home: Option<&Path>,
+    credentials: Option<LaneCredentials<'_>>,
     cache_dir: Option<&Path>,
-    credentials: &[(&str, &str)],
     program: &Path,
     args: Vec<String>,
 ) -> ForemandResult<(PathBuf, Vec<String>)> {
@@ -82,10 +125,19 @@ pub(crate) fn lane_exec_command(
         .to_str()
         .ok_or_else(|| ws_err(format!("non-UTF-8 harness path {}", program.display())))?;
     let mut argv = vec!["lane-exec".to_owned()];
-    if let Some(home) = home {
+    if let Some(LaneCredentials {
+        home,
+        mode,
+        mappings,
+    }) = credentials
+    {
         argv.extend(["--home".to_owned(), clean_abs_utf8(home)?.to_owned()]);
-        for (key, var) in credentials {
-            argv.extend(["--credential".to_owned(), format!("{key}={var}")]);
+        let flag = match mode {
+            CredentialMode::Optional => "--credential",
+            CredentialMode::Required => "--required-credential",
+        };
+        for (key, var) in mappings {
+            argv.extend([flag.to_owned(), format!("{key}={var}")]);
         }
     }
     if let Some(dir) = cache_dir {
@@ -96,12 +148,41 @@ pub(crate) fn lane_exec_command(
     Ok((foremand_exe()?, argv))
 }
 
-/// Returns the `keys` that the lane account's model credential file sets. A missing file sets
-/// none, except on a routed account, whose file must set only its route key. Errors name the file
-/// and key, never a value.
+struct ModelEnvFile {
+    values: BTreeMap<String, serde_json::Value>,
+    has_duplicate_keys: bool,
+}
+
+impl<'de> Deserialize<'de> for ModelEnvFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FileVisitor;
+        impl<'de> Visitor<'de> for FileVisitor {
+            type Value = ModelEnvFile;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of credentials")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = BTreeMap::new();
+                let mut has_duplicate_keys = false;
+                while let Some((key, value)) = map.next_entry()? {
+                    has_duplicate_keys |= values.insert(key, value).is_some();
+                }
+                Ok(ModelEnvFile {
+                    values,
+                    has_duplicate_keys,
+                })
+            }
+        }
+        deserializer.deserialize_map(FileVisitor)
+    }
+}
+
+/// Returns the `keys` that the lane account's model credential file sets, under the rules of
+/// `mode`. Errors name the file and key, never a value.
 pub(super) fn read_model_env(
     home: &Path,
     owner_uid: u32,
+    mode: CredentialMode,
     keys: &[&str],
 ) -> ForemandResult<BTreeMap<String, String>> {
     let path = home.join(MODEL_ENV_REL_PATH);
@@ -111,21 +192,38 @@ pub(super) fn read_model_env(
             path.display()
         ))
     };
-    let routed = keys.contains(&OPENROUTER_KEY_ENV);
-    let policy = TrustedFilePolicy::private_secret(owner_uid).optional(!routed);
+    let required = mode == CredentialMode::Required;
+    if required && keys.is_empty() {
+        return Err(refuse("no required key was requested".into()));
+    }
+    if !keys.iter().all(|key| is_env_name(key)) {
+        return Err(refuse("a requested key is not a variable name".into()));
+    }
+    let policy = TrustedFilePolicy::private_secret(owner_uid).optional(!required);
     let Some(bytes) = read_trusted_bytes(&path, &policy).map_err(|err| refuse(err.to_string()))?
     else {
         return Ok(BTreeMap::new());
     };
-    let Ok(serde_json::Value::Object(values)) = serde_json::from_slice(&bytes) else {
+    let Ok(file) = serde_json::from_slice::<ModelEnvFile>(&bytes) else {
         return Err(refuse("not a JSON object".into()));
     };
-    if routed && (values.len() != 1 || !values.contains_key(OPENROUTER_KEY_ENV)) {
-        return Err(refuse(format!("must set only {OPENROUTER_KEY_ENV}")));
+    if required {
+        if file.has_duplicate_keys {
+            return Err(refuse("repeats a key".into()));
+        }
+        if let Some(name) = ALLOWED_AI_CREDENTIAL_ENV
+            .iter()
+            .find(|name| file.values.keys().any(|key| key.eq_ignore_ascii_case(name)))
+        {
+            return Err(refuse(format!(
+                "must not set {name}, which belongs to a primary account"
+            )));
+        }
     }
     let mut found = BTreeMap::new();
     for &name in keys {
-        match values.get(name) {
+        match file.values.get(name) {
+            None if required => return Err(refuse(format!("{name} is required"))),
             None => {}
             Some(serde_json::Value::String(value))
                 if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) =>

@@ -34,6 +34,7 @@ use foreman_test_support::{
 };
 use foremand::config::VisualQaMode;
 use foremand::test_support::{InMemoryReviewerProvenance, MockPull, MockTrackerClient, WhClient};
+use foremand::workspace_access::{CredentialMode, LauncherRequest};
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, DaemonConfig,
     ERR_CONCURRENCY_LIMIT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_PARAMS, EnvMirrorAuthProvider,
@@ -3030,6 +3031,7 @@ async fn restricted_starts_use_one_sudo_to_prepare_an_account_and_one_to_spawn_e
 
 fn require_route_key(files: &mut Value) {
     files["launcher"]["credential_keys"] = json!(["OPENROUTER_API_KEY"]);
+    files["launcher"]["credential_mode"] = json!("required");
 }
 
 fn truncate_reply(_: &Value, out: &mut CommandOutput) {
@@ -4010,24 +4012,23 @@ impl LaneCredentials {
 impl WorkspaceAccessPreparer for LaneCredentials {
     fn write_launcher_file(
         &self,
-        file: (&Path, &str, &[u8]),
+        dir: &Path,
+        launcher: &LauncherRequest,
         root: &Path,
         privilege: &PrivilegeStrategy,
-        keys: &[&str],
     ) -> ForemandResult<(PathBuf, Option<PathBuf>)> {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(ForemandError::WorkspaceProvision {
                 reason: "unsafe credential file".into(),
             });
         }
-        let home = if keys.contains(&"OPENROUTER_API_KEY") {
-            &self.routed
-        } else {
-            &self.primary
+        let home = match launcher.credential_mode {
+            CredentialMode::Required => &self.routed,
+            CredentialMode::Optional => &self.primary,
         };
         let (path, _) = self
             .inner
-            .write_launcher_file(file, root, privilege, keys)?;
+            .write_launcher_file(dir, launcher, root, privilege)?;
         Ok((path, Some(home.clone())))
     }
     fn prepare_workspace_access(
@@ -6869,7 +6870,7 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
         .with_workspace_access(LaneCredentials::new(
             tmp.path(),
             Some(r#"{"CLAUDE_CODE_OAUTH_TOKEN":"lane-token","OPENROUTER_API_KEY":"route-key"}"#),
-            Some(r#"{"OPENROUTER_API_KEY":"route-key"}"#),
+            Some(r#"{"OPENROUTER_API_KEY":"route-key","OPENCODE_API_KEY":"sibling-key"}"#),
         ))
         .start()
         .await
@@ -7200,6 +7201,7 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
     assert!(claude_routed_env.contains("ANTHROPIC_AUTH_TOKEN=route-key\n"));
     assert!(!claude_routed_env.contains("CLAUDE_CODE_OAUTH_TOKEN="));
     assert!(!claude_routed_env.contains("OPENROUTER_API_KEY="));
+    assert!(!claude_routed_env.contains("sibling-key"));
     assert_eq!(
         claude_routed_launcher["implementer"]["provider"],
         "openrouter"

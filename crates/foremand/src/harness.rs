@@ -36,7 +36,6 @@ pub use foreman_harness::{
     AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, NativeLaneEnvPaths, PAIR_LAUNCHER_ENV,
     ThreadIdStreamScanner, parse_stream_thread_id_line,
 };
-pub(crate) use foreman_host_config::hosts::OPENROUTER_KEY_ENV;
 pub use foreman_host_config::pair_config::MAX_PAIR_CONFIG_BYTES;
 
 pub const PAIR_LAUNCHER_FILENAME: &str = "pair-launcher.json";

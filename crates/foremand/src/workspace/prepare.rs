@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::error::{ForemandError, ForemandResult};
 
 use super::checkout::{CheckoutRequest, RestrictedGitCheckout};
+use super::lane_exec::CredentialMode;
 use super::lane_ops::{ModelEnv, stage_sources, write_private};
 use super::paths::{clean_abs_utf8, ws_err};
 use super::provisioner::{ResumeMode, provision_as_lane, resume_workspace};
@@ -37,6 +38,14 @@ pub struct LauncherRequest {
     pub contents: String,
     /// Keys of the lane account's model credential file to check.
     pub credential_keys: Vec<String>,
+    #[serde(default)]
+    pub credential_mode: CredentialMode,
+}
+
+impl LauncherRequest {
+    pub(super) fn keys(&self) -> Vec<&str> {
+        self.credential_keys.iter().map(String::as_str).collect()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -240,12 +249,12 @@ fn create_lane_files(
         (_, None) => None,
         (None, Some(_)) => return Err(failed(ws_err("launcher file needs a private tmpdir"))),
         (Some(tmpdir), Some(launcher)) => {
-            let keys: Vec<&str> = launcher
-                .credential_keys
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let model_env = lane_home.map(|home| ModelEnv { home, keys: &keys });
+            let keys = launcher.keys();
+            let model_env = lane_home.map(|home| ModelEnv {
+                home,
+                mode: launcher.credential_mode,
+                keys: &keys,
+            });
             let file = (launcher.filename.as_str(), launcher.contents.as_bytes());
             write_private(account, tmpdir, file, model_env)
                 .map_err(|err| failed(err).after_discarding(account, tmpdir))?;

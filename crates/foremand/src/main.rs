@@ -83,6 +83,8 @@ enum DaemonCommand {
         cache_dir: Option<PathBuf>,
         #[arg(long = "credential", requires = "home")]
         credentials: Vec<String>,
+        #[arg(long = "required-credential", requires = "home")]
+        required_credentials: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -110,11 +112,13 @@ fn main() {
             home,
             cache_dir,
             credentials,
+            required_credentials,
             command,
         }) => command_error(foremand::workspace_access::exec_lane_harness(
             home.as_deref(),
             cache_dir.as_deref(),
             &credentials,
+            &required_credentials,
             &command,
         )),
         Some(DaemonCommand::WorkspaceOp { args }) => workspace_op(&args),

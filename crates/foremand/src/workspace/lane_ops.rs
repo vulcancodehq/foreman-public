@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::error::ForemandResult;
 
 use super::checkout::{CheckoutRequest, RestrictedGitCheckout};
-use super::lane_exec::read_model_env;
+use super::lane_exec::{CredentialMode, read_model_env};
 use super::paths::{
     account_relative, clean_abs_utf8, io_path, is_lane_tmp_name, is_lane_tmp_prefix, open_subpath,
     plain_lane_name, ws_err,
@@ -183,10 +183,15 @@ pub fn run_workspace_op_with_output(
     match (*op, rest) {
         ("private", [path, name, length, model_env @ ..]) => {
             let contents = read_exact_input(input, length)?;
-            let model_env = model_env.split_first().map(|(home, keys)| ModelEnv {
-                home: Path::new(home),
-                keys,
-            });
+            let model_env = match model_env {
+                [] => None,
+                [_] => return Err(ws_err("missing credential mode")),
+                [home, mode, keys @ ..] => Some(ModelEnv {
+                    home: Path::new(home),
+                    mode: CredentialMode::parse(mode)?,
+                    keys,
+                }),
+            };
             write_private(dir, Path::new(path), (name, &contents), model_env)?;
         }
         ("prepare-launch" | "prepare-resume" | "prepare-batch", []) => {
@@ -311,6 +316,7 @@ fn checkout_args<'a>(args: &'a [&str]) -> ForemandResult<Option<CheckoutRequest<
 #[derive(Clone, Copy)]
 pub(super) struct ModelEnv<'a> {
     pub(super) home: &'a Path,
+    pub(super) mode: CredentialMode,
     pub(super) keys: &'a [&'a str],
 }
 
@@ -321,9 +327,9 @@ pub(super) fn write_private(
     model_env: Option<ModelEnv<'_>>,
 ) -> ForemandResult<()> {
     validate_safe_lane_filename(filename)?;
-    if let Some(ModelEnv { home, keys }) = model_env {
+    if let Some(ModelEnv { home, mode, keys }) = model_env {
         clean_abs_utf8(home)?;
-        read_model_env(home, unistd::geteuid().as_raw(), keys)?;
+        read_model_env(home, unistd::geteuid().as_raw(), mode, keys)?;
     }
     let fd = open_subpath(open_partition(dir)?, account_relative(dir, path)?)?;
     checked_entry_kind(&fd, OsStr::new(filename))?;

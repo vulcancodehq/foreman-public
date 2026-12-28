@@ -15,9 +15,9 @@ use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH, SudoSignalAuthority};
 use foreman_test_support::TestGitRepo;
 use foreman_test_support::{create_fifo, git};
 use foremand::workspace_access::{
-    LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError, LauncherRequest,
-    PrepareFailure, PrepareStage, RestrictedLaunch, RestrictedResume, WorkspaceOpStatus,
-    run_workspace_op, run_workspace_op_with_output,
+    CredentialMode, LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError,
+    LauncherRequest, PrepareFailure, PrepareStage, RestrictedLaunch, RestrictedResume,
+    WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output,
 };
 use foremand::{
     CommandOutput, CommandRunner, ForemandError, ForemandResult, LaneIdentityPolicy,
@@ -1477,10 +1477,15 @@ impl RestrictedAccount {
 }
 
 fn launcher(key: &str, contents: &str) -> Option<LauncherRequest> {
+    let credential_mode = match key {
+        ROUTE_KEY => CredentialMode::Required,
+        _ => CredentialMode::Optional,
+    };
     Some(LauncherRequest {
         filename: LAUNCHER.into(),
         contents: contents.into(),
         credential_keys: vec![key.into()],
+        credential_mode,
     })
 }
 
@@ -2034,73 +2039,229 @@ fn malformed_prepare_requests_are_refused_without_echoing_them() {
     assert!(lane.entries().is_empty());
 }
 
-#[test]
-fn launcher_write_checks_the_lane_credentials_and_refuses_unsafe_files() {
-    const CLAUDE: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN"];
-    const ROUTED: &[&str] = &["OPENROUTER_API_KEY"];
-    let tmp = TempDir::new().unwrap();
-    let home = tmp.path().canonicalize().unwrap();
-    let account = home.join("workspaces/primary");
-    let ws = account.join("acme/app");
-    fs::create_dir_all(&ws).unwrap();
-    let path = home.join(".config/foreman-lanes/model-env.json");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let launch = |keys: &[&str]| {
-        let mut args = vec![
-            "private",
-            account.to_str().unwrap(),
-            ws.to_str().unwrap(),
-            "launcher.json",
-            "2",
-            home.to_str().unwrap(),
-        ];
-        args.extend_from_slice(keys);
-        run_op(&args, b"{}")
-    };
-    launch(CLAUDE).unwrap();
-    assert_eq!(fs::read(ws.join("launcher.json")).unwrap(), b"{}");
+struct CredentialHome {
+    _tmp: TempDir,
+    home: PathBuf,
+    path: PathBuf,
+    account: PathBuf,
+    ws: PathBuf,
+}
 
-    let write = |text: &str, mode: u32| {
-        let _ = fs::remove_file(&path);
-        fs::write(&path, text).unwrap();
-        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
-    };
+impl CredentialHome {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let account = home.join("workspaces/primary");
+        fs::create_dir(home.join("workspaces")).unwrap();
+        private_dir(&account);
+        let ws = account.join("acme/app");
+        fs::create_dir_all(&ws).unwrap();
+        let path = home.join(".config/foreman-lanes/model-env.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Self {
+            _tmp: tmp,
+            home,
+            path,
+            account,
+            ws,
+        }
+    }
+
+    fn write(&self, text: &str, mode: u32) {
+        let _ = fs::remove_file(&self.path);
+        fs::write(&self.path, text).unwrap();
+        fs::set_permissions(&self.path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn lane_exec(&self, flags: &[&str]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_foremand"))
+            .env_clear()
+            .args(["lane-exec", "--home"])
+            .arg(&self.home)
+            .args(flags)
+            .args(["--", ENV_BIN_PATH])
+            .output()
+            .unwrap()
+    }
+
+    /// Asserts that the three preparation paths and the real `lane-exec` agree.
+    fn check(&self, mode: &str, key: &str, accepted: bool) {
+        let label = format!("{mode} {key} accepted={accepted}");
+        let args = [
+            "private",
+            self.account.to_str().unwrap(),
+            self.ws.to_str().unwrap(),
+            LAUNCHER,
+            "2",
+            self.home.to_str().unwrap(),
+            mode,
+            key,
+        ];
+        let request = LauncherRequest {
+            filename: LAUNCHER.into(),
+            contents: "{}".into(),
+            credential_keys: vec![key.into()],
+            credential_mode: serde_json::from_value(json!(mode)).unwrap(),
+        };
+        let tmpdir = self.account.join(".aaaaaa01");
+        let _ = fs::remove_dir_all(&tmpdir);
+        let resume_request = json!({
+            "workspace": self.ws, "mode": "existing", "lane_home": self.home,
+            "files": {
+                "tmpdirs": [tmpdir],
+                "launcher": request,
+            },
+        });
+        let prepared = run_op(
+            &["prepare-resume", self.account.to_str().unwrap()],
+            resume_request.to_string().as_bytes(),
+        );
+        let direct = OsWorkspaceAccessPreparer::default()
+            .with_lane_home_for_tests(self.home.clone())
+            .write_launcher_file(
+                &self.ws,
+                &request,
+                &self.home.join("workspaces"),
+                &PrivilegeStrategy::DropUidGid {
+                    uid: unistd::geteuid().as_raw(),
+                    gid: unistd::getegid().as_raw(),
+                    supplementary_gids: vec![],
+                },
+            );
+        let flag = match mode {
+            "required" => "--required-credential",
+            _ => "--credential",
+        };
+        let started = self.lane_exec(&[flag, &format!("{key}=LANE_TARGET")]);
+        assert_eq!(started.status.success(), accepted, "{label}: {started:?}");
+        let mut errors = vec![String::from_utf8(started.stderr).unwrap()];
+        for result in [
+            run_op(&args, b"{}").map(drop),
+            prepared.map(drop),
+            direct.map(drop),
+        ] {
+            assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+            errors.extend(result.err().map(|err| err.to_string()));
+        }
+        for error in errors {
+            assert!(!error.contains("5f1c"), "{label}: {error}");
+        }
+    }
+}
+
+#[test]
+fn preparation_and_lane_exec_apply_the_same_credential_file_rules() {
+    const CLAUDE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+    const ROUTED: &str = "OPENROUTER_API_KEY";
+    const OPENCODE: &str = "OPENCODE_API_KEY";
+    let lane = CredentialHome::new();
+    lane.check("optional", CLAUDE, true);
+    assert_eq!(fs::read(lane.ws.join(LAUNCHER)).unwrap(), b"{}");
+    lane.check("required", ROUTED, false);
+
     let mixed = r#"{"CLAUDE_CODE_OAUTH_TOKEN":"tok-5f1c","OPENROUTER_API_KEY":"or-5f1c"}"#;
-    let routed = r#"{"OPENROUTER_API_KEY":"or-5f1c"}"#;
-    for (text, mode, keys, ok) in [
-        (mixed, 0o600, CLAUDE, true),
-        (routed, 0o600, ROUTED, true),
-        (mixed, 0o640, CLAUDE, false),
-        (mixed, 0o600, ROUTED, false),
+    let single = r#"{"OPENROUTER_API_KEY":"or-5f1c"}"#;
+    let multi = r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENCODE_API_KEY":"oc-5f1c"}"#;
+    let duplicate = r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENROUTER_API_KEY":"or2-5f1c"}"#;
+    for (text, file_mode, mode, key, accepted) in [
+        (mixed, 0o600, "optional", CLAUDE, true),
+        (single, 0o600, "optional", CLAUDE, true),
+        (duplicate, 0o600, "optional", ROUTED, true),
+        (mixed, 0o640, "optional", CLAUDE, false),
+        (r#""tok-5f1c""#, 0o600, "optional", CLAUDE, false),
+        (single, 0o600, "required", ROUTED, true),
+        (multi, 0o600, "required", ROUTED, true),
+        (multi, 0o600, "required", OPENCODE, true),
+        (single, 0o600, "required", OPENCODE, false),
+        (single, 0o644, "required", ROUTED, false),
+        (duplicate, 0o600, "required", ROUTED, false),
+        (r#"["or-5f1c"]"#, 0o600, "required", ROUTED, false),
         (
-            r#"{"CLAUDE_CODE_OAUTH_TOKEN":"tok-5f1c"}"#,
+            r#"{"OPENROUTER_API_KEY":"or-5f1c""#,
             0o600,
+            "required",
             ROUTED,
             false,
         ),
-        (r#""tok-5f1c""#, 0o600, CLAUDE, false),
-        (
-            r#"{"CLAUDE_CODE_OAUTH_TOKEN":["tok-5f1c"]}"#,
-            0o600,
-            CLAUDE,
-            false,
-        ),
-        (r#"{"CLAUDE_CODE_OAUTH_TOKEN":" "}"#, 0o600, CLAUDE, false),
     ] {
-        write(text, mode);
-        let result = launch(keys);
-        assert_eq!(result.is_ok(), ok);
-        if let Err(err) = result {
-            assert!(!err.to_string().contains("5f1c"));
+        lane.write(text, file_mode);
+        lane.check(mode, key, accepted);
+    }
+    for value in [
+        r#""""#,
+        r#"" ""#,
+        r#""5f1c 5f1c""#,
+        r#""5f1c\n""#,
+        r#"["5f1c"]"#,
+        "null",
+    ] {
+        for (mode, key) in [("optional", CLAUDE), ("required", ROUTED)] {
+            lane.write(&format!(r#"{{"{key}":{value}}}"#), 0o600);
+            lane.check(mode, key, false);
         }
     }
-    fs::remove_file(&path).unwrap();
-    assert!(launch(ROUTED).is_err());
-    let target = home.join("elsewhere");
-    write(mixed, 0o600);
-    fs::rename(&path, &target).unwrap();
-    symlink(&target, &path).unwrap();
-    assert!(launch(CLAUDE).is_err());
+    for primary in foreman_protocol::ALLOWED_AI_CREDENTIAL_ENV {
+        for name in [(*primary).to_owned(), primary.to_ascii_lowercase()] {
+            let text = json!({ROUTED: "or-5f1c", name: "tok-5f1c"}).to_string();
+            lane.write(&text, 0o600);
+            lane.check("required", ROUTED, false);
+        }
+    }
+
+    let target = lane.home.join("elsewhere");
+    lane.write(single, 0o600);
+    fs::rename(&lane.path, &target).unwrap();
+    symlink(&target, &lane.path).unwrap();
+    lane.check("optional", ROUTED, false);
+    lane.check("required", ROUTED, false);
+}
+
+#[test]
+fn lane_exec_injects_only_the_requested_provider_key() {
+    let lane = CredentialHome::new();
+    lane.write(
+        r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENCODE_API_KEY":"oc-5f1c","OPENKODO_API_KEY":"ok-5f1c"}"#,
+        0o600,
+    );
+    for (key, value) in [
+        ("OPENROUTER_API_KEY", "or-5f1c"),
+        ("OPENCODE_API_KEY", "oc-5f1c"),
+        ("OPENKODO_API_KEY", "ok-5f1c"),
+    ] {
+        for var in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+            let output = lane.lane_exec(&["--required-credential", &format!("{key}={var}")]);
+            assert!(output.status.success(), "{output:?}");
+            let env = String::from_utf8(output.stdout).unwrap();
+            let secrets: Vec<_> = env.lines().filter(|line| line.contains("5f1c")).collect();
+            assert_eq!(secrets, [format!("{var}={value}")]);
+            assert!(!env.contains("OPEN"), "{env}");
+        }
+    }
+}
+
+#[test]
+fn lane_exec_refuses_invalid_or_contradictory_credential_mappings() {
+    let lane = CredentialHome::new();
+    lane.write(r#"{"OPENROUTER_API_KEY":"or-5f1c"}"#, 0o600);
+    for mapping in [
+        "OPENROUTER_API_KEY",
+        "openrouter_api_key=ANTHROPIC_AUTH_TOKEN",
+        "OPENROUTER_API_KEY=anthropic_auth_token",
+        "=ANTHROPIC_AUTH_TOKEN",
+        "OPENROUTER_API_KEY=",
+        "1KEY=ANTHROPIC_AUTH_TOKEN",
+        "OPENROUTER_API_KEY=A=B",
+    ] {
+        for flag in ["--credential", "--required-credential"] {
+            let output = lane.lane_exec(&[flag, mapping]);
+            assert_eq!(output.status.code(), Some(2), "{flag} {mapping}");
+            assert!(output.stdout.is_empty(), "{flag} {mapping}");
+        }
+    }
+    let mapping = "OPENROUTER_API_KEY=ANTHROPIC_AUTH_TOKEN";
+    let mixed = lane.lane_exec(&["--credential", mapping, "--required-credential", mapping]);
+    assert_eq!(mixed.status.code(), Some(2));
+    assert!(mixed.stdout.is_empty());
 }
 
 #[test]

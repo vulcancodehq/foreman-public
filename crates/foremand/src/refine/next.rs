@@ -71,15 +71,6 @@ fn adoption_repairs(
             {
                 return false;
             }
-            if !plan.recovery.incidents.is_empty()
-                && !plan
-                    .recovery
-                    .eligible
-                    .iter()
-                    .any(|e| e.issue == issue.number)
-            {
-                return false;
-            }
             let subj = format!("#{}", issue.number);
             if findings.iter().any(|f| {
                 f.subject == subj

@@ -240,41 +240,13 @@ fn format_recovery(recovery: &RecoveryEligibility) -> String {
             .iter()
             .map(|issue| format!("#{}", issue.number)),
     );
-    let incidents = display_inclusion_list(recovery.incidents.iter().map(|incident| {
-        let short = &incident.commit[..incident.commit.len().min(7)];
-        format!("{} {short}", incident.kind.as_str())
-    }));
     let eligible = display_inclusion_list(
         recovery
             .eligible
             .iter()
             .map(|item| format!("#{}", item.issue)),
     );
-    let details: String = recovery
-        .incidents
-        .iter()
-        .map(|inc| {
-            let short = &inc.commit[..inc.commit.len().min(7)];
-            let issue_part = match inc.issue {
-                Some(n) => format!("#{n}"),
-                None => "unfiled".to_owned(),
-            };
-            let awaiting_part = match &inc.awaiting {
-                Some(a) => {
-                    let a_short = &a.commit[..a.commit.len().min(7)];
-                    format!(" {} {a_short}", a.status.as_str())
-                }
-                None => String::new(),
-            };
-            format!("; incident {short} {issue_part}{awaiting_part}")
-        })
-        .collect();
-    let unassoc = if recovery.associated {
-        ""
-    } else {
-        "; unassociated"
-    };
-    format!("recovery: stops {stops}; incidents {incidents}; eligible {eligible}{details}{unassoc}")
+    format!("recovery: stops {stops}; eligible {eligible}")
 }
 
 fn display_inclusion_list(items: impl Iterator<Item = String>) -> String {

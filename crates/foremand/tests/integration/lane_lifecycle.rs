@@ -1502,8 +1502,15 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
         })
         .await
         .unwrap();
-    set_main_ci(&h, &base, "FAILURE").await;
-    launch_err(sock, &[1]).await;
+    for state in ["CANCELLED", "FAILURE"] {
+        set_main_ci(&h, &base, state).await;
+        rpc_ok(
+            sock,
+            "launch",
+            json!({ "repo": "acme/app", "issues": [1], "dry_run": true }),
+        )
+        .await;
+    }
     let mut p0 = ready_issue(11, &base, &["src/fix.rs"]);
     p0.issue_type = Some("Bug".into());
     p0.labels = sv(&["area: core", "priority: p0", "spec: ready"]);
@@ -1514,9 +1521,29 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
         json!({ "repo": "acme/app", "issues": [11], "dry_run": true }),
     )
     .await;
-    set_main_ci(&h, &base, "SUCCESS").await;
-    p0.state = "closed".into();
-    put_issue(&h, p0).await;
+    launch_err(sock, &[1]).await;
+    let blocked_by = make_relation(11, 18, IssueRelationKind::BlockedBy);
+    put_issue(&h, ready_issue(18, &base, &["src/blocker.rs"])).await;
+    h.core()
+        .store
+        .upsert_issue_relation("acme/app", blocked_by)
+        .await
+        .unwrap();
+    rpc_ok(
+        sock,
+        "launch",
+        json!({ "repo": "acme/app", "issues": [18], "dry_run": true }),
+    )
+    .await;
+    launch_err(sock, &[1]).await;
+    p0.labels.push("foreman: hold".into());
+    put_issue(&h, p0.clone()).await;
+    rpc_ok(
+        sock,
+        "launch",
+        json!({ "repo": "acme/app", "issues": [1], "dry_run": true }),
+    )
+    .await;
     let (r1, r2) = tokio::join!(
         rpc(sock, "launch", json!({ "repo": "acme/app", "issues": [1] })),
         rpc(sock, "launch", json!({ "repo": "acme/app", "issues": [2] })),
@@ -1538,9 +1565,14 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
     put_issue(&h, paused_ctrl).await;
     resume_err(sock, &win_aid, "manual").await;
     put_issue(&h, control).await;
-    set_main_ci(&h, &base, "FAILURE").await;
+    let resume = json!({ "attempt_id": win_aid, "reason": "check_failed", "dry_run": true });
+    rpc_ok(sock, "resume", resume.clone()).await;
+    p0.labels.retain(|label| label != "foreman: hold");
+    put_issue(&h, p0.clone()).await;
     resume_err(sock, &win_aid, "check_failed").await;
-    set_main_ci(&h, &base, "SUCCESS").await;
+    p0.labels.push("foreman: hold".into());
+    put_issue(&h, p0).await;
+    rpc_ok(sock, "resume", resume).await;
 
     let win_file = if win_issue == 1 {
         "src/a.rs"

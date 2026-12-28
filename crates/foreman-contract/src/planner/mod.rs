@@ -17,16 +17,14 @@ use crate::body::{FenceIndent, FenceScanner, ForemanLane, normalize_lines, valid
 use crate::config::{ForemanConfig, parse_config};
 use crate::glob::matches_glob;
 use crate::goal::{Goal, Scope, ScopeInclusion, effective_goal};
-use crate::health::{is_failure_state, main_incidents};
+use crate::health::is_failure_state;
 use crate::lint::{Finding, Severity, lint_snapshot_with_config};
 use crate::planner::overlap::conflicts;
 use crate::planner::state::{
     DerivedIssueState, DerivedState, DesignTarget, UsageLimitContinuations,
     derive_states_from_lint, design_for, stale_reasons,
 };
-use crate::planner::stop::{
-    RecoveryEligibility, recovery_eligibility, recovery_stop_reason, snapshot_health,
-};
+use crate::planner::stop::{RecoveryEligibility, recovery_eligibility, recovery_stop_reason};
 use crate::snapshot::{
     Issue, IssueState, PullRequest, Snapshot, is_local_blocker, open_blocker_names,
 };
@@ -980,11 +978,7 @@ pub fn plan_with_config(
     let issues: HashMap<u64, &Issue> = snapshot.issues.iter().map(|i| (i.number, i)).collect();
     let running = running_work(snapshot, settings, &inputs.running, &issues);
     let counts = unblock_counts(&snapshot.issues, &snapshot.repo);
-    let effective = inputs.scope.as_ref().map(|scope| {
-        let mut set = effective_goal(scope);
-        set.extend(scope.recovery.iter().flatten().map(|item| item.issue));
-        set
-    });
+    let effective = inputs.scope.as_ref().map(effective_goal);
     let filter = IssueFilter {
         effective: effective.as_ref(),
         excluded: &inputs.exclude_issues,
@@ -998,12 +992,7 @@ pub fn plan_with_config(
             .find(|i| i.number == ctrl)
             .is_some_and(|i| i.has_label("foreman: paused"))
     });
-    let recovery = plan_recovery(
-        snapshot,
-        settings,
-        effective.as_ref(),
-        &inputs.exclude_issues,
-    );
+    let recovery = plan_recovery(snapshot, effective.as_ref(), &inputs.exclude_issues);
 
     let context = PlanContext {
         inputs,
@@ -1011,7 +1000,6 @@ pub fn plan_with_config(
         paused,
         paused_ancestors: paused_by(snapshot, settings.control_issue),
         trust_errors,
-        recovery: &recovery,
         eligible: recovery.eligible.iter().map(|i| i.issue).collect(),
         stop_reason: recovery.stopped.then(|| recovery_stop_reason(&recovery)),
     };
@@ -1052,12 +1040,10 @@ pub fn plan_with_config(
 
 fn plan_recovery(
     snapshot: &Snapshot,
-    settings: &ForemanConfig,
     effective: Option<&HashSet<u64>>,
     exclude_issues: &HashSet<u64>,
 ) -> RecoveryEligibility {
-    let health = snapshot_health(snapshot, settings);
-    let mut recovery = recovery_eligibility(snapshot, &main_incidents(&health), Some(&health));
+    let mut recovery = recovery_eligibility(snapshot);
     if !exclude_issues.is_empty() {
         recovery
             .eligible
@@ -1258,7 +1244,6 @@ struct PlanContext<'a> {
     paused: bool,
     paused_ancestors: HashMap<u64, u64>,
     trust_errors: bool,
-    recovery: &'a RecoveryEligibility,
     eligible: HashSet<u64>,
     stop_reason: Option<String>,
 }
@@ -1449,13 +1434,7 @@ fn plan_refinement<'a>(
         })
     });
 
-    let may_admit =
-        |issue| context.recovery.incidents.is_empty() || context.eligible.contains(&issue);
-    let ordinary = launchable
-        .iter()
-        .chain(&delayed)
-        .filter(|issue| may_admit(issue.number))
-        .count();
+    let ordinary = launchable.len() + delayed.len();
     let (count, ahead_budget) = refinement_capacity(context.settings, running, admission, ordinary);
 
     let blocked_for_ahead: Vec<&Issue> = if context.trust_errors {
@@ -1466,7 +1445,6 @@ fn plan_refinement<'a>(
             .filter(|issue| {
                 !context.paused_ancestors.contains_key(&issue.number)
                     && context.may_refine(issue.number)
-                    && may_admit(issue.number)
             })
             .collect()
     };
@@ -1486,7 +1464,6 @@ fn plan_refinement<'a>(
     } else {
         let candidates = launchable
             .iter()
-            .filter(|i| may_admit(i.number))
             .map(|i| i.number)
             .chain(ahead.iter().map(|a| a.number))
             .collect();

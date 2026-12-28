@@ -113,7 +113,6 @@ impl LoadedRepoState {
             }
             .map_err(|e| ForemandError::Plan(e.to_string()))?;
             let mut issues = effective_goal(&scope);
-            issues.extend(scope.recovery.iter().flatten().map(|item| item.issue));
             if let Some(roots) = roots {
                 issues.extend(roots);
                 issues.extend(scoped_descendants.iter().copied());

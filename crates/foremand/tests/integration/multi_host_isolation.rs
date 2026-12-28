@@ -15,7 +15,7 @@ use foreman_protocol::{
 use foreman_store::test_support::{make_issue, make_pull, make_relation, make_repo, starting_lane};
 use foreman_store::{
     GenerationFilter, IssueRecord, LaneRecord, NoticeRecord, PrFilesUpdate, PullRecord, RepoRecord,
-    StoredCommitCheck, StoredMainHealthCommit, format_rfc3339_utc,
+    format_rfc3339_utc,
 };
 use foreman_test_support::{AtomicClock, FifoRendezvous, MockUnixRpcServer, rpc_err, rpc_ok};
 use foremand::config::{PrCheckMode, PrOnlyProtectLabels, VisualQaScope};
@@ -852,42 +852,20 @@ async fn default_exclude_labels_partitions_all_entry_points_and_allows_explicit_
         .await
     );
 
-    seed_repo(
-        core,
-        &format!("{CFG_YAML}health:\n  required_checks: [CI]\n"),
-    )
-    .await;
     core.store
-        .upsert_issue(issue_row(
-            26,
-            PERF_READY,
-            format!("{}\nFixes main CI incident.\n", ready_body("src/rec26.rs")),
-        ))
+        .upsert_issue(issue_row(26, PERF_READY, ready_body("src/rec26.rs")))
         .await
         .unwrap();
-    let failed_ci = StoredMainHealthCommit {
-        oid: BASE_SHA.into(),
-        checks: vec![StoredCommitCheck {
-            name: "CI".into(),
-            state: "FAILURE".into(),
-            issuer: None,
-            run: None,
-            job: None,
-            url: None,
-        }],
-    };
-    core.store
-        .replace_main_health_commits(REPO, vec![failed_ci])
-        .await
-        .unwrap();
+    let mut stop = issue_row(27, READY, ready_body("src/rec27.rs"));
+    stop.issue_type = Some("Bug".into());
+    stop.labels[1] = "priority: p0".into();
+    core.store.upsert_issue(stop).await.unwrap();
     let rec_plan = rpc_ok(sock, "plan", json!({ "repo": REPO })).await;
-    assert!(
-        !rec_plan["plan"]["recovery"]["eligible"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["issue"] == 26)
-    );
+    let recovery = &rec_plan["plan"]["recovery"];
+    assert_eq!(recovery["stopped"], true);
+    let eligible = recovery["eligible"].as_array().unwrap();
+    assert!(eligible.iter().any(|i| i["issue"] == 27));
+    assert!(!eligible.iter().any(|i| i["issue"] == 26));
     daemon.shutdown().await.unwrap();
 }
 

@@ -1,45 +1,13 @@
-//! Recovery stop and eligibility calculation for p0 Bugs and default-branch incidents.
+//! Recovery stop and eligibility calculation for open p0 Bugs.
 
 use std::collections::{BTreeMap, HashSet};
 
-use foreman_protocol::HealthFailureKind;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ForemanConfig, parse_config};
+use crate::config::parse_config;
 use crate::goal::{ScopeInclusion, prerequisite_closure};
-use crate::health::{
-    BoundIncident, Incident, MainHealth, WatchCheck, WatchCommit, bind_incidents, health_policy,
-    main_health,
-};
+use crate::health::BoundIncident;
 use crate::snapshot::{Issue, IssueState, Snapshot, is_local_blocker};
-
-/// Computes default-branch [`MainHealth`] from `snapshot.main_commits`.
-pub fn snapshot_health(snapshot: &Snapshot, settings: &ForemanConfig) -> MainHealth {
-    let commits: Vec<WatchCommit> = snapshot
-        .main_commits
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| WatchCommit {
-            oid: c.oid.clone(),
-            checks: c
-                .checks
-                .iter()
-                .map(|ck| WatchCheck {
-                    app_id: None,
-                    name: ck.name.clone(),
-                    state: ck.state.clone(),
-                    issuer: ck.issuer.clone(),
-                    run: None,
-                    job: None,
-                    url: None,
-                })
-                .collect(),
-            pr: None,
-        })
-        .collect();
-    main_health(&snapshot.repo, &commits, &health_policy(settings, None))
-}
 
 /// Recovery stop status and eligible repair work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +23,7 @@ pub struct RecoveryEligibility {
 }
 
 /// Computes ordinary-admission stop state and eligible recovery issues.
-pub fn recovery_eligibility(
-    snapshot: &Snapshot,
-    incidents: &[Incident],
-    health: Option<&MainHealth>,
-) -> RecoveryEligibility {
+pub fn recovery_eligibility(snapshot: &Snapshot) -> RecoveryEligibility {
     let mut stops: Vec<Issue> = snapshot
         .issues
         .iter()
@@ -75,16 +39,12 @@ pub fn recovery_eligibility(
         .collect();
     stops.sort_by_key(|i| i.number);
 
-    let stopped = !stops.is_empty() || !incidents.is_empty();
-    let associated = incidents.is_empty() || !stops.is_empty();
-    let bound_incidents = bind_incidents(snapshot, incidents, health);
-
-    if !stopped {
+    if stops.is_empty() {
         return RecoveryEligibility {
             stopped: false,
             stops,
-            incidents: bound_incidents,
-            associated,
+            incidents: Vec::new(),
+            associated: true,
             eligible: Vec::new(),
             excluded: Vec::new(),
             outside_goal: None,
@@ -97,8 +57,8 @@ pub fn recovery_eligibility(
     RecoveryEligibility {
         stopped: true,
         stops,
-        incidents: bound_incidents,
-        associated,
+        incidents: Vec::new(),
+        associated: true,
         eligible,
         excluded,
         outside_goal: None,
@@ -192,26 +152,10 @@ fn recovery_prerequisites(
 
 /// Formats the human-readable admission-stop reason string.
 pub fn recovery_stop_reason(recovery: &RecoveryEligibility) -> String {
-    let mut parts: Vec<String> = recovery
+    let stops: Vec<String> = recovery
         .stops
         .iter()
         .map(|issue| format!("#{}", issue.number))
         .collect();
-    for inc in &recovery.incidents {
-        let label = if inc.kind == HealthFailureKind::Release {
-            "release failure"
-        } else {
-            "main CI failure"
-        };
-        let short = &inc.commit[..inc.commit.len().min(7)];
-        let awaiting = match &inc.awaiting {
-            Some(a) => {
-                let a_short = &a.commit[..a.commit.len().min(7)];
-                format!(" (health {} on {a_short})", a.status.as_str())
-            }
-            None => String::new(),
-        };
-        parts.push(format!("{label} {short}{awaiting}"));
-    }
-    format!("admission stopped by {}", parts.join(", "))
+    format!("admission stopped by {}", stops.join(", "))
 }

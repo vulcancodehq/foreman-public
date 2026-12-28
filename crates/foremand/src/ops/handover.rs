@@ -46,7 +46,6 @@ pub(super) async fn handle_handover_generate(
         if let Some(goal) = &goal {
             set.extend(positive_under_roots(&goal.goal.select));
         }
-        set.extend(scope.recovery.iter().flatten().map(|item| item.issue));
         set
     });
     let in_scope = |issue: Option<u64>| {

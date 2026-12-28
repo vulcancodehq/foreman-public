@@ -2762,6 +2762,68 @@ async fn live_comparisons_cache_missing_bases_and_retry_failed_bases_independent
     daemon.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn failing_main_checks_leave_planning_and_refinement_open_and_stay_recorded() {
+    let dir = TempDir::new().unwrap();
+    let daemon = start_freshness_daemon(dir.path(), Arc::new(MockTrackerClient::new(1))).await;
+    let core = daemon.core();
+    let repo = "acme/app";
+    let mut record = core.store.get_repo(repo).await.unwrap().unwrap();
+    let config = CFG_YAML.replace("[CI]", "[CI, Visual QA]");
+    record.config_yaml = Some(format!(
+        "{config}release:\n  checks: [publish]\ndesign:\n  skill: pair:design\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n"
+    ));
+    core.store.upsert_repo(record).await.unwrap();
+    let base = "a".repeat(40);
+    seed_base_issue(core, 4, &base, "src/ready.rs").await;
+    let mut draft = issue_rec(5, "Feature", false, None);
+    draft.body = agent_issue_body_with_base(&base, "src/draft.rs");
+    draft.labels.push("spec: draft".into());
+    let mut design = issue_rec(6, "Feature", false, None);
+    design.body = format!("{EPIC_BODY}\n## Foreman\n```yaml\ndesign:\n  for: 5\n```\n");
+    design.labels.push("spec: draft".into());
+    for issue in [draft, design] {
+        core.store.upsert_issue(issue).await.unwrap();
+    }
+    let goal = json!({"version": 1, "select": {"any": [{"issue": 4}, {"issue": 5}, {"issue": 6}]}});
+
+    for (ci, publish) in [
+        ("SUCCESS", "SUCCESS"),
+        ("FAILURE", "SKIPPED"),
+        ("CANCELLED", "SKIPPED"),
+        ("SUCCESS", "FAILURE"),
+    ] {
+        let case = format!("CI {ci}, publish {publish}");
+        let commits = vec![StoredMainHealthCommit {
+            oid: base.clone(),
+            checks: [("CI", ci), ("publish", publish)]
+                .map(|(name, state)| StoredCommitCheck {
+                    name: name.to_owned(),
+                    state: state.to_owned(),
+                    ..StoredCommitCheck::default()
+                })
+                .to_vec(),
+        }];
+        core.store
+            .replace_main_health_commits(repo, commits.clone())
+            .await
+            .unwrap();
+        for params in [json!({"repo": repo}), json!({"repo": repo, "goal": goal})] {
+            let plan = rpc_ok(daemon.socket_path(), "plan", params.clone()).await["plan"].clone();
+            assert_eq!(plan["recovery"]["stopped"], false, "{case}");
+            assert_eq!(plan["recovery"]["incidents"], json!([]), "{case}");
+            assert_eq!(plan["recovery"]["associated"], true, "{case}");
+            assert!(plan["scope"].get("recovery").is_none(), "{case}");
+            assert_eq!(plan["batch"], json!([4]), "{case}: {plan}");
+            let next = rpc_ok(daemon.socket_path(), "refine.next", params).await;
+            assert_eq!(next["candidates"], json!([6, 5]), "{case}: {next}");
+        }
+        let recorded = core.store.list_main_health_commits(repo).await.unwrap();
+        assert_eq!(recorded, Some(commits), "{case}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
 async fn start_freshness_daemon(dir: &Path, tracker: Arc<MockTrackerClient>) -> ForemandDaemon {
     let config = test_daemon_config(dir, Some("base-comparison-test"));
     let daemon = ForemandBuilder::new(config)

@@ -10,8 +10,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use foreman_contract::body::compute_spec_hash;
 use foreman_contract::config::CheckEntry;
 use foreman_contract::goal::{
-    GoalSelectors, closed_goal_matches, goal_from_selectors, goal_under, prerequisite_closure,
-    resolve_goal, resolve_goal_including_closed,
+    GoalSelectors, ScopeInclusion, closed_goal_matches, goal_from_selectors, goal_under,
+    prerequisite_closure, resolve_goal, resolve_goal_including_closed,
 };
 use foreman_contract::health::{
     CheckPolicy, CommitHealthStatus, CompletedHealthStatus, HealthPolicy, IncidentBindingStatus,
@@ -1353,6 +1353,126 @@ fn health_and_release_classification_fingerprints_and_binding() {
     let parsed_cfg = parse_config(cfg).expect("valid config");
     let derived_policy = health_policy(&parsed_cfg, None);
     assert!(derived_policy.release.is_some());
+}
+
+#[test]
+fn only_open_p0_bugs_stop_admission_while_default_branch_failures_stay_advisory() {
+    let cfg = "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nrelease:\n  checks: [release]\n";
+    let mk = |name: &str, state: &str| WatchCheck {
+        app_id: None,
+        name: name.to_owned(),
+        state: state.to_owned(),
+        issuer: None,
+        run: None,
+        job: None,
+        url: None,
+    };
+    let policy = health_policy(&parse_config(cfg).unwrap(), None);
+
+    for (check, release) in [
+        ("SUCCESS", "SUCCESS"),
+        ("FAILURE", "SKIPPED"),
+        ("CANCELLED", "SKIPPED"),
+        ("STARTUP_FAILURE", "SKIPPED"),
+        ("SUCCESS", "FAILURE"),
+    ] {
+        let commit = WatchCommit {
+            oid: "b".repeat(40),
+            checks: vec![mk("check", check), mk("release", release)],
+            pr: None,
+        };
+        let health = main_health("o/r", std::slice::from_ref(&commit), &policy);
+        let incidents = main_incidents(&health);
+        let failing = [check, release]
+            .iter()
+            .any(|s| !matches!(*s, "SUCCESS" | "SKIPPED"));
+        assert_eq!(incidents.len(), usize::from(failing), "{check}/{release}");
+        let marker = incidents.first().map_or_else(String::new, |incident| {
+            incident_marker(&incident_key(incident), &incident.fingerprint)
+        });
+
+        for (bug_labels, stopped) in [
+            (vec!["area: app", "priority: p0", "spec: ready"], true),
+            (
+                vec!["area: app", "priority: p0", "spec: ready", "foreman: hold"],
+                false,
+            ),
+        ] {
+            let case = format!("{check}/{release}, stopped {stopped}");
+            let labels = ["area: app", "priority: p1", "spec: ready"];
+            let ordinary = ready_issue(10, "Ordinary", &labels, "src/ordinary.rs");
+            let mut draft = ready_issue(11, "Draft", &labels, "src/draft.rs");
+            draft.labels[2] = "spec: draft".to_owned();
+            let mut bug = ready_issue(20, "Defect", &bug_labels, "src/defect.rs");
+            bug.issue_type = Some("Bug".to_owned());
+            bug.body.push_str(&format!("\n{marker}\n"));
+            bug.blocked_by.push(BlockerRef {
+                number: 21,
+                state: IssueState::Open,
+                repo: None,
+            });
+            bug.blockers_complete = Some(true);
+            let blocker = ready_issue(21, "Blocker", &labels, "src/blocker.rs");
+            let mut snap = base_snapshot(cfg, vec![ordinary, draft, bug, blocker], vec![]);
+            snap.repo = "o/r".to_owned();
+            snap.main_commits = Some(vec![MainCommit {
+                oid: commit.oid.clone(),
+                checks: commit
+                    .checks
+                    .iter()
+                    .map(|c| SnapshotCheck {
+                        name: c.name.clone(),
+                        state: c.state.clone(),
+                        ..SnapshotCheck::default()
+                    })
+                    .collect(),
+            }]);
+
+            let goal = goal_from_selectors(&GoalSelectors {
+                issues: vec![10, 11],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            let scope = resolve_goal(&snap, &goal).unwrap();
+            assert_eq!(scope.recovery, None, "{case}");
+            let mut scoped = PlanInputs::new("2026-09-27");
+            scoped.scope = Some(scope);
+
+            for inputs in [PlanInputs::new("2026-09-27"), scoped] {
+                let in_goal = inputs.scope.is_some();
+                let plan = plan_with_states(&snap, &inputs).unwrap().0;
+                assert_eq!(plan.recovery.stopped, stopped, "{case}");
+                let stops: Vec<u64> = plan.recovery.stops.iter().map(|i| i.number).collect();
+                let expected_stops: &[u64] = if stopped { &[20] } else { &[] };
+                assert_eq!(stops, expected_stops, "{case}");
+                assert!(plan.recovery.incidents.is_empty(), "{case}");
+                assert!(plan.recovery.associated, "{case}");
+                assert_eq!(plan.refinement.candidates, [11], "{case}");
+                let expected: &[u64] = match (stopped, in_goal) {
+                    (true, true) => &[],
+                    (true, false) => &[21],
+                    (false, true) => &[10],
+                    (false, false) => &[21, 10],
+                };
+                assert_eq!(plan.batch, expected, "{case}");
+                let held = plan.ready.iter().find(|item| item.number == 10).unwrap();
+                assert_eq!(held.admitted, !stopped, "{case}");
+                assert_eq!(held.reasons.is_empty(), !stopped, "{case}");
+                let numbers = |items: &[ScopeInclusion]| -> Vec<u64> {
+                    items.iter().map(|item| item.issue).collect()
+                };
+                let recovery: &[u64] = if stopped { &[20, 21] } else { &[] };
+                assert_eq!(numbers(&plan.recovery.eligible), recovery, "{case}");
+                assert_eq!(
+                    plan.recovery.outside_goal.as_deref().map(numbers),
+                    in_goal.then(|| recovery.to_vec()),
+                    "{case}"
+                );
+                validate_command_result("plan", &serde_json::to_value(&plan).unwrap()).unwrap();
+            }
+        }
+    }
 }
 
 fn attention_config() -> ForemanConfig {

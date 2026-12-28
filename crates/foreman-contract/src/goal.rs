@@ -10,9 +10,7 @@ use thiserror::Error;
 use crate::body::parse_holds;
 use crate::closure::{GoalClosureNotNeededReason, GoalClosureReview};
 use crate::config::{ForemanConfig, parse_config};
-use crate::health::{bind_incidents, main_incidents};
 use crate::planner::state::design_for;
-use crate::planner::stop::snapshot_health;
 use crate::snapshot::{GoalIssue, Issue, IssueState, Snapshot, is_local_blocker};
 
 /// Error returned when validating or resolving a goal expression.
@@ -80,16 +78,9 @@ pub fn effective_goal(scope: &Scope) -> HashSet<u64> {
     set
 }
 
-/// Returns an error message when `issue` is outside `scope` (including recovery), or `None`.
+/// Returns an error message when `issue` is outside `scope`, or `None`.
 pub fn outside_goal(scope: &Scope, issue: u64) -> Option<String> {
-    if effective_goal(scope).contains(&issue)
-        || scope
-            .recovery
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .any(|item| item.issue == issue)
-    {
+    if effective_goal(scope).contains(&issue) {
         None
     } else {
         Some(format!("#{issue} is outside the goal"))
@@ -860,18 +851,13 @@ fn resolve(
     };
     include_design_blockers(&scoped, &mut included, &mut closure, exclusion_reason);
     include_hold_blockers(&scoped, &mut included, &mut closure, exclusion_reason)?;
-    let recovery = recovery_scope(snapshot, config, base_exclusion)?;
 
     Ok(Scope {
         goal: input.goal.clone(),
         targets,
         prerequisites: Some(closure.prerequisites),
         excluded: Some(closure.excluded),
-        recovery: if recovery.is_empty() {
-            None
-        } else {
-            Some(recovery)
-        },
+        recovery: None,
     })
 }
 
@@ -991,42 +977,6 @@ fn include_hold_blockers(
         }
     }
     Ok(())
-}
-
-fn recovery_scope(
-    snapshot: &Snapshot,
-    config: Option<&ForemanConfig>,
-    base_exclusion: impl Fn(&Issue) -> Option<String>,
-) -> Result<Vec<ScopeInclusion>, GoalError> {
-    let mut recovery: Vec<ScopeInclusion> = Vec::new();
-    if let Some(cfg) = config {
-        let health = snapshot_health(snapshot, cfg);
-        let empty_sel = HashSet::new();
-        for binding in bind_incidents(snapshot, &main_incidents(&health), Some(&health)) {
-            let Some(issue_num) = binding.issue else {
-                continue;
-            };
-            let rec_closure = prerequisite_closure(
-                snapshot,
-                vec![vec![issue_num]],
-                &empty_sel,
-                &base_exclusion,
-                |_| Ok(()),
-            )?;
-            let short = &binding.commit[..binding.commit.len().min(7)];
-            for item in rec_closure.prerequisites {
-                if !recovery.iter().any(|existing| existing.issue == item.issue) {
-                    recovery.push(ScopeInclusion {
-                        issue: item.issue,
-                        reason: format!("main incident {short}"),
-                        path: item.path,
-                    });
-                }
-            }
-        }
-    }
-    recovery.sort_by_key(|r| r.issue);
-    Ok(recovery)
 }
 
 struct HierarchyWalk<'a> {

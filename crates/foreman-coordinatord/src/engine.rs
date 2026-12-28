@@ -371,7 +371,6 @@ impl Engine {
         let pulled_in = scope
             .prerequisites
             .iter()
-            .chain(&scope.recovery)
             .flatten()
             .map(|inclusion| inclusion.issue);
         for issue in pulled_in {

@@ -1,6 +1,6 @@
 # Non-blocking findings
 
-When `$FOREMAN_RESULT` is set, report non-blocking out-of-scope observations in that file's `findings` array instead of filing issues. The optional array holds at most 20 trimmed, non-empty strings of at most 500 characters each. The result field is the reporting channel; Pair review checks the lane's filing decision. Foreman stores these findings in its local ledger and handover for founder selection. Only blocking regressions, main incidents or founder-requested issues are filed under Foreman's rule; existing result `followups` remains available for permitted blocking issues the lane filed.
+When `$FOREMAN_RESULT` is set, report non-blocking out-of-scope observations in that file's `findings` array instead of filing issues. The optional array holds at most 20 trimmed, non-empty strings of at most 500 characters each. The result field is the reporting channel; Pair review checks the lane's filing decision. Foreman stores these findings in its local ledger and handover for founder selection. Only blocking regressions or founder-requested issues are filed under Foreman's rule; existing result `followups` remains available for permitted blocking issues the lane filed.
 
 Otherwise, follow the consumer repository's own follow-up and filing rules. Report observations in the PR body or final response when no lane result file exists. Standalone Pair does not assume a Foreman ledger or handover.
 

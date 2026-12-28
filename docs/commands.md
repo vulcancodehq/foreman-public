@@ -435,9 +435,9 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 }
 ```
 
-The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), supporting design issues and coordinator hold blockers, and any main-incident recovery members (`scope.targets`, `scope.prerequisites`, `scope.recovery`). An invalid goal, or one that cannot be resolved (an unknown type, label — including `--exclude-label` — priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors. By contrast, daemon-level `default_exclude_labels` in `foremand.yml` filters matching issues without erroring when a configured label does not exist on the repository.
+The CLI builds one version 1 goal object from the flags or the file and sends it to `foremand`, which resolves it against current repository state: targets, their open local blocked-by prerequisites (for selected `under` descendants), and supporting design issues and coordinator hold blockers (`scope.targets`, `scope.prerequisites`). An invalid goal, or one that cannot be resolved (an unknown type, label — including `--exclude-label` — priority or milestone, a missing issue, the control issue, or incomplete hierarchy or blocked-by data), exits `2` on every command that takes selectors. By contrast, daemon-level `default_exclude_labels` in `foremand.yml` filters matching issues without erroring when a configured label does not exist on the repository.
 
-`launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal, its recovery members, and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
+`launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
 
 Coordinator sessions pass the same selectors when invoking `/foreman-coordinator` or `$foreman-coordinator`; for example the entry route's `--issue N` handoff reaches `bootstrap` and `plan` unchanged.
 
@@ -1005,13 +1005,13 @@ Records or lists non-blocking coordinator observations (`--message` is accepted 
 #### foreman issue-write
 
 ```sh
-foreman issue-write <REPO> --create --basis <blocking|incident|founder-request> --title <TEXT> --body-file <PATH|-> [--type <Task|Bug|Feature|Epic>] [--label <LABEL>...] [--milestone <TITLE>] [--blocked-by <TARGET>] [--parent <ISSUE>] [--prerequisite-of <ISSUE> --reason <TEXT>] [--incident <SHA256> --incident-key <SHA256>] [--unmanaged] [--dry-run] [--json]
+foreman issue-write <REPO> --create --basis <blocking|founder-request> --title <TEXT> --body-file <PATH|-> [--type <Task|Bug|Feature|Epic>] [--label <LABEL>...] [--milestone <TITLE>] [--blocked-by <TARGET>] [--parent <ISSUE>] [--prerequisite-of <ISSUE> --reason <TEXT>] [--unmanaged] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --append-decision --by <founder|coordinator> --body-file <PATH|-> [--summary <TEXT>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --append-question --owner <founder|coordinator|investigation> --body-file <PATH|-> [--founder | --action <CLASS>] [--expect-revision <SHA256>] [--add-label <LABEL>] [--remove-label <LABEL>] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --migrate-question <HEADING> --question <Q<N>> --owner <founder|coordinator|investigation> [--expect-revision <SHA256>] [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --close (--merged-pr <PR> | --completed-epic | --not-planned --decision <YYYY-MM-DD> (--founder | --action <CLASS>) | --duplicate-of <ISSUE> --decision <YYYY-MM-DD> (--founder | --action <CLASS>)) [--dry-run] [--json]
 foreman issue-write <REPO> <ISSUE> --reclassify-agent --decision <YYYY-MM-DD> (--founder | --action <CLASS>) [--dry-run] [--json]
-foreman issue-write <REPO> <ISSUE> [--type <TYPE>] [--set-label <LABEL>...] [--add-label <LABEL>] [--remove-label <LABEL>] [--milestone <TITLE>] [--body-file <PATH|->] [--expect-revision <SHA256>] [--add-blocked-by <TARGET>] [--remove-blocked-by <TARGET>] [--add-sub-issue <ISSUE>] [--parent <ISSUE>] [--incident <SHA256> --incident-key <SHA256>] [--dry-run] [--json]
+foreman issue-write <REPO> <ISSUE> [--type <TYPE>] [--set-label <LABEL>...] [--add-label <LABEL>] [--remove-label <LABEL>] [--milestone <TITLE>] [--body-file <PATH|->] [--expect-revision <SHA256>] [--add-blocked-by <TARGET>] [--remove-blocked-by <TARGET>] [--add-sub-issue <ISSUE>] [--parent <ISSUE>] [--dry-run] [--json]
 ```
 
 Performs audited GitHub issue mutations through `foremand`. `--body-file <PATH|->` is read locally in `foreman-cli` (`<= 1 MiB` regular file or stdin `-`); host paths are never sent to `foremand`. Closing with `--not-planned` or `--duplicate-of`, as well as `--reclassify-agent`, requires both `--decision <YYYY-MM-DD>` and `--founder` or `--action <CLASS>`. Exits `0` on success/preview, `1` on refusal or revision conflict, `2` on usage, uncertain, or runtime failure.
@@ -1027,7 +1027,7 @@ Creates or links an existing cross-repository dependency issue in `--destination
 #### foreman decide
 
 ```sh
-foreman decide <REPO> <ISSUE> --question <Q<N>> --summary <TEXT> --body-file <PATH|-> (--founder | --action <CLASS>) [--reland <ISSUE>] [--expect-revision <SHA256>] [--dry-run] [--json]
+foreman decide <REPO> <ISSUE> --question <Q<N>> --summary <TEXT> --body-file <PATH|-> (--founder | --action <CLASS>) [--expect-revision <SHA256>] [--dry-run] [--json]
 ```
 
 Records an authorized answer to open decision question `Q<N>` and clears `needs: decision` once all open founder questions are resolved. Exits `0` on answered/already answered, `1` on refused or gate kept, `2` on usage, partial, or runtime failure.

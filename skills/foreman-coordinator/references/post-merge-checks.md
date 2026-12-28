@@ -8,6 +8,6 @@ Work each coordinator-owed post-merge item recorded in a closing issue's dated D
 
 When every leaf of an Epic is closed or `foreman lint <repo> --json` reports `epic-complete`, run [Epic closure review](playbook-epic-closure-review.md#epic-closure-review) before running `foreman issue-write <repo> <epic> --close --completed-epic --json`.
 
-If default-branch checks fail after a merge (`health_changed` with `status.state` of `failed`, or `check_failed` with null `pr_number`), follow [Main incident](playbook-main-incident.md#main-incident). Fix forward; never disarm an armed PR because of a main stop.
+If default-branch checks fail after a merge (`health_changed` with `status.state` of `failed`, or `check_failed` with null `pr_number`), send the advisory notification in [health_changed](event-health-changed.md#health_changed). Admission continues and armed PRs stay armed.
 
 For a confirmed regression, use [Post-merge regression](post-merge-regression.md#post-merge-regression).

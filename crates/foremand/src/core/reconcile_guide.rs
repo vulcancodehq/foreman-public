@@ -30,7 +30,7 @@ pub(crate) fn reconcile_action_entry(repo: &str, action: ReconcileAction) -> Rec
                 }
                 NoticeKind::Stall => STUCK_LANE_GUIDE,
                 NoticeKind::Health | NoticeKind::Release => {
-                    "references/playbook-main-incident.md#main-incident"
+                    "references/event-health-changed.md#health_changed"
                 }
                 NoticeKind::RateLimit => "references/event-rate-limit-alert.md#rate_limit_alert",
             };

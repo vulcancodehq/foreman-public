@@ -3,7 +3,6 @@
 Open a linked playbook section when its situation arises.
 
 - [New issue rationale](playbook-new-issue-rationale.md#new-issue-rationale).
-- [Main incident](playbook-main-incident.md#main-incident).
 - [Investigation](playbook-investigation.md#investigation).
 - [Scratch diagnosis](playbook-scratch-diagnosis.md#scratch-diagnosis).
 - [Own-PR check failures](playbook-own-pr-check-failures.md#own-pr-check-failures).

@@ -27,10 +27,10 @@ merge:
   required_checks: [Pair review, Conventional PR title]
 # Repeat refactor and risky-change evidence once per PR, not on every head (Pair 0.261+).
 pair: { evidence_repeat: once-per-pr }
-# Default-branch health is separate from PR gates (contract §2).
+# Default-branch health is advisory: it blocks neither PRs nor admission (contract §2).
 health:
   required_checks: [check]
-# Hosted main validation profile (contract §2).
+# Hosted main validation profile (contract §2). Releases are cut on demand.
 ci: { profile: main-gated, body_check: true }
 serial_resources:
   - { name: lockfile, paths: ["pnpm-lock.yaml"] }

@@ -9,7 +9,7 @@ Mechanical and informational events (`lane_started`, `lane_parked_armed`, `lane_
 - On `checks_passed`, `pr_head_changed`, `pr_closed`, or `pr_base_changed`, refresh PR evidence before starting dependent work. On `pr_behind`, check the current head and base before applying any reconciliation action.
 - On `approval_armed`, apply the approval hold from reconciliation. On `gate_cleared` or `became_ready`, refresh admission. A PR that was disarmed for a cleared gate stays disarmed; arm it with `foreman rearm <repo> --pr <pr>` once its head is approved. On `refinable_changed`, use the updated refinement candidates.
 - On `paused` or `resumed`, refresh admission for the repository or the named goal.
-- On a failed `release_changed`, refresh the incident and report a release advisory if reconciliation identifies one. A passing release is routine.
+- On a failed `release_changed`, follow [health_changed](event-health-changed.md#health_changed). A passing release is routine.
 - On `pr_check_started` or `visual_qa_started`, refresh the running check. On `pr_check_held` or `visual_qa_held`, report the reason and any founder action it requires.
 - On `visual_qa_result` or `visual_default_result`, inspect the status and evidence before reporting an actionable failure or hold. On `acceptance_gate_held`, report the gate reasons and name the owed approval or repair.
 

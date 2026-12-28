@@ -667,11 +667,11 @@ async fn founder_rpc_covers_core_ops_planning_reconcile_notices_and_error_codes(
         ),
         (
             "health",
-            "references/playbook-main-incident.md#main-incident",
+            "references/event-health-changed.md#health_changed",
         ),
         (
             "release",
-            "references/playbook-main-incident.md#main-incident",
+            "references/event-health-changed.md#health_changed",
         ),
         (
             "rate_limit",

@@ -1,12 +1,12 @@
 ### Reserved and founder-only calls
 
-| Call                                                                                                       | Action class            |
-| ---------------------------------------------------------------------------------------------------------- | ----------------------- |
-| Dropping work (reverts without re-landing), out-of-scope commitments or lane questions, business direction | `product` (reserved)    |
-| Outward actions and other repositories beyond bounded organization intake                                  | `external` (reserved)   |
-| Spend                                                                                                      | `spend` (reserved)      |
-| Accounts, credentials and security boundaries                                                              | `credential` (reserved) |
-| Other merge approvals, holds and decided founder steps                                                     | Founder-only; no class  |
+| Call                                                                                                 | Action class            |
+| ---------------------------------------------------------------------------------------------------- | ----------------------- |
+| Dropping work (including any revert), out-of-scope commitments or lane questions, business direction | `product` (reserved)    |
+| Outward actions and other repositories beyond bounded organization intake                            | `external` (reserved)   |
+| Spend                                                                                                | `spend` (reserved)      |
+| Accounts, credentials and security boundaries                                                        | `credential` (reserved) |
+| Other merge approvals, holds and decided founder steps                                               | Founder-only; no class  |
 
 No grant needed: `foreman hold`, `foreman design --file` when not in flight, subtractive rulings, context-exhaustion narrowing, permitted issue filing, evidence-only merged-PR/completed-Epic closure, automatic recovery rungs, and refinement answers from the issue, AGENTS.md, contract or implementation details. See its playbook.
 

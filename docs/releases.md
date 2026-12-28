@@ -254,7 +254,7 @@ node scripts/packaging/third-party-notices.ts update-inventory
 
 ## Release promotion gate
 
-Set the `RELEASE_PROMOTION_GATE` repository variable to the exact lowercase value `false` to publish new drafts directly as `latest` and skip `dispatch-verification`.
+Set the `RELEASE_PROMOTION_GATE` repository variable to the exact lowercase value `false` to publish new drafts directly as `latest`, skip `dispatch-verification`, and dispatch a best-effort asynchronous `sync-viewer` event to `vulcancodehq/foreman-sandbox` so the artifact viewer refreshes without waiting for the scheduled sync.
 
 ```sh
 gh variable set RELEASE_PROMOTION_GATE --body false --repo vulcancodehq/foreman

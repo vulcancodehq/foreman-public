@@ -134,3 +134,29 @@ jobs:
           gh api repos/vulcancodehq/foreman-sandbox/dispatches \
             -f event_type=verify-candidate \
             "${payload[@]}"
+
+  sync-viewer:
+    needs: [release, release-binaries]
+    if: ${{ !cancelled() && needs.release-binaries.result == 'success' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && needs.release.outputs.tag != '' && needs.release-binaries.outputs.viewer_sync_needed == 'true' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: sandbox-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman-sandbox
+          permission-contents: write
+      - name: Dispatch viewer sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/vulcancodehq/foreman-sandbox/dispatches \
+            -f event_type=sync-viewer

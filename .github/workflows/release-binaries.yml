@@ -22,6 +22,8 @@ on:
     outputs:
       promotion_gate_bypassed:
         value: ${{ jobs.publish.outputs.promotion_gate_bypassed }}
+      viewer_sync_needed:
+        value: ${{ jobs.publish.outputs.viewer_sync_needed }}
       already_promoted:
         value: ${{ jobs.publish.outputs.already_promoted }}
       request_id:
@@ -216,6 +218,7 @@ jobs:
     if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && ((inputs.reauthorize_only == true && needs.mirror-build.result == 'skipped' && needs.build.result == 'skipped') || (needs.mirror-build.result == 'success' && needs.build.result == 'skipped') || (needs.build.result == 'success' && needs.mirror-build.result == 'skipped')) }}
     outputs:
       promotion_gate_bypassed: ${{ steps.publish.outputs.promotion_gate_bypassed }}
+      viewer_sync_needed: ${{ steps.publish.outputs.viewer_sync_needed }}
       already_promoted: ${{ steps.publish.outputs.already_promoted }}
       request_id: ${{ steps.publish.outputs.request_id }}
     runs-on: ubuntu-24.04
@@ -373,3 +376,29 @@ jobs:
           gh api repos/vulcancodehq/foreman-sandbox/dispatches \
             -f event_type=verify-candidate \
             "${payload[@]}"
+
+  sync-viewer:
+    needs: publish
+    if: ${{ !cancelled() && github.workflow_ref == 'vulcancodehq/foreman/.github/workflows/release-binaries.yml@refs/heads/main' && github.repository == 'vulcancodehq/foreman' && github.ref == 'refs/heads/main' && inputs.reauthorize_only != true && needs.publish.result == 'success' && needs.publish.outputs.viewer_sync_needed == 'true' }}
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: sandbox-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: foreman-sandbox
+          permission-contents: write
+      - name: Dispatch viewer sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.sandbox-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/vulcancodehq/foreman-sandbox/dispatches \
+            -f event_type=sync-viewer

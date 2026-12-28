@@ -64,6 +64,7 @@ export interface PublicationOptions {
 
 export interface PublicationResult {
   promotion_gate_bypassed: boolean;
+  viewer_sync_needed: boolean;
   request_id: string;
   release_id: number;
   published_immutable: boolean;
@@ -144,15 +145,16 @@ const expiry = (from: Date) =>
 
 function publicationResult(
   { bypassed }: Publication,
-  { request_id, release_id, immutable }: CandidatePublicationRecord,
-  already_promoted: boolean,
+  { request_id, release_id, immutable, status }: CandidatePublicationRecord,
+  { promoted = false, created = false } = {},
 ): PublicationResult {
   return {
-    promotion_gate_bypassed: bypassed || already_promoted,
+    promotion_gate_bypassed: bypassed || promoted,
+    viewer_sync_needed: created && status === "bypassed_latest",
     request_id,
     release_id,
     published_immutable: immutable,
-    already_promoted,
+    already_promoted: promoted,
   };
 }
 
@@ -222,7 +224,7 @@ function publishDraft(
     return { draft: null, candidate };
   });
 
-  return publicationResult(publication, candidate, false);
+  return publicationResult(publication, candidate, { created: true });
 }
 
 function recoverCandidate(
@@ -292,15 +294,20 @@ function reconcilePublished(
   assertLiveTag(cmd, tag, identity);
 
   const published = [release, assets] as const;
-  const { candidate } = store.update(tag, (live) => ({
-    draft: null,
-    candidate: live.candidate
-      ? renewCandidate(publication, published, live.candidate)
-      : recoverCandidate(publication, published, live),
-  }));
+  const state = { created: false, promoted: !release.prerelease };
+  const { candidate } = store.update(tag, (live) => {
+    state.created = !live.candidate;
+
+    return {
+      draft: null,
+      candidate: live.candidate
+        ? renewCandidate(publication, published, live.candidate)
+        : recoverCandidate(publication, published, live),
+    };
+  });
   assert.ok(candidate);
 
-  return publicationResult(publication, candidate, !release.prerelease);
+  return publicationResult(publication, candidate, state);
 }
 
 function reauthorize(
@@ -320,15 +327,14 @@ function reauthorize(
         expectedRequestId,
         `${tag} request ID changed from ${expectedRequestId} to ${live.candidate.request_id}`,
       );
+    const next = renewCandidate(publication, [release, assets], live.candidate);
 
-    return {
-      ...live,
-      candidate: renewCandidate(publication, [release, assets], live.candidate),
-    };
+    return { ...live, candidate: next };
   });
   assert.ok(candidate);
+  const promoted = !release.prerelease;
 
-  return publicationResult(publication, candidate, !release.prerelease);
+  return publicationResult(publication, candidate, { promoted });
 }
 
 export function publishRelease(options: PublicationOptions): PublicationResult {
@@ -377,10 +383,8 @@ function publicationSource(
   const { dir, provenance, "local-fallback": localFallback } = values;
   const expectedRequestId = values["expected-request-id"];
   if (values.reauthorize) {
-    assert.ok(
-      !dir && !provenance && !localFallback,
-      "--reauthorize accepts no build",
-    );
+    const noBuild = !dir && !provenance && !localFallback;
+    assert.ok(noBuild, "--reauthorize accepts no build");
     if (expectedRequestId !== undefined)
       assert.match(
         expectedRequestId,
@@ -421,12 +425,8 @@ function main(args: string[], env: NodeJS.ProcessEnv): void {
     now: () => new Date(),
     uuid: randomUUID,
   });
-  appendFileSync(
-    env.GITHUB_OUTPUT,
-    Object.entries(result)
-      .map(([name, value]) => `${name}=${value}\n`)
-      .join(""),
-  );
+  const lines = Object.entries(result).map(([k, v]) => `${k}=${v}\n`);
+  appendFileSync(env.GITHUB_OUTPUT, lines.join(""));
 }
 
 if (import.meta.main) {

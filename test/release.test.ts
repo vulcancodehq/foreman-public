@@ -754,6 +754,7 @@ test("native publication freezes a verified draft and replaces its intent with a
       ]);
       assert.deepEqual(result, {
         promotion_gate_bypassed: status === "bypassed_latest",
+        viewer_sync_needed: status === "bypassed_latest",
         request_id: requestIds[0],
         release_id: 7,
         published_immutable: false,
@@ -961,6 +962,7 @@ test("retrying a published release leaves it untouched and renews only a held re
           assert.deepEqual(p.release, release);
           assert.deepEqual(result, {
             promotion_gate_bypassed: !renewed,
+            viewer_sync_needed: false,
             request_id: requestIds[renewed ? 1 : 0],
             release_id: 7,
             published_immutable: false,
@@ -1073,10 +1075,11 @@ test("a retry recovers a lost candidate record from the evidence saved before pu
       const p = interruptedPublication(lab, promotionGate);
       const baseline = assetRecords(p.host, baselineTag);
       const provenance = mirrorProvenance(lab.identity.tree_sha, 43);
-      p.publish({
+      const result = p.publish({
         promotionGate,
         source: { mode: "build", dir: p.dir, provenance },
       });
+      assert.equal(result.viewer_sync_needed, status === "bypassed_latest");
       assert.deepEqual(p.host.log, [`state v0.1.0: ${status}`]);
       assert.deepEqual(Object.keys(p.host.state.files()), [candidatePath]);
       assert.partialDeepStrictEqual(p.candidate(), {
@@ -1091,7 +1094,9 @@ test("a retry recovers a lost candidate record from the evidence saved before pu
   await t.test("held candidate promoted before recovery", () => {
     const p = interruptedPublication(lab);
     p.host.catalog.promote(releaseTag);
-    assert.equal(p.publish().already_promoted, true);
+    const result = p.publish();
+    assert.equal(result.already_promoted, true);
+    assert.equal(result.viewer_sync_needed, false);
     assert.partialDeepStrictEqual(p.candidate(), {
       status: "held_prerelease",
       baseline_transition: { release_id: 5 },
@@ -1592,6 +1597,7 @@ test("native publication names its source and exposes its outputs", () => {
   });
   for (const output of [
     "promotion_gate_bypassed",
+    "viewer_sync_needed",
     "already_promoted",
     "request_id",
   ] satisfies (keyof PublicationResult)[]) {
@@ -2009,4 +2015,101 @@ test("a dispatched release requests candidate verification after native publicat
     { TAG: "v1.2.3", REQUEST_ID: "00000000-0000-1000-8000-000000000001" },
   ])
     assert.throws(() => stepArguments(script, env), /Invalid/);
+});
+
+test("bypassed releases dispatch a best-effort viewer sync", () => {
+  const name = "Dispatch viewer sync";
+  const script = workflowStep("release.yml", "sync-viewer", name);
+  assert.equal(
+    script,
+    workflowStep("release-binaries.yml", "sync-viewer", name),
+  );
+  assert.deepEqual(stepArguments(script, {}), [
+    "api",
+    "repos/vulcancodehq/foreman-sandbox/dispatches",
+    "-f",
+    "event_type=sync-viewer",
+  ]);
+  for (const workflow of [dispatchedRelease(), releaseWorkflow()])
+    assert.partialDeepStrictEqual(workflow.toJS(), {
+      jobs: {
+        "sync-viewer": {
+          environment: "release",
+          "runs-on": "ubuntu-24.04",
+          "continue-on-error": true,
+          permissions: { contents: "read" },
+          steps: [
+            {
+              id: "sandbox-token",
+              with: {
+                repositories: "foreman-sandbox",
+                "permission-contents": "write",
+              },
+            },
+            {
+              name,
+              env: { GH_TOKEN: "${{ steps.sandbox-token.outputs.token }}" },
+            },
+          ],
+        },
+      },
+    });
+});
+
+test("sync-viewer runs only when publish records viewer_sync_needed", () => {
+  const needsOf = (
+    o: Partial<{
+      tag: string;
+      result: JobResult;
+      viewer_sync_needed: string;
+    }> = {},
+  ) => ({
+    release: { result: "success", outputs: { tag: o.tag ?? "v1.2.3" } },
+    "release-binaries": {
+      result: o.result ?? "success",
+      outputs: { viewer_sync_needed: o.viewer_sync_needed ?? "true" },
+    },
+    publish: {
+      result: o.result ?? "success",
+      outputs: { viewer_sync_needed: o.viewer_sync_needed ?? "true" },
+    },
+  });
+
+  const baseRelease = { github: calledRun, needs: needsOf() };
+  assert.ok(jobRuns(dispatchedRelease(), "sync-viewer", baseRelease));
+  for (const override of [
+    { github: { ...calledRun, event_name: "push" } },
+    { github: { ...calledRun, ref: "refs/heads/x" } },
+    { needs: needsOf({ tag: "" }) },
+    { needs: needsOf({ result: "failure" }) },
+    { needs: needsOf({ viewer_sync_needed: "false" }) },
+  ])
+    assert.equal(
+      jobRuns(dispatchedRelease(), "sync-viewer", {
+        ...baseRelease,
+        ...override,
+      }),
+      false,
+    );
+
+  const baseBinaries = {
+    github: standaloneRun,
+    inputs: { reauthorize_only: false },
+    needs: needsOf(),
+  };
+  assert.ok(jobRuns(releaseWorkflow(), "sync-viewer", baseBinaries));
+  for (const override of [
+    { github: calledRun },
+    { github: { ...standaloneRun, ref: "refs/heads/x" } },
+    { inputs: { reauthorize_only: true } },
+    { needs: needsOf({ result: "failure" }) },
+    { needs: needsOf({ viewer_sync_needed: "false" }) },
+  ])
+    assert.equal(
+      jobRuns(releaseWorkflow(), "sync-viewer", {
+        ...baseBinaries,
+        ...override,
+      }),
+      false,
+    );
 });

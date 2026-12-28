@@ -172,6 +172,7 @@ pub struct MockTrackerState {
     pub compare_responses: HashMap<String, Value>,
     pub reviews: HashMap<String, Vec<Value>>,
     pub check_runs: Vec<Value>,
+    pub commit_statuses: HashMap<String, Vec<Value>>,
     pub foreman_app_id: Option<u64>,
     pub comments: Vec<Value>,
     pair_reviews: Vec<Value>,
@@ -191,6 +192,9 @@ impl MockTrackerState {
                 let runs: Vec<_> = all.filter(|run| run["head_sha"] == *sha).collect();
                 json!({ "check_runs": runs })
             }
+            ["commits", sha, "status"] => json!({
+                "statuses": self.commit_statuses.get(*sha).cloned().unwrap_or_default()
+            }),
             ["compare", range] => {
                 let range = range.strip_suffix("?per_page=1").unwrap_or(range);
                 let ahead = json!({ "status": "ahead", "files": [], "total_commits": 1 });

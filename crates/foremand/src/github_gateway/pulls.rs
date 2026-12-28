@@ -298,6 +298,33 @@ pub(crate) struct CheckRunOutput {
     pub text: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CommitStatus {
+    pub(crate) context: String,
+    pub(crate) state: String,
+}
+
+fn parse_commit_status(value: Value) -> ForemandResult<CommitStatus> {
+    let status: CommitStatus = serde_json::from_value(value).map_err(|error| {
+        ForemandError::Plan(format!("malformed commit status from GitHub: {error}"))
+    })?;
+    if status.context.trim().is_empty() {
+        return Err(ForemandError::Plan(
+            "malformed commit status from GitHub: blank context".into(),
+        ));
+    }
+    if !matches!(
+        status.state.trim().to_ascii_lowercase().as_str(),
+        "pending" | "success" | "failure" | "error"
+    ) {
+        return Err(ForemandError::Plan(format!(
+            "malformed commit status from GitHub: unsupported state {:?}",
+            status.state
+        )));
+    }
+    Ok(status)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Comparison {
@@ -629,6 +656,22 @@ impl GitHubGateway<'_> {
 
     pub(crate) async fn all_commit_check_runs(&self, sha: &str) -> ForemandResult<Vec<CheckRun>> {
         self.list_commit_check_runs(sha, "?filter=all").await
+    }
+
+    pub(crate) async fn commit_statuses(&self, sha: &str) -> ForemandResult<Vec<CommitStatus>> {
+        let path = self.rest_path(&format!("commits/{sha}/status"))?;
+        let statuses = match self
+            .writer
+            .rest_get_paginated_envelope(self.repo, &path, "statuses")
+            .await
+        {
+            Ok(statuses) => statuses,
+            Err(ForemandError::GitHub(error)) if error.status_code() == Some(404) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        statuses.into_iter().map(parse_commit_status).collect()
     }
 
     async fn list_commit_check_runs(

@@ -1,7 +1,7 @@
 use foreman_contract::body::{
     AbsentSection, ForemanBlockRead, list_items, outside_fences, read_foreman_block, section,
 };
-use foreman_contract::config::{MergeMethod, parse_config};
+use foreman_contract::config::{ForemanConfig, MergeMethod, parse_config};
 use foreman_contract::evidence::EvidenceRepeat;
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind};
 use foreman_runtime::BoxFuture;
@@ -31,6 +31,7 @@ pub(super) enum ArmOutcome {
 struct ApprovalPlan {
     lane: LaneRecord,
     method: MergeMethod,
+    required_checks: Vec<String>,
     pull: PullRecord,
     read_at: i64,
     request: MergePlanRequest,
@@ -54,6 +55,7 @@ impl TrackerStateEngine<'_> {
         let Some(ApprovalPlan {
             lane,
             method,
+            required_checks,
             mut pull,
             read_at,
             request,
@@ -77,6 +79,7 @@ impl TrackerStateEngine<'_> {
                     read_at,
                     base_ref_name: &base_ref_name,
                     method,
+                    required_checks: &required_checks,
                     acceptance: acceptance.as_ref(),
                 };
                 let result = arm_or_confirm(core, &mut pull, arming).await?;
@@ -112,14 +115,12 @@ impl TrackerStateEngine<'_> {
         let Some(repo) = core.store.get_repo(name).await? else {
             return Ok(None);
         };
-        let Some(config_yaml) = &repo.config_yaml else {
+        let Some(config_yaml) = repo.config_yaml.as_deref() else {
             return Ok(None);
         };
-        let cfg =
-            parse_config(config_yaml).map_err(|error| ForemandError::Plan(error.to_string()))?;
-        if !cfg.merge.auto {
+        let Some(cfg) = approval_config(config_yaml)? else {
             return Ok(None);
-        }
+        };
         let state = core.load_repo_state(&repo, false).await?;
         let Some(mut pull) = approval_candidate(&state, pr, expected_head)
             .filter(|pull| !verification_blocks_parking(pull, &cfg.merge.required_checks))
@@ -182,12 +183,18 @@ impl TrackerStateEngine<'_> {
         Ok(Some(ApprovalPlan {
             lane: plan.lane.clone(),
             method: plan.method,
+            required_checks: plan.required_checks,
             pull,
             read_at: live.updated_at,
             request,
             acceptance,
         }))
     }
+}
+
+fn approval_config(config_yaml: &str) -> ForemandResult<Option<ForemanConfig>> {
+    let cfg = parse_config(config_yaml).map_err(|error| ForemandError::Plan(error.to_string()))?;
+    Ok(cfg.merge.auto.then_some(cfg))
 }
 
 async fn record_uncorroborated_notice(
@@ -334,6 +341,7 @@ struct Arming<'a> {
     read_at: i64,
     base_ref_name: &'a str,
     method: MergeMethod,
+    required_checks: &'a [String],
     acceptance: Option<&'a Acceptance>,
 }
 
@@ -346,6 +354,7 @@ async fn arm_or_confirm(
         read_at,
         base_ref_name,
         method,
+        required_checks,
         acceptance,
     }: Arming<'_>,
 ) -> ForemandResult<Result<(), ForemandError>> {
@@ -354,7 +363,10 @@ async fn arm_or_confirm(
     } else {
         let repo = &pull.repo.clone();
         let covered = || -> BoxFuture<'_, _> { Box::pin(still_covered(core, repo, acceptance)) };
-        let change = AutoMerge::Enable(method);
+        let change = AutoMerge::Enable {
+            method,
+            required_checks: required_checks.to_vec(),
+        };
         match change_auto_merge_while(core, pull, read_at, change, covered).await? {
             Ok(_) => return Ok(Ok(())),
             Err(failure) => Some(failure.into_refusal()),

@@ -2,8 +2,10 @@ mod disarm;
 mod rearm;
 
 use foreman_contract::config::MergeMethod;
+use foreman_contract::pr_attention::required_verification_gates;
 use foreman_github::{GitHubError, GraphQlErrorItem};
 use foreman_protocol::events::LaneExitDetails;
+use foreman_protocol::gates::{all_gates_passed, blocking_gates};
 use foreman_protocol::{LaneExitOutcome, WatchEvent};
 use foreman_runtime::BoxFuture;
 use foreman_store::{EventRecord, PullRecord, format_rfc3339_utc};
@@ -13,7 +15,10 @@ use uuid::Uuid;
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{Disarm, DisarmState, GitHubGateway, PullWrite};
-use crate::snapshot_builder::{StoredReview, parse_snapshot_checks, summarize_reviews};
+use crate::snapshot_builder::{
+    StoredReview, normalize_check_run_state, normalize_check_state, parse_snapshot_checks,
+    summarize_reviews,
+};
 
 use super::write_tx::{apply_live_pull, store_written_pull};
 
@@ -188,7 +193,10 @@ async fn refresh_pull(
 }
 
 pub(crate) enum AutoMerge {
-    Enable(MergeMethod),
+    Enable {
+        method: MergeMethod,
+        required_checks: Vec<String>,
+    },
     Disable,
 }
 
@@ -260,14 +268,17 @@ pub(crate) async fn change_auto_merge_while<'a>(
     change: AutoMerge,
     allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
 ) -> ForemandResult<Result<AutoMergeOutcome, AutoMergeFailure>> {
-    if matches!(change, AutoMerge::Enable(_))
+    if matches!(change, AutoMerge::Enable { .. })
         && let Err(refusal) = core.refuse_pr_only("arming or merging a pull request")
     {
         return Ok(Err(AutoMergeFailure::Refused(refusal)));
     }
     let github = GitHubGateway::for_repo(core, &pull.repo)?;
     let result = match change {
-        AutoMerge::Enable(method) => enable_or_merge(&github, pull, method, allowed).await,
+        AutoMerge::Enable {
+            method,
+            required_checks,
+        } => enable_or_merge(&github, pull, method, &required_checks, allowed).await,
         AutoMerge::Disable => github
             .disable_auto_merge(pull.number)
             .await
@@ -287,6 +298,7 @@ async fn enable_or_merge<'a>(
     github: &GitHubGateway<'_>,
     pull: &PullRecord,
     method: MergeMethod,
+    required_checks: &[String],
     allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
 ) -> Result<(AutoMergeOutcome, PullWrite), AutoMergeFailure> {
     let id = github
@@ -297,6 +309,7 @@ async fn enable_or_merge<'a>(
     match github.enable_auto_merge(&id, &pull.head_sha, method).await {
         Ok(written) => Ok((AutoMergeOutcome::Armed, written)),
         Err(error) if is_clean_status_error(&error) => {
+            require_passing_checks(github, &pull.head_sha, required_checks).await?;
             allowed().await?;
             github
                 .merge_pull(&id, &pull.head_sha, method)
@@ -306,6 +319,59 @@ async fn enable_or_merge<'a>(
         }
         Err(error) => Err(AutoMergeFailure::of_mutation(error)),
     }
+}
+
+async fn require_passing_checks(
+    github: &GitHubGateway<'_>,
+    head_sha: &str,
+    required_checks: &[String],
+) -> Result<(), AutoMergeFailure> {
+    if required_checks.is_empty() {
+        return Err(AutoMergeFailure::Refused(ForemandError::Plan(
+            "no required checks are configured for a clean status merge".into(),
+        )));
+    }
+    let check_runs = github
+        .commit_check_runs(head_sha)
+        .await
+        .map_err(AutoMergeFailure::Undecided)?;
+    let statuses = github
+        .commit_statuses(head_sha)
+        .await
+        .map_err(AutoMergeFailure::Undecided)?;
+    let mut observed: Vec<(String, String)> = check_runs
+        .into_iter()
+        .filter_map(|run| {
+            let name = run.name.filter(|name| !name.trim().is_empty())?;
+            Some((
+                name,
+                normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
+            ))
+        })
+        .collect();
+    observed.extend(
+        statuses
+            .into_iter()
+            .map(|status| (status.context, normalize_check_state(&status.state))),
+    );
+    let gates = required_verification_gates(
+        required_checks,
+        head_sha,
+        observed
+            .iter()
+            .map(|(name, state)| (name.as_str(), state.as_str())),
+    );
+    if all_gates_passed(&gates) {
+        return Ok(());
+    }
+    let blocking = blocking_gates(&gates)
+        .into_iter()
+        .map(|gate| format!("{} ({:?})", gate.gate.check_name, gate.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(AutoMergeFailure::Refused(ForemandError::Plan(format!(
+        "required checks are not satisfied on {head_sha}: {blocking}"
+    ))))
 }
 
 fn graphql_errors(error: &ForemandError) -> &[GraphQlErrorItem] {
@@ -338,4 +404,21 @@ fn has_clean_status_message(message: &str) -> bool {
     let (prefix, rest) = message.split_at_checked(PREFIX.len()).unwrap_or_default();
     message.eq_ignore_ascii_case(CLEAN_STATUS)
         || (prefix.eq_ignore_ascii_case(PREFIX) && rest.eq_ignore_ascii_case(CLEAN_STATUS))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::MockTrackerClient;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn clean_status_merge_refuses_an_empty_required_check_list() {
+        let writer = MockTrackerClient::new(1);
+        let github = GitHubGateway::new(&writer, "acme/app");
+        let failure = require_passing_checks(&github, &"a".repeat(40), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(failure, AutoMergeFailure::Refused(_)));
+    }
 }

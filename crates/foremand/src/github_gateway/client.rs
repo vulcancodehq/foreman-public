@@ -74,7 +74,9 @@ pub trait TrackerWriteClient: Send + Sync {
         path: &'a str,
         field: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Vec<Value>>> {
-        Box::pin(async move { Ok(envelope_items(self.rest_get(repo, path).await?, field)) })
+        Box::pin(async move {
+            complete_envelope(envelope_items(self.rest_get(repo, path).await?, field))
+        })
     }
 
     /// Issues a governed REST write against GitHub (`POST`, `PATCH`, `PUT`, `DELETE`),
@@ -186,17 +188,26 @@ fn contains_forbidden_url_chars(text: &str) -> bool {
         .any(|c| c.is_ascii_control() || c.is_whitespace() || matches!(c, '\\' | '#'))
 }
 
-fn envelope_items(page: Value, field: &str) -> Vec<Value> {
+fn envelope_items(page: Value, field: &str) -> Vec<Result<Value, String>> {
     if let Value::Object(mut fields) = page
         && let Some(Value::Array(items)) = fields.remove(field)
     {
-        items
+        items.into_iter().map(Ok).collect()
     } else {
-        Vec::new()
+        vec![Err(format!(
+            "GitHub REST response is missing the `{field}` array"
+        ))]
     }
 }
 
-fn complete_pages((items, truncated): (Vec<Value>, bool)) -> ForemandResult<Vec<Value>> {
+fn complete_envelope(items: Vec<Result<Value, String>>) -> ForemandResult<Vec<Value>> {
+    items
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ForemandError::Plan)
+}
+
+fn complete_pages<T>((items, truncated): (Vec<T>, bool)) -> ForemandResult<Vec<T>> {
     if truncated {
         return Err(ForemandError::Plan(format!(
             "GitHub REST pagination exceeded maximum {MAX_REST_PAGES} pages"
@@ -306,7 +317,7 @@ impl TrackerWriteClient for GitHubTrackerWriteClient {
                 .tokens
                 .request(&slug, &self.client, |token| async move {
                     self.client
-                        .get_paginated_envelope::<Value, Value, _>(
+                        .get_paginated_envelope::<Value, Result<Value, String>, _>(
                             &token,
                             PaginatedGetRequest {
                                 base_path: path,
@@ -319,7 +330,7 @@ impl TrackerWriteClient for GitHubTrackerWriteClient {
                         .await
                 })
                 .await?;
-            complete_pages(pages)
+            complete_envelope(complete_pages(pages)?)
         })
     }
 

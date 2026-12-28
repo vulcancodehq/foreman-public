@@ -21,6 +21,23 @@ use foreman_contract::snapshot::{
 use foreman_contract::vocab::{ISSUE_TYPES, SNAPSHOT_FORMAT_VERSION, vocabulary};
 use foreman_protocol::{IssueRelationKind, LaneState, MergeableLocal};
 pub use foreman_store::normalize_check_state;
+
+/// Normalizes a check run's `(status, conclusion)` into a snapshot check state. Non-completed runs
+/// are pending and ignore `conclusion`; completed runs without a conclusion fail closed as pending.
+pub(crate) fn normalize_check_run_state(status: Option<&str>, conclusion: Option<&str>) -> String {
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.filter(|s| !s.trim().is_empty())
+    }
+    let completed = status.is_some_and(|s| s.eq_ignore_ascii_case("completed"));
+    if !completed {
+        return "PENDING".to_owned();
+    }
+    let raw = non_empty(conclusion)
+        .or_else(|| non_empty(status))
+        .unwrap_or("pending");
+    normalize_check_state(raw)
+}
+
 use foreman_store::{IssueRecord, IssueRelation, LaneRecord, PullRecord, RepoRecord};
 use serde::{Deserialize, Serialize};
 use tracing::warn;

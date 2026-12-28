@@ -3,7 +3,9 @@ use foreman_contract::health::{CheckLocation, check_location};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::snapshot_builder::{extract_closing_issues, normalize_check_state};
+use crate::snapshot_builder::{
+    extract_closing_issues, normalize_check_run_state, normalize_check_state,
+};
 
 use super::{DeltaIssue, DeltaPull, SnapshotCheck};
 
@@ -168,19 +170,6 @@ pub(super) struct WireFileContent {
 }
 
 pub(super) fn wire_check_to_snapshot(repo: &str, run: WireCheckRun) -> SnapshotCheck {
-    fn non_empty(opt: &Option<String>) -> Option<&str> {
-        opt.as_deref().filter(|s| !s.trim().is_empty())
-    }
-    let completed = run
-        .status
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("completed"));
-    let raw_state = if completed {
-        non_empty(&run.conclusion).or_else(|| non_empty(&run.status))
-    } else {
-        non_empty(&run.status).or_else(|| non_empty(&run.conclusion))
-    }
-    .unwrap_or("pending");
     let issuer = run
         .app
         .and_then(|a| a.slug.or(a.name))
@@ -189,7 +178,7 @@ pub(super) fn wire_check_to_snapshot(repo: &str, run: WireCheckRun) -> SnapshotC
     let CheckLocation { run: run_id, url } = check_location(repo, urls);
     SnapshotCheck {
         name: run.name,
-        state: normalize_check_state(raw_state),
+        state: normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
         issuer,
         run: run_id,
         job: run.id,

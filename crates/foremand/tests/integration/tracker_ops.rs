@@ -477,6 +477,305 @@ async fn rearm_requires_design_authority_on_the_linked_product_issue() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LiveCheck {
+    PairReviewPass,
+    Missing,
+    Pending,
+    PendingWithConclusion,
+    NonCompletedPass,
+    CompletedWithoutConclusion,
+    Failed,
+    BlankName,
+    StatusPass,
+    StatusPending,
+    UnsupportedStatus,
+    MalformedStatus,
+    StatusNotFound,
+    MalformedStatusEnvelope,
+    CheckReadError,
+    StatusReadError,
+    MalformedCheckEnvelope,
+}
+
+#[derive(Clone, Copy)]
+enum ReadFault {
+    None,
+    Checks,
+    Status,
+    StatusNotFound,
+    MalformedStatusEnvelope,
+    MalformedCheckEnvelope,
+}
+
+impl LiveCheck {
+    fn read_fault(self) -> ReadFault {
+        match self {
+            Self::CheckReadError => ReadFault::Checks,
+            Self::StatusReadError => ReadFault::Status,
+            Self::StatusNotFound => ReadFault::StatusNotFound,
+            Self::MalformedStatusEnvelope => ReadFault::MalformedStatusEnvelope,
+            Self::MalformedCheckEnvelope => ReadFault::MalformedCheckEnvelope,
+            _ => ReadFault::None,
+        }
+    }
+}
+
+fn clean_status_cases() -> Vec<(&'static str, serde_json::Value, bool, i32, LiveCheck)> {
+    let clean = json!({"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status"});
+    let github_clean = json!({
+        "type": "UNPROCESSABLE", "path": ["enablePullRequestAutoMerge"],
+        "message": "Pull request Pull request is in clean status",
+    });
+    let conflict = json!({"type": "UNPROCESSABLE", "message": "Pull request has a merge conflict"});
+    vec![
+        (
+            "GitHub clean status",
+            json!([github_clean]),
+            true,
+            EXIT_OK,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "clean",
+            json!([clean]),
+            true,
+            EXIT_OK,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "clean status with mixed case and padding",
+            json!([{"type": "UNPROCESSABLE", "message": "  pull REQUEST Pull request is in CLEAN status\n"}]),
+            true,
+            EXIT_OK,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "head changed during merge",
+            json!([github_clean]),
+            true,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "conflict",
+            json!([conflict]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "multiple errors",
+            json!([clean, conflict]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "wrong type",
+            json!([{"type": "FORBIDDEN", "message": clean["message"]}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "wrong operation",
+            json!([{"type": "UNPROCESSABLE", "path": ["repository", "pullRequest"], "message": github_clean["message"]}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "wrong message",
+            json!([{"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status for another result"}]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "HTTP error",
+            json!(null),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewPass,
+        ),
+        (
+            "missing required check under clean status",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::Missing,
+        ),
+        (
+            "pending required check under clean status",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::Pending,
+        ),
+        (
+            "pending required check with success conclusion",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PendingWithConclusion,
+        ),
+        (
+            "non-completed passing check status fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::NonCompletedPass,
+        ),
+        (
+            "completed required check without conclusion",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::CompletedWithoutConclusion,
+        ),
+        (
+            "failed required check under clean status",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::Failed,
+        ),
+        (
+            "blank required check name is ignored",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::BlankName,
+        ),
+        (
+            "required check passes via commit status",
+            json!([github_clean]),
+            true,
+            EXIT_OK,
+            LiveCheck::StatusPass,
+        ),
+        (
+            "pending commit status fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::StatusPending,
+        ),
+        (
+            "unsupported commit status state fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::UnsupportedStatus,
+        ),
+        (
+            "malformed commit status fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::MalformedStatus,
+        ),
+        (
+            "missing commit status is empty",
+            json!([github_clean]),
+            true,
+            EXIT_OK,
+            LiveCheck::StatusNotFound,
+        ),
+        (
+            "malformed commit status envelope fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::MalformedStatusEnvelope,
+        ),
+        (
+            "check run read failure fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::CheckReadError,
+        ),
+        (
+            "commit status read failure fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::StatusReadError,
+        ),
+        (
+            "malformed check run envelope fails closed",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::MalformedCheckEnvelope,
+        ),
+    ]
+}
+
+fn seed_live_check(writer: &MockTrackerClient, head: &str, live: LiveCheck) {
+    let push_run = |name: &str, status: &str, conclusion: Option<&str>| {
+        writer.state().check_runs.push(json!({
+            "name": name,
+            "head_sha": head,
+            "status": status,
+            "conclusion": conclusion,
+        }));
+    };
+    match live {
+        LiveCheck::PairReviewPass => writer.seed_pair_review(head, "success", ""),
+        LiveCheck::Missing => {}
+        LiveCheck::Pending => push_run("Pair review", "in_progress", None),
+        LiveCheck::PendingWithConclusion => {
+            push_run("Pair review", "in_progress", Some("success"));
+        }
+        LiveCheck::NonCompletedPass => push_run("Pair review", "success", None),
+        LiveCheck::CompletedWithoutConclusion => push_run("Pair review", "completed", None),
+        LiveCheck::Failed => push_run("Pair review", "completed", Some("failure")),
+        LiveCheck::BlankName => push_run(" ", "completed", Some("success")),
+        LiveCheck::StatusPass => seed_commit_status(writer, head, "success"),
+        LiveCheck::StatusPending => seed_commit_status(writer, head, "pending"),
+        LiveCheck::UnsupportedStatus => seed_commit_status(writer, head, "skipped"),
+        LiveCheck::MalformedStatus => {
+            writer.seed_pair_review(head, "success", "");
+            writer
+                .state()
+                .commit_statuses
+                .insert(head.to_owned(), vec![json!({"context": "Pair review"})]);
+        }
+        LiveCheck::StatusNotFound
+        | LiveCheck::MalformedStatusEnvelope
+        | LiveCheck::StatusReadError => {
+            writer.seed_pair_review(head, "success", "");
+        }
+        LiveCheck::CheckReadError | LiveCheck::MalformedCheckEnvelope => {}
+    }
+}
+
+fn seed_commit_status(writer: &MockTrackerClient, head: &str, state: &str) {
+    writer.state().commit_statuses.insert(
+        head.to_owned(),
+        vec![json!({"context": "Pair review", "state": state})],
+    );
+}
+
+fn clean_status_merges(writer: &MockTrackerClient) -> Vec<serde_json::Value> {
+    writer
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            RecordedCall::GraphqlMutation { query, variables }
+                if query.contains("mergePullRequest") =>
+            {
+                assert!(query.contains("expectedHeadOid: $expectedHeadOid"));
+                Some(variables)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
     let tmp = TempDir::new().unwrap();
@@ -492,55 +791,8 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
     let repo = "acme/app";
     seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
 
-    let clean = json!({"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status"});
-    let github_clean = json!({
-        "type": "UNPROCESSABLE", "path": ["enablePullRequestAutoMerge"],
-        "message": "Pull request Pull request is in clean status",
-    });
-    let conflict = json!({"type": "UNPROCESSABLE", "message": "Pull request has a merge conflict"});
-    let cases = [
-        ("GitHub clean status", json!([github_clean]), true, EXIT_OK),
-        ("clean", json!([clean]), true, EXIT_OK),
-        (
-            "clean status with mixed case and padding",
-            json!([{"type": "UNPROCESSABLE", "message": "  pull REQUEST Pull request is in CLEAN status\n"}]),
-            true,
-            EXIT_OK,
-        ),
-        (
-            "head changed during merge",
-            json!([github_clean]),
-            true,
-            EXIT_USAGE_OR_ERROR,
-        ),
-        ("conflict", json!([conflict]), false, EXIT_USAGE_OR_ERROR),
-        (
-            "multiple errors",
-            json!([clean, conflict]),
-            false,
-            EXIT_USAGE_OR_ERROR,
-        ),
-        (
-            "wrong type",
-            json!([{"type": "FORBIDDEN", "message": clean["message"]}]),
-            false,
-            EXIT_USAGE_OR_ERROR,
-        ),
-        (
-            "wrong operation",
-            json!([{"type": "UNPROCESSABLE", "path": ["repository", "pullRequest"], "message": github_clean["message"]}]),
-            false,
-            EXIT_USAGE_OR_ERROR,
-        ),
-        (
-            "wrong message",
-            json!([{"type": "UNPROCESSABLE", "message": "Pull request is in CLEAN status for another result"}]),
-            false,
-            EXIT_USAGE_OR_ERROR,
-        ),
-        ("HTTP error", json!(null), false, EXIT_USAGE_OR_ERROR),
-    ];
-    for (index, (case, errors, attempts_merge, exit)) in cases.into_iter().enumerate() {
+    let cases = clean_status_cases();
+    for (index, (case, errors, attempts_merge, exit, live)) in cases.into_iter().enumerate() {
         let pr = 20 + index as u64;
         let issue = 40 + index as u64;
         seed_issue(
@@ -565,12 +817,18 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
         )
         .await;
         let before = core.store.get_pull(repo, pr).await.unwrap().unwrap();
-        let head = "c".repeat(40);
+        let head = format!("c{index:039x}");
         provenance.record(repo, pr, &head, &lane);
         writer.seed_pull(repo, pr, MockPull::open(&before.branch, &head, vec![issue]));
+        seed_live_check(&writer, &head, live);
         clock.advance(1);
         writer.clear();
-        refuse_rearm_enable(&writer, errors, case == "head changed during merge");
+        refuse_rearm_enable(
+            &writer,
+            errors,
+            case == "head changed during merge",
+            live.read_fault(),
+        );
 
         let result = handle_rearm(
             &core,
@@ -586,19 +844,7 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
         .await
         .unwrap();
         assert_eq!(result.exit_code, exit, "{case}: {:?}", result.results);
-        let merges: Vec<_> = writer
-            .calls()
-            .into_iter()
-            .filter_map(|call| match call {
-                RecordedCall::GraphqlMutation { query, variables }
-                    if query.contains("mergePullRequest") =>
-                {
-                    assert!(query.contains("expectedHeadOid: $expectedHeadOid"));
-                    Some(variables)
-                }
-                _ => None,
-            })
-            .collect();
+        let merges = clean_status_merges(&writer);
         assert_eq!(merges.len(), usize::from(attempts_merge), "{case}");
         if let Some(merge) = merges.first() {
             assert_eq!(
@@ -627,8 +873,37 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
     }
 }
 
-fn refuse_rearm_enable(writer: &MockTrackerClient, errors: serde_json::Value, moved_head: bool) {
+fn refuse_rearm_enable(
+    writer: &MockTrackerClient,
+    errors: serde_json::Value,
+    moved_head: bool,
+    read_fault: ReadFault,
+) {
     writer.override_response(Arc::new(move |_, _, call| {
+        if let RecordedCall::RestGet(path) = call {
+            match read_fault {
+                ReadFault::MalformedStatusEnvelope if path.ends_with("/status") => {
+                    return Some(Ok(json!({"statuses": null})));
+                }
+                ReadFault::MalformedCheckEnvelope if path.ends_with("/check-runs") => {
+                    return Some(Ok(json!({"check_runs": null})));
+                }
+                _ => {}
+            }
+            let status = match read_fault {
+                ReadFault::Checks if path.ends_with("/check-runs") => Some(500),
+                ReadFault::Status if path.ends_with("/status") => Some(500),
+                ReadFault::StatusNotFound if path.ends_with("/status") => Some(404),
+                _ => None,
+            };
+            return status.map(|status| {
+                Err(ForemandError::GitHub(GitHubError::Api {
+                    status,
+                    message: "injected read failure".into(),
+                    body: None,
+                }))
+            });
+        }
         let RecordedCall::GraphqlMutation { query, .. } = call else {
             return None;
         };

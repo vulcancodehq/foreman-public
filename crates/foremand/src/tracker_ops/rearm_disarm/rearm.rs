@@ -221,7 +221,17 @@ impl RearmSweep<'_> {
                 pull.head_sha
             ));
         } else {
-            match change_auto_merge(core, &mut pull, read_at, AutoMerge::Enable(method)).await? {
+            match change_auto_merge(
+                core,
+                &mut pull,
+                read_at,
+                AutoMerge::Enable {
+                    method,
+                    required_checks: plan.required_checks.clone(),
+                },
+            )
+            .await?
+            {
                 Ok(AutoMergeOutcome::Merged) => entry.reason = "merged already-clean PR".into(),
                 Ok(_) => {}
                 Err(err) => {
@@ -257,6 +267,7 @@ pub(crate) enum ArmingMode<'a> {
 pub(crate) struct ArmingPlan<'a> {
     pub lane: &'a LaneRecord,
     pub method: MergeMethod,
+    pub required_checks: Vec<String>,
     pub closing: Vec<u64>,
 }
 
@@ -455,6 +466,7 @@ impl<'a> ArmingGates<'a> {
         Ok(ArmingPlan {
             lane,
             method: cfg.merge.method,
+            required_checks: cfg.merge.required_checks.clone(),
             closing,
         })
     }

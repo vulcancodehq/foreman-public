@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: ab9fac35068bbd41ab319e8dfcdbf1a81a8a5ca8
+sync_commit: 248ed93d654c30d343481b2c73ffd389a5419ada
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -47,14 +47,14 @@ covered_files:
   crates/foremand/src/lifecycle/resume.rs: "c58d264c8036f7f68d3dcfa64d60a506fb205fbb"
   crates/foremand/src/lifecycle/supervisor.rs: "1c299433d62c18d874ad29c6b9a0db63188050d2"
   crates/foremand/src/lifecycle/verify.rs: "17df472ab2d64a8fd16bc4655b91e4487df2a53f"
-  crates/foremand/src/github_gateway/pulls.rs: "ea0458078704b361a2b51e2a17ae71f782a32c9b"
+  crates/foremand/src/github_gateway/pulls.rs: "5461b72244a2351fabe5a88793d92edf17411187"
   crates/foremand/src/ingress/engine.rs: "4ea1d8f38966013c2712a23ebaf13383d8135fa4"
   crates/foremand/src/ingress/engine/decided_arms.rs: "da23dab3ee8611903ecdabd0c1c0ef15d5a76a29"
   crates/foremand/src/ingress/engine/verification.rs: "09b87a138b1c62afbc026f85407b8951c7696b12"
   crates/foremand/src/ingress/visual_qa/settlement.rs: "73215e86cb7bf3cee8c9f7e785f62f65bff3351e"
-  crates/foremand/src/ingress/engine/auto_arm.rs: "d51bc76274478e2ef6df92fcd55e7d64ffb55b15"
-  crates/foremand/src/tracker_ops/rearm_disarm.rs: "1cd22ffaa2219e06a32f684a29e87591f0506ac6"
-  crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "1b574533f5e78d6978466bf084371e54655d3ace"
+  crates/foremand/src/ingress/engine/auto_arm.rs: "59572bc9397788402c4be03db7de9fa04a274b20"
+  crates/foremand/src/tracker_ops/rearm_disarm.rs: "42bb00f5ab948d2517032c85bc87829ce1205291"
+  crates/foremand/src/tracker_ops/rearm_disarm/rearm.rs: "31361c5c0c587c16fbde565ce944084288749a6d"
   crates/foremand/src/rpc/lane.rs: "2d58591cc53eb13a4243ab4699e0bd94fdcb3665"
   crates/foremand/src/core/auth.rs: "70e7299e92f801ebac7a03bb6851be4d2db25116"
   crates/foreman-brokerd/src/capability.rs: "b1acf7327196cb897cf66bb0f765333296cad976"

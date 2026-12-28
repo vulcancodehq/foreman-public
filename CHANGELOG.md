@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.336.0 — 2026-12-28
+
+### fix(relay): remove markPullRequestReadyForReview from lane GraphQL allowlist
+
+#### What changed
+
+`foreman-relayd` no longer allowlists the GraphQL `markPullRequestReadyForReview` mutation. Any lane request carrying it fails closed with `disallowed_operation` before fetching a lane token or forwarding to GitHub.
+
+#### Why
+
+The relay already enforces per-issue PR ownership for `relay.gh pr ready`, but the GraphQL allowlist let any lane bypass that guard by naming another pull request's node ID directly. No lane caller uses this mutation through `relay.graphql`; lanes mark their own issue's PR ready through the ownership-checked `relay.gh pr ready` path and founder-side `foremand` calls the mutation directly.
+
+#### Decisions
+
+Remove the unused mutation from the relay allowlist instead of adding GraphQL ownership lookups, so every target (cross-issue, issue 0, or unresolvable) is refused with no extra GitHub round trip.
+
+### test(broker): replace is_op_allowed oracle with static authorization matrix
+
+#### What changed
+
+- Added an exhaustive static `expected_op_allowed` table in `crates/foreman-brokerd/tests/broker_isolation.rs` and made `enforces_full_peercred_caller_authorization_matrix` assert every `(PeerRole, BrokerOp)` cell against it instead of production `is_op_allowed`.
+- Added a companion test comparing production `is_op_allowed` with the static table across every peer role and operation.
+
+#### Why
+
+The authorization matrix test previously used the production policy as its own oracle, so an accidental privilege grant in `is_op_allowed` would pass the test silently.
+
 ## 0.335.0 — 2026-12-28
 
 - feat(coordinatord): add extra\_required\_checks gate and head-bound check-failure wakes (#2173) ([0559984](https://github.com/vulcancodehq/foreman/commit/05599843269b0908d4abc4b173a4ecd973f0bbd9)).

@@ -999,6 +999,12 @@ fn a_clean_pull_is_merged_directly_only_outside_pr_only_mode() {
             );
             rig.provenance.record(NAME, PR, &rig.head, &id);
             rig.open_pull(false).await;
+            rig.github.state().check_runs.push(json!({
+                "name": "CI",
+                "head_sha": &rig.head,
+                "status": "completed",
+                "conclusion": "success",
+            }));
             rig.check("approval", "Pair review", "success").await;
             let params = RearmParams {
                 repo: NAME.into(),

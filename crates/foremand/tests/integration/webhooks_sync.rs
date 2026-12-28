@@ -2862,6 +2862,12 @@ async fn review_parking_finishes_on_github_merge_webhook_or_catchup() {
     for (pr, observation) in cases {
         let head = format!("{pr:040x}");
         let (id, process) = seed_approval_pr(daemon.core(), &github, pr, &head, &base).await;
+        github.state().check_runs.push(json!({
+            "name": "CI",
+            "head_sha": &head,
+            "status": "completed",
+            "conclusion": "success",
+        }));
         github.clear();
         let check_at = clock.get();
         let merged_at = check_at + 1;
@@ -3310,6 +3316,12 @@ async fn a_deliberate_disarm_holds_until_the_pr_is_armed_or_a_new_head_is_approv
     for (case, pr) in DISARM_CASES.iter().zip(1..) {
         let head = format!("{pr:040x}");
         let (id, _) = seed_approval_pr(daemon.core(), &github, pr, &head, &base).await;
+        github.state().check_runs.push(json!({
+            "name": "CI",
+            "head_sha": &head,
+            "status": "completed",
+            "conclusion": "success",
+        }));
         let at = foreman_store::format_rfc3339_utc(DISARMED_AT);
         let actor = |kind, login| json!({ "__typename": kind, "login": login });
         match case.by {

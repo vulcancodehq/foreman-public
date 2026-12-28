@@ -69,7 +69,7 @@ This array may be empty. Each entry has exactly `decision`, `summary`, non-empty
 `actions`, and optional `grant` (a lowercase kebab slug of at most 64 characters).
 Actions are acceptance-change, design-approval, design-adoption, visual-qa-override, pr-closure, implementation-choice, product-choice, issue-intake, organization-issue-intake, issue-closure,
 issue-closure-not-planned, issue-reclassification, recovery-followup and
-scope-amendment, retry-extension, main-revert, production-measurement and staged-verification. Product, external, spend and credential actions are reserved for
+scope-amendment, retry-extension, production-measurement and staged-verification. Product, external, spend and credential actions are reserved for
 the founder.
 
 The specification's Open questions table has `ID`, `Affected requirements`,

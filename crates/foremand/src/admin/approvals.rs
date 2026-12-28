@@ -2,9 +2,9 @@ use std::str::FromStr;
 
 use foreman_protocol::{
     ApprovalAction, ApprovalKind, ApprovalPushState, ApprovalRequestView, ApprovalState,
-    AuthorityAction, AuthorityCheckParams, AuthorityCheckResult, AuthorityDecisionKind,
-    FounderApprovalIdParams, FounderApprovalListParams, FounderApprovalListResult,
-    FounderApprovalRequestParams, FounderApprovalResult, is_sha40,
+    AuthorityCheckParams, AuthorityCheckResult, AuthorityDecisionKind, FounderApprovalIdParams,
+    FounderApprovalListParams, FounderApprovalListResult, FounderApprovalRequestParams,
+    FounderApprovalResult, Recorded, RecordedAuthorityAction, is_sha40,
 };
 use foreman_store::{ApprovalRecord, ApprovalUpdate, PullHeadSnapshot, format_rfc3339_utc};
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ pub(super) async fn dispatch(core: &DaemonCore, op: &str, params: Value) -> Disp
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredApprovalMeta {
-    action: AuthorityAction,
+    action: RecordedAuthorityAction,
     command: Vec<String>,
     expires_at: i64,
     #[serde(default)]
@@ -90,6 +90,7 @@ fn approval_view(
 
 fn retry_due(state: ApprovalState, m: &StoredApprovalMeta, now: i64) -> bool {
     state == ApprovalState::Pending
+        && m.action.active().is_some()
         && m.push_delivered_at.is_none()
         && m.push_attempts < APPROVAL_MAX_ATTEMPTS
         && m.push_last_attempt_at
@@ -258,6 +259,7 @@ fn matching_approval(
         || (params.kind == ApprovalKind::PublishRequiredStatus
             && snapshot.state == ApprovalState::Authorized);
     (active
+        && snapshot.meta.action.active().is_some()
         && row.kind == params.kind.as_str()
         && row.pr == params.pr
         && row.issue == params.issue
@@ -285,7 +287,7 @@ fn new_approval(
         ApprovalKind::DecidedStep => params.command.unwrap_or_default(),
     };
     let meta = StoredApprovalMeta {
-        action: params.action,
+        action: Recorded::Active(params.action),
         command,
         expires_at: now.saturating_add(APPROVAL_LIFETIME_SECS),
         closed_at: None,
@@ -375,6 +377,9 @@ fn apply_approval_op(
     }
     if snapshot.state == ApprovalState::Expired {
         return Err("request-lapsed");
+    }
+    if snapshot.meta.action.active().is_none() {
+        return Err("retired-action");
     }
     let (required_state, next_state, action, refusal) = match op {
         Op::Attempted | Op::Delivered => {

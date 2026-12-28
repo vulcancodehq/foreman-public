@@ -21,8 +21,7 @@ pub(crate) use decisions::{
 pub(crate) use hold::{PlannedHoldBody, plan_hold_body};
 pub(crate) use markers::{
     body_revision, branch_issue, decide_marker, format_authority_receipt, intake_marker,
-    is_incident_identity, is_incident_repair, is_lowercase_slug, is_question_id,
-    parse_incident_markers, with_incident_marker,
+    is_lowercase_slug, is_question_id,
 };
 pub(crate) use sections::{
     format_design_foreman_yaml, line_starts, newline_of, replace_foreman_section, splice,

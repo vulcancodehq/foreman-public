@@ -2,7 +2,7 @@ use super::choices::{is_decision_heading, provenance_lines};
 use super::draft::{DraftDecision, ParsedDraft, is_valid_dated_decision_heading};
 use super::lane::write_foreman_block;
 use crate::error::{ForemandError, ForemandResult};
-use crate::tracker_body::{line_starts, newline_of, parse_incident_markers, splice};
+use crate::tracker_body::{line_starts, newline_of, splice};
 use foreman_contract::body::{
     Heading, compute_spec_hash, heading_matches, headings, normalize_lines,
 };
@@ -296,8 +296,7 @@ impl<'a> BodyEditor<'a> {
     fn put(&mut self, section: &str, span: std::ops::Range<usize>, text: String) {
         let eol = self.eol;
         let before = &self.body[span.clone()];
-        let cleaned = strip_intake(&text);
-        let mut after = retain_incidents(before, cleaned, eol);
+        let mut after = strip_intake(&text);
         if span.start > 0
             && span.is_empty()
             && !matches!(
@@ -363,32 +362,6 @@ fn retain_provenance(before: &str, after: &str) -> String {
         missing.join("\n")
     } else {
         format!("{after}\n\n{}", missing.join("\n"))
-    }
-}
-
-fn retain_incidents(before: &str, after: String, eol: &str) -> String {
-    let retained: HashSet<_> = parse_incident_markers(&after)
-        .into_iter()
-        .map(|marker| (marker.key, marker.fingerprint))
-        .collect();
-    let missing: Vec<_> = parse_incident_markers(before)
-        .into_iter()
-        .filter(|m| !retained.contains(&(m.key.clone(), m.fingerprint.clone())))
-        .map(|m| {
-            format!(
-                "<!-- foreman-incident: key={} fingerprint={} -->",
-                m.key, m.fingerprint
-            )
-        })
-        .collect();
-    if missing.is_empty() {
-        after
-    } else {
-        format!(
-            "{}{eol}{eol}{}{eol}{eol}",
-            after.trim_end(),
-            missing.join(eol)
-        )
     }
 }
 

@@ -1,7 +1,5 @@
-//! Default-branch health and release lifecycle classification, incident
-//! fingerprinting, and incident-to-issue binding.
-
-use std::collections::BTreeSet;
+//! Default-branch health and release lifecycle classification and incident
+//! fingerprinting.
 
 use foreman_protocol::HealthFailureKind;
 use regex::Regex;
@@ -10,7 +8,6 @@ use serde_json::Value;
 
 use crate::config::{CheckEntry, ForemanConfig, parse_yaml_to_json};
 use crate::sha256::sha256_hex;
-use crate::snapshot::{Issue, Snapshot};
 
 /// PR-only check contexts associated with Visual QA.
 pub const VISUAL_QA_CONTEXTS: [&str; 2] = ["Visual QA", "Visual QA classification"];
@@ -914,62 +911,6 @@ pub fn main_incidents(health: &MainHealth) -> Vec<Incident> {
     out
 }
 
-/// Computes the incident key from its repository and failing check identities across commits.
-pub fn incident_key(incident: &Incident) -> String {
-    let unique: BTreeSet<String> = incident
-        .checks
-        .iter()
-        .map(|c| format!("{}\t{}", c.name, c.issuer))
-        .collect();
-    let checks = unique.into_iter().collect::<Vec<_>>().join("\n");
-    let suffix = if incident.truncated {
-        "\ntruncated"
-    } else {
-        ""
-    };
-    let preimage = format!(
-        "{}\n{}{}",
-        incident.repo.to_ascii_lowercase(),
-        checks,
-        suffix
-    );
-    format!("sha256:{}", sha256_hex(preimage.as_bytes()))
-}
-
-/// Formats the HTML comment marker embedded in incident repair issues.
-pub fn incident_marker(key: &str, fingerprint: &str) -> String {
-    format!("<!-- foreman-incident: key={key} fingerprint={fingerprint} -->")
-}
-
-/// Parsed incident marker from an issue body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncidentMarker {
-    pub key: String,
-    pub fingerprint: String,
-}
-
-/// Parses all `<!-- foreman-incident: key=... fingerprint=... -->` markers from `body`.
-pub fn parse_incident_markers(body: &str) -> Vec<IncidentMarker> {
-    let re = static_regex!(
-        r"(?m)^<!-- foreman-incident: key=(sha256:[a-f0-9]{64}) fingerprint=(sha256:[a-f0-9]{64}) -->\r?$"
-    );
-    re.captures_iter(body)
-        .map(|caps| IncidentMarker {
-            key: caps[1].to_owned(),
-            fingerprint: caps[2].to_owned(),
-        })
-        .collect()
-}
-
-/// Returns true when an issue is a p0 Bug eligible to bind a main-branch incident.
-pub fn is_incident_repair(issue: &Issue) -> bool {
-    issue
-        .issue_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("bug"))
-        && issue.has_label("priority: p0")
-}
-
 /// Awaiting-health detail on an unfiled incident when a newer commit is pending/missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwaitingHealth {
@@ -996,75 +937,6 @@ pub struct BoundIncident {
     pub issue: Option<u64>,
     pub status: IncidentBindingStatus,
     pub awaiting: Option<AwaitingHealth>,
-}
-
-/// Binds each active incident to the lowest-numbered matching p0 Bug issue (by fingerprint,
-/// then by key), or reports `awaiting-health` / `unfiled`.
-pub fn bind_incidents(
-    snapshot: &Snapshot,
-    incidents: &[Incident],
-    health: Option<&MainHealth>,
-) -> Vec<BoundIncident> {
-    let mut repairs: Vec<(&Issue, Vec<IncidentMarker>)> = snapshot
-        .issues
-        .iter()
-        .filter(|i| is_incident_repair(i))
-        .map(|i| (i, parse_incident_markers(&i.body)))
-        .collect();
-    repairs.sort_by_key(|(i, _)| i.number);
-
-    incidents
-        .iter()
-        .map(|inc| {
-            let key = incident_key(inc);
-            let bound = repairs
-                .iter()
-                .find(|(_, markers)| markers.iter().any(|m| m.fingerprint == inc.fingerprint))
-                .or_else(|| {
-                    repairs
-                        .iter()
-                        .find(|(_, markers)| markers.iter().any(|m| m.key == key))
-                })
-                .map(|(issue, _)| issue.number);
-
-            let latest = match inc.kind {
-                HealthFailureKind::Release => health
-                    .and_then(|h| h.release.as_ref())
-                    .and_then(|r| r.latest.as_ref()),
-                _ => health.and_then(|h| h.latest.as_ref()),
-            };
-            let awaiting = latest
-                .filter(|l| {
-                    l.commit != inc.commit
-                        && matches!(
-                            l.status,
-                            CommitHealthStatus::Pending | CommitHealthStatus::Missing
-                        )
-                })
-                .map(|l| AwaitingHealth {
-                    commit: l.commit.clone(),
-                    status: l.status,
-                });
-
-            let status = if bound.is_some() {
-                IncidentBindingStatus::Filed
-            } else if awaiting.is_some() {
-                IncidentBindingStatus::AwaitingHealth
-            } else {
-                IncidentBindingStatus::Unfiled
-            };
-
-            BoundIncident {
-                fingerprint: inc.fingerprint.clone(),
-                commit: inc.commit.clone(),
-                kind: inc.kind,
-                key,
-                issue: bound,
-                status,
-                awaiting,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

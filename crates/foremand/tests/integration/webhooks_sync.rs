@@ -4619,7 +4619,6 @@ impl IssueOrderingRig {
                 issue,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels,

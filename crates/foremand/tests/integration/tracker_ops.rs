@@ -771,7 +771,6 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
             },
             parent,
             body: sample_body(),
-            incident: None,
         },
     };
     let dry_create = handle_issue_write(&core, create(true, None)).await.unwrap();
@@ -828,7 +827,6 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 linkage: IssueLinkage::None,
                 parent: None,
                 body: sample_body(),
-                incident: None,
             },
         },
     )
@@ -847,7 +845,6 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 issue: 1,
                 body: Some(sample_body()),
                 expect_revision: Some("0".repeat(64)),
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels: vec![],
@@ -873,7 +870,6 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 issue: 1,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: Some("needs: decision".into()),
                 set_labels: vec!["priority: p0".into()],
@@ -1137,7 +1133,6 @@ async fn issue_write_lifecycle_dry_run_url_encoding_conflict_and_unconfigured_wr
                 issue: 1,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: Some("needs: decision".into()),
                 remove_label: None,
                 set_labels: vec![],
@@ -1173,7 +1168,6 @@ async fn issue_writes_keep_what_changed_on_github_during_the_command() {
         issue,
         body: None,
         expect_revision: None,
-        incident: None,
         add_label: None,
         remove_label: None,
         set_labels,
@@ -1279,7 +1273,6 @@ async fn answer_question(
             summary: "Pick X".into(),
             body: "X is safer.".into(),
             basis: AuthorityBasis::Founder,
-            reland: None,
             expect_revision: Some(sha256_hex(body.as_bytes())),
             dry_run: false,
         },
@@ -1460,7 +1453,6 @@ async fn a_gate_stays_once_the_body_that_cleared_it_was_overwritten() {
         issue: 1,
         body: None,
         expect_revision: None,
-        incident: None,
         add_label: None,
         remove_label: Some("needs: decision".into()),
         set_labels,
@@ -1579,7 +1571,6 @@ async fn issue_writes_undone_on_github_are_not_reported_as_done() {
         issue,
         body: None,
         expect_revision: None,
-        incident: None,
         add_label: None,
         remove_label: None,
         set_labels: vec![],
@@ -1706,7 +1697,6 @@ async fn a_new_issue_keeps_the_version_a_webhook_brought_first() {
                 linkage: IssueLinkage::None,
                 parent: None,
                 body: sample_body(),
-                incident: None,
             },
         },
     )
@@ -1806,106 +1796,6 @@ async fn live_issue_shape_takes_precedence_over_cached_sub_issues() {
             writer.write_count() > 0,
             expected == IssueWriteAction::Reclassified
         );
-    }
-}
-
-#[tokio::test]
-async fn main_revert_requires_live_relanding_state_and_blocker() {
-    let dir = TempDir::new().unwrap();
-    let clock = Arc::new(TestClock::new(1_800_000_000));
-    let writer = Arc::new(MockTrackerClient::new(100));
-    let core = make_core(&dir, clock, Some(Arc::clone(&writer)));
-    let repo = "acme/app";
-    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
-    grant(
-        &core,
-        repo,
-        "main-revert-test",
-        vec![AuthorityAction::MainRevert],
-        None,
-    )
-    .await;
-    let incident_marker = foreman_contract::health::incident_marker(
-        &format!("sha256:{}", "a".repeat(64)),
-        &format!("sha256:{}", "b".repeat(64)),
-    );
-    let body = format!(
-        "{}\n### Decision needed, 2026-12-12 (Q1; founder)\n\nRevert?\n\n\
-         <!-- foreman-parked: main-revert -->\n\n{incident_marker}\n",
-        sample_body()
-    );
-    seed_issue(
-        &core,
-        Some(&writer),
-        (repo, 5),
-        ("Task", &[]),
-        &sample_body(),
-    )
-    .await;
-    core.store
-        .upsert_issue_relation(
-            repo,
-            IssueRelation {
-                parent_or_blocked: 5,
-                child_or_blocker: 2,
-                kind: IssueRelationKind::BlockedBy,
-            },
-        )
-        .await
-        .unwrap();
-
-    missing_github_issue(&writer, 999);
-    for (number, state, blocked, expected) in [
-        (999, None, false, DecideStatus::Refused),
-        (5, Some("CLOSED"), true, DecideStatus::Refused),
-        (5, Some("OPEN"), false, DecideStatus::Refused),
-        (6, Some("OPEN"), true, DecideStatus::Answered),
-    ] {
-        seed_issue(
-            &core,
-            Some(&writer),
-            (repo, 2),
-            ("Bug", &["priority: p0", "needs: decision"]),
-            &body,
-        )
-        .await;
-        if let Some(state) = state {
-            let mut target = MockIssue::task(number, &sample_body(), &[]);
-            target.node["state"] = json!(state);
-            if blocked {
-                target.node["blockedBy"]["nodes"] =
-                    json!([{ "number": 2, "repository": { "nameWithOwner": repo } }]);
-            }
-            writer.seed_issue(repo, number, target);
-        }
-        writer.clear();
-        let out = handle_decide(
-            &core,
-            DecideParams {
-                repo: repo.into(),
-                issue: 2,
-                question: "Q1".into(),
-                summary: "Revert the breaking change".into(),
-                body: "Restore service.".into(),
-                basis: AuthorityBasis::Action {
-                    action: AuthorityAction::MainRevert,
-                },
-                reland: Some(number),
-                expect_revision: Some(sha256_hex(body.as_bytes())),
-                dry_run: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            out.status, expected,
-            "re-landing #{number} state={state:?} blocked={blocked}: {:?}",
-            out.reasons
-        );
-        assert_eq!(writer.write_count() > 0, expected == DecideStatus::Answered);
-        if state.is_none() {
-            assert_eq!(out.reasons, ["re-landing issue is not found"]);
-        }
     }
 }
 
@@ -2079,7 +1969,6 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             basis: AuthorityBasis::Action {
                 action: AuthorityAction::ImplementationChoice,
             },
-            reland: None,
             expect_revision: Some(rev.clone()),
             dry_run: false,
         },
@@ -2108,7 +1997,6 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             basis: AuthorityBasis::Action {
                 action: AuthorityAction::ImplementationChoice,
             },
-            reland: None,
             expect_revision: Some(rev),
             dry_run: false,
         },
@@ -2562,7 +2450,6 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
             summary: "Pick X".into(),
             body: "X is safer.".into(),
             basis: AuthorityBasis::Founder,
-            reland: None,
             expect_revision: Some(stale_rev),
             dry_run: false,
         },
@@ -2597,7 +2484,6 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
             summary: "Pick X".into(),
             body: "X is safer.".into(),
             basis: AuthorityBasis::Founder,
-            reland: None,
             expect_revision: Some(live_rev),
             dry_run: false,
         },
@@ -2637,7 +2523,6 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
             summary: "Pick X".into(),
             body: "X is safer.".into(),
             basis: AuthorityBasis::Founder,
-            reland: None,
             expect_revision: Some(sha256_hex(orig_body.as_bytes())),
             dry_run: false,
         },
@@ -2713,7 +2598,6 @@ async fn live_reads_concurrent_edit_detection_null_gql_ids_and_partial_step_pers
                 issue: 4,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels: vec![],
@@ -2820,7 +2704,6 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 issue: 1,
                 body: Some(after),
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels: vec![],
@@ -2866,7 +2749,6 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 issue: 2,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels: vec!["spec: draft".into()],
@@ -2913,7 +2795,6 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 },
                 parent: None,
                 body: sample_body(),
-                incident: None,
             },
         },
     )

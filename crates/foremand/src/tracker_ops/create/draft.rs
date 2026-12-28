@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use foreman_protocol::{BlockerRef, FilingBasis, IncidentBinding, IssueLinkage, IssueWriteOp};
+use foreman_protocol::{BlockerRef, FilingBasis, IssueLinkage, IssueWriteOp};
 
 use crate::error::ForemandResult;
-use crate::tracker_body::{is_incident_identity, validate_single_line, with_incident_marker};
+use crate::tracker_body::validate_single_line;
 use crate::tracker_ops::{invalid, require_pos};
 
 const EXCLUDED_LABELS: [&str; 4] = [
@@ -23,7 +23,6 @@ pub(super) struct IssueDraft {
     pub prerequisite: Option<(u64, String)>,
     pub parent: Option<u64>,
     pub body: String,
-    pub incident: Option<IncidentBinding>,
 }
 
 impl IssueDraft {
@@ -32,7 +31,7 @@ impl IssueDraft {
         vocab: &HashSet<String>,
         reasons: &mut Vec<String>,
     ) -> ForemandResult<Self> {
-        let mut draft = match op {
+        let draft = match op {
             IssueWriteOp::Create {
                 basis,
                 title,
@@ -42,9 +41,8 @@ impl IssueDraft {
                 linkage,
                 parent,
                 body,
-                incident,
             } => {
-                validate_managed(&issue_type, &labels, basis, incident.as_ref(), reasons);
+                validate_managed(&issue_type, &labels, reasons);
                 validate_labels(&labels, vocab, LabelPolicy::Managed, reasons);
                 let mut draft = Self {
                     title,
@@ -53,7 +51,6 @@ impl IssueDraft {
                     milestone,
                     parent,
                     body,
-                    incident,
                     ..Self::default()
                 };
                 draft.set_linkage(linkage, basis)?;
@@ -106,9 +103,6 @@ impl IssueDraft {
             _ => unreachable!(),
         };
         draft.validate_fields(reasons)?;
-        if draft.incident.is_some() {
-            draft.body = with_incident_marker(&draft.body, draft.incident.as_ref());
-        }
         Ok(draft)
     }
 
@@ -165,33 +159,12 @@ fn validate_epic(
     validate_labels(labels, vocab, LabelPolicy::Epic, reasons);
 }
 
-fn validate_managed(
-    issue_type: &str,
-    labels: &[String],
-    basis: FilingBasis,
-    incident: Option<&IncidentBinding>,
-    reasons: &mut Vec<String>,
-) {
+fn validate_managed(issue_type: &str, labels: &[String], reasons: &mut Vec<String>) {
     if !matches!(issue_type, "Task" | "Bug" | "Feature") {
         reasons.push("type must be Task, Bug or Feature".to_owned());
     }
     if labels.is_empty() {
         reasons.push("at least one label is required".to_owned());
-    }
-    if (basis == FilingBasis::Incident) != incident.is_some() {
-        reasons.push(
-            "incident basis requires --incident and --incident-key and vice versa".to_owned(),
-        );
-    }
-    if let Some(inc) = incident
-        && (!is_incident_identity(&inc.fingerprint)
-            || !is_incident_identity(&inc.key)
-            || issue_type != "Bug"
-            || !labels.iter().any(|l| l == "priority: p0"))
-    {
-        reasons.push(
-            "incident filing requires paired sha256 identities and a priority: p0 Bug".to_owned(),
-        );
     }
 }
 

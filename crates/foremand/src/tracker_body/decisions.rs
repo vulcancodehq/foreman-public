@@ -361,18 +361,12 @@ fn insert_answer(
 }
 
 fn answer_lines(params: &DecideParams, evidence: &str, marker: String) -> Vec<String> {
-    let mut lines = vec![params.body.clone(), String::new(), evidence.to_owned()];
-    if matches!(
-        params.basis,
-        AuthorityBasis::Action {
-            action: AuthorityAction::MainRevert
-        }
-    ) && let Some(reland) = params.reland
-    {
-        lines.push(format!("Reland: #{reland}"));
-    }
-    lines.push(marker);
-    lines
+    vec![
+        params.body.clone(),
+        String::new(),
+        evidence.to_owned(),
+        marker,
+    ]
 }
 
 fn resolves_question(candidate: &str, question: &str, decision_id: &str) -> bool {

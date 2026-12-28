@@ -14,9 +14,9 @@ use foreman_contract::goal::{
     prerequisite_closure, resolve_goal, resolve_goal_including_closed,
 };
 use foreman_contract::health::{
-    CheckPolicy, CommitHealthStatus, CompletedHealthStatus, HealthPolicy, IncidentBindingStatus,
-    ReleaseHealthPolicy, WatchCheck, WatchCommit, bind_incidents, build_incident, classify_commit,
-    classify_release, health_policy, incident_key, incident_marker, main_health, main_incidents,
+    CheckPolicy, CommitHealthStatus, CompletedHealthStatus, HealthPolicy, ReleaseHealthPolicy,
+    WatchCheck, WatchCommit, build_incident, classify_commit, classify_release, health_policy,
+    main_health, main_incidents,
 };
 use foreman_contract::planner::state::{
     DerivedState, derive_states, next_date_gate, stale_reasons,
@@ -833,10 +833,6 @@ fn incident_truncation_uses_locale_compare_order_retaining_a_through_j_over_uppe
         retained,
         vec!["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
     );
-
-    let key = incident_key(&inc);
-    assert!(key.starts_with("sha256:"));
-    assert_eq!(key.len(), 7 + 64);
 }
 
 #[test]
@@ -1198,7 +1194,7 @@ fn goal_selectors_or_within_a_dimension_and_and_across_dimensions() {
 }
 
 #[test]
-fn health_and_release_classification_fingerprints_and_binding() {
+fn health_and_release_classification_fingerprints() {
     let policy = HealthPolicy {
         checks: vec![CheckEntry::Qualified {
             name: "check".to_owned(),
@@ -1312,44 +1308,7 @@ fn health_and_release_classification_fingerprints_and_binding() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].kind, HealthFailureKind::Release);
 
-    let key = incident_key(&active[0]);
-    let marker = incident_marker(&key, &active[0].fingerprint);
     let cfg = "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\ncontrol_issue: 1\nrelease:\n  checks: [release]\n";
-    let mut bug = ready_issue(
-        20,
-        "Fix release",
-        &["area: app", "priority: p0", "spec: ready"],
-        "src/release.ts",
-    );
-    bug.issue_type = Some("Bug".to_owned());
-    bug.body.push('\n');
-    bug.body.push_str(&marker);
-    bug.body.push('\n');
-    let mut snap = base_snapshot(cfg, vec![bug], vec![]);
-    snap.repo = "o/r".to_owned();
-    snap.main_commits = Some(vec![MainCommit {
-        oid: "bbbbbbb".to_owned(),
-        checks: vec![
-            SnapshotCheck {
-                name: "check".to_owned(),
-                state: "SUCCESS".to_owned(),
-                issuer: Some("github-actions".to_owned()),
-                ..SnapshotCheck::default()
-            },
-            SnapshotCheck {
-                name: "release".to_owned(),
-                state: "FAILURE".to_owned(),
-                issuer: Some("github-actions".to_owned()),
-                ..SnapshotCheck::default()
-            },
-        ],
-    }]);
-
-    let bound = bind_incidents(&snap, &active, Some(&health));
-    assert_eq!(bound.len(), 1);
-    assert_eq!(bound[0].status, IncidentBindingStatus::Filed);
-    assert_eq!(bound[0].issue, Some(20));
-
     let parsed_cfg = parse_config(cfg).expect("valid config");
     let derived_policy = health_policy(&parsed_cfg, None);
     assert!(derived_policy.release.is_some());
@@ -1388,7 +1347,11 @@ fn only_open_p0_bugs_stop_admission_while_default_branch_failures_stay_advisory(
             .any(|s| !matches!(*s, "SUCCESS" | "SKIPPED"));
         assert_eq!(incidents.len(), usize::from(failing), "{check}/{release}");
         let marker = incidents.first().map_or_else(String::new, |incident| {
-            incident_marker(&incident_key(incident), &incident.fingerprint)
+            format!(
+                "<!-- foreman-incident: key=sha256:{} fingerprint={} -->",
+                "a".repeat(64),
+                incident.fingerprint
+            )
         });
 
         for (bug_labels, stopped) in [

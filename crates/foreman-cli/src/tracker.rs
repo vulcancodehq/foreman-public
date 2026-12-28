@@ -13,11 +13,11 @@ use foreman_protocol::{
     AppendQuestionTarget, AuthorityAction, AuthorityBasis, BlockerRef, DecideParams, DecideResult,
     DecideStatus, DecisionAuthor, DesignAction, DesignEligibility, DesignMode, DesignParams,
     DesignResult, DisarmAction, DisarmParams, DisarmResult, EXIT_FINDINGS, EXIT_OK,
-    EXIT_USAGE_OR_ERROR, FilingBasis, HoldParams, HoldResult, HoldStatus, IncidentBinding,
-    IssueCloseMode, IssueIntakeParams, IssueIntakeResult, IssueIntakeTarget, IssueLinkage,
-    IssueWriteAction, IssueWriteOp, IssueWriteParams, IssueWriteResult, PrCloseAction,
-    PrCloseParams, PrCloseResult, PrReadyAction, PrReadyParams, PrReadyResult, QuestionOwner,
-    RearmAction, RearmParams, RearmResult, RetireAction, RetireParams, RetireResult, TrackerKind,
+    EXIT_USAGE_OR_ERROR, FilingBasis, HoldParams, HoldResult, HoldStatus, IssueCloseMode,
+    IssueIntakeParams, IssueIntakeResult, IssueIntakeTarget, IssueLinkage, IssueWriteAction,
+    IssueWriteOp, IssueWriteParams, IssueWriteResult, PrCloseAction, PrCloseParams, PrCloseResult,
+    PrReadyAction, PrReadyParams, PrReadyResult, QuestionOwner, RearmAction, RearmParams,
+    RearmResult, RetireAction, RetireParams, RetireResult, TrackerKind,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -196,10 +196,6 @@ pub(crate) struct IssueWriteArgs {
     prerequisite_of: Option<u64>,
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
-    #[arg(long, value_name = "SHA256")]
-    incident: Option<String>,
-    #[arg(long, value_name = "SHA256")]
-    incident_key: Option<String>,
     #[arg(long, value_name = "AUTHOR")]
     by: Option<String>,
     #[arg(long, value_name = "TEXT")]
@@ -254,19 +250,6 @@ struct CloseFlags {
     not_planned: bool,
     #[arg(long, value_name = "ISSUE")]
     duplicate_of: Option<u64>,
-}
-
-fn build_incident(
-    incident: Option<String>,
-    incident_key: Option<String>,
-) -> Result<Option<IncidentBinding>, CliError> {
-    match (incident, incident_key) {
-        (None, None) => Ok(None),
-        (Some(fingerprint), Some(key)) => Ok(Some(IncidentBinding { fingerprint, key })),
-        _ => Err(CliError::usage(
-            "--incident and --incident-key must be supplied together",
-        )),
-    }
 }
 
 pub(crate) fn run_issue_write(rpc: RpcOptions<'_>, args: IssueWriteArgs) -> Result<i32, CliError> {
@@ -353,7 +336,7 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         ));
     }
     let basis_raw = args.basis.as_deref().ok_or_else(|| {
-        CliError::usage("issue creation requires --basis <blocking|incident|founder-request>")
+        CliError::usage("issue creation requires --basis <blocking|founder-request>")
     })?;
     let basis: FilingBasis = parse_enum(basis_raw, "--basis")?;
     let title = args
@@ -384,12 +367,10 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         if args.blocked_by.is_some()
             || args.prerequisite_of.is_some()
             || args.reason.is_some()
-            || args.incident.is_some()
-            || args.incident_key.is_some()
             || args.parent.is_some()
         {
             return Err(CliError::usage(
-                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, --incident, and --parent",
+                "Epic creation refuses --blocked-by, --prerequisite-of, --reason, and --parent",
             ));
         }
         IssueWriteOp::CreateEpic {
@@ -409,7 +390,6 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             .map(|b| parse_blocker(b, "--blocked-by"))
             .transpose()?;
         let linkage = issue_linkage(blocked_by, args.prerequisite_of, args.reason)?;
-        let incident = build_incident(args.incident, args.incident_key)?;
         IssueWriteOp::Create {
             basis,
             title,
@@ -419,7 +399,6 @@ fn issue_create(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
             linkage,
             parent: args.parent,
             body,
-            incident,
         }
     };
     Ok(op)
@@ -593,7 +572,6 @@ fn issue_edit(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         .as_deref()
         .map(|spec| read_body_file(spec, "--body-file"))
         .transpose()?;
-    let incident = build_incident(args.incident, args.incident_key)?;
     let add_blocked_by = args
         .add_blocked_by
         .as_deref()
@@ -608,7 +586,6 @@ fn issue_edit(args: IssueWriteArgs) -> Result<IssueWriteOp, CliError> {
         issue,
         body,
         expect_revision: args.expect_revision,
-        incident,
         add_label: args.add_label,
         remove_label: args.remove_label,
         set_labels: args.set_labels,
@@ -660,8 +637,6 @@ pub(crate) struct DecideArgs {
     founder: bool,
     #[arg(long, value_name = "CLASS")]
     action: Option<String>,
-    #[arg(long, value_name = "ISSUE")]
-    reland: Option<u64>,
     #[arg(long, value_name = "SHA256")]
     expect_revision: Option<String>,
     #[arg(long)]
@@ -684,7 +659,6 @@ pub(crate) fn run_decide(rpc: RpcOptions<'_>, args: DecideArgs) -> Result<i32, C
             summary: args.summary,
             body,
             basis,
-            reland: args.reland,
             expect_revision: args.expect_revision,
             dry_run: args.dry_run,
         },

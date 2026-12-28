@@ -1,7 +1,7 @@
 use foreman_protocol::{
     AuthorityAction, AuthorityGrantParams, AuthorityGrantView, AuthorityMutationResult,
     AuthorityMutationStatus, AuthorityRefusalReason, AuthorityRevokeParams, AuthorityUpdateParams,
-    StagingReason,
+    Recorded, RecordedAuthorityAction, StagingReason,
 };
 use foreman_store::{
     AuthorityGrantRecord, AuthorityGrantRevokeRequest, AuthorityGrantUpdateRequest,
@@ -45,16 +45,16 @@ fn validate_grant_id(id: &str) -> ForemandResult<String> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredGrantScope {
+struct StoredGrantScope<A> {
     revision: i64,
     updated_at: String,
     #[serde(flatten)]
-    spec: GrantScopeSpec,
+    spec: GrantScopeSpec<A>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct GrantScopeSpec {
-    actions: Vec<AuthorityAction>,
+struct GrantScopeSpec<A> {
+    actions: Vec<A>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subjects: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,10 +70,10 @@ struct GrantScopeSpec {
 }
 
 fn build_grant_scope(
-    mut spec: GrantScopeSpec,
+    mut spec: GrantScopeSpec<AuthorityAction>,
     revision: i64,
     updated_at: String,
-) -> ForemandResult<StoredGrantScope> {
+) -> ForemandResult<StoredGrantScope<AuthorityAction>> {
     use AuthorityAction as Action;
 
     if spec.actions.is_empty() {
@@ -145,7 +145,7 @@ fn build_grant_scope(
 }
 
 pub(super) fn grant_to_view(rec: &AuthorityGrantRecord) -> ForemandResult<AuthorityGrantView> {
-    let StoredGrantScope {
+    let StoredGrantScope::<RecordedAuthorityAction> {
         revision,
         updated_at,
         spec,
@@ -266,15 +266,18 @@ fn updated_grant_scope(
 ) -> ForemandResult<(String, Option<i64>)> {
     use AuthorityAction as Action;
 
-    let StoredGrantScope {
+    let StoredGrantScope::<RecordedAuthorityAction> {
         revision,
         spec: previous_spec,
         ..
     } = serde_json::from_str(&previous.scope)?;
-    let actions = params.allow.unwrap_or_else(|| {
-        let mut actions = previous_spec.actions;
-        actions.extend(params.add_allow);
-        actions
+    let actions: Vec<Action> = params.allow.unwrap_or_else(|| {
+        previous_spec
+            .actions
+            .into_iter()
+            .filter_map(Recorded::active)
+            .chain(params.add_allow)
+            .collect()
     });
     let has_retry = actions.contains(&Action::RetryExtension);
     let has_org = actions.contains(&Action::OrganizationIssueIntake);
@@ -458,10 +461,10 @@ pub(super) fn grant_refusal(
     if record.expires_at.is_none_or(|exp| now >= exp) || now < record.created_at {
         return Err(Reason::Expired);
     }
-    let scope: StoredGrantScope =
+    let scope: StoredGrantScope<RecordedAuthorityAction> =
         serde_json::from_str(&record.scope).map_err(|_| Reason::ActionNotGranted)?;
     let spec = &scope.spec;
-    if !spec.actions.contains(&query.action) {
+    if !spec.actions.contains(&Recorded::Active(query.action)) {
         return Err(Reason::ActionNotGranted);
     }
     match query.action {

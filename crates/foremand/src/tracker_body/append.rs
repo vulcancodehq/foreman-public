@@ -75,7 +75,6 @@ fn validate_append_decision(summary: Option<&str>, text: &str) -> Result<(), Str
         for (action, extra) in [
             ("product-choice", " and its founder notice"),
             ("recovery-followup", ""),
-            ("main-revert", ""),
         ] {
             if rest
                 .split_once(&format!(", action {action}, decision "))

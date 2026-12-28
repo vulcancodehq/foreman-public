@@ -48,9 +48,8 @@ pub use goal::{
     resolve_goal_including_closed, validate_goal,
 };
 pub use health::{
-    BoundIncident, CommitHealthStatus, HealthPolicy, Incident, MainHealth, bind_incidents,
-    build_incident, classify_commit, classify_release, health_policy, incident_key, main_health,
-    main_incidents,
+    BoundIncident, CommitHealthStatus, HealthPolicy, Incident, MainHealth, build_incident,
+    classify_commit, classify_release, health_policy, main_health, main_incidents,
 };
 pub use lint::{ConfigSource, Finding, ItemClass, LintReport, RuleId, Severity, lint_snapshot};
 pub use planner::state::{DerivedIssueState, DerivedState, derive_states, next_date_gate};

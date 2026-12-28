@@ -158,7 +158,6 @@ async fn resolve_destination(
                         linkage: IssueLinkage::None,
                         parent: None,
                         body: body_marked,
-                        incident: None,
                     }
                 };
                 return create_destination(core, create_op, res).await;
@@ -294,7 +293,6 @@ async fn link_destination(
                 issue: res.source_issue,
                 body: None,
                 expect_revision: None,
-                incident: None,
                 add_label: None,
                 remove_label: None,
                 set_labels: vec![],

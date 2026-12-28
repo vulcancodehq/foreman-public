@@ -1,7 +1,5 @@
-use foreman_contract::{health, sha256::sha256_hex};
-use foreman_protocol::{
-    AuthorityBasis, AuthorityCheckResult, DecideParams, IncidentBinding, is_sha256_hex,
-};
+use foreman_contract::sha256::sha256_hex;
+use foreman_protocol::{AuthorityBasis, AuthorityCheckResult, DecideParams};
 use serde_json::json;
 
 use super::DecideAnswerInput;
@@ -18,10 +16,6 @@ pub(crate) fn is_question_id(s: &str) -> bool {
             && rest.bytes().all(|b| b.is_ascii_digit())
             && rest.parse::<u64>().is_ok_and(|n| n > 0)
     })
-}
-
-pub(crate) fn is_incident_identity(s: &str) -> bool {
-    s.strip_prefix("sha256:").is_some_and(is_sha256_hex)
 }
 
 pub(crate) fn is_lowercase_slug(s: &str) -> bool {
@@ -47,37 +41,6 @@ pub(crate) fn branch_issue(branch: &str) -> Option<u64> {
     num_str.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
-pub(crate) fn is_incident_repair(issue_type: Option<&str>, labels: &[String]) -> bool {
-    issue_type.is_some_and(|t| t.eq_ignore_ascii_case("bug"))
-        && labels
-            .iter()
-            .any(|l| l.eq_ignore_ascii_case("priority: p0"))
-}
-
-pub(crate) fn parse_incident_markers(body: &str) -> Vec<IncidentBinding> {
-    health::parse_incident_markers(body)
-        .into_iter()
-        .map(|marker| IncidentBinding {
-            key: marker.key,
-            fingerprint: marker.fingerprint,
-        })
-        .collect()
-}
-
-pub(crate) fn with_incident_marker(text: &str, incident: Option<&IncidentBinding>) -> String {
-    let Some(inc) = incident else {
-        return text.to_owned();
-    };
-    if text.trim().is_empty() || parse_incident_markers(text).contains(inc) {
-        return text.to_owned();
-    }
-    format!(
-        "{}\n\n{}\n",
-        text.trim_end(),
-        health::incident_marker(&inc.key, &inc.fingerprint)
-    )
-}
-
 pub(crate) fn intake_marker(repo: &str, subject: u64, destination: &str, key: &str) -> String {
     let payload = json!([
         repo.to_ascii_lowercase(),
@@ -99,7 +62,6 @@ pub(crate) fn decide_marker(input: DecideAnswerInput<'_>) -> String {
         summary,
         body,
         basis,
-        reland,
         ..
     } = params;
     let (who, basis_str) = match basis {
@@ -110,9 +72,6 @@ pub(crate) fn decide_marker(input: DecideAnswerInput<'_>) -> String {
     obj.insert("basis".into(), json!(basis_str));
     obj.insert("issue".into(), json!(issue));
     obj.insert("question".into(), json!(question));
-    if let Some(r) = reland {
-        obj.insert("reland".into(), json!(r));
-    }
     obj.insert("repo".into(), json!(repo.to_ascii_lowercase()));
     obj.insert("summary".into(), json!(summary));
     obj.insert("text".into(), json!(body));

@@ -668,7 +668,6 @@ export const grantableActions = [
   "recovery-followup",
   "scope-amendment",
   "retry-extension",
-  "main-revert",
   "production-measurement",
   "staged-verification",
 ];

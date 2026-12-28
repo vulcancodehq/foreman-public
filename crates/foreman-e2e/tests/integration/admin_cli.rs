@@ -4,7 +4,9 @@
 
 use std::fs;
 
-use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR};
+use foreman_contract::schema::validate_command_result;
+use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, NoticeKind};
+use foreman_qad::foreman_store::{AuthorityGrantRecord, NoticeRecord};
 use foreman_test_support::create_fifo;
 use foremand::test_support::InProcessForemand;
 use serde_json::{Value, json};
@@ -33,6 +35,164 @@ fn version_flag_supports_human_and_json_and_rejects_extra_flags() {
 
     let (code, _stdout, _stderr) = run_cli(None, &["--version", "--socket", "/tmp/x"]);
     assert_eq!(code, EXIT_USAGE_OR_ERROR);
+}
+
+#[test]
+fn retired_governance_history_survives_startup_and_retired_inputs_are_refused() {
+    let daemon = InProcessForemand::start();
+    let sock = Some(daemon.socket_path.as_path());
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("foreman.yml");
+    fs::write(
+        &cfg_path,
+        "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_cli(
+        sock,
+        &[
+            "register",
+            "acme/app",
+            "--default-branch",
+            "main",
+            "--default-sha",
+            &"a".repeat(40),
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{stderr}");
+    daemon.seed_ready_issue("acme/app", 1);
+
+    let now = daemon.now_unix();
+    let store = &daemon.daemon().core().store;
+    for (id, actions) in [
+        ("mixed", json!(["retry-extension", "main-revert"])),
+        ("retired-only", json!(["main-revert"])),
+    ] {
+        let scope = json!({
+            "revision": 1,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "actions": actions,
+            "retry_allowance": 2,
+        });
+        daemon
+            .block_on(store.create_authority_grant_checked(
+                AuthorityGrantRecord {
+                    grant_id: id.into(),
+                    repo: "acme/app".into(),
+                    scope: scope.to_string(),
+                    granted_by: "founder".into(),
+                    expires_at: Some(now + 86_400),
+                    revoked_at: None,
+                    created_at: now,
+                },
+                None,
+                "2026-12-01T00:00:00Z".into(),
+            ))
+            .unwrap();
+    }
+    let notice_id = "founder-notice:main-incident-step:0123456789abcdef01234567";
+    daemon
+        .block_on(store.upsert_notice(NoticeRecord {
+            notice_id: notice_id.into(),
+            repo: "acme/app".into(),
+            kind: NoticeKind::Health,
+            message: "revert merged".into(),
+            issue: None,
+            pr: None,
+            acknowledged: false,
+            created_at: now,
+            updated_at: now,
+        }))
+        .unwrap();
+
+    let ok = |args: &[&str]| -> Value {
+        let (code, stdout, stderr) = run_cli(sock, args);
+        assert_eq!(code, EXIT_OK, "{args:?}: {stderr}");
+        serde_json::from_str(&stdout).unwrap()
+    };
+    let startup = ok(&["bootstrap", "acme/app", "--startup", "--json"]);
+    validate_command_result("bootstrap-startup", &startup).unwrap();
+    let shown = ok(&["authority", "show", "acme/app", "--json"]);
+    assert_eq!(startup["authority"]["grants"], shown["grants"]);
+    let mut actions: Vec<_> = shown["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| grant["actions"].to_string())
+        .collect();
+    actions.sort();
+    assert_eq!(
+        actions,
+        [r#"["main-revert"]"#, r#"["retry-extension","main-revert"]"#]
+    );
+    let revoked = ok(&[
+        "authority",
+        "revoke",
+        "acme/app",
+        "--id",
+        "retired-only",
+        "--json",
+    ]);
+    assert_eq!(revoked["grant"]["actions"], json!(["main-revert"]));
+
+    let listed = ok(&["founder-notice", "acme/app", "--list", "--json"]);
+    validate_command_result("founder-notice", &listed).unwrap();
+    assert_eq!(listed["notices"][0]["cause"], "main-incident-step");
+    let acked = ok(&["founder-notice", "--ack", notice_id, "--json"]);
+    assert_eq!(acked["acknowledged"], true);
+
+    let body_path = tmp.path().join("body.md");
+    fs::write(&body_path, "## Goal\nDo work.\n").unwrap();
+    let body = body_path.to_str().unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let create = [
+        "issue-write",
+        "acme/app",
+        "--create",
+        "--title",
+        "t",
+        "--type",
+        "Bug",
+        "--body-file",
+        body,
+        "--dry-run",
+        "--basis",
+    ];
+    let decide = [
+        "decide",
+        "acme/app",
+        "1",
+        "--question",
+        "Q1",
+        "--summary",
+        "s",
+        "--body-file",
+        body,
+        "--dry-run",
+    ];
+    for (base, retired) in [
+        (
+            &["authority", "check", "acme/app"][..],
+            &["--action", "main-revert"][..],
+        ),
+        (&decide, &["--action", "main-revert"]),
+        (&decide, &["--founder", "--reland", "2"]),
+        (&create, &["incident"]),
+        (&create, &["blocking", "--incident", &digest]),
+        (&create, &["blocking", "--incident-key", &digest]),
+        (
+            &["founder-notice", "acme/app", "--message", "m"],
+            &["--cause", "main-incident-step"],
+        ),
+    ] {
+        let args = [base, retired].concat();
+        let (code, stdout, stderr) = run_cli(sock, &args);
+        assert_eq!(code, EXIT_USAGE_OR_ERROR, "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(!stderr.is_empty(), "{args:?}");
+    }
 }
 
 #[test]

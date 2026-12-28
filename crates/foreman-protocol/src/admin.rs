@@ -63,7 +63,6 @@ wire_enum!(
         RecoveryFollowup,
         ScopeAmendment,
         RetryExtension,
-        MainRevert,
         ProductionMeasurement,
         StagedVerification,
         Product,
@@ -96,7 +95,6 @@ impl AuthorityAction {
         Self::RecoveryFollowup,
         Self::ScopeAmendment,
         Self::RetryExtension,
-        Self::MainRevert,
     ];
 
     pub const fn is_reserved(self) -> bool {
@@ -106,6 +104,44 @@ impl AuthorityAction {
         )
     }
 }
+
+/// Value read back from storage: still active, or retired and refused as new input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Recorded<A, R> {
+    Active(A),
+    Retired(R),
+}
+
+impl<A, R> Recorded<A, R> {
+    pub fn active(self) -> Option<A> {
+        match self {
+            Self::Active(value) => Some(value),
+            Self::Retired(_) => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str
+    where
+        A: Into<&'static str>,
+        R: Into<&'static str>,
+    {
+        match self {
+            Self::Active(value) => value.into(),
+            Self::Retired(value) => value.into(),
+        }
+    }
+}
+
+wire_enum!(
+    /// Action class that stored grants may name but that authorizes nothing.
+    "kebab-case",
+    pub enum RetiredAuthorityAction {
+        MainRevert,
+    }
+);
+
+pub type RecordedAuthorityAction = Recorded<AuthorityAction, RetiredAuthorityAction>;
 
 wire_enum!(
     /// Delegated authority role assigned to a repository or organization scope.
@@ -191,7 +227,7 @@ pub struct AuthorityRefusalEntry {
 pub struct AuthorityGrantView {
     pub grant_id: String,
     pub repo: String,
-    pub actions: Vec<AuthorityAction>,
+    pub actions: Vec<RecordedAuthorityAction>,
     pub granted_by: String,
     pub revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,10 +568,19 @@ wire_enum!(
     pub enum FounderNoticeCause {
         PrCleanDisarmed,
         MainCiAdvisory,
-        MainIncidentStep,
         BlockedStep,
     }
 );
+
+wire_enum!(
+    /// Cause that stored founder notices may name but that no new notice accepts.
+    "kebab-case",
+    pub enum RetiredFounderNoticeCause {
+        MainIncidentStep,
+    }
+);
+
+pub type RecordedFounderNoticeCause = Recorded<FounderNoticeCause, RetiredFounderNoticeCause>;
 
 wire_enum!(
     "snake_case",
@@ -597,7 +642,7 @@ pub struct FounderNoticeListParams {
 pub struct FounderNoticeView {
     pub notice_id: String,
     pub repo: String,
-    pub cause: FounderNoticeCause,
+    pub cause: RecordedFounderNoticeCause,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
@@ -678,7 +723,7 @@ pub struct ApprovalRequestView {
     pub id: String,
     pub repo: String,
     pub kind: ApprovalKind,
-    pub action: AuthorityAction,
+    pub action: RecordedAuthorityAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -898,6 +943,20 @@ mod tests {
         assert_eq!(
             ApprovalKind::from_str("publish-required-status"),
             Ok(ApprovalKind::PublishRequiredStatus)
+        );
+        assert!(AuthorityAction::from_str("main-revert").is_err());
+        assert!(FounderNoticeCause::from_str("main-incident-step").is_err());
+        assert!(
+            serde_json::from_value::<AuthorityCheckParams>(
+                json!({ "repo": "acme/app", "action": "main-revert" })
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<FounderNoticeRecordParams>(json!({
+                "repo": "acme/app", "cause": "main-incident-step", "message": "m"
+            }))
+            .is_err()
         );
         assert!(
             serde_json::from_value::<LintParams>(json!({ "repo": "acme/app", "extra": 1 }))

@@ -957,7 +957,7 @@ fn online_plan_emits_excluded_labels_inside_plan_payload() -> Result<(), Box<dyn
                     "stopped": false,
                     "stops": [],
                     "incidents": [],
-                    "associated": false,
+                    "associated": true,
                     "eligible": [],
                     "excluded": [],
                 },

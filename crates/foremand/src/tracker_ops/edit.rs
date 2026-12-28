@@ -2,17 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use foreman_contract::vocab::{ISSUE_TYPES, vocabulary};
 use foreman_protocol::{
-    BlockerRef, IncidentBinding, IssueRelationKind, IssueWriteAction, IssueWriteOp,
-    IssueWriteResult,
+    BlockerRef, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult,
 };
 use foreman_store::{IssueRecord, RepoRecord};
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::plan_remove_label_op;
-use crate::tracker_body::{
-    body_revision, is_incident_identity, remaining_questions, with_incident_marker,
-};
+use crate::tracker_body::{body_revision, remaining_questions};
 
 use super::{
     EDIT_GATES, check_rev_format, has_label, invalid, is_open, load_issue_for_write, load_repo,
@@ -25,7 +22,6 @@ struct EditRequest {
     issue: u64,
     body: Option<String>,
     expect_revision: Option<String>,
-    incident: Option<IncidentBinding>,
     issue_type: Option<String>,
     milestone: Option<String>,
     labels: LabelRequest,
@@ -38,7 +34,6 @@ impl EditRequest {
             issue,
             body,
             expect_revision,
-            incident,
             add_label,
             remove_label,
             set_labels,
@@ -54,10 +49,8 @@ impl EditRequest {
         };
         require_pos(issue, "issue number")?;
         let revision = check_rev_format(expect_revision.as_deref())?;
-        if body.is_none() && (revision.is_some() || incident.is_some()) {
-            return Err(invalid(
-                "expect_revision and incident require a body update",
-            ));
+        if body.is_none() && revision.is_some() {
+            return Err(invalid("expect_revision requires a body update"));
         }
         for (number, name) in [(add_sub_issue, "add_sub_issue"), (parent, "parent")] {
             if let Some(number) = number {
@@ -81,7 +74,6 @@ impl EditRequest {
             issue,
             body,
             expect_revision,
-            incident,
             issue_type,
             milestone,
             labels: LabelRequest {
@@ -362,14 +354,6 @@ pub(super) async fn handle_issue_edit(
     let request = EditRequest::parse(op)?;
     let issue = request.issue;
     let mut res = new_iw_result(repo, dry_run, Some(issue));
-    if let Some(inc) = &request.incident
-        && (!is_incident_identity(&inc.fingerprint) || !is_incident_identity(&inc.key))
-    {
-        res.reasons
-            .push("incident filing requires paired sha256 identities".to_owned());
-        return Ok(res);
-    }
-
     let repo_rec = load_repo(core, repo).await?;
     let (mut rec, _) = load_issue_for_write(core, repo, issue, dry_run).await?;
     let revision = body_revision(&rec.body);
@@ -387,11 +371,8 @@ pub(super) async fn handle_issue_edit(
         )));
     }
 
-    let body = request
-        .body
-        .as_deref()
-        .map(|body| with_incident_marker(body, request.incident.as_ref()));
-    if let Some(body) = &body {
+    let body = request.body.as_deref();
+    if let Some(body) = body {
         if body.trim().is_empty() {
             res.reasons.push("body must not be empty".to_owned());
             return Ok(res);
@@ -401,7 +382,7 @@ pub(super) async fn handle_issue_edit(
             return Ok(res);
         }
     }
-    res.remaining = remaining_questions(body.as_deref().unwrap_or(&rec.body));
+    res.remaining = remaining_questions(body.unwrap_or(&rec.body));
     let labels = request.labels.plan(&repo_rec, &rec, &mut res)?;
     request.validate_fields(&mut res.reasons);
     let links = request.links.resolve(repo, issue)?;
@@ -409,7 +390,7 @@ pub(super) async fn handle_issue_edit(
         return Ok(res);
     }
     let edit = IssueEdit {
-        body: body.as_deref(),
+        body,
         issue_type: request.issue_type.as_deref(),
         milestone: request.milestone.as_deref(),
         labels,

@@ -28,7 +28,6 @@ fn append_decision_refuses_product_choice_and_recovery_receipts() {
     for action in [
         AuthorityAction::ProductChoice,
         AuthorityAction::RecoveryFollowup,
-        AuthorityAction::MainRevert,
     ] {
         let receipt = format_authority_receipt(&AuthorityCheckResult {
             action,

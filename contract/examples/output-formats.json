@@ -471,7 +471,7 @@
           "stopped": false,
           "stops": [],
           "incidents": [],
-          "associated": false,
+          "associated": true,
           "eligible": [],
           "excluded": []
         },

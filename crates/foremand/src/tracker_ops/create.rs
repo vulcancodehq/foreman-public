@@ -5,19 +5,18 @@ use std::collections::HashSet;
 use foreman_contract::vocab::vocabulary;
 use foreman_protocol::{
     HoldBodyStep, HoldLinkStep, HoldParams, HoldResult, HoldStatus, HoldSteps, HoldSummary,
-    IncidentBinding, IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult,
-    TrackerKind,
+    IssueRelationKind, IssueWriteAction, IssueWriteOp, IssueWriteResult, TrackerKind,
 };
 use foreman_store::IssueRecord;
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{CreatedIssue, GitHubGateway, NewIssue, store_created_issue};
-use crate::tracker_body::{is_incident_repair, parse_incident_markers, plan_hold_body};
+use crate::tracker_body::plan_hold_body;
 
 use super::{
-    foreman_block_json_for, handle_hold, is_closed, is_open, new_iw_result, parse_repo_cfg,
-    record_relation, today_utc, validate_blocker,
+    foreman_block_json_for, handle_hold, is_open, new_iw_result, parse_repo_cfg, record_relation,
+    today_utc, validate_blocker,
 };
 use draft::IssueDraft;
 
@@ -95,15 +94,9 @@ async fn reconcile_existing(
     res: &mut IssueWriteResult,
 ) -> ForemandResult<bool> {
     let existing = core.store.list_issues(&res.repo, None).await?;
-    if let Some(inc) = &draft.incident
-        && reuse_incident(&existing, inc, res)
-    {
-        return Ok(true);
-    }
     let normalized_body = |s: &str| s.replace("\r\n", "\n").trim_end().to_owned();
     let Some(duplicate) = existing.iter().find(|i| {
-        (draft.incident.is_none() || is_incident_repair(i.issue_type.as_deref(), &i.labels))
-            && i.title.trim() == draft.title.trim()
+        i.title.trim() == draft.title.trim()
             && normalized_body(&i.body) == normalized_body(&draft.body)
     }) else {
         return Ok(false);
@@ -135,51 +128,6 @@ async fn reconcile_existing(
         ));
     }
     Ok(true)
-}
-
-fn reuse_incident(
-    existing: &[IssueRecord],
-    binding: &IncidentBinding,
-    res: &mut IssueWriteResult,
-) -> bool {
-    let mut marked: Vec<_> = existing
-        .iter()
-        .filter(|i| is_incident_repair(i.issue_type.as_deref(), &i.labels))
-        .map(|i| (i, parse_incident_markers(&i.body)))
-        .collect();
-    marked.sort_by_key(|(i, _)| i.number);
-    if let Some((closed, _)) = marked.iter().find(|(i, markers)| {
-        is_closed(&i.state) && markers.iter().any(|m| m.fingerprint == binding.fingerprint)
-    }) {
-        res.issue = Some(closed.number);
-        res.reasons.push(format!(
-            "incident issue #{} is closed while the incident is open",
-            closed.number
-        ));
-        return true;
-    }
-    let open = |by_fingerprint| {
-        marked.iter().find(|(i, markers)| {
-            is_open(&i.state)
-                && markers.iter().any(|m| {
-                    if by_fingerprint {
-                        m.fingerprint == binding.fingerprint
-                    } else {
-                        m.key == binding.key
-                    }
-                })
-        })
-    };
-    if let Some((found, _)) = open(true).or_else(|| open(false)) {
-        res.action = IssueWriteAction::AlreadyFiled;
-        res.issue = Some(found.number);
-        res.url = Some(format!(
-            "https://github.com/{}/issues/{}",
-            res.repo, found.number
-        ));
-        return true;
-    }
-    false
 }
 
 async fn can_resume_prerequisite(

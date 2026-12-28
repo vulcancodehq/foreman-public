@@ -1,6 +1,6 @@
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, DecideBodyStep, DecideGateStep, DecideParams, DecideResult,
-    DecideStatus, DecideSteps, IssueRelationKind, TrackerAuthorityView,
+    DecideStatus, DecideSteps, TrackerAuthorityView,
 };
 use foreman_store::IssueRecord;
 
@@ -8,8 +8,8 @@ use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::tracker_body::{
     DecideAnswerInput, DetectedAmendment, PlannedBody, amendment_notices, body_revision,
-    decide_marker, format_authority_receipt, is_incident_repair, is_question_id,
-    parse_incident_markers, plan_decide_answer, remaining_questions,
+    decide_marker, format_authority_receipt, is_question_id, plan_decide_answer,
+    remaining_questions,
 };
 use crate::tracker_ops::{
     authorize_basis, check_rev_format, has_label, invalid, is_open, load_issue_for_write,
@@ -41,7 +41,6 @@ pub async fn handle_decide(
         remaining: remaining_questions(&rec.body),
         authority: None,
         founder_notice: None,
-        reland: params.reland,
         reasons: Vec::new(),
     };
     if !is_open(&rec.state) {
@@ -76,13 +75,6 @@ pub async fn handle_decide(
             "stale revision: expected {expected}, current {revision}"
         )));
     }
-    if let Some(reland) = params.reland
-        && !recorded
-        && let Err(reason) = validate_relanding(core, &rec, reland, params.dry_run).await?
-    {
-        report.reasons.push(reason);
-        return Ok(report);
-    }
 
     match plan_decide_answer(&rec.body, input, &evidence, &today_utc(core)) {
         Ok((body, amendments)) => {
@@ -109,70 +101,7 @@ fn validate_request(params: &DecideParams) -> ForemandResult<Option<&str>> {
     if !params.dry_run && expect_rev.is_none() {
         return Err(invalid("--expect-revision is required for live decide"));
     }
-    let is_revert = matches!(
-        params.basis,
-        AuthorityBasis::Action {
-            action: AuthorityAction::MainRevert
-        }
-    );
-    if is_revert != params.reland.is_some() {
-        return Err(invalid(
-            "--reland is required if and only if --action main-revert",
-        ));
-    }
-    if let Some(reland) = params.reland {
-        require_pos(reland, "--reland")?;
-    }
     Ok(expect_rev)
-}
-
-async fn validate_relanding(
-    core: &DaemonCore,
-    incident: &IssueRecord,
-    number: u64,
-    dry_run: bool,
-) -> ForemandResult<Result<(), String>> {
-    if number == incident.number {
-        return Ok(Err(
-            "main-revert requires a distinct re-landing issue".to_owned()
-        ));
-    }
-    if !is_incident_repair(incident.issue_type.as_deref(), &incident.labels)
-        || parse_incident_markers(&incident.body).is_empty()
-    {
-        return Ok(Err(
-            "main-revert requires an open incident repair with an incident marker".to_owned(),
-        ));
-    }
-    let (reland, live) = match load_issue_for_write(core, &incident.repo, number, dry_run).await {
-        Ok(pair) => pair,
-        Err(ForemandError::NotFound { .. }) => {
-            return Ok(Err("re-landing issue is not found".to_owned()));
-        }
-        Err(err) => return Err(err),
-    };
-    if !is_open(&reland.state)
-        || is_incident_repair(reland.issue_type.as_deref(), &reland.labels)
-        || !parse_incident_markers(&reland.body).is_empty()
-    {
-        return Ok(Err(
-            "main-revert requires an open non-incident re-landing issue".to_owned(),
-        ));
-    }
-    let blocked = if let Some(live) = live {
-        live.blocked_by
-            .iter()
-            .any(|(repo, issue)| repo == &incident.repo && *issue == incident.number)
-    } else {
-        core.store
-            .list_issue_relations(&incident.repo, Some(IssueRelationKind::BlockedBy))
-            .await?
-            .iter()
-            .any(|rel| rel.parent_or_blocked == number && rel.child_or_blocker == incident.number)
-    };
-    Ok(blocked
-        .then_some(())
-        .ok_or_else(|| "re-landing issue must be blocked by the incident".to_owned()))
 }
 
 struct PlannedAnswer {

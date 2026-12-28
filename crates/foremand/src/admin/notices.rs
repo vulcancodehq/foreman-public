@@ -5,7 +5,8 @@ use foreman_protocol::rpc::{NoticeAckParams, NoticeAckResult};
 use foreman_protocol::{
     AuthorityCheckParams, AuthorityCheckResult, AuthorityDecisionKind, FounderNoticeAction,
     FounderNoticeCause, FounderNoticeListParams, FounderNoticeListResult,
-    FounderNoticeRecordParams, FounderNoticeRecordResult, FounderNoticeView, NoticeKind, is_sha40,
+    FounderNoticeRecordParams, FounderNoticeRecordResult, FounderNoticeView, NoticeKind, Recorded,
+    RetiredFounderNoticeCause, is_sha40,
 };
 use foreman_store::{NoticeRecord, format_rfc3339_utc};
 use sha2::{Digest, Sha256};
@@ -38,7 +39,11 @@ fn notice_to_founder_view(
     subject: Option<String>,
 ) -> Option<FounderNoticeView> {
     let rest = rec.notice_id.strip_prefix(FOUNDER_NOTICE_PREFIX)?;
-    let cause = FounderNoticeCause::from_str(rest.split_once(':')?.0).ok()?;
+    let raw_cause = rest.split_once(':')?.0;
+    let cause = FounderNoticeCause::from_str(raw_cause)
+        .map(Recorded::Active)
+        .or_else(|_| RetiredFounderNoticeCause::from_str(raw_cause).map(Recorded::Retired))
+        .ok()?;
     Some(FounderNoticeView {
         notice_id: rec.notice_id.clone(),
         repo: rec.repo.clone(),
@@ -161,9 +166,7 @@ pub async fn handle_founder_notice_record(
     }
     let now = core.clock.now_unix();
     let kind = match params.cause {
-        FounderNoticeCause::MainCiAdvisory | FounderNoticeCause::MainIncidentStep => {
-            NoticeKind::Health
-        }
+        FounderNoticeCause::MainCiAdvisory => NoticeKind::Health,
         FounderNoticeCause::PrCleanDisarmed | FounderNoticeCause::BlockedStep => {
             NoticeKind::ActionRequired
         }

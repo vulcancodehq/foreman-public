@@ -40,7 +40,6 @@ wire_enum!(
     "kebab-case",
     pub enum FilingBasis {
         Blocking,
-        Incident,
         FounderRequest,
     }
 );
@@ -129,14 +128,6 @@ pub enum AuthorityBasis {
     Action { action: AuthorityAction },
 }
 
-/// Paired SHA-256 incident identities attached to a `priority: p0` Bug.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IncidentBinding {
-    pub fingerprint: String,
-    pub key: String,
-}
-
 /// Authority evaluation outcome included in tracker mutation responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -189,8 +180,6 @@ pub enum IssueWriteOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<u64>,
         body: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        incident: Option<IncidentBinding>,
     },
     CreateEpic {
         basis: FilingBasis,
@@ -222,8 +211,6 @@ pub enum IssueWriteOp {
         body: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_revision: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        incident: Option<IncidentBinding>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         add_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,7 +295,6 @@ wire_enum!(
         AlreadyRecorded,
         Edited,
         Created,
-        AlreadyFiled,
         AlreadyClosed,
         Reclassified,
         AlreadyAgent,
@@ -398,8 +384,6 @@ pub struct DecideParams {
     pub body: String,
     pub basis: AuthorityBasis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reland: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_revision: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
@@ -460,8 +444,6 @@ pub struct DecideResult {
     pub authority: Option<TrackerAuthorityView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub founder_notice: Option<TrackerFounderNotice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reland: Option<u64>,
     #[serde(default)]
     pub reasons: Vec<String>,
 }
@@ -1078,6 +1060,20 @@ mod tests {
         });
         assert!(serde_json::from_value::<IssueWriteParams>(unknown_op_field).is_err());
 
+        let create = |basis: &str| {
+            json!({
+                "repo": "acme/app",
+                "op": {
+                    "mode": "create", "basis": basis, "title": "t", "issue_type": "Bug", "body": "b"
+                }
+            })
+        };
+        assert!(serde_json::from_value::<IssueWriteParams>(create("blocking")).is_ok());
+        assert!(serde_json::from_value::<IssueWriteParams>(create("incident")).is_err());
+        let mut bound = create("blocking");
+        bound["op"]["incident"] = json!({ "fingerprint": "f", "key": "k" });
+        assert!(serde_json::from_value::<IssueWriteParams>(bound).is_err());
+
         assert!(
             serde_json::from_value::<DecideParams>(json!({
                 "repo": "acme/app",
@@ -1086,7 +1082,7 @@ mod tests {
                 "summary": "ok",
                 "body": "ok",
                 "basis": { "kind": "founder" },
-                "unexpected": 123
+                "reland": 123
             }))
             .is_err()
         );

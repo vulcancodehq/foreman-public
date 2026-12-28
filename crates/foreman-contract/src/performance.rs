@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::body::PerformanceObligation;
 use crate::config::{PerformanceWorkload, WorkloadBudget};
-use crate::sha256::canonical_json_digest;
+use crate::sha256::{canonical_json_digest, sha256_hex};
 
 pub struct JudgeInputs<'a> {
     pub obligation: &'a PerformanceObligation,
@@ -84,6 +84,17 @@ impl ObservationWindow {
 pub fn budgets_equal(a: &WorkloadBudget, b: &WorkloadBudget) -> bool {
     canonical_json_digest(&serde_json::to_value(a).unwrap_or(Value::Null))
         == canonical_json_digest(&serde_json::to_value(b).unwrap_or(Value::Null))
+}
+
+pub fn workload_digest(
+    workload: &str,
+    input_class: &str,
+    declaration: &str,
+    output: &str,
+) -> String {
+    let payload =
+        format!("foreman-workload-v1\n{workload}\n{input_class}\n{declaration}\n{output}");
+    sha256_hex(payload.replace("\r\n", "\n").as_bytes())
 }
 
 pub fn judge_performance(
@@ -408,6 +419,16 @@ fn scaled_product(values: &[f64]) -> Option<(i128, i32)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workload_digest_normalizes_crlf_and_matches_contract_formula() {
+        let expected = sha256_hex(b"foreman-workload-v1\nquery\nsmall\ndecl\nout");
+        assert_eq!(workload_digest("query", "small", "decl", "out"), expected);
+        assert_eq!(
+            workload_digest("query", "small", "decl", "a\r\nb"),
+            workload_digest("query", "small", "decl", "a\nb")
+        );
+    }
 
     #[test]
     fn candidate_verdicts_at_and_above_the_decimal_threshold() {

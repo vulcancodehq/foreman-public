@@ -172,6 +172,7 @@ async fn sync_keeps_working_past_installation_expiry() {
     let delta = GitHubDeltaClient::with_token_provider(gh.clone(), provider.clone());
     let writer = GitHubTrackerWriteClient::with_token_provider(gh, provider.clone());
     assert_eq!(writer.foreman_app_id(), Some(3));
+    assert_eq!(writer.reviewer_app_id(), Some(2));
     let repo = RepoSlug::parse("acme/app").unwrap();
     for (elapsed, expected) in [(0, 1), (3299, 1), (1, 2), (3601, 3)] {
         broker.clock.advance(elapsed);
@@ -323,6 +324,11 @@ async fn override_precedes_app_and_missing_installations_are_repo_specific() {
         .await;
     let provider = broker.provider(Some("static-override".into())).await;
     assert!(!format!("{provider:?}").contains("static-override"));
+    assert_eq!(
+        GitHubTrackerWriteClient::with_token_provider(github(&server), provider.clone())
+            .reviewer_app_id(),
+        None
+    );
     let delta = GitHubDeltaClient::with_token_provider(github(&server), provider);
     for slug in ["acme/app", "other/app"] {
         delta

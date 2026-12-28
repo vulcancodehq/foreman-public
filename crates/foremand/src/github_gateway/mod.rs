@@ -48,6 +48,17 @@ impl<'a> GitHubGateway<'a> {
             })
     }
 
+    pub(crate) fn reviewer_app_id(&self) -> ForemandResult<u64> {
+        self.writer
+            .reviewer_app_id()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| {
+                ForemandError::Plan(
+                    "configured Pair review verification requires reviewer App credentials".into(),
+                )
+            })
+    }
+
     pub(crate) fn for_repo(core: &'a DaemonCore, repo: &'a str) -> ForemandResult<Self> {
         let writer = core
             .tracker_write()

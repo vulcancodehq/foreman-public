@@ -13,6 +13,7 @@ type Override = dyn Fn(&mut MockTrackerState, &str, &RecordedCall) -> Option<Rep
 type Delay = dyn Fn(&RecordedCall) -> Option<BoxFuture<'static, ()>> + Send + Sync;
 
 const FOREMAN_APP_ID: u64 = 1234;
+const REVIEWER_APP_ID: u64 = 5678;
 const LATER_THAN_SEEDED_ROWS: i64 = 4_000_000_000;
 
 #[derive(Debug, Clone)]
@@ -174,6 +175,7 @@ pub struct MockTrackerState {
     pub check_runs: Vec<Value>,
     pub commit_statuses: HashMap<String, Vec<Value>>,
     pub foreman_app_id: Option<u64>,
+    pub reviewer_app_id: Option<u64>,
     pub comments: Vec<Value>,
     pair_reviews: Vec<Value>,
     pub project: MockProjectBoard,
@@ -498,6 +500,7 @@ impl MockTrackerClient {
         Self(Mutex::new(MockTrackerState {
             next_id,
             foreman_app_id: Some(FOREMAN_APP_ID),
+            reviewer_app_id: Some(REVIEWER_APP_ID),
             milestones: vec![(1, "v1".into())],
             ..MockTrackerState::default()
         }))
@@ -555,10 +558,14 @@ impl MockTrackerClient {
     pub fn seed_pair_review(&self, head_sha: &str, conclusion: &str, summary: &str) {
         let mut state = self.state();
         let id = take_id(&mut state.next_id);
-        state.pair_reviews.push(json!({
+        let mut run = json!({
             "id": id, "name": "Pair review", "head_sha": head_sha, "status": "completed",
             "conclusion": conclusion, "output": { "summary": summary, "text": "" }
-        }));
+        });
+        if let Some(app_id) = state.reviewer_app_id {
+            run["app"] = json!({ "id": app_id });
+        }
+        state.pair_reviews.push(run);
     }
 
     pub fn calls(&self) -> Vec<RecordedCall> {
@@ -658,6 +665,10 @@ impl MockTrackerClient {
 impl TrackerWriteClient for MockTrackerClient {
     fn foreman_app_id(&self) -> Option<u64> {
         self.state().foreman_app_id
+    }
+
+    fn reviewer_app_id(&self) -> Option<u64> {
+        self.state().reviewer_app_id
     }
 
     fn rest_get<'a>(&'a self, repo: &'a str, path: &'a str) -> PendingReply<'a> {

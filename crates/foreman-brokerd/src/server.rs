@@ -273,6 +273,7 @@ impl BrokerService {
             "role": role.as_str(),
             "control_plane_app_configured": control_plane_app.is_some(),
             "control_plane_app_id": control_plane_app.map(|app| app.app_id),
+            "reviewer_app_id": Some(self.config.reviewer_app.app_id).filter(|&id| id != 0),
             "repositories": self.config.repositories,
             "permissions": {
                 "lane": self.config.lanes_app.permissions,

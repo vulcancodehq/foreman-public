@@ -32,6 +32,7 @@ enum Source {
     Static(SecretString),
     App {
         app_id: Option<u64>,
+        reviewer_app_id: Option<u64>,
         broker: Arc<dyn BrokerClient>,
         clock: Arc<dyn Clock>,
         slots: Mutex<HashMap<String, Slot>>,
@@ -85,6 +86,11 @@ impl ControlPlaneTokenProvider {
                     .get("control_plane_app_id")
                     .and_then(Value::as_u64)
                     .filter(|id| *id != 0),
+                reviewer_app_id: ping
+                    .telemetry
+                    .get("reviewer_app_id")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id != 0),
                 broker,
                 clock,
                 slots: Mutex::default(),
@@ -96,6 +102,15 @@ impl ControlPlaneTokenProvider {
     pub(crate) fn foreman_app_id(&self) -> Option<u64> {
         match self.source {
             Source::App { app_id, .. } => app_id,
+            Source::Static(_) => None,
+        }
+    }
+
+    pub(crate) fn reviewer_app_id(&self) -> Option<u64> {
+        match self.source {
+            Source::App {
+                reviewer_app_id, ..
+            } => reviewer_app_id,
             Source::Static(_) => None,
         }
     }

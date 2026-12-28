@@ -25,15 +25,26 @@ pub(super) async fn fetch_pair_review_for_head(
     github: &GitHubGateway<'_>,
     head_sha: &str,
 ) -> ForemandResult<PairReviewRecord> {
+    let reviewer_app_id = github.reviewer_app_id()?;
+    if head_sha.is_empty() {
+        return Ok(PairReviewRecord {
+            approved: false,
+            text: String::new(),
+        });
+    }
     let latest = github
-        .commit_check_runs(head_sha)
+        .all_commit_check_runs(head_sha)
         .await?
         .into_iter()
         .filter(|run| {
             run.name.as_deref() == Some("Pair review")
-                && run.head_sha.as_deref().is_none_or(|sha| sha == head_sha)
+                && run.head_sha.as_deref() == Some(head_sha)
+                && run
+                    .app
+                    .as_ref()
+                    .is_some_and(|identity| identity.id == reviewer_app_id)
         })
-        .max_by_key(|run| run.id.unwrap_or_default());
+        .max_by_key(|run| run.id);
     let Some(latest) = latest else {
         return Ok(PairReviewRecord {
             approved: false,

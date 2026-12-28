@@ -4639,6 +4639,165 @@ async fn measure_fixture(
 }
 
 #[tokio::test]
+async fn candidate_approval_requires_exact_head_pinned_pair_review_check_run() {
+    const REVIEWER_APP: u64 = 5678;
+    const FOREIGN_APP: u64 = 9001;
+    const OTHER_HEAD: &str = "cccc1111bbbb2222cccc3333dddd4444eeee5555";
+    let run = |id: u64, head: Option<&str>, conclusion: &str, app: Option<u64>| {
+        let mut run = json!({
+            "id": id,
+            "name": "Pair review",
+            "status": "completed",
+            "conclusion": conclusion,
+            "output": { "summary": "Approved.", "text": "" }
+        });
+        if let Some(head) = head {
+            run["head_sha"] = json!(head);
+        }
+        if let Some(app) = app {
+            run["app"] = json!({ "id": app });
+        }
+        run
+    };
+    let pinned = run(1, Some(CLAIM_TEST_HEAD), "success", Some(REVIEWER_APP));
+    let cases: Vec<(&str, Value, Option<Value>, MeasureAction, &str)> = vec![
+        (
+            "missing app",
+            json!({"check_runs": [run(8, Some(CLAIM_TEST_HEAD), "success", None)]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "foreign app",
+            json!({"check_runs": [run(8, Some(CLAIM_TEST_HEAD), "success", Some(FOREIGN_APP))]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "missing head sha",
+            json!({"check_runs": [run(8, None, "success", Some(REVIEWER_APP))]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "empty head sha",
+            json!({"check_runs": [run(8, Some(""), "success", Some(REVIEWER_APP))]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "mismatched head sha",
+            json!({"check_runs": [run(8, Some(OTHER_HEAD), "success", Some(REVIEWER_APP))]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "pinned exact head",
+            json!({"check_runs": [pinned.clone()]}),
+            None,
+            MeasureAction::Issued,
+            "",
+        ),
+        (
+            "newer pinned failure overrides approval",
+            json!({"check_runs": [
+                pinned.clone(),
+                run(9, Some(CLAIM_TEST_HEAD), "failure", Some(REVIEWER_APP))
+            ]}),
+            None,
+            MeasureAction::Refused,
+            "head-not-approved",
+        ),
+        (
+            "foreign run does not shadow pinned approval",
+            json!({"check_runs": [
+                pinned.clone(),
+                run(9, Some(CLAIM_TEST_HEAD), "failure", Some(FOREIGN_APP))
+            ]}),
+            Some(json!({"check_runs": [
+                run(9, Some(CLAIM_TEST_HEAD), "failure", Some(FOREIGN_APP))
+            ]})),
+            MeasureAction::Issued,
+            "",
+        ),
+    ];
+    for (name, all, plain, action, reason) in cases {
+        let (_dir, core, _clock, writer) = measure_fixture(1_760_000_000).await;
+        let plain = plain.unwrap_or_else(|| all.clone());
+        writer.override_response(Arc::new(move |_, _, call| match call {
+            RecordedCall::RestGet(path) if path.contains("/check-runs") => {
+                let payload = if path.contains("filter=all") {
+                    &all
+                } else {
+                    &plain
+                };
+                Some(Ok(payload.clone()))
+            }
+            _ => None,
+        }));
+        let result = handle_measure_ticket(&core, candidate_request())
+            .await
+            .unwrap();
+        assert_eq!(result.action, action, "{name}: {:?}", result.reasons);
+        if !reason.is_empty() {
+            assert_eq!(result.reasons, [reason], "{name}");
+        }
+        let check_paths: Vec<_> = writer
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                RecordedCall::RestGet(path) if path.contains("/check-runs") => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(!check_paths.is_empty(), "{name}");
+        assert!(
+            check_paths
+                .iter()
+                .all(|path| path.ends_with("/check-runs?filter=all")),
+            "{name}: {check_paths:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_approval_fails_closed_without_reviewer_app_id() {
+    for (name, reviewer_app_id) in [("absent", None), ("zero", Some(0))] {
+        let (_dir, core, _clock, writer) = measure_fixture(1_760_000_000).await;
+        writer.state().reviewer_app_id = reviewer_app_id;
+        writer.clear();
+        let err = handle_measure_ticket(&core, candidate_request())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, foremand::ForemandError::Plan(_)),
+            "{name}: {err:?}"
+        );
+        assert!(
+            writer.calls().iter().all(|call| !matches!(
+                call,
+                RecordedCall::RestGet(path) if path.contains("/check-runs")
+            )),
+            "{name}: check runs must not be queried"
+        );
+    }
+}
+
+#[test]
+fn measure_re_exports_workload_digest() {
+    let declaration = sha256_hex(b"decl");
+    assert_eq!(
+        foremand::measure::workload_digest("query", "small", &declaration, "a\r\nb"),
+        foreman_contract::performance::workload_digest("query", "small", &declaration, "a\nb")
+    );
+}
+
+#[tokio::test]
 async fn measure_private_evidence_paths_dry_runs_and_retention() {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};

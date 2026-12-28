@@ -36,6 +36,10 @@ pub trait TrackerWriteClient: Send + Sync {
         None
     }
 
+    fn reviewer_app_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Reads a repo-scoped GitHub API path with an optional query string.
     fn rest_get<'a>(&'a self, repo: &'a str, path: &'a str)
     -> BoxFuture<'a, ForemandResult<Value>>;
@@ -237,6 +241,10 @@ fn decode_blob(data: &Value, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
 impl TrackerWriteClient for GitHubTrackerWriteClient {
     fn foreman_app_id(&self) -> Option<u64> {
         self.tokens.foreman_app_id()
+    }
+
+    fn reviewer_app_id(&self) -> Option<u64> {
+        self.tokens.reviewer_app_id()
     }
 
     fn rest_get<'a>(

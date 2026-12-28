@@ -12,6 +12,7 @@ mod decision;
 mod github;
 mod import;
 mod inputs;
+pub use foreman_contract::performance::workload_digest;
 pub(crate) use inputs::{declaration_identity, spec_digest};
 mod observation;
 mod private_store;

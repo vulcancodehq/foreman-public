@@ -3,19 +3,10 @@ use foreman_contract::body::PerformanceObligation;
 use foreman_contract::config::{ForemanConfig, PerformanceWorkload, WorkloadBudget};
 use foreman_contract::sha256::sha256_hex;
 
+pub(super) use foreman_contract::performance::workload_digest;
+
 pub(crate) fn declaration_identity(config_yaml: &str) -> String {
     sha256_hex(config_yaml.replace("\r\n", "\n").as_bytes())
-}
-
-pub(super) fn workload_digest(
-    workload: &str,
-    input_class: &str,
-    declaration: &str,
-    output: &str,
-) -> String {
-    declaration_identity(&format!(
-        "foreman-workload-v1\n{workload}\n{input_class}\n{declaration}\n{output}"
-    ))
 }
 
 pub(crate) fn spec_digest(fence: &str) -> String {

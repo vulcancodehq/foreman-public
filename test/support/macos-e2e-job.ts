@@ -138,7 +138,7 @@ function verifySummaryJob(jobs: Fields, pinned: Pinned): void {
   const { steps: _, ...job } = jsonRecord(jobs["macos-e2e-summary"]);
   assert.deepEqual(job, {
     needs: ["changes", "repo-checks", "macos-e2e"],
-    if: `\${{ always() && github.repository == 'vulcancodehq/foreman-public' && ${PUBLIC_RUN} }}`,
+    if: `\${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && ${PUBLIC_RUN} }}`,
     "runs-on": "ubuntu-24.04",
     "timeout-minutes": 5,
     permissions: { contents: "read" },
@@ -211,7 +211,8 @@ const CHANGES: Readonly<Record<string, readonly Change[]>> = {
   ],
   "macos-e2e-summary": [
     ...SHARED_CHANGES,
-    ["always()", "!cancelled()"],
+    ["!cancelled()", "always()"],
+    ["!cancelled()", "success()"],
     ["needs: [changes, repo-checks, macos-e2e]", "needs: [macos-e2e]"],
     ['"repo-checks", "macos-e2e"]', '"repo-checks"]'],
     [UPSTREAM_STEP, `${UPSTREAM_STEP}        ${IGNORED}`],

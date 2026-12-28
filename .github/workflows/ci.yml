@@ -195,7 +195,7 @@ jobs:
 
   macos-e2e-summary:
     needs: [changes, repo-checks, macos-e2e]
-    if: ${{ always() && github.repository == 'vulcancodehq/foreman-public' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && github.repository == 'vulcancodehq/foreman-public' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -293,7 +293,7 @@ jobs:
       - formal
       - macos-e2e
       - macos-e2e-summary
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'ubuntu-24.04' || fromJSON(vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 2
     steps:

@@ -134,7 +134,7 @@ function gatePasses(
 
 /** Proves that `check` and `macos-e2e-summary` pass only for a complete validation path. */
 export function assertCompletePaths(yaml: string): void {
-  assert.equal(ciJob(yaml, "check").if, "${{ always() }}");
+  assert.equal(ciJob(yaml, "check").if, "${{ !cancelled() }}");
   for (const [name, gate] of Object.entries(GATES))
     for (const [passes, results] of [
       [true, gate.accepted],

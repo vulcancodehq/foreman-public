@@ -9,11 +9,13 @@ mod sidecars;
 mod storage;
 mod webhooks;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use foreman_host_config::pair_config::{SYSTEM_CONFIG_PATH, user_config_path};
-use foreman_host_config::roles::ROLES_FILE_PATH;
+use foreman_host_config::providers::{PROVIDERS_FILE_PATH, read_providers};
+use foreman_host_config::roles::{ROLES_FILE_PATH, read_roles};
 use foreman_ipc::privilege::rundir::{DirOwner, RundirRoots, SystemAccounts};
 use foreman_ipc::{SyncRpcConfig, current_euid, default_foreman_state_dir};
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, MAX_CONTROL_FRAME_BYTES, RUN_DIR};
@@ -141,6 +143,8 @@ impl DoctorReport {
 pub struct DoctorHostPaths {
     pub roles_file_path: PathBuf,
     pub roles_file_owner_uid: u32,
+    pub providers_file_path: PathBuf,
+    pub providers_file_owner_uid: u32,
     pub pair_system_config_path: PathBuf,
     pub pair_system_config_owner_uid: u32,
     pub launchd_system_dir: PathBuf,
@@ -153,6 +157,8 @@ impl Default for DoctorHostPaths {
         Self {
             roles_file_path: PathBuf::from(ROLES_FILE_PATH),
             roles_file_owner_uid: 0,
+            providers_file_path: PathBuf::from(PROVIDERS_FILE_PATH),
+            providers_file_owner_uid: 0,
             pair_system_config_path: PathBuf::from(SYSTEM_CONFIG_PATH),
             pair_system_config_owner_uid: 0,
             launchd_system_dir: PathBuf::from(SYSTEM_LAUNCHDAEMONS_DIR),
@@ -180,6 +186,8 @@ impl DoctorHostPaths {
         if let Some(path) = std::env::var_os("FOREMAN_E2E_ROLES_FILE") {
             paths.roles_file_path = path.into();
             paths.roles_file_owner_uid = current_euid();
+            paths.providers_file_path = paths.roles_file_path.with_file_name("providers.json");
+            paths.providers_file_owner_uid = current_euid();
         }
         if let Some(path) = std::env::var_os("FOREMAN_E2E_PAIR_SYSTEM_CONFIG") {
             paths.pair_system_config_path = path.into();
@@ -260,6 +268,48 @@ fn check(
     }
 }
 
+/// Checks the providers and roles files, and returns the credential keys of the provider routes.
+fn probe_host_files(
+    paths: &DoctorHostPaths,
+    visual_qa: bool,
+) -> ([DoctorCheck; 2], Option<BTreeSet<String>>) {
+    let providers = read_providers(&paths.providers_file_path, paths.providers_file_owner_uid);
+    let providers_check = roles::probe_providers_file(&paths.providers_file_path, &providers);
+    let providers = providers.ok();
+    let roles = read_roles(&paths.roles_file_path, paths.roles_file_owner_uid);
+    let roles_check = roles::probe_roles_file(
+        &paths.roles_file_path,
+        &roles,
+        providers.as_ref(),
+        visual_qa,
+    );
+    let routed_keys = roles::routed_credential_keys(&roles, providers.as_ref());
+    ([providers_check, roles_check], routed_keys)
+}
+
+fn probe_lane_access(
+    opts: &DoctorOptions,
+    status: Option<&serde_json::Value>,
+    routed_keys: Option<&BTreeSet<String>>,
+) -> DoctorCheck {
+    let foremand = std::env::current_exe()
+        .map(|exe| exe.with_file_name("foremand"))
+        .ok()
+        .filter(|path| path.is_file());
+    let probe = lane_access::LaneSudoProbe {
+        foremand: foremand.as_deref(),
+        home_of: lane_pair::lane_home,
+        timeout: opts.timeout,
+    };
+    lane_access::probe_lane_root_access(
+        status,
+        routed_keys,
+        lane_access::lookup_lane,
+        |user, credentials| probe.check(user, credentials, run_command_bounded),
+        lane_access::check_path_access,
+    )
+}
+
 /// Executes all synchronous `foreman doctor` probes and builds a typed [`DoctorReport`].
 pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     let euid = current_euid();
@@ -303,11 +353,8 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         &sidecars,
     );
     checks.extend(sidecars.into_iter().map(|(check, _)| check));
-    checks.push(roles::probe_roles_file(
-        &opts.host_paths.roles_file_path,
-        opts.host_paths.roles_file_owner_uid,
-        visual_qa,
-    ));
+    let (host_files, routed_keys) = probe_host_files(&opts.host_paths, visual_qa);
+    checks.extend(host_files);
     checks.push(leftovers);
 
     checks.push(probe_pressure_and_governor(status_json.as_ref()));
@@ -327,11 +374,10 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     #[cfg(not(all(feature = "test-support", target_os = "macos")))]
     let spotlight_probe = probe_spotlight;
     checks.push(spotlight_probe(status_json.as_ref()));
-    checks.push(lane_access::probe_lane_root_access(
+    checks.push(probe_lane_access(
+        opts,
         status_json.as_ref(),
-        lane_access::lookup_lane,
-        |user| lane_access::probe_stop_signal_sudo(user, opts.timeout, run_command_bounded),
-        lane_access::check_path_access,
+        routed_keys.as_ref(),
     ));
     checks.extend(probe_lane_record(
         status_json.as_ref(),

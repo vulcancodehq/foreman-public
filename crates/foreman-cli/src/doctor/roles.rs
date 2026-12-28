@@ -5,15 +5,51 @@ use foreman_host_config::pair_config::{
     ConfigLayer, LeftoverRoleKey, PairConfigError, PairConfigLayers, read_system_config_readonly,
     read_user_config, resolve_pair_config,
 };
-use foreman_host_config::roles::{Role, RolesError, read_roles};
+use foreman_host_config::providers::{OPENROUTER_PROVIDER_ID, ProviderRegistry, ProvidersError};
+use foreman_host_config::roles::{Role, RolesError, RolesFile};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{CheckStatus, DoctorCheck, check};
 
-/// Checks the role choices that the daemons need, without the QA role unless `visual_qa`.
-pub(super) fn probe_roles_file(path: &Path, owner_uid: u32, visual_qa: bool) -> DoctorCheck {
-    let (status, detail) = match read_roles(path, owner_uid) {
+pub(super) fn probe_providers_file(
+    path: &Path,
+    providers: &Result<ProviderRegistry, ProvidersError>,
+) -> DoctorCheck {
+    let (status, detail, remediation) = match providers {
+        Err(err) => (
+            CheckStatus::Fail,
+            err.to_string(),
+            Some(
+                "Correct the reported problem. The file must be a regular root-owned file with mode 0644 in a root-owned directory. See docs/setup.md#providers-file".to_owned(),
+            ),
+        ),
+        Ok(_) if path.symlink_metadata().is_err() => (
+            CheckStatus::Pass,
+            format!(
+                "{} is absent, so only the built-in {OPENROUTER_PROVIDER_ID} provider exists",
+                path.display()
+            ),
+            None,
+        ),
+        Ok(_) => (
+            CheckStatus::Pass,
+            format!("{} is trusted and valid", path.display()),
+            None,
+        ),
+    };
+    check("roles", "providers_file", status, detail, remediation)
+}
+
+/// Checks the role choices that the daemons need, without the QA role unless `visual_qa`, and
+/// that `providers`, when readable, defines the provider of each implementer route.
+pub(super) fn probe_roles_file(
+    path: &Path,
+    roles: &Result<RolesFile, RolesError>,
+    providers: Option<&ProviderRegistry>,
+    visual_qa: bool,
+) -> DoctorCheck {
+    let (status, detail) = match roles {
         Err(err @ RolesError::Missing { .. }) => (CheckStatus::Warn, err.to_string()),
         Err(err) => (CheckStatus::Fail, err.to_string()),
         Ok(file) => {
@@ -21,12 +57,22 @@ pub(super) fn probe_roles_file(path: &Path, owner_uid: u32, visual_qa: bool) -> 
                 .into_iter()
                 .filter(|&role| visual_qa || role != Role::Qa)
                 .filter(|&role| match role {
-                    Role::Implementer => file.implementer_choices().is_err(),
+                    Role::Implementer => !has_valid_implementer(file),
                     _ => file.choice(role).is_err(),
                 })
                 .map(Role::as_str)
                 .collect();
-            if incomplete.is_empty() {
+            let unknown = unknown_providers(file, providers);
+            if !unknown.is_empty() {
+                (
+                    CheckStatus::Fail,
+                    format!(
+                        "{} names providers that the providers file does not define: {}",
+                        path.display(),
+                        unknown.join(", ")
+                    ),
+                )
+            } else if incomplete.is_empty() {
                 (
                     CheckStatus::Pass,
                     format!("{} revision {}", path.display(), file.revision),
@@ -46,6 +92,41 @@ pub(super) fn probe_roles_file(path: &Path, owner_uid: u32, visual_qa: bool) -> 
     let remediation = (status != CheckStatus::Pass)
         .then(|| "See the roles file setup in docs/setup.md#roles-file".to_owned());
     check("roles", "roles_file", status, detail, remediation)
+}
+
+fn has_valid_implementer(file: &RolesFile) -> bool {
+    file.implementer_provider_routes()
+        .is_ok_and(|routes| match file.implementer_choices() {
+            Ok(_) => true,
+            Err(RolesError::Unset { .. }) => !routes.is_empty(),
+            Err(_) => false,
+        })
+}
+
+fn unknown_providers(file: &RolesFile, providers: Option<&ProviderRegistry>) -> Vec<String> {
+    let (Some(providers), Ok(routes)) = (providers, file.implementer_provider_routes()) else {
+        return Vec::new();
+    };
+    routes
+        .into_iter()
+        .filter(|(_, entry)| providers.get(&entry.provider).is_none())
+        .map(|(route, entry)| format!("{} (route {route})", entry.provider))
+        .collect()
+}
+
+/// The `model-env.json` keys that the host's provider routes need, or `None` without such routes.
+pub(super) fn routed_credential_keys(
+    roles: &Result<RolesFile, RolesError>,
+    providers: Option<&ProviderRegistry>,
+) -> Option<BTreeSet<String>> {
+    let routes = roles.as_ref().ok()?.implementer_provider_routes().ok()?;
+    (!routes.is_empty()).then(|| {
+        routes
+            .values()
+            .filter_map(|entry| providers?.get(&entry.provider))
+            .map(|provider| provider.credential_key.clone())
+            .collect()
+    })
 }
 
 fn reads_role_keys(check: &DoctorCheck) -> bool {
@@ -146,6 +227,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    use foreman_host_config::providers::read_providers;
+    use foreman_host_config::roles::read_roles;
     use foreman_ipc::current_euid;
     use serde_json::json;
 
@@ -218,7 +301,11 @@ mod tests {
     fn roles_file_probe_reports_missing_untrusted_invalid_and_incomplete_choices() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("roles.json");
-        let probe = || probe_roles_file(&path, current_euid(), true);
+        let probe_with = |visual_qa| {
+            let roles = read_roles(&path, current_euid());
+            probe_roles_file(&path, &roles, None, visual_qa)
+        };
+        let probe = || probe_with(true);
         assert_eq!(probe().status, CheckStatus::Warn);
 
         fs::write(&path, "{").unwrap();
@@ -259,12 +346,118 @@ mod tests {
         });
         fs::write(&path, file.to_string()).unwrap();
         assert_eq!(probe().status, CheckStatus::Warn);
-        let backend_only = probe_roles_file(&path, current_euid(), false);
+        let backend_only = probe_with(false);
         assert_eq!(
             backend_only.status,
             CheckStatus::Pass,
             "{}",
             backend_only.detail
         );
+    }
+
+    #[test]
+    fn provider_routes_satisfy_the_implementer_only_with_a_defined_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("roles.json");
+        let providers = ProviderRegistry::default();
+        let native = json!({"model": "sonnet", "effort": "high"});
+        let route = |provider: &str| json!({"provider": provider, "model": "glm-5"});
+        let invalid = json!({"provider": "openrouter", "model": "a b"});
+        let key = "OPENROUTER_API_KEY";
+        for (implementer, designer, status, detail, keys) in [
+            (
+                json!({"claude": native}),
+                "haiku",
+                CheckStatus::Pass,
+                "revision 7",
+                None,
+            ),
+            (
+                json!({"claude": native, "open-weights": route("openrouter")}),
+                "haiku",
+                CheckStatus::Pass,
+                "revision 7",
+                Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": route("openrouter")}),
+                "haiku",
+                CheckStatus::Pass,
+                "revision 7",
+                Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": route("acme"), "spare": route("openrouter")}),
+                "haiku",
+                CheckStatus::Fail,
+                "acme (route open-weights)",
+                Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": route("openrouter")}),
+                "unknown",
+                CheckStatus::Warn,
+                "designer",
+                Some(vec![key]),
+            ),
+            (
+                json!({"claude": native, "open-weights": invalid}),
+                "haiku",
+                CheckStatus::Warn,
+                "implementer",
+                None,
+            ),
+            (
+                json!({"claude": {"model": "unknown"}, "open-weights": route("openrouter")}),
+                "haiku",
+                CheckStatus::Warn,
+                "implementer",
+                Some(vec![key]),
+            ),
+        ] {
+            let file = json!({
+                "version": 1, "revision": 7, "updated_at": "2026-01-01T00:00:00Z",
+                "roles": {
+                    "implementer": implementer, "designer": {"model": designer},
+                    "reviewer": {"model": "sonnet", "effort": "medium"}, "qa": {"model": "haiku"},
+                },
+            });
+            fs::write(&path, file.to_string()).unwrap();
+            let roles = read_roles(&path, current_euid());
+            let report = probe_roles_file(&path, &roles, Some(&providers), true);
+            assert_eq!(report.status, status, "{}", report.detail);
+            assert!(report.detail.contains(detail), "{}", report.detail);
+            let found = routed_credential_keys(&roles, Some(&providers));
+            let expected = keys.map(|keys| keys.into_iter().map(str::to_owned).collect());
+            assert_eq!(found, expected, "{implementer}");
+        }
+    }
+
+    #[test]
+    fn providers_file_probe_fails_only_on_an_untrusted_or_invalid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("providers.json");
+        let link = tmp.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let uid = current_euid();
+        let probe = |path: &Path, uid| probe_providers_file(path, &read_providers(path, uid));
+        let absent = probe(&path, uid);
+        assert_eq!(absent.status, CheckStatus::Pass);
+        assert!(absent.detail.contains("openrouter"), "{}", absent.detail);
+
+        let valid = r#"{"version":1,"providers":{"acme":{"base_url":"https://acme.test","credential_key":"ACME_KEY"}}}"#;
+        for (body, mode, path, uid, status) in [
+            (valid, 0o644, &path, uid, CheckStatus::Pass),
+            (valid, 0o664, &path, uid, CheckStatus::Fail),
+            (valid, 0o644, &path, uid.wrapping_add(1), CheckStatus::Fail),
+            (valid, 0o644, &link, uid, CheckStatus::Fail),
+            ("{", 0o644, &path, uid, CheckStatus::Fail),
+        ] {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            let report = probe(path, uid);
+            assert_eq!(report.status, status, "{}", report.detail);
+            assert_eq!(report.remediation.is_some(), status == CheckStatus::Fail);
+        }
     }
 }

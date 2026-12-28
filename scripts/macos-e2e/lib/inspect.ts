@@ -202,6 +202,7 @@ const PUBLIC_CHECKS: readonly unknown[] = [
   "lane_caches",
   "launchd_process_type",
   "leftover_role_keys",
+  "providers_file",
   "recent_launch_failures",
   "roles_file",
   "run_dir",

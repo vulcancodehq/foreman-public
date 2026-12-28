@@ -13,6 +13,7 @@ use foreman_ipc::{
     build_multi_thread_runtime, init_daemon_tracing, set_private_umask, wait_for_shutdown_signal,
 };
 use foreman_protocol::SocketEndpoint;
+use foremand::workspace_access::CredentialMode;
 use foremand::{
     ControlPlaneTokenProvider, DEFAULT_FOREMAND_BIN, DaemonConfig, ForemandBuilder, ForemandDaemon,
     ForemandResult, SystemClock, UnixBrokerClient, render_launchagent_plist_with_config,
@@ -85,6 +86,8 @@ enum DaemonCommand {
         credentials: Vec<String>,
         #[arg(long = "required-credential", requires = "home")]
         required_credentials: Vec<String>,
+        #[arg(long, requires = "home")]
+        provider_keys_only: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -113,12 +116,16 @@ fn main() {
             cache_dir,
             credentials,
             required_credentials,
+            provider_keys_only,
             command,
         }) => command_error(foremand::workspace_access::exec_lane_harness(
             home.as_deref(),
             cache_dir.as_deref(),
-            &credentials,
-            &required_credentials,
+            [
+                (CredentialMode::Optional, &credentials),
+                (CredentialMode::Required, &required_credentials),
+            ],
+            provider_keys_only,
             &command,
         )),
         Some(DaemonCommand::WorkspaceOp { args }) => workspace_op(&args),

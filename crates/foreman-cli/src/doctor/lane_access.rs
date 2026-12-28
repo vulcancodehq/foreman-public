@@ -98,26 +98,99 @@ pub(super) fn lookup_lane(name: &str) -> io::Result<Option<LaneIdentity>> {
     }))
 }
 
-pub(super) fn probe_stop_signal_sudo(
-    user: &str,
-    timeout: Duration,
-    run: impl FnOnce(&str, &[&str], Duration) -> io::Result<BoundedCmdOutput>,
-) -> bool {
-    run(
-        "/usr/bin/sudo",
-        &[
-            "-n",
-            "-u",
-            user,
-            "--",
-            "/usr/bin/env",
-            "--",
-            "/bin/kill",
-            "-l",
-        ],
-        timeout,
-    )
-    .is_ok_and(|out| out.status_ok)
+/// The keys that the host's provider routes need, or `None` without such routes.
+pub(super) struct RoutedCredentials<'a> {
+    keys: Option<&'a BTreeSet<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaneProbeFailure {
+    Sudo,
+    Credentials(String),
+}
+
+impl LaneProbeFailure {
+    fn describe(self, user: &str) -> (String, String) {
+        match self {
+            Self::Sudo => (
+                format!("cannot run the stop-signal helper as {user} with sudo -n"),
+                format!("add the sudoers rule <founder> ALL = ({user}) {SUDO_REPAIR}"),
+            ),
+            Self::Credentials(reason) => (
+                format!("{user} cannot use its provider keys: {reason}"),
+                CREDENTIALS_REPAIR.to_owned(),
+            ),
+        }
+    }
+}
+
+pub(super) struct LaneSudoProbe<'a> {
+    pub(super) foremand: Option<&'a Path>,
+    pub(super) home_of: fn(&str) -> Result<Option<PathBuf>, String>,
+    pub(super) timeout: Duration,
+}
+
+impl LaneSudoProbe<'_> {
+    /// Runs the stop-signal helper as `user` in one `sudo` call. With `credentials`, the helper
+    /// runs through `foremand lane-exec`, which first applies the launch rules to the credential
+    /// file and names the first refused file or key, never a value.
+    pub(super) fn check(
+        &self,
+        user: &str,
+        credentials: Option<&RoutedCredentials<'_>>,
+        run: impl FnOnce(&str, &[&str], Duration) -> io::Result<BoundedCmdOutput>,
+    ) -> Result<(), LaneProbeFailure> {
+        let wrapper = self
+            .credential_wrapper(user, credentials)
+            .map_err(LaneProbeFailure::Credentials)?;
+        let mut args = vec!["-n", "-u", user, "--", "/usr/bin/env", "--"];
+        args.extend(wrapper.iter().map(String::as_str));
+        args.extend(["/bin/kill", "-l"]);
+        match run("/usr/bin/sudo", &args, self.timeout) {
+            Ok(out) if out.status_ok => Ok(()),
+            Ok(out) if !wrapper.is_empty() && out.code != SUDO_REFUSED => {
+                let reason = out
+                    .stderr
+                    .lines()
+                    .find_map(|line| line.strip_prefix("foremand: "))
+                    .map_or_else(
+                        || format!("foremand lane-exec exited with {}", out.code),
+                        str::to_owned,
+                    );
+                Err(LaneProbeFailure::Credentials(reason))
+            }
+            _ => Err(LaneProbeFailure::Sudo),
+        }
+    }
+
+    fn credential_wrapper(
+        &self,
+        user: &str,
+        credentials: Option<&RoutedCredentials<'_>>,
+    ) -> Result<Vec<String>, String> {
+        let Some(RoutedCredentials { keys }) = credentials else {
+            return Ok(Vec::new());
+        };
+        let foremand = self
+            .foremand
+            .ok_or("foremand is not installed beside foreman")?;
+        let home = (self.home_of)(user)?.unwrap_or_default();
+        let (Some(foremand), Some(home)) = (foremand.to_str(), home.to_str()) else {
+            return Err("the foremand path or the lane home is not UTF-8".to_owned());
+        };
+        let mut wrapper = [foremand, "lane-exec", "--home", home]
+            .map(str::to_owned)
+            .to_vec();
+        match keys {
+            Some(keys) if !keys.is_empty() => wrapper.extend(
+                keys.iter()
+                    .flat_map(|key| ["--required-credential".to_owned(), format!("{key}={key}")]),
+            ),
+            _ => wrapper.push("--provider-keys-only".to_owned()),
+        }
+        wrapper.push("--".to_owned());
+        Ok(wrapper)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -241,6 +314,11 @@ fn lane_roots(status: &Value) -> Vec<LaneRoot> {
         .collect()
 }
 
+/// `sudo` exits with 1 when it refuses to run a command. `lane-exec` exits with 2 and `env` with
+/// 126 or 127.
+const SUDO_REFUSED: i32 = 1;
+const CREDENTIALS_REPAIR: &str = "correct the routed account's model-env.json, a mode-0600 file that it owns, and check that foremand is installed beside foreman. See docs/setup.md#routed-account";
+const ROUTED_USER_REPAIR: &str = "create the routed lane account, or remove the provider routes with foreman roles unset implementer --route <NAME>. See docs/setup.md#routed-account";
 const SUDO_REPAIR: &str = "NOPASSWD: SETENV: /usr/bin/env";
 const ACCESS_REPAIR: &str = "keep mirrors_root, bases_root and workspaces_root outside any home directory the lane users cannot traverse, then restart foremand so it grants them read access";
 
@@ -298,10 +376,26 @@ fn report(status: CheckStatus, detail: String, fix: Option<String>) -> DoctorChe
     check("filesystem", "lane_root_access", status, detail, fix)
 }
 
+fn root_failure(user: &str, root: &LaneRoot, access: &PathAccess) -> Option<String> {
+    let path = root.path.display();
+    match access {
+        PathAccess::Accessible => None,
+        PathAccess::Inaccessible => Some(format!("{user} cannot {} {path}", root.access.verb())),
+        PathAccess::UntrustedAncestor(ancestor) | PathAccess::UntrustedHomeAncestor(ancestor) => {
+            Some(format!(
+                "workspaces_dir {path} has an untrusted path component {} for {user}",
+                ancestor.display()
+            ))
+        }
+    }
+}
+
+/// `routed_keys` holds the credential keys of the host's provider routes, or `None` without routes.
 pub(super) fn probe_lane_root_access(
     status: Option<&Value>,
+    routed_keys: Option<&BTreeSet<String>>,
     lookup: impl Fn(&str) -> io::Result<Option<LaneIdentity>>,
-    ready: impl Fn(&str) -> bool,
+    ready: impl Fn(&str, Option<&RoutedCredentials<'_>>) -> Result<(), LaneProbeFailure>,
     accessible: impl Fn(&LaneIdentity, &LaneRoot) -> PathAccess,
 ) -> DoctorCheck {
     let (status, users) = match configured_lanes(status) {
@@ -313,6 +407,11 @@ pub(super) fn probe_lane_root_access(
     let mut checked = Vec::new();
     let mut fix = None;
     let mut untrusted_ancestor = None;
+    let routed_user = users.get(1).and_then(Value::as_str);
+    if routed_keys.is_some() && routed_user.is_none() {
+        failures.push("provider routes in the roles file need a routed lane user".to_owned());
+        fix.get_or_insert_with(|| ROUTED_USER_REPAIR.to_owned());
+    }
     for (index, user) in users.iter().enumerate() {
         let Some(user) = user
             .as_str()
@@ -326,7 +425,14 @@ pub(super) fn probe_lane_root_access(
         }
         let lane = match lookup(user) {
             Ok(Some(lane)) => lane,
-            Ok(None) if index == 1 => continue,
+            Ok(None) if index == 1 && routed_keys.is_none() => continue,
+            Ok(None) if index == 1 => {
+                failures.push(format!(
+                    "provider routes in the roles file need lane user {user}, which does not exist"
+                ));
+                fix.get_or_insert_with(|| ROUTED_USER_REPAIR.to_owned());
+                continue;
+            }
             Ok(None) => {
                 failures.push(format!("required lane user {user} does not exist"));
                 continue;
@@ -337,33 +443,23 @@ pub(super) fn probe_lane_root_access(
             }
         };
         checked.push(user);
-        if !ready(user) {
-            failures.push(format!(
-                "cannot run the stop-signal helper as {user} with sudo -n"
-            ));
-            fix.get_or_insert_with(|| {
-                format!("add the sudoers rule <founder> ALL = ({user}) {SUDO_REPAIR}")
-            });
+        let single_account = index == 0 && routed_user == Some(user);
+        let credentials = (index == 1 || (single_account && routed_keys.is_some()))
+            .then_some(RoutedCredentials { keys: routed_keys });
+        if let Err(failure) = ready(user, credentials.as_ref()) {
+            let (failure, repair) = failure.describe(user);
+            failures.push(failure);
+            fix.get_or_insert(repair);
         }
         for root in &roots {
             let access = accessible(&lane, root);
-            match &access {
+            failures.extend(root_failure(user, root, &access));
+            match access {
                 PathAccess::Accessible => {}
                 PathAccess::Inaccessible => {
-                    failures.push(format!(
-                        "{user} cannot {} {}",
-                        root.access.verb(),
-                        root.path.display()
-                    ));
                     fix.get_or_insert_with(|| ACCESS_REPAIR.to_owned());
                 }
-                PathAccess::UntrustedAncestor(ancestor)
-                | PathAccess::UntrustedHomeAncestor(ancestor) => {
-                    failures.push(format!(
-                        "workspaces_dir {} has an untrusted path component {} for {user}",
-                        root.path.display(),
-                        ancestor.display()
-                    ));
+                _ => {
                     untrusted_ancestor.get_or_insert(access);
                 }
             }

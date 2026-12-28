@@ -157,11 +157,13 @@ fn closed<T: FromStr>(raw: &str, other: T) -> T {
 /// Looks up `raw` in a fixed table and returns the table's own entry.
 pub type Lookup = fn(raw: &str) -> Option<&'static str>;
 
-/// The model and effort names that may be exported.
+/// The model, effort and provider names that may be exported.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportCatalogue {
     pub model: Lookup,
     pub effort: Lookup,
+    /// Whether a stored provider is a valid slug, which is then exported as is.
+    pub provider: fn(raw: &str) -> bool,
 }
 
 impl ExportCatalogue {
@@ -172,6 +174,12 @@ impl ExportCatalogue {
 
     fn effort(self, effort: Option<&str>) -> Option<&'static str> {
         effort.and_then(self.effort)
+    }
+
+    fn provider(self, provider: Option<&str>) -> Option<String> {
+        provider
+            .filter(|provider| (self.provider)(provider))
+            .map(str::to_owned)
     }
 }
 
@@ -194,6 +202,7 @@ struct LaneGenerationRecord {
     skill: Option<ExportSkill>,
     route: GenerationRoute,
     account: LaneAccount,
+    provider: Option<String>,
     harness: ExportHarness,
     model: Option<&'static str>,
     effort: Option<&'static str>,
@@ -347,6 +356,10 @@ impl TelemetryExporter {
             skill: row.skill.as_deref().and_then(ExportSkill::of),
             route: row.route,
             account: row.account,
+            provider: self
+                .catalogue
+                .provider(row.provider.as_deref())
+                .filter(|_| row.account == LaneAccount::Routed),
             harness,
             model,
             effort: self.catalogue.effort(row.effort.as_deref()),
@@ -481,6 +494,7 @@ mod tests {
         let catalogue = ExportCatalogue {
             model: |id| (id == "opus").then_some("opus"),
             effort: |_| None,
+            provider: |id| id == "opencode",
         };
         TelemetryExporter::new(catalogue, false)
     }
@@ -537,6 +551,31 @@ mod tests {
             let record = exported(&exporter, changes).unwrap();
             let linked = ["loop_id", "origin_attempt_id", "corr_attempt_id"];
             assert_eq!(linked.map(|name| &record[name]), [&Value::Null; 3], "{id}");
+        }
+    }
+
+    #[test]
+    fn a_generation_exports_only_a_valid_provider() {
+        for (account, provider, expected) in [
+            ("routed", json!("opencode"), json!("opencode")),
+            ("routed", json!("../secret"), json!(null)),
+            ("routed", json!(null), json!(null)),
+            ("primary", json!("opencode"), json!(null)),
+        ] {
+            let row = serde_json::from_value(json!({
+                "attempt_id": ID, "generation": 1, "repo": "acme/app", "issue": 7,
+                "attempt_num": 1, "current_lane_state": "exited", "route": account,
+                "account": account, "provider": provider, "started_at_ms": 1,
+                "capture_status": "complete",
+            }))
+            .unwrap();
+            let record = exporter().lane_generation(&row).unwrap();
+            let record = serde_json::to_value(record).unwrap();
+            assert_eq!(
+                record.get("provider"),
+                Some(&expected),
+                "{account} {provider}"
+            );
         }
     }
 

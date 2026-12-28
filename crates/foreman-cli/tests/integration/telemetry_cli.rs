@@ -223,8 +223,8 @@ fn records_have_the_documented_fields_only() {
     let lane = json!({
         "schema_version": 1, "kind": "lane_generation", "repo": "acme/app", "issue": 7, "pr": 9,
         "attempt_id": ATTEMPT, "attempt_num": 1, "generation": 1, "role": "implementer",
-        "skill": null, "route": "primary", "account": "primary", "harness": "claude",
-        "model": "opus", "effort": "xhigh", "started_at_ms": 1_000, "ended_at_ms": null,
+        "skill": null, "route": "primary", "account": "primary", "provider": null,
+        "harness": "claude", "model": "opus", "effort": "xhigh", "started_at_ms": 1_000, "ended_at_ms": null,
         "duration_ms": null,
         "phases_ms": {"provision_ms": 118, "spawn_ms": null, "first_observed_pr_ms": null},
         "current_lane_state": "exited", "outcome": "completed", "exit_code": "zero",
@@ -255,6 +255,34 @@ fn records_have_the_documented_fields_only() {
     );
     assert_eq!(review["phases_ms"]["verify_ms"], Value::Null);
     assert_eq!(review["findings_by_severity"], Value::Null);
+}
+
+#[test]
+fn only_a_valid_provider_is_exported() {
+    let cases = [
+        ("routed", json!("opencode"), json!("opencode")),
+        ("routed", json!(null), json!(null)),
+        ("routed", json!("../secret"), json!(null)),
+        ("routed", json!("open-weights"), json!(null)),
+        ("primary", json!("opencode"), json!(null)),
+    ];
+    let lanes = cases
+        .iter()
+        .zip([5_000, 4_000, 3_000, 2_000, 1_000])
+        .map(|((account, stored, _), at)| {
+            generation(json!({
+                "started_at_ms": at, "route": account, "account": account, "provider": stored,
+            }))
+        })
+        .collect();
+    let (status, out, err) = host(lanes, vec![], vec![]).run(&["telemetry", "export"]);
+    assert_eq!(status, Some(EXIT_OK), "{err}");
+    let shown: Vec<_> = records(&out)
+        .iter()
+        .map(|row| row.get("provider").cloned())
+        .collect();
+    let expected = cases.map(|(_, _, exported)| Some(exported));
+    assert_eq!(shown, expected);
 }
 
 #[test]

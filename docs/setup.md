@@ -411,7 +411,7 @@ Control-plane state lives in `$XDG_STATE_HOME/foreman/` (default `~/.local/state
 
 `foremand` reads the file once per native launch request. A missing, untrusted or invalid file refuses native launches, new reviews and discussions, and new Visual QA assessments. An unset or invalid role entry refuses work for that role.
 
-An implementer with one configured harness uses that harness by default. With multiple entries, `default` and `primary` start with the first configured primary harness in `governor.route_failover_order` and refuse if the order names none. `foreman launch --route <harness>` requires an entry for that harness, even when its capacity is exhausted. An exhausted route can fail over to another configured harness or a declared provider fallback. When no route can run, Foreman names any non-exhausted harnesses it skipped for missing entries in `/etc/foreman/roles.json`. Every native primary lane passes an explicit model to its CLI. A resume keeps the recorded settings for that harness and uses the current file when switching primary harnesses or when the lane has no recorded selection. Fallback routes take their model and effort from `.github/foreman.yml` and their endpoint from the [providers file](#providers-file).
+The implementer can have native harness entries, [provider routes](#implementer-provider-routes) or both. `default` uses the only configured entry. With several, it takes the first one in `governor.route_failover_order` that has capacity, and refuses if the order names none. `primary` does the same among the native harness entries only. `foreman launch --route <harness>` requires an entry for that harness, even when its capacity is exhausted. An exhausted route can fail over to another configured harness, a provider route or a declared provider fallback. When no route can run, Foreman names any non-exhausted harnesses it skipped for missing entries in `/etc/foreman/roles.json`. Every native primary lane passes an explicit model to its CLI. A resume keeps the recorded settings for that harness and uses the current file when switching primary harnesses or when the lane has no recorded selection. Provider routes take their model and effort from this file, and fallbacks from `.github/foreman.yml`. Both take their endpoint from the [providers file](#providers-file).
 
 Use `foreman config <REPO> --explain [--route <ROUTE>]` to see the selected route, model and effort. The online command includes active usage limits. See [foreman config](commands.md#foreman-config) for offline selection.
 
@@ -494,7 +494,28 @@ foreman roles set implementer --route open-weights --provider opencode --model g
 foreman roles unset implementer --route open-weights
 ```
 
-Launches do not select these routes yet and still need a harness entry. Only `provider` and `model` are required. See the [command reference](commands.md#foreman-roles) for the accepted names and limits. Removing the last route also removes the `implementer` role from the file.
+Only `provider` and `model` are required. See the [command reference](commands.md#foreman-roles) for the accepted names and limits. Removing the last route also removes the `implementer` role from the file.
+
+A provider route applies to every repository and needs no `implementer.fallbacks` entry in `.github/foreman.yml`. To set up a host whose implementer runs on an open-weight model:
+
+1. Finish `foreman upgrade`, including the service restarts.
+2. Define the provider in `/etc/foreman/providers.json`. See [Providers file](#providers-file).
+3. Create the [routed account](#routed-account) and store the provider's key under its `credential_key` in `/Users/foreman-routed/.config/foreman-lanes/model-env.json`.
+4. Write the route with `foreman roles set implementer --route open-weights`, as above.
+5. If the host has more than one implementer route, order them in `foremand.yml` and restart `foremand`:
+
+   ```yaml
+   governor:
+     route_failover_order:
+       - { route: open-weights, account: routed }
+       - { route: claude, account: primary }
+   ```
+
+6. Run `foreman doctor --strict`, then `foreman config <REPO> --explain` to confirm the selected route.
+
+The default order starts with the native harnesses and ends with `open-weights`, so without step 5 a configured native harness runs first. A host can also hold provider routes only. `default` then uses the only route or follows the order, and `--route primary` is refused, because it never selects a provider route. The primary lane account is still required. The `designer`, `reviewer` and `qa` roles accept only catalogue models.
+
+When a provider route and a repository fallback share a name, the provider route wins, even when it is exhausted. The [contract](../contract/CONTRACT.md#21-keys) has the full routing rules.
 
 #### Refinement drafter and verifier
 
@@ -525,7 +546,7 @@ founder ALL = (foreman-lane) NOPASSWD: SETENV: /usr/bin/env
 
 `foremand` runs every lane-side command through this rule as `sudo -n -u <lane-user> -- /usr/bin/env <command>`: launching and signaling lanes, workspace provisioning, reclaim, trash deletion, and its lane access checks. The only other sudoers rule is the one that runs the [roles helper](#roles-file) as root.
 
-`foreman doctor` checks the same sudo path used to stop lanes with `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l`. The command lists signal names without targeting a process. Doctor runs it at most once per installed lane account and skips an absent optional `foreman-routed` account.
+`foreman doctor` checks the same sudo path used to stop lanes with `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l`. The command lists signal names without targeting a process. Doctor makes one such call per installed lane account. For the routed account, the same call runs `foremand lane-exec` in front of `/bin/kill -l` to check the [provider keys](#routed-account). Doctor skips an absent `foreman-routed` account unless the roles file has provider routes.
 
 ##### Shared roots
 
@@ -566,7 +587,7 @@ Install the required skills in each implementer account (`foreman-lane`, `forema
 
 ##### Routed account
 
-With `restricted_users`, both `foremand` startup and `foreman doctor --strict` require the primary account. They skip the routed account only when the OS confirms it is absent. This applies to custom account names too. A lookup error prevents startup and fails the doctor's `lane_root_access` check. If the routed account exists, it must pass the same sudo, traversal, and read checks as the primary account. If you add the routed account later, restart `foremand` before using it so workspace cleanup includes it.
+With `restricted_users`, both `foremand` startup and `foreman doctor --strict` require the primary account. They skip the routed account only when the OS confirms it is absent. Doctor fails instead if the [roles file](#roles-file) has provider routes, because they cannot launch without that account. This applies to custom account names too. A lookup error prevents startup and fails the doctor's `lane_root_access` check. If the routed account exists, it must pass the same sudo, traversal, and read checks as the primary account. If you add the routed account later, restart `foremand` before using it so workspace cleanup includes it.
 
 On a single-account host, set `routed_user` to the same username as `primary_user` to run both routes under the primary account. With `caches_root` set, create only `caches_root/primary`. Both routes use it on launch and resume. See [per-account toolchain caches](isolation.md#per-account-toolchain-caches).
 
@@ -578,6 +599,8 @@ sudo -n -u foreman-lane -H /usr/bin/env /bin/cat /Users/foreman-routed/.config/f
 ```
 
 Both commands must fail with permission denied.
+
+`foreman doctor` applies the launch rules to `model-env.json` as the routed user. When the roles file has provider routes, the file must hold the key of each route's provider and no primary subscription credential. The check stops at the first problem, so run it again after each correction. It names the file or the key, never a value. Without provider routes in the roles file, a missing file passes, but an existing file must still be trusted, hold a JSON object, repeat no key and set no primary credential. Doctor does not check for the keys that repository fallbacks need. When both routes share one account and the roles file has no provider routes, doctor does not check the file, because it can hold that account's primary credentials. The check needs `foremand` installed beside `foreman`, and fails without it.
 
 ##### Credential broker
 
@@ -708,11 +731,12 @@ Checks performed:
 2. **Security sidecar daemons (`sidecars`):** audits `--run-dir` ownership/mode and probes all 5 security daemons across their 6 sockets (`broker/broker.sock`, `relay/relay.sock`, `reviewer/reviewer.sock`, `qa/qa-lane.sock`, `qa/qa-founder.sock`, `diag/diag.sock`). On macOS, `sidecar_launchd` checks that each installed sidecar plist runs as its service account and logs to its private directory.
 3. **Host VM pressure & resource governor (`pressure`):** zero-subprocess VM pressure sampling cross-checked against `foremand` governor caps and route exhaustions.
 4. The **Tailscale Funnel webhook check (`webhooks`)** reads `foremand` webhook stats and checks `tailscale funnel status --json` for a public `/foreman/webhooks` handler that proxies to `http://<bind>/foreman/webhooks`. To repair the default route, run `tailscale funnel --bg --set-path /foreman/webhooks http://127.0.0.1:7432/foreman/webhooks`.
-5. **APFS CoW base trees & mirrors (`filesystem`):** checks `mirrors_dir` and `bases_dir` permissions and `statfs(2)` filesystem type (`apfs` on macOS). The `lane_root_access` check verifies each existing lane user’s path access in-process and runs one `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l` readiness probe per account. See [shared roots](#shared-roots).
+5. **APFS CoW base trees & mirrors (`filesystem`):** checks `mirrors_dir` and `bases_dir` permissions and `statfs(2)` filesystem type (`apfs` on macOS). The `lane_root_access` check verifies each existing lane user’s path access in-process and runs one `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l` readiness probe per account. For the routed account, that probe also checks the [provider keys](#routed-account). See [shared roots](#shared-roots).
 6. **Lane Pair plugins (`plugins`):** reads the record of the last lane Pair check by `foreman upgrade` and fails when it is missing, is for another release, leaves out a lane account, or lists a failed `plugin-<host>@<lane-user>` step (`lane_pair`). Run `foreman upgrade` to fix it.
 7. The **Lane GitHub CLI wrapper check (`sidecars/lane_gh_wrapper`)** reads the same record in-process. It fails if `foreman upgrade` has yet to check an existing lane account's wrapper on this release or recorded a wrapper failure. Run `foreman upgrade` to repair it.
 8. The **macOS Seatbelt write-fence check (`sandbox`)** verifies that `/usr/bin/sandbox-exec` is executable and renders a write-fence profile without starting a subprocess (emits `skip` on Linux).
 9. The **Spotlight indexing check (`filesystem/spotlight_indexing`)** warns when indexing is enabled for a managed directory and points to **System Settings → Spotlight → Search Privacy** with the paths to add. It passes when each root is excluded or its backing volume has indexing disabled. It skips on Linux or when it cannot determine a root's status and has no confirmed paths to warn about.
+10. The **host configuration checks (`roles`)** read the [roles file](#roles-file) and the [providers file](#providers-file) directly. `providers_file` passes when the file is absent and fails when it is untrusted or invalid. `roles_file` fails when a provider route names an undefined provider.
 
 ##### Enabling and troubleshooting `seatbelt_write_fence`
 
@@ -736,7 +760,7 @@ Troubleshooting:
 
 ### Providers file
 
-`/etc/foreman/providers.json` defines the API-key providers that `implementer.fallbacks[].provider` can name. The file is optional: without it, only the built-in `openrouter` provider exists. It must be a regular file owned by `root`, without group or other write access, such as mode `0644`:
+`/etc/foreman/providers.json` defines the API-key providers that [implementer provider routes](#implementer-provider-routes) and `implementer.fallbacks[].provider` can name. The file is optional: without it, only the built-in `openrouter` provider exists. It must be a regular file owned by `root`, without group or other write access, such as mode `0644`:
 
 ```json
 {
@@ -770,7 +794,7 @@ Troubleshooting:
 
 An `openrouter` entry replaces the built-in one for Claude Code routes. Codex routes always use the built-in OpenRouter endpoint and key. Every other provider requires `harness: claude`.
 
-`foremand` reads the file once per native launch or resume, so changes need no restart. An untrusted or malformed file refuses every native launch and resume. A fallback that names an unknown provider is refused when it is selected. If a resumed lane's provider, model or harness differs from its previous run, or that run is no longer recorded, the lane starts a new conversation.
+`foremand` reads the file once per native launch or resume, so changes need no restart. An untrusted or malformed file refuses every native launch and resume. A route or fallback that names an unknown provider is refused when it is selected. `foreman doctor` reports a file that it cannot use as `providers_file`. If a resumed lane's provider, model or harness differs from its previous run, or that run is no longer recorded, the lane starts a new conversation.
 
 ### Conversation reuse on resume
 

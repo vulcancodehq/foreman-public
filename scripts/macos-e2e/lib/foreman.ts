@@ -272,6 +272,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
     skill: optional(oneOf("pair:implement pair:design custom")),
     route: oneOf("primary routed fallback"),
     account: oneOf("primary routed"),
+    provider: optional(oneOf("openrouter")),
     harness,
     current_lane_state: oneOf(
       "starting running parked_armed resuming exited merged retired",

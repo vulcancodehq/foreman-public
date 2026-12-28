@@ -18,6 +18,14 @@ fn identity(uid: u32) -> LaneIdentity {
     }
 }
 
+fn sudo_probe(foremand: Option<&Path>) -> LaneSudoProbe<'_> {
+    LaneSudoProbe {
+        foremand,
+        home_of: |_| Ok(Some("/Users/lane".into())),
+        timeout: Duration::ZERO,
+    }
+}
+
 fn current_identity() -> LaneIdentity {
     let uid = nix::unistd::geteuid().as_raw();
     let lane = identity(uid);
@@ -131,6 +139,7 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
         let calls = RefCell::new(Vec::new());
         let result = probe_lane_root_access(
             Some(&status),
+            None,
             |user| {
                 Ok(match user {
                     "primary" if primary => Some(identity(1001)),
@@ -138,31 +147,25 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
                     _ => None,
                 })
             },
-            |user| {
+            |user, credentials| {
                 calls.borrow_mut().push(user.to_owned());
-                probe_stop_signal_sudo(user, Duration::ZERO, |program, args, _| {
-                    assert_eq!(program, "/usr/bin/sudo");
-                    assert_eq!(
-                        args,
-                        [
-                            "-n",
-                            "-u",
-                            user,
-                            "--",
-                            "/usr/bin/env",
-                            "--",
-                            "/bin/kill",
-                            "-l"
-                        ]
-                    );
-                    let status_ok = user != "routed" || sudo;
-                    Ok(BoundedCmdOutput {
-                        status_ok,
-                        code: i32::from(!status_ok),
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    })
-                })
+                sudo_probe(Some(Path::new("/opt/foremand"))).check(
+                    user,
+                    credentials,
+                    |program, args, _| {
+                        assert_eq!(program, "/usr/bin/sudo");
+                        assert_eq!(args[..6], ["-n", "-u", user, "--", "/usr/bin/env", "--"]);
+                        let helper_args = if user == "primary" { 0 } else { 6 };
+                        assert_eq!(args[6 + helper_args..], ["/bin/kill", "-l"]);
+                        let status_ok = user != "routed" || sudo;
+                        Ok(BoundedCmdOutput {
+                            status_ok,
+                            code: i32::from(!status_ok),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    },
+                )
             },
             |user, root| {
                 if user.uid == 1002 && inaccessible.is_some_and(|path| root.path == Path::new(path))
@@ -183,6 +186,7 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
     let status = json!({"lane_users": ["primary", "routed"]});
     let result = probe_lane_root_access(
         Some(&status),
+        None,
         |user| {
             if user == "primary" {
                 Ok(Some(identity(1001)))
@@ -190,10 +194,163 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
                 Err(io::Error::other("lookup failed"))
             }
         },
-        |_| true,
+        |_, _| Ok(()),
         |_, _| PathAccess::Accessible,
     );
     assert_eq!(result.status, Fail);
+}
+
+#[test]
+fn routed_credentials_are_checked_inside_the_single_sudo_probe() {
+    use CheckStatus::{Fail, Pass};
+    const PRIMARY: &str = "must not set OPENAI_API_KEY, which belongs to a primary account";
+    const REFUSED: &str = "model credential file /Users/lane/m.json: ACME_KEY is required";
+    let keys = BTreeSet::from(["ACME_KEY".to_owned(), "OPENROUTER_API_KEY".to_owned()]);
+    let kill = "/bin/kill -l";
+    let unkeyed = "/opt/foremand lane-exec --home /Users/lane --provider-keys-only -- /bin/kill -l";
+    let keyed = "/opt/foremand lane-exec --home /Users/lane --required-credential ACME_KEY=ACME_KEY --required-credential OPENROUTER_API_KEY=OPENROUTER_API_KEY -- /bin/kill -l";
+    let refusal = format!("foremand: {REFUSED}\n");
+    let refused_primary = format!("foremand: {PRIMARY}\n");
+    let two = &["primary", "routed"][..];
+    let one = &["primary", "primary"][..];
+    for (users, installed, has_routes, foremand, routed_exit, probes, status, detail) in [
+        (
+            two,
+            true,
+            false,
+            true,
+            (0, ""),
+            &[kill, unkeyed][..],
+            Pass,
+            "",
+        ),
+        (
+            two,
+            true,
+            false,
+            false,
+            (0, ""),
+            &[kill],
+            Fail,
+            "foremand is not installed",
+        ),
+        (
+            two,
+            true,
+            false,
+            true,
+            (2, refused_primary.as_str()),
+            &[kill, unkeyed],
+            Fail,
+            PRIMARY,
+        ),
+        (two, false, false, false, (0, ""), &[kill], Pass, ""),
+        (two, true, true, true, (0, ""), &[kill, keyed], Pass, ""),
+        (
+            two,
+            true,
+            true,
+            true,
+            (2, refusal.as_str()),
+            &[kill, keyed],
+            Fail,
+            REFUSED,
+        ),
+        (
+            two,
+            true,
+            true,
+            true,
+            (127, "env: gone"),
+            &[kill, keyed],
+            Fail,
+            "exited with 127",
+        ),
+        (
+            two,
+            true,
+            true,
+            true,
+            (1, "sudo: no"),
+            &[kill, keyed],
+            Fail,
+            "with sudo -n",
+        ),
+        (
+            two,
+            true,
+            true,
+            false,
+            (0, ""),
+            &[kill],
+            Fail,
+            "foremand is not installed",
+        ),
+        (two, false, false, true, (0, ""), &[kill], Pass, ""),
+        (
+            two,
+            false,
+            true,
+            true,
+            (0, ""),
+            &[kill],
+            Fail,
+            "routed, which does not exist",
+        ),
+        (
+            &["primary"],
+            true,
+            true,
+            true,
+            (0, ""),
+            &[kill],
+            Fail,
+            "need a routed lane user",
+        ),
+        (one, true, false, true, (0, ""), &[kill], Pass, ""),
+        (one, true, false, false, (0, ""), &[kill], Pass, ""),
+        (
+            one,
+            true,
+            true,
+            false,
+            (0, ""),
+            &[],
+            Fail,
+            "foremand is not installed",
+        ),
+        (one, true, true, true, (0, ""), &[keyed], Pass, ""),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let result = probe_lane_root_access(
+            Some(&json!({"lane_users": users})),
+            has_routes.then_some(&keys),
+            |user| Ok((user == "primary" || installed).then(|| identity(1001))),
+            |user, credentials| {
+                let foremand = foremand.then_some(Path::new("/opt/foremand"));
+                sudo_probe(foremand).check(user, credentials, |_, args, _| {
+                    assert_eq!(args[..6], ["-n", "-u", user, "--", "/usr/bin/env", "--"]);
+                    calls.borrow_mut().push(args[6..].join(" "));
+                    let (code, stderr) = if user == "routed" {
+                        routed_exit
+                    } else {
+                        (0, "")
+                    };
+                    Ok(BoundedCmdOutput {
+                        status_ok: code == 0,
+                        code,
+                        stdout: String::new(),
+                        stderr: stderr.to_owned(),
+                    })
+                })
+            },
+            |_, _| PathAccess::Accessible,
+        );
+        assert_eq!(calls.into_inner(), probes, "{users:?}: {}", result.detail);
+        assert_eq!(result.status, status, "{}", result.detail);
+        assert!(result.detail.contains(detail), "{}", result.detail);
+        assert_eq!(result.remediation.is_some(), status == Fail);
+    }
 }
 
 #[test]
@@ -237,8 +394,9 @@ fn restricted_doctor_requires_trusted_workspace_ancestors() {
         );
         let result = probe_lane_root_access(
             Some(&status),
+            None,
             |_| Ok(Some(current_identity())),
-            |_| true,
+            |_, _| Ok(()),
             check_path_access,
         );
         let expected_status = if expected == PathAccess::Accessible {
@@ -307,8 +465,9 @@ fn restricted_doctor_recommends_relocation_for_untrusted_homes() {
         );
         let result = probe_lane_root_access(
             Some(&status),
+            None,
             |_| Ok(Some(current_identity())),
-            |_| true,
+            |_, _| Ok(()),
             access,
         );
         assert_eq!(result.status, CheckStatus::Fail);
@@ -338,8 +497,9 @@ fn restricted_doctor_keeps_sudo_and_access_repairs_ahead_of_trust_repairs() {
     {
         let result = probe_lane_root_access(
             Some(&status),
+            None,
             |_| Ok(Some(identity(1001))),
-            |_| sudo_ready,
+            |_, _| sudo_ready.then_some(()).ok_or(LaneProbeFailure::Sudo),
             |_, root| match root.access {
                 Access::TrustedSearch => PathAccess::UntrustedAncestor("/srv/foreman".into()),
                 Access::ReadAndSearch if !code_accessible => PathAccess::Inaccessible,

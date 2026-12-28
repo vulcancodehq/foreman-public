@@ -2217,6 +2217,47 @@ fn preparation_and_lane_exec_apply_the_same_credential_file_rules() {
 }
 
 #[test]
+fn lane_exec_accepts_only_provider_keys_in_an_optional_routed_file() {
+    let lane = CredentialHome::new();
+    let absent = lane.lane_exec(&["--provider-keys-only"]);
+    assert!(absent.status.success(), "{absent:?}");
+    let valid = r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENCODE_API_KEY":"oc-5f1c"}"#;
+    let primary = r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENAI_API_KEY":"tok-5f1c"}"#;
+    let lowercase = r#"{"openai_api_key":"tok-5f1c"}"#;
+    let duplicate = r#"{"OPENROUTER_API_KEY":"or-5f1c","OPENROUTER_API_KEY":"or2-5f1c"}"#;
+    let malformed = r#"{"OPENROUTER_API_KEY":"or-5f1c""#;
+    for (text, file_mode, routed, optional) in [
+        (valid, 0o600, true, true),
+        ("{}", 0o600, true, true),
+        (primary, 0o600, false, true),
+        (lowercase, 0o600, false, true),
+        (duplicate, 0o600, false, true),
+        (malformed, 0o600, false, false),
+        (r#"["or-5f1c"]"#, 0o600, false, false),
+        ("", 0o600, false, false),
+        (valid, 0o644, false, false),
+    ] {
+        lane.write(text, file_mode);
+        for (flags, accepted) in [(&["--provider-keys-only"][..], routed), (&[], optional)] {
+            let output = lane.lane_exec(flags);
+            let expected = if accepted { 0 } else { 2 };
+            assert_eq!(output.status.code(), Some(expected), "{text} {flags:?}");
+            let shown = [output.stdout, output.stderr].concat();
+            assert!(
+                !String::from_utf8(shown).unwrap().contains("5f1c"),
+                "{text}"
+            );
+        }
+    }
+    let target = lane.home.join("elsewhere");
+    lane.write(valid, 0o600);
+    fs::rename(&lane.path, &target).unwrap();
+    symlink(&target, &lane.path).unwrap();
+    let linked = lane.lane_exec(&["--provider-keys-only"]);
+    assert_eq!(linked.status.code(), Some(2));
+}
+
+#[test]
 fn lane_exec_injects_only_the_requested_provider_key() {
     let lane = CredentialHome::new();
     lane.write(

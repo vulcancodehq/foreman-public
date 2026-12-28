@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 
 use chrono::{DateTime, NaiveDate, NaiveTime};
 use foreman_host_config::models::{ALL_EFFORTS, find_model};
+use foreman_host_config::providers::is_valid_provider_id;
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_protocol::EXIT_OK;
 use foreman_protocol::observability::{
@@ -31,6 +32,7 @@ pub(crate) fn parse_since(raw: &str) -> Result<i64, String> {
 const CATALOGUE: ExportCatalogue = ExportCatalogue {
     model: |id| find_model(id).map(|model| model.id),
     effort: |effort| ALL_EFFORTS.iter().copied().find(|known| *known == effort),
+    provider: is_valid_provider_id,
 };
 
 pub(crate) fn run_telemetry(

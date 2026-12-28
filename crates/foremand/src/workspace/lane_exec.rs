@@ -39,14 +39,15 @@ impl CredentialMode {
 }
 
 /// Runs under the lane identity. Provisions configured caches, loads the model credentials
-/// requested as `KEY=VARIABLE` mappings, then replaces this process with `command`. `optional`
-/// and `required` mappings cannot be combined.
+/// requested as `KEY=VARIABLE` mappings, then replaces this process with `command`. Only one mode
+/// may request credentials. `provider_keys_only` applies the key rules of
+/// [`CredentialMode::Required`] to a credential file that exists, without requesting a key.
 #[doc(hidden)]
 pub fn exec_lane_harness(
     home: Option<&Path>,
     cache_dir: Option<&Path>,
-    optional: &[String],
-    required: &[String],
+    requests: [(CredentialMode, &[String]); 2],
+    provider_keys_only: bool,
     command: &[String],
 ) -> ForemandError {
     use std::os::unix::process::CommandExt;
@@ -57,16 +58,14 @@ pub fn exec_lane_harness(
         let mut cmd = std::process::Command::new(program);
         cmd.args(args);
         let uid = unistd::geteuid().as_raw();
-        let (mode, credentials) = match (optional, required) {
-            (_, []) => (CredentialMode::Optional, optional),
-            ([], _) => (CredentialMode::Required, required),
-            _ => {
-                return Err(ws_err(
-                    "optional and required credentials cannot be combined",
-                ));
-            }
-        };
-        if home.is_none() && !credentials.is_empty() {
+        let mut requested = requests.into_iter().filter(|(_, pairs)| !pairs.is_empty());
+        let (mode, credentials) = requested.next().unwrap_or_default();
+        if requested.next().is_some() {
+            return Err(ws_err(
+                "optional and required credentials cannot be combined",
+            ));
+        }
+        if home.is_none() && (provider_keys_only || !credentials.is_empty()) {
             return Err(ws_err("model credentials need the lane home"));
         }
         if let Some(home) = home {
@@ -79,6 +78,9 @@ pub fn exec_lane_harness(
                         .ok_or_else(|| ws_err("invalid credential mapping; expected KEY=VARIABLE"))
                 })
                 .collect::<ForemandResult<Vec<_>>>()?;
+            if provider_keys_only {
+                check_provider_key_file(home, uid)?;
+            }
             let keys: Vec<&str> = pairs.iter().map(|(key, _)| *key).collect();
             let found = read_model_env(home, uid, mode, &keys)?;
             for (key, var) in pairs {
@@ -177,6 +179,46 @@ impl<'de> Deserialize<'de> for ModelEnvFile {
     }
 }
 
+impl ModelEnvFile {
+    fn read(home: &Path, owner_uid: u32, optional: bool) -> ForemandResult<Option<Self>> {
+        let policy = TrustedFilePolicy::private_secret(owner_uid).optional(optional);
+        read_trusted_bytes(&home.join(MODEL_ENV_REL_PATH), &policy)
+            .map_err(|err| refused(home, err.to_string()))?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|_| refused(home, "not a JSON object"))
+            })
+            .transpose()
+    }
+
+    /// Refuses a repeated key and any credential that belongs to a primary account.
+    fn check_provider_keys(&self, home: &Path) -> ForemandResult<()> {
+        if self.has_duplicate_keys {
+            return Err(refused(home, "repeats a key"));
+        }
+        match ALLOWED_AI_CREDENTIAL_ENV
+            .iter()
+            .find(|name| self.values.keys().any(|key| key.eq_ignore_ascii_case(name)))
+        {
+            Some(name) => Err(refused(
+                home,
+                format!("must not set {name}, which belongs to a primary account"),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+fn refused(home: &Path, reason: impl fmt::Display) -> ForemandError {
+    ws_err(format!(
+        "model credential file {}: {reason}",
+        home.join(MODEL_ENV_REL_PATH).display()
+    ))
+}
+
+fn check_provider_key_file(home: &Path, owner_uid: u32) -> ForemandResult<()> {
+    ModelEnvFile::read(home, owner_uid, true)?.map_or(Ok(()), |file| file.check_provider_keys(home))
+}
+
 /// Returns the `keys` that the lane account's model credential file sets, under the rules of
 /// `mode`. Errors name the file and key, never a value.
 pub(super) fn read_model_env(
@@ -185,45 +227,23 @@ pub(super) fn read_model_env(
     mode: CredentialMode,
     keys: &[&str],
 ) -> ForemandResult<BTreeMap<String, String>> {
-    let path = home.join(MODEL_ENV_REL_PATH);
-    let refuse = |reason: String| {
-        ws_err(format!(
-            "model credential file {}: {reason}",
-            path.display()
-        ))
-    };
     let required = mode == CredentialMode::Required;
     if required && keys.is_empty() {
-        return Err(refuse("no required key was requested".into()));
+        return Err(refused(home, "no required key was requested"));
     }
     if !keys.iter().all(|key| is_env_name(key)) {
-        return Err(refuse("a requested key is not a variable name".into()));
+        return Err(refused(home, "a requested key is not a variable name"));
     }
-    let policy = TrustedFilePolicy::private_secret(owner_uid).optional(!required);
-    let Some(bytes) = read_trusted_bytes(&path, &policy).map_err(|err| refuse(err.to_string()))?
-    else {
+    let Some(file) = ModelEnvFile::read(home, owner_uid, !required)? else {
         return Ok(BTreeMap::new());
     };
-    let Ok(file) = serde_json::from_slice::<ModelEnvFile>(&bytes) else {
-        return Err(refuse("not a JSON object".into()));
-    };
     if required {
-        if file.has_duplicate_keys {
-            return Err(refuse("repeats a key".into()));
-        }
-        if let Some(name) = ALLOWED_AI_CREDENTIAL_ENV
-            .iter()
-            .find(|name| file.values.keys().any(|key| key.eq_ignore_ascii_case(name)))
-        {
-            return Err(refuse(format!(
-                "must not set {name}, which belongs to a primary account"
-            )));
-        }
+        file.check_provider_keys(home)?;
     }
     let mut found = BTreeMap::new();
     for &name in keys {
         match file.values.get(name) {
-            None if required => return Err(refuse(format!("{name} is required"))),
+            None if required => return Err(refused(home, format!("{name} is required"))),
             None => {}
             Some(serde_json::Value::String(value))
                 if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) =>
@@ -231,7 +251,7 @@ pub(super) fn read_model_env(
                 found.insert(name.to_owned(), value.clone());
             }
             Some(_) => {
-                return Err(refuse(format!("{name} must be one non-empty token")));
+                return Err(refused(home, format!("{name} must be one non-empty token")));
             }
         }
     }

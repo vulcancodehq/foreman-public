@@ -13,7 +13,8 @@ use foreman_ipc::{
 use foreman_protocol::{EXIT_USAGE_OR_ERROR, SocketEndpoint};
 use foreman_qad::foreman_github::GitHubClient;
 use foremand::workspace_access::{
-    WORKSPACE_OP_ALREADY_EXISTS, WorkspaceOpStatus, exec_lane_harness, run_workspace_op_with_output,
+    CredentialMode, WORKSPACE_OP_ALREADY_EXISTS, WorkspaceOpStatus, exec_lane_harness,
+    run_workspace_op_with_output,
 };
 use foremand::{
     ControlPlaneTokenProvider, DaemonConfig, ForemandBuilder, ForemandDaemon, ForemandError,
@@ -84,6 +85,14 @@ fn lane_exec(args: impl Iterator<Item = String>) -> Result<(), String> {
         "--credential",
         "--required-credential",
     ];
+    let mut args: Vec<_> = args.collect();
+    let own = args.iter().position(|arg| arg == "--");
+    let switch = args[..own.unwrap_or(args.len())]
+        .iter()
+        .position(|arg| arg == "--provider-keys-only");
+    if let Some(at) = switch {
+        args.remove(at);
+    }
     let mut flags = Flags::parse(args, &allowed)?;
     let home = flags.optional("--home")?.map(PathBuf::from);
     let cache_dir = flags.optional("--cache-dir")?.map(PathBuf::from);
@@ -92,8 +101,11 @@ fn lane_exec(args: impl Iterator<Item = String>) -> Result<(), String> {
     Err(exec_lane_harness(
         home.as_deref(),
         cache_dir.as_deref(),
-        &credentials,
-        &required_credentials,
+        [
+            (CredentialMode::Optional, &credentials),
+            (CredentialMode::Required, &required_credentials),
+        ],
+        switch.is_some(),
         &flags.into_trailing(),
     )
     .to_string())

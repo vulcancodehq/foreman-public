@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use foreman_contract::goal::GoalInput;
 use foreman_git::{ProvisionOptions, RepoSlug, provision_workspace, validate_commit_sha};
+use foreman_harness::AmbientLaneEnv;
 use foreman_protocol::observability::{GenerationRoute, StartFailureStage};
 use foreman_protocol::redact::SecretScrubber;
 use foreman_protocol::{
@@ -1300,8 +1301,16 @@ impl LaneLifecycle {
             }
             (_, Some(home)) => home,
         };
+        let provider_credential_keys: Vec<_> = inv
+            .provider_credential_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
         spec.env_allowlist = build_native_lane_env(
-            std::mem::take(&mut spec.env_allowlist),
+            AmbientLaneEnv {
+                vars: std::mem::take(&mut spec.env_allowlist),
+                provider_credential_keys: &provider_credential_keys,
+            },
             route,
             &inv.target,
             privilege,
@@ -1865,7 +1874,7 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         PreparedLaneExecution::ExplicitCommand { .. } => None,
     };
     let fallback = match target {
-        Some(LaneRouteTarget::RoutedFallback { fallback }) => Some(fallback),
+        Some(LaneRouteTarget::RoutedFallback { fallback, .. }) => Some(fallback),
         _ => None,
     };
     let limit = |tokens: Option<u64>| tokens.filter(|&tokens| i64::try_from(tokens).is_ok());
@@ -1878,6 +1887,7 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         },
         account,
         harness: target.map(LaneRouteTarget::harness),
+        provider: target.and_then(|target| target.provider().map(str::to_owned)),
         model: target.map(|target| target.model().to_owned()),
         effort: target.and_then(|target| target.effort().map(str::to_owned)),
         started_at_ms: 0,

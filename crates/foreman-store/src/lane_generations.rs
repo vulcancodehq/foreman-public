@@ -23,7 +23,7 @@ SELECT g.attempt_id, g.generation, l.repo, l.issue, l.pr_number, l.attempt_num, 
        g.followups_count, g.capture_status, g.bytes_captured, g.bytes_dropped,
        g.auto_compact_tokens, g.peak_input_tokens, g.context_window_tokens, g.compaction_count,
        g.uncached_input_tokens, g.cached_input_tokens, g.cache_creation_input_tokens,
-       g.output_tokens
+       g.output_tokens, g.provider
 FROM lane_generations g JOIN lanes l ON l.attempt_id = g.attempt_id";
 
 /// What a process executes, recorded when it becomes a generation of its lane.
@@ -33,6 +33,8 @@ pub struct NewLaneGeneration {
     pub route: GenerationRoute,
     pub account: LaneAccount,
     pub harness: Option<HarnessKind>,
+    /// Provider slug of a routed native launch.
+    pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub started_at_ms: i64,
@@ -154,6 +156,7 @@ fn summary_from_row(row: &Row<'_>) -> StoreResult<GenerationSummary> {
         route: row.get_enum(9)?,
         account: row.get_enum(10)?,
         harness: row.get_opt_enum(11)?,
+        provider: row.get(36)?,
         model: row.get(12)?,
         effort: row.get(13)?,
         started_at_ms: row.get(14)?,
@@ -203,8 +206,8 @@ pub(crate) fn insert_generation_on(
         "INSERT INTO lane_generations (
              attempt_id, generation, role, route, account, harness, model, effort,
              pid, start_time_ns, started_at_ms, provision_ms, spawn_ms, capture_status,
-             context_window_tokens, auto_compact_tokens
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             context_window_tokens, auto_compact_tokens, provider
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             attempt_id,
             generation,
@@ -228,6 +231,7 @@ pub(crate) fn insert_generation_on(
                 new.auto_compact_tokens,
                 "lane_generations.auto_compact_tokens"
             )?,
+            new.provider,
         ],
     )?;
     Ok(generation)
@@ -455,6 +459,27 @@ impl Store {
                     filter.role.map(GenerationRole::as_str),
                     limit,
                 ],
+                summary_from_row,
+            )
+        })
+        .await
+    }
+
+    /// Reads the generation that the attempt ran last, or `None` if it never ran or that row is
+    /// gone. An older surviving row is never returned in its place.
+    pub async fn last_lane_generation(
+        &self,
+        attempt_id: &str,
+    ) -> StoreResult<Option<GenerationSummary>> {
+        let attempt_id = attempt_id.to_owned();
+        self.read(move |conn| {
+            query_opt(
+                conn,
+                &format!(
+                    "{SUMMARY_SELECT}
+                     WHERE g.attempt_id = ?1 AND g.generation = l.next_generation - 1"
+                ),
+                params![attempt_id],
                 summary_from_row,
             )
         })

@@ -183,6 +183,8 @@ async fn explain_native_roles(
 ) -> ForemandResult<Vec<ConfigExplainRow>> {
     let roles_path = &core.config.roles_file_path;
     let roles_source = roles_path.to_string_lossy();
+    let providers = core.config.read_providers();
+    let providers_source = core.config.providers_file_path.to_string_lossy();
     let exhausted_routes = if config.is_some() {
         core.governor.active_exhausted_routes().await?
     } else {
@@ -196,6 +198,10 @@ async fn explain_native_roles(
             let Some(foreman_cfg) = config else {
                 return (source, Err(format!("{source} is missing or invalid")));
             };
+            let providers = match &providers {
+                Ok(providers) => providers,
+                Err(err) => return (providers_source.as_ref(), Err(err.to_string())),
+            };
             let selection = ResolvedRoleSelection::Implementer {
                 choices,
                 recorded: None,
@@ -207,6 +213,7 @@ async fn explain_native_roles(
                 required_account: None,
                 role_sel: &selection,
                 foreman_cfg,
+                providers,
                 failover_order: &core.governor.config().route_failover_order,
                 exhausted_routes: &exhausted_routes,
                 now_unix,

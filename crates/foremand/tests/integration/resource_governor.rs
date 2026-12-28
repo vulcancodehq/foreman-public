@@ -641,11 +641,11 @@ async fn cross_repo_route_exhaustion_and_automatic_failover() {
         json!({ "repo": "acme/a", "issues": [1], "route": "claude" }),
     )
     .await;
-    assert_eq!(r2["launched"][0]["route"], "openrouter");
+    assert_eq!(r2["launched"][0]["route"], "open-weights");
     assert_eq!(r2["launched"][0]["account"], "routed");
 
     let r3 = rpc_ok(sock, "launch", json!({ "repo": "acme/b", "issues": [11] })).await;
-    assert_eq!(r3["launched"][0]["route"], "openrouter");
+    assert_eq!(r3["launched"][0]["route"], "open-weights");
     assert_eq!(r3["launched"][0]["account"], "routed");
 
     daemon.shutdown().await.unwrap();

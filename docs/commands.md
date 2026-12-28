@@ -263,7 +263,7 @@ Validates `.github/foreman.yml` offline from `--file <PATH>` or `--cwd <PATH>`, 
 
 With `--explain`, both modes include `implementer.route`, `implementer.model` and `implementer.effort` for the selected route, and `designer.model` and `designer.effort` from `/etc/foreman/roles.json`. A host with multiple configured implementer harnesses also shows `implementer.<harness>.model` and `implementer.<harness>.effort`. An unsupported effort is a role error, and a model without effort settings shows `null` for effort. When route resolution or a role read fails, affected rows show `null` and the error.
 
-Online explain uses the same failover order and active route exhaustions as launch. Offline explain looks up a requested primary harness in the roles file and a named fallback or `openrouter` in the loaded repository configuration. With the default route, offline explain selects a sole configured implementer harness. For multiple entries, pass `--route <harness>` or run online. A blank route or `--route` without `--explain` exits `2`. With `--cwd`, explain also reports each retired role key in the checkout’s `.pair.json` with its value, source and warning. Configuration status and findings reflect `.github/foreman.yml`.
+Online explain uses the same failover order and active route exhaustions as launch. Offline explain looks up a requested primary harness in the roles file and a fallback by name, provider or the `open-weights` alias in the loaded repository configuration. Both modes check the fallback's provider against the [providers file](setup.md#providers-file). An untrusted or malformed file is reported as the error of the implementer rows. With the default route, offline explain selects a sole configured implementer harness. For multiple entries, pass `--route <harness>` or run online. A blank route or `--route` without `--explain` exits `2`. With `--cwd`, explain also reports each retired role key in the checkout’s `.pair.json` with its value, source and warning. Configuration status and findings reflect `.github/foreman.yml`.
 
 #### foreman ci-profile
 
@@ -914,7 +914,7 @@ Shows resource governor pressure (`normal`/`warn`/`critical`), active lane and b
 foreman capacity-clear --route <NAME> [--role <ROLE>] --founder [--dry-run] [--json]
 ```
 
-Clears active route exhaustion marks for `--route <NAME>` (optionally scoped to `--role`). Requires `--founder`.
+Clears active route exhaustion marks for `--route <NAME>` (optionally scoped to `--role`). Requires `--founder`. Pass the key exactly as [capacity](#foreman-capacity) shows it, including a `route:` or `provider:` prefix.
 
 #### foreman quota
 
@@ -931,7 +931,19 @@ Views or updates per-repository admission quotas and scheduling weights in `fore
 foreman route-exhaust --route <NAME> --reason <REASON> --retry-after-secs <SECS> [--json]
 ```
 
-Reports a provider route exhaustion window to `foremand` so admission avoids the exhausted route until reset.
+Reports a provider route exhaustion window to `foremand` so admission avoids the exhausted route until reset. `<NAME>` is not case-sensitive and selects what the mark blocks:
+
+| `<NAME>`                       | Blocks                                                           |
+| ------------------------------ | ---------------------------------------------------------------- |
+| `claude`, `codex` or `agy`     | The primary route on that harness                                |
+| `route:<name>`                 | Only the fallback with that name                                 |
+| `provider:<slug>`              | Every fallback on that provider                                  |
+| `open-weights` or `openrouter` | Every fallback. `openrouter` is the older name                   |
+| Any other name                 | The fallback with that name, and every fallback on that provider |
+
+To block only a fallback that is itself named `open-weights`, use `route:open-weights`.
+
+In `governor.route_failover_order` and `--route`, `open-weights` selects the fallback with that name, or else the first declared one. If the selected fallback is exhausted, the others follow in declared order. The default order ends with `open-weights`. A lane with an explicit program has no declared provider, so `provider:` marks do not affect it.
 
 #### foreman alert
 

@@ -1,6 +1,6 @@
 use foreman_protocol::{LaneAccount, LaneState, PressureLevel, RouteExhaustionReportParams};
 use foreman_runtime::{HostPressureSnapshot, StaticPressureProbe};
-use foreman_store::Store;
+use foreman_store::{RouteExhaustionRecord, Store};
 use foreman_test_support::clocks::{AtomicClock, FixedClock};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -141,9 +141,16 @@ async fn route_failover_respects_workspace_account_and_reset_times() {
         (" CODEX ", Primary, None, "CODEX", Primary, false),
         ("default", Primary, None, "codex", Primary, true),
         ("claude", Primary, Some(Primary), "codex", Primary, true),
-        ("default", Routed, None, "openrouter", Routed, false),
-        ("claude", Routed, None, "openrouter", Routed, true),
-        ("claude", Primary, Some(Routed), "openrouter", Routed, true),
+        ("default", Routed, None, "open-weights", Routed, false),
+        ("claude", Routed, None, "open-weights", Routed, true),
+        (
+            "claude",
+            Primary,
+            Some(Routed),
+            "open-weights",
+            Routed,
+            true,
+        ),
     ];
     for (requested, account, required, route, selected_account, failed_over) in cases {
         let selected = governor
@@ -175,11 +182,35 @@ async fn route_failover_respects_workspace_account_and_reset_times() {
             .await
             .unwrap(),
         ResolvedRoute {
-            route: "openrouter".to_owned(),
+            route: "open-weights".to_owned(),
             account: Routed,
             failed_over: true,
         }
     );
+
+    for (mark, requested, selected) in [
+        ("route:open-weights", "glm", Some("glm")),
+        ("route:glm", "glm", Some("open-weights")),
+        ("openrouter", "glm", None),
+    ] {
+        governor
+            .report_route_exhaustion(RouteExhaustionReportParams {
+                route: mark.to_owned(),
+                reason: "capacity".to_owned(),
+                retry_after_secs: 30,
+            })
+            .await
+            .unwrap();
+        let resolved = governor.resolve_route(requested, Routed, None).await;
+        match selected {
+            Some(route) => assert_eq!(resolved.unwrap().route, route, "{mark}"),
+            None => assert!(
+                matches!(resolved, Err(ForemandError::ConcurrencyLimit { retry_at: Some(ts), .. })
+                    if ts == now + 30),
+                "{mark}"
+            ),
+        }
+    }
 
     let held = governor
         .resolve_route("claude", Primary, Some(Primary))
@@ -188,6 +219,51 @@ async fn route_failover_respects_workspace_account_and_reset_times() {
         matches!(held, Err(ForemandError::ConcurrencyLimit { retry_at: Some(ts), .. })
             if ts == now + 10),
         "{held:?}"
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn marks_of_one_route_end_together_while_alternatives_end_separately() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("state.db")).unwrap();
+    let now = 1_755_000_000;
+    let governor = ResourceGovernor::new(
+        GovernorConfig::default(),
+        store.clone(),
+        FixedClock::arc(now),
+        Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal)),
+    );
+    for (harness, route, reset_at) in [
+        ("claude", "claude", Some(now + 10)),
+        ("governor", "claude", None),
+        ("claude", "codex", Some(now + 90)),
+        ("governor", "Codex", Some(now + 20)),
+        ("governor", "agy", Some(now + 50)),
+        ("governor", "open-weights", Some(now + 70)),
+    ] {
+        store
+            .upsert_route_exhaustion(RouteExhaustionRecord {
+                role: "implementer".to_owned(),
+                harness: harness.to_owned(),
+                route: route.to_owned(),
+                reason: "capacity".to_owned(),
+                reset_at,
+                marked_at: now,
+            })
+            .await
+            .unwrap();
+    }
+    let marks = governor.active_exhausted_routes().await.unwrap();
+    assert_eq!(marks["claude"], None);
+    assert_eq!(marks["codex"], Some(now + 90));
+    let refused = governor
+        .resolve_route("default", LaneAccount::Primary, None)
+        .await;
+    assert!(
+        matches!(refused, Err(ForemandError::ConcurrencyLimit { retry_at: Some(ts), .. })
+            if ts == now + 50),
+        "{refused:?}"
     );
     store.shutdown().await.unwrap();
 }

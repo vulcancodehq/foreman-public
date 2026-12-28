@@ -10,8 +10,11 @@ use foreman_contract::report::format_state;
 use foreman_host_config::pair_config::{
     LeftoverRoleKey, PairConfigError, REPO_CONFIG_REL, read_repo_config,
 };
+use foreman_host_config::providers::{
+    PROVIDERS_FILE_PATH, ProviderRegistry, ProvidersError, read_providers,
+};
 use foreman_host_config::roles::{
-    ExplainedRoute, ROLES_FILE_PATH, RoleChoice, RolesError, explain_lane_roles,
+    ExplainedRoute, ROLES_FILE_PATH, RoleChoice, RolesError, explain_lane_roles, fallback_provider,
     single_harness_choice,
 };
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
@@ -196,10 +199,11 @@ pub(crate) fn run_config(rpc: RpcOptions<'_>, args: ConfigArgs) -> Result<i32, C
         if let Some(config) = config {
             rows.extend(explain_config_rows(config, loaded_text.as_deref(), &source));
         }
+        let providers = read_providers(Path::new(PROVIDERS_FILE_PATH), 0);
         rows.extend(explain_lane_roles(
             Path::new(ROLES_FILE_PATH),
             0,
-            |choices| explain_offline_route(route, config, &source, choices),
+            |choices| explain_offline_route(route, (config, &source), &providers, choices),
         ));
         if let Some(cwd) = cwd.as_deref() {
             rows.extend(explain_leftover_pair_keys(cwd));
@@ -226,22 +230,41 @@ pub(crate) fn run_config(rpc: RpcOptions<'_>, args: ConfigArgs) -> Result<i32, C
 
 fn explain_offline_route<'a>(
     route: Option<&str>,
-    config: Option<&ForemanConfig>,
-    config_source: &'a str,
+    (config, config_source): (Option<&ForemanConfig>, &'a str),
+    providers: &Result<ProviderRegistry, ProvidersError>,
     choices: Result<&BTreeMap<HarnessKind, RoleChoice>, &RolesError>,
 ) -> (&'a str, Result<ExplainedRoute, String>) {
+    let providers = match providers {
+        Ok(providers) => providers,
+        Err(err) => return (PROVIDERS_FILE_PATH, Err(err.to_string())),
+    };
     let route = route.unwrap_or("default").to_ascii_lowercase();
     let is_default = matches!(route.as_str(), "default" | "primary");
     let harness = route.parse::<HarnessKind>();
     if !is_default && harness.is_err() {
         let selection = config
             .and_then(|cfg| cfg.implementer.fallback_for_route(&route))
-            .map(|fallback| ExplainedRoute {
-                route: fallback.name.clone(),
-                model: fallback.model.clone(),
-                effort: fallback.effort.clone(),
-            })
-            .ok_or_else(|| format!("{config_source} has no implementer fallback for {route:?}"));
+            .ok_or_else(|| format!("{config_source} has no implementer fallback for {route:?}"))
+            .and_then(|fallback| {
+                fallback_provider(
+                    providers,
+                    &fallback.provider,
+                    fallback.harness,
+                    &fallback.model,
+                    fallback.effort.as_deref(),
+                )
+                .map_err(|reason| {
+                    format!(
+                        "{config_source} implementer fallback {:?}: {reason}",
+                        fallback.name
+                    )
+                })
+                .map(|_| ExplainedRoute {
+                    route: fallback.name.clone(),
+                    model: fallback.model.clone(),
+                    effort: fallback.effort.clone(),
+                })
+            });
         return (config_source, selection);
     }
 
@@ -365,5 +388,54 @@ fn load_local_config(
             }
         };
         Ok((source, detected, loaded))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_routes_resolve_their_provider_and_refuse_an_invalid_providers_file() {
+        let config = parse_config(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - {name: metered, provider: openrouter, harness: codex, model: qwen/qwen3}\n    - {name: gateway, provider: gateway, harness: claude, model: '@preset/deepseek-only'}\n    - {name: malformed, provider: gateway, harness: claude, model: bad..model}\n    - {name: mismatched, provider: gateway, harness: claude, model: gpt-6.2-sol, effort: high}\n",
+        )
+        .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("providers.json");
+        let read = |contents: Option<&str>| {
+            if let Some(contents) = contents {
+                fs::write(&path, contents).unwrap();
+            }
+            read_providers(&path, foreman_ipc::current_euid())
+        };
+        let builtin = read(None);
+        let configured = read(Some(
+            r#"{"version":1,"providers":{"gateway":{"base_url":"https://gateway.test","credential_key":"GATEWAY_KEY"}}}"#,
+        ));
+        let malformed = read(Some("{"));
+        let choices = BTreeMap::new();
+        for (providers, route, source, expected) in [
+            (&builtin, "open-weights", "foreman.yml", Some("metered")),
+            (&builtin, "gateway", "foreman.yml", None),
+            (&configured, "gateway", "foreman.yml", Some("gateway")),
+            (&configured, "malformed", "foreman.yml", None),
+            (&configured, "mismatched", "foreman.yml", None),
+            (&malformed, "metered", PROVIDERS_FILE_PATH, None),
+            (&malformed, "claude", PROVIDERS_FILE_PATH, None),
+        ] {
+            let (actual_source, selected) = explain_offline_route(
+                Some(route),
+                (Some(&config), "foreman.yml"),
+                providers,
+                Ok(&choices),
+            );
+            assert_eq!(actual_source, source, "{route}");
+            assert_eq!(
+                selected.ok().map(|route| route.route).as_deref(),
+                expected,
+                "{route}"
+            );
+        }
     }
 }

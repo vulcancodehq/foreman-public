@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use foreman_contract::config::{ForemanConfig, ImplementerFallback, parse_config};
 use foreman_harness::ended_not_logged_in;
+use foreman_host_config::providers::{ProviderRegistry, read_providers};
 use foreman_host_config::roles::{ROLES_FILE_PATH, RoleChoice, RolesError};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason};
 use foreman_runtime::{OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile};
@@ -230,10 +231,13 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
     )
     .unwrap();
 
+    let providers = ProviderRegistry::default();
+    let openrouter = providers.get("openrouter").unwrap();
     let invoke = |target, issue, mode: &LaneInvocationMode| {
         NativeInvocationRequest {
             daemon_cfg: &daemon_cfg,
             foreman_cfg: &foreman_cfg,
+            providers: &providers,
             layers: &layers,
             role: LaneRole::Implementer,
             target,
@@ -430,6 +434,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             auto_compact_window_tokens: None,
             max_output_tokens: None,
         },
+        provider: openrouter.clone(),
     };
     for (mode, subcommand, session) in [
         (LaneInvocationMode::Launch, &["exec"][..], None),
@@ -475,6 +480,9 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
         "model{a=1}",
         "-flag",
         "foo/../bar",
+        "",
+        "a b",
+        "a\0b",
     ] {
         let bad_fb = ImplementerFallback {
             name: "bad".into(),
@@ -490,7 +498,10 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
         assert!(
             matches!(
                 invoke(
-                    LaneRouteTarget::RoutedFallback { fallback: bad_fb },
+                    LaneRouteTarget::RoutedFallback {
+                        fallback: bad_fb,
+                        provider: openrouter.clone()
+                    },
                     99,
                     &LaneInvocationMode::Launch
                 ),
@@ -517,7 +528,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
         roles_path: Path::new(ROLES_FILE_PATH),
     };
     let routed_target =
-        resolve_route_target(&resolved_routed, &role_sel, &foreman_cfg, &[]).unwrap();
+        resolve_route_target(&resolved_routed, &role_sel, &foreman_cfg, &providers, &[]).unwrap();
     let routed_inv = invoke(routed_target.clone(), 99, &LaneInvocationMode::Launch).unwrap();
     assert_eq!(routed_inv.harness, HarnessKind::Claude);
     assert!(!routed_inv.args.iter().any(|a| a.contains("model_provider")));
@@ -616,7 +627,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
     let agy_fallback_env = build_route_env(&LaneRouteTarget::RoutedFallback {
         fallback: ImplementerFallback {
             name: "agy-fb".into(),
-            provider: "custom".into(),
+            provider: "openrouter".into(),
             harness: HarnessKind::Agy,
             model: "gemini-4-neon".into(),
             effort: Some("high".into()),
@@ -625,6 +636,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             auto_compact_window_tokens: None,
             max_output_tokens: None,
         },
+        provider: openrouter.clone(),
     });
     assert_eq!(
         agy_fallback_env
@@ -815,6 +827,7 @@ fn resolve_native_route_enforces_designer_primary_only_explicit_fallbacks_and_ex
         role_sel: &impl_sel,
         foreman_cfg: &cfg_multi,
         failover_order: &failover,
+        providers: &ProviderRegistry::default(),
         exhausted_routes: &empty,
         now_unix: 1_000,
     };
@@ -1007,6 +1020,144 @@ fn resolve_native_route_enforces_designer_primary_only_explicit_fallbacks_and_ex
         ),
         "expected Designer ConcurrencyLimit, got {des_err:?}"
     );
+}
+
+#[test]
+fn scoped_marks_block_only_the_routes_they_name() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("providers.json");
+    let entry = |key| json!({"base_url": "https://gateway.test", "credential_key": key});
+    fs::write(
+        &path,
+        json!({"version": 1, "providers": {
+            "opencode": entry("OPENCODE_API_KEY"), "openkodo": entry("OPENKODO_API_KEY"),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let providers = read_providers(&path, foreman_ipc::current_euid()).unwrap();
+    let route = |name: &str, provider: &str| {
+        format!(
+            "    - {{name: {name}, provider: {provider}, harness: claude, model: '@preset/m'}}\n"
+        )
+    };
+    let config = |routes: &[String]| {
+        sample_foreman_cfg(&format!("implementer:\n  fallbacks:\n{}", routes.concat()))
+    };
+    let foreman_cfg = config(&[
+        route("open-weights", "opencode"),
+        route("open-weights-backup", "opencode"),
+        route("kodo", "openkodo"),
+    ]);
+    let claude = RoleChoice {
+        harness: HarnessKind::Claude,
+        model: "opus".into(),
+        effort: Some("high".into()),
+    };
+    let choices = BTreeMap::from([(claude.harness, claude)]);
+    let role_sel = ResolvedRoleSelection::Implementer {
+        choices: Ok(&choices),
+        recorded: None,
+        roles_path: Path::new(ROLES_FILE_PATH),
+    };
+    let failover = GovernorConfig::default().route_failover_order;
+    let resolve = |foreman_cfg: &ForemanConfig, requested_route, marks: &[(&str, Option<i64>)]| {
+        let exhausted_routes = marks
+            .iter()
+            .map(|&(key, reset)| (key.to_owned(), reset))
+            .collect();
+        NativeRouteRequest {
+            requested_route,
+            requested_account: LaneAccount::Primary,
+            required_account: None,
+            role_sel: &role_sel,
+            foreman_cfg,
+            failover_order: &failover,
+            providers: &providers,
+            exhausted_routes: &exhausted_routes,
+            now_unix: 1_000,
+        }
+        .resolve()
+        .map(|(route, _)| (route.route, route.failed_over))
+    };
+
+    let at = Some;
+    let claude = ("claude", at(5_000));
+    for (requested, marks, expected) in [
+        ("open-weights", vec![], Ok(("open-weights", false))),
+        ("openkodo", vec![], Ok(("kodo", false))),
+        (
+            "open-weights",
+            vec![("route:open-weights", None)],
+            Ok(("open-weights-backup", true)),
+        ),
+        (
+            "open-weights",
+            vec![("provider:opencode", None)],
+            Ok(("kodo", true)),
+        ),
+        ("open-weights", vec![("opencode", None)], Ok(("kodo", true))),
+        ("kodo", vec![("kodo", None)], Ok(("open-weights", true))),
+        ("kodo", vec![("provider:kodo", None)], Ok(("kodo", false))),
+        ("kodo", vec![("route:openkodo", None)], Ok(("kodo", false))),
+        ("default", vec![claude], Ok(("open-weights", true))),
+        (
+            "default",
+            vec![claude, ("route:open-weights", None)],
+            Ok(("open-weights-backup", true)),
+        ),
+        ("kodo", vec![("open-weights", at(2_000))], Err(2_000)),
+        ("kodo", vec![("openrouter", at(2_000))], Err(2_000)),
+        (
+            "default",
+            vec![
+                claude,
+                ("codex", at(1_500)),
+                ("agy", at(1_500)),
+                ("open-weights", at(2_000)),
+            ],
+            Err(2_000),
+        ),
+        (
+            "kodo",
+            vec![
+                ("provider:opencode", at(4_000)),
+                ("route:open-weights", at(2_000)),
+                ("route:kodo", at(6_000)),
+            ],
+            Err(4_000),
+        ),
+        ("kodo", vec![("open-weights", None)], Err(1_060)),
+    ] {
+        let resolved = resolve(&foreman_cfg, requested, &marks);
+        match (resolved, expected) {
+            (Ok((route, failed_over)), Ok(expected)) => {
+                assert_eq!(
+                    (route.as_str(), failed_over),
+                    expected,
+                    "{requested} {marks:?}"
+                );
+            }
+            (Err(ForemandError::ConcurrencyLimit { retry_at, .. }), Err(expected)) => {
+                assert_eq!(retry_at, Some(expected), "{requested} {marks:?}");
+            }
+            (resolved, _) => panic!("{requested} {marks:?}: {resolved:?}"),
+        }
+    }
+
+    for (provider, harness) in [
+        ("absent", HarnessKind::Claude),
+        ("opencode", HarnessKind::Codex),
+    ] {
+        let mut foreman_cfg = config(&[route("bad", provider)]);
+        foreman_cfg.implementer.fallbacks.as_mut().unwrap()[0].harness = harness;
+        let refused = resolve(&foreman_cfg, "bad", &[]);
+        assert!(
+            matches!(&refused, Err(ForemandError::InvalidConfig { reason })
+                if reason.contains(provider)),
+            "{provider} {harness}: {refused:?}"
+        );
+    }
 }
 
 #[test]

@@ -450,6 +450,7 @@ impl LaneLifecycle {
                 role_sel: &role_sel,
                 foreman_cfg,
                 failover_order,
+                providers: &roles.providers,
                 exhausted_routes: &exhausted,
                 now_unix: now,
             }
@@ -462,6 +463,7 @@ impl LaneLifecycle {
             let inv = NativeInvocationRequest {
                 daemon_cfg: cfg,
                 foreman_cfg,
+                providers: &roles.providers,
                 layers: &layers,
                 role,
                 target,

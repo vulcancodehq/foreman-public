@@ -251,6 +251,10 @@ pub struct GenerationSummary {
     pub route: GenerationRoute,
     pub account: LaneAccount,
     pub harness: Option<HarnessKind>,
+    /// Provider slug of a routed native launch, or `None` on a primary account and in rows
+    /// recorded before providers were stored.
+    #[serde(default)]
+    pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub started_at_ms: i64,

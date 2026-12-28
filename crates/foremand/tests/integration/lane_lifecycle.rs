@@ -6757,6 +6757,326 @@ async fn roles_file_changes_and_errors_do_not_replace_the_model_on_resume() {
     h.shutdown().await.unwrap();
 }
 
+async fn wait_for_exit(
+    events: &mut tokio::sync::broadcast::Receiver<foremand::PersistedWatchEvent>,
+    id: &str,
+) {
+    wait_for_event(events, |event| {
+        matches!(event, WatchEvent::LaneExited { attempt_id, .. } if attempt_id.to_string() == id)
+    })
+    .await;
+}
+
+/// Starts a daemon with two providers and a fake `claude`, which records each run under `runs`.
+async fn provider_daemon(root: &Path) -> (ForemandDaemon, PathBuf, PathBuf) {
+    use foreman_protocol::HarnessKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let runs = root.join("runs");
+    fs::create_dir(&runs).unwrap();
+    let script = root.join("fake-claude");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\nn=1\nwhile [ -e '{runs}'/\"$n\".args ]; do n=$((n + 1)); done\n\
+             env > '{runs}'/\"$n\".env\ncp \"$PAIR_LAUNCHER_FILE\" '{runs}'/\"$n\".launcher\n\
+             printf '%s\\n' \"$@\" > '{runs}'/\"$n\".args\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$n\"\n",
+            runs = runs.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = DaemonConfig::in_dir(root);
+    write_roles_file(
+        &cfg.roles_file_path,
+        json!({"implementer": {"model": "sonnet", "effort": "low"}}),
+    );
+    let providers_path = cfg.providers_file_path.clone();
+    fs::write(
+        &providers_path,
+        json!({"version": 1, "providers": {
+            "opencode": {"base_url": "https://opencode.test", "credential_key": "OPENCODE_API_KEY"},
+            "openkodo": {
+                "base_url": "https://openkodo.test", "credential_key": "OPENKODO_API_KEY",
+                "auth_mode": "api_key",
+            },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    cfg.lane_identity = LaneIdentityPolicy::UnsafeCurrentUserForTests;
+    cfg.workspace_provisioning = WorkspaceProvisioningMode::EmptyDirForTests;
+    cfg.default_lane_program = None;
+    cfg.default_lane_args.clear();
+    cfg.seatbelt_write_fence = false;
+    cfg.harness_commands.insert(HarnessKind::Claude, script);
+    let h = builder(
+        root,
+        cfg,
+        RecordingBroker::new(),
+        GatedPosixRuntime::new(52_300, 8, None),
+        T0,
+    )
+    .with_workspace_access(LaneCredentials::new(
+        root,
+        None,
+        Some(r#"{"OPENCODE_API_KEY":"code-key","OPENKODO_API_KEY":"kodo-key"}"#),
+    ))
+    .start()
+    .await
+    .unwrap();
+    (h, runs, providers_path)
+}
+
+/// Resumes an exited lane and returns the session ID passed to the recorded `run`.
+async fn resumed_session(
+    h: &ForemandDaemon,
+    (runs, run): (&Path, u32),
+    id: &str,
+) -> Option<String> {
+    let mut events = h.core().subscribe_events();
+    let request = json!({"attempt_id": id, "reason": "manual"});
+    rpc_ok(h.socket_path(), "resume", request).await;
+    wait_for_exit(&mut events, id).await;
+    let args = fs::read_to_string(runs.join(format!("{run}.args"))).unwrap();
+    let mut args = args.lines().skip_while(|line| *line != "--resume");
+    args.nth(1).map(str::to_owned)
+}
+
+#[tokio::test]
+async fn provider_routes_inject_one_key_and_never_resume_a_session_on_another_provider() {
+    let tmp = TempDir::new().unwrap();
+    let (h, runs, providers_path) = provider_daemon(tmp.path()).await;
+    let sock = h.socket_path();
+    let base = "a".repeat(40);
+    let config = |provider: &str| {
+        format!(
+            "{CFG_YAML}implementer:\n  fallbacks:\n    - {{name: open-weights, provider: {provider}, harness: claude, model: '@preset/deepseek-only'}}\n    - {{name: backup, provider: opencode, harness: claude, model: glm-5}}\n"
+        )
+    };
+    register_repo(sock, None, &base, &config("opencode")).await;
+    for n in [1, 2, 3] {
+        put_issue(&h, ready_issue(n, &base, &[&format!("src/f{n}.rs")])).await;
+    }
+    let launch = |issue: u64| {
+        json!({
+            "repo": "acme/app", "issues": [issue], "route": "open-weights",
+            "env": {"OPENCODE_API_KEY": "ambient-key", "openkodo_api_key": "ambient-key"},
+        })
+    };
+    let read =
+        |run: u32, kind: &str| fs::read_to_string(runs.join(format!("{run}.{kind}"))).unwrap();
+    let assert_provider = |run: u32, provider: &str| {
+        let (url, token, blank) = match provider {
+            "opencode" => (
+                "https://opencode.test",
+                "ANTHROPIC_AUTH_TOKEN=code-key",
+                "ANTHROPIC_API_KEY=",
+            ),
+            _ => (
+                "https://openkodo.test",
+                "ANTHROPIC_API_KEY=kodo-key",
+                "ANTHROPIC_AUTH_TOKEN=",
+            ),
+        };
+        let env = read(run, "env");
+        let url = format!("ANTHROPIC_BASE_URL={url}");
+        for line in [url.as_str(), token, blank] {
+            assert!(env.lines().any(|l| l == line), "run {run}: missing {line}");
+        }
+        assert_eq!(env.matches("-key").count(), 1, "run {run}");
+        assert!(
+            !env.to_ascii_lowercase().contains("_api_key=ambient"),
+            "run {run}"
+        );
+        let launcher: Value = serde_json::from_str(&read(run, "launcher")).unwrap();
+        assert_eq!(launcher["implementer"]["provider"], provider);
+    };
+    let mut events = h.core().subscribe_events();
+
+    let id = jstr(
+        &rpc_ok(sock, "launch", launch(1)).await["launched"][0],
+        "attempt_id",
+    );
+    wait_for_exit(&mut events, &id).await;
+    assert_provider(1, "opencode");
+    assert!(read(1, "args").contains("--model\n@preset/deepseek-only\n"));
+
+    enum History {
+        Kept,
+        WithoutProvider,
+        Pruned,
+        LastPruned,
+    }
+    for (run, provider, history, resumed) in [
+        (2, "openkodo", History::Kept, None),
+        (3, "openkodo", History::Kept, Some("sess-2")),
+        (4, "openkodo", History::WithoutProvider, None),
+        (5, "openkodo", History::Pruned, None),
+        (6, "openkodo", History::Kept, Some("sess-5")),
+        (7, "opencode", History::Kept, None),
+        (8, "openkodo", History::LastPruned, None),
+        (9, "openkodo", History::Kept, Some("sess-8")),
+    ] {
+        register_repo(sock, None, &base, &config(provider)).await;
+        let sql = match history {
+            History::Kept => None,
+            History::WithoutProvider => Some("UPDATE lane_generations SET provider = NULL"),
+            History::Pruned => Some("DELETE FROM lane_generations"),
+            History::LastPruned => Some(
+                "DELETE FROM lane_generations
+                 WHERE generation = (SELECT MAX(generation) FROM lane_generations)",
+            ),
+        };
+        if let Some(sql) = sql {
+            h.core()
+                .store
+                .write_tx(move |tx| Ok(tx.execute(sql, [])?))
+                .await
+                .unwrap();
+        }
+        let session = resumed_session(&h, (&runs, run), &id).await;
+        assert_provider(run, provider);
+        assert_eq!(session.as_deref(), resumed, "run {run}");
+        let detail = rpc_ok(sock, "observability.lane_detail", json!({"attempt_id": id})).await;
+        assert_eq!(detail["generations"][0]["provider"], provider, "run {run}");
+        let lane = h.core().store.get_lane(&id).await.unwrap().unwrap();
+        assert_eq!(lane.thread_id, Some(format!("sess-{run}")));
+    }
+
+    rpc_ok(
+        sock,
+        "route.exhaust",
+        json!({"route": "provider:OpenKodo", "reason": "credit", "retry_after_secs": 300}),
+    )
+    .await;
+    let mut events = h.core().subscribe_events();
+    let l2 = rpc_ok(sock, "launch", launch(2)).await["launched"][0].clone();
+    assert_eq!(
+        (&l2["route"], &l2["account"]),
+        (&json!("backup"), &json!("routed"))
+    );
+    let id = jstr(&l2, "attempt_id");
+    wait_for_exit(&mut events, &id).await;
+    assert_provider(10, "opencode");
+    let capacity = rpc_ok(sock, "capacity.status", json!({})).await;
+    let key = &capacity["route_exhaustions"][0]["route"];
+    assert_eq!(key, "provider:openkodo");
+    let cleared = rpc_ok(
+        sock,
+        "capacity.clear",
+        json!({"route": key, "founder": true}),
+    )
+    .await;
+    assert_eq!(cleared["cleared"], true);
+
+    fs::write(&providers_path, "{").unwrap();
+    for request in [
+        launch(3),
+        json!({"repo": "acme/app", "issues": [3], "route": "claude"}),
+    ] {
+        let refused = rpc(sock, "launch", request).await;
+        let error = refused.error().unwrap();
+        assert_eq!(error.code, ERR_INVALID_PARAMS);
+        assert!(error.message.contains(providers_path.to_str().unwrap()));
+    }
+    assert!(!runs.join("11.args").exists());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fallback_named_like_a_harness_keeps_its_session_until_its_target_changes() {
+    let tmp = TempDir::new().unwrap();
+    let (h, runs, _) = provider_daemon(tmp.path()).await;
+    let sock = h.socket_path();
+    let base = "a".repeat(40);
+    let config = |model: &str| {
+        let route = |name: &str| {
+            format!("    - {{name: {name}, provider: opencode, harness: claude, model: {model}}}\n")
+        };
+        let routes = [route("codex"), route("agy")].concat();
+        format!("{CFG_YAML}implementer:\n  fallbacks:\n{routes}")
+    };
+    for (issue, name, first) in [(1, "codex", 1), (2, "agy", 4)] {
+        register_repo(sock, None, &base, &config("glm-5")).await;
+        put_issue(
+            &h,
+            ready_issue(issue, &base, &[&format!("src/f{issue}.rs")]),
+        )
+        .await;
+        let mut events = h.core().subscribe_events();
+        let request = json!({
+            "repo": "acme/app", "issues": [issue], "route": name, "account": "routed",
+        });
+        let lane = rpc_ok(sock, "launch", request).await["launched"][0].clone();
+        assert_eq!(
+            (&lane["route"], &lane["account"]),
+            (&json!(name), &json!("routed"))
+        );
+        let id = jstr(&lane, "attempt_id");
+        wait_for_exit(&mut events, &id).await;
+        let kept = resumed_session(&h, (&runs, first + 1), &id).await;
+        assert_eq!(kept, Some(format!("sess-{first}")), "{name}");
+        register_repo(sock, None, &base, &config("glm-6")).await;
+        let dropped = resumed_session(&h, (&runs, first + 2), &id).await;
+        assert_eq!(dropped, None, "{name}");
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_launch_batch_keeps_the_providers_it_read_when_it_started() {
+    let tmp = TempDir::new().unwrap();
+    let (origin, sha) = create_bare_origin();
+    let (gate, GateControl { entered, release }) = CallGate::new();
+    let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::GitCow);
+    cfg.default_lane_program = None;
+    cfg.default_lane_args.clear();
+    cfg.harness_commands.insert(
+        foreman_protocol::HarnessKind::Claude,
+        "/usr/bin/true".into(),
+    );
+    write_roles_file(
+        &cfg.roles_file_path,
+        json!({"implementer": {"model": "sonnet", "effort": "low"}}),
+    );
+    let providers_path = cfg.providers_file_path.clone();
+    let h = builder(
+        tmp.path(),
+        cfg,
+        RecordingBroker::new(),
+        GatedPosixRuntime::new(52_340, 4, None),
+        T0,
+    )
+    .with_mirror_auth(Arc::new(MirrorPreparationGate(Mutex::new(Some(gate)))))
+    .start()
+    .await
+    .unwrap();
+    register_repo(h.socket_path(), Some(origin.origin_url()), &sha, CFG_YAML).await;
+    for n in [1, 2] {
+        put_issue(&h, ready_issue(n, &sha, &[&format!("src/f{n}.rs")])).await;
+    }
+    let request = |issue: u64| {
+        serde_json::from_value(json!({"repo": "acme/app", "issues": [issue]})).unwrap()
+    };
+    let lifecycle = h.try_lifecycle().unwrap();
+    let mut launch = Box::pin(lifecycle.launch_batch(request(1)));
+    tokio::select! {
+        result = entered => result.unwrap(),
+        result = &mut launch => panic!("launch completed before mirror preparation: {result:?}"),
+    }
+    fs::write(&providers_path, "{").unwrap();
+    release.send(()).unwrap();
+    assert_eq!(launch.await.unwrap().launched.len(), 1);
+    assert!(matches!(
+        lifecycle.launch_batch(request(2)).await,
+        Err(ForemandError::InvalidConfig { .. })
+    ));
+    h.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
     use foreman_protocol::HarnessKind;

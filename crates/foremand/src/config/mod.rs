@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use foreman_host_config::providers::{PROVIDERS_FILE_PATH, ProviderRegistry, read_providers};
 use foreman_host_config::roles::ROLES_FILE_PATH;
 use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, TrustedFileError, TrustedFilePolicy, current_euid, normalize_lexical,
@@ -20,6 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::broker::{DEFAULT_LANE_CAP_TTL_SECS, MAX_CAPABILITY_TTL_SECS};
 use crate::error::{ForemandError, ForemandResult};
+use crate::harness::OPEN_WEIGHTS_ROUTE;
 
 mod dirs;
 mod identity;
@@ -105,7 +107,7 @@ impl Default for GovernorConfig {
                     account: LaneAccount::Primary,
                 },
                 RouteEntry {
-                    route: "openrouter".to_owned(),
+                    route: OPEN_WEIGHTS_ROUTE.to_owned(),
                     account: LaneAccount::Routed,
                 },
             ],
@@ -420,6 +422,8 @@ pub struct DaemonConfig {
     pub pair_user_config_path: Option<PathBuf>,
     #[serde(skip)]
     pub roles_file_path: PathBuf,
+    #[serde(skip)]
+    pub providers_file_path: PathBuf,
     /// Private directory of the scrubbed per-attempt output logs. `foreman logs` reads the same
     /// fixed path, so it is not configurable.
     #[serde(skip)]
@@ -464,6 +468,15 @@ pub struct DaemonConfig {
     pub governor: GovernorConfig,
 }
 
+fn host_file_owner_uid(path: &Path) -> u32 {
+    let path = normalize_lexical(path);
+    if path.starts_with("/etc/foreman") || path.starts_with("/private/etc/foreman") {
+        0
+    } else {
+        current_euid()
+    }
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self::from_root(&default_state_dir(), DEFAULT_WEBHOOK_PORT)
@@ -476,17 +489,18 @@ impl DaemonConfig {
         cfg.pair_system_config_path = root.join("etc/pair/config.json");
         cfg.pair_user_config_path = Some(root.join("config/pair/config.json"));
         cfg.roles_file_path = root.join("etc/foreman/roles.json");
+        cfg.providers_file_path = root.join("etc/foreman/providers.json");
         cfg.lane_logs_dir = root.join(LANE_LOG_DIR);
         cfg
     }
 
     pub(crate) fn roles_file_owner_uid(&self) -> u32 {
-        let path = normalize_lexical(&self.roles_file_path);
-        if path.starts_with("/etc/foreman") || path.starts_with("/private/etc/foreman") {
-            0
-        } else {
-            current_euid()
-        }
+        host_file_owner_uid(&self.roles_file_path)
+    }
+
+    pub(crate) fn read_providers(&self) -> ForemandResult<ProviderRegistry> {
+        let path = &self.providers_file_path;
+        read_providers(path, host_file_owner_uid(path)).map_err(|err| cfg_err(err.to_string()))
     }
 
     fn from_root(root: &Path, webhook_port: u16) -> Self {
@@ -529,6 +543,7 @@ impl DaemonConfig {
             pair_system_config_path: default_pair_system_config_path(),
             pair_user_config_path: None,
             roles_file_path: PathBuf::from(ROLES_FILE_PATH),
+            providers_file_path: PathBuf::from(PROVIDERS_FILE_PATH),
             lane_logs_dir: std::env::home_dir()
                 .unwrap_or_else(|| root.to_owned())
                 .join(LANE_LOG_DIR),
@@ -704,6 +719,7 @@ impl DaemonConfig {
         }
         validate_clean_abs_path("pair_system_config_path", &self.pair_system_config_path)?;
         validate_clean_abs_path("roles_file_path", &self.roles_file_path)?;
+        validate_clean_abs_path("providers_file_path", &self.providers_file_path)?;
         if let Some(ref user_cfg) = self.pair_user_config_path {
             validate_clean_abs_path("pair_user_config_path", user_cfg)?;
         }

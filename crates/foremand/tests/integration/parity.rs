@@ -280,6 +280,117 @@ async fn config_explain_reports_roles_file_values_and_errors() {
 }
 
 #[tokio::test]
+async fn config_explain_applies_scoped_marks_and_reports_provider_errors() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(Arc::new(FixedClock::new(1_800_000_000)))
+        .start()
+        .await
+        .unwrap();
+    let sock = daemon.socket_path();
+    let roles_path = tmp.path().join("etc/foreman/roles.json");
+    std::fs::create_dir_all(roles_path.parent().unwrap()).unwrap();
+    let roles = json!({
+        "version": 1, "revision": 1, "updated_at": format_rfc3339_utc(1_800_000_000),
+        "roles": {"implementer": {"model": "sonnet", "effort": "low"}}
+    });
+    std::fs::write(&roles_path, roles.to_string()).unwrap();
+    let providers_path = tmp.path().join("etc/foreman/providers.json");
+    let providers = json!({"version": 1, "providers": {
+        "opencode": {"base_url": "https://opencode.test", "credential_key": "OPENCODE_API_KEY"},
+        "openkodo": {"base_url": "https://openkodo.test", "credential_key": "OPENKODO_API_KEY"},
+    }})
+    .to_string();
+    let fallbacks = |routes: &[(&str, &str)]| {
+        let routes: String = routes
+            .iter()
+            .map(|(name, provider)| {
+                let model = match *name {
+                    "malformed" => "bad..model",
+                    _ => "'@preset/deepseek-only'",
+                };
+                format!(
+                    "    - {{name: {name}, provider: {provider}, harness: claude, model: {model}}}\n"
+                )
+            })
+            .collect();
+        json!({"repo": "acme/app", "config_yaml": format!(
+            "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nimplementer:\n  fallbacks:\n{routes}"
+        )})
+    };
+    let routed = [
+        ("open-weights", "opencode"),
+        ("open-weights-backup", "opencode"),
+        ("kodo", "openkodo"),
+    ];
+    let yml = ".github/foreman.yml";
+    let providers_source = providers_path.to_str().unwrap();
+    for (file, routes, mark, expected) in [
+        (&*providers, &routed[..], None, Ok("open-weights")),
+        (
+            &providers,
+            &routed,
+            Some("route:open-weights"),
+            Ok("open-weights-backup"),
+        ),
+        (&providers, &routed, Some("provider:opencode"), Ok("kodo")),
+        (
+            &providers,
+            &[("open-weights", "absent")],
+            None,
+            Err((yml, "absent")),
+        ),
+        (
+            &providers,
+            &[("malformed", "opencode")],
+            None,
+            Err((yml, "bad..model")),
+        ),
+        (
+            "{",
+            &routed,
+            None,
+            Err((providers_source, providers_source)),
+        ),
+    ] {
+        std::fs::write(&providers_path, file).unwrap();
+        foreman_test_support::rpc_ok(sock, "repo.register", fallbacks(routes)).await;
+        if let Some(mark) = mark {
+            let params = json!({"route": mark, "reason": "quota", "retry_after_secs": 300});
+            foreman_test_support::rpc_ok(sock, "route.exhaust", params).await;
+        } else {
+            for route in ["route:open-weights", "provider:opencode"] {
+                let params = json!({"route": route, "founder": true});
+                foreman_test_support::rpc_ok(sock, "capacity.clear", params).await;
+            }
+        }
+        let reply: RepoConfigResult = rpc_ok_typed(
+            sock,
+            "repo.config",
+            json!({"repo": "acme/app", "explain": true, "route": "open-weights"}),
+        )
+        .await;
+        let row = reply
+            .rows
+            .iter()
+            .find(|row| row.key == "implementer.route")
+            .unwrap();
+        match expected {
+            Ok(route) => {
+                assert_eq!((&row.value, row.source.as_str()), (&json!(route), yml));
+                assert!(row.error.is_none());
+            }
+            Err((source, reason)) => {
+                assert_eq!((&row.value, row.source.as_str()), (&Value::Null, source));
+                assert!(row.error.as_ref().unwrap().contains(reason), "{row:?}");
+            }
+        }
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn parity_state_lanes_config_activity_handover_and_recovery_prompt_handlers() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_daemon_config(tmp.path(), None);

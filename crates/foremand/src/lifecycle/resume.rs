@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use foreman_contract::config::ForemanConfig;
 use foreman_contract::goal::GoalInput;
 use foreman_git::RepoSlug;
 use foreman_protocol::observability::StartFailureStage;
 use foreman_protocol::{
-    LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind, WatchEvent,
+    LaneAccount, LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind,
+    WatchEvent,
 };
 use foreman_runtime::{PrivilegeStrategy, ProcessIdentity, SANDBOX_EXEC_BIN_PATH, SUDO_BIN_PATH};
 use foreman_store::lanes::{FieldUpdate, RoutePersistUpdate};
@@ -30,8 +32,9 @@ use crate::core::wakes::WakeCause;
 use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
-    LaneInvocationMode, LaneRoleChoices, NOT_LOGGED_IN_CAUSE, NativeInvocationRequest,
-    NativeRouteRequest, had_no_login, infer_route_harness, resolve_lane_pair_config,
+    LaneInvocationMode, LaneRoleChoices, LaneRouteTarget, NOT_LOGGED_IN_CAUSE,
+    NativeInvocationRequest, NativeRouteRequest, had_no_login, infer_route_harness,
+    resolve_lane_pair_config,
 };
 use crate::scheduler::ResolvedRoute;
 use crate::workspace_access::{
@@ -1314,7 +1317,7 @@ impl LaneLifecycle {
         let cfg = &self.core.config;
         let foreman_cfg = context.settings()?;
         let role = context.lane_role(lane.issue);
-        let roles = LaneRoleChoices::for_resume(cfg, role, lane.role_selection.as_ref());
+        let roles = LaneRoleChoices::for_resume(cfg, role, lane.role_selection.as_ref())?;
         let failover_order = &self.core.governor.config().route_failover_order;
         let layers = resolve_lane_pair_config(
             &cfg.pair_system_config_path,
@@ -1331,17 +1334,15 @@ impl LaneLifecycle {
             role_sel: &role_sel,
             foreman_cfg,
             failover_order,
+            providers: &roles.providers,
             exhausted_routes: &self.core.governor.active_exhausted_routes().await?,
             now_unix: self.core.clock.now_unix(),
         }
         .resolve()?;
         Self::evaluate_resume_admission(context, lane)?;
-        let compatible_route = infer_route_harness(&lane.route, foreman_cfg)
-            == Some(target.harness())
-            && lane
-                .route
-                .trim()
-                .eq_ignore_ascii_case(&resolved_route.route);
+        let compatible_route = self
+            .can_reuse_session(lane, foreman_cfg, &resolved_route, &target)
+            .await?;
         let context_mode = ResumeContextMode::select(compatible_route, session.clean_checkpoint);
         let (thread_id, thread_update) = context_mode.thread(lane);
         let route_update = resume_route_update(lane, &resolved_route, thread_update);
@@ -1358,6 +1359,7 @@ impl LaneLifecycle {
         let inv = NativeInvocationRequest {
             daemon_cfg: cfg,
             foreman_cfg,
+            providers: &roles.providers,
             layers: &layers,
             role,
             target,
@@ -1385,6 +1387,30 @@ impl LaneLifecycle {
             settled: None,
             wake_guard: None,
         })
+    }
+
+    /// Whether a session ID recorded for `lane` is valid on `target`. A routed lane must have last
+    /// run on the same provider, model and harness, so missing history counts as a mismatch.
+    async fn can_reuse_session(
+        &self,
+        lane: &LaneRecord,
+        foreman_cfg: &ForemanConfig,
+        route: &ResolvedRoute,
+        target: &LaneRouteTarget,
+    ) -> ForemandResult<bool> {
+        if !lane.route.trim().eq_ignore_ascii_case(&route.route) {
+            return Ok(false);
+        }
+        if lane.account == LaneAccount::Primary {
+            return Ok(infer_route_harness(&lane.route, foreman_cfg) == Some(target.harness()));
+        }
+        let store = &self.core.store;
+        let last = store.last_lane_generation(&lane.attempt_id).await?;
+        Ok(last.is_some_and(|last| {
+            last.provider.as_deref() == target.provider()
+                && last.model.as_deref() == Some(target.model())
+                && last.harness == Some(target.harness())
+        }))
     }
 
     async fn finish_resume(

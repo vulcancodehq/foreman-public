@@ -162,6 +162,7 @@ pub fn new_generation(started_at_ms: i64) -> NewLaneGeneration {
         route: GenerationRoute::Primary,
         account: LaneAccount::Primary,
         harness: Some(HarnessKind::Claude),
+        provider: None,
         model: Some("opus".to_owned()),
         effort: Some("high".to_owned()),
         started_at_ms,

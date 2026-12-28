@@ -573,7 +573,7 @@ async fn migration_0019_keeps_existing_lanes_without_inventing_generations() {
 }
 
 #[tokio::test]
-async fn migration_0021_leaves_the_metrics_of_existing_generations_unmeasured() {
+async fn later_migrations_leave_new_facts_of_existing_generations_unknown() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("state.db");
     {
@@ -607,13 +607,14 @@ async fn migration_0021_leaves_the_metrics_of_existing_generations_unmeasured() 
         panic!("{items:?}");
     };
     assert_eq!((row.duration_ms, row.auto_compact_tokens), (Some(5), None));
+    assert_eq!(row.provider, None);
     assert_eq!(row.metrics, Default::default());
     store.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn migration_0016_preserves_pr_runs_when_adding_default_branch_outcomes() {
-    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 21)] {
+    for (profile, version, latest) in [(SchemaProfile::Qad, 4, 20), (SchemaProfile::Full, 15, 22)] {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("qad.db");
         {
@@ -1469,7 +1470,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         foremand_versions,
         vec![
-            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21
+            1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22
         ]
     );
     foremand_store.shutdown().await.unwrap();
@@ -1492,7 +1493,7 @@ async fn migration_0006_scheduler_slots_port_leases_pressure_and_quotas() {
     assert_eq!(
         full_versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
         ]
     );
 

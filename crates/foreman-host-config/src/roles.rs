@@ -15,7 +15,12 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::hosts::{host_descriptor, subagent_model};
-use crate::models::{ModelValidationError, find_model, validate_designer_model};
+use crate::models::{
+    ModelValidationError, find_model, validate_designer_model, validate_harness_model_effort,
+};
+use crate::providers::{
+    OPENROUTER_PROVIDER_ID, PROVIDERS_FILE_PATH, ProviderConfig, ProviderRegistry,
+};
 
 pub const ROLES_FILE_PATH: &str = "/etc/foreman/roles.json";
 pub const ROLES_FILE_VERSION: u32 = 1;
@@ -321,6 +326,50 @@ pub fn read_roles(path: &Path, owner_uid: u32) -> Result<RolesFile, RolesError> 
             path: path.to_owned(),
         })?;
     RolesFile::from_json(path, &bytes)
+}
+
+fn is_valid_fallback_model_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && (s.as_bytes()[0].is_ascii_alphanumeric() || s.starts_with('@'))
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-' | b'@')
+        })
+}
+
+/// Validates a fallback route's model, effort and harness, and returns its provider. Launch and
+/// both forms of `config --explain` use it, so they accept the same routes.
+pub fn fallback_provider<'a>(
+    registry: &'a ProviderRegistry,
+    slug: &str,
+    harness: HarnessKind,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<&'a ProviderConfig, String> {
+    let slug = slug.to_ascii_lowercase();
+    let provider = registry
+        .get(&slug)
+        .ok_or_else(|| format!("unknown provider {slug:?}. Add it to {PROVIDERS_FILE_PATH}"))?;
+    if slug != OPENROUTER_PROVIDER_ID && harness != HarnessKind::Claude {
+        return Err(format!("provider {slug:?} requires harness claude"));
+    }
+    if host_descriptor(harness).openrouter.is_none() {
+        return Err(format!(
+            "provider {slug:?} is not supported for harness '{harness}'"
+        ));
+    }
+    if !is_valid_fallback_model_slug(model) {
+        return Err(format!("invalid model identifier {model:?}"));
+    }
+    if let Some(effort) = effort {
+        if effort.is_empty() || effort.trim() != effort {
+            return Err(format!("invalid effort {effort:?}"));
+        }
+        validate_harness_model_effort(harness, model, Some(effort))
+            .map_err(|err| format!("incompatible model/effort: {err}"))?;
+    }
+    Ok(provider)
 }
 
 pub struct ExplainedRoute {

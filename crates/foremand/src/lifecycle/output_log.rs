@@ -853,6 +853,7 @@ mod tests {
                 route: GenerationRoute::Primary,
                 account: LaneAccount::Primary,
                 harness: None,
+                provider: None,
                 model: Some(model.into()),
                 effort: None,
                 started_at_ms: TS_MS,

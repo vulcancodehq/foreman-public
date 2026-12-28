@@ -411,7 +411,7 @@ Control-plane state lives in `$XDG_STATE_HOME/foreman/` (default `~/.local/state
 
 `foremand` reads the file once per native launch request. A missing, untrusted or invalid file refuses native launches, new reviews and discussions, and new Visual QA assessments. An unset or invalid role entry refuses work for that role.
 
-An implementer with one configured harness uses that harness by default. With multiple entries, `default` and `primary` start with the first configured primary harness in `governor.route_failover_order` and refuse if the order names none. `foreman launch --route <harness>` requires an entry for that harness, even when its capacity is exhausted. An exhausted route can fail over to another configured harness or a declared OpenRouter fallback. When no route can run, Foreman names any non-exhausted harnesses it skipped for missing entries in `/etc/foreman/roles.json`. Every native primary lane passes an explicit model to its CLI. A resume keeps the recorded settings for that harness and uses the current file when switching primary harnesses or when the lane has no recorded selection. OpenRouter routes take their model and effort from `.github/foreman.yml`.
+An implementer with one configured harness uses that harness by default. With multiple entries, `default` and `primary` start with the first configured primary harness in `governor.route_failover_order` and refuse if the order names none. `foreman launch --route <harness>` requires an entry for that harness, even when its capacity is exhausted. An exhausted route can fail over to another configured harness or a declared provider fallback. When no route can run, Foreman names any non-exhausted harnesses it skipped for missing entries in `/etc/foreman/roles.json`. Every native primary lane passes an explicit model to its CLI. A resume keeps the recorded settings for that harness and uses the current file when switching primary harnesses or when the lane has no recorded selection. Fallback routes take their model and effort from `.github/foreman.yml` and their endpoint from the [providers file](#providers-file).
 
 Use `foreman config <REPO> --explain [--route <ROUTE>]` to see the selected route, model and effort. The online command includes active usage limits. See [foreman config](commands.md#foreman-config) for offline selection.
 
@@ -704,6 +704,44 @@ Troubleshooting:
 - If `macos_seatbelt` fails, verify that `/usr/bin/sandbox-exec` is executable and inspect the check’s `detail` in `foreman doctor --json`.
 - **Lane tool fails with `Operation not permitted`:** ensure the tool honors `TMPDIR` or places caches inside the workspace.
 - **`foremand_socket` fails ownership/mode:** apply the `chown`/`chmod` remediation printed by `foreman doctor`.
+
+### Providers file
+
+`/etc/foreman/providers.json` defines the API-key providers that `implementer.fallbacks[].provider` can name. The file is optional: without it, only the built-in `openrouter` provider exists. It must be a regular file owned by `root`, without group or other write access, such as mode `0644`:
+
+```json
+{
+  "version": 1,
+  "providers": {
+    "opencode": {
+      "base_url": "https://opencode.ai/zen",
+      "credential_key": "OPENCODE_API_KEY"
+    },
+    "openkodo": {
+      "base_url": "https://api.openkodo.example",
+      "credential_key": "OPENKODO_API_KEY"
+    },
+    "command-code": {
+      "base_url": "https://api.commandcode.example/provider",
+      "credential_key": "COMMANDCODE_API_KEY",
+      "auth_mode": "api_key"
+    }
+  }
+}
+```
+
+**These three entries are provisional.** No live smoke test has confirmed their URLs or authentication modes, and the `.example` hosts are placeholders. Take the values from the provider's own documentation.
+
+| Field                 | Meaning                                                                                                                                                         |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `base_url`            | HTTPS root of the provider's Anthropic-compatible API, without `/v1/messages`                                                                                   |
+| `credential_key`      | Name of the provider's key in the [routed account's](#routed-account) `model-env.json`. Never the key itself, nor the name of a primary subscription credential |
+| `auth_mode`           | `bearer` (default) sends the key as `Authorization: Bearer`; `api_key` sends it as `x-api-key`                                                                  |
+| `disable_tool_search` | `true` (default) turns off Claude Code's tool search, which many gateways do not support                                                                        |
+
+An `openrouter` entry replaces the built-in one for Claude Code routes. Codex routes always use the built-in OpenRouter endpoint and key. Every other provider requires `harness: claude`.
+
+`foremand` reads the file once per native launch or resume, so changes need no restart. An untrusted or malformed file refuses every native launch and resume. A fallback that names an unknown provider is refused when it is selected. If a resumed lane's provider, model or harness differs from its previous run, or that run is no longer recorded, the lane starts a new conversation.
 
 ### Conversation reuse on resume
 

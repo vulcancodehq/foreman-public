@@ -57,7 +57,7 @@ fn offline_config_route_explains_a_declared_fallback_and_requires_explain() {
     fs::write(&path, "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - name: metered\n      provider: openrouter\n      harness: codex\n      model: qwen/qwen3-coder\n      effort: high\n").unwrap();
     let path = path.to_str().unwrap();
     for (route, explain, status) in [
-        ("openrouter", true, EXIT_OK),
+        ("metered", true, EXIT_OK),
         ("metered", false, EXIT_USAGE_OR_ERROR),
         ("  ", true, EXIT_USAGE_OR_ERROR),
     ] {

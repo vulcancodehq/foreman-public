@@ -459,7 +459,7 @@ impl LaneLifecycle {
                 .lane_identity
                 .resolve_privilege(resolved_route.account)?;
             let allocated = allocations.remove(&issue).unwrap_or_default();
-            let role_selection = role_sel.selection_for_launch(&target, failover_order)?;
+            let role_selection = target.role_selection();
             let inv = NativeInvocationRequest {
                 daemon_cfg: cfg,
                 foreman_cfg,

@@ -3,14 +3,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use foreman_contract::config::{ForemanConfig, ImplementerFallback, parse_config};
+use foreman_contract::config::{ForemanConfig, parse_config};
 use foreman_harness::ended_not_logged_in;
 use foreman_host_config::providers::{ProviderRegistry, read_providers};
-use foreman_host_config::roles::{ROLES_FILE_PATH, RoleChoice, RolesError};
+use foreman_host_config::roles::{
+    ProviderRoleEntry, ProviderRoute, ProviderRouteSource, ROLES_FILE_PATH, Role, RoleChoice,
+    RolesError,
+};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason};
 use foreman_runtime::{OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile};
 use foremand::ForemandError;
-use foremand::config::{DaemonConfig, GovernorConfig, VisualQaMode};
+use foremand::config::{DaemonConfig, GovernorConfig, RouteEntry, VisualQaMode};
 use foremand::harness::{
     AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, LaneInvocationMode, LaneRole, LaneRouteTarget,
     NativeInvocationRequest, NativeLaneEnvPaths, NativeRouteRequest, PAIR_LAUNCHER_ENV,
@@ -27,6 +30,17 @@ fn sample_foreman_cfg(extra_yaml: &str) -> ForemanConfig {
         "contract: 2\nareas: [core]\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review, CI]\n{extra_yaml}"
     );
     parse_config(&yaml).unwrap()
+}
+
+fn provider_entry(provider: &str, model: &str, effort: Option<&str>) -> ProviderRoleEntry {
+    ProviderRoleEntry {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        effort: effort.map(str::to_owned),
+        context_window_tokens: None,
+        auto_compact_window_tokens: None,
+        max_output_tokens: None,
+    }
 }
 
 #[test]
@@ -422,17 +436,12 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
     assert!(codex_res.args.windows(2).any(|w| w == ["--", "thr-99"]));
     assert!(!codex_res.args.iter().any(|a| a.contains("model_provider")));
 
-    let codex_fallback = LaneRouteTarget::RoutedFallback {
-        fallback: ImplementerFallback {
+    let codex_fallback = LaneRouteTarget::ProviderRoute {
+        route: ProviderRoute {
             name: "qwen".into(),
-            provider: "openrouter".into(),
+            source: ProviderRouteSource::RepoConfig,
             harness: HarnessKind::Codex,
-            model: "qwen/qwen3-coder".into(),
-            effort: Some("medium".into()),
-            min_credits_usd: None,
-            context_window_tokens: None,
-            auto_compact_window_tokens: None,
-            max_output_tokens: None,
+            entry: provider_entry("openrouter", "qwen/qwen3-coder", Some("medium")),
         },
         provider: openrouter.clone(),
     };
@@ -484,22 +493,17 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
         "a b",
         "a\0b",
     ] {
-        let bad_fb = ImplementerFallback {
+        let bad_route = ProviderRoute {
             name: "bad".into(),
-            provider: "openrouter".into(),
+            source: ProviderRouteSource::RepoConfig,
             harness: HarnessKind::Codex,
-            model: bad_slug.into(),
-            effort: Some("high".into()),
-            min_credits_usd: None,
-            context_window_tokens: None,
-            auto_compact_window_tokens: None,
-            max_output_tokens: None,
+            entry: provider_entry("openrouter", bad_slug, Some("high")),
         };
         assert!(
             matches!(
                 invoke(
-                    LaneRouteTarget::RoutedFallback {
-                        fallback: bad_fb,
+                    LaneRouteTarget::ProviderRoute {
+                        route: bad_route,
                         provider: openrouter.clone()
                     },
                     99,
@@ -524,6 +528,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
     let implementers = BTreeMap::from([(agy.harness, agy)]);
     let role_sel = ResolvedRoleSelection::Implementer {
         choices: Ok(&implementers),
+        provider_routes: Ok(&BTreeMap::new()),
         recorded: None,
         roles_path: Path::new(ROLES_FILE_PATH),
     };
@@ -624,17 +629,12 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             .route_env
             .contains_key("AGY_CLI_DISABLE_AUTO_UPDATE")
     );
-    let agy_fallback_env = build_route_env(&LaneRouteTarget::RoutedFallback {
-        fallback: ImplementerFallback {
+    let agy_fallback_env = build_route_env(&LaneRouteTarget::ProviderRoute {
+        route: ProviderRoute {
             name: "agy-fb".into(),
-            provider: "openrouter".into(),
+            source: ProviderRouteSource::RepoConfig,
             harness: HarnessKind::Agy,
-            model: "gemini-4-neon".into(),
-            effort: Some("high".into()),
-            min_credits_usd: None,
-            context_window_tokens: None,
-            auto_compact_window_tokens: None,
-            max_output_tokens: None,
+            entry: provider_entry("openrouter", "gemini-4-neon", Some("high")),
         },
         provider: openrouter.clone(),
     });
@@ -812,8 +812,10 @@ fn resolve_native_route_enforces_designer_primary_only_explicit_fallbacks_and_ex
     let agy_only = BTreeMap::from([(agy.harness, agy.clone())]);
     let claude_only = BTreeMap::from([(claude.harness, claude.clone())]);
     let multiple = BTreeMap::from([(claude.harness, claude.clone()), (agy.harness, agy)]);
+    let no_host_routes = BTreeMap::new();
     let choices = |entries| ResolvedRoleSelection::Implementer {
         choices: Ok(entries),
+        provider_routes: Ok(&no_host_routes),
         recorded: None,
         roles_path,
     };
@@ -907,6 +909,7 @@ fn resolve_native_route_enforces_designer_primary_only_explicit_fallbacks_and_ex
     };
     let recorded = ResolvedRoleSelection::Implementer {
         choices: Err(&file_error),
+        provider_routes: Err(&file_error),
         recorded: Some(&claude),
         roles_path,
     };
@@ -1022,8 +1025,7 @@ fn resolve_native_route_enforces_designer_primary_only_explicit_fallbacks_and_ex
     );
 }
 
-#[test]
-fn scoped_marks_block_only_the_routes_they_name() {
+fn gateway_providers() -> ProviderRegistry {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("providers.json");
     let entry = |key| json!({"base_url": "https://gateway.test", "credential_key": key});
@@ -1035,7 +1037,12 @@ fn scoped_marks_block_only_the_routes_they_name() {
         .to_string(),
     )
     .unwrap();
-    let providers = read_providers(&path, foreman_ipc::current_euid()).unwrap();
+    read_providers(&path, foreman_ipc::current_euid()).unwrap()
+}
+
+#[test]
+fn scoped_marks_block_only_the_routes_they_name() {
+    let providers = gateway_providers();
     let route = |name: &str, provider: &str| {
         format!(
             "    - {{name: {name}, provider: {provider}, harness: claude, model: '@preset/m'}}\n"
@@ -1057,6 +1064,7 @@ fn scoped_marks_block_only_the_routes_they_name() {
     let choices = BTreeMap::from([(claude.harness, claude)]);
     let role_sel = ResolvedRoleSelection::Implementer {
         choices: Ok(&choices),
+        provider_routes: Ok(&BTreeMap::new()),
         recorded: None,
         roles_path: Path::new(ROLES_FILE_PATH),
     };
@@ -1157,6 +1165,422 @@ fn scoped_marks_block_only_the_routes_they_name() {
                 if reason.contains(provider)),
             "{provider} {harness}: {refused:?}"
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Caller {
+    Fresh,
+    FreshOnRouted,
+    Resume(LaneAccount),
+}
+type RouteCase<'a> = (Caller, &'a str, &'a [&'a str], Result<&'a str, &'a str>);
+type RouteScenario<'a> = (
+    Result<&'a BTreeMap<HarnessKind, RoleChoice>, &'a RolesError>,
+    &'a BTreeMap<String, ProviderRoleEntry>,
+    &'a ForemanConfig,
+    &'a [RouteEntry],
+    &'a [RouteCase<'a>],
+);
+
+fn assert_routes(index: usize, scenario: &RouteScenario<'_>, providers: &ProviderRegistry) {
+    use LaneAccount::{Primary, Routed};
+    let &(choices, host, foreman_cfg, failover_order, cases) = scenario;
+    let role_sel = ResolvedRoleSelection::Implementer {
+        choices,
+        provider_routes: Ok(host),
+        recorded: None,
+        roles_path: Path::new(ROLES_FILE_PATH),
+    };
+    for &(caller, requested_route, marks, expected) in cases {
+        let case = format!("scenario {index}: {requested_route} {marks:?}");
+        let (requested_account, required_account) = match caller {
+            Caller::Fresh => (Primary, None),
+            Caller::FreshOnRouted => (Routed, None),
+            Caller::Resume(account) => (account, Some(account)),
+        };
+        let marked = |&key: &&str| (key.to_owned(), Some(2_000));
+        let resolved = NativeRouteRequest {
+            requested_route,
+            requested_account,
+            required_account,
+            role_sel: &role_sel,
+            foreman_cfg,
+            failover_order,
+            providers,
+            exhausted_routes: &marks.iter().map(marked).collect(),
+            now_unix: 1_000,
+        }
+        .resolve();
+        match (&resolved, expected) {
+            (Ok((route, target)), Ok(expected)) => {
+                let (account, name) = match target.provider() {
+                    Some(provider) => (Routed, format!("{provider}/{}", route.route)),
+                    None => (Primary, route.route.clone()),
+                };
+                assert_eq!(
+                    (route.account, name.as_str()),
+                    (account, expected),
+                    "{case}"
+                );
+                assert_eq!(route.failed_over, !marks.is_empty(), "{case}");
+            }
+            (Err(ForemandError::ConcurrencyLimit { retry_at, .. }), Err("exhausted")) => {
+                assert_eq!(*retry_at, Some(2_000), "{case}");
+            }
+            (Err(ForemandError::InvalidConfig { reason }), Err(expected)) => {
+                assert!(reason.contains(expected), "{case}: {reason}");
+            }
+            _ => panic!("{case}: {resolved:?}"),
+        }
+    }
+}
+
+fn native_choices(choices: &[(HarnessKind, &str)]) -> BTreeMap<HarnessKind, RoleChoice> {
+    choices
+        .iter()
+        .map(|&(harness, model)| {
+            let choice = RoleChoice {
+                harness,
+                model: model.into(),
+                effort: Some("high".into()),
+            };
+            (harness, choice)
+        })
+        .collect()
+}
+
+fn shadowed_and_backup_fallbacks() -> ForemanConfig {
+    sample_foreman_cfg(
+        "implementer:\n  fallbacks:\n    - {name: open-weights, provider: openrouter, harness: claude, model: m}\n    - {name: backup, provider: openrouter, harness: claude, model: m}\n",
+    )
+}
+
+fn host_routes(routes: &[(&str, &str)]) -> BTreeMap<String, ProviderRoleEntry> {
+    routes
+        .iter()
+        .map(|&(name, provider)| (name.into(), provider_entry(provider, "@preset/m", None)))
+        .collect()
+}
+
+fn failover(entries: &[(&str, LaneAccount)]) -> Vec<RouteEntry> {
+    entries
+        .iter()
+        .map(|&(route, account)| RouteEntry {
+            route: route.into(),
+            account,
+        })
+        .collect()
+}
+
+#[test]
+fn host_provider_routes_follow_the_failover_order_and_shadow_repo_fallbacks() {
+    use Caller::{Fresh, Resume};
+    use LaneAccount::{Primary, Routed};
+
+    let providers = gateway_providers();
+    let claude = native_choices(&[(HarnessKind::Claude, "opus")]);
+    let glm = host_routes(&[("glm", "opencode")]);
+    let ow = host_routes(&[("open-weights", "opencode")]);
+    let two = host_routes(&[
+        ("open-weights", "opencode"),
+        ("open-weights-backup", "openkodo"),
+    ]);
+    let no_repo = sample_foreman_cfg("");
+    let repo = shadowed_and_backup_fallbacks();
+    let default_order = GovernorConfig::default().route_failover_order;
+    let first = failover(&[("open-weights", Routed), ("claude", Primary)]);
+    let last = failover(&[("claude", Primary), ("open-weights", Routed)]);
+    let chain = failover(&[
+        ("open-weights", Routed),
+        ("open-weights-backup", Routed),
+        ("claude", Primary),
+    ]);
+    let named = failover(&[("open-weights", Routed), ("backup", Routed)]);
+    let only = failover(&[("open-weights", Routed)]);
+    let to_backup = failover(&[
+        ("claude", Primary),
+        ("open-weights", Routed),
+        ("backup", Routed),
+    ]);
+    let unset = RolesError::Unset {
+        path: ROLES_FILE_PATH.into(),
+        role: Role::Implementer,
+    };
+    let none = Err(&unset);
+    let ow_mark = "route:open-weights";
+
+    let native = Ok(&claude);
+    let no_host = host_routes(&[]);
+    let scenarios: &[RouteScenario<'_>] = &[
+        (
+            none,
+            &glm,
+            &no_repo,
+            &[],
+            &[(Fresh, "default", &[], Ok("opencode/glm"))],
+        ),
+        (
+            none,
+            &glm,
+            &repo,
+            &default_order,
+            &[
+                (Fresh, "default", &[], Ok("opencode/glm")),
+                (
+                    Fresh,
+                    "open-weights",
+                    &["glm"],
+                    Ok("openrouter/open-weights"),
+                ),
+            ],
+        ),
+        (
+            none,
+            &glm,
+            &no_repo,
+            &default_order,
+            &[
+                (Fresh, "default", &["glm"], Err("exhausted")),
+                (Fresh, "primary", &[], Err("no native primary")),
+                (
+                    Fresh,
+                    "claude",
+                    &[],
+                    Err("does not set implementer for claude"),
+                ),
+            ],
+        ),
+        (
+            none,
+            &no_host,
+            &repo,
+            &default_order,
+            &[
+                (Fresh, "default", &[], Err("does not set implementer")),
+                (Fresh, "backup", &[], Ok("openrouter/backup")),
+            ],
+        ),
+        (
+            none,
+            &two,
+            &no_repo,
+            &[],
+            &[(Fresh, "default", &[], Err("names no implementer route"))],
+        ),
+        (
+            native,
+            &ow,
+            &no_repo,
+            &first,
+            &[
+                (Fresh, "default", &[], Ok("opencode/open-weights")),
+                (Fresh, "default", &[ow_mark], Ok("claude")),
+                (Fresh, "primary", &[], Ok("claude")),
+                (Resume(Routed), "open-weights", &[ow_mark], Err("exhausted")),
+                (Resume(Primary), "claude", &["claude"], Err("exhausted")),
+            ],
+        ),
+        (
+            native,
+            &ow,
+            &no_repo,
+            &last,
+            &[
+                (Fresh, "default", &[], Ok("claude")),
+                (Fresh, "default", &["claude"], Ok("opencode/open-weights")),
+            ],
+        ),
+        (
+            native,
+            &ow,
+            &repo,
+            &to_backup,
+            &[
+                (
+                    Fresh,
+                    "default",
+                    &["claude", ow_mark],
+                    Ok("openrouter/backup"),
+                ),
+                (
+                    Resume(Routed),
+                    "open-weights",
+                    &[],
+                    Ok("opencode/open-weights"),
+                ),
+            ],
+        ),
+        (
+            native,
+            &two,
+            &no_repo,
+            &first,
+            &[(Fresh, "default", &[ow_mark], Ok("claude"))],
+        ),
+        (
+            native,
+            &two,
+            &no_repo,
+            &chain,
+            &[
+                (
+                    Fresh,
+                    "default",
+                    &[ow_mark],
+                    Ok("openkodo/open-weights-backup"),
+                ),
+                (Fresh, "default", &["open-weights"], Ok("claude")),
+                (
+                    Fresh,
+                    "openrouter",
+                    &["opencode"],
+                    Ok("openkodo/open-weights-backup"),
+                ),
+                (Fresh, "openkodo", &[], Ok("openkodo/open-weights-backup")),
+            ],
+        ),
+        (
+            none,
+            &ow,
+            &repo,
+            &only,
+            &[(Fresh, "default", &[ow_mark], Err("exhausted"))],
+        ),
+        (
+            none,
+            &ow,
+            &repo,
+            &named,
+            &[
+                (Fresh, "default", &[], Ok("opencode/open-weights")),
+                (Fresh, "default", &[ow_mark], Ok("openrouter/backup")),
+                (Fresh, "open-weights", &[ow_mark], Ok("openrouter/backup")),
+                (
+                    Fresh,
+                    "open-weights",
+                    &[ow_mark, "backup"],
+                    Err("exhausted"),
+                ),
+            ],
+        ),
+    ];
+    for (index, scenario) in scenarios.iter().enumerate() {
+        assert_routes(index, scenario, &providers);
+    }
+}
+
+#[test]
+fn explicit_routes_leave_their_account_only_for_a_fresh_native_harness_or_host_route() {
+    use Caller::{Fresh, FreshOnRouted, Resume};
+    use LaneAccount::{Primary, Routed};
+
+    let claude = native_choices(&[(HarnessKind::Claude, "opus")]);
+    let both = native_choices(&[
+        (HarnessKind::Claude, "opus"),
+        (HarnessKind::Codex, "gpt-6.1-sol"),
+    ]);
+    let ow = host_routes(&[("open-weights", "opencode")]);
+    let two = host_routes(&[
+        ("open-weights", "opencode"),
+        ("open-weights-backup", "openkodo"),
+    ]);
+    let glm = host_routes(&[("glm", "opencode")]);
+    let no_repo = sample_foreman_cfg("");
+    let repo = shadowed_and_backup_fallbacks();
+    let default_order = GovernorConfig::default().route_failover_order;
+    let first = failover(&[("open-weights", Routed), ("claude", Primary)]);
+    let natives = failover(&[
+        ("open-weights", Routed),
+        ("claude", Primary),
+        ("codex", Primary),
+    ]);
+    let ow_mark = "route:open-weights";
+    let scenarios: &[RouteScenario<'_>] = &[
+        (
+            Ok(&claude),
+            &ow,
+            &repo,
+            &first,
+            &[
+                (Fresh, "primary", &[], Ok("claude")),
+                (Fresh, "Primary", &["claude"], Err("exhausted")),
+                (Fresh, "claude", &["claude"], Ok("opencode/open-weights")),
+                (Fresh, "open-weights", &[ow_mark], Ok("claude")),
+                (Fresh, "Open-Weights", &["opencode"], Ok("claude")),
+                (
+                    Fresh,
+                    "open-weights",
+                    &[ow_mark, "claude"],
+                    Err("exhausted"),
+                ),
+                (Fresh, "backup", &["backup"], Ok("opencode/open-weights")),
+                (Fresh, "backup", &["backup", ow_mark], Err("exhausted")),
+                (
+                    FreshOnRouted,
+                    "open-weights",
+                    &[ow_mark],
+                    Ok("openrouter/backup"),
+                ),
+                (
+                    FreshOnRouted,
+                    "open-weights",
+                    &["openrouter"],
+                    Err("exhausted"),
+                ),
+                (
+                    Resume(Routed),
+                    "open-weights",
+                    &["openrouter"],
+                    Err("exhausted"),
+                ),
+                (Resume(Primary), "claude", &["claude"], Err("exhausted")),
+            ],
+        ),
+        (
+            Ok(&claude),
+            &two,
+            &no_repo,
+            &first,
+            &[
+                (Fresh, "open-weights", &[ow_mark], Ok("claude")),
+                (
+                    Resume(Routed),
+                    "open-weights",
+                    &[ow_mark],
+                    Ok("openkodo/open-weights-backup"),
+                ),
+            ],
+        ),
+        (
+            Ok(&both),
+            &ow,
+            &no_repo,
+            &natives,
+            &[
+                (Fresh, "primary", &[], Ok("claude")),
+                (Fresh, "primary", &["claude"], Ok("codex")),
+                (Fresh, "primary", &["claude", "codex"], Err("exhausted")),
+                (Fresh, "default", &[ow_mark, "claude"], Ok("codex")),
+                (Fresh, "open-weights", &[ow_mark, "claude"], Ok("codex")),
+            ],
+        ),
+        (
+            Ok(&claude),
+            &glm,
+            &no_repo,
+            &default_order,
+            &[
+                (Fresh, "primary", &["claude"], Err("exhausted")),
+                (Fresh, "glm", &["glm"], Ok("claude")),
+                (Fresh, "open-weights", &["glm"], Err("exhausted")),
+                (Fresh, "opencode", &["glm"], Err("exhausted")),
+            ],
+        ),
+    ];
+    let providers = gateway_providers();
+    for (index, scenario) in scenarios.iter().enumerate() {
+        assert_routes(index, scenario, &providers);
     }
 }
 

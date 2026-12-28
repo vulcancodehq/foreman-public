@@ -7027,6 +7027,125 @@ async fn a_fallback_named_like_a_harness_keeps_its_session_until_its_target_chan
 }
 
 #[tokio::test]
+async fn a_provider_only_host_launches_and_resumes_with_a_launcher_that_pair_accepts() {
+    use foreman_host_config::pair_config::{ConfigLayer, PairConfigLayers, resolve_pair_config};
+
+    let tmp = TempDir::new().unwrap();
+    let (h, runs, _) = provider_daemon(tmp.path()).await;
+    let sock = h.socket_path();
+    let base = "a".repeat(40);
+    register_repo(sock, None, &base, CFG_YAML).await;
+    for n in [1, 2] {
+        put_issue(&h, ready_issue(n, &base, &[&format!("src/f{n}.rs")])).await;
+    }
+    let set_provider = |provider: &str| {
+        write_roles_file(
+            &h.core().config.roles_file_path,
+            json!({"implementer": {
+                "open-weights": {"provider": provider, "model": "@preset/deepseek-only", "effort": "high"},
+            }}),
+        );
+    };
+    let check_launcher = |run: u32, provider: &str| {
+        let launcher: Value =
+            serde_json::from_slice(&fs::read(runs.join(format!("{run}.launcher"))).unwrap())
+                .unwrap();
+        assert_eq!(
+            launcher["implementer"],
+            json!({
+                "provider": provider, "model": "@preset/deepseek-only", "effort": "high",
+                "resolved_model": "@preset/deepseek-only",
+            }),
+            "run {run}"
+        );
+        let layer = ConfigLayer {
+            source: "launcher",
+            values: launcher["config"].as_object().unwrap(),
+        };
+        let layers = PairConfigLayers {
+            launcher: Some(layer),
+            ..Default::default()
+        };
+        let resolved = resolve_pair_config(Path::new("/tmp/pair/config.json"), layers).unwrap();
+        for key in ["implementer_model", "implementer_effort"] {
+            assert_eq!(resolved.config.get(key), Some(&Value::Null), "run {run}");
+        }
+    };
+    set_provider("opencode");
+
+    let refused = rpc(
+        sock,
+        "launch",
+        json!({"repo": "acme/app", "issues": [1], "route": "primary"}),
+    )
+    .await;
+    assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS);
+
+    let mut events = h.core().subscribe_events();
+    let request = |issue: u64| json!({"repo": "acme/app", "issues": [issue]});
+    let launched = rpc_ok(sock, "launch", request(1)).await["launched"][0].clone();
+    assert_eq!(
+        (&launched["route"], &launched["account"]),
+        (&json!("open-weights"), &json!("routed"))
+    );
+    let id = jstr(&launched, "attempt_id");
+    wait_for_exit(&mut events, &id).await;
+    check_launcher(1, "opencode");
+    let recorded = get_lane(&h, &id).await.role_selection.unwrap();
+    assert_eq!(
+        (recorded.harness.as_str(), recorded.model),
+        ("claude", None)
+    );
+
+    for (run, provider, session) in [
+        (2, "opencode", Some("sess-1")),
+        (3, "openkodo", None),
+        (4, "openkodo", Some("sess-3")),
+    ] {
+        set_provider(provider);
+        let resumed = resumed_session(&h, (&runs, run), &id).await;
+        assert_eq!(resumed.as_deref(), session, "run {run}");
+        check_launcher(run, provider);
+    }
+    h.core()
+        .store
+        .write_tx(|tx| Ok(tx.execute("UPDATE lanes SET role_model = '@preset/old'", [])?))
+        .await
+        .unwrap();
+    resumed_session(&h, (&runs, 5), &id).await;
+    check_launcher(5, "openkodo");
+
+    write_roles_file(
+        &h.core().config.roles_file_path,
+        json!({"implementer": {
+            "claude": {"model": "sonnet", "effort": "low"},
+            "open-weights": {"provider": "openkodo", "model": "@preset/deepseek-only"},
+        }}),
+    );
+    rpc_ok(
+        sock,
+        "route.exhaust",
+        json!({"route": "route:open-weights", "reason": "quota", "retry_after_secs": 300}),
+    )
+    .await;
+    let resume = rpc(
+        sock,
+        "resume",
+        json!({"attempt_id": id, "reason": "manual"}),
+    )
+    .await;
+    assert!(resume.error().unwrap().message.contains("exhausted"));
+    let mut events = h.core().subscribe_events();
+    let native = rpc_ok(sock, "launch", request(2)).await["launched"][0].clone();
+    assert_eq!(
+        (&native["route"], &native["account"]),
+        (&json!("claude"), &json!("primary"))
+    );
+    wait_for_exit(&mut events, &jstr(&native, "attempt_id")).await;
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_launch_batch_keeps_the_providers_it_read_when_it_started() {
     let tmp = TempDir::new().unwrap();
     let (origin, sha) = create_bare_origin();

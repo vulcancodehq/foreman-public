@@ -491,6 +491,83 @@ pub fn fallback_provider<'a>(
     Ok(provider)
 }
 
+pub const OPEN_WEIGHTS_ROUTE: &str = "open-weights";
+/// Marks and routes that stand for every provider route. `openrouter` is the legacy name.
+pub const ROUTED_GROUP_ALIASES: [&str; 2] = [OPEN_WEIGHTS_ROUTE, OPENROUTER_PROVIDER_ID];
+
+pub fn is_routed_group_alias(route: &str) -> bool {
+    ROUTED_GROUP_ALIASES
+        .iter()
+        .any(|alias| route.eq_ignore_ascii_case(alias))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRouteSource {
+    RolesFile,
+    RepoConfig,
+}
+
+/// An implementer route on an API-key provider, declared by the host or by a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRoute {
+    pub name: String,
+    pub source: ProviderRouteSource,
+    pub harness: HarnessKind,
+    pub entry: ProviderRoleEntry,
+}
+
+impl ProviderRoute {
+    pub fn is_host(&self) -> bool {
+        self.source == ProviderRouteSource::RolesFile
+    }
+}
+
+/// Lists the host's routes by name, then the repository fallbacks whose names no host route has.
+pub fn provider_routes(
+    host: &BTreeMap<String, ProviderRoleEntry>,
+    fallbacks: impl IntoIterator<Item = ProviderRoute>,
+) -> Vec<ProviderRoute> {
+    let unshadowed = fallbacks
+        .into_iter()
+        .filter(|fallback| !host.contains_key(&fallback.name.to_ascii_lowercase()));
+    host.iter()
+        .map(|(name, entry)| ProviderRoute {
+            name: name.clone(),
+            source: ProviderRouteSource::RolesFile,
+            harness: HarnessKind::Claude,
+            entry: entry.clone(),
+        })
+        .chain(unshadowed)
+        .collect()
+}
+
+/// Selects from [`provider_routes`] by name, then by provider. A group alias prefers host routes.
+/// Among fallbacks, `openrouter` prefers its provider over that name, and `open-weights` selects
+/// the first one unless one has that name.
+pub fn select_provider_route<'a>(
+    routes: &'a [ProviderRoute],
+    requested: &str,
+) -> Option<&'a ProviderRoute> {
+    let named = routes
+        .iter()
+        .find(|route| route.name.eq_ignore_ascii_case(requested));
+    let of_provider = routes
+        .iter()
+        .find(|route| route.entry.provider.eq_ignore_ascii_case(requested));
+    if !is_routed_group_alias(requested) {
+        return named.or(of_provider);
+    }
+    let first = routes.first();
+    let host = named
+        .filter(|route| route.is_host())
+        .or(first.filter(|route| route.is_host()));
+    host.or(if requested.eq_ignore_ascii_case(OPEN_WEIGHTS_ROUTE) {
+        named.or(first)
+    } else {
+        of_provider.or(named)
+    })
+}
+
 pub struct ExplainedRoute {
     pub route: String,
     pub model: String,
@@ -503,6 +580,7 @@ pub fn explain_lane_roles<'a>(
     owner_uid: u32,
     select: impl FnOnce(
         Result<&BTreeMap<HarnessKind, RoleChoice>, &RolesError>,
+        Result<&BTreeMap<String, ProviderRoleEntry>, &RolesError>,
     ) -> (&'a str, Result<ExplainedRoute, String>),
 ) -> Vec<ConfigExplainRow> {
     let file = read_roles(path, owner_uid);
@@ -512,7 +590,12 @@ pub fn explain_lane_roles<'a>(
         .as_ref()
         .map_err(|err| *err)
         .and_then(Result::as_ref);
-    let (source, selected) = select(implementers);
+    let host_routes = file.as_ref().map(RolesFile::implementer_provider_routes);
+    let host_routes = host_routes
+        .as_ref()
+        .map_err(|err| *err)
+        .and_then(Result::as_ref);
+    let (source, selected) = select(implementers, host_routes);
     let (route, model, effort, error) = match selected {
         Ok(choice) => (Some(choice.route), Some(choice.model), choice.effort, None),
         Err(err) => (None, None, None, Some(err)),
@@ -530,14 +613,21 @@ pub fn explain_lane_roles<'a>(
         source,
         error.as_deref(),
     ));
-    if let Ok(choices) = implementers
-        && choices.len() > 1
-    {
-        for choice in choices.values() {
+    let natives = implementers
+        .into_iter()
+        .flat_map(BTreeMap::values)
+        .map(|choice| (choice.harness.as_str(), &choice.model, &choice.effort));
+    let providers = host_routes
+        .into_iter()
+        .flatten()
+        .map(|(name, entry)| (name.as_str(), &entry.model, &entry.effort));
+    let configured: Vec<_> = natives.chain(providers).collect();
+    if configured.len() > 1 {
+        for (name, model, effort) in configured {
             rows.extend(explain_model_effort(
-                &format!("implementer.{}", choice.harness),
-                Some(choice.model.clone()),
-                choice.effort.clone(),
+                &format!("implementer.{name}"),
+                Some(model.clone()),
+                effort.clone(),
                 &path_source,
                 None,
             ));

@@ -1317,7 +1317,7 @@ impl LaneLifecycle {
         let cfg = &self.core.config;
         let foreman_cfg = context.settings()?;
         let role = context.lane_role(lane.issue);
-        let roles = LaneRoleChoices::for_resume(cfg, role, lane.role_selection.as_ref())?;
+        let roles = LaneRoleChoices::for_resume(cfg, role, lane)?;
         let failover_order = &self.core.governor.config().route_failover_order;
         let layers = resolve_lane_pair_config(
             &cfg.pair_system_config_path,

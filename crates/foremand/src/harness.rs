@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,8 @@ use foreman_host_config::models::{find_model, validate_harness_model_effort};
 use foreman_host_config::pair_config::{self, ConfigLayer, PairConfigLayers};
 use foreman_host_config::providers::{ProviderConfig, ProviderRegistry};
 use foreman_host_config::roles::{
-    Role, RoleChoice, RolesError, fallback_provider, read_roles, single_harness_choice,
+    ProviderRoleEntry, ProviderRoute, ProviderRouteSource, Role, RoleChoice, RolesError,
+    fallback_provider, provider_routes, read_roles, select_provider_route, single_harness_choice,
 };
 use foreman_ipc::{
     DEFAULT_LAUNCHD_PATH, TrustedFilePolicy, current_euid, normalize_lexical, read_trusted_bytes,
@@ -27,7 +28,7 @@ use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason, is_valid_session_id};
 use foreman_runtime::seatbelt::{LANE_TOOLCHAIN_CACHES, verify_cache_account, verify_cache_root};
 use foreman_runtime::{PrivilegeStrategy, SandboxPolicy, SessionRole};
-use foreman_store::LaneRoleSelection;
+use foreman_store::{LaneRecord, LaneRoleSelection};
 use nix::unistd::User;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -42,6 +43,9 @@ pub use foreman_harness::{
     ThreadIdStreamScanner, parse_stream_thread_id_line,
 };
 pub use foreman_host_config::pair_config::MAX_PAIR_CONFIG_BYTES;
+pub(crate) use foreman_host_config::roles::{
+    OPEN_WEIGHTS_ROUTE, ROUTED_GROUP_ALIASES, is_routed_group_alias,
+};
 
 pub const PAIR_LAUNCHER_FILENAME: &str = "pair-launcher.json";
 pub const FOREMAN_RESULT_FILENAME: &str = "foreman-result.json";
@@ -121,6 +125,7 @@ pub(crate) struct LaneRoleChoices {
 
 struct ConfiguredLaneRoles {
     implementer: Result<BTreeMap<HarnessKind, RoleChoice>, RolesError>,
+    provider_routes: Result<BTreeMap<String, ProviderRoleEntry>, RolesError>,
     designer: Result<RoleChoice, RolesError>,
 }
 
@@ -134,11 +139,17 @@ impl LaneRoleChoices {
         Ok(choices)
     }
 
+    /// Reuses the selection of a primary lane only, because Pair refuses models outside its
+    /// catalogue in the launcher's `config`.
     pub(crate) fn for_resume(
         cfg: &DaemonConfig,
         role: LaneRole,
-        recorded: Option<&LaneRoleSelection>,
+        lane: &LaneRecord,
     ) -> ForemandResult<Self> {
+        let recorded = lane
+            .role_selection
+            .as_ref()
+            .filter(|_| lane.account == LaneAccount::Primary);
         Self::read(
             cfg,
             recorded.and_then(|choice| {
@@ -160,6 +171,7 @@ impl LaneRoleChoices {
             configured: read_roles(&cfg.roles_file_path, cfg.roles_file_owner_uid()).map(|file| {
                 ConfiguredLaneRoles {
                     implementer: file.implementer_choices(),
+                    provider_routes: file.implementer_provider_routes(),
                     designer: file.choice(Role::Designer),
                 }
             }),
@@ -181,6 +193,7 @@ impl LaneRoleChoices {
         match role {
             LaneRole::Implementer => Ok(ResolvedRoleSelection::Implementer {
                 choices: configured.and_then(|roles| roles.implementer.as_ref()),
+                provider_routes: configured.and_then(|roles| roles.provider_routes.as_ref()),
                 recorded,
                 roles_path,
             }),
@@ -229,9 +242,9 @@ pub enum LaneRouteTarget {
         model: String,
         effort: Option<String>,
     },
-    /// Declared fallback on an API-key provider (`foreman-routed`).
-    RoutedFallback {
-        fallback: ImplementerFallback,
+    /// Host route or repository fallback on an API-key provider (`foreman-routed`).
+    ProviderRoute {
+        route: ProviderRoute,
         provider: ProviderConfig,
     },
 }
@@ -240,28 +253,42 @@ impl LaneRouteTarget {
     pub const fn harness(&self) -> HarnessKind {
         match self {
             Self::Primary { harness, .. } => *harness,
-            Self::RoutedFallback { fallback, .. } => fallback.harness,
+            Self::ProviderRoute { route, .. } => route.harness,
         }
     }
 
     pub fn model(&self) -> &str {
         match self {
             Self::Primary { model, .. } => model,
-            Self::RoutedFallback { fallback, .. } => &fallback.model,
+            Self::ProviderRoute { route, .. } => &route.entry.model,
         }
     }
 
     pub fn effort(&self) -> Option<&str> {
         match self {
             Self::Primary { effort, .. } => effort.as_deref(),
-            Self::RoutedFallback { fallback, .. } => fallback.effort.as_deref(),
+            Self::ProviderRoute { route, .. } => route.entry.effort.as_deref(),
         }
     }
 
     pub fn provider(&self) -> Option<&str> {
         match self {
             Self::Primary { .. } => None,
-            Self::RoutedFallback { fallback, .. } => Some(fallback.provider.as_str()),
+            Self::ProviderRoute { route, .. } => Some(route.entry.provider.as_str()),
+        }
+    }
+
+    /// The selection stored with the lane. It omits a provider's model, which no reader may treat
+    /// as a native choice. The lane generation records that model.
+    pub(crate) fn role_selection(&self) -> LaneRoleSelection {
+        let (model, effort) = match self {
+            Self::Primary { model, effort, .. } => (Some(model.clone()), effort.clone()),
+            Self::ProviderRoute { .. } => (None, None),
+        };
+        LaneRoleSelection {
+            harness: self.harness(),
+            model,
+            effort,
         }
     }
 }
@@ -304,6 +331,7 @@ pub struct ResolvedPairLayers {
 pub enum ResolvedRoleSelection<'a> {
     Implementer {
         choices: Result<&'a BTreeMap<HarnessKind, RoleChoice>, &'a RolesError>,
+        provider_routes: Result<&'a BTreeMap<String, ProviderRoleEntry>, &'a RolesError>,
         recorded: Option<&'a RoleChoice>,
         roles_path: &'a Path,
     },
@@ -311,29 +339,6 @@ pub enum ResolvedRoleSelection<'a> {
 }
 
 impl<'a> ResolvedRoleSelection<'a> {
-    pub(crate) fn selection_for_launch(
-        &self,
-        target: &LaneRouteTarget,
-        order: &[RouteEntry],
-    ) -> ForemandResult<LaneRoleSelection> {
-        let (harness, model, effort) = match target {
-            LaneRouteTarget::Primary {
-                harness,
-                model,
-                effort,
-            } => (*harness, model, effort),
-            LaneRouteTarget::RoutedFallback { .. } => {
-                let choice = self.default_primary(order)?;
-                (choice.harness, &choice.model, &choice.effort)
-            }
-        };
-        Ok(LaneRoleSelection {
-            harness,
-            model: Some(model.clone()),
-            effort: effort.clone(),
-        })
-    }
-
     pub(crate) fn default_primary(&self, order: &[RouteEntry]) -> ForemandResult<&'a RoleChoice> {
         match self {
             Self::Designer(choice)
@@ -341,6 +346,15 @@ impl<'a> ResolvedRoleSelection<'a> {
                 recorded: Some(choice),
                 ..
             } => Ok(choice),
+            Self::Implementer {
+                choices: Err(RolesError::Unset { .. }),
+                provider_routes: Ok(routes),
+                roles_path,
+                ..
+            } if !routes.is_empty() => Err(cfg_err(format!(
+                "roles file {} sets no native primary implementer",
+                roles_path.display()
+            ))),
             Self::Implementer {
                 choices,
                 roles_path,
@@ -368,6 +382,33 @@ impl<'a> ResolvedRoleSelection<'a> {
                 .filter(|choice| choice.harness == harness)
                 .or_else(|| choices.ok()?.get(&harness)),
         }
+    }
+
+    fn host_routes(&self) -> ForemandResult<&'a BTreeMap<String, ProviderRoleEntry>> {
+        match self {
+            Self::Designer(_) => Err(cfg_err("designer lanes do not support provider routes")),
+            Self::Implementer {
+                provider_routes, ..
+            } => provider_routes.map_err(|err| cfg_err(err.to_string())),
+        }
+    }
+
+    fn is_provider_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Implementer { choices: Err(RolesError::Unset { .. }), provider_routes: Ok(routes), .. }
+                if !routes.is_empty()
+        )
+    }
+
+    fn unordered_routes(&self) -> ForemandError {
+        let path = match self {
+            Self::Implementer { roles_path, .. } => roles_path.display().to_string(),
+            Self::Designer(_) => String::new(),
+        };
+        cfg_err(format!(
+            "governor.route_failover_order names no implementer route configured in roles file {path}"
+        ))
     }
 
     fn missing_primary(&self, harnesses: &str) -> ForemandError {
@@ -621,32 +662,70 @@ fn project_pair_layers(
     })
 }
 
-fn invalid_fallback(fb: &ImplementerFallback, reason: impl fmt::Display) -> ForemandError {
-    cfg_err(format!(
-        ".github/foreman.yml implementer fallback {:?}: {reason}",
-        fb.name
-    ))
+fn repo_fallback(fallback: &ImplementerFallback) -> ProviderRoute {
+    ProviderRoute {
+        name: fallback.name.clone(),
+        source: ProviderRouteSource::RepoConfig,
+        harness: fallback.harness,
+        entry: ProviderRoleEntry {
+            provider: fallback.provider.to_ascii_lowercase(),
+            model: fallback.model.clone(),
+            effort: fallback.effort.clone(),
+            context_window_tokens: fallback.context_window_tokens,
+            auto_compact_window_tokens: fallback.auto_compact_window_tokens,
+            max_output_tokens: fallback.max_output_tokens,
+        },
+    }
 }
 
-/// Validates a declared fallback and binds it to its provider in the host registry.
-fn resolve_fallback(
-    fb: &ImplementerFallback,
+/// Lists the provider routes, with host routes in the order that the failover order names them.
+fn ordered_provider_routes(
+    host: &BTreeMap<String, ProviderRoleEntry>,
+    foreman_cfg: &ForemanConfig,
+    failover_order: &[RouteEntry],
+) -> Vec<ProviderRoute> {
+    let fallbacks = foreman_cfg.implementer.fallbacks.iter().flatten();
+    let mut routes = provider_routes(host, fallbacks.map(repo_fallback));
+    let host_count = routes.iter().take_while(|route| route.is_host()).count();
+    routes[..host_count].sort_by_key(|route| {
+        failover_order
+            .iter()
+            .position(|entry| {
+                entry.account == LaneAccount::Routed
+                    && entry.route.trim().eq_ignore_ascii_case(&route.name)
+            })
+            .unwrap_or(usize::MAX)
+    });
+    routes
+}
+
+/// Validates a provider route and binds it to its provider in the host registry.
+fn resolve_provider_route(
+    route: &ProviderRoute,
     providers: &ProviderRegistry,
 ) -> ForemandResult<LaneRouteTarget> {
+    let invalid = |reason: String| {
+        let declared = match route.source {
+            ProviderRouteSource::RolesFile => "roles file implementer route",
+            ProviderRouteSource::RepoConfig => ".github/foreman.yml implementer fallback",
+        };
+        cfg_err(format!("{declared} {:?}: {reason}", route.name))
+    };
+    let entry = &route.entry;
     let provider = fallback_provider(
         providers,
-        &fb.provider,
-        fb.harness,
-        &fb.model,
-        fb.effort.as_deref(),
+        &entry.provider,
+        route.harness,
+        &entry.model,
+        entry.effort.as_deref(),
     )
-    .map_err(|reason| invalid_fallback(fb, reason))?;
-    if host_descriptor(fb.harness)
+    .map_err(invalid)?;
+    if host_descriptor(route.harness)
         .openrouter
         .is_none_or(|route| route.token_env.is_none())
-        && (fb.context_window_tokens.is_some()
-            || fb.auto_compact_window_tokens.is_some()
-            || fb.max_output_tokens.is_some())
+        && (entry.context_window_tokens.is_some()
+            || entry.auto_compact_window_tokens.is_some()
+            || entry.max_output_tokens.is_some())
     {
         let supported = HOST_DESCRIPTORS
             .iter()
@@ -657,16 +736,12 @@ fn resolve_fallback(
             .map(|host| format!("'{}'", host.id))
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(invalid_fallback(
-            fb,
-            format!("token window limits are only supported for harness {supported}"),
-        ));
+        return Err(invalid(format!(
+            "token window limits are only supported for harness {supported}"
+        )));
     }
-    Ok(LaneRouteTarget::RoutedFallback {
-        fallback: ImplementerFallback {
-            provider: fb.provider.to_ascii_lowercase(),
-            ..fb.clone()
-        },
+    Ok(LaneRouteTarget::ProviderRoute {
+        route: route.clone(),
         provider: provider.clone(),
     })
 }
@@ -677,16 +752,6 @@ fn build_primary_target(choice: &RoleChoice) -> LaneRouteTarget {
         model: choice.model.clone(),
         effort: choice.effort.clone(),
     }
-}
-
-/// Marks and routes that stand for every routed fallback. `openrouter` is the legacy name.
-pub(crate) const OPEN_WEIGHTS_ROUTE: &str = "open-weights";
-pub(crate) const ROUTED_GROUP_ALIASES: [&str; 2] = [OPEN_WEIGHTS_ROUTE, "openrouter"];
-
-pub(crate) fn is_routed_group_alias(route: &str) -> bool {
-    ROUTED_GROUP_ALIASES
-        .iter()
-        .any(|alias| route.eq_ignore_ascii_case(alias))
 }
 
 /// Active exhaustion marks by lowercase key, each with its reset time if known.
@@ -714,11 +779,11 @@ pub(crate) fn primary_blocked_until(marks: &ExhaustionMarks, route: &str) -> Opt
 
 /// A bare mark names a route, a provider or the whole group. `route:` and `provider:` marks
 /// name only what their prefix says, so a route called `open-weights` can be marked alone.
-pub(crate) fn fallback_blocked_until(
+pub(crate) fn provider_blocked_until(
     marks: &ExhaustionMarks,
-    fallback: &ImplementerFallback,
+    route: &ProviderRoute,
 ) -> Option<Option<i64>> {
-    let (name, provider) = (fallback.name.as_str(), fallback.provider.as_str());
+    let (name, provider) = (route.name.as_str(), route.entry.provider.as_str());
     blocked_until(
         marks,
         ROUTED_GROUP_ALIASES.map(Cow::from).into_iter().chain([
@@ -730,9 +795,11 @@ pub(crate) fn fallback_blocked_until(
     )
 }
 
-enum FallbackPickError {
-    NoneDeclared,
-    AllExhausted { resets: Vec<Option<i64>> },
+enum RoutePickError {
+    /// `resets` is empty if there was no route to try.
+    NoCapacity {
+        resets: Vec<Option<i64>>,
+    },
     Invalid(ForemandError),
 }
 
@@ -761,31 +828,42 @@ impl NativeRouteRequest<'_> {
     /// failover in configuration order. Exhausted capacity includes the earliest retry time.
     pub fn resolve(&self) -> ForemandResult<(ResolvedRoute, LaneRouteTarget)> {
         let norm = self.requested_route.trim().to_ascii_lowercase();
-        if let ResolvedRoleSelection::Designer(choice) = self.role_sel {
-            return self.resolve_designer(choice, &norm);
+        let (natives, broken) = match self.role_sel {
+            ResolvedRoleSelection::Designer(choice) => return self.resolve_designer(choice, &norm),
+            ResolvedRoleSelection::Implementer { choices, .. } => match choices {
+                Ok(choices) => (choices.len(), None),
+                Err(RolesError::Unset { .. }) => (0, None),
+                Err(err) => (0, Some(err)),
+            },
+        };
+        if let (Some(err), None) = (broken, self.required_account) {
+            return Err(cfg_err(err.to_string()));
         }
-        let is_default = matches!(norm.as_str(), "default" | "primary");
+        let routes = self.provider_routes()?;
         let harness = norm.parse::<HarnessKind>();
-        let names_fallback = !is_default
-            && harness.is_err()
-            && self
-                .foreman_cfg
-                .implementer
-                .fallback_for_route(&norm)
-                .is_some();
+        let is_default = matches!(norm.as_str(), "default" | "primary");
         if is_routed_group_alias(&norm)
-            || names_fallback
+            || (!is_default && harness.is_err() && select_provider_route(&routes, &norm).is_some())
             || self.requested_account == LaneAccount::Routed
             || self.required_account == Some(LaneAccount::Routed)
         {
-            return self.resolve_explicit_fallback(&norm);
+            return self.resolve_explicit_provider(&routes, &norm);
+        }
+        if norm == "default" && self.required_account.is_none() {
+            let host: Vec<_> = routes.iter().filter(|route| route.is_host()).collect();
+            if natives + host.len() > 1 {
+                return self.resolve_failover(&routes, Vec::new());
+            }
+            if let [sole] = host[..] {
+                return self.resolve_host_route(&routes, sole);
+            }
         }
         let preferred = if is_default {
             self.role_sel.default_primary(self.failover_order)?
         } else {
             let harness = harness.map_err(|_| {
                 cfg_err(format!(
-                    "unsupported implementer route {:?}; use a harness from the roles file or a fallback from .github/foreman.yml",
+                    "unsupported implementer route {:?}; use a route from the roles file or a fallback from .github/foreman.yml",
                     self.requested_route
                 ))
             })?;
@@ -795,79 +873,60 @@ impl NativeRouteRequest<'_> {
         };
         match primary_blocked_until(self.exhausted_routes, preferred.harness.as_str()) {
             None => Ok(primary_route(preferred, false)),
-            Some(reset) => self.resolve_failover(reset),
+            Some(reset) => self.resolve_failover(&routes, vec![reset]),
         }
     }
 
-    fn fallbacks(&self) -> &[ImplementerFallback] {
-        self.foreman_cfg
-            .implementer
-            .fallbacks
-            .as_deref()
-            .unwrap_or(&[])
+    /// The file that decides the requested route, for reporting a refusal.
+    pub(crate) fn requested_source(&self) -> ProviderRouteSource {
+        let norm = self.requested_route.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "default" | "primary") || norm.parse::<HarnessKind>().is_ok() {
+            return ProviderRouteSource::RolesFile;
+        }
+        self.provider_routes()
+            .map_or(ProviderRouteSource::RolesFile, |routes| {
+                select_provider_route(&routes, &norm)
+                    .map_or(ProviderRouteSource::RepoConfig, |route| route.source)
+            })
     }
 
-    /// Puts the fallback that `route` selects before the others, in declared order.
-    fn fallbacks_from<'f>(
-        &'f self,
-        selected: &'f ImplementerFallback,
-    ) -> impl Iterator<Item = &'f ImplementerFallback> {
-        std::iter::once(selected).chain(
-            self.fallbacks()
-                .iter()
-                .filter(|fallback| fallback.name != selected.name),
-        )
+    /// A primary lane can resume from its recorded choice while the roles file is unusable.
+    fn provider_routes(&self) -> ForemandResult<Vec<ProviderRoute>> {
+        let none = BTreeMap::new();
+        let host = match self.role_sel.host_routes() {
+            Ok(host) => host,
+            Err(_) if self.required_account == Some(LaneAccount::Primary) => &none,
+            Err(err) => return Err(err),
+        };
+        Ok(ordered_provider_routes(
+            host,
+            self.foreman_cfg,
+            self.failover_order,
+        ))
     }
 
-    /// Picks the first candidate with capacity. Skipping an exhausted one counts as a failover.
-    fn pick_fallback<'f>(
+    /// Picks the first route with capacity. Skipping an exhausted one counts as a failover.
+    fn pick_provider<'r>(
         &self,
-        candidates: impl IntoIterator<Item = &'f ImplementerFallback>,
-    ) -> Result<(ResolvedRoute, LaneRouteTarget), FallbackPickError> {
+        routes: impl IntoIterator<Item = &'r ProviderRoute>,
+    ) -> Result<(ResolvedRoute, LaneRouteTarget), RoutePickError> {
         let mut resets = Vec::new();
-        for fallback in candidates {
-            match fallback_blocked_until(self.exhausted_routes, fallback) {
+        for route in routes {
+            match provider_blocked_until(self.exhausted_routes, route) {
                 Some(reset) => resets.push(reset),
                 None => {
-                    let target = resolve_fallback(fallback, self.providers)
-                        .map_err(FallbackPickError::Invalid)?;
-                    let route = ResolvedRoute {
-                        route: fallback.name.clone(),
+                    let target = resolve_provider_route(route, self.providers)
+                        .map_err(RoutePickError::Invalid)?;
+                    let resolved = ResolvedRoute {
+                        route: route.name.clone(),
                         account: LaneAccount::Routed,
                         failed_over: !resets.is_empty(),
                     };
-                    return Ok((route, target));
+                    return Ok((resolved, target));
                 }
             }
         }
-        Err(if resets.is_empty() {
-            FallbackPickError::NoneDeclared
-        } else {
-            FallbackPickError::AllExhausted { resets }
-        })
-    }
-
-    /// A group entry of the failover order may use every fallback. Any other entry may use only
-    /// the fallback of that name, or else the fallbacks of that provider.
-    fn pick_failover_entry(
-        &self,
-        route: &str,
-    ) -> Result<(ResolvedRoute, LaneRouteTarget), FallbackPickError> {
-        let implementer = &self.foreman_cfg.implementer;
-        if is_routed_group_alias(route) {
-            return match implementer.fallback_for_route(route) {
-                Some(selected) => self.pick_fallback(self.fallbacks_from(selected)),
-                None => self.pick_fallback(self.fallbacks()),
-            };
-        }
-        match implementer.named_fallback(route) {
-            Some(named) => self.pick_fallback([named]),
-            None => self.pick_fallback(
-                self.fallbacks()
-                    .iter()
-                    .filter(|fallback| fallback.provider.eq_ignore_ascii_case(route)),
-            ),
-        }
+        Err(RoutePickError::NoCapacity { resets })
     }
 
     fn resolve_designer(
@@ -901,82 +960,106 @@ impl NativeRouteRequest<'_> {
         Ok(primary_route(choice, false))
     }
 
-    fn resolve_explicit_fallback(
+    /// Tries a host route, then the failover order, which can reach a native harness.
+    fn resolve_host_route(
         &self,
+        routes: &[ProviderRoute],
+        host: &ProviderRoute,
+    ) -> ForemandResult<(ResolvedRoute, LaneRouteTarget)> {
+        match self.pick_provider([host]) {
+            Ok(picked) => Ok(picked),
+            Err(RoutePickError::Invalid(err)) => Err(err),
+            Err(RoutePickError::NoCapacity { resets }) => self.resolve_failover(routes, resets),
+        }
+    }
+
+    /// Only a fresh request for a host route by name can leave the provider routes. A resume or a
+    /// request for the routed account stays on them, and so does a fallback, a provider or an alias.
+    fn resolve_explicit_provider(
+        &self,
+        routes: &[ProviderRoute],
         norm: &str,
     ) -> ForemandResult<(ResolvedRoute, LaneRouteTarget)> {
         if self.required_account == Some(LaneAccount::Primary) {
             return Err(cfg_err(format!(
-                "cannot resume primary lane on routed fallback {:?}",
+                "cannot resume primary lane on provider route {:?}",
                 self.requested_route
             )));
         }
         let selected = if norm == "default" {
-            self.fallbacks().first()
+            routes.first()
         } else {
-            self.foreman_cfg.implementer.fallback_for_route(norm)
-        };
-        let picked = selected
-            .ok_or(FallbackPickError::NoneDeclared)
-            .and_then(|selected| self.pick_fallback(self.fallbacks_from(selected)));
-        match picked {
-            Ok(picked) => self.require_default_primary().map(|()| picked),
-            Err(FallbackPickError::Invalid(err)) => Err(err),
-            Err(FallbackPickError::NoneDeclared) => Err(cfg_err(format!(
-                "routed lane {:?} requires a matching implementer.fallbacks[] entry in .github/foreman.yml",
-                self.requested_route
-            ))),
-            Err(FallbackPickError::AllExhausted { resets }) => {
-                Err(ForemandError::ConcurrencyLimit {
-                    message: format!(
-                        "all configured routed fallbacks are exhausted (requested {:?})",
-                        self.requested_route
-                    ),
-                    retry_at: Some(earliest_reset(resets, self.now_unix)),
-                })
-            }
+            select_provider_route(routes, norm)
+        }
+        .ok_or_else(|| undeclared_provider_route(self.requested_route))?;
+        if self.required_account.is_none()
+            && self.requested_account == LaneAccount::Primary
+            && selected.is_host()
+            && selected.name == norm
+        {
+            return self.resolve_host_route(routes, selected);
+        }
+        match self.pick_provider(selected_first(routes, Some(selected))) {
+            Ok(picked) => Ok(picked),
+            Err(RoutePickError::Invalid(err)) => Err(err),
+            Err(RoutePickError::NoCapacity { resets }) => Err(ForemandError::ConcurrencyLimit {
+                message: format!(
+                    "all configured provider routes are exhausted (requested {:?})",
+                    self.requested_route
+                ),
+                retry_at: Some(earliest_reset(resets, self.now_unix)),
+            }),
         }
     }
 
+    /// Walks the failover order. `resets` holds the routes already found exhausted. A request for
+    /// `primary` stays on native harnesses and names none, so a missing one is not an error.
     fn resolve_failover(
         &self,
-        preferred_reset: Option<i64>,
+        routes: &[ProviderRoute],
+        mut resets: Vec<Option<i64>>,
     ) -> ForemandResult<(ResolvedRoute, LaneRouteTarget)> {
-        let routes = self
+        let native_only = self.requested_route.trim().eq_ignore_ascii_case("primary");
+        let account = self
+            .required_account
+            .or(native_only.then_some(LaneAccount::Primary));
+        let entries = self
             .failover_order
             .iter()
-            .filter(|entry| self.required_account.is_none_or(|acc| entry.account == acc));
-        let mut resets = vec![preferred_reset];
+            .filter(|entry| account.is_none_or(|account| entry.account == account));
         let mut missing = Vec::new();
-        for entry in routes {
-            let route = entry.route.trim();
+        for entry in entries {
             match entry.account {
                 LaneAccount::Primary => {
                     if let Some(harness) = primary_harness(entry) {
                         let name = harness.as_str();
                         let blocked = primary_blocked_until(self.exhausted_routes, name);
                         match (self.role_sel.primary_choice(harness), blocked) {
-                            (Some(choice), None) => return Ok(primary_route(choice, true)),
+                            (Some(choice), None) => {
+                                return Ok(primary_route(choice, !resets.is_empty()));
+                            }
                             (Some(_), Some(reset)) => resets.push(reset),
                             (None, None) => missing.push(name),
                             (None, Some(_)) => {}
                         }
                     }
                 }
-                LaneAccount::Routed => match self.pick_failover_entry(route) {
-                    Ok((mut route, target)) => {
-                        route.failed_over = true;
-                        return self.require_default_primary().map(|()| (route, target));
+                LaneAccount::Routed => {
+                    match self.pick_provider(failover_entry_routes(routes, entry.route.trim())) {
+                        Ok((mut route, target)) => {
+                            route.failed_over |= !resets.is_empty();
+                            return Ok((route, target));
+                        }
+                        Err(RoutePickError::Invalid(err)) => return Err(err),
+                        Err(RoutePickError::NoCapacity { resets: routed }) => resets.extend(routed),
                     }
-                    Err(FallbackPickError::Invalid(err)) => return Err(err),
-                    Err(FallbackPickError::AllExhausted { resets: routed }) => {
-                        resets.extend(routed);
-                    }
-                    Err(FallbackPickError::NoneDeclared) => {}
-                },
+                }
             }
         }
-        if !missing.is_empty() {
+        if resets.is_empty() {
+            return Err(self.role_sel.unordered_routes());
+        }
+        if !missing.is_empty() && !native_only && !self.role_sel.is_provider_only() {
             return Err(self.role_sel.missing_primary(&missing.join(", ")));
         }
         Err(ForemandError::ConcurrencyLimit {
@@ -987,11 +1070,39 @@ impl NativeRouteRequest<'_> {
             retry_at: Some(earliest_reset(resets, self.now_unix)),
         })
     }
+}
 
-    fn require_default_primary(&self) -> ForemandResult<()> {
-        self.role_sel
-            .default_primary(self.failover_order)
-            .map(|_| ())
+fn undeclared_provider_route(route: &str) -> ForemandError {
+    cfg_err(format!(
+        "routed lane {route:?} requires a matching implementer route in the roles file or implementer.fallbacks[] entry in .github/foreman.yml"
+    ))
+}
+
+fn selected_first<'r>(
+    routes: &'r [ProviderRoute],
+    selected: Option<&'r ProviderRoute>,
+) -> impl Iterator<Item = &'r ProviderRoute> {
+    selected.into_iter().chain(
+        routes
+            .iter()
+            .filter(move |route| selected.is_none_or(|selected| route.name != selected.name)),
+    )
+}
+
+/// An entry that names a host route may use only that route, so its exhaustion moves on to the
+/// next entry. Any other group entry may use every provider route, and any other entry only the
+/// fallback of that name, or else the routes of that provider.
+fn failover_entry_routes<'r>(routes: &'r [ProviderRoute], entry: &str) -> Vec<&'r ProviderRoute> {
+    let is_group = is_routed_group_alias(entry);
+    match select_provider_route(routes, entry) {
+        Some(route) if route.name.eq_ignore_ascii_case(entry) && (route.is_host() || !is_group) => {
+            vec![route]
+        }
+        selected if is_group => selected_first(routes, selected).collect(),
+        _ => routes
+            .iter()
+            .filter(|route| route.entry.provider.eq_ignore_ascii_case(entry))
+            .collect(),
     }
 }
 
@@ -1008,7 +1119,7 @@ fn primary_route(choice: &RoleChoice, failed_over: bool) -> (ResolvedRoute, Lane
 
 /// Resolves the concrete [`LaneRouteTarget`] for `resolved_route` (enforcing clean separation
 /// between `LaneAccount::Primary` subscription routes and `LaneAccount::Routed`
-/// fallbacks declared in `.github/foreman.yml`).
+/// provider routes).
 pub fn resolve_route_target(
     resolved_route: &ResolvedRoute,
     role_sel: &ResolvedRoleSelection<'_>,
@@ -1035,16 +1146,11 @@ pub fn resolve_route_target(
             Ok(build_primary_target(choice))
         }
         LaneAccount::Routed => {
-            let implementer = &foreman_cfg.implementer;
-            let matched = implementer.named_fallback(&route_norm)
-                .or_else(|| implementer.fallback_for_route(&route_norm))
-                .ok_or_else(|| {
-                    cfg_err(format!(
-                        "routed lane {:?} requires a matching implementer.fallbacks[] entry in .github/foreman.yml",
-                        resolved_route.route
-                    ))
-                })?;
-            resolve_fallback(matched, providers)
+            let routes =
+                ordered_provider_routes(role_sel.host_routes()?, foreman_cfg, failover_order);
+            let matched = select_provider_route(&routes, &route_norm)
+                .ok_or_else(|| undeclared_provider_route(&resolved_route.route))?;
+            resolve_provider_route(matched, providers)
         }
     }
 }
@@ -1110,11 +1216,11 @@ pub fn build_launcher_file(
                     .map(str::to_owned),
             }
         }
-        LaneRouteTarget::RoutedFallback { fallback, .. } => PairLauncherImplementer {
-            provider: Some(fallback.provider.clone()),
-            model: fallback.model.clone(),
-            effort: fallback.effort.clone(),
-            resolved_model: Some(fallback.model.clone()),
+        LaneRouteTarget::ProviderRoute { route, .. } => PairLauncherImplementer {
+            provider: Some(route.entry.provider.clone()),
+            model: route.entry.model.clone(),
+            effort: route.entry.effort.clone(),
+            resolved_model: Some(route.entry.model.clone()),
         },
     };
 
@@ -1157,11 +1263,11 @@ pub fn build_route_env(target: &LaneRouteTarget) -> BTreeMap<String, String> {
     let host = host_descriptor(target.harness());
     let pairs = |&(key, value): &(&str, &str)| (key.to_owned(), value.to_owned());
     let mut env: BTreeMap<_, _> = host.headless_runtime_env.iter().map(pairs).collect();
-    let LaneRouteTarget::RoutedFallback { fallback, provider } = target else {
+    let LaneRouteTarget::ProviderRoute { route, provider } = target else {
         return env;
     };
-    if let Some(route) = claude_route(fallback, provider) {
-        env.extend(route.env());
+    if let Some(claude) = claude_route(route, provider) {
+        env.extend(claude.env());
         return env;
     }
     let Some(openrouter) = host.openrouter else {
@@ -1175,15 +1281,15 @@ pub fn build_route_env(target: &LaneRouteTarget) -> BTreeMap<String, String> {
 
 /// Claude Code uses the registry's wiring. Codex keeps its built-in OpenRouter descriptor.
 fn claude_route<'a>(
-    fallback: &'a ImplementerFallback,
+    route: &'a ProviderRoute,
     provider: &'a ProviderConfig,
 ) -> Option<ClaudeProviderRoute<'a>> {
-    (fallback.harness == HarnessKind::Claude).then_some(ClaudeProviderRoute {
+    (route.harness == HarnessKind::Claude).then_some(ClaudeProviderRoute {
         provider,
-        model: &fallback.model,
-        context_window_tokens: fallback.context_window_tokens,
-        auto_compact_window_tokens: fallback.auto_compact_window_tokens,
-        max_output_tokens: fallback.max_output_tokens,
+        model: &route.entry.model,
+        context_window_tokens: route.entry.context_window_tokens,
+        auto_compact_window_tokens: route.entry.auto_compact_window_tokens,
+        max_output_tokens: route.entry.max_output_tokens,
     })
 }
 
@@ -1197,8 +1303,8 @@ pub(crate) fn model_credentials(target: &LaneRouteTarget) -> Vec<(&str, &'static
             .iter()
             .map(|&name| (name, name))
             .collect(),
-        LaneRouteTarget::RoutedFallback { fallback, provider } => claude_route(fallback, provider)
-            .map(|route| route.credential_env())
+        LaneRouteTarget::ProviderRoute { route, provider } => claude_route(route, provider)
+            .map(|claude| claude.credential_env())
             .or_else(|| host.openrouter.map(|route| route.credential_env))
             .into_iter()
             .collect(),
@@ -1494,7 +1600,7 @@ impl NativeInvocationRequest<'_> {
         validate_invocation_target(&target, providers)?;
         let openrouter = match &target {
             LaneRouteTarget::Primary { .. } => None,
-            LaneRouteTarget::RoutedFallback { .. } => host_descriptor(harness).openrouter.as_ref(),
+            LaneRouteTarget::ProviderRoute { .. } => host_descriptor(harness).openrouter.as_ref(),
         };
         let (args, stdin_bytes) = build_implementer_invocation(
             harness,
@@ -1543,8 +1649,8 @@ fn validate_invocation_target(
             validate_harness_model_effort(*h, m, e.as_deref())
                 .map_err(|err| cfg_err(format!("invalid {} model/effort: {err}", h.as_str())))?;
         }
-        LaneRouteTarget::RoutedFallback { fallback, .. } => {
-            resolve_fallback(fallback, providers)?;
+        LaneRouteTarget::ProviderRoute { route, .. } => {
+            resolve_provider_route(route, providers)?;
         }
     }
     Ok(())
@@ -1905,33 +2011,35 @@ mod tests {
             ),
         ];
         for (harness, credential, window_supported, expected_env) in cases {
-            let mut fallback = ImplementerFallback {
+            let mut route = ProviderRoute {
                 name: "test-route".to_owned(),
-                provider: "openrouter".to_owned(),
+                source: ProviderRouteSource::RepoConfig,
                 harness,
-                model: "acme/model".to_owned(),
-                effort: None,
-                min_credits_usd: None,
-                context_window_tokens: None,
-                auto_compact_window_tokens: None,
-                max_output_tokens: None,
+                entry: ProviderRoleEntry {
+                    provider: "openrouter".to_owned(),
+                    model: "acme/model".to_owned(),
+                    effort: None,
+                    context_window_tokens: None,
+                    auto_compact_window_tokens: None,
+                    max_output_tokens: None,
+                },
             };
             let providers = ProviderRegistry::default();
             assert_eq!(
-                resolve_fallback(&fallback, &providers).is_ok(),
+                resolve_provider_route(&route, &providers).is_ok(),
                 credential.is_some(),
                 "{harness}"
             );
-            fallback.context_window_tokens = Some(100_000);
-            fallback.auto_compact_window_tokens = Some(80_000);
-            fallback.max_output_tokens = Some(4_096);
+            route.entry.context_window_tokens = Some(100_000);
+            route.entry.auto_compact_window_tokens = Some(80_000);
+            route.entry.max_output_tokens = Some(4_096);
             assert_eq!(
-                resolve_fallback(&fallback, &providers).is_ok(),
+                resolve_provider_route(&route, &providers).is_ok(),
                 window_supported,
                 "{harness}"
             );
-            let target = LaneRouteTarget::RoutedFallback {
-                fallback,
+            let target = LaneRouteTarget::ProviderRoute {
+                route,
                 provider: providers.get("openrouter").unwrap().clone(),
             };
             let expected_env = expected_env

@@ -391,6 +391,114 @@ async fn config_explain_applies_scoped_marks_and_reports_provider_errors() {
 }
 
 #[tokio::test]
+async fn config_explain_attributes_host_routes_to_the_roles_file() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(Arc::new(FixedClock::new(1_800_000_000)))
+        .start()
+        .await
+        .unwrap();
+    let sock = daemon.socket_path();
+    let etc = tmp.path().join("etc/foreman");
+    std::fs::create_dir_all(&etc).unwrap();
+    let roles_path = etc.join("roles.json");
+    let roles_source = roles_path.to_str().unwrap();
+    let yml = ".github/foreman.yml";
+    let config = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\n";
+    let fallbacks = format!(
+        "{config}implementer:\n  fallbacks:\n    - {{name: open-weights, provider: openrouter, harness: claude, model: repo/m}}\n    - {{name: metered, provider: openrouter, harness: claude, model: repo/m}}\n"
+    );
+    let host = json!({"open-weights": {"provider": "openrouter", "model": "@preset/m"}});
+    let mut mixed = host.clone();
+    mixed["claude"] = json!({"model": "sonnet", "effort": "low"});
+    let mut unknown = host.clone();
+    unknown["open-weights"]["provider"] = json!("absent");
+    for (implementer, yaml, route, source, expected) in [
+        (
+            &host,
+            config,
+            None,
+            roles_source,
+            Ok(("open-weights", "@preset/m")),
+        ),
+        (
+            &host,
+            config,
+            Some("primary"),
+            roles_source,
+            Err("no native primary"),
+        ),
+        (
+            &host,
+            &fallbacks,
+            Some("open-weights"),
+            roles_source,
+            Ok(("open-weights", "@preset/m")),
+        ),
+        (
+            &host,
+            &fallbacks,
+            Some("metered"),
+            yml,
+            Ok(("metered", "repo/m")),
+        ),
+        (&host, &fallbacks, Some("absent"), yml, Err("absent")),
+        (
+            &mixed,
+            &fallbacks,
+            None,
+            roles_source,
+            Ok(("claude", "sonnet")),
+        ),
+        (
+            &mixed,
+            &fallbacks,
+            Some("open-weights"),
+            roles_source,
+            Ok(("open-weights", "@preset/m")),
+        ),
+        (
+            &unknown,
+            config,
+            Some("open-weights"),
+            roles_source,
+            Err("absent"),
+        ),
+    ] {
+        let roles = json!({
+            "version": 1, "revision": 1, "updated_at": "", "roles": {"implementer": implementer},
+        });
+        std::fs::write(&roles_path, roles.to_string()).unwrap();
+        foreman_test_support::rpc_ok(
+            sock,
+            "repo.register",
+            json!({"repo": "acme/app", "config_yaml": yaml}),
+        )
+        .await;
+        let reply: RepoConfigResult = rpc_ok_typed(
+            sock,
+            "repo.config",
+            json!({"repo": "acme/app", "explain": true, "route": route}),
+        )
+        .await;
+        let row = |key: &str| reply.rows.iter().find(|row| row.key == key);
+        let selected = row("implementer.route").unwrap();
+        assert_eq!(selected.source, source, "{implementer} {route:?}");
+        match expected {
+            Ok((name, model)) => {
+                assert_eq!(selected.value, name, "{implementer} {route:?}");
+                assert_eq!(row("implementer.model").unwrap().value, model);
+            }
+            Err(reason) => assert!(selected.error.as_ref().unwrap().contains(reason)),
+        }
+        let listed = row("implementer.open-weights.model").map(|row| &row.value);
+        assert_eq!(listed.is_some(), implementer == &mixed);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn parity_state_lanes_config_activity_handover_and_recovery_prompt_handlers() {
     let tmp = TempDir::new().unwrap();
     let cfg = test_daemon_config(tmp.path(), None);

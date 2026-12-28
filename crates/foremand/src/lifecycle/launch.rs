@@ -1801,7 +1801,7 @@ fn launcher_request(inv: &NativeHarnessInvocation) -> ForemandResult<LauncherReq
 const fn credential_mode(target: &LaneRouteTarget) -> CredentialMode {
     match target {
         LaneRouteTarget::Primary { .. } => CredentialMode::Optional,
-        LaneRouteTarget::RoutedFallback { .. } => CredentialMode::Required,
+        LaneRouteTarget::ProviderRoute { .. } => CredentialMode::Required,
     }
 }
 
@@ -1873,8 +1873,8 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         PreparedLaneExecution::NativeHarness(inv) => Some(&inv.target),
         PreparedLaneExecution::ExplicitCommand { .. } => None,
     };
-    let fallback = match target {
-        Some(LaneRouteTarget::RoutedFallback { fallback, .. }) => Some(fallback),
+    let provider = match target {
+        Some(LaneRouteTarget::ProviderRoute { route, .. }) => Some(&route.entry),
         _ => None,
     };
     let limit = |tokens: Option<u64>| tokens.filter(|&tokens| i64::try_from(tokens).is_ok());
@@ -1893,10 +1893,8 @@ fn generation_facts(planned: &PlannedIssueLaunch) -> NewLaneGeneration {
         started_at_ms: 0,
         provision_ms: None,
         spawn_ms: None,
-        context_window_tokens: limit(fallback.and_then(|fallback| fallback.context_window_tokens)),
-        auto_compact_tokens: limit(
-            fallback.and_then(|fallback| fallback.auto_compact_window_tokens),
-        ),
+        context_window_tokens: limit(provider.and_then(|entry| entry.context_window_tokens)),
+        auto_compact_tokens: limit(provider.and_then(|entry| entry.auto_compact_window_tokens)),
     }
 }
 

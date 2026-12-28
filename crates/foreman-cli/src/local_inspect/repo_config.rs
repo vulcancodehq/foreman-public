@@ -14,8 +14,9 @@ use foreman_host_config::providers::{
     PROVIDERS_FILE_PATH, ProviderRegistry, ProvidersError, read_providers,
 };
 use foreman_host_config::roles::{
-    ExplainedRoute, ROLES_FILE_PATH, RoleChoice, RolesError, explain_lane_roles, fallback_provider,
-    single_harness_choice,
+    ExplainedRoute, ProviderRoleEntry, ProviderRoute, ProviderRouteSource, ROLES_FILE_PATH,
+    RoleChoice, RolesError, explain_lane_roles, fallback_provider, provider_routes,
+    select_provider_route, single_harness_choice,
 };
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_ipc::{open_subdir_nofollow, read_regular_file_at_nofollow};
@@ -203,7 +204,9 @@ pub(crate) fn run_config(rpc: RpcOptions<'_>, args: ConfigArgs) -> Result<i32, C
         rows.extend(explain_lane_roles(
             Path::new(ROLES_FILE_PATH),
             0,
-            |choices| explain_offline_route(route, (config, &source), &providers, choices),
+            |choices, host| {
+                explain_offline_route(route, (config, &source), &providers, choices, host)
+            },
         ));
         if let Some(cwd) = cwd.as_deref() {
             rows.extend(explain_leftover_pair_keys(cwd));
@@ -233,56 +236,114 @@ fn explain_offline_route<'a>(
     (config, config_source): (Option<&ForemanConfig>, &'a str),
     providers: &Result<ProviderRegistry, ProvidersError>,
     choices: Result<&BTreeMap<HarnessKind, RoleChoice>, &RolesError>,
+    host_routes: Result<&BTreeMap<String, ProviderRoleEntry>, &RolesError>,
 ) -> (&'a str, Result<ExplainedRoute, String>) {
     let providers = match providers {
         Ok(providers) => providers,
         Err(err) => return (PROVIDERS_FILE_PATH, Err(err.to_string())),
     };
-    let route = route.unwrap_or("default").to_ascii_lowercase();
-    let is_default = matches!(route.as_str(), "default" | "primary");
-    let harness = route.parse::<HarnessKind>();
-    if !is_default && harness.is_err() {
-        let selection = config
-            .and_then(|cfg| cfg.implementer.fallback_for_route(&route))
-            .ok_or_else(|| format!("{config_source} has no implementer fallback for {route:?}"))
-            .and_then(|fallback| {
-                fallback_provider(
-                    providers,
-                    &fallback.provider,
-                    fallback.harness,
-                    &fallback.model,
-                    fallback.effort.as_deref(),
-                )
-                .map_err(|reason| {
-                    format!(
-                        "{config_source} implementer fallback {:?}: {reason}",
-                        fallback.name
-                    )
-                })
-                .map(|_| ExplainedRoute {
-                    route: fallback.name.clone(),
+    let unusable =
+        |err: &&RolesError| !matches!(err, RolesError::Missing { .. } | RolesError::Unset { .. });
+    if let Some(err) = choices
+        .err()
+        .filter(unusable)
+        .or(host_routes.err().filter(unusable))
+    {
+        return (ROLES_FILE_PATH, Err(err.to_string()));
+    }
+    let no_host_routes = BTreeMap::new();
+    let host_routes = host_routes.unwrap_or(&no_host_routes);
+    let fallbacks = config.and_then(|config| config.implementer.fallbacks.as_deref());
+    let routes = provider_routes(
+        host_routes,
+        fallbacks
+            .unwrap_or_default()
+            .iter()
+            .map(|fallback| ProviderRoute {
+                name: fallback.name.clone(),
+                source: ProviderRouteSource::RepoConfig,
+                harness: fallback.harness,
+                entry: ProviderRoleEntry {
+                    provider: fallback.provider.clone(),
                     model: fallback.model.clone(),
                     effort: fallback.effort.clone(),
-                })
-            });
-        return (config_source, selection);
+                    context_window_tokens: fallback.context_window_tokens,
+                    auto_compact_window_tokens: fallback.auto_compact_window_tokens,
+                    max_output_tokens: fallback.max_output_tokens,
+                },
+            }),
+    );
+    let route = route.unwrap_or("default").to_ascii_lowercase();
+    let is_default = route == "default";
+    let harness = route.parse::<HarnessKind>();
+    let natives = choices.map_or(0, BTreeMap::len);
+    let sole_host = is_default && natives == 0 && host_routes.len() == 1;
+    if sole_host || (!is_default && route != "primary" && harness.is_err()) {
+        let selected = if sole_host {
+            routes.first()
+        } else {
+            select_provider_route(&routes, &route)
+        };
+        return match selected {
+            Some(selected) => explain_provider_route(selected, config_source, providers),
+            None => (
+                config_source,
+                Err(format!(
+                    "{config_source} has no implementer fallback for {route:?}"
+                )),
+            ),
+        };
     }
 
-    let selection = choices.map_err(ToString::to_string).and_then(|choices| {
-        match harness {
+    let roles_error = |problem: &str| format!("roles file {ROLES_FILE_PATH} {problem}");
+    let selection = if natives == 0 && !is_default && harness.is_err() && !host_routes.is_empty() {
+        Err(roles_error("sets no native primary implementer"))
+    } else if is_default && !host_routes.is_empty() {
+        Err(roles_error(
+            "has multiple implementer routes. Pass --route <route> or run online against <REPO>",
+        ))
+    } else {
+        choices.map_err(ToString::to_string).and_then(|choices| match harness {
             Ok(harness) => choices.get(&harness).ok_or_else(|| {
-                format!("roles file {ROLES_FILE_PATH} does not set implementer for {harness}")
+                roles_error(&format!("does not set implementer for {harness}"))
             }),
             Err(_) => single_harness_choice(choices).ok_or_else(|| {
-                format!("roles file {ROLES_FILE_PATH} has multiple implementer harnesses. Pass --route <harness> or run online against <REPO>")
+                roles_error("has multiple implementer harnesses. Pass --route <harness> or run online against <REPO>")
             }),
-        }.map(|choice| ExplainedRoute {
-            route: choice.harness.as_str().to_owned(),
-            model: choice.model.clone(),
-            effort: choice.effort.clone(),
         })
+    };
+    let selection = selection.map(|choice| ExplainedRoute {
+        route: choice.harness.as_str().to_owned(),
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
     });
     (ROLES_FILE_PATH, selection)
+}
+
+fn explain_provider_route<'a>(
+    route: &ProviderRoute,
+    config_source: &'a str,
+    providers: &ProviderRegistry,
+) -> (&'a str, Result<ExplainedRoute, String>) {
+    let (source, declared) = match route.source {
+        ProviderRouteSource::RolesFile => (ROLES_FILE_PATH, "implementer route"),
+        ProviderRouteSource::RepoConfig => (config_source, "implementer fallback"),
+    };
+    let entry = &route.entry;
+    let selection = fallback_provider(
+        providers,
+        &entry.provider,
+        route.harness,
+        &entry.model,
+        entry.effort.as_deref(),
+    )
+    .map_err(|reason| format!("{source} {declared} {:?}: {reason}", route.name))
+    .map(|_| ExplainedRoute {
+        route: route.name.clone(),
+        model: entry.model.clone(),
+        effort: entry.effort.clone(),
+    });
+    (source, selection)
 }
 
 fn explain_leftover_pair_keys(cwd: &Path) -> Vec<ConfigExplainRow> {
@@ -429,6 +490,7 @@ mod tests {
                 (Some(&config), "foreman.yml"),
                 providers,
                 Ok(&choices),
+                Ok(&BTreeMap::new()),
             );
             assert_eq!(actual_source, source, "{route}");
             assert_eq!(
@@ -436,6 +498,55 @@ mod tests {
                 expected,
                 "{route}"
             );
+        }
+    }
+
+    #[test]
+    fn offline_routes_prefer_host_provider_routes_and_attribute_them_to_the_roles_file() {
+        let config = parse_config(
+            "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - {name: open-weights, provider: openrouter, harness: claude, model: repo/m}\n    - {name: metered, provider: openrouter, harness: claude, model: repo/m}\n",
+        )
+        .unwrap();
+        let native = json!({"model": "sonnet", "effort": "low"});
+        let route = |provider| json!({"provider": provider, "model": "@preset/m"});
+        let host = json!({"open-weights": route("openrouter")});
+        let mixed = json!({"claude": native, "open-weights": route("openrouter")});
+        let two = json!({"glm": route("openrouter"), "open-weights": route("openrouter")});
+        let unknown = json!({"open-weights": route("absent")});
+        let invalid = json!({"open-weights": {"provider": "openrouter", "model": "bad..model"}});
+        let yml = "foreman.yml";
+        let roles = ROLES_FILE_PATH;
+        let providers = Ok(ProviderRegistry::default());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("roles.json");
+        for (implementer, requested, source, expected) in [
+            (&host, None, roles, Ok("open-weights")),
+            (&host, Some("primary"), roles, Err("no native primary")),
+            (&host, Some("open-weights"), roles, Ok("open-weights")),
+            (&host, Some("openrouter"), roles, Ok("open-weights")),
+            (&host, Some("metered"), yml, Ok("metered")),
+            (&host, Some("absent"), yml, Err("absent")),
+            (&mixed, Some("primary"), roles, Ok("claude")),
+            (&mixed, Some("claude"), roles, Ok("claude")),
+            (&mixed, None, roles, Err("multiple implementer routes")),
+            (&two, None, roles, Err("multiple implementer routes")),
+            (&unknown, None, roles, Err("absent")),
+            (&invalid, Some("metered"), roles, Err("bad..model")),
+        ] {
+            let file = json!({
+                "version": 1, "revision": 1, "updated_at": "",
+                "roles": {"implementer": implementer},
+            });
+            fs::write(&path, file.to_string()).unwrap();
+            let rows = explain_lane_roles(&path, foreman_ipc::current_euid(), |choices, host| {
+                explain_offline_route(requested, (Some(&config), yml), &providers, choices, host)
+            });
+            let row = &rows[0];
+            assert_eq!(row.source, source, "{implementer} {requested:?}");
+            match expected {
+                Ok(route) => assert_eq!(row.value, route, "{implementer} {requested:?}"),
+                Err(reason) => assert!(row.error.as_ref().unwrap().contains(reason), "{row:?}"),
+            }
         }
     }
 }

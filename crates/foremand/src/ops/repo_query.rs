@@ -3,17 +3,17 @@ use std::collections::{HashMap, HashSet};
 use foreman_contract::config::{ForemanConfig, explain_config_rows, parse_config};
 use foreman_contract::planner::state::{DerivedState, derive_states};
 use foreman_contract::report::format_state;
-use foreman_host_config::roles::{ExplainedRoute, explain_lane_roles};
+use foreman_host_config::roles::{ExplainedRoute, ProviderRouteSource, explain_lane_roles};
 use foreman_protocol::{
-    ConfigExplainRow, ConfigExplainStatus, HarnessKind, LaneAccount, RepoConfigParams,
-    RepoConfigResult, RepoLaneRow, RepoLanesParams, RepoLanesResult, RepoStateIssueRow,
-    RepoStateParams, RepoStateResult,
+    ConfigExplainRow, ConfigExplainStatus, LaneAccount, RepoConfigParams, RepoConfigResult,
+    RepoLaneRow, RepoLanesParams, RepoLanesResult, RepoStateIssueRow, RepoStateParams,
+    RepoStateResult,
 };
 use foreman_store::{LaneRecord, format_rfc3339_utc};
 
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::harness::{NativeRouteRequest, ResolvedRoleSelection};
+use crate::harness::{LaneRouteTarget, NativeRouteRequest, ResolvedRoleSelection};
 
 use super::{load_repo, normalize_repo, validate_today};
 
@@ -194,7 +194,7 @@ async fn explain_native_roles(
     Ok(explain_lane_roles(
         roles_path,
         core.config.roles_file_owner_uid(),
-        |choices| {
+        |choices, provider_routes| {
             let Some(foreman_cfg) = config else {
                 return (source, Err(format!("{source} is missing or invalid")));
             };
@@ -204,10 +204,11 @@ async fn explain_native_roles(
             };
             let selection = ResolvedRoleSelection::Implementer {
                 choices,
+                provider_routes,
                 recorded: None,
                 roles_path,
             };
-            let resolved = NativeRouteRequest {
+            let request = NativeRouteRequest {
                 requested_route,
                 requested_account: LaneAccount::Primary,
                 required_account: None,
@@ -217,17 +218,19 @@ async fn explain_native_roles(
                 failover_order: &core.governor.config().route_failover_order,
                 exhausted_routes: &exhausted_routes,
                 now_unix,
-            }
-            .resolve();
-            match resolved {
+            };
+            let source_of = |declared| match declared {
+                ProviderRouteSource::RolesFile => roles_source.as_ref(),
+                ProviderRouteSource::RepoConfig => source,
+            };
+            match request.resolve() {
                 Ok((resolved, target)) => {
-                    let source = if resolved.account == LaneAccount::Routed {
-                        source
-                    } else {
-                        roles_source.as_ref()
+                    let declared = match &target {
+                        LaneRouteTarget::Primary { .. } => ProviderRouteSource::RolesFile,
+                        LaneRouteTarget::ProviderRoute { route, .. } => route.source,
                     };
                     (
-                        source,
+                        source_of(declared),
                         Ok(ExplainedRoute {
                             route: resolved.route,
                             model: target.model().to_owned(),
@@ -236,14 +239,7 @@ async fn explain_native_roles(
                     )
                 }
                 Err(err) => {
-                    let norm = requested_route.to_ascii_lowercase();
-                    let source = if matches!(norm.as_str(), "default" | "primary")
-                        || norm.parse::<HarnessKind>().is_ok()
-                    {
-                        roles_source.as_ref()
-                    } else {
-                        source
-                    };
+                    let source = source_of(request.requested_source());
                     (source, Err(format!("{source}: {err}")))
                 }
             }

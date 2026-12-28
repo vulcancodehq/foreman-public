@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.334.0 — 2026-12-28
+
+- feat(foremand): classify routed Claude provider exhaustion on terminal result errors (#2126) ([4dc3901](https://github.com/vulcancodehq/foreman/commit/4dc39018db48a9cef7180b1d291a5447f0f75268)).
+- feat(cli): add provider checks to doctor, provider telemetry export, and host docs (#2125) ([afc8deb](https://github.com/vulcancodehq/foreman/commit/afc8deb885272fcd816ae2a37deadba402599669)).
+- feat(foremand): unify first-class provider implementer routing and Pair launcher separation (#2124) ([ab9fac3](https://github.com/vulcancodehq/foreman/commit/ab9fac35068bbd41ab319e8dfcdbf1a81a8a5ca8)).
+- feat(roles): support named provider routes in roles.json, helper, and CLI schemas (#2123) ([e2c1e48](https://github.com/vulcancodehq/foreman/commit/e2c1e48dd0c89bcaeb692ed8e645d9acaa01e682)).
+- feat(foremand): add generic provider routing, scoped exhaustion, and generation provider persistence (#2122) ([953743e](https://github.com/vulcancodehq/foreman/commit/953743ea273ce161439f829130615a9539970e13)).
+- feat(foremand): enforce multi-provider required-credential boundary in lane-exec (#2121) ([eb84d08](https://github.com/vulcancodehq/foreman/commit/eb84d08694bc3f2312f26d45f6d3ae11c0e00876)).
+- feat(contract): add provider registry and generic Claude fallback wiring (#2120) ([6e26b6f](https://github.com/vulcancodehq/foreman/commit/6e26b6fb44349985083e807e534d658aef563f3c)).
+
 ## 0.333.0 — 2026-12-28
 
 - feat(coordinatord): persist transient refine retries and add same-account fallback judge (#2119) ([4f7904c](https://github.com/vulcancodehq/foreman/commit/4f7904c8ef9e05203e53460668d2ae33f9f1dbeb)).

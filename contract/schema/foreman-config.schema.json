@@ -203,7 +203,18 @@
                 }
               },
               "provider": {
-                "enum": ["openrouter"]
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$",
+                "not": {
+                  "enum": [
+                    "primary",
+                    "default",
+                    "claude",
+                    "codex",
+                    "agy",
+                    "open-weights"
+                  ]
+                }
               },
               "harness": {
                 "enum": ["claude", "codex", "agy"]
@@ -235,6 +246,15 @@
               }
             },
             "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "provider": { "not": { "const": "openrouter" } }
+                  },
+                  "required": ["provider"]
+                },
+                "then": { "properties": { "harness": { "const": "claude" } } }
+              },
               {
                 "if": {
                   "properties": {

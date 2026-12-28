@@ -144,6 +144,19 @@ pub struct CiProfileConfig {
     pub body_check: bool,
 }
 
+/// Route selectors and harness names that a fallback provider cannot use as its ID.
+pub const RESERVED_PROVIDER_IDS: &[&str] = &[
+    "primary",
+    "default",
+    "claude",
+    "codex",
+    "agy",
+    "open-weights",
+];
+
+const OPENROUTER_PROVIDER_ID: &str = "openrouter";
+const OPEN_WEIGHTS_ROUTE: &str = "open-weights";
+
 /// Implementer fallback route.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementerFallback {
@@ -161,6 +174,26 @@ pub struct ImplementerFallback {
     pub auto_compact_window_tokens: Option<u64>,
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
+}
+
+impl ImplementerFallback {
+    pub(crate) fn provider_problem(&self) -> Option<&'static str> {
+        let provider = self.provider.as_str();
+        let is_slug = !provider.is_empty()
+            && !provider.starts_with('-')
+            && provider
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !is_slug {
+            Some("is not a valid slug")
+        } else if RESERVED_PROVIDER_IDS.contains(&provider) {
+            Some("is reserved")
+        } else if provider != OPENROUTER_PROVIDER_ID && self.harness != HarnessKind::Claude {
+            Some("requires harness claude")
+        } else {
+            None
+        }
+    }
 }
 
 /// Visual QA UI path mapping.
@@ -273,16 +306,26 @@ pub struct ImplementerConfig {
 }
 
 impl ImplementerConfig {
-    /// Looks up a named fallback, or the first OpenRouter fallback for its provider alias.
+    /// Looks up a fallback by name, then by provider, taking the first declared match.
+    /// `openrouter` prefers its provider over a fallback of that name, and `open-weights`
+    /// selects the first declared fallback unless one has that name.
     pub fn fallback_for_route(&self, route: &str) -> Option<&ImplementerFallback> {
-        if route.eq_ignore_ascii_case("openrouter") {
-            self.fallbacks
-                .as_deref()?
+        let fallbacks = self.fallbacks.as_deref()?;
+        let by_provider = || {
+            fallbacks
                 .iter()
-                .find(|fallback| fallback.provider.eq_ignore_ascii_case("openrouter"))
-        } else {
-            self.named_fallback(route)
+                .find(|fallback| fallback.provider.eq_ignore_ascii_case(route))
+        };
+        if route.eq_ignore_ascii_case(OPENROUTER_PROVIDER_ID) {
+            return by_provider().or_else(|| self.named_fallback(route));
         }
+        self.named_fallback(route).or_else(|| {
+            if route.eq_ignore_ascii_case(OPEN_WEIGHTS_ROUTE) {
+                fallbacks.first()
+            } else {
+                by_provider()
+            }
+        })
     }
 
     pub fn named_fallback(&self, name: &str) -> Option<&ImplementerFallback> {
@@ -836,6 +879,47 @@ mod tests {
             serde_json::to_value(&pair).expect("serialize")["post_as"],
             "self"
         );
+    }
+
+    #[test]
+    fn fallback_lookup_orders_names_aliases_and_providers() {
+        let plain = &[("first", "opencode"), ("second", "openrouter")][..];
+        let shadowed = &[
+            ("openkodo", "opencode"),
+            ("openrouter", "opencode"),
+            ("last", "openrouter"),
+            ("open-weights", "openkodo"),
+        ][..];
+        let no_openrouter = &[("a", "opencode"), ("openrouter", "openkodo")][..];
+        for (declared, route, expected) in [
+            (plain, "second", Some("second")),
+            (plain, "SECOND", Some("second")),
+            (plain, "openrouter", Some("second")),
+            (plain, "open-weights", Some("first")),
+            (plain, "opencode", Some("first")),
+            (plain, "openkodo", None),
+            (plain, "primary", None),
+            (shadowed, "openkodo", Some("openkodo")),
+            (shadowed, "opencode", Some("openkodo")),
+            (shadowed, "openrouter", Some("last")),
+            (shadowed, "open-weights", Some("open-weights")),
+            (no_openrouter, "openrouter", Some("openrouter")),
+            (&[], "open-weights", None),
+        ] {
+            let fallbacks: Vec<_> = declared
+                .iter()
+                .map(|(name, provider)| {
+                    serde_json::json!({"name": name, "provider": provider, "harness": "claude", "model": "m"})
+                })
+                .collect();
+            let config: ImplementerConfig =
+                serde_json::from_value(serde_json::json!({ "fallbacks": fallbacks })).unwrap();
+            assert_eq!(
+                config.fallback_for_route(route).map(|fb| fb.name.as_str()),
+                expected,
+                "{route} in {declared:?}"
+            );
+        }
     }
 
     #[test]

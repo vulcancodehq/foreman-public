@@ -103,19 +103,42 @@ pub struct NativeLaneEnvPaths<'a> {
     pub lane_home: Option<&'a Path>,
 }
 
+/// A caller's environment and the provider source keys to remove from it, ignoring case.
+/// A plain map has no configured provider keys.
+pub struct AmbientLaneEnv<'a> {
+    pub vars: BTreeMap<String, String>,
+    pub provider_credential_keys: &'a [&'a str],
+}
+
+impl From<BTreeMap<String, String>> for AmbientLaneEnv<'_> {
+    fn from(vars: BTreeMap<String, String>) -> Self {
+        Self {
+            vars,
+            provider_credential_keys: &[],
+        }
+    }
+}
+
 /// Scrubs caller credentials and identity before applying trusted route variables and paths.
-pub fn build_implementer_env(
-    mut env: BTreeMap<String, String>,
+pub fn build_implementer_env<'a>(
+    ambient: impl Into<AmbientLaneEnv<'a>>,
     route_name: &str,
     route_env: BTreeMap<String, String>,
     paths: NativeLaneEnvPaths<'_>,
 ) -> BTreeMap<String, String> {
+    let AmbientLaneEnv {
+        vars: mut env,
+        provider_credential_keys,
+    } = ambient.into();
     env.retain(|key, _| {
         let upper = key.to_ascii_uppercase();
         !SCRUBBED_LANE_ENV_EXACT.contains(&upper.as_str())
             && !SCRUBBED_LANE_ENV_PREFIXES
                 .iter()
                 .any(|prefix| upper.starts_with(prefix))
+            && !provider_credential_keys
+                .iter()
+                .any(|credential_key| key.eq_ignore_ascii_case(credential_key))
     });
     if let Some(home) = paths.lane_home {
         env.insert("HOME".to_owned(), home.display().to_string());

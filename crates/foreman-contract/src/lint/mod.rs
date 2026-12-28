@@ -431,6 +431,16 @@ fn fallback_rules(cfg: &ForemanConfig, out: &mut Vec<Finding>) {
         if !seen_fallbacks.insert(route.name.as_str()) && repeated_set.insert(route.name.as_str()) {
             repeated_fallbacks.push(route.name.as_str());
         }
+        if let Some(problem) = route.provider_problem() {
+            out.push(finding(
+                RuleId::ConfigInvalid,
+                "repo",
+                format!(
+                    "implementer fallback \"{}\" provider \"{}\" {problem}",
+                    route.name, route.provider
+                ),
+            ));
+        }
     }
     for name in repeated_fallbacks {
         out.push(finding(
@@ -1232,4 +1242,53 @@ fn sort_findings(findings: &mut [Finding]) {
             .cmp(&subject_key(&b.subject))
             .then_with(|| a.rule.as_str().cmp(b.rule.as_str()))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use foreman_protocol::HarnessKind;
+
+    use super::*;
+    use crate::config::RESERVED_PROVIDER_IDS;
+    use crate::snapshot::parse_fixture_yaml;
+
+    #[test]
+    fn parsed_fallback_providers_follow_the_schema_rules() {
+        let snapshot = parse_fixture_yaml(include_str!(
+            "../../../../contract/fixtures/valid-implementer-fallback-providers.yml"
+        ))
+        .unwrap()
+        .snapshot;
+        let config = parse_config(snapshot.config.as_deref().unwrap()).unwrap();
+        let accepted = [
+            ("opencode", HarnessKind::Claude),
+            ("0-gateway", HarnessKind::Claude),
+            ("openrouter", HarnessKind::Codex),
+            ("openrouter", HarnessKind::Agy),
+        ];
+        let refused = ["", "-gateway", "OpenCode", "open_code"]
+            .iter()
+            .chain(RESERVED_PROVIDER_IDS)
+            .map(|&provider| (provider, HarnessKind::Claude))
+            .chain([
+                ("opencode", HarnessKind::Codex),
+                ("opencode", HarnessKind::Agy),
+            ]);
+        let cases = accepted.map(|case| (case, true)).into_iter();
+        for ((provider, harness), valid) in cases.chain(refused.map(|case| (case, false))) {
+            let text = format!(
+                "contract: 2\nareas: [app]\nmerge:\n  required_checks: [check]\nimplementer:\n  fallbacks:\n    - {{ name: route, provider: {provider:?}, harness: {harness}, model: vendor/model }}\n"
+            );
+            assert_eq!(parse_config(&text).is_ok(), valid, "{provider} {harness}");
+
+            let mut config = config.clone();
+            let fallback = &mut config.implementer.fallbacks.as_mut().unwrap()[0];
+            fallback.provider = provider.to_owned();
+            fallback.harness = harness;
+            let report = lint_snapshot_with_config(&snapshot, false, Ok(Some(config)));
+            let rules: Vec<_> = report.findings.iter().map(|f| f.rule).collect();
+            let expected: &[RuleId] = if valid { &[] } else { &[RuleId::ConfigInvalid] };
+            assert_eq!(rules, expected, "{provider} {harness}");
+        }
+    }
 }

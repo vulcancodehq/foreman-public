@@ -1,5 +1,5 @@
 //! Contract fixture, schema, and example verification suite.
-//! Exercises all 60 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
+//! Exercises all 63 `contract/fixtures/*.yml`, all 9 `contract/schema/*.json`,
 //! all `contract/examples/*.json`, and every documented rule in `contract/CONTRACT.md`.
 
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ fn lint_warns_about_each_retired_role_setting() {
 }
 
 #[test]
-fn all_60_contract_fixtures_match_expected_findings_and_schema() {
+fn all_63_contract_fixtures_match_expected_findings_and_schema() {
     let fixtures_dir = contract_dir().join("fixtures");
     let mut files: Vec<PathBuf> = fs::read_dir(&fixtures_dir)
         .expect("read contract/fixtures")
@@ -64,8 +64,8 @@ fn all_60_contract_fixtures_match_expected_findings_and_schema() {
     files.sort();
     assert_eq!(
         files.len(),
-        60,
-        "expected exactly 60 YAML fixtures in contract/fixtures"
+        63,
+        "expected exactly 63 YAML fixtures in contract/fixtures"
     );
 
     let loaded: Vec<(String, String)> = files
@@ -135,7 +135,7 @@ fn all_60_contract_fixtures_match_expected_findings_and_schema() {
 
     let elapsed = start.elapsed();
     eprintln!(
-        "60 contract fixtures parsed + schema-validated + linted in {:.2}ms",
+        "63 contract fixtures parsed + schema-validated + linted in {:.2}ms",
         elapsed.as_secs_f64() * 1000.0
     );
 
@@ -962,4 +962,12 @@ fn agy_fallback_schema_and_command_results_enforce_constraints_and_compat() {
         }),
     )
     .expect("capacity-clear accepts agy harness");
+}
+
+#[test]
+fn contract_and_host_registry_reserve_the_same_provider_ids() {
+    assert_eq!(
+        foreman_contract::config::RESERVED_PROVIDER_IDS,
+        foreman_host_config::providers::RESERVED_PROVIDER_IDS
+    );
 }

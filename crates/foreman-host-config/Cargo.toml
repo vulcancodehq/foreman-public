@@ -9,11 +9,14 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 foreman-ipc = { workspace = true, default-features = false }
 foreman-protocol.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 strum.workspace = true
 thiserror.workspace = true
 

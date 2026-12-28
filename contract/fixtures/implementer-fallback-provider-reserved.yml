@@ -1,0 +1,14 @@
+description: A fallback provider that uses a reserved ID
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  implementer:
+    fallbacks:
+      - {"name": "reserved", "provider": "open-weights", "harness": "claude", "model": "vendor/model"}
+snapshot:
+  issues: []
+expect:
+  - { rule: config-invalid, subject: repo }

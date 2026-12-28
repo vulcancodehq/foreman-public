@@ -82,6 +82,21 @@ pub struct OpenRouterTokenEnv {
 }
 
 pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
+pub const CLAUDE_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+pub const CLAUDE_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api";
+/// Tier and subagent variables that pin every Claude Code request to one provider model.
+pub const CLAUDE_MODEL_ENV: &[&str] = &[
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+pub const CLAUDE_TOKEN_ENV: OpenRouterTokenEnv = OpenRouterTokenEnv {
+    context_window: "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    auto_compact_window: "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    max_output: "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+};
 pub const PAIR_MARKETPLACE: &str = "vulcancode-local";
 pub const PAIR_PLUGIN_ID: &str = "pair@vulcancode-local";
 pub const SHARED_SKILLS_DIR_REL: &str = ".agents/skills";
@@ -122,21 +137,11 @@ const CLAUDE: HostDescriptor = HostDescriptor {
     credential_env: CLAUDE_CREDENTIAL_ENV,
     headless_runtime_env: &[],
     openrouter: Some(OpenRouterFallback {
-        base_url: ("ANTHROPIC_BASE_URL", "https://openrouter.ai/api"),
+        base_url: (CLAUDE_BASE_URL_ENV, CLAUDE_OPENROUTER_BASE_URL),
         credential_env: (OPENROUTER_KEY_ENV, "ANTHROPIC_AUTH_TOKEN"),
         fixed_env: &[("ANTHROPIC_API_KEY", ""), ("ENABLE_TOOL_SEARCH", "false")],
-        model_env_keys: &[
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_FABLE_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-            "CLAUDE_CODE_SUBAGENT_MODEL",
-        ],
-        token_env: Some(OpenRouterTokenEnv {
-            context_window: "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-            auto_compact_window: "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-            max_output: "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-        }),
+        model_env_keys: CLAUDE_MODEL_ENV,
+        token_env: Some(CLAUDE_TOKEN_ENV),
     }),
     supported_roles: &RoleKind::ALL,
 };

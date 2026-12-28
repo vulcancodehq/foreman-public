@@ -13,12 +13,12 @@ mod tests;
 pub use agy::build_agy_readonly_settings;
 pub use drivers::{AgyDriver, ClaudeDriver, CodexDriver, driver_for};
 pub use env::{
-    CLAUDE_CODE_TMPDIR_ENV, FOREMAN_RESULT_ENV, NativeLaneEnvPaths, PAIR_LAUNCHER_ENV,
-    build_implementer_env,
+    AmbientLaneEnv, CLAUDE_CODE_TMPDIR_ENV, FOREMAN_RESULT_ENV, NativeLaneEnvPaths,
+    PAIR_LAUNCHER_ENV, build_implementer_env,
 };
 pub use implementer::{
-    AGY_SEATBELT_SETTINGS_JSON, ImplementerLaunch, build_implementer_invocation,
-    encode_agy_stream_json_prompt,
+    AGY_SEATBELT_SETTINGS_JSON, ClaudeProviderRoute, ImplementerLaunch,
+    build_implementer_invocation, encode_agy_stream_json_prompt,
 };
 pub use parse::{CapturedOutput, FromObject, StructuredOutput};
 pub use stream::{

@@ -1,0 +1,16 @@
+description: Claude fallbacks on host-configured providers and a preset model slug
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  implementer:
+    fallbacks:
+      - {"name": "open-weights", "provider": "opencode", "harness": "claude", "model": "glm-5", "effort": "high", "context_window_tokens": 200000}
+      - {"name": "kodo", "provider": "openkodo", "harness": "claude", "model": "vendor/model"}
+      - {"name": "preset", "provider": "openrouter", "harness": "claude", "model": "@preset/deepseek-only"}
+snapshot:
+  issues:
+    - number: 1
+expect: []

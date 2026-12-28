@@ -1,6 +1,9 @@
 use std::error::Error;
 
 use foreman_host_config::hosts::host_descriptor;
+use foreman_host_config::providers::{
+    OPENROUTER_PROVIDER_ID, ProviderAuthMode, ProviderConfig, ProviderRegistry,
+};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -84,6 +87,109 @@ fn implementer_environment_sets_both_temp_variables_to_the_lane_tmpdir() {
     assert_eq!(env["TMPDIR"], "/lane-tmp");
     assert_eq!(env["CLAUDE_CODE_TMPDIR"], env["TMPDIR"]);
     assert!(!env.contains_key("claude_code_tmpdir"));
+}
+
+#[test]
+fn claude_provider_routes_replace_ambient_credentials_with_provider_wiring() {
+    use ProviderAuthMode::{ApiKey, Bearer};
+    for (auth_mode, disable_tool_search, target, unused) in [
+        (Bearer, true, "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"),
+        (ApiKey, false, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+    ] {
+        let provider = ProviderConfig {
+            base_url: "https://gateway.test/api".into(),
+            credential_key: "OPENCODE_API_KEY".into(),
+            auth_mode,
+            disable_tool_search,
+        };
+        let route = ClaudeProviderRoute {
+            provider: &provider,
+            model: "@preset/deepseek-only",
+            context_window_tokens: Some(1_000_000),
+            auto_compact_window_tokens: None,
+            max_output_tokens: Some(64_000),
+        };
+        assert_eq!(route.credential_env(), ("OPENCODE_API_KEY", target));
+
+        let ambient = BTreeMap::from(
+            [
+                "OPENCODE_API_KEY",
+                "opencode_api_key",
+                "OpenCode_Api_Key",
+                "COMMANDCODE_TOKEN",
+                "commandcode_token",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ENABLE_TOOL_SEARCH",
+                "OPENCODE_API_KEY_HINT",
+            ]
+            .map(|key| (key.to_owned(), "ambient".to_owned())),
+        );
+        let mut route_env = route.env();
+        route_env.insert("COMMANDCODE_TOKEN".into(), "trusted".into());
+        let env = build_implementer_env(
+            AmbientLaneEnv {
+                vars: ambient,
+                provider_credential_keys: &["OPENCODE_API_KEY", "COMMANDCODE_TOKEN"],
+            },
+            "gateway",
+            route_env,
+            NativeLaneEnvPaths {
+                launcher_file: Path::new("/lane-tmp/launcher.json"),
+                result_file: Path::new("/lane-tmp/result.json"),
+                tmpdir: Path::new("/lane-tmp"),
+                lane_home: None,
+            },
+        );
+        let mut expected = BTreeMap::from([
+            ("ANTHROPIC_BASE_URL", "https://gateway.test/api"),
+            (unused, ""),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", route.model),
+            ("ANTHROPIC_DEFAULT_FABLE_MODEL", route.model),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", route.model),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", route.model),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", route.model),
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000"),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "64000"),
+            ("OPENCODE_API_KEY_HINT", "ambient"),
+            ("COMMANDCODE_TOKEN", "trusted"),
+            ("FOREMAN_ROUTE", "gateway"),
+            ("PAIR_LAUNCHER_FILE", "/lane-tmp/launcher.json"),
+            ("FOREMAN_RESULT", "/lane-tmp/result.json"),
+            ("TMPDIR", "/lane-tmp"),
+            ("CLAUDE_CODE_TMPDIR", "/lane-tmp"),
+        ]);
+        if disable_tool_search {
+            expected.insert("ENABLE_TOOL_SEARCH", "false");
+        }
+        let actual: BTreeMap<_, _> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn builtin_openrouter_provider_matches_the_claude_descriptor() {
+    let registry = ProviderRegistry::default();
+    let route = ClaudeProviderRoute {
+        provider: registry.get(OPENROUTER_PROVIDER_ID).unwrap(),
+        model: "vendor/model",
+        context_window_tokens: None,
+        auto_compact_window_tokens: None,
+        max_output_tokens: None,
+    };
+    let descriptor = host_descriptor(Claude).openrouter.unwrap();
+    assert_eq!(route.credential_env(), descriptor.credential_env);
+    let expected: BTreeMap<_, _> = std::iter::once(descriptor.base_url)
+        .chain(descriptor.fixed_env.iter().copied())
+        .chain(
+            descriptor
+                .model_env_keys
+                .iter()
+                .map(|&key| (key, route.model)),
+        )
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    assert_eq!(route.env(), expected);
 }
 
 fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

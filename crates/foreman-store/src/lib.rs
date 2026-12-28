@@ -46,12 +46,13 @@ pub use migrations::{
     run_migrations,
 };
 pub use qa::{
-    MeasureConclusion, MeasureDecisionRecord, MeasureTicketClaimOutcome, MeasureTicketClaimRequest,
-    MeasureTicketRecord, MeasureTicketStatus, MeasureTicketUpdateOutcome,
-    MeasureTicketUpdateRequest, MeasureVerdict, PassReuseQuery, PrCheckClaimOutcome,
-    PrCheckClaimRequest, PrCheckConclusion, PrCheckPubStatus, PrCheckRecord, PrCheckState,
-    QaBaselineLimits, QaBaselineQuery, QaBaselineRecord, QaClassification, QaDefaultRunRecord,
-    QaObligationRecord, QaObligationStatus, QaRunRecord, QaRunStage, QaRunVerdict,
+    MeasureConclusion, MeasureDecisionRecord, MeasureTicketClaimOutcome, MeasureTicketClaimPayload,
+    MeasureTicketClaimRequest, MeasureTicketRecord, MeasureTicketStatus,
+    MeasureTicketUpdateOutcome, MeasureTicketUpdateRequest, MeasureVerdict, PassReuseQuery,
+    PrCheckClaimOutcome, PrCheckClaimRequest, PrCheckConclusion, PrCheckPubStatus, PrCheckRecord,
+    PrCheckState, QaBaselineLimits, QaBaselineQuery, QaBaselineRecord, QaClassification,
+    QaDefaultRunRecord, QaObligationRecord, QaObligationStatus, QaRunRecord, QaRunStage,
+    QaRunVerdict,
 };
 pub use qa_assessments::{
     AssessmentOutcome, NewQaAssessment, NewQaAssessmentScreen, QaAssessmentEnd, QaAssessmentFilter,

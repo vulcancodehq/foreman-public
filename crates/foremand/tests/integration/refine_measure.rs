@@ -4444,6 +4444,439 @@ fn candidate_request() -> MeasureTicketParams {
 }
 
 #[tokio::test]
+async fn measure_claim_environment_and_parameter_digests_follow_raw_file_bytes() {
+    let (dir, core, _, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        CLAIM_TEST_SPEC,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::open("feat/10", CLAIM_TEST_HEAD, vec![10]),
+    );
+    writer.seed_pair_review(CLAIM_TEST_HEAD, "success", "Approved.");
+
+    let first_raw = " { \"tenant\" : \"t1\" } ";
+    let issued = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            parameters_json: Some(first_raw.to_owned()),
+            ..candidate_request()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued.action, MeasureAction::Issued);
+    let ticket = issued.ticket.unwrap();
+    let ticket_id = ticket["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        ticket["parameter_set"]["digest"],
+        sha256_hex(first_raw.as_bytes())
+    );
+
+    let claimed = handle_measure_claim(
+        &core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: ticket_id.clone(),
+            claimer: None,
+            ttl_secs: None,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claimed.action, MeasureAction::Claimed);
+    let environment = claimed.environment.unwrap();
+    let private = dir.path().join("control/measure/private");
+    assert_eq!(
+        environment
+            .get("FOREMAN_MEASURE_PARAMETERS")
+            .map(String::as_str),
+        Some(
+            private
+                .join("parameters")
+                .join(format!("{ticket_id}.json"))
+                .to_str()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        environment
+            .get("FOREMAN_MEASURE_OUTPUT")
+            .map(String::as_str),
+        Some(
+            private
+                .join("observations")
+                .join(format!("{ticket_id}.json"))
+                .to_str()
+                .unwrap()
+        )
+    );
+    for key in [
+        "FOREMAN_MEASURE_CLAIM",
+        "FOREMAN_MEASURE_INPUT_CLASS",
+        "FOREMAN_MEASURE_WARMUP",
+        "FOREMAN_MEASURE_SAMPLES",
+        "FOREMAN_MEASURE_TICKET",
+    ] {
+        assert!(environment.contains_key(key), "{key}");
+    }
+
+    let second_raw = r#"{"tenant":"t1"}"#;
+    let second = handle_measure_ticket(
+        &core,
+        MeasureTicketParams {
+            parameters_json: Some(second_raw.to_owned()),
+            ..candidate_request()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.action, MeasureAction::Issued);
+    let second_ticket = second.ticket.unwrap();
+    assert_eq!(
+        second_ticket["parameter_set"]["digest"],
+        sha256_hex(second_raw.as_bytes())
+    );
+    assert_eq!(
+        second_ticket["parameter_set"]["version"].as_u64(),
+        ticket["parameter_set"]["version"].as_u64().map(|v| v + 1)
+    );
+}
+
+async fn claim_candidate(
+    core: &Arc<DaemonCore>,
+    ticket_id: &str,
+    dry_run: bool,
+) -> foreman_protocol::MeasureTicketResult {
+    handle_measure_claim(
+        core,
+        MeasureClaimParams {
+            repo: "acme/app".into(),
+            ticket_id: ticket_id.into(),
+            claimer: None,
+            ttl_secs: None,
+            dry_run,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn issue_candidate(
+    core: &Arc<DaemonCore>,
+    parameters_json: Option<&str>,
+    dry_run: bool,
+) -> foreman_protocol::MeasureTicketResult {
+    handle_measure_ticket(
+        core,
+        MeasureTicketParams {
+            parameters_json: parameters_json.map(str::to_owned),
+            dry_run,
+            ..candidate_request()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn refused_import(core: &Arc<DaemonCore>, dry_run: bool) -> MeasureAction {
+    handle_measure_import(
+        core,
+        MeasureImportParams {
+            repo: "acme/app".into(),
+            ticket_id: "missing-ticket".into(),
+            observation_json: "{}".into(),
+            publish: false,
+            dry_run,
+        },
+    )
+    .await
+    .unwrap()
+    .action
+}
+
+fn assert_refused(result: &foreman_protocol::MeasureTicketResult, reason: &str) {
+    assert_eq!(result.action, MeasureAction::Refused);
+    assert_eq!(result.reasons, [reason]);
+}
+
+async fn measure_fixture(
+    now: i64,
+) -> (
+    TempDir,
+    Arc<DaemonCore>,
+    Arc<TestClock>,
+    Arc<MockTrackerClient>,
+) {
+    let (dir, core, clock, writer) = build_core_and_repo(now, CLAIM_TEST_SHA).await;
+    seed_issue_both(
+        &core,
+        &writer,
+        (10, "Query"),
+        CLAIM_TEST_SPEC,
+        (Some("Task"), &["area: core", "priority: p1", "spec: ready"]),
+    )
+    .await;
+    let mut pull = make_pull("acme/app", 20, CLAIM_TEST_HEAD, CLAIM_TEST_SHA);
+    pull.branch = "feat/10".into();
+    pull.closing_issues = vec![10];
+    pull.updated_at = now;
+    core.store.upsert_pull(pull).await.unwrap();
+    writer.seed_pull(
+        "acme/app",
+        20,
+        MockPull::open("feat/10", CLAIM_TEST_HEAD, vec![10]),
+    );
+    writer.seed_pair_review(CLAIM_TEST_HEAD, "success", "Approved.");
+    (dir, core, clock, writer)
+}
+
+#[tokio::test]
+async fn measure_private_evidence_paths_dry_runs_and_retention() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let now = 1_760_000_000i64;
+    let (dir, core, _clock, _writer) = measure_fixture(now).await;
+    assert!(!dir.path().join("control/measure").exists());
+    let raw = r#"{"tenant":"t1"}"#;
+    assert_eq!(
+        issue_candidate(&core, Some(raw), true).await.action,
+        MeasureAction::Issued
+    );
+    assert!(!dir.path().join("control/measure").exists());
+
+    let ticket_id = issue_candidate(&core, Some(raw), false)
+        .await
+        .ticket
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let private = dir.path().join("control/measure/private");
+    let parameters_dir = private.join("parameters");
+    let parameter_path = parameters_dir.join(format!("{ticket_id}.json"));
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(fs::read(&parameter_path).unwrap(), raw.as_bytes());
+    assert_eq!(mode(&parameter_path), 0o600);
+    let set_mtime = |path: &Path, unix: i64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(unix as u64))
+            .unwrap();
+    };
+    set_mtime(&parameter_path, now);
+
+    let observations_dir = private.join("observations");
+    let dry_claim = claim_candidate(&core, &ticket_id, true).await;
+    assert_eq!(
+        (dry_claim.action, dry_claim.dry_run),
+        (MeasureAction::Claimed, true)
+    );
+    assert!(!observations_dir.exists());
+    let stored = core
+        .store
+        .get_measure_ticket(&ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, MeasureTicketStatus::Issued);
+    assert_eq!(
+        claim_candidate(&core, &ticket_id, false).await.action,
+        MeasureAction::Claimed
+    );
+
+    let cutoff = now - 7 * 86_400;
+    let write_aged = |path: &Path, bytes: &[u8], unix: i64| {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mtime(path, unix);
+    };
+    for dir_path in [&parameters_dir, &observations_dir] {
+        write_aged(&dir_path.join("old.json"), b"old", cutoff - 1);
+        write_aged(&dir_path.join("boundary.json"), b"boundary", cutoff);
+    }
+    let victim = dir.path().join("victim");
+    write_aged(&victim, b"keep", cutoff - 1);
+    symlink(&victim, parameters_dir.join("link.json")).unwrap();
+    symlink(&victim, observations_dir.join("link.json")).unwrap();
+
+    assert_eq!(refused_import(&core, true).await, MeasureAction::Refused);
+    for dir_path in [&parameters_dir, &observations_dir] {
+        assert!(dir_path.join("old.json").exists());
+    }
+    assert_eq!(refused_import(&core, false).await, MeasureAction::Refused);
+    for dir_path in [&parameters_dir, &observations_dir] {
+        assert!(!dir_path.join("old.json").exists());
+        assert!(dir_path.join("boundary.json").exists());
+        assert!(dir_path.join("link.json").symlink_metadata().is_ok());
+    }
+}
+
+#[tokio::test]
+async fn measure_claim_refuses_unsafe_or_tampered_parameters_and_copies_verified_bytes() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let now = 1_760_000_000i64;
+    let (dir, core, clock, _writer) = measure_fixture(now).await;
+    let raw = r#"{"tenant":"t1"}"#;
+    let ticket = issue_candidate(&core, Some(raw), false)
+        .await
+        .ticket
+        .unwrap();
+    let ticket_id = ticket["id"].as_str().unwrap().to_owned();
+    let parameters_dir = dir.path().join("control/measure/private/parameters");
+    let parameter_path = parameters_dir.join(format!("{ticket_id}.json"));
+    let victim = dir.path().join("victim.json");
+    let set_fresh = |path: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(now as u64))
+            .unwrap();
+    };
+    let restore = || {
+        let _ = fs::remove_file(&parameter_path);
+        fs::write(&parameter_path, raw).unwrap();
+        fs::set_permissions(&parameter_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&parameters_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        set_fresh(&parameter_path);
+    };
+    restore();
+    fs::write(&parameter_path, r#"{"tenant":"t2"}"#).unwrap();
+    set_fresh(&parameter_path);
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameter-set-changed",
+    );
+    restore();
+    fs::remove_file(&parameter_path).unwrap();
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameters-unavailable",
+    );
+    restore();
+    fs::set_permissions(&parameter_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameters-unavailable",
+    );
+    restore();
+    fs::remove_file(&parameter_path).unwrap();
+    fs::write(&victim, raw).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&victim, &parameter_path).unwrap();
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameters-unavailable",
+    );
+    restore();
+    fs::write(&parameter_path, vec![b'x'; 1_048_577]).unwrap();
+    fs::set_permissions(&parameter_path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_fresh(&parameter_path);
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameters-unavailable",
+    );
+    restore();
+    let stored = core
+        .store
+        .get_measure_ticket(&ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, MeasureTicketStatus::Issued);
+
+    clock.advance(1);
+    let copied = issue_candidate(&core, None, false).await;
+    assert_eq!(copied.action, MeasureAction::Issued);
+    let copied_ticket = copied.ticket.unwrap();
+    let copied_id = copied_ticket["id"].as_str().unwrap().to_owned();
+    let copied_path = parameters_dir.join(format!("{copied_id}.json"));
+    fs::remove_file(&copied_path).unwrap();
+    assert_refused(
+        &issue_candidate(&core, None, false).await,
+        "parameters-unavailable",
+    );
+    fs::write(&copied_path, raw).unwrap();
+    fs::set_permissions(&copied_path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_fresh(&copied_path);
+    let observations_dir = dir.path().join("control/measure/private/observations");
+    fs::create_dir(&observations_dir).unwrap();
+    fs::set_permissions(&observations_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(
+        claim_candidate(&core, &ticket_id, false).await.action,
+        MeasureAction::Claimed
+    );
+    assert_eq!(
+        fs::metadata(&observations_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        issue_candidate(&core, Some(r#"{"tenant":"t3"}"#), false)
+            .await
+            .action,
+        MeasureAction::Issued
+    );
+    assert_refused(
+        &claim_candidate(&core, &copied_id, false).await,
+        "parameter-set-changed",
+    );
+    let kept = core
+        .store
+        .get_measure_ticket(&copied_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.status, MeasureTicketStatus::Issued);
+}
+
+#[tokio::test]
+async fn candidate_claim_rechecks_private_parameters_after_live_reads() {
+    let (dir, core, _clock, writer) = measure_fixture(1_760_000_000).await;
+    let issued = issue_candidate(&core, Some(r#"{"tenant":"t1"}"#), false).await;
+    let ticket_id = issued.ticket.unwrap()["id"].as_str().unwrap().to_owned();
+    let path = dir
+        .path()
+        .join("control/measure/private/parameters")
+        .join(format!("{ticket_id}.json"));
+    writer.override_response(Arc::new(move |_, _, call| {
+        if matches!(call, RecordedCall::GraphqlQuery(query, vars) if query.contains("pullRequest(number:") && vars["number"] == 20) {
+            std::fs::write(&path, r#"{"tenant":"t2"}"#).unwrap();
+        }
+        None
+    }));
+    assert_refused(
+        &claim_candidate(&core, &ticket_id, false).await,
+        "parameter-set-changed",
+    );
+    let stored = core
+        .store
+        .get_measure_ticket(&ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, MeasureTicketStatus::Issued);
+}
+
+#[tokio::test]
 async fn refine_apply_without_a_default_sha_returns_no_draft_gaps() {
     let (_dir, core, _, writer) = build_core_and_repo(1_760_000_000, CLAIM_TEST_SHA).await;
     let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();

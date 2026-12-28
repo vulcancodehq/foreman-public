@@ -2,6 +2,7 @@ use super::github::{
     DraftIssue, file_draft_issue, merged_revision, parse_config_yaml, pull_scope_refusal,
 };
 use super::inputs::{effective_budget, find_workload};
+use super::private_store;
 use super::verification_body::{
     ConfirmationPolicy, VerificationRoot, parse_verification_roots, render_verification_body,
 };
@@ -35,6 +36,7 @@ pub async fn handle_measure_open_verification(
     let repo = norm_repo(&p.repo)?;
     require_pos(p.pr, "pr")?;
     let dry_run = p.dry_run || !p.publish;
+    private_store::purge_live(core, dry_run)?;
     let refuse = |reasons| MeasureOpenVerificationResult {
         repo: repo.clone(),
         action: MeasureOpenVerificationAction::Refused,

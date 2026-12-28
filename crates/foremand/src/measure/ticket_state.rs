@@ -158,17 +158,28 @@ pub(super) fn parse_ticket_payload(
     })
 }
 
+pub(super) struct LatestParameterSet {
+    pub(super) ticket_id: String,
+    pub(super) parameter_set: MeasureParameterSetRef,
+}
+
 pub(super) fn latest_parameter_set(
     tickets: &[MeasureTicketRecord],
     workload: &str,
     input_class: &str,
-) -> Option<MeasureParameterSetRef> {
+) -> Option<LatestParameterSet> {
     tickets
         .iter()
-        .filter_map(|r| parse_ticket_payload(r).ok())
-        .filter(|t| t.workload == workload && t.input_class == input_class)
-        .max_by_key(|t| t.parameter_set.version)
-        .map(|t| t.parameter_set)
+        .filter_map(|record| {
+            let parsed = parse_ticket_payload(record).ok()?;
+            (parsed.workload == workload && parsed.input_class == input_class)
+                .then_some((record.ticket_id.clone(), parsed.parameter_set))
+        })
+        .max_by_key(|(_, parameter_set)| parameter_set.version)
+        .map(|(ticket_id, parameter_set)| LatestParameterSet {
+            ticket_id,
+            parameter_set,
+        })
 }
 
 pub(super) fn ticket_result(

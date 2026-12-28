@@ -3,6 +3,7 @@ use super::confirmation::ConfirmationPlan;
 use super::decision::{ResolvePerfContext, resolve_pr_performance};
 use super::github::{is_commit_sha, parse_config_yaml, pull_scope_refusal};
 use super::observation::IncomingObservation;
+use super::private_store;
 use super::publish::publish_performance_check_run;
 use super::ticket_state::{
     StoredTicketPayload, TicketImportedObservation, parse_ticket_payload, refuse_ticket,
@@ -31,6 +32,7 @@ pub async fn handle_measure_import(
     if !is_identifier_slug(&p.ticket_id) {
         return Err(invalid(format!("invalid ticket_id: {:?}", p.ticket_id)));
     }
+    private_store::purge_live(core, p.dry_run)?;
     let reject = |ticket, reason: &str| {
         refuse_ticket(repo.clone(), p.dry_run, ticket, vec![reason.to_owned()])
     };

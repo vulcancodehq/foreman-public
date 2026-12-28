@@ -1,5 +1,6 @@
 use super::decision::{ResolvePerfContext, resolve_pr_performance};
 use super::github::{is_commit_sha, pr_target_matches};
+use super::private_store;
 use super::publish::publish_performance_check_run;
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
@@ -16,6 +17,7 @@ pub async fn handle_measure_refresh(
     let repo = norm_repo(&p.repo)?;
     require_pos(p.pr, "pr")?;
     let effective_dry_run = p.dry_run || !p.publish;
+    private_store::purge_live(core, effective_dry_run)?;
 
     let refuse = |reason: &str| MeasureRefreshResult {
         repo: repo.clone(),

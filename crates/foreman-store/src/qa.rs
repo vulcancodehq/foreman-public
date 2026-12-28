@@ -453,12 +453,19 @@ pub struct MeasureTicketUpdateRequest<'a> {
     pub updated_at: String,
 }
 
+/// Outcome of building a claimed ticket payload inside a claim transaction.
+pub type MeasureTicketClaimPayload = Result<String, &'static str>;
+
 /// Discriminated outcome of [`Store::claim_measure_ticket_atomic`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeasureTicketClaimOutcome {
     Claimed(MeasureTicketRecord),
     AlreadyClaimed(MeasureTicketRecord),
     Expired(MeasureTicketRecord),
+    Refused {
+        record: MeasureTicketRecord,
+        reason: &'static str,
+    },
     NotFound,
     WrongRepo,
 }
@@ -1245,7 +1252,7 @@ impl Store {
     }
 
     /// Lists measurement tickets for `repo`, optionally filtered by `status`,
-    /// ordered by `created_at ASC, ticket_id ASC`.
+    /// ordered by `created_at ASC, rowid ASC`.
     pub async fn list_measure_tickets(
         &self,
         repo: &str,
@@ -1258,7 +1265,7 @@ impl Store {
                 &format!(
                     "{MEASURE_TICKET_SELECT} \
                      WHERE repo = ?1 AND status = ?2 \
-                     ORDER BY created_at ASC, ticket_id ASC"
+                     ORDER BY created_at ASC, rowid ASC"
                 ),
                 params![repo, st.as_str()],
                 MeasureTicketRecord::from_row,
@@ -1268,7 +1275,7 @@ impl Store {
                 &format!(
                     "{MEASURE_TICKET_SELECT} \
                      WHERE repo = ?1 \
-                     ORDER BY created_at ASC, ticket_id ASC"
+                     ORDER BY created_at ASC, rowid ASC"
                 ),
                 params![repo],
                 MeasureTicketRecord::from_row,
@@ -1279,13 +1286,16 @@ impl Store {
 
     /// Atomically claims an `issued` measurement ticket inside a `BEGIN IMMEDIATE` transaction
     /// with expiry verification, guaranteeing at most one winner across concurrent callers.
+    /// The callback reloads the ticket and the repository's tickets before any state changes.
     pub async fn claim_measure_ticket_atomic<F>(
         &self,
         request: MeasureTicketClaimRequest<'_>,
         build_claimed_payload: F,
     ) -> StoreResult<MeasureTicketClaimOutcome>
     where
-        F: FnOnce(&str) -> StoreResult<String> + Send + 'static,
+        F: FnOnce(&str, &[MeasureTicketRecord]) -> StoreResult<MeasureTicketClaimPayload>
+            + Send
+            + 'static,
     {
         let MeasureTicketClaimRequest {
             repo,
@@ -1295,8 +1305,7 @@ impl Store {
             now_rfc3339,
         } = request;
         let repo = canonical_repo(repo, "measure_tickets.repo")?;
-        let ticket_id = ticket_id.to_owned();
-        let claimer = claimer.trim().to_owned();
+        let (ticket_id, claimer) = (ticket_id.to_owned(), claimer.trim().to_owned());
         if claimer.is_empty() {
             return Err(StoreError::InvalidValue {
                 field: "measure_tickets.claimed_by",
@@ -1323,17 +1332,33 @@ impl Store {
             if row.status != MeasureTicketStatus::Issued {
                 return Ok(MeasureTicketClaimOutcome::AlreadyClaimed(row));
             }
-            let exp_unix = serde_json::from_str::<serde_json::Value>(&row.payload_json)
+            let expires = serde_json::from_str::<serde_json::Value>(&row.payload_json)
                 .ok()
                 .and_then(|v| {
-                    v.get("expires_at")
-                        .and_then(serde_json::Value::as_str)
+                    v.get("expires_at")?
+                        .as_str()
                         .and_then(parse_rfc3339_to_unix)
                 });
-            if exp_unix.is_none_or(|exp| exp <= now_unix) {
+            if expires.is_none_or(|expires| expires <= now_unix) {
                 return Ok(MeasureTicketClaimOutcome::Expired(row));
             }
-            let next_payload = build_claimed_payload(&row.payload_json)?;
+            let repo_tickets = query_vec(
+                tx,
+                &format!(
+                    "{MEASURE_TICKET_SELECT} WHERE repo = ?1 ORDER BY created_at ASC, rowid ASC"
+                ),
+                params![&repo],
+                MeasureTicketRecord::from_row,
+            )?;
+            let next_payload = match build_claimed_payload(&row.payload_json, &repo_tickets)? {
+                Ok(payload) => payload,
+                Err(reason) => {
+                    return Ok(MeasureTicketClaimOutcome::Refused {
+                        record: row,
+                        reason,
+                    });
+                }
+            };
             let changed = tx.execute(
                 "UPDATE measure_tickets
                  SET status = 'claimed', claimed_by = ?2, payload_json = ?3, updated_at = ?4

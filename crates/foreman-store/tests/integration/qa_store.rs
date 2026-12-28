@@ -427,6 +427,13 @@ async fn measure_tickets_crud_expiry_and_concurrent_single_winner_claim() {
         .await
         .unwrap();
     assert_eq!(listed.len(), 2);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|record| record.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ticket-race-1", "ticket-expired-1"]
+    );
 
     assert_eq!(
         store
@@ -438,7 +445,7 @@ async fn measure_tickets_crud_expiry_and_concurrent_single_winner_claim() {
                     now_unix,
                     now_rfc3339: &now_str,
                 },
-                |p| Ok(p.to_owned()),
+                |p, _| Ok(Ok(p.to_owned())),
             )
             .await
             .unwrap(),
@@ -454,7 +461,7 @@ async fn measure_tickets_crud_expiry_and_concurrent_single_winner_claim() {
                     now_unix,
                     now_rfc3339: &now_str,
                 },
-                |p| Ok(p.to_owned()),
+                |p, _| Ok(Ok(p.to_owned())),
             )
             .await
             .unwrap(),
@@ -476,10 +483,10 @@ async fn measure_tickets_crud_expiry_and_concurrent_single_winner_claim() {
                     now_unix,
                     now_rfc3339: &ts,
                 },
-                move |raw| {
-                    Ok(format!(
+                move |raw, _| {
+                    Ok(Ok(format!(
                         r#"{{"claimed_by":"{claimer_payload}","prev":{raw}}}"#
-                    ))
+                    )))
                 },
             )
             .await
@@ -579,7 +586,7 @@ async fn measure_tickets_crud_expiry_and_concurrent_single_winner_claim() {
                             now_unix,
                             now_rfc3339: &now_str,
                         },
-                        |p| Ok(p.to_owned()),
+                        |p, _| Ok(Ok(p.to_owned())),
                     )
                     .await
                     .unwrap(),

@@ -1,17 +1,20 @@
 use super::authority::{ProductionMeasurement, check_production_authority};
 use super::github::{is_commit_sha, pr_target_matches};
+use super::private_store;
 use super::ticket_state::{
     StoredTicketPayload, latest_parameter_set, parse_ticket_payload, refuse_ticket, ticket_result,
 };
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::tracker_ops::{invalid, load_pull_for_write_detailed, load_repo, norm_repo};
+use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{MeasureAction, MeasureClaimParams, MeasureStage, MeasureTicketResult};
 use foreman_store::{
-    MeasureTicketClaimOutcome, MeasureTicketClaimRequest, MeasureTicketStatus, StoreError,
-    format_rfc3339_utc, parse_rfc3339_to_unix,
+    MeasureTicketClaimOutcome, MeasureTicketClaimRequest, MeasureTicketRecord, MeasureTicketStatus,
+    StoreError, StoreResult, format_rfc3339_utc, parse_rfc3339_to_unix,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -39,6 +42,8 @@ pub(super) fn is_identifier_slug(s: &str) -> bool {
 fn build_claim_environment(
     ticket: &StoredTicketPayload,
     claim_nonce: &str,
+    parameters_path: &Path,
+    output_path: &Path,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("FOREMAN_MEASURE_CLAIM".to_owned(), claim_nonce.to_owned());
@@ -55,6 +60,14 @@ fn build_claim_environment(
         ticket.cohort.samples.to_string(),
     );
     env.insert("FOREMAN_MEASURE_TICKET".to_owned(), ticket.id.clone());
+    env.insert(
+        "FOREMAN_MEASURE_PARAMETERS".to_owned(),
+        parameters_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "FOREMAN_MEASURE_OUTPUT".to_owned(),
+        output_path.to_string_lossy().into_owned(),
+    );
     env
 }
 
@@ -67,6 +80,8 @@ pub async fn handle_measure_claim(
     if !is_identifier_slug(&p.ticket_id) {
         return Err(invalid(format!("invalid ticket_id: {:?}", p.ticket_id)));
     }
+    private_store::purge_live(core, p.dry_run)?;
+    let parameter_bytes = private_store::read_parameters(core, &p.ticket_id);
     let Some(record) = core
         .store
         .get_measure_ticket(&p.ticket_id)
@@ -91,6 +106,9 @@ pub async fn handle_measure_claim(
     };
     if record.status != MeasureTicketStatus::Issued || observed.claims_spent > 0 {
         return reject(vec!["budget-spent".to_owned()]);
+    }
+    if let Err(reason) = verify_parameter_bytes(parameter_bytes, &observed) {
+        return reject(vec![reason.to_owned()]);
     }
 
     let pre_io_unix = core.clock.now_unix();
@@ -124,10 +142,18 @@ pub async fn handle_measure_claim(
     if is_claim_expired(&observed, claim_unix, grant_expires) {
         return reject(vec!["expired".to_owned()]);
     }
-    let stamp = ClaimStamp::new(&p, claim_unix);
+    let observed_digest = match verify_parameter_bytes(
+        private_store::read_parameters(core, &p.ticket_id),
+        &observed,
+    ) {
+        Ok(digest) => digest,
+        Err(reason) => return reject(vec![reason.to_owned()]),
+    };
+    let stamp = ClaimStamp::new(&p, claim_unix, observed_digest);
     if p.dry_run {
-        return claimed_result(repo, true, stamp.apply(observed));
+        return claimed_result(core, repo, true, stamp.apply(observed));
     }
+    drop(private_store::ensure_private_subdir(core, "observations")?);
     commit_claim(core, repo, &p.ticket_id, stamp, claim_unix).await
 }
 
@@ -161,13 +187,37 @@ async fn candidate_claim_refusal(
     if !pull.state.eq_ignore_ascii_case("open") {
         return Ok(Some("pr-not-open"));
     }
-    let tickets = core.store.list_measure_tickets(repo, None).await?;
-    let changed = latest_parameter_set(&tickets, &ticket.workload, &ticket.input_class)
-        .is_some_and(|latest| {
-            latest.version != ticket.parameter_set.version
-                || latest.digest != ticket.parameter_set.digest
-        });
-    Ok(changed.then_some("parameter-set-changed"))
+    if dry_run {
+        let tickets = core.store.list_measure_tickets(repo, None).await?;
+        if parameter_set_changed(&tickets, ticket) {
+            return Ok(Some("parameter-set-changed"));
+        }
+    }
+    Ok(None)
+}
+
+fn parameter_set_changed(tickets: &[MeasureTicketRecord], ticket: &StoredTicketPayload) -> bool {
+    latest_parameter_set(tickets, &ticket.workload, &ticket.input_class).is_some_and(|latest| {
+        latest.parameter_set.version != ticket.parameter_set.version
+            || latest.parameter_set.digest != ticket.parameter_set.digest
+    })
+}
+
+fn verify_parameter_bytes(
+    bytes: Option<Vec<u8>>,
+    ticket: &StoredTicketPayload,
+) -> Result<String, &'static str> {
+    let Some(bytes) = bytes else {
+        return Err("parameters-unavailable");
+    };
+    let Some(expected_digest) = ticket.parameter_set.digest.as_deref() else {
+        return Err("parameters-unavailable");
+    };
+    let digest = sha256_hex(&bytes);
+    if digest != expected_digest {
+        return Err("parameter-set-changed");
+    }
+    Ok(digest)
 }
 
 #[derive(Clone)]
@@ -176,10 +226,11 @@ struct ClaimStamp {
     claimer: String,
     at: String,
     lease_expires: Option<String>,
+    observed_parameter_digest: String,
 }
 
 impl ClaimStamp {
-    fn new(p: &MeasureClaimParams, unix: i64) -> Self {
+    fn new(p: &MeasureClaimParams, unix: i64, observed_parameter_digest: String) -> Self {
         Self {
             nonce: Uuid::new_v4().to_string(),
             claimer: p
@@ -194,6 +245,7 @@ impl ClaimStamp {
                 .ttl_secs
                 .filter(|&s| s > 0)
                 .map(|s| format_rfc3339_utc(unix.saturating_add(i64::try_from(s).unwrap_or(3600)))),
+            observed_parameter_digest,
         }
     }
 
@@ -209,21 +261,40 @@ impl ClaimStamp {
         }
     }
 
-    fn encode(self, raw: &str) -> Result<String, StoreError> {
+    fn validate_and_encode(
+        self,
+        raw: &str,
+        repo_tickets: &[MeasureTicketRecord],
+    ) -> StoreResult<Result<String, &'static str>> {
         let invalid = |detail: String| StoreError::InvalidValue {
             field: "measure_tickets.payload_json",
             detail,
         };
-        let ticket = serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
-        Ok(self
+        let ticket: StoredTicketPayload =
+            serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+        if ticket.claims_spent != 0 {
+            return Ok(Err("budget-spent"));
+        }
+        let Some(expected_digest) = ticket.parameter_set.digest.as_deref() else {
+            return Ok(Err("parameters-unavailable"));
+        };
+        if self.observed_parameter_digest != expected_digest {
+            return Ok(Err("parameter-set-changed"));
+        }
+        if ticket.stage == MeasureStage::Candidate && parameter_set_changed(repo_tickets, &ticket) {
+            return Ok(Err("parameter-set-changed"));
+        }
+        let encoded = self
             .apply(ticket)
             .to_json()
             .map_err(|e| invalid(e.to_string()))?
-            .to_string())
+            .to_string();
+        Ok(Ok(encoded))
     }
 }
 
 fn claimed_result(
+    core: &DaemonCore,
     repo: String,
     dry_run: bool,
     ticket: StoredTicketPayload,
@@ -232,8 +303,15 @@ fn claimed_result(
         .claim
         .as_deref()
         .ok_or_else(|| ForemandError::Plan("claimed ticket lacks its claim nonce".to_owned()))?;
+    let parameters_path = private_store::evidence_path(core, "parameters", &ticket.id);
+    let output_path = private_store::evidence_path(core, "observations", &ticket.id);
     let mut result = ticket_result(repo, MeasureAction::Claimed, dry_run, Some(ticket.view()?));
-    result.environment = Some(build_claim_environment(&ticket, nonce));
+    result.environment = Some(build_claim_environment(
+        &ticket,
+        nonce,
+        &parameters_path,
+        &output_path,
+    ));
     result.command = Some(ticket.measure);
     Ok(result)
 }
@@ -256,15 +334,16 @@ async fn commit_claim(
                 now_unix: unix,
                 now_rfc3339: &stamp.at,
             },
-            move |raw| update.encode(raw),
+            move |raw, repo_tickets| update.validate_and_encode(raw, repo_tickets),
         )
         .await?;
     let (observed, reason) = match outcome {
         MeasureTicketClaimOutcome::Claimed(updated) => {
-            return claimed_result(repo, false, parse_ticket_payload(&updated)?);
+            return claimed_result(core, repo, false, parse_ticket_payload(&updated)?);
         }
         MeasureTicketClaimOutcome::AlreadyClaimed(record) => (Some(record), "budget-spent"),
         MeasureTicketClaimOutcome::Expired(record) => (Some(record), "expired"),
+        MeasureTicketClaimOutcome::Refused { record, reason } => (Some(record), reason),
         MeasureTicketClaimOutcome::NotFound | MeasureTicketClaimOutcome::WrongRepo => {
             (None, "ticket-unavailable")
         }
@@ -359,7 +438,7 @@ mod tests {
                 &core,
                 params.repo.clone(),
                 &id,
-                ClaimStamp::new(&params, now),
+                ClaimStamp::new(&params, now, String::new()),
                 now,
             )
             .await

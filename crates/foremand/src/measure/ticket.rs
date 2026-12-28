@@ -3,6 +3,7 @@ use super::github::{is_commit_sha, parse_config_yaml};
 use super::inputs::{
     declaration_identity, effective_budget, find_workload, spec_digest, workload_digest,
 };
+use super::private_store;
 use super::ticket_state::{
     StoredTicketPayload, TicketAuthority, TicketCohort, TicketExecutionBudget,
     latest_parameter_set, refuse_ticket, ticket_result,
@@ -42,6 +43,7 @@ pub async fn handle_measure_ticket(
         )));
     }
     let stage = StageRequest::parse(&p)?;
+    private_store::purge_live(core, p.dry_run)?;
     let refuse =
         |reason: &str| refuse_ticket(repo.clone(), p.dry_run, None, vec![reason.to_owned()]);
 
@@ -168,8 +170,10 @@ async fn authorize_issuance(
         Err(reasons) => return Ok(refuse_ticket(repo, dry_run, None, reasons)),
     };
 
-    let Some(parameters) = resolve_parameters(core, &repo, context).await? else {
-        return Ok(refuse("parameters-unavailable"));
+    let parameters = match resolve_parameters(core, &repo, context).await? {
+        Ok(Some(parameters)) => parameters,
+        Ok(None) => return Ok(refuse("parameters-unavailable")),
+        Err(reason) => return Ok(refuse(reason)),
     };
     let now = core.clock.now_unix();
     if grant_expires <= now {
@@ -241,61 +245,73 @@ fn capture_check(
     Ok((digest, check))
 }
 
+type ResolvedParameters = (MeasureParameterSetRef, Vec<u8>);
+
 async fn resolve_parameters(
     core: &DaemonCore,
     repo: &str,
     ctx: TicketContext<'_>,
-) -> ForemandResult<Option<MeasureParameterSetRef>> {
+) -> ForemandResult<Result<Option<ResolvedParameters>, &'static str>> {
     let raw = ctx.params.parameters_json.as_deref();
-    let parsed = raw
-        .map(|raw| {
-            serde_json::from_str::<Value>(raw)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or_else(|| invalid("parameter file must contain a JSON object"))
-        })
-        .transpose()?;
     let records = core.store.list_measure_tickets(repo, None).await?;
     let workload = &ctx.workload.id;
     let input_class = &ctx.obligation.input_class;
     let current = latest_parameter_set(&records, workload, input_class);
-    let Some((raw, parsed)) = raw.zip(parsed) else {
-        return Ok(current);
+    let Some(raw) = raw else {
+        let Some(current) = current else {
+            return Ok(Err("parameters-unavailable"));
+        };
+        let Some(expected) = current.parameter_set.digest.as_deref() else {
+            return Ok(Err("parameters-unavailable"));
+        };
+        let Some(bytes) = private_store::read_parameters(core, &current.ticket_id) else {
+            return Ok(Err("parameters-unavailable"));
+        };
+        if sha256_hex(&bytes) != expected {
+            return Ok(Err("parameter-set-changed"));
+        }
+        return Ok(Ok(Some((current.parameter_set, bytes))));
     };
-    let digest = canonical_json_digest(&parsed);
-    if let Some(current) = &current
-        && current
-            .digest
-            .as_deref()
-            .is_some_and(|prior| prior == digest || prior == sha256_hex(raw.as_bytes()))
-    {
-        return Ok(Some(current.clone()));
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| invalid("parameter file must contain a JSON object"))?;
+    if raw.len() > private_store::MAX_PARAMETER_BYTES {
+        return Ok(Err("parameters-unavailable"));
     }
-    let (id, version) = current.map_or_else(
-        || {
-            let digest = canonical_json_digest(&json!([workload, input_class]));
-            (format!("parameters-{}", &digest[..32]), 1)
+    let digest = sha256_hex(raw.as_bytes());
+    let parameter_set = match current {
+        Some(current) if current.parameter_set.digest.as_deref() == Some(digest.as_str()) => {
+            current.parameter_set
+        }
+        Some(current) => MeasureParameterSetRef {
+            id: current.parameter_set.id,
+            version: current.parameter_set.version.saturating_add(1),
+            digest: Some(digest),
         },
-        |current| (current.id, current.version.saturating_add(1)),
-    );
-    Ok(Some(MeasureParameterSetRef {
-        id,
-        version,
-        digest: Some(digest),
-    }))
+        None => {
+            let id_digest = canonical_json_digest(&json!([workload, input_class]));
+            MeasureParameterSetRef {
+                id: format!("parameters-{}", &id_digest[..32]),
+                version: 1,
+                digest: Some(digest),
+            }
+        }
+    };
+    Ok(Ok(Some((parameter_set, raw.as_bytes().to_vec()))))
 }
 
 struct Issuance<'a> {
     context: TicketContext<'a>,
     proposal: TicketProposal<'a>,
     authority: Option<TicketAuthority>,
-    parameters: MeasureParameterSetRef,
+    parameters: ResolvedParameters,
     now: i64,
     expires: i64,
 }
 
 impl Issuance<'_> {
-    fn build(self) -> (StoredTicketPayload, String) {
+    fn build(self) -> (StoredTicketPayload, String, Vec<u8>) {
         let p = self.context.params;
         let TicketProposal {
             source,
@@ -305,6 +321,7 @@ impl Issuance<'_> {
             fence,
             digest,
         } = self.proposal;
+        let (parameter_set, raw) = self.parameters;
         let obligation = self.context.obligation;
         let mut ticket = StoredTicketPayload {
             id: Uuid::new_v4().to_string(),
@@ -318,7 +335,7 @@ impl Issuance<'_> {
             source_revision: source.to_owned(),
             declaration_identity: identity,
             spec_digest: spec_digest(&fence),
-            parameter_set: self.parameters,
+            parameter_set,
             authority: self.authority,
             production: self.context.production,
             measure: self.context.workload.measure.clone(),
@@ -371,7 +388,7 @@ impl Issuance<'_> {
                 merge
             }
         };
-        (ticket, sha)
+        (ticket, sha, raw)
     }
 }
 
@@ -382,13 +399,16 @@ async fn persist_issued_ticket(
     digest_check: MeasureDigestCheck,
 ) -> ForemandResult<MeasureTicketResult> {
     let dry_run = issuance.context.params.dry_run;
-    let (ticket, head_sha) = issuance.build();
+    let (ticket, head_sha, parameters_raw) = issuance.build();
     let view = ticket.view()?;
     let json = ticket.to_json()?;
     if !dry_run {
-        core.store
+        private_store::write_parameters(core, &ticket.id, &parameters_raw)?;
+        let ticket_id = ticket.id.clone();
+        if let Err(err) = core
+            .store
             .create_measure_ticket(MeasureTicketRecord {
-                ticket_id: ticket.id,
+                ticket_id: ticket_id.clone(),
                 repo: repo.clone(),
                 pr: ticket.pr,
                 issue: Some(ticket.issue),
@@ -399,7 +419,11 @@ async fn persist_issued_ticket(
                 created_at: ticket.issued_at.clone(),
                 updated_at: ticket.issued_at,
             })
-            .await?;
+            .await
+        {
+            private_store::remove_parameters(core, &ticket_id);
+            return Err(err.into());
+        }
     }
     let mut result = ticket_result(repo, MeasureAction::Issued, dry_run, Some(view));
     result.digest_check = Some(digest_check);

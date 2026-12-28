@@ -14,6 +14,7 @@ mod import;
 mod inputs;
 pub(crate) use inputs::{declaration_identity, spec_digest};
 mod observation;
+mod private_store;
 mod publish;
 mod refresh;
 mod target;

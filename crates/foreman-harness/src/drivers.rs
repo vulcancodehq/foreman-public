@@ -8,7 +8,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 
 use crate::agy::{build_agy_readonly_settings, workspace_scope};
-use crate::stream::{BilledTokens, output_lines, token_count, token_count_or_zero};
+use crate::stream::{BilledTokens, last_output_line, token_count, token_count_or_zero};
 use crate::{
     AGY_SEATBELT_SETTINGS_JSON, CapturedOutput, HarnessDriver, ImplementerLaunch, ReadonlyRequest,
     ReadonlyTools, StructuredOutput, UsageTally, parse,
@@ -215,10 +215,7 @@ impl HarnessDriver for ClaudeDriver {
     }
 
     fn ended_not_logged_in(&self, stdout: &[u8], _stderr: &[u8]) -> bool {
-        output_lines(stdout)
-            .rfind(|line| !line.is_empty())
-            .and_then(|line| std::str::from_utf8(line).ok())
-            .is_some_and(|line| self.detect_login_failure(line))
+        last_output_line(stdout).is_some_and(|line| self.detect_login_failure(line))
     }
 
     fn build_readonly_invocation(

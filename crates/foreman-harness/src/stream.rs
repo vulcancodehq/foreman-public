@@ -45,6 +45,221 @@ pub(crate) fn output_lines(tail: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]
     tail.split(|&b| b == b'\n').map(<[u8]>::trim_ascii)
 }
 
+pub(crate) fn last_output_line(tail: &[u8]) -> Option<&str> {
+    let line = output_lines(tail).rfind(|line| !line.is_empty())?;
+    std::str::from_utf8(line).ok()
+}
+
+/// Why the provider behind a routed Claude run refused its last request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeProviderFailure {
+    Auth,
+    InsufficientCredits,
+    /// `retry_after_secs` is `None` if the provider named no delay.
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
+}
+
+const AUTH_TYPES: &[&str] = &["authentication_error", "invalid_api_key", "unauthorized"];
+const CREDIT_TYPES: &[&str] = &["billing_error", "payment_required", "insufficient_credits"];
+const RATE_TYPES: &[&str] = &["rate_limit_error", "rate_limit_exceeded", "quota_exceeded"];
+
+const AUTH_MESSAGES: &[&str] = &[
+    "not logged in",
+    "invalid api key",
+    "invalid x-api-key",
+    "unauthorized",
+];
+const CREDIT_MESSAGES: &[&str] = &[
+    "payment required",
+    "insufficient credits",
+    "insufficient balance",
+    "credit balance is too low",
+    "your credit balance is too low",
+    "out of credits",
+];
+const RATE_MESSAGES: &[&str] = &[
+    "rate limited",
+    "rate limit exceeded",
+    "rate limit reached",
+    "too many requests",
+    "quota exceeded",
+    "usage limit exceeded",
+    "usage limit reached",
+];
+/// Messages that Claude Code writes itself, without an `API Error` prefix.
+const CLAUDE_REWRITES: &[&str] = &[
+    "not logged in",
+    "invalid api key",
+    "credit balance is too low",
+];
+const RETRY_PHRASES: &[&str] = &[
+    "retry-after:",
+    "retry after ",
+    "retry in ",
+    "try again in ",
+    "resets in ",
+];
+const RETRY_BOUNDS_SECS: (u64, u64) = (60, 7 * 24 * 60 * 60);
+
+/// Classifies the error in the last stdout line of a Claude run. An HTTP status decides alone,
+/// then an error type, then a complete known message. Anything ambiguous is `None`.
+pub fn claude_provider_failure(stdout: &[u8]) -> Option<ClaudeProviderFailure> {
+    TerminalError::decode(&ndjson_event(last_output_line(stdout)?)?)?.classify()
+}
+
+struct TerminalError {
+    status: Option<u64>,
+    kind: Option<String>,
+    /// Decoded, in lower case and with single spaces.
+    message: String,
+    from_api: bool,
+}
+
+impl TerminalError {
+    fn decode(event: &Value) -> Option<Self> {
+        if event["type"] != "result" || event["is_error"] != true {
+            return None;
+        }
+        let text = event["result"].as_str().unwrap_or("").to_ascii_lowercase();
+        let api_text = strip_words(&text, ["api", "error", ":"]);
+        let body = api_text.unwrap_or(&text).trim();
+        let (text_status, body) = match api_text.and_then(|_| split_status(body)) {
+            Some((status, body)) => (Some(status), body),
+            None => (None, body),
+        };
+        let status = match &event["api_error_status"] {
+            Value::Null => text_status,
+            status => Some(status.as_u64()?),
+        };
+        let payload = serde_json::from_str::<Value>(body).unwrap_or_default();
+        let error = &payload["error"];
+        let kind = [&event["api_error_type"], &error["type"], &error["code"]]
+            .into_iter()
+            .find(|kind| !kind.is_null())
+            .map(|kind| {
+                kind.as_str()
+                    .map_or_else(|| kind.to_string(), str::to_owned)
+            });
+        let message = error["message"].as_str().unwrap_or(body);
+        Some(Self {
+            status,
+            kind: kind.map(|kind| kind.to_ascii_lowercase()),
+            message: message.split_whitespace().collect::<Vec<_>>().join(" "),
+            from_api: api_text.is_some(),
+        })
+    }
+
+    fn classify(&self) -> Option<ClaudeProviderFailure> {
+        let (auth, credits, rate) = if let Some(status) = self.status {
+            (status == 401, status == 402, status == 429)
+        } else if let Some(kind) = self.kind.as_deref() {
+            let is = |types: &[&str]| types.contains(&kind);
+            (is(AUTH_TYPES), is(CREDIT_TYPES), is(RATE_TYPES))
+        } else {
+            let message = self.message.split(" \u{b7} ").next()?;
+            let message = message.strip_suffix('.').unwrap_or(message);
+            if !self.from_api && !CLAUDE_REWRITES.contains(&message) {
+                return None;
+            }
+            let is = |messages: &[&str]| messages.contains(&message);
+            (is(AUTH_MESSAGES), is(CREDIT_MESSAGES), is(RATE_MESSAGES))
+        };
+        if auth {
+            Some(ClaudeProviderFailure::Auth)
+        } else if credits {
+            Some(ClaudeProviderFailure::InsufficientCredits)
+        } else {
+            rate.then(|| ClaudeProviderFailure::RateLimited {
+                retry_after_secs: retry_after_secs(&self.message),
+            })
+        }
+    }
+}
+
+/// Strips two words with whitespace between them, then `mark`, and leaves the rest as it is.
+fn strip_words<'a>(text: &'a str, [first, second, mark]: [&str; 3]) -> Option<&'a str> {
+    let rest = text.trim_start().strip_prefix(first)?;
+    let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
+    rest.strip_prefix(second)?.trim_start().strip_prefix(mark)
+}
+
+/// Splits `429`, `429 message` or `request rejected (429) message`.
+fn split_status(text: &str) -> Option<(u64, &str)> {
+    let (status, rest) = match strip_words(text, ["request", "rejected", "("]) {
+        Some(rejected) => rejected.split_once(')')?,
+        None => text.split_at_checked(3)?,
+    };
+    let status = status.trim();
+    let delimiter = |c: char| c.is_whitespace() || matches!(c, ':' | '\u{b7}');
+    let is_status = status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit());
+    if !is_status || !(rest.is_empty() || rest.starts_with(delimiter)) {
+        return None;
+    }
+    Some((status.parse().ok()?, rest.trim_start_matches(delimiter)))
+}
+
+fn retry_after_secs(message: &str) -> Option<u64> {
+    let (min, max) = RETRY_BOUNDS_SECS;
+    RETRY_PHRASES
+        .iter()
+        .filter_map(|phrase| message.split_once(phrase))
+        .find_map(|(_, delay)| parse_delay_secs(delay.trim_start()))
+        .map(|secs| secs.clamp(min, max))
+}
+
+/// Reads `120`, `120 seconds` or `1h30m`, rounded up to whole seconds. A delay that is not fully
+/// understood, such as `3,600` or `1 hour and 5 minutes`, is `None`.
+fn parse_delay_secs(text: &str) -> Option<u64> {
+    let (mut total, mut rest) = split_number(text)?;
+    if !ends_delay(rest) {
+        (total, rest) = (0.0, text);
+        while rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let (amount, tail) = split_number(rest)?;
+            let tail = tail.trim_start();
+            let unit = tail
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(tail.len());
+            let (unit, tail) = tail.split_at(unit);
+            total += amount
+                * match unit {
+                    "ms" => 0.001,
+                    "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+                    "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+                    "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+                    "d" | "day" | "days" => 86_400.0,
+                    _ => return None,
+                };
+            rest = tail;
+        }
+        if !(rest.starts_with(' ') || ends_delay(rest)) {
+            return None;
+        }
+    }
+    let next = rest.trim_start_matches([',', '-', ' ']);
+    let next = next.strip_prefix("and ").unwrap_or(next);
+    let continues = next.starts_with(|c: char| c.is_ascii_digit());
+    (!continues).then_some(total.ceil() as u64)
+}
+
+fn split_number(text: &str) -> Option<(f64, &str)> {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let whole = digits(text);
+    let fraction = text[whole..].strip_prefix('.').map_or(0, digits);
+    let end = whole + if fraction > 0 { fraction + 1 } else { 0 };
+    let (number, rest) = text.split_at(end);
+    Some((number.parse().ok()?, rest))
+}
+
+/// Whether the text behind a number starts with a delimiter that ends the sentence or clause.
+fn ends_delay(rest: &str) -> bool {
+    let behind = rest.strip_prefix(['.', ',', ';', '!', ')']);
+    behind.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        || rest.is_empty()
+        || rest.trim_start().starts_with(['\u{b7}', '('])
+}
+
 /// Reads a token count that SQLite can store.
 pub(crate) fn token_count(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&count| i64::try_from(count).is_ok())

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use foreman_harness::{ClaudeProviderFailure, claude_provider_failure};
 use foreman_protocol::observability::{LiveOccupancy, StreamMetrics};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind};
 use foreman_runtime::{
@@ -14,7 +15,8 @@ use foreman_runtime::{
 };
 use foreman_store::{
     ExitCommit, ExitNotice, LaneRecord, LaneThreadIdUpdate, LaneTransition, NewFinding,
-    NoticeRecord, PullRecord, RepoRecord, can_transition_lane_state, format_rfc3339_utc,
+    NoticeRecord, PullRecord, RepoRecord, RouteExhaustionRecord, can_transition_lane_state,
+    format_rfc3339_utc,
 };
 use nix::errno::Errno;
 use nix::sys::signal::killpg;
@@ -44,6 +46,7 @@ use super::{
     persisted_identity,
 };
 
+const DEFAULT_RATE_LIMIT_RESET_SECS: u64 = 60 * 60;
 const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 const SHUTDOWN_KILL_WINDOW: Duration = Duration::from_secs(1);
@@ -183,16 +186,16 @@ struct WatchedOutput {
 }
 
 impl ExitWatcher {
-    async fn drain_output(&mut self) -> Option<bool> {
+    async fn drain_output(&mut self) -> Option<ExitFailure> {
         let deadline = Instant::now() + OUTPUT_DRAIN;
-        let login_failure = match self.login_check.take() {
-            Some(check) => check.login_failure(deadline).await,
+        let failure = match self.login_check.take() {
+            Some(check) => check.failure(self.target.account, deadline).await,
             None => None,
         };
         if let Some(output) = &mut self.output {
             let _ = timeout_at(deadline, output.metrics.wait_for(Option::is_some)).await;
         }
-        login_failure
+        failure
     }
 }
 
@@ -248,16 +251,59 @@ pub(super) struct LoginCheck {
     pub(super) attempt_spent: bool,
 }
 
+/// What the last output of a process says about why it ended.
+#[derive(Clone, Copy)]
+enum ExitFailure {
+    NotLoggedIn { attempt_spent: bool },
+    RateLimited { retry_after_secs: Option<u64> },
+    InsufficientCredits,
+}
+
+/// An exhaustion mark that names the lane's route if the provider is unknown.
+struct ExhaustionMark {
+    provider: Option<String>,
+    reason: &'static str,
+    reset_at: Option<i64>,
+}
+
+impl ExhaustionMark {
+    fn record(self, lane: &LaneRecord, now: i64) -> RouteExhaustionRecord {
+        let key = match self.provider {
+            Some(provider) => format!("provider:{provider}"),
+            None => format!("route:{}", lane.route.trim()),
+        };
+        RouteExhaustionRecord {
+            role: "implementer".to_owned(),
+            harness: HarnessKind::Claude.as_str().to_owned(),
+            route: key.to_ascii_lowercase(),
+            reason: self.reason.to_owned(),
+            reset_at: self.reset_at,
+            marked_at: now,
+        }
+    }
+}
+
 impl LoginCheck {
-    async fn login_failure(mut self, deadline: Instant) -> Option<bool> {
+    async fn failure(mut self, account: LaneAccount, deadline: Instant) -> Option<ExitFailure> {
         let _ = timeout_at(deadline, self.drained.wait_for(|done| *done)).await;
         let tail = |stream| self.tail.snapshot(stream);
-        ended_not_logged_in(
-            self.harness,
-            &tail(OutputStream::Stdout),
-            &tail(OutputStream::Stderr),
-        )
-        .then_some(self.attempt_spent)
+        let stdout = tail(OutputStream::Stdout);
+        let not_logged_in = ExitFailure::NotLoggedIn {
+            attempt_spent: self.attempt_spent,
+        };
+        if ended_not_logged_in(self.harness, &stdout, &tail(OutputStream::Stderr)) {
+            return Some(not_logged_in);
+        }
+        if (self.harness, account) != (HarnessKind::Claude, LaneAccount::Routed) {
+            return None;
+        }
+        Some(match claude_provider_failure(&stdout)? {
+            ClaudeProviderFailure::Auth => not_logged_in,
+            ClaudeProviderFailure::InsufficientCredits => ExitFailure::InsufficientCredits,
+            ClaudeProviderFailure::RateLimited { retry_after_secs } => {
+                ExitFailure::RateLimited { retry_after_secs }
+            }
+        })
     }
 }
 
@@ -805,9 +851,9 @@ impl LaneLifecycle {
         if self.confirm_watched_exit(watcher).await.is_none() {
             return;
         }
-        let login_failure = watcher.drain_output().await;
+        let failure = watcher.drain_output().await;
         if let Err(err) = self
-            .settle_watched_exit(&watcher.target, watcher.generation, exited, login_failure)
+            .settle_watched_exit(&watcher.target, watcher.generation, exited, failure)
             .await
         {
             warn!(attempt_id = %watcher.attempt_key, error = %err, "failed to settle watched lane exit");
@@ -914,7 +960,7 @@ impl LaneLifecycle {
         target: &WatchTarget,
         generation: u64,
         exited: (LaneExitOutcome, ExitMoment),
-        login_failure: Option<bool>,
+        failure: Option<ExitFailure>,
     ) -> ForemandResult<()> {
         let Some(ExitedGeneration {
             lane,
@@ -948,12 +994,15 @@ impl LaneLifecycle {
             pr: lane.as_ref().and_then(|row| row.pr_number),
             started_at: lane.as_ref().map(|row| row.started_at),
         };
-        let raw_cause = watched_exit_cause(outcome, login_failure);
+        let raw_cause = watched_exit_cause(outcome, failure);
         let persist = lane
             .as_ref()
             .filter(|row| should_persist_watched_exit(row.state, departing, outcome));
         if let Some(lane) = persist {
-            Box::pin(self.commit_exited_lane(
+            let mark = self
+                .exhaustion_mark(&attempt_key, failure, &ended, now)
+                .await;
+            Box::pin(self.commit_exhausting_exit(
                 &subject,
                 ExitedLaneRequest {
                     exit: outcome,
@@ -965,6 +1014,7 @@ impl LaneLifecycle {
                     now,
                 },
                 ended,
+                mark,
             ))
             .await?;
             self.settle_exit_after_merge(&lane.attempt_id).await?;
@@ -985,6 +1035,42 @@ impl LaneLifecycle {
             .await?;
         }
         Ok(())
+    }
+
+    async fn exhaustion_mark(
+        &self,
+        attempt_id: &str,
+        failure: Option<ExitFailure>,
+        ended: &EndedGenerations,
+        now: i64,
+    ) -> Option<ExhaustionMark> {
+        match failure? {
+            ExitFailure::NotLoggedIn { .. } => None,
+            ExitFailure::RateLimited { retry_after_secs } => {
+                let secs = retry_after_secs.unwrap_or(DEFAULT_RATE_LIMIT_RESET_SECS);
+                Some(ExhaustionMark {
+                    provider: None,
+                    reason: "rate limited (429)",
+                    reset_at: Some(now.saturating_add_unsigned(secs)),
+                })
+            }
+            ExitFailure::InsufficientCredits => {
+                let last = self.core.store.last_lane_generation(attempt_id).await;
+                let last = last.unwrap_or_else(|error| {
+                    warn!(attempt_id, %error, "failed to read the provider of an exited lane");
+                    None
+                });
+                let settled = ended.live.as_ref().map(|exit| exit.generation);
+                Some(ExhaustionMark {
+                    provider: last
+                        .filter(|last| Some(last.generation) == settled)
+                        .and_then(|last| last.provider)
+                        .filter(|provider| !provider.is_empty()),
+                    reason: "insufficient credits (402)",
+                    reset_at: None,
+                })
+            }
+        }
     }
 
     async fn finish_unpersisted_watched_exit(
@@ -1015,7 +1101,17 @@ impl LaneLifecycle {
         &self,
         subject: &ExitLane<'_>,
         req: ExitedLaneRequest,
+        ended: EndedGenerations,
+    ) -> ForemandResult<LaneRecord> {
+        self.commit_exhausting_exit(subject, req, ended, None).await
+    }
+
+    async fn commit_exhausting_exit(
+        &self,
+        subject: &ExitLane<'_>,
+        req: ExitedLaneRequest,
         mut ended: EndedGenerations,
+        mark: Option<ExhaustionMark>,
     ) -> ForemandResult<LaneRecord> {
         let ExitedLaneRequest {
             exit,
@@ -1077,6 +1173,7 @@ impl LaneLifecycle {
                     transition,
                     notice,
                     withdraw_notice_ids,
+                    route_exhaustion: mark.map(|mark| mark.record(current, now)),
                     event: (exit_row, exit_event),
                 })
             }),
@@ -1888,12 +1985,16 @@ fn should_persist_watched_exit(
         && !(departing && matches!(state, LaneState::Resuming | LaneState::Running))
 }
 
-fn watched_exit_cause(outcome: LaneExitOutcome, login_failure: Option<bool>) -> String {
+fn watched_exit_cause(outcome: LaneExitOutcome, failure: Option<ExitFailure>) -> String {
     let cause = format_exit_outcome(outcome);
-    match login_failure {
-        Some(false) => format!("{NOT_LOGGED_IN_CAUSE}: {cause}"),
-        Some(true) => format!("{cause}: {NOT_LOGGED_IN_CAUSE}"),
-        None => cause,
+    match failure {
+        Some(ExitFailure::NotLoggedIn {
+            attempt_spent: false,
+        }) => format!("{NOT_LOGGED_IN_CAUSE}: {cause}"),
+        Some(ExitFailure::NotLoggedIn {
+            attempt_spent: true,
+        }) => format!("{cause}: {NOT_LOGGED_IN_CAUSE}"),
+        _ => cause,
     }
 }
 

@@ -2,7 +2,7 @@ use foreman_protocol::{LaneAccount, LaneState, NoticeKind, WatchEvent};
 use foreman_store::lanes::{FieldUpdate, LaneBindingUpdate, LaneCapability, RecentLaunchFailures};
 use foreman_store::test_support::{TempStore, make_issue, make_pull, make_repo, starting_lane};
 use foreman_store::{
-    ApprovalRecord, DEFAULT_EVENT_RETENTION_SECS, LaneRetirement, LaneThreadIdUpdate,
+    ApprovalRecord, DEFAULT_EVENT_RETENTION_SECS, ExitCommit, LaneRetirement, LaneThreadIdUpdate,
     LaneTransition, NewEvent, NoticeRecord, PullRecord, RouteExhaustionRecord, StoreConfig,
     StoreError,
 };
@@ -787,6 +787,89 @@ async fn governance_tables_crud_roundtrip() {
     );
 
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_exit_and_its_exhaustion_mark_commit_together() {
+    let store = TempStore::open().unwrap();
+    let now = 1_755_000_000;
+    let repo = "org/app";
+    let commit_exit = async |issue: u64, route: &'static str, reset_at: Option<i64>| {
+        let id = format!("exit-{issue}");
+        store
+            .commit_lane_exit(&id, now, move |_, _| {
+                Ok(ExitCommit {
+                    transition: LaneTransition::Exited {
+                        exit_cause: Some("exited(1)".to_owned()),
+                        ended_at: now,
+                        pr_number: None,
+                    },
+                    notice: None,
+                    withdraw_notice_ids: Vec::new(),
+                    route_exhaustion: Some(RouteExhaustionRecord {
+                        role: "implementer".to_owned(),
+                        harness: "claude".to_owned(),
+                        route: route.to_owned(),
+                        reason: "quota".to_owned(),
+                        reset_at,
+                        marked_at: now,
+                    }),
+                    event: (
+                        NewEvent {
+                            repo: repo.to_owned(),
+                            event_type: "lane_exited".to_owned(),
+                            issue: Some(issue),
+                            pr: None,
+                            payload_json: "{}".to_owned(),
+                            created_at: now,
+                        },
+                        WatchEvent::BecameReady {
+                            repo: repo.to_owned(),
+                            issue,
+                            ts_unix: now,
+                        },
+                    ),
+                })
+            })
+            .await
+    };
+    let marks = async || -> Vec<(String, Option<i64>)> {
+        let marks = store.list_active_route_exhaustions(now).await.unwrap();
+        marks.into_iter().map(|m| (m.route, m.reset_at)).collect()
+    };
+    let sql = async |sql: &'static str| {
+        let run = store.write_tx(move |tx| Ok(tx.execute(sql, [])?));
+        run.await.unwrap();
+    };
+
+    store.upsert_repo(make_repo(repo)).await.unwrap();
+    for issue in 1..=5 {
+        let id = format!("exit-{issue}");
+        let lane = starting_lane(&id, repo, issue, 1);
+        store.insert_lane(lane).await.unwrap();
+    }
+
+    sql("CREATE TRIGGER refuse_events BEFORE INSERT ON events
+         BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    .await;
+    assert!(commit_exit(1, "route:a", Some(now + 60)).await.is_err());
+    let lane = store.get_lane("exit-1").await.unwrap().unwrap();
+    assert_eq!((lane.state, marks().await), (LaneState::Starting, vec![]));
+    sql("DROP TRIGGER refuse_events").await;
+
+    for (issue, reset_at, stored) in [
+        (1, Some(now + 60), Some(now + 60)),
+        (2, Some(now + 600), Some(now + 600)),
+        (3, Some(now + 60), Some(now + 600)),
+        (4, None, None),
+        (5, Some(now + 60), None),
+    ] {
+        let (lane, ..) = commit_exit(issue, "route:a", reset_at).await.unwrap();
+        assert_eq!(lane.state, LaneState::Exited);
+        assert_eq!(marks().await, [("route:a".to_owned(), stored)], "{issue}");
+    }
+    assert!(commit_exit(1, "route:b", None).await.is_err());
+    assert_eq!(marks().await.len(), 1);
 }
 
 #[tokio::test]

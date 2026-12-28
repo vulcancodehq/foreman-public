@@ -394,12 +394,14 @@ pub struct ExitNotice {
     pub if_absent: bool,
 }
 
-/// Complete exit transition, optional notice, withdrawn notice IDs, and exit event derived from
-/// the live lane and pulls.
+/// Complete exit transition, optional notice, withdrawn notice IDs, exhaustion mark, and exit
+/// event derived from the live lane and pulls.
 pub struct ExitCommit {
     pub transition: LaneTransition,
     pub notice: Option<ExitNotice>,
     pub withdraw_notice_ids: Vec<String>,
+    /// Never shortens a mark that the same key already has.
+    pub route_exhaustion: Option<crate::RouteExhaustionRecord>,
     pub event: (NewEvent, foreman_protocol::WatchEvent),
 }
 
@@ -762,7 +764,7 @@ impl Store {
     }
 
     /// Resolves and commits a lane exit transition, optional notice, withdrawn notices, telemetry,
-    /// and exit watch event atomically from the live lane and repository pull rows in one write
+    /// exhaustion mark, and exit watch event atomically from the live lane and repository pull rows in one write
     /// transaction.
     pub async fn commit_lane_exit<F>(
         &self,
@@ -788,12 +790,18 @@ impl Store {
                 transition,
                 notice,
                 withdraw_notice_ids,
+                route_exhaustion,
                 event: (exit_row, exit_event),
             } = plan(&current, &pulls)?;
             let parked_at = exit_row.created_at;
             let lane = Self::apply_transition(attempt_id, transition, Some(parked_at))(tx)?;
             for id in withdraw_notice_ids {
                 tx.execute("DELETE FROM notices WHERE notice_id = ?1", params![id])?;
+            }
+            if let Some(mark) = route_exhaustion
+                && !Self::route_exhaustion_outlasts_on(tx, &mark)?
+            {
+                Self::upsert_route_exhaustion_on(tx, &mark)?;
             }
             let mut events = Vec::with_capacity(2);
             if let Some(ExitNotice {

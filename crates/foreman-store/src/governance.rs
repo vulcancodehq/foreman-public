@@ -663,27 +663,48 @@ impl Store {
 
     /// Inserts or updates a route exhaustion row keyed by `(role, harness, route)`.
     pub async fn upsert_route_exhaustion(&self, record: RouteExhaustionRecord) -> StoreResult<()> {
-        self.write_tx(move |tx| {
-            tx.execute(
-                "INSERT INTO route_exhaustion (
-                     role, harness, route, reason, reset_at, marked_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(role, harness, route) DO UPDATE SET
-                     reason = excluded.reason,
-                     reset_at = excluded.reset_at,
-                     marked_at = excluded.marked_at",
-                params![
-                    record.role,
-                    record.harness,
-                    record.route,
-                    record.reason,
-                    record.reset_at,
-                    record.marked_at,
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.write_tx(move |tx| Self::upsert_route_exhaustion_on(tx, &record))
+            .await
+    }
+
+    pub(crate) fn upsert_route_exhaustion_on(
+        tx: &Transaction<'_>,
+        record: &RouteExhaustionRecord,
+    ) -> StoreResult<()> {
+        tx.execute(
+            "INSERT INTO route_exhaustion (
+                 role, harness, route, reason, reset_at, marked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(role, harness, route) DO UPDATE SET
+                 reason = excluded.reason,
+                 reset_at = excluded.reset_at,
+                 marked_at = excluded.marked_at",
+            params![
+                record.role,
+                record.harness,
+                record.route,
+                record.reason,
+                record.reset_at,
+                record.marked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the stored mark with the key of `record` ends later than `record` would.
+    pub(crate) fn route_exhaustion_outlasts_on(
+        tx: &Transaction<'_>,
+        record: &RouteExhaustionRecord,
+    ) -> StoreResult<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM route_exhaustion
+                 WHERE role = ?1 AND harness = ?2 AND route = ?3
+                   AND (reset_at IS NULL OR reset_at > ?4)
+             )",
+            params![record.role, record.harness, record.route, record.reset_at],
+            |row| row.get(0),
+        )?)
     }
 
     /// Lists route exhaustion records still active at `now_unix` (`reset_at IS NULL OR reset_at > now_unix`).

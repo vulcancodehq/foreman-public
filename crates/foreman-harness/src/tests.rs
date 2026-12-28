@@ -293,6 +293,170 @@ fn drivers_recognize_their_own_thread_and_login_events() {
 }
 
 #[test]
+fn claude_provider_failures_come_only_from_a_terminal_error_result() {
+    use ClaudeProviderFailure::{Auth, InsufficientCredits as Credits, RateLimited};
+    let limited = |retry_after_secs| Some(RateLimited { retry_after_secs });
+    let result = |mut fields: Value| {
+        fields["type"] = json!("result");
+        if fields["is_error"].is_null() {
+            fields["is_error"] = json!(true);
+        }
+        fields.to_string()
+    };
+    let status = |code: u16, text: &str| result(json!({"api_error_status": code, "result": text}));
+    let text = |text: &str| result(json!({"result": text}));
+    let kind = |kind: &str| result(json!({"api_error_type": kind, "result": "API Error: refused"}));
+    let billing = |text: &str| result(json!({"api_error_type": "billing_error", "result": text}));
+    let wrapped =
+        |prefix: &str, error: Value| text(&format!("{prefix}{}", json!({"error": error})));
+    let check = |stdout: &str, expected| {
+        let failure = claude_provider_failure(stdout.as_bytes());
+        assert_eq!(failure, expected, "{stdout}");
+    };
+    let quoted = "API Error: 429 rate limit, 402 insufficient credits, 401 unauthorized";
+    let assistant = json!({
+        "type": "assistant", "is_error": true, "api_error_status": 429,
+        "message": {"content": [{"type": "text", "text": quoted}]},
+    });
+    let limit = status(429, "Quota exceeded");
+    let api = "API Error: ";
+
+    for (stdout, expected) in [
+        (status(401, "Invalid API key · Fix external API key"), Auth),
+        (status(401, "Not logged in · Please run /login"), Auth),
+        (text("Invalid API key · Fix external API key"), Auth),
+        (text("Not logged in · Please run /login"), Auth),
+        (text("API Error: 401 rate limit"), Auth),
+        (text("API Error: Unauthorized."), Auth),
+        (kind("authentication_error"), Auth),
+        (status(402, "API Error: 402 Insufficient credits"), Credits),
+        (status(402, "Too many requests"), Credits),
+        (text("API Error: 402 Payment required"), Credits),
+        (text("Credit balance is too low"), Credits),
+        (kind("billing_error"), Credits),
+        (wrapped(api, json!({"type": "payment_required"})), Credits),
+        (wrapped(api, json!({"message": "Out of credits"})), Credits),
+    ] {
+        check(&stdout, Some(expected));
+    }
+    for stdout in [
+        status(429, "Insufficient credits"),
+        text("API Error: Request rejected (429) · Quota exceeded"),
+        text("API Error: Too many requests"),
+        text("API Error: 429: slow down"),
+        text("API Error: 429"),
+        result(json!({"api_error_type": "rate_limit_error"})),
+        wrapped("API Error: 429 ", json!({"code": 429, "message": "busy"})),
+        format!("{assistant}\n{limit}\n\n"),
+    ] {
+        check(&stdout, limited(None));
+    }
+    let escaped = r#"{"error":{"type":"rate_limit_error","message":"Retry\tin 2 hours"}}"#;
+    for prefix in [
+        "API  Error: Request\trejected (429) · ",
+        "\u{a0}API\nError : Request\u{a0} rejected ( 429 )\t·\n",
+        "API\r\nError:\t429\t",
+    ] {
+        let stdout = text(&format!("{prefix}{escaped}"));
+        check(&stdout, limited(Some(7_200)));
+        check(&stdout.replace("429", "400"), None);
+    }
+    for (message, secs) in [
+        ("Rate limited, retry in 120 seconds", Some(120)),
+        ("Try again in 1h30m.", Some(5_400)),
+        ("Try again in 1m12.5s", Some(73)),
+        ("retry after 0", Some(60)),
+        ("resets in 400 days", Some(604_800)),
+        ("Retry in 2 hours", Some(7_200)),
+        ("retry in 2\thours", Some(7_200)),
+        ("retry in 2\u{a0}hours", Some(7_200)),
+        ("Retry\u{a0}after\n2 hours.", Some(7_200)),
+        ("retry in 2 hours or ask support", Some(7_200)),
+        ("Retry-After: 120", Some(120)),
+        ("retry-after:120", Some(120)),
+        ("retry after 120. Please wait", Some(120)),
+        ("retry after 120 · busy", Some(120)),
+        ("try again in 1 hour and 5 minutes", None),
+        ("try again in 1 hour, 5 minutes", None),
+        ("retry in 2 hours 5 minutes", None),
+        ("retry in 5 minutes - 10 minutes", None),
+        ("retry in 5 - 10 minutes", None),
+        ("retry in 5-10 minutes", None),
+        ("retry in 5m-10m", None),
+        ("retry in 1h30", None),
+        ("retry in 1.2.3 hours", None),
+        ("retry after 3,600 seconds", None),
+        ("retry after 3 600 seconds", None),
+        ("retry after 2,5 hours", None),
+        ("retry after 12:30", None),
+        ("retry after 2026-12-28", None),
+        ("retry after 3 attempts", None),
+        ("retry after -5", None),
+        ("retry in several minutes", None),
+    ] {
+        let error = json!({"type": "rate_limit_error", "message": message});
+        check(&status(429, message), limited(secs));
+        check(&text(&format!("API Error: 429 {message}")), limited(secs));
+        check(&wrapped("API Error: 429 ", error.clone()), limited(secs));
+        check(&wrapped(api, error.clone()), limited(secs));
+        check(&wrapped("API Error: 400 ", error), None);
+    }
+    for stdout in [
+        status(400, "API Error: 400 Rate limit must be a positive integer"),
+        status(400, "API Error: 400 Unauthorized"),
+        status(400, "API Error: 400 Insufficient balance"),
+        status(400, "Credit balance is too low"),
+        status(403, "API Error: 403 forbidden"),
+        status(500, "API Error: 500 upstream 429 rate limit"),
+        result(json!({"api_error_status": 400, "api_error_type": "rate_limit_error"})),
+        result(json!({"api_error_status": "429", "result": "API Error: 429"})),
+        text("API Error: 400 Unauthorized"),
+        text("API Error: 402.5"),
+        text("API Error: 402-byte limit"),
+        text("API Error: 402, 5"),
+        text("API Error: 40\u{e9}"),
+        text("APIError: 402 rows failed validation"),
+        text("API Error: RequestRejected(402) failed validation"),
+        text("API Error: 4290 rows"),
+        text("API Error: Request rejected (402"),
+        text("API Error: Request rejected (402.5) x"),
+        text("API Error: Request rejected (402)x"),
+        text("API Error: Payment required field is missing"),
+        text("API Error: rate limiter configuration invalid"),
+        text("API Error: Unauthorized: field is unknown"),
+        text("API Error: Connection error after 429 attempts"),
+        text("Invalid API key handling is fixed"),
+        text("Unauthorized"),
+        text("I handled 429 rate limit and 401 unauthorized errors"),
+        text("Rate limit handling still fails"),
+        kind("rate_limit_error_v2"),
+        billing("API Error: Request  rejected (400) · bad request"),
+        billing("API Error: Request\trejected (400) · bad request"),
+        billing("API Error: Request rejected\u{a0}( 400 ) · bad request"),
+        billing("API  Error: 400 invalid"),
+        wrapped(
+            "API Error: ",
+            json!({"type": "invalid", "message": "Unauthorized"}),
+        ),
+        wrapped(
+            "API Error: ",
+            json!({"code": 500, "message": "Too many requests"}),
+        ),
+        format!("{limit}\n{assistant}\n"),
+        format!("{limit}\n{}\n", status(500, "API Error: 500")),
+        format!("{limit}\nnot json\n"),
+        limit[..limit.len() - 1].to_owned(),
+        limit[1..].to_owned(),
+        result(json!({"is_error": false, "api_error_status": 429})),
+        result(json!({"is_error": "true", "api_error_status": 429})),
+        result(json!({"subtype": "error_max_turns"})),
+        String::new(),
+    ] {
+        check(&stdout, None);
+    }
+}
+
+#[test]
 fn claude_and_codex_pin_readonly_tools_and_schema_channels() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let workspace = dir.path().canonicalize()?;

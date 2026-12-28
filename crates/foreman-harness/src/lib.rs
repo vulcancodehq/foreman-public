@@ -22,7 +22,8 @@ pub use implementer::{
 };
 pub use parse::{CapturedOutput, FromObject, StructuredOutput};
 pub use stream::{
-    ThreadIdStreamScanner, UsageTally, ended_not_logged_in, parse_stream_thread_id_line,
+    ClaudeProviderFailure, ThreadIdStreamScanner, UsageTally, claude_provider_failure,
+    ended_not_logged_in, parse_stream_thread_id_line,
 };
 
 use std::collections::{BTreeMap, HashMap};

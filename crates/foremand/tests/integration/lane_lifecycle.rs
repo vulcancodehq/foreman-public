@@ -6768,6 +6768,7 @@ async fn wait_for_exit(
 }
 
 /// Starts a daemon with two providers and a fake `claude`, which records each run under `runs`.
+/// If `runs/failure` exists, a run ends with that output and exit code 1.
 async fn provider_daemon(root: &Path) -> (ForemandDaemon, PathBuf, PathBuf) {
     use foreman_protocol::HarnessKind;
     use std::os::unix::fs::PermissionsExt;
@@ -6781,7 +6782,8 @@ async fn provider_daemon(root: &Path) -> (ForemandDaemon, PathBuf, PathBuf) {
             "#!/bin/sh\nset -eu\nn=1\nwhile [ -e '{runs}'/\"$n\".args ]; do n=$((n + 1)); done\n\
              env > '{runs}'/\"$n\".env\ncp \"$PAIR_LAUNCHER_FILE\" '{runs}'/\"$n\".launcher\n\
              printf '%s\\n' \"$@\" > '{runs}'/\"$n\".args\n\
-             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$n\"\n",
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$n\"\n\
+             if [ -e '{runs}/failure' ]; then cat '{runs}/failure'; exit 1; fi\n",
             runs = runs.display()
         ),
     )
@@ -6983,6 +6985,123 @@ async fn provider_routes_inject_one_key_and_never_resume_a_session_on_another_pr
         assert!(error.message.contains(providers_path.to_str().unwrap()));
     }
     assert!(!runs.join("11.args").exists());
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_terminal_provider_error_marks_what_the_next_launch_must_avoid() {
+    let tmp = TempDir::new().unwrap();
+    let (h, runs, _) = provider_daemon(tmp.path()).await;
+    let sock = h.socket_path();
+    let base = "a".repeat(40);
+    let config = format!(
+        "{CFG_YAML}implementer:\n  fallbacks:\n    - {{name: open-weights, provider: opencode, harness: claude, model: glm-5}}\n    - {{name: backup, provider: opencode, harness: claude, model: glm-5}}\n    - {{name: kodo, provider: openkodo, harness: claude, model: glm-5}}\n"
+    );
+    register_repo(sock, None, &base, &config).await;
+    let failure = runs.join("failure");
+    let result = |status: u16, text: &str| {
+        json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": status, "result": text,
+        })
+        .to_string()
+    };
+    let run = async |issue: u64, route: &str, output: Option<&str>| {
+        put_issue(
+            &h,
+            ready_issue(issue, &base, &[&format!("src/f{issue}.rs")]),
+        )
+        .await;
+        match output {
+            Some(output) => fs::write(&failure, output).unwrap(),
+            None => drop(fs::remove_file(&failure)),
+        }
+        let mut events = h.core().subscribe_events();
+        let request = json!({"repo": "acme/app", "issues": [issue], "route": route});
+        let launched = rpc_ok(sock, "launch", request).await["launched"][0].clone();
+        let id = jstr(&launched, "attempt_id");
+        wait_for_exit(&mut events, &id).await;
+        let lane = get_lane(&h, &id).await;
+        (id, lane.route, lane.exit_cause.unwrap())
+    };
+    let marks = async || {
+        let capacity = rpc_ok(sock, "capacity.status", json!({})).await;
+        capacity["route_exhaustions"].clone()
+    };
+
+    let quoted = "API Error: 429 rate limit, 402 insufficient credits, 401 unauthorized";
+    let assistant = json!({
+        "type": "assistant", "message": {"content": [{"type": "text", "text": quoted}]},
+    });
+    let limit = result(429, "API Error: Request rejected (429) · Quota exceeded");
+    let limit_in_two_hours = result(429, "API Error: 429 Rate limited, retry in 2 hours");
+    let no_credit = result(402, "API Error: 402 Insufficient credits");
+    let no_auth = result(401, "Invalid API key · Fix external API key");
+    let ambiguous = result(500, "API Error: 500 upstream 429");
+
+    for (issue, route, output) in [
+        (1, "open-weights", format!("{limit}\n{assistant}")),
+        (2, "open-weights", ambiguous),
+        (3, "claude", limit.clone()),
+        (4, "claude", no_credit.clone()),
+    ] {
+        let (_, ran_on, cause) = run(issue, route, Some(&output)).await;
+        assert_eq!((ran_on.as_str(), cause.as_str()), (route, "exited(1)"));
+        assert_eq!(marks().await, json!([]), "{output}");
+    }
+
+    let (unspent, _, cause) = run(5, "open-weights", Some(&no_auth)).await;
+    assert_eq!(cause, "not_logged_in: exited(1)");
+    let (spent, _, cause) = run(6, "open-weights", None).await;
+    assert_eq!(cause, "exited(0)");
+    fs::write(&failure, &no_auth).unwrap();
+    for (id, expected) in [
+        (&unspent, "not_logged_in: exited(1)"),
+        (&spent, "exited(1): not_logged_in"),
+    ] {
+        let mut events = h.core().subscribe_events();
+        let request = json!({"attempt_id": id, "reason": "manual"});
+        rpc_ok(sock, "resume", request).await;
+        wait_for_exit(&mut events, id).await;
+        assert_eq!(get_lane(&h, id).await.exit_cause.unwrap(), expected);
+    }
+    assert_eq!(marks().await, json!([]));
+
+    for (issue, output, key, reset_at, next) in [
+        (7, &limit, "route:open-weights", Some(T0 + 3_600), "backup"),
+        (
+            9,
+            &limit_in_two_hours,
+            "route:open-weights",
+            Some(T0 + 7_200),
+            "backup",
+        ),
+        (11, &no_credit, "provider:opencode", None, "kodo"),
+    ] {
+        let (_, ran_on, cause) = run(issue, "open-weights", Some(output)).await;
+        assert_eq!(
+            (ran_on.as_str(), cause.as_str()),
+            ("open-weights", "exited(1)")
+        );
+        let listed = marks().await;
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed[0]["route"], key);
+        assert_eq!(listed[0]["reset_at"], json!(reset_at), "{key}");
+        let (_, ran_on, _) = run(issue + 1, "open-weights", None).await;
+        assert_eq!(ran_on, next, "{key}");
+        let clear = json!({"route": key, "founder": true});
+        assert_eq!(rpc_ok(sock, "capacity.clear", clear).await["cleared"], true);
+    }
+    assert_eq!(run(13, "open-weights", None).await.1, "open-weights");
+
+    let sql = "CREATE TRIGGER forget_provider AFTER INSERT ON lane_generations
+               BEGIN UPDATE lane_generations SET provider = NULL; END";
+    let forget = h.core().store.write_tx(move |tx| Ok(tx.execute(sql, [])?));
+    forget.await.unwrap();
+    run(14, "open-weights", Some(&no_credit)).await;
+    let listed = marks().await;
+    assert_eq!(listed[0]["route"], "route:open-weights");
+    assert_eq!(listed[0]["reset_at"], Value::Null);
     h.shutdown().await.unwrap();
 }
 

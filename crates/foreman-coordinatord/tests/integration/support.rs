@@ -79,6 +79,9 @@ pub struct Facts {
     pub graphql_down: bool,
     pub files: Vec<Value>,
     pub checks: Vec<Value>,
+    pub statuses: Vec<Value>,
+    /// The head that `checks` and `statuses` belong to, if other heads have none.
+    pub checked_head: Option<String>,
     pub reviews: Vec<Value>,
     pub launch: Launch,
     pub reviews_ignore_cancel: bool,
@@ -93,6 +96,8 @@ pub struct Facts {
     pub changes_during_diff: Value,
     pub episode: Value,
     pub episode_status: u16,
+    /// How many more admission checks find the episode active, if it is about to end.
+    pub episode_checks_left: Option<u32>,
     pub telegram: Vec<String>,
     /// Statuses of the next Telegram answers, then 200.
     pub telegram_status: VecDeque<u16>,
@@ -153,6 +158,8 @@ impl Facts {
                 check("Pair review", REVIEWER_APP, "success"),
                 check("check", 5, "success"),
             ],
+            statuses: vec![],
+            checked_head: None,
             reviews: vec![],
             launch: Launch::Answers,
             reviews_ignore_cancel: false,
@@ -164,6 +171,7 @@ impl Facts {
             changes_during_diff: json!({}),
             episode: json!(null),
             episode_status: 200,
+            episode_checks_left: None,
             telegram: vec![],
             telegram_status: VecDeque::new(),
             calls: vec![],
@@ -404,10 +412,16 @@ impl Facts {
         if let Some(number) = rest.strip_prefix("pulls/") {
             return self.pulls.get(&number.parse().ok()?).cloned();
         }
+        let is_checked = |head: &String| rest.contains(head.as_str());
+        let (checks, statuses) = if self.checked_head.as_ref().is_none_or(is_checked) {
+            (self.checks.as_slice(), self.statuses.as_slice())
+        } else {
+            (&[][..], &[][..])
+        };
         if rest.ends_with("/check-runs") {
-            return Some(json!({"total_count": self.checks.len(), "check_runs": self.checks}));
+            return Some(json!({"total_count": checks.len(), "check_runs": checks}));
         }
-        rest.ends_with("/statuses").then(|| json!([]))
+        rest.ends_with("/statuses").then(|| json!(statuses))
     }
 }
 
@@ -426,6 +440,10 @@ impl Respond for Web {
             return ResponseTemplate::new(facts.telegram_status.pop_front().unwrap_or(200));
         }
         if path == "/episode" {
+            if let Some(left) = facts.episode_checks_left {
+                facts.episode["active"] = json!(left > 0);
+                facts.episode_checks_left = Some(left.saturating_sub(1));
+            }
             return ResponseTemplate::new(facts.episode_status).set_body_json(&facts.episode);
         }
         if path == "/graphql" {
@@ -563,6 +581,7 @@ pub struct World {
     pub budgets: Value,
     pub fallback: Value,
     pub protect_labels: Vec<String>,
+    pub extra_checks: Value,
     web: MockServer,
     _servers: [MockUnixRpcServer; 3],
     pub rt: Runtime,
@@ -632,6 +651,7 @@ impl World {
             }),
             fallback: Value::Null,
             protect_labels: Vec::new(),
+            extra_checks: json!([]),
             web,
             _servers: servers,
             rt,
@@ -651,6 +671,7 @@ impl World {
             "broker_socket": path("broker.sock"), "reviewer_app_id": REVIEWER_APP,
             "github_api_url": self.web.uri(), "budgets": self.budgets,
             "pr_only_protect_labels": self.protect_labels,
+            "extra_required_checks": self.extra_checks,
             "judge": {"user": "foreman-judge", "home": "/home/foreman-judge", "harness": "claude",
                       "model": "opus", "exchange_dir": "/srv/foreman-judge"},
             "fallback_judge": self.fallback,

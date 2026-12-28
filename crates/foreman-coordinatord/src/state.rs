@@ -228,6 +228,11 @@ fn work_payload(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
     )
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingCheck {
+    first_seen_at: i64,
+}
+
 fn has_open(conn: &Connection, kind: &str) -> StoreResult<bool> {
     let open = query_opt(
         conn,
@@ -318,6 +323,51 @@ impl CoordinatorState {
                         })
                     },
                 )
+            })
+            .await
+    }
+
+    /// When the check of `key` was first seen pending. Starts at `now` unless a readable start is
+    /// already recorded.
+    pub async fn check_pending_since(&self, key: String, issue: u64, now: i64) -> StoreResult<i64> {
+        self.store
+            .write_tx(move |tx| {
+                let stored = query_opt(
+                    tx,
+                    "SELECT payload_json FROM pending_work
+                     WHERE work_key = ?1 AND state = 'active'",
+                    (&key,),
+                    |row| Ok(row.get::<_, String>(0)?),
+                )?;
+                let since = stored
+                    .and_then(|payload| serde_json::from_str::<PendingCheck>(&payload).ok())
+                    .map(|check| check.first_seen_at)
+                    .filter(|since| *since <= now);
+                if let Some(since) = since {
+                    return Ok(since);
+                }
+                let work = Work {
+                    key,
+                    issue,
+                    state: WorkState::Active,
+                    payload: serde_json::json!(PendingCheck { first_seen_at: now }).to_string(),
+                };
+                put_work(tx, &work, now)?;
+                Ok(now)
+            })
+            .await
+    }
+
+    /// Ends the pending time of a check that completed, so a later rerun gets its full time.
+    pub async fn end_pending_check(&self, key: String, now: i64) -> StoreResult<()> {
+        self.store
+            .write_tx(move |tx| {
+                tx.execute(
+                    "UPDATE pending_work SET state = 'done', updated_at = ?2
+                     WHERE work_key = ?1 AND state = 'active'",
+                    (key, now),
+                )?;
+                Ok(())
             })
             .await
     }

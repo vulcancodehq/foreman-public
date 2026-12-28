@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use foreman_host_config::models::validate_harness_model_effort;
@@ -52,6 +53,10 @@ const fn default_max_refine_rounds() -> u32 {
 
 pub(crate) const MAX_REFINE_ROUNDS: u32 = 4;
 
+pub(crate) const PAIR_REVIEW: &str = "Pair review";
+
+const MAX_PENDING_TIMEOUT_SECS: u64 = 86_400;
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +83,10 @@ pub struct CoordinatorConfig {
     /// protects every armed open pull request in the repository.
     #[serde(default)]
     pub pr_only_protect_labels: Vec<String>,
+    /// Check runs, each pinned to its GitHub App, that must pass before a handoff. One that fails,
+    /// is skipped or stays pending too long goes to the founder.
+    #[serde(default)]
+    pub extra_required_checks: Vec<ExtraRequiredCheck>,
     /// Longest time between two checks without an event.
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u64,
@@ -87,6 +96,14 @@ pub struct CoordinatorConfig {
     pub fallback_judge: Option<JudgeOverride>,
     pub budgets: Budgets,
     pub telegram: TelegramConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraRequiredCheck {
+    pub name: String,
+    pub app_id: u64,
+    pub pending_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -217,6 +234,16 @@ impl CoordinatorConfig {
                 );
             }
         }
+        let mut names = BTreeSet::new();
+        for check in &self.extra_required_checks {
+            check.validate()?;
+            if !names.insert(&check.name) {
+                return refuse(format!(
+                    "extra_required_checks names {} more than once",
+                    check.name
+                ));
+            }
+        }
         for url in [&self.github_api_url, &self.telegram.api_url] {
             require_http(url)?;
         }
@@ -250,6 +277,29 @@ pub(crate) fn require_http(raw: &str) -> CoordResult<Url> {
         return Err(CoordError::Config(format!("{raw} is not an HTTP URL")));
     }
     Ok(url)
+}
+
+impl ExtraRequiredCheck {
+    fn validate(&self) -> CoordResult<()> {
+        let refuse = |reason: &str| {
+            Err(CoordError::Config(format!(
+                "extra_required_checks {reason}"
+            )))
+        };
+        if self.name.is_empty() || self.name.len() > 256 || self.name != self.name.trim() {
+            return refuse("names must be trimmed, non-empty and at most 256 bytes");
+        }
+        if self.name == PAIR_REVIEW {
+            return refuse("cannot name Pair review, which reviewer_app_id pins");
+        }
+        if self.app_id == 0 {
+            return refuse("app_id must be set");
+        }
+        if !(1..=MAX_PENDING_TIMEOUT_SECS).contains(&self.pending_timeout_secs) {
+            return refuse("pending_timeout_secs must be from 1 to 86400");
+        }
+        Ok(())
+    }
 }
 
 impl Budgets {

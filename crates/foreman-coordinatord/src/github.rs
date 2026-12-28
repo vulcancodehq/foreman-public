@@ -16,6 +16,8 @@ const PER_PAGE: usize = 100;
 /// GitHub lists at most 3000 files of a pull request.
 const MAX_FILE_PAGES: usize = 30;
 const MAX_PAGES: usize = 10;
+const MAX_TITLE_BYTES: usize = 200;
+const MAX_SUMMARY_BYTES: usize = 1_000;
 
 #[derive(Deserialize)]
 struct Token {
@@ -198,14 +200,62 @@ struct WireCheck {
     status: String,
     conclusion: Option<String>,
     app: Option<App>,
+    #[serde(default)]
+    output: serde_json::Value,
+}
+
+/// Untrusted text of a check run, cut to a bounded length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOutput {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl CheckOutput {
+    fn from_wire(output: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str, max| Some(bounded(output.get(key)?.as_str()?, max));
+        output.is_object().then(|| Self {
+            title: text("title", MAX_TITLE_BYTES),
+            summary: text("summary", MAX_SUMMARY_BYTES),
+        })
+    }
+}
+
+/// The longest prefix of `text` that has at most `max_bytes` bytes and cuts no character.
+pub(crate) fn bounded(text: &str, max_bytes: usize) -> String {
+    text[..text.floor_char_boundary(max_bytes)].to_owned()
+}
+
+/// Where a check comes from. GitHub numbers check runs and commit statuses independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSource {
+    Run,
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
+    pub source: CheckSource,
     pub id: u64,
     pub name: String,
     pub app_id: Option<u64>,
     pub outcome: CheckOutcome,
+    pub conclusion: Option<String>,
+    pub output: Option<CheckOutput>,
+}
+
+impl Check {
+    /// Names this run or status apart from every other one.
+    pub fn identity(&self) -> String {
+        match self.source {
+            CheckSource::Run => format!("run-{}", self.id),
+            CheckSource::Status => format!("status-{}", self.id),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.conclusion.as_deref() == Some("cancelled")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +465,7 @@ impl GitHubReader {
             return Err(CoordError::answer("GitHub", "too many commit statuses"));
         }
         let checks = statuses.into_iter().map(|status| Check {
+            source: CheckSource::Status,
             id: status.id,
             name: status.context,
             app_id: None,
@@ -423,6 +474,8 @@ impl GitHubReader {
                 "pending" => CheckOutcome::Pending,
                 _ => CheckOutcome::Failed,
             },
+            conclusion: None,
+            output: None,
         });
         Ok(keep_latest(checks))
     }
@@ -430,6 +483,7 @@ impl GitHubReader {
 
 fn latest_checks(runs: Vec<WireCheck>) -> Vec<Check> {
     keep_latest(runs.into_iter().map(|run| Check {
+        source: CheckSource::Run,
         id: run.id,
         name: run.name,
         app_id: run.app.map(|app| app.id),
@@ -439,6 +493,8 @@ fn latest_checks(runs: Vec<WireCheck>) -> Vec<Check> {
             ("completed", _) => CheckOutcome::Failed,
             _ => CheckOutcome::Pending,
         },
+        output: CheckOutput::from_wire(&run.output),
+        conclusion: run.conclusion,
     }))
 }
 

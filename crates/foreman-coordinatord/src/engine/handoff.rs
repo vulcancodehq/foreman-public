@@ -8,13 +8,12 @@ use foreman_protocol::{LaneState, RepoLaneRow};
 
 use super::lanes::{gate_status, occupies_slot};
 use super::{Admitted, Engine, Pass};
+use crate::config::{ExtraRequiredCheck, PAIR_REVIEW};
 use crate::error::CoordResult;
 use crate::gates::changes_ddl;
 use crate::github::{Check, CheckOutcome, Pull, PullFile};
 use crate::notify::{Alert, AlertStatus};
 use crate::state::HandoffState;
-
-const PAIR_REVIEW: &str = "Pair review";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Finding {
@@ -181,7 +180,7 @@ impl Engine {
                 .alert(status, source.clone(), occurrence)
                 .pull(pull.number, head)
         };
-        let (state, alert) = match Box::pin(self.examine(pass, pull)).await? {
+        let (state, alert) = match Box::pin(self.examine(pass, issue, pull)).await? {
             Finding::Ready => (
                 HandoffState::ReadyForFounder,
                 Some(alert(AlertStatus::ReadyForFounder, head)),
@@ -207,7 +206,7 @@ impl Engine {
         Ok(false)
     }
 
-    async fn examine(&self, pass: &Pass, pull: &Pull) -> CoordResult<Finding> {
+    async fn examine(&self, pass: &Pass, issue: &Admitted, pull: &Pull) -> CoordResult<Finding> {
         if pull.is_armed() {
             return Ok(Finding::Armed);
         }
@@ -215,19 +214,65 @@ impl Engine {
             Finding::Ready => {}
             unfit => return Ok(unfit),
         }
-        let mut checks = self.github.checks(&pull.head.sha).await?;
-        match self.review_outcome(&checks) {
+        let runs = self.github.checks(&pull.head.sha).await?;
+        match self.review_outcome(&runs) {
             Finding::Ready => {}
             unfinished => return Ok(unfinished),
         }
-        checks.extend(self.github.statuses(&pull.head.sha).await?);
+        let statuses = self.github.statuses(&pull.head.sha).await?;
+        let checks = [runs.as_slice(), &statuses].concat();
         match required_outcome(&pass.repo_config.merge.required_checks, &checks) {
+            Finding::Ready => {}
+            unfinished => return Ok(unfinished),
+        }
+        match self.extra_outcome(issue, pull, &runs).await? {
             Finding::Ready => {}
             unfinished => return Ok(unfinished),
         }
         let files = self.github.files(pull.number).await?;
         let last = self.github.pull(pull.number).await?;
         Ok(verdict(pass, pull, &last, files.as_deref()))
+    }
+
+    async fn extra_outcome(
+        &self,
+        issue: &Admitted,
+        pull: &Pull,
+        runs: &[Check],
+    ) -> CoordResult<Finding> {
+        let mut outcome = Finding::Ready;
+        for required in &self.config.extra_required_checks {
+            let key = format!(
+                "extra_check_pending:{}:{}:{}",
+                pull.number, pull.head.sha, required.name
+            );
+            let run = runs.iter().find(|run| required.matches(run));
+            let status = run.map_or(CheckOutcome::Pending, |run| run.outcome);
+            let now = self.now();
+            let is_overdue = if status == CheckOutcome::Pending {
+                let since = self
+                    .state
+                    .check_pending_since(key, issue.number(), now)
+                    .await?;
+                let timeout = i64::try_from(required.pending_timeout_secs).unwrap_or(i64::MAX);
+                now.saturating_sub(since) >= timeout
+            } else {
+                self.state.end_pending_check(key, now).await?;
+                false
+            };
+            match status {
+                CheckOutcome::Passed => {}
+                CheckOutcome::Pending if !is_overdue => {
+                    if outcome == Finding::Ready {
+                        outcome = Finding::Pending;
+                    }
+                }
+                CheckOutcome::Pending | CheckOutcome::Skipped | CheckOutcome::Failed => {
+                    outcome = Finding::Founder(AlertStatus::NeedsDecision);
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     fn review_outcome(&self, checks: &[Check]) -> Finding {
@@ -239,6 +284,12 @@ impl Engine {
             Some(CheckOutcome::Passed) => Finding::Ready,
             Some(CheckOutcome::Skipped | CheckOutcome::Failed) => Finding::Broken,
         }
+    }
+}
+
+impl ExtraRequiredCheck {
+    pub(super) fn matches(&self, check: &Check) -> bool {
+        check.name == self.name && check.app_id == Some(self.app_id)
     }
 }
 

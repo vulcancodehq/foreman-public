@@ -6,15 +6,29 @@ use serde_json::{Value, json};
 use super::lanes::{LaneStart, is_intentional_hand_back, latest_lane};
 use super::{Admitted, Engine, Pass, Question, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
-use crate::github::Pull;
+use crate::github::{Check, CheckOutcome, Pull, bounded};
 use crate::judge::{JudgeProfile, JudgeRole, WakeAction, parse_wake};
 use crate::notify::{Alert, AlertStatus};
 use crate::state::{Reservation, Work, WorkState};
+
+const MAX_FAILED_CHECKS: usize = 5;
+const MAX_CHECK_NAME_BYTES: usize = 128;
+const MAX_CONCLUSION_BYTES: usize = 32;
 
 struct Cause {
     issue: u64,
     pr: u64,
     reason: LaneResumeReason,
+}
+
+/// A lane that needs attention, with the live facts that its wake is bound to.
+struct StoppedPull<'a> {
+    /// Names the head, the issue revision and any failed runs, so other facts are other work.
+    key: String,
+    lane: &'a RepoLaneRow,
+    pull: Pull,
+    /// The failed checks of the head, if they are the reason.
+    failed: Option<Vec<Check>>,
 }
 
 fn cause_of(action: &ReconcileAction) -> Option<Cause> {
@@ -39,8 +53,23 @@ fn cause_of(action: &ReconcileAction) -> Option<Cause> {
     })
 }
 
-fn wake_context(issue: &Admitted, cause: &Cause, lane: &RepoLaneRow, pull: &Pull) -> Value {
+fn failed_check_context(check: &Check) -> Value {
+    let output = check.output.as_ref();
     json!({
+        "id": check.id,
+        "name": bounded(&check.name, MAX_CHECK_NAME_BYTES),
+        "app_id": check.app_id,
+        "conclusion": check.conclusion.as_deref().map(|text| bounded(text, MAX_CONCLUSION_BYTES)),
+        "title": output.and_then(|output| output.title.as_deref()),
+        "summary": output.and_then(|output| output.summary.as_deref()),
+    })
+}
+
+fn wake_context(issue: &Admitted, cause: &Cause, stopped: &StoppedPull<'_>) -> Value {
+    let StoppedPull {
+        lane, pull, failed, ..
+    } = stopped;
+    let mut context = json!({
         "reason": cause.reason.as_str(),
         "issue": {
             "number": cause.issue,
@@ -53,7 +82,15 @@ fn wake_context(issue: &Admitted, cause: &Cause, lane: &RepoLaneRow, pull: &Pull
             "state": lane.state,
             "exit_cause": lane.exit_cause,
         },
-    })
+    });
+    if let Some(failed) = failed {
+        context["failed_checks"] = failed
+            .iter()
+            .take(MAX_FAILED_CHECKS)
+            .map(failed_check_context)
+            .collect();
+    }
+    context
 }
 
 impl Engine {
@@ -123,68 +160,151 @@ impl Engine {
         Ok(())
     }
 
-    async fn wake(&self, pass: &Pass, issue: &Admitted, cause: &Cause) -> CoordResult<bool> {
-        let Some(lane) = latest_lane(&pass.lanes, cause.issue) else {
-            return Ok(false);
+    async fn stopped_pull<'a>(
+        &self,
+        lanes: &'a [RepoLaneRow],
+        issue: &Admitted,
+        cause: &Cause,
+    ) -> CoordResult<Option<StoppedPull<'a>>> {
+        let is_check_failure = cause.reason == LaneResumeReason::CheckFailed;
+        let lane = if is_check_failure {
+            self.latest_owned_lane(lanes, cause.issue)
+                .await?
+                .filter(|lane| lane.pr_number == Some(cause.pr))
+        } else {
+            latest_lane(lanes, cause.issue)
+        };
+        let Some(lane) = lane.filter(|lane| lane.state == LaneState::Exited) else {
+            return Ok(None);
         };
         let pull = self.github.pull(cause.pr).await?;
-        if !pull.is_open() {
+        if !pull.is_open() || pull.is_armed() {
+            return Ok(None);
+        }
+        let mut key = format!(
+            "wake:{}:{}:{}:{}:{}",
+            cause.issue,
+            cause.pr,
+            pull.head.sha,
+            issue.live.revision,
+            cause.reason.as_str()
+        );
+        let mut failed = None;
+        if is_check_failure {
+            let checks = self.failed_checks(&pull.head.sha).await?;
+            if checks.is_empty() {
+                return Ok(None);
+            }
+            let ids: Vec<_> = checks.iter().map(Check::identity).collect();
+            key = format!("{key}:{}", ids.join(","));
+            failed = Some(checks);
+        }
+        Ok(Some(StoppedPull {
+            key,
+            lane,
+            pull,
+            failed,
+        }))
+    }
+
+    async fn settle_wake(
+        &self,
+        issue: &Admitted,
+        stopped: &StoppedPull<'_>,
+        state: WorkState,
+        status: Option<AlertStatus>,
+    ) -> CoordResult<()> {
+        let (key, pull) = (&stopped.key, &stopped.pull);
+        let work = Work {
+            key: key.clone(),
+            issue: issue.number(),
+            state,
+            payload: stopped.lane.attempt_id.clone(),
+        };
+        let alert = status.map(|status| {
+            issue
+                .alert(status, format!("wake:{}", pull.number), key)
+                .pull(pull.number, &pull.head.sha)
+        });
+        Ok(self.state.settle_work(work, alert, self.now()).await?)
+    }
+
+    /// Whether a lane may fix the failed checks. If not, the founder is told.
+    async fn may_fix(
+        &self,
+        issue: &Admitted,
+        stopped: &StoppedPull<'_>,
+        failed: &[Check],
+    ) -> CoordResult<bool> {
+        let needs_decision = AlertStatus::NeedsDecision;
+        if failed.iter().all(|check| self.is_extra_required(check)) {
+            self.settle_wake(issue, stopped, WorkState::Done, Some(needs_decision))
+                .await?;
             return Ok(false);
         }
-        let reason = cause.reason.as_str();
-        let key = format!(
-            "wake:{}:{}:{}:{}:{reason}",
-            cause.issue, cause.pr, pull.head.sha, issue.live.revision
-        );
-        let settle = |state, status: Option<AlertStatus>| {
-            let work = Work {
-                key: key.clone(),
-                issue: cause.issue,
-                state,
-                payload: String::new(),
-            };
-            let alert = status.map(|status| {
-                issue
-                    .alert(status, format!("wake:{}", cause.pr), &key)
-                    .pull(cause.pr, &pull.head.sha)
-            });
-            self.state.settle_work(work, alert, self.now())
-        };
-        match self.state.work(&key).await?.map(|work| work.state) {
-            Some(WorkState::Done | WorkState::Failed) => return Ok(false),
-            Some(WorkState::Verified) => {}
-            Some(WorkState::Active) | None => {
-                let context = wake_context(issue, cause, lane, &pull);
-                let action = match self.judge_wake(pass, issue, context).await {
-                    Ok(Some(action)) => action,
-                    Ok(None) => return Ok(false),
-                    Err(CoordError::Judge(error)) if error.fault().is_some() => {
-                        log_declined(cause.issue, "wake", &error);
-                        settle(WorkState::Failed, Some(AlertStatus::NeedsDecision)).await?;
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
-                };
-                match action {
-                    WakeAction::Wait => settle(WorkState::Done, None).await?,
-                    WakeAction::Escalate => {
-                        settle(WorkState::Done, Some(AlertStatus::NeedsDecision)).await?;
-                    }
-                    WakeAction::Resume => settle(WorkState::Verified, None).await?,
-                }
-                if action != WakeAction::Resume {
-                    return Ok(false);
-                }
-            }
+        if !self.episode_is_active(issue).await? {
+            self.hold(issue, "episode", needs_decision).await?;
+            return Ok(false);
         }
+        Ok(true)
+    }
+
+    /// Asks the judge and records its answer. Returns whether to resume the lane.
+    async fn judged_resume(
+        &self,
+        pass: &Pass,
+        issue: &Admitted,
+        cause: &Cause,
+        stopped: &StoppedPull<'_>,
+    ) -> CoordResult<bool> {
+        let context = wake_context(issue, cause, stopped);
+        let (state, status) = match self.judge_wake(pass, issue, context).await {
+            Ok(Some(WakeAction::Resume)) => (WorkState::Verified, None),
+            Ok(Some(WakeAction::Wait)) => (WorkState::Done, None),
+            Ok(Some(WakeAction::Escalate)) => (WorkState::Done, Some(AlertStatus::NeedsDecision)),
+            Ok(None) => return Ok(false),
+            Err(CoordError::Judge(error)) if error.fault().is_some() => {
+                log_declined(cause.issue, "wake", &error);
+                (WorkState::Failed, Some(AlertStatus::NeedsDecision))
+            }
+            Err(error) => return Err(error),
+        };
+        self.settle_wake(issue, stopped, state, status).await?;
+        Ok(state == WorkState::Verified)
+    }
+
+    async fn wake(&self, pass: &Pass, issue: &Admitted, cause: &Cause) -> CoordResult<bool> {
+        let Some(stopped) = self.stopped_pull(&pass.lanes, issue, cause).await? else {
+            return Ok(false);
+        };
+        let is_judged = match self.state.work(&stopped.key).await? {
+            Some(work) if matches!(work.state, WorkState::Done | WorkState::Failed) => {
+                return Ok(false);
+            }
+            Some(work) if work.state == WorkState::Verified => {
+                work.payload.is_empty() || work.payload == stopped.lane.attempt_id
+            }
+            _ => false,
+        };
+        if let Some(failed) = &stopped.failed
+            && !self.may_fix(issue, &stopped, failed).await?
+        {
+            return Ok(false);
+        }
+        if !is_judged && !self.judged_resume(pass, issue, cause, &stopped).await? {
+            return Ok(false);
+        }
+        let settle = |state, status| self.settle_wake(issue, &stopped, state, status);
         let spent = self.services.review_jobs(Some(cause.pr)).await?.len();
         if spent >= self.config.budgets.max_review_rounds as usize {
             settle(WorkState::Failed, Some(AlertStatus::BudgetExhausted)).await?;
             return Ok(false);
         }
-        let started = self
-            .resume(issue, (&lane.attempt_id, lane.attempt_num), cause.reason)
-            .await?;
+        if !self.is_current(&stopped, cause).await? {
+            return Ok(false);
+        }
+        let attempt = (stopped.lane.attempt_id.as_str(), stopped.lane.attempt_num);
+        let started = self.resume(issue, attempt, cause.reason).await?;
         match started {
             LaneStart::Started | LaneStart::Exhausted => settle(WorkState::Done, None).await?,
             LaneStart::Refused { permanent: true } => {
@@ -193,6 +313,39 @@ impl Engine {
             LaneStart::Refused { permanent: false } | LaneStart::Unknown | LaneStart::Busy => {}
         }
         Ok(started.takes_slot())
+    }
+
+    async fn failed_checks(&self, sha: &str) -> CoordResult<Vec<Check>> {
+        let mut checks = self.github.checks(sha).await?;
+        checks.extend(self.github.statuses(sha).await?);
+        checks.retain(|check| check.outcome == CheckOutcome::Failed && !check.is_cancelled());
+        checks.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
+        Ok(checks)
+    }
+
+    /// Whether live facts still name the work and the lane that were judged.
+    async fn is_current(&self, judged: &StoppedPull<'_>, cause: &Cause) -> CoordResult<bool> {
+        let Some(issue) = self.admitted(cause.issue).await? else {
+            return Ok(false);
+        };
+        let lanes = self.services.lanes().await?;
+        let live = self.stopped_pull(&lanes, &issue, cause).await?;
+        let Some(live) = live.filter(|live| {
+            live.key == judged.key && live.lane.attempt_id == judged.lane.attempt_id
+        }) else {
+            return Ok(false);
+        };
+        match &live.failed {
+            Some(failed) => self.may_fix(&issue, &live, failed).await,
+            None => Ok(true),
+        }
+    }
+
+    fn is_extra_required(&self, check: &Check) -> bool {
+        self.config
+            .extra_required_checks
+            .iter()
+            .any(|required| required.matches(check))
     }
 
     async fn judge_wake(

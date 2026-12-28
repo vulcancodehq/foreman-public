@@ -46,6 +46,12 @@ const fn default_max_lint_repairs() -> u32 {
 
 const MAX_LINT_REPAIRS: u32 = 4;
 
+const fn default_max_refine_rounds() -> u32 {
+    2
+}
+
+pub(crate) const MAX_REFINE_ROUNDS: u32 = 4;
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +82,9 @@ pub struct CoordinatorConfig {
     #[serde(default = "default_heartbeat_secs")]
     pub heartbeat_secs: u64,
     pub judge: JudgeConfig,
+    /// Model that takes over a refinement that `judge` could not finish. It runs as `judge.user`.
+    #[serde(default)]
+    pub fallback_judge: Option<JudgeOverride>,
     pub budgets: Budgets,
     pub telegram: TelegramConfig,
 }
@@ -96,6 +105,17 @@ pub struct JudgeConfig {
     pub exchange_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeOverride {
+    pub harness: HarnessKind,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub command: Option<PathBuf>,
+}
+
 /// Hard caps. Each one counts independently of the others.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +130,9 @@ pub struct Budgets {
     /// Extra drafts of one issue revision that only correct mechanical refusals. Zero allows none.
     #[serde(default = "default_max_lint_repairs")]
     pub max_lint_repairs: u32,
+    /// Drafts of one refinement that answer findings or questions, with the first draft.
+    #[serde(default = "default_max_refine_rounds")]
+    pub max_refine_rounds: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,6 +221,9 @@ impl CoordinatorConfig {
             require_http(url)?;
         }
         self.budgets.validate()?;
+        if let Some(fallback) = &self.fallback_judge {
+            fallback.validate("fallback_judge")?;
+        }
         self.judge.validate()
     }
 
@@ -242,6 +268,33 @@ impl Budgets {
                 "max_lint_repairs must be at most {MAX_LINT_REPAIRS}"
             )));
         }
+        if !(1..=MAX_REFINE_ROUNDS).contains(&self.max_refine_rounds) {
+            return Err(CoordError::Config(format!(
+                "max_refine_rounds must be from 1 to {MAX_REFINE_ROUNDS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl JudgeOverride {
+    fn validate(&self, key: &str) -> CoordResult<()> {
+        validate_harness_model_effort(self.harness, &self.model, self.effort.as_deref())
+            .map_err(|error| CoordError::Config(format!("{key}: {error}")))?;
+        if self.harness == HarnessKind::Agy {
+            return Err(CoordError::Config(format!(
+                "{key}.harness must be claude or codex"
+            )));
+        }
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(CoordError::Config(format!(
+                "{key}.command must be an absolute path"
+            )));
+        }
         Ok(())
     }
 }
@@ -250,23 +303,16 @@ impl JudgeConfig {
     fn validate(&self) -> CoordResult<()> {
         validate_posix_username(&self.user)
             .map_err(|error| CoordError::Config(format!("judge.user: {error}")))?;
-        validate_harness_model_effort(self.harness, &self.model, self.effort.as_deref())
-            .map_err(|error| CoordError::Config(format!("judge: {error}")))?;
-        if self.harness == HarnessKind::Agy {
-            return Err(CoordError::Config(
-                "judge.harness must be claude or codex".into(),
-            ));
+        self.model_choice().validate("judge")
+    }
+
+    pub(crate) fn model_choice(&self) -> JudgeOverride {
+        JudgeOverride {
+            harness: self.harness,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            command: self.command.clone(),
         }
-        if self
-            .command
-            .as_ref()
-            .is_some_and(|path| !path.is_absolute())
-        {
-            return Err(CoordError::Config(
-                "judge.command must be an absolute path".into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Refuses to run models as this daemon or as root.

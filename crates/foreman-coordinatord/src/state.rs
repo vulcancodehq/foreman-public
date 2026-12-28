@@ -341,6 +341,12 @@ impl CoordinatorState {
             .await
     }
 
+    pub async fn issue_wakes(&self, issue: u64) -> StoreResult<u32> {
+        self.store
+            .read(move |conn| used(conn, &issue_scope(issue), "wake"))
+            .await
+    }
+
     /// Spends one wake of the daily and the issue's cap and opens the only judge job. Records
     /// `work` with it, and leaves the stored work unchanged if the wake is refused.
     pub async fn reserve_judge(

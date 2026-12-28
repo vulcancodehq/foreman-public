@@ -10,8 +10,9 @@ use std::task::Poll;
 use foreman_contract::body::valid_foreman_block;
 use foreman_contract::lint::{Severity, lint_snapshot};
 use foreman_contract::snapshot::parse_fixture_yaml;
+use foreman_coordinatord::config::CoordinatorConfig;
 use foreman_coordinatord::engine::{Engine, Mode, stop_offline};
-use foreman_coordinatord::judge::{JudgeError, JudgeRole};
+use foreman_coordinatord::judge::{JudgeError, JudgeProfile, JudgeRole};
 use foreman_coordinatord::notify::is_scrubbed;
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_coordinatord::state::{Reservation, Work, WorkState};
@@ -187,24 +188,10 @@ fn a_draft_that_cannot_be_trusted_is_never_applied() {
     let without_lane = json!({"draft_markdown": "## Choices made\n\n- x"});
     for (name, draft, verdict, wakes, alert) in [
         (
-            "malformed draft",
-            json!({"text": DRAFT}),
-            pass_verdict(),
-            1,
-            "needs_decision",
-        ),
-        (
             "no lane block",
             without_lane,
             pass_verdict(),
             3,
-            "needs_decision",
-        ),
-        (
-            "malformed verdict",
-            drafted.clone(),
-            json!({"verdict": "pass"}),
-            2,
             "needs_decision",
         ),
         (
@@ -650,7 +637,8 @@ fn mechanical_refusals_are_repaired_before_one_verifier_sees_the_passing_bytes()
 #[test]
 fn lint_repairs_are_counted_over_all_draft_rounds() {
     use JudgeRole::{Drafter, Verifier};
-    let world = World::new();
+    let mut world = World::new();
+    world.budgets["max_wakes_per_issue"] = json!(7);
     world.facts().candidates = vec![ISSUE];
     world.facts().preview_refusals = [gaps(&["evidence-plan"]), gaps(&["evidence-plan"])].into();
     let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
@@ -692,7 +680,7 @@ fn a_revision_pays_for_each_repair_whose_wake_was_granted() {
     let spent = || vec![lint(), lint(), stale(), lint()];
     let left = || vec![lint(), stale(), lint()];
     let edited = vec![lint(), lint(), stale(), lint(), lint()];
-    let denied = vec![stale(), lint(), lint(), lint()];
+    let denied = vec![stale(), lint(), lint()];
     for (name, refusals, stopped_wake, passes, between, paid, drafts, applied) in [
         ("spent", spent(), None, 1, Passes, 2, 4, 0),
         ("spent, restarted", spent(), None, 1, Restart, 2, 4, 0),
@@ -706,13 +694,13 @@ fn a_revision_pays_for_each_repair_whose_wake_was_granted() {
             3,
             Midnight,
             1,
-            5,
+            4,
             1,
         ),
         ("stopped", vec![lint(); 3], Some(2), 1, Restart, 1, 4, 0),
     ] {
         let mut world = World::new();
-        world.budgets["max_wakes_per_issue"] = json!(7);
+        world.budgets["max_wakes_per_issue"] = json!(8);
         if between == Midnight {
             world.budgets["max_daily_wakes"] = json!(3);
         }
@@ -740,7 +728,7 @@ fn a_revision_pays_for_each_repair_whose_wake_was_granted() {
         let work = work.unwrap();
         assert_eq!(work.state, WorkState::Active, "{name}");
         let payload: Value = serde_json::from_str(&work.payload).unwrap();
-        assert_eq!(payload, json!({"v": 1, "lint_repairs": paid}), "{name}");
+        assert_eq!(payload["lint_repairs"], paid, "{name}");
         match between {
             Passes => {}
             Restart => engine = world.restart(engine),
@@ -762,29 +750,114 @@ fn a_revision_pays_for_each_repair_whose_wake_was_granted() {
 }
 
 #[test]
-fn only_a_readable_or_legacy_payload_leaves_repairs() {
+fn a_readable_or_legacy_payload_leaves_the_repairs_it_did_not_spend() {
     for (payload, drafts) in [
         ("", 3),
         (r#"{"v":1,"lint_repairs":0}"#, 3),
         (r#"{"v":1,"lint_repairs":1,"later":true}"#, 2),
         (r#"{"v":1,"lint_repairs":9}"#, 1),
-        (r#"{"v":2,"lint_repairs":0}"#, 1),
-        ("{", 1),
+        (
+            r#"{"v":1,"lint_repairs":1,"retry_count":2,"last_error_code":"unavailable"}"#,
+            2,
+        ),
     ] {
         let world = World::new();
         world.facts().candidates = vec![ISSUE];
         world.facts().preview_refusals = vec![gaps(&["evidence-plan"]); 3].into();
         let engine = world.started();
-        let work = Work {
-            key: format!("refine:{ISSUE}:{}", issue_revision(&world)),
-            issue: ISSUE,
-            state: WorkState::Active,
-            payload: payload.to_owned(),
-        };
-        let stored = engine.state().settle_work(work, None, NOW);
-        world.rt.block_on(stored).unwrap();
+        store_work(&world, &engine, WorkState::Active, payload.to_owned());
         world.pass(&engine).unwrap();
         assert_eq!(roles(&world), vec![JudgeRole::Drafter; drafts], "{payload}");
+        assert_eq!(world.alerts(), ["needs_decision"], "{payload}");
+    }
+}
+
+#[test]
+fn work_that_cannot_be_read_goes_to_the_founder_without_a_judge() {
+    let later = json!({"v": 2, "lint_repairs": 0, "retry_after": NOW + 300});
+    let waiting = json!({
+        "v": 1, "lint_repairs": 0, "phase": "drafter", "retry_count": 1,
+        "retry_after": NOW + 300, "last_error_code": "timed_out", "base_sha": MAIN,
+    });
+    let next =
+        json!({"job": "repair", "findings": [{"quote": "q", "evidence": "e", "correction": "c"}]});
+    let deferred = json!({"v": 1, "lint_repairs": 0, "retry_count": 0, "pending": {
+        "markdown": DRAFT, "sha256": foreman_contract::sha256::sha256_hex(DRAFT.as_bytes()),
+        "base_sha": MAIN, "draft_round": 1, "next": next,
+    }});
+    let without = |row: &Value, path: &str, key: &str| {
+        let mut row = row.clone();
+        let fields = row.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        fields.remove(key).unwrap();
+        row.to_string()
+    };
+    let with = |path: &str, value: Value| {
+        let mut row = deferred.clone();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        row.pointer_mut(parent).unwrap()[key] = value;
+        row.to_string()
+    };
+    let retried = |phase: &str, count: u32| {
+        let mut row = waiting.clone();
+        row["phase"] = json!(phase);
+        row["retry_count"] = json!(count);
+        row["retry_after"] = json!(NOW);
+        row.to_string()
+    };
+    let mut both = waiting.clone();
+    both["pending"] = deferred["pending"].clone();
+    let mut active = vec![
+        later.to_string(),
+        both.to_string(),
+        without(&deferred, "", "lint_repairs"),
+        without(&deferred, "/pending", "next"),
+        without(&deferred, "/pending", "draft_round"),
+        without(&deferred, "/pending/next", "job"),
+        without(&deferred, "/pending/next", "findings"),
+        with("/pending/next/findings", json!([])),
+        with("/pending/next/job", json!("apply")),
+        with("/pending/next/job", json!("verify")),
+        with("/pending/next", json!({"job": "verify", "later": true})),
+        with("/pending/next/later", json!(true)),
+        with("/pending/later", json!(true)),
+        with("/pending/draft_round", json!(0)),
+        with("/pending/draft_round", json!(5)),
+        with("/retry_count", json!(1)),
+        retried("drafter", 4),
+        retried("wake", 1),
+        json!({"v": 1, "lint_repairs": 0, "retry_count": 4, "last_error_code": "timed_out"})
+            .to_string(),
+    ];
+    for key in [
+        "phase",
+        "retry_count",
+        "retry_after",
+        "last_error_code",
+        "base_sha",
+    ] {
+        active.push(without(&waiting, "", key));
+    }
+    active.extend(["{", "null", r#"{"lint_repairs":0}"#].map(str::to_owned));
+    let active = active
+        .into_iter()
+        .map(|payload| (WorkState::Active, payload));
+    let verified = ["", "{", r#"{"markdown":"x"}"#].map(|p| (WorkState::Verified, p.to_owned()));
+    for (state, payload) in active.chain(verified) {
+        let world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        store_work(&world, &engine, state, payload.clone());
+        record_logs();
+        world.pass(&engine).unwrap();
+        assert_eq!(hold_reasons(), ["corrupt_work"], "{payload}");
+        let engine = world.restart(engine);
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 0, "{payload}");
+        assert_eq!(world.facts().count("refine.brief"), 0, "{payload}");
+        assert_eq!(world.facts().count("refine.apply"), 0, "{payload}");
+        let settled = work_state(&world, &engine, &revision);
+        assert_eq!(settled, Some(WorkState::Failed), "{payload}");
         assert_eq!(world.alerts(), ["needs_decision"], "{payload}");
     }
 }
@@ -1038,13 +1111,361 @@ fn an_investigation_gets_one_revision_with_its_question() {
 }
 
 #[test]
-fn lint_repairs_default_to_two_and_end_at_four() {
-    let mut world = World::new();
-    assert_eq!(world.config().budgets.max_lint_repairs, 2);
-    for (repairs, valid) in [(0, true), (4, true), (5, false)] {
-        world.budgets["max_lint_repairs"] = json!(repairs);
-        assert_eq!(world.config().validate().is_ok(), valid, "{repairs}");
+fn lint_repairs_and_refine_rounds_default_to_two_and_end_at_four() {
+    let budgets = World::new().config().budgets;
+    assert_eq!(
+        (budgets.max_lint_repairs, budgets.max_refine_rounds),
+        (2, 2)
+    );
+    for (key, value, valid) in [
+        ("max_lint_repairs", 0, true),
+        ("max_lint_repairs", 4, true),
+        ("max_lint_repairs", 5, false),
+        ("max_refine_rounds", 0, false),
+        ("max_refine_rounds", 1, true),
+        ("max_refine_rounds", 4, true),
+        ("max_refine_rounds", 5, false),
+    ] {
+        let mut world = World::new();
+        world.budgets[key] = json!(value);
+        assert_eq!(world.config().validate().is_ok(), valid, "{key} {value}");
     }
+}
+
+#[test]
+fn a_fallback_judge_obeys_the_rules_of_the_judge() {
+    assert_eq!(World::new().config().fallback_judge, None);
+    for (fallback, valid) in [
+        (json!({"harness": "codex", "model": "gpt-6.3-astra"}), true),
+        (
+            json!({"harness": "claude", "model": "opus", "effort": "high", "command": "/opt/claude"}),
+            true,
+        ),
+        (
+            json!({"harness": "claude", "model": "opus", "command": "claude"}),
+            false,
+        ),
+        (
+            json!({"harness": "claude", "model": "opus", "effort": "unheard-of"}),
+            false,
+        ),
+        (
+            json!({"harness": "claude", "model": "gpt-6.3-astra"}),
+            false,
+        ),
+        (json!({"harness": "agy", "model": "gemini"}), false),
+        (
+            json!({"harness": "claude", "model": "opus", "user": "other"}),
+            false,
+        ),
+    ] {
+        let mut world = World::new();
+        world.fallback = fallback.clone();
+        let config: Result<CoordinatorConfig, _> = serde_json::from_value(world.config_value());
+        let accepted = config.is_ok_and(|config| config.validate().is_ok());
+        assert_eq!(accepted, valid, "{fallback}");
+    }
+}
+
+fn store_work(world: &World, engine: &Engine, state: WorkState, payload: String) {
+    let work = Work {
+        key: format!("refine:{ISSUE}:{}", issue_revision(world)),
+        issue: ISSUE,
+        state,
+        payload,
+    };
+    let stored = engine.state().settle_work(work, None, NOW);
+    world.rt.block_on(stored).unwrap();
+}
+
+fn payload(world: &World, engine: &Engine, revision: &str) -> Value {
+    let key = format!("refine:{ISSUE}:{revision}");
+    let work = world.rt.block_on(engine.state().work(&key)).unwrap();
+    serde_json::from_str(&work.unwrap().payload).unwrap()
+}
+
+type Fault = fn() -> Result<Value, JudgeError>;
+
+const FAULTS: [(&str, Fault); 3] = [
+    ("timed_out", || Err(JudgeError::TimedOut)),
+    ("unavailable", || {
+        Err(JudgeError::Unavailable("fixture".into()))
+    }),
+    ("invalid_answer", || Ok(json!({"unusable": true}))),
+];
+
+/// Answers as usual, but the jobs of `role` fail `failures` times.
+fn failing(world: &World, role: JudgeRole, fault: Fault, failures: usize) {
+    let left = Mutex::new(failures);
+    world.answer(move |request| {
+        let mut left = left.lock().unwrap();
+        if request.role == role && *left > 0 {
+            *left -= 1;
+            return fault();
+        }
+        Ok(match request.role {
+            JudgeRole::Drafter => json!({"draft_markdown": DRAFT}),
+            _ => pass_verdict(),
+        })
+    });
+}
+
+#[test]
+fn a_judge_fault_is_retried_after_growing_waits_and_across_restarts() {
+    let [timed_out, unavailable, invalid_answer] = FAULTS;
+    for (role, phase, wakes, (code, fault), failures) in [
+        (JudgeRole::Drafter, "drafter", 1, timed_out, 4),
+        (JudgeRole::Drafter, "drafter", 1, unavailable, 3),
+        (JudgeRole::Verifier, "verifier", 2, invalid_answer, 3),
+    ] {
+        let name = format!("{phase} {code} {failures}");
+        let mut world = World::new();
+        world.budgets["max_wakes_per_issue"] = json!(12);
+        world.facts().candidates = vec![ISSUE];
+        failing(&world, role, fault, failures);
+        let revision = issue_revision(&world);
+        let mut engine = world.started();
+        let mut now = NOW;
+        for (index, delay) in [300, 1_800, 7_200].into_iter().enumerate() {
+            let retry = index + 1;
+            world.pass(&engine).unwrap();
+            assert_eq!(world.wakes(), retry * wakes, "{name}");
+            let scheduled = json!({
+                "v": 1, "lint_repairs": 0, "phase": phase, "retry_count": retry,
+                "retry_after": now + delay, "last_error_code": code, "base_sha": MAIN,
+            });
+            assert_eq!(payload(&world, &engine, &revision), scheduled, "{name}");
+
+            world.clock.advance(delay - 1);
+            engine = world.restart(engine);
+            let briefs = world.facts().count("refine.brief");
+            world.pass(&engine).unwrap();
+            assert_eq!(world.wakes(), retry * wakes, "{name}");
+            assert_eq!(world.facts().count("refine.brief"), briefs, "{name}");
+            assert_eq!(payload(&world, &engine, &revision), scheduled, "{name}");
+            assert!(world.alerts().is_empty(), "{name}");
+            world.clock.advance(1);
+            now += delay;
+        }
+        world.pass(&engine).unwrap();
+        let (state, alerts) = if failures == 3 {
+            (WorkState::Done, &[][..])
+        } else {
+            (WorkState::Failed, &["needs_decision"][..])
+        };
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(state),
+            "{name}"
+        );
+        assert_eq!(world.alerts(), alerts, "{name}");
+        let spent = world.wakes();
+        world.clock.advance(86_400);
+        world.facts().batch.clear();
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), spent, "{name}");
+    }
+}
+
+#[test]
+fn a_retry_keeps_its_count_when_it_is_cut_off_and_its_repairs() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    world.facts().preview_refusals = [gaps(&["evidence-plan"])].into();
+    let wake = Mutex::new(0);
+    world.answer(move |request| {
+        let mut wake = wake.lock().unwrap();
+        *wake += 1;
+        match (*wake, request.role) {
+            (2, _) => Err(JudgeError::TimedOut),
+            (3, _) => Err(JudgeError::Stopped),
+            (_, JudgeRole::Drafter) => Ok(json!({"draft_markdown": DRAFT})),
+            _ => Ok(pass_verdict()),
+        }
+    });
+    let revision = issue_revision(&world);
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    let scheduled = payload(&world, &engine, &revision);
+    assert_eq!(scheduled["lint_repairs"], 1);
+    assert_eq!(scheduled["retry_count"], 1);
+
+    world.clock.advance(300);
+    world.pass(&engine).unwrap();
+    let cut_off = json!({
+        "v": 1, "lint_repairs": 1, "retry_count": 1, "last_error_code": "timed_out",
+    });
+    assert_eq!(payload(&world, &engine, &revision), cut_off);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!(world.wakes(), 5);
+    assert_eq!(live_applies(&world), 1);
+}
+
+#[test]
+fn a_due_retry_reads_the_current_revision_base_and_episode() {
+    const MOVED: &str = "2222222222222222222222222222222222222222";
+    for change in ["revision", "base", "episode"] {
+        let mut world = World::new();
+        world.goal["admission_check_url"] = json!(format!("{}/episode", world.web_uri()));
+        set_admission_active(&world);
+        world.facts().episode["expires_at"] = json!(NOW + 9_000);
+        world.facts().candidates = vec![ISSUE];
+        failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1);
+        let old = issue_revision(&world);
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let scheduled = payload(&world, &engine, &old);
+        match change {
+            "revision" => edit_issue_body(&world, "edited"),
+            "base" => world.facts().main = MOVED.into(),
+            _ => world.facts().episode["active"] = json!(false),
+        }
+        if change != "revision" {
+            world.clock.advance(300);
+        }
+        world.pass(&engine).unwrap();
+        if change == "episode" {
+            assert_eq!(world.wakes(), 1);
+            assert_eq!(payload(&world, &engine, &old), scheduled);
+            assert_eq!(world.alerts(), ["needs_decision"]);
+            world.facts().episode["active"] = json!(true);
+            world.pass(&engine).unwrap();
+        }
+        assert_eq!(world.wakes(), 3, "{change}");
+        assert_eq!(live_applies(&world), 1, "{change}");
+        let commit = if change == "base" { MOVED } else { MAIN };
+        let asked = world.judge.asked.lock().unwrap();
+        for (_, context) in &asked[1..] {
+            assert_eq!(context["main"], commit, "{change}");
+        }
+    }
+}
+
+#[test]
+fn the_fallback_judge_takes_the_last_round_and_an_unfit_primary() {
+    use JudgeProfile::{Fallback, Primary};
+    let revise = || {
+        let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+        verdict(json!({"verdict": "revise", "findings": [finding]}))
+    };
+    let fallback = json!({"harness": "codex", "model": "gpt-6.3-astra"});
+    for (rounds, configured, expected) in [
+        (2, true, vec![Primary, Primary, Fallback, Fallback]),
+        (2, false, vec![Primary; 4]),
+        (1, true, vec![Fallback, Fallback]),
+        (
+            3,
+            true,
+            vec![Primary, Primary, Primary, Primary, Fallback, Fallback],
+        ),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_wakes_per_issue"] = json!(8);
+        world.budgets["max_refine_rounds"] = json!(rounds);
+        if configured {
+            world.fallback = fallback.clone();
+        }
+        world.facts().candidates = vec![ISSUE];
+        scripted(&world, vec![DRAFT.to_owned()], vec![revise()]);
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let profiles = world.judge.profiles.lock().unwrap();
+        assert_eq!(*profiles, expected, "{rounds} {configured}");
+    }
+    for (rounds, profile) in [(1, Fallback), (2, Primary)] {
+        let mut world = World::new();
+        world.budgets["max_refine_rounds"] = json!(rounds);
+        world.fallback = fallback.clone();
+        world.facts().candidates = vec![ISSUE];
+        world.facts().preview_refusals = [gaps(&["evidence-plan"])].into();
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let profiles = world.judge.profiles.lock().unwrap();
+        assert_eq!(*profiles, [profile; 3], "{rounds}");
+    }
+    for ((code, fault), retried) in FAULTS.into_iter().zip([Fallback, Primary, Fallback]) {
+        let mut world = World::new();
+        world.fallback = fallback.clone();
+        world.facts().candidates = vec![ISSUE];
+        failing(&world, JudgeRole::Drafter, fault, 1);
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let engine = world.restart(engine);
+        world.clock.advance(300);
+        world.pass(&engine).unwrap();
+        let profiles = world.judge.profiles.lock().unwrap();
+        assert_eq!(*profiles, [Primary, retried, retried], "{code}");
+        assert_eq!(live_applies(&world), 1, "{code}");
+    }
+}
+
+#[test]
+fn repeated_drafts_leave_wakes_for_the_verifier_and_a_stopped_lane() {
+    let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+    let revise = verdict(json!({"verdict": "revise", "findings": [finding]}));
+    for (step, first_wakes) in [("repair", 1), ("revision", 2), ("retry", 1)] {
+        for left in [2, 3] {
+            let name = format!("{step} with {left} left");
+            let mut world = World::new();
+            world.budgets["max_wakes_per_issue"] = json!(first_wakes + left);
+            world.facts().candidates = vec![ISSUE];
+            match step {
+                "repair" => {
+                    world.facts().preview_refusals = [gaps(&["evidence-plan"])].into();
+                }
+                "revision" => scripted(
+                    &world,
+                    vec![DRAFT.to_owned()],
+                    vec![revise.clone(), pass_verdict()],
+                ),
+                _ => failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1),
+            }
+            let revision = issue_revision(&world);
+            let engine = world.started();
+            world.pass(&engine).unwrap();
+            world.clock.advance(300);
+            world.pass(&engine).unwrap();
+            let engine = world.restart(engine);
+            world.pass(&engine).unwrap();
+            let (state, wakes, alerts) = if left == 3 {
+                (WorkState::Done, first_wakes + 2, &[][..])
+            } else {
+                (WorkState::Failed, first_wakes, &["budget_exhausted"][..])
+            };
+            assert_eq!(
+                work_state(&world, &engine, &revision),
+                Some(state),
+                "{name}"
+            );
+            assert_eq!(world.wakes(), wakes, "{name}");
+            assert_eq!(world.alerts(), alerts, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_due_retry_waits_for_the_next_day_if_the_daily_wakes_are_used_up() {
+    let mut world = World::new();
+    world.budgets["max_daily_wakes"] = json!(1);
+    world.facts().candidates = vec![ISSUE];
+    failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1);
+    let revision = issue_revision(&world);
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    let scheduled = payload(&world, &engine, &revision);
+    world.clock.advance(300);
+    for _ in 0..2 {
+        world.pass(&engine).unwrap();
+        assert_eq!(world.wakes(), 1);
+        assert_eq!(payload(&world, &engine, &revision), scheduled);
+        assert_eq!(world.alerts(), ["budget_exhausted"]);
+    }
+    world.clock.advance(86_400);
+    world.pass(&engine).unwrap();
+    assert_eq!(world.wakes(), 2);
+    let state = work_state(&world, &engine, &revision);
+    assert_eq!(state, Some(WorkState::Active));
 }
 
 #[test]
@@ -1348,10 +1769,14 @@ fn a_lane_ends_at_its_wall_clock_and_an_issue_at_its_attempts() {
 
 #[test]
 fn wakes_end_at_their_caps() {
-    for (cap, wakes) in [("max_daily_wakes", 1), ("max_wakes_per_issue", 1)] {
+    for (cap, wakes, state) in [
+        ("max_daily_wakes", 1, WorkState::Active),
+        ("max_wakes_per_issue", 0, WorkState::Failed),
+    ] {
         let mut world = World::new();
         world.budgets[cap] = json!(1);
         world.facts().candidates = vec![ISSUE];
+        let revision = issue_revision(&world);
         let engine = world.started();
         for _ in 0..3 {
             world.pass(&engine).unwrap();
@@ -1359,6 +1784,227 @@ fn wakes_end_at_their_caps() {
         assert_eq!(world.wakes(), wakes, "{cap}");
         assert_eq!(world.alerts(), ["budget_exhausted"], "{cap}");
         assert_eq!(live_applies(&world), 0);
+        assert_eq!(work_state(&world, &engine, &revision), Some(state), "{cap}");
+    }
+}
+
+#[test]
+fn a_refinement_starts_only_with_room_for_its_verification_and_a_stopped_lane() {
+    for (budget, wakes, state, alerts) in [
+        (1, 0, WorkState::Failed, &["budget_exhausted"][..]),
+        (2, 0, WorkState::Failed, &["budget_exhausted"][..]),
+        (3, 2, WorkState::Done, &[][..]),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_wakes_per_issue"] = json!(budget);
+        world.facts().candidates = vec![ISSUE];
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        for _ in 0..2 {
+            world.pass(&engine).unwrap();
+        }
+        assert_eq!(world.wakes(), wakes, "{budget}");
+        let settled = work_state(&world, &engine, &revision);
+        assert_eq!(settled, Some(state), "{budget}");
+        assert_eq!(world.alerts(), alerts, "{budget}");
+    }
+}
+
+/// Ends the UTC day and restarts the daemon.
+fn next_day(world: &World, engine: Engine) -> Engine {
+    world.clock.advance(86_400);
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    engine
+}
+
+#[test]
+fn a_draft_waits_for_the_next_day_with_its_next_job() {
+    use JudgeRole::{Drafter, Verifier};
+    let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+    let revise = verdict(json!({"verdict": "revise", "findings": [finding]}));
+    for (name, budget, asked) in [
+        (
+            "verification after a fault",
+            5,
+            vec![Drafter, Drafter, Verifier],
+        ),
+        ("repair", 5, vec![Drafter, Drafter, Verifier]),
+        ("revision", 5, vec![Drafter, Verifier, Drafter, Verifier]),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_daily_wakes"] = json!(1);
+        world.budgets["max_wakes_per_issue"] = json!(budget);
+        world.fallback = json!({"harness": "codex", "model": "gpt-6.3-astra"});
+        world.facts().candidates = vec![ISSUE];
+        match name {
+            "repair" => world.facts().preview_refusals = [gaps(&["evidence-plan"])].into(),
+            "revision" => scripted(
+                &world,
+                vec![DRAFT.to_owned()],
+                vec![revise.clone(), pass_verdict()],
+            ),
+            _ => failing(&world, Drafter, FAULTS[0].1, 1),
+        }
+        let revision = issue_revision(&world);
+        let mut engine = world.started();
+        world.pass(&engine).unwrap();
+        for day in 1..asked.len() {
+            assert_eq!(world.wakes(), day, "{name}");
+            assert_eq!(
+                work_state(&world, &engine, &revision),
+                Some(WorkState::Active),
+                "{name}"
+            );
+            let before = payload(&world, &engine, &revision);
+            if day == 1 && name == "repair" {
+                assert_eq!(before["lint_repairs"], 0, "a refused repair is not paid");
+                assert_eq!(before["pending"]["next"]["job"], "repair");
+            }
+            world.pass(&engine).unwrap();
+            assert_eq!(payload(&world, &engine, &revision), before, "{name}");
+            engine = next_day(&world, engine);
+        }
+        assert_eq!(roles(&world), asked, "{name}");
+        assert_eq!(live_applies(&world), 1, "{name}");
+        assert!(
+            world
+                .alerts()
+                .iter()
+                .all(|alert| alert == "budget_exhausted")
+        );
+        let judged = world.judge.asked.lock().unwrap();
+        assert_eq!(judged.last().unwrap().1["draft_markdown"], DRAFT, "{name}");
+        let corrections = judged.iter().filter(|(_, c)| !c["correction"].is_null());
+        let corrected = usize::from(name == "repair" || name == "revision");
+        assert_eq!(corrections.count(), corrected, "{name}");
+        let last = *world.judge.profiles.lock().unwrap().last().unwrap();
+        let repaired = name == "repair";
+        assert_eq!(last == JudgeProfile::Primary, repaired, "{name}");
+    }
+}
+
+#[test]
+fn a_deferred_job_obeys_the_caps_of_the_restarted_daemon() {
+    let finding = json!({"quote": "q", "evidence": "e", "correction": "c"});
+    let findings = json!([finding]);
+    let job = |job: &str| json!({"job": job, "findings": findings});
+    for (next, round, paid, lowered, held) in [
+        (
+            job("repair"),
+            1,
+            0,
+            "max_lint_repairs",
+            Some("lint_repairs_exhausted"),
+        ),
+        (
+            job("repair"),
+            2,
+            0,
+            "max_refine_rounds",
+            Some("revisions_exhausted"),
+        ),
+        (
+            job("revise"),
+            1,
+            0,
+            "max_refine_rounds",
+            Some("revisions_exhausted"),
+        ),
+        (
+            job("revise"),
+            1,
+            1,
+            "max_lint_repairs",
+            Some("lint_repairs_exhausted"),
+        ),
+        (
+            job("investigate"),
+            1,
+            0,
+            "max_refine_rounds",
+            Some("investigation_questions"),
+        ),
+        (job("revise"), 1, 0, "max_lint_repairs", None),
+        (json!({"job": "verify"}), 2, 2, "max_lint_repairs", None),
+        (json!({"job": "verify"}), 2, 2, "max_refine_rounds", None),
+    ] {
+        let name = format!("{next} in round {round} with {paid} paid and a lower {lowered}");
+        let mut world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        let row = json!({"v": 1, "lint_repairs": paid, "retry_count": 0, "pending": {
+            "markdown": DRAFT, "sha256": foreman_contract::sha256::sha256_hex(DRAFT.as_bytes()),
+            "base_sha": MAIN, "draft_round": round, "next": next,
+        }});
+        store_work(&world, &engine, WorkState::Active, row.to_string());
+        world.budgets[lowered] = json!(u32::from(lowered == "max_refine_rounds"));
+        let engine = world.restart(engine);
+        record_logs();
+        world.pass(&engine).unwrap();
+        assert_eq!(hold_reasons(), Vec::from_iter(held), "{name}");
+        let is_held = held.is_some();
+        let state = if is_held {
+            WorkState::Failed
+        } else {
+            WorkState::Done
+        };
+        assert_eq!(
+            work_state(&world, &engine, &revision),
+            Some(state),
+            "{name}"
+        );
+        assert_eq!(live_applies(&world), usize::from(!is_held), "{name}");
+        assert_eq!(world.wakes() == 0, is_held, "{name}");
+        assert_eq!(world.alerts().len(), usize::from(is_held), "{name}");
+    }
+}
+
+#[test]
+fn a_waiting_draft_is_dropped_if_its_base_or_its_text_changed() {
+    use JudgeRole::{Drafter, Verifier};
+    const MOVED: &str = "2222222222222222222222222222222222222222";
+    for change in ["base", "text", "cut off"] {
+        let mut world = World::new();
+        world.budgets["max_daily_wakes"] = json!(1);
+        world.facts().candidates = vec![ISSUE];
+        let revision = issue_revision(&world);
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        let mut stored = payload(&world, &engine, &revision);
+        assert_eq!(stored["pending"]["markdown"], DRAFT, "{change}");
+        let mut asked = vec![Drafter, Drafter, Verifier];
+        match change {
+            "base" => world.facts().main = MOVED.into(),
+            "text" => {
+                stored["pending"]["markdown"] = json!(format!("{DRAFT} "));
+                store_work(&world, &engine, WorkState::Active, stored.to_string());
+            }
+            _ => {
+                let stops = Mutex::new(true);
+                world.answer(move |request| {
+                    if std::mem::take(&mut *stops.lock().unwrap()) {
+                        return Err(JudgeError::Stopped);
+                    }
+                    Ok(match request.role {
+                        Drafter => json!({"draft_markdown": DRAFT}),
+                        _ => pass_verdict(),
+                    })
+                });
+                asked.insert(1, Verifier);
+            }
+        }
+        let mut engine = engine;
+        for _ in 1..asked.len() {
+            engine = next_day(&world, engine);
+        }
+        assert_eq!(roles(&world), asked, "{change}");
+        assert_eq!(live_applies(&world), 1, "{change}");
+        if change == "base" {
+            let judged = world.judge.asked.lock().unwrap();
+            assert!(judged[1..].iter().all(|(_, c)| c["main"] == MOVED));
+        }
     }
 }
 
@@ -1807,9 +2453,12 @@ fn a_stop_while_a_judge_answers_discards_the_answer() {
     world.facts().candidates = vec![ISSUE];
     world.answer(|_| Err(JudgeError::Stopped));
     let engine = world.started();
+    let revision = issue_revision(&world);
     world.pass(&engine).unwrap();
     assert_eq!(world.facts().count("refine.apply"), 0);
     assert!(world.alerts().is_empty());
+    let started = json!({"v": 1, "lint_repairs": 0, "retry_count": 0});
+    assert_eq!(payload(&world, &engine, &revision), started);
 }
 
 #[test]
@@ -1829,6 +2478,8 @@ fn a_judge_that_may_still_run_keeps_every_other_judge_away() {
     }
     assert_eq!(world.wakes(), 1);
     assert_eq!(world.alerts(), ["circuit_breaker"]);
+    let started = json!({"v": 1, "lint_repairs": 0, "retry_count": 0});
+    assert_eq!(payload(&world, &engine, &issue_revision(&world)), started);
 
     world.rt.block_on(engine.state().shutdown()).unwrap();
     drop(engine);

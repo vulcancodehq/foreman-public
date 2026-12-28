@@ -23,8 +23,8 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use super::{BoxFuture, JudgeError, JudgeRequest, JudgeRunner, OnSpawn};
-use crate::config::JudgeConfig;
+use super::{BoxFuture, JudgeError, JudgeProfile, JudgeRequest, JudgeRunner, OnSpawn};
+use crate::config::{JudgeConfig, JudgeOverride};
 
 const ENV_BIN: &str = "/usr/bin/env";
 const JUDGE_PATH: &str = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin";
@@ -52,6 +52,7 @@ pub type Expiry = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 pub struct SudoJudge {
     sudo: PathBuf,
     config: JudgeConfig,
+    fallback: Option<JudgeOverride>,
     timeout: Duration,
     expiry: Expiry,
     stop: watch::Sender<Option<String>>,
@@ -72,6 +73,7 @@ impl SudoJudge {
         Self {
             sudo,
             config,
+            fallback: None,
             timeout,
             expiry: Arc::new(move || Box::pin(tokio::time::sleep(timeout))),
             stop: watch::Sender::new(None),
@@ -85,6 +87,22 @@ impl SudoJudge {
         Self { expiry, ..self }
     }
 
+    /// Sets the model of [`JudgeProfile::Fallback`].
+    #[must_use]
+    pub fn with_fallback(self, fallback: Option<JudgeOverride>) -> Self {
+        Self { fallback, ..self }
+    }
+
+    fn model_choice(&self, profile: JudgeProfile) -> Result<JudgeOverride, JudgeError> {
+        match profile {
+            JudgeProfile::Primary => Ok(self.config.model_choice()),
+            JudgeProfile::Fallback => self
+                .fallback
+                .clone()
+                .ok_or_else(|| unavailable("no fallback judge is configured")),
+        }
+    }
+
     fn checkout(&self) -> PathBuf {
         self.config.exchange_dir.join("checkout")
     }
@@ -92,17 +110,16 @@ impl SudoJudge {
     fn argv(
         &self,
         request: &JudgeRequest,
+        choice: &JudgeOverride,
         schema_file: &Path,
     ) -> Result<Vec<OsString>, JudgeError> {
-        let JudgeConfig {
-            user,
-            home,
+        let JudgeConfig { user, home, .. } = &self.config;
+        let JudgeOverride {
             harness,
             model,
             effort,
             command,
-            ..
-        } = &self.config;
+        } = choice;
         let checkout = self.checkout();
         let driver = driver_for(*harness);
         let credentials = HashMap::new();
@@ -196,6 +213,7 @@ impl SudoJudge {
     }
 
     async fn execute(&self, request: JudgeRequest) -> Result<Value, JudgeError> {
+        let choice = self.model_choice(request.profile)?;
         let mut schema_file = tempfile::Builder::new()
             .prefix("schema-")
             .suffix(".json")
@@ -209,9 +227,9 @@ impl SudoJudge {
             .as_file()
             .set_permissions(Permissions::from_mode(0o644))
             .map_err(unavailable)?;
-        let driver = driver_for(self.config.harness);
+        let driver = driver_for(choice.harness);
         let mut command = Command::new(&self.sudo);
-        command.args(self.argv(&request, schema_file.path())?);
+        command.args(self.argv(&request, &choice, schema_file.path())?);
         let prompt = request.role.prompt(&request.context);
         let stdin = driver.encode_stdin(&prompt);
         let stdout = self.supervise(command, stdin, request.on_spawn).await?;

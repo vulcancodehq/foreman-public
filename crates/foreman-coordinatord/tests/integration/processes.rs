@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use foreman_coordinatord::config::{CoordinatorConfig, JudgeConfig};
+use foreman_coordinatord::config::{CoordinatorConfig, JudgeConfig, JudgeOverride};
 use foreman_coordinatord::control::{self, ControlOp};
-use foreman_coordinatord::judge::{JudgeError, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge};
+use foreman_coordinatord::judge::{
+    JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge,
+};
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_coordinatord::services::{Events, Services};
 use foreman_coordinatord::state::Reservation;
@@ -61,11 +63,28 @@ impl Host {
     fn link(&self, name: &str, to: &str) -> PathBuf {
         let link = self.exchange.path().join(to);
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(fixture(name), &link).unwrap();
+        if !link.exists() {
+            std::os::unix::fs::symlink(fixture(name), &link).unwrap();
+        }
         link
     }
 
     fn judge(&self, command: PathBuf) -> Arc<SudoJudge> {
+        self.judge_with(command, None)
+    }
+
+    /// A judge whose primary model always fails.
+    fn fallback_judge(&self, harness: HarnessKind, command: PathBuf) -> Arc<SudoJudge> {
+        let fallback = JudgeOverride {
+            harness,
+            model: "fixture".into(),
+            effort: None,
+            command: Some(command),
+        };
+        self.judge_with("/usr/bin/false".into(), Some(fallback))
+    }
+
+    fn judge_with(&self, command: PathBuf, fallback: Option<JudgeOverride>) -> Arc<SudoJudge> {
         let config = JudgeConfig {
             user: "foreman-judge".into(),
             home: "/home/foreman-judge".into(),
@@ -82,13 +101,23 @@ impl Host {
                 let overdue = Arc::clone(&overdue);
                 Box::pin(async move { overdue.notified().await })
             }));
-        Arc::new(judge)
+        Arc::new(judge.with_fallback(fallback))
     }
 
     async fn run(&self, judge: &SudoJudge, text: &str) -> Result<Value, JudgeError> {
+        self.run_as(judge, JudgeProfile::Primary, text).await
+    }
+
+    async fn run_as(
+        &self,
+        judge: &SudoJudge,
+        profile: JudgeProfile,
+        text: &str,
+    ) -> Result<Value, JudgeError> {
         let (spawned, ready) = (Arc::clone(&self.spawned), Arc::clone(&self.ready));
         let request = JudgeRequest {
             role: JudgeRole::Drafter,
+            profile,
             context: json!({ "text": text }),
             commit: self.commit.clone(),
             on_spawn: Arc::new(move |process| {
@@ -152,6 +181,74 @@ async fn a_judge_dies_with_its_whole_group_on_a_stop_and_on_a_timeout() {
         assert!(!refusal.exists(), "the first signal was refused");
         let again = host.run(&judge, "answer").await;
         assert_eq!(matches!(again, Err(JudgeError::Stopped)), stops);
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_runs_its_own_harness_and_command_on_the_same_checkout() {
+    use JudgeProfile::{Fallback, Primary};
+    let host = Host::new();
+    let codex = host.exchange.path().join("codex.sh");
+    let script = r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"t"}'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"draft_markdown\\":\\"%s|%s\\"}"}}\n' "$(git rev-parse HEAD)" "$HOME"
+printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+    std::fs::write(&codex, script).unwrap();
+    std::fs::set_permissions(&codex, Permissions::from_mode(0o755)).unwrap();
+    let codex_answer = format!("{}|/home/foreman-judge", host.commit);
+    for (harness, command, expected) in [
+        (
+            HarnessKind::Claude,
+            fixture("claude.sh"),
+            host.expected_answer(),
+        ),
+        (HarnessKind::Codex, codex, codex_answer),
+    ] {
+        let judge = host.fallback_judge(harness, command);
+        let primary = host.run_as(&judge, Primary, "answer").await;
+        assert!(matches!(primary, Err(JudgeError::Unavailable(_))));
+        let answer = host.run_as(&judge, Fallback, "answer").await.unwrap();
+        assert_eq!(answer["draft_markdown"], expected, "{harness:?}");
+        assert_eq!(host.live_processes(), 0);
+    }
+    let judge = host.judge(fixture("claude.sh"));
+    let missing = host.run_as(&judge, Fallback, "answer").await;
+    assert!(matches!(missing, Err(JudgeError::Unavailable(_))));
+}
+
+#[test]
+fn a_leftover_fallback_judge_dies_at_a_startup_and_at_an_emergency_stop() {
+    for stops in [false, true] {
+        let world = World::new();
+        let host = Host::new();
+        let earlier = host.fallback_judge(HarnessKind::Claude, fixture("claude.sh"));
+        let engine =
+            world.engine_with(host.fallback_judge(HarnessKind::Claude, fixture("claude.sh")));
+        world.rt.block_on(async {
+            let state = engine.state();
+            let reserved = state.reserve_judge(1, None, (9, 9), NOW).await.unwrap();
+            let Reservation::Granted(job) = reserved else {
+                panic!("expected a free judge slot");
+            };
+            let replace_daemon = async {
+                host.ready.notified().await;
+                assert!(host.live_processes() > 0);
+                let process = host.spawned.lock().unwrap().unwrap();
+                state.judge_started(job, process).await.unwrap();
+                if stops {
+                    assert!(engine.emergency_stop().await.judge_killed);
+                } else {
+                    engine.startup().await.unwrap();
+                }
+                assert_eq!(host.live_processes(), 0);
+                assert!(state.open_judges().await.unwrap().is_empty());
+            };
+            let hanging = host.run_as(&earlier, JudgeProfile::Fallback, "hang-forever");
+            let (ended, ()) = tokio::join!(hanging, replace_daemon);
+            assert!(ended.is_err());
+        });
     }
 }
 

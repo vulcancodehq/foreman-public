@@ -4,10 +4,10 @@ use foreman_protocol::{LaneResumeReason, LaneState, ReconcileAction, RepoLaneRow
 use serde_json::{Value, json};
 
 use super::lanes::{LaneStart, is_intentional_hand_back, latest_lane};
-use super::{Admitted, Engine, Pass, Start, log_declined};
+use super::{Admitted, Engine, Pass, Question, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
 use crate::github::Pull;
-use crate::judge::{JudgeRole, WakeAction, parse_wake};
+use crate::judge::{JudgeProfile, JudgeRole, WakeAction, parse_wake};
 use crate::notify::{Alert, AlertStatus};
 use crate::state::{Reservation, Work, WorkState};
 
@@ -158,7 +158,7 @@ impl Engine {
                 let action = match self.judge_wake(pass, issue, context).await {
                     Ok(Some(action)) => action,
                     Ok(None) => return Ok(false),
-                    Err(CoordError::Judge(error)) if error.settles_work() => {
+                    Err(CoordError::Judge(error)) if error.fault().is_some() => {
                         log_declined(cause.issue, "wake", &error);
                         settle(WorkState::Failed, Some(AlertStatus::NeedsDecision)).await?;
                         return Ok(false);
@@ -207,14 +207,24 @@ impl Engine {
             .default_sha
             .as_deref()
             .unwrap_or_default();
-        let question = (JudgeRole::Wake, context);
+        let question = Question {
+            role: JudgeRole::Wake,
+            profile: JudgeProfile::Primary,
+            context,
+            work: None,
+            headroom: 0,
+        };
         let checkout = (commit, &pass.source);
-        let answer = self.ask(issue, question, None, checkout).await?;
-        let decision = answer.map(parse_wake).transpose()?;
-        Ok(decision.map(|decision| {
-            tracing::info!(issue = issue.number(), ?decision, "judged a stopped lane");
-            decision.action
-        }))
+        let answer = match self.ask(issue, question, checkout).await? {
+            Ok(answer) => answer,
+            Err(cap) => {
+                self.report_exhausted(issue, cap).await?;
+                return Ok(None);
+            }
+        };
+        let decision = parse_wake(answer)?;
+        tracing::info!(issue = issue.number(), ?decision, "judged a stopped lane");
+        Ok(Some(decision.action))
     }
 
     async fn resume(

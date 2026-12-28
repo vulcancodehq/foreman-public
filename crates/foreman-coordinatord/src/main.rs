@@ -108,7 +108,8 @@ async fn execute(cli: Cli) -> CoordResult<Option<Value>> {
 
 fn judge(config: &CoordinatorConfig) -> Arc<SudoJudge> {
     let timeout = Duration::from_secs(config.budgets.wake_timeout_secs);
-    Arc::new(SudoJudge::new(config.judge.clone(), timeout))
+    let judge = SudoJudge::new(config.judge.clone(), timeout);
+    Arc::new(judge.with_fallback(config.fallback_judge.clone()))
 }
 
 fn engine(config: CoordinatorConfig) -> CoordResult<Engine> {

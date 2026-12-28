@@ -48,12 +48,35 @@ pub enum JudgeError {
 }
 
 impl JudgeError {
-    pub(crate) const fn settles_work(&self) -> bool {
-        !matches!(self, Self::Stopped | Self::StillRunning(_))
+    /// What went wrong if the job ended and another one may start.
+    pub(crate) const fn fault(&self) -> Option<JudgeFault> {
+        match self {
+            Self::TimedOut => Some(JudgeFault::TimedOut),
+            Self::Unavailable(_) => Some(JudgeFault::Unavailable),
+            Self::InvalidAnswer(_) => Some(JudgeFault::InvalidAnswer),
+            Self::Stopped | Self::StillRunning(_) => None,
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum JudgeFault {
+    TimedOut,
+    Unavailable,
+    InvalidAnswer,
+}
+
+/// The configuration that names the model of a job. Both run as the same account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum JudgeProfile {
+    Primary,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JudgeRole {
     Drafter,
@@ -88,6 +111,7 @@ pub type OnSpawn = Arc<dyn Fn(ProcessIdentity) -> BoxFuture<'static, ()> + Send 
 
 pub struct JudgeRequest {
     pub role: JudgeRole,
+    pub profile: JudgeProfile,
     pub context: Value,
     /// Commit that the read-only checkout must hold.
     pub commit: String,

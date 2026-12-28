@@ -9,7 +9,9 @@ use foreman_contract::sha256::sha256_hex;
 use foreman_coordinatord::CoordResult;
 use foreman_coordinatord::config::CoordinatorConfig;
 use foreman_coordinatord::engine::{Dependencies, Engine};
-use foreman_coordinatord::judge::{BoxFuture, JudgeError, JudgeRequest, JudgeRole, JudgeRunner};
+use foreman_coordinatord::judge::{
+    BoxFuture, JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner,
+};
 use foreman_coordinatord::notify::TelegramSender;
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_protocol::RpcError;
@@ -69,6 +71,8 @@ pub struct Facts {
     pub reconcile: Vec<Value>,
     pub lanes: Vec<Value>,
     pub cursor: u64,
+    /// The default-branch commit.
+    pub main: String,
     pub issues: BTreeMap<u64, Value>,
     pub pulls: BTreeMap<u64, Value>,
     pub closing_links: BTreeMap<u64, Value>,
@@ -139,6 +143,7 @@ impl Facts {
             reconcile: vec![],
             lanes: vec![],
             cursor: 1,
+            main: MAIN.into(),
             issues: BTreeMap::from([(ISSUE, goal_issue(BRIDGE_ISSUE))]),
             pulls: BTreeMap::new(),
             closing_links: BTreeMap::new(),
@@ -225,7 +230,7 @@ impl Facts {
                 status
             }
             "bootstrap" => json!({
-                "repo": {"repo": REPO, "default_branch": "main", "default_sha": MAIN, "last_sync_at": NOW - 5},
+                "repo": {"repo": REPO, "default_branch": "main", "default_sha": self.main, "last_sync_at": NOW - 5},
                 "plan": {
                     "paused": false, "batch": self.batch,
                     "refinement": {"count": self.candidates.len(), "candidates": self.candidates},
@@ -253,7 +258,7 @@ impl Facts {
                 "brief": {
                     "version": 1, "repo": REPO, "draft_path": "/private/draft.md",
                     "issue": {"number": params["issue"], "title": "t", "state": "open"},
-                    "main": &MAIN[..7], "truncated": false,
+                    "main": &self.main[..7], "truncated": false,
                     "instructions": "Read the issue with gh issue view", "template": "## Foreman",
                 },
             }),
@@ -464,6 +469,8 @@ pub type Answer = Box<dyn Fn(&JudgeRequest) -> Result<Value, JudgeError> + Send 
 
 pub struct FakeJudge {
     pub asked: Mutex<Vec<(JudgeRole, Value)>>,
+    /// The profile of each asked job.
+    pub profiles: Mutex<Vec<JudgeProfile>>,
     pub answer: Mutex<Answer>,
     pub stops: Mutex<u32>,
     pub killed: Mutex<Vec<ProcessIdentity>>,
@@ -522,6 +529,7 @@ impl JudgeRunner for FakeJudge {
                 .lock()
                 .unwrap()
                 .push((request.role, request.context.clone()));
+            self.profiles.lock().unwrap().push(request.profile);
             (request.on_spawn)(JUDGE).await;
             if self.hang.load(Ordering::SeqCst) {
                 self.hanging.notify_one();
@@ -553,6 +561,7 @@ pub struct World {
     pub clock: Arc<AtomicClock>,
     pub goal: Value,
     pub budgets: Value,
+    pub fallback: Value,
     pub protect_labels: Vec<String>,
     web: MockServer,
     _servers: [MockUnixRpcServer; 3],
@@ -605,6 +614,7 @@ impl World {
             facts,
             judge: Arc::new(FakeJudge {
                 asked: Mutex::default(),
+                profiles: Mutex::default(),
                 answer: Mutex::new(Box::new(default_answer)),
                 stops: Mutex::default(),
                 killed: Mutex::default(),
@@ -620,6 +630,7 @@ impl World {
                 "max_daily_wakes": 20, "max_wakes_per_issue": 6, "max_lane_attempts_per_issue": 2,
                 "max_review_rounds": 4, "wake_timeout_secs": 60, "max_lane_wall_secs": 3600,
             }),
+            fallback: Value::Null,
             protect_labels: Vec::new(),
             web,
             _servers: servers,
@@ -642,6 +653,7 @@ impl World {
             "pr_only_protect_labels": self.protect_labels,
             "judge": {"user": "foreman-judge", "home": "/home/foreman-judge", "harness": "claude",
                       "model": "opus", "exchange_dir": "/srv/foreman-judge"},
+            "fallback_judge": self.fallback,
             "telegram": {"token_file": path("token"), "chat_id": 9, "api_url": self.web.uri()},
         })
     }
@@ -655,12 +667,16 @@ impl World {
     }
 
     pub fn engine(&self) -> Engine {
+        self.engine_with(self.judge.clone())
+    }
+
+    pub fn engine_with(&self, judge: Arc<dyn JudgeRunner>) -> Engine {
         let config = self.config();
         config.validate().unwrap();
         let goal = GoalPolicy::from_json(self.goal.to_string().as_bytes()).unwrap();
         let telegram = TelegramSender::new(&config.telegram.api_url, "1:t".to_owned().into(), 9);
         let dependencies = Dependencies {
-            judge: self.judge.clone(),
+            judge,
             clock: self.clock.clone(),
             telegram: telegram.unwrap(),
         };

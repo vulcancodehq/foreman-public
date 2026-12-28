@@ -23,7 +23,7 @@ use crate::error::{CoordError, CoordResult};
 use crate::gates::ChangeGate;
 use crate::github::{GitHubReader, LiveIssue};
 use crate::health::{ActiveJudge, HealthReport, write_health};
-use crate::judge::{JudgeError, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
+use crate::judge::{JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
 use crate::notify::{Alert, AlertStatus, Delivery, TelegramSender};
 use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
@@ -136,6 +136,21 @@ impl Admitted {
             .issue(self.number())
             .case(&self.case)
     }
+}
+
+struct Question {
+    role: JudgeRole,
+    profile: JudgeProfile,
+    context: Value,
+    /// Recorded with the wake, if it is granted.
+    work: Option<Work>,
+    /// Wakes of the issue that have to be left after this one.
+    headroom: u32,
+}
+
+fn log_started(issue: u64, role: JudgeRole, profile: JudgeProfile) {
+    let judge_profile = <&str>::from(profile);
+    tracing::info!(issue, ?role, judge_profile, "started a judge");
 }
 
 fn log_declined(issue: u64, step: &str, reason: &dyn std::fmt::Display) {
@@ -410,13 +425,20 @@ impl Engine {
         action.await
     }
 
+    /// Runs one judge, or returns the cap that refused its wake.
     async fn ask(
         &self,
         issue: &Admitted,
-        (role, context): (JudgeRole, Value),
-        work: Option<Work>,
+        question: Question,
         (commit, source): (&str, &PathBuf),
-    ) -> CoordResult<Option<Value>> {
+    ) -> CoordResult<Result<Value, Cap>> {
+        let Question {
+            role,
+            profile,
+            context,
+            work,
+            headroom,
+        } = question;
         let start = match role {
             JudgeRole::Wake => Start::Continuation,
             JudgeRole::Drafter | JudgeRole::Verifier => Start::New,
@@ -432,17 +454,16 @@ impl Engine {
         }
         self.report_health().await?;
         let budgets = self.config.budgets;
-        let caps = (budgets.max_daily_wakes, budgets.max_wakes_per_issue);
+        let per_issue = budgets.max_wakes_per_issue.saturating_sub(headroom);
+        let caps = (budgets.max_daily_wakes, per_issue);
         let number = issue.number();
         let reserved = self.state.reserve_judge(number, work, caps, self.now());
         let job = match reserved.await? {
             Reservation::Granted(job) => job,
             Reservation::Busy => return Err(CoordError::answer("judge", "a job is still open")),
-            Reservation::Exhausted(cap) => {
-                self.report_exhausted(issue, cap).await?;
-                return Ok(None);
-            }
+            Reservation::Exhausted(cap) => return Ok(Err(cap)),
         };
+        log_started(number, role, profile);
         let judge = ActiveJudge {
             role,
             issue: number,
@@ -460,6 +481,7 @@ impl Engine {
         });
         let request = JudgeRequest {
             role,
+            profile,
             context,
             commit: commit.to_owned(),
             on_spawn,
@@ -480,23 +502,26 @@ impl Engine {
             drop(mark);
             self.try_report_health().await;
         }
-        Ok(Some(answer?))
+        Ok(Ok(answer?))
     }
 
-    async fn report_exhausted(&self, issue: &Admitted, cap: Cap) -> CoordResult<()> {
-        let now = self.now();
+    fn exhausted_alert(&self, issue: &Admitted, cap: Cap) -> Alert {
         let (source, occurrence) = match cap {
             Cap::DailyWakes => (
                 "budget:daily-wakes".to_owned(),
-                now.div_euclid(DAY_SECS).to_string(),
+                self.now().div_euclid(DAY_SECS).to_string(),
             ),
             Cap::IssueWakes | Cap::LaneAttempts => (
                 format!("budget:issue:{}", issue.number()),
                 <&str>::from(cap).to_owned(),
             ),
         };
-        let alert = issue.alert(AlertStatus::BudgetExhausted, source, &occurrence);
-        self.state.raise(alert, now).await?;
+        issue.alert(AlertStatus::BudgetExhausted, source, &occurrence)
+    }
+
+    async fn report_exhausted(&self, issue: &Admitted, cap: Cap) -> CoordResult<()> {
+        let alert = self.exhausted_alert(issue, cap);
+        self.state.raise(alert, self.now()).await?;
         Ok(())
     }
 

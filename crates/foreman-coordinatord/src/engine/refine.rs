@@ -12,16 +12,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::lanes::gate_status;
-use super::{Admitted, Engine, Pass, Start, log_declined};
+use super::{Admitted, Engine, Pass, Question, Start, log_declined};
+use crate::config::MAX_REFINE_ROUNDS;
 use crate::error::{CoordError, CoordResult};
 use crate::gates::{ChangeGate, GateHits, touched_file};
 use crate::judge::{
-    Finding, JudgeRole, Verdict, Verification, is_unchanged, parse_draft, parse_verification,
+    Finding, JudgeFault, JudgeProfile, JudgeRole, Verdict, Verification, is_unchanged, parse_draft,
+    parse_verification,
 };
 use crate::notify::AlertStatus;
-use crate::state::{VerifiedDraft, Work, WorkState};
-
-const MAX_DRAFTS: usize = 2;
+use crate::state::{Cap, VerifiedDraft, Work, WorkState};
 
 /// Rules of `foremand` that the drafter can satisfy without a decision.
 const MECHANICAL_RULES: [&str; 18] = [
@@ -91,35 +91,131 @@ const DEFERRED_REASONS: Messages = Messages {
 
 const ACTIVE_VERSION: u32 = 1;
 
+/// Waits before the first, second and third retry after a fault of the judge.
+const RETRY_DELAYS_SECS: [i64; 3] = [300, 1_800, 7_200];
+
+/// Wakes that a draft leaves for its verification and for one stopped lane.
+const DRAFT_HEADROOM: u32 = 2;
+
+/// Wakes that a verification leaves for one stopped lane.
+const VERIFY_HEADROOM: u32 = 1;
+
 /// Payload of active work. Empty in rows of earlier releases.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ActiveWork {
     v: u32,
     lint_repairs: u32,
+    /// The job that failed, while its retry waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<JudgeRole>,
+    #[serde(default)]
+    retry_count: u32,
+    /// Unix seconds. Absent if the work is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error_code: Option<JudgeFault>,
+    /// The default-branch commit that the failed job read, while its retry waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingDraft>,
 }
 
-fn active_work(issue: u64, key: &str, lint_repairs: u32) -> Work {
-    let active = ActiveWork {
-        v: ACTIVE_VERSION,
-        lint_repairs,
-    };
-    Work {
-        key: key.to_owned(),
-        issue,
-        state: WorkState::Active,
-        payload: json!(active).to_string(),
+/// A draft whose next job has no wake yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingDraft {
+    markdown: String,
+    sha256: String,
+    base_sha: String,
+    draft_round: u32,
+    next: NextJob,
+}
+
+impl PendingDraft {
+    fn is_current(&self, commit: &str) -> bool {
+        self.base_sha == commit && is_unchanged(&self.markdown, &self.sha256)
     }
 }
 
-/// The repairs that the work spent. An unreadable payload counts as `cap`, so it renews nothing.
-fn spent_repairs(work: Option<&Work>, cap: u32) -> u32 {
-    let Some(work) = work.filter(|work| !work.payload.is_empty()) else {
-        return 0;
-    };
-    serde_json::from_str::<ActiveWork>(&work.payload)
-        .ok()
-        .filter(|active| active.v == ACTIVE_VERSION)
-        .map_or(cap, |active| active.lint_repairs)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case", deny_unknown_fields)]
+enum NextJob {
+    Verify {},
+    /// Costs a lint repair.
+    Repair {
+        findings: Vec<Finding>,
+    },
+    /// Costs a draft round.
+    Investigate {
+        findings: Vec<Finding>,
+    },
+    /// Costs a draft round.
+    Revise {
+        findings: Vec<Finding>,
+    },
+}
+
+impl NextJob {
+    fn findings(&self) -> Option<&[Finding]> {
+        match self {
+            Self::Verify {} => None,
+            Self::Repair { findings }
+            | Self::Investigate { findings }
+            | Self::Revise { findings } => Some(findings),
+        }
+    }
+}
+
+impl ActiveWork {
+    /// Returns nothing for a payload that this release cannot read.
+    fn read(work: Option<&Work>) -> Option<Self> {
+        let Some(work) = work.filter(|work| !work.payload.is_empty()) else {
+            return Some(Self {
+                v: ACTIVE_VERSION,
+                ..Self::default()
+            });
+        };
+        serde_json::from_str::<Self>(&work.payload)
+            .ok()
+            .filter(Self::is_consistent)
+    }
+
+    fn is_consistent(&self) -> bool {
+        let waits = self.retry_after.is_some();
+        let has_retried = self.retry_count > 0;
+        let pending = self.pending.as_ref();
+        self.v == ACTIVE_VERSION
+            && self.retry_count as usize <= RETRY_DELAYS_SECS.len()
+            && self.phase.is_some() == waits
+            && self.phase != Some(JudgeRole::Wake)
+            && self.base_sha.is_some() == waits
+            && self.last_error_code.is_some() == has_retried
+            && (!waits || (has_retried && pending.is_none()))
+            && pending.is_none_or(|draft| {
+                (1..=MAX_REFINE_ROUNDS).contains(&draft.draft_round)
+                    && draft.next.findings().is_none_or(|f| !f.is_empty())
+            })
+    }
+
+    /// The same work once its next job starts. A crash after it leaves the work due.
+    fn started(&self) -> Self {
+        Self {
+            phase: None,
+            retry_after: None,
+            base_sha: None,
+            pending: None,
+            ..self.clone()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Round {
+    draft_round: u32,
+    lint_repairs_used: u32,
+    profile: JudgeProfile,
 }
 
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
@@ -131,6 +227,8 @@ enum HoldReason {
     PreviewRefused,
     LintRepairsExhausted,
     RevisionsExhausted,
+    WakesExhausted,
+    CorruptWork,
 }
 
 enum Outcome {
@@ -141,12 +239,9 @@ enum Outcome {
 }
 
 enum Review {
+    Next(NextJob),
     Accepted(VerifiedDraft),
     Held(AlertStatus, HoldReason),
-    /// Costs a lint repair.
-    Malformed(Vec<Finding>),
-    /// Costs a draft round. Holds for the reason if none is left.
-    Rejected(Vec<Finding>, HoldReason),
     Open,
 }
 
@@ -340,7 +435,7 @@ impl TouchAttribution {
 
 fn log_verification(
     subject: &Subject<'_>,
-    (draft_round, lint_repairs_used): (usize, u32),
+    round: Round,
     drafter: &[String],
     verification: &Verification,
 ) {
@@ -348,7 +443,7 @@ fn log_verification(
     tracing::info!(
         target: "foreman_coordinatord::refine",
         issue = subject.issue.number(),
-        draft_round,
+        draft_round = round.draft_round,
         coordinator_route = "unattended_judge",
         verdict = match verification.verdict {
             Verdict::Pass => "pass",
@@ -363,7 +458,7 @@ fn log_verification(
         verifier_only_migration_gate_hit = touches.gates.migration,
         founder_questions = verification.founder_questions,
         investigation_questions = verification.investigation_questions,
-        lint_repairs_used,
+        lint_repairs_used = round.lint_repairs_used,
         "verified a draft"
     );
 }
@@ -411,17 +506,96 @@ fn hold_draft(
     subject: &Subject<'_>,
     status: AlertStatus,
     reason: HoldReason,
-    (draft_round, lint_repairs_used): (usize, u32),
+    round: Round,
 ) -> Outcome {
     tracing::info!(
         target: "foreman_coordinatord::refine",
         issue = subject.issue.number(),
-        draft_round,
-        lint_repairs_used,
+        draft_round = round.draft_round,
+        lint_repairs_used = round.lint_repairs_used,
         hold_reason = <&str>::from(reason),
         "held a draft"
     );
     Outcome::Held(status)
+}
+
+fn active_work(issue: &Admitted, key: &str, active: &ActiveWork) -> Work {
+    Work {
+        key: key.to_owned(),
+        issue: issue.number(),
+        state: WorkState::Active,
+        payload: json!(active).to_string(),
+    }
+}
+
+fn malformed_lane(problem: String) -> Review {
+    let correction = "Correct the `## Foreman` block as `brief.template` shows.";
+    Review::Next(NextJob::Repair {
+        findings: vec![finding(problem, correction)],
+    })
+}
+
+fn question(
+    subject: &Subject<'_>,
+    (key, active): (&str, &ActiveWork),
+    pending: Option<&PendingDraft>,
+    round: Round,
+) -> Question {
+    let mut context = subject.context();
+    let (mut role, mut headroom) = (JudgeRole::Drafter, DRAFT_HEADROOM);
+    if let Some(draft) = pending {
+        let markdown = &draft.markdown;
+        if let Some(findings) = draft.next.findings() {
+            context["correction"] = json!({ "draft_markdown": markdown, "findings": findings });
+        } else {
+            context["draft_markdown"] = json!(markdown);
+            (role, headroom) = (JudgeRole::Verifier, VERIFY_HEADROOM);
+        }
+    }
+    Question {
+        role,
+        profile: round.profile,
+        context,
+        work: Some(active_work(subject.issue, key, &active.started())),
+        headroom,
+    }
+}
+
+fn verified(
+    subject: &Subject<'_>,
+    draft: &PendingDraft,
+    answer: Value,
+    round: Round,
+) -> CoordResult<Review> {
+    let verification = parse_verification(answer)?;
+    let lane = match draft_lane(&draft.markdown) {
+        Ok(lane) => lane,
+        Err(problem) => return Ok(malformed_lane(problem)),
+    };
+    log_verification(subject, round, &lane.touches, &verification);
+    let touches = lane.touches.iter().chain(&verification.touches);
+    let hit = subject.pass.gate.check(touches.map(String::as_str));
+    if let Some(status) = gate_status(hit) {
+        return Ok(Review::Held(status, HoldReason::GatedTouches));
+    }
+    let asks_founder = verification.questions.iter().any(|q| names_founder(q));
+    if verification.founder_questions || asks_founder {
+        let reason = HoldReason::FounderQuestions;
+        return Ok(Review::Held(AlertStatus::NeedsDecision, reason));
+    }
+    let mut findings = verification.findings;
+    if verification.investigation_questions {
+        findings.extend(investigate(verification.questions));
+        return Ok(Review::Next(NextJob::Investigate { findings }));
+    }
+    if verification.verdict == Verdict::Revise {
+        return Ok(Review::Next(NextJob::Revise { findings }));
+    }
+    Ok(Review::Accepted(VerifiedDraft {
+        markdown: draft.markdown.clone(),
+        sha256: draft.sha256.clone(),
+        revision: subject.issue.live.revision.clone(),
+    }))
 }
 
 impl Engine {
@@ -469,21 +643,38 @@ impl Engine {
         let known = self.state.work(&key).await?;
         let draft = match known.as_ref().map(|work| work.state) {
             Some(WorkState::Done | WorkState::Failed) => return Ok(()),
-            Some(WorkState::Verified) => known.as_ref().and_then(stored_draft),
-            Some(WorkState::Active) | None => None,
-        };
-        let draft = match draft {
-            Some(draft) => draft,
-            None => {
-                let cap = self.config.budgets.max_lint_repairs;
-                let work = (key.as_str(), spent_repairs(known.as_ref(), cap));
-                match Box::pin(self.prepare(pass, issue, work)).await? {
+            Some(WorkState::Verified) => {
+                let Some(draft) = known.as_ref().and_then(stored_draft) else {
+                    return self.settle_corrupt(issue, &key).await;
+                };
+                draft
+            }
+            Some(WorkState::Active) | None => {
+                let Some(active) = ActiveWork::read(known.as_ref()) else {
+                    return self.settle_corrupt(issue, &key).await;
+                };
+                if active.retry_after.is_some_and(|at| self.now() < at) {
+                    return Ok(());
+                }
+                match Box::pin(self.prepare(pass, issue, (&key, active))).await? {
                     Some(draft) => draft,
                     None => return Ok(()),
                 }
             }
         };
         self.apply(issue, &key, &draft).await
+    }
+
+    async fn settle_corrupt(&self, issue: &Admitted, key: &str) -> CoordResult<()> {
+        tracing::warn!(
+            target: "foreman_coordinatord::refine",
+            issue = issue.number(),
+            hold_reason = <&str>::from(HoldReason::CorruptWork),
+            "held a draft"
+        );
+        let failed = (WorkState::Failed, String::new());
+        self.settle(issue, key, failed, Some(AlertStatus::NeedsDecision))
+            .await
     }
 
     async fn settle(
@@ -509,7 +700,7 @@ impl Engine {
         &self,
         pass: &Pass,
         issue: &Admitted,
-        (key, lint_repairs): (&str, u32),
+        (key, mut active): (&str, ActiveWork),
     ) -> CoordResult<Option<VerifiedDraft>> {
         if !self.episode_is_active(issue).await? {
             self.hold(issue, "episode", AlertStatus::NeedsDecision)
@@ -525,8 +716,16 @@ impl Engine {
             return Ok(None);
         };
         let subject = subject(pass, issue, brief)?;
-        let failed = (WorkState::Failed, String::new());
-        match Box::pin(self.draft_and_verify(&subject, (key, lint_repairs))).await {
+        if let Some(base) = &active.base_sha {
+            tracing::info!(
+                target: "foreman_coordinatord::refine",
+                issue = issue.number(),
+                retry_count = active.retry_count,
+                base_moved = *base != subject.commit,
+                "retries a refinement"
+            );
+        }
+        match Box::pin(self.draft_and_verify(&subject, (key, &mut active))).await {
             Ok(Outcome::Verified(draft)) => {
                 let payload = serde_json::to_string(&draft)
                     .map_err(|error| CoordError::answer("judge", error))?;
@@ -535,80 +734,198 @@ impl Engine {
                 Ok(Some(draft))
             }
             Ok(Outcome::Held(status)) => {
+                let failed = (WorkState::Failed, String::new());
                 self.settle(issue, key, failed, Some(status)).await?;
                 Ok(None)
             }
             Ok(Outcome::Open) => Ok(None),
-            Err(CoordError::Judge(error)) if error.settles_work() => {
+            Err(CoordError::Judge(error)) => {
+                let Some(fault) = error.fault() else {
+                    return Err(error.into());
+                };
                 log_declined(issue.number(), "refinement", &error);
-                let status = Some(AlertStatus::NeedsDecision);
-                self.settle(issue, key, failed, status).await?;
+                active.last_error_code = Some(fault);
+                active.base_sha = Some(subject.commit);
+                self.retry_later(issue, key, active).await?;
                 Ok(None)
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn draft_and_verify(
+    /// Schedules the next retry, or settles the work if no retry or no wake for one is left.
+    async fn retry_later(
         &self,
-        subject: &Subject<'_>,
-        (key, mut lint_repairs): (&str, u32),
-    ) -> CoordResult<Outcome> {
-        let mut correction = Value::Null;
-        let mut draft_round = 1;
-        loop {
-            let mut context = subject.context();
-            if !correction.is_null() {
-                context["correction"] = correction;
+        issue: &Admitted,
+        key: &str,
+        mut active: ActiveWork,
+    ) -> CoordResult<()> {
+        let used = self.state.issue_wakes(issue.number()).await?;
+        let left = self.config.budgets.max_wakes_per_issue.saturating_sub(used);
+        let delay = RETRY_DELAYS_SECS.get(active.retry_count as usize);
+        let status = match delay {
+            None => Some(AlertStatus::NeedsDecision),
+            Some(_) if left <= DRAFT_HEADROOM => Some(AlertStatus::BudgetExhausted),
+            Some(delay) => {
+                active.retry_count += 1;
+                active.retry_after = Some(self.now() + delay);
+                None
             }
-            let work = Some(active_work(subject.issue.number(), key, lint_repairs));
-            let question = (JudgeRole::Drafter, context);
-            let Some(answer) = self.ask_about(subject, question, work).await? else {
-                return Ok(Outcome::Open);
-            };
-            let markdown = parse_draft(answer)?;
-            let spent = (draft_round, lint_repairs);
-            let held = |status, reason| Ok(hold_draft(subject, status, reason, spent));
-            let findings = match Box::pin(self.review(subject, &markdown, spent)).await? {
-                Review::Accepted(draft) => return Ok(Outcome::Verified(draft)),
-                Review::Open => return Ok(Outcome::Open),
-                Review::Held(status, reason) => return held(status, reason),
-                Review::Malformed(findings) => {
-                    if lint_repairs >= self.config.budgets.max_lint_repairs {
-                        let reason = HoldReason::LintRepairsExhausted;
-                        return held(AlertStatus::NeedsDecision, reason);
-                    }
-                    lint_repairs += 1;
-                    findings
-                }
-                Review::Rejected(findings, reason) => {
-                    if draft_round >= MAX_DRAFTS {
-                        return held(AlertStatus::NeedsDecision, reason);
-                    }
-                    draft_round += 1;
-                    findings
-                }
-            };
-            correction = json!({ "draft_markdown": markdown, "findings": findings });
+        };
+        tracing::warn!(
+            target: "foreman_coordinatord::refine",
+            issue = issue.number(),
+            retry_count = active.retry_count,
+            retry_after = active.retry_after,
+            last_error_code = active.last_error_code.map(<&str>::from),
+            is_settled = status.is_some(),
+            "a judge failed"
+        );
+        let outcome = if status.is_some() {
+            (WorkState::Failed, String::new())
+        } else {
+            (WorkState::Active, json!(active).to_string())
+        };
+        self.settle(issue, key, outcome, status).await
+    }
+
+    fn profile(&self, active: &ActiveWork, draft_round: u32) -> JudgeProfile {
+        let was_unfit = active.retry_count > 0
+            && matches!(
+                active.last_error_code,
+                Some(JudgeFault::TimedOut | JudgeFault::InvalidAnswer)
+            );
+        let is_last = draft_round >= self.config.budgets.max_refine_rounds;
+        if self.config.fallback_judge.is_some() && (is_last || was_unfit) {
+            JudgeProfile::Fallback
+        } else {
+            JudgeProfile::Primary
         }
     }
 
-    async fn ask_about(
+    /// Charges the job of `pending`, or returns the cap that forbids it.
+    fn charge(
         &self,
-        subject: &Subject<'_>,
-        question: (JudgeRole, Value),
-        work: Option<Work>,
-    ) -> CoordResult<Option<Value>> {
-        let checkout = (subject.commit.as_str(), &subject.pass.source);
-        self.ask(subject.issue, question, work, checkout).await
+        spent: Round,
+        active: &ActiveWork,
+        pending: Option<&PendingDraft>,
+    ) -> Result<Round, HoldReason> {
+        let Some(draft) = pending else {
+            return Ok(spent);
+        };
+        let (rounds, repairs) = match draft.next {
+            NextJob::Verify {} => return Ok(spent),
+            NextJob::Repair { .. } => (0, 1),
+            NextJob::Investigate { .. } | NextJob::Revise { .. } => (1, 0),
+        };
+        let draft_round = spent.draft_round.saturating_add(rounds);
+        let lint_repairs_used = spent.lint_repairs_used.saturating_add(repairs);
+        let budgets = self.config.budgets;
+        let is_over_rounds = draft_round > budgets.max_refine_rounds;
+        match draft.next {
+            NextJob::Investigate { .. } if is_over_rounds => {
+                Err(HoldReason::InvestigationQuestions)
+            }
+            NextJob::Revise { .. } if is_over_rounds => Err(HoldReason::RevisionsExhausted),
+            _ if lint_repairs_used > budgets.max_lint_repairs => {
+                Err(HoldReason::LintRepairsExhausted)
+            }
+            _ if is_over_rounds => Err(HoldReason::RevisionsExhausted),
+            _ => Ok(Round {
+                draft_round,
+                lint_repairs_used,
+                profile: self.profile(active, draft_round),
+            }),
+        }
     }
 
-    async fn review(
+    async fn draft_and_verify(
         &self,
         subject: &Subject<'_>,
-        markdown: &str,
-        spent: (usize, u32),
-    ) -> CoordResult<Review> {
+        (key, active): (&str, &mut ActiveWork),
+    ) -> CoordResult<Outcome> {
+        let stored = active.pending.take();
+        let mut pending = stored.filter(|draft| draft.is_current(&subject.commit));
+        loop {
+            let draft_round = pending.as_ref().map_or(1, |draft| draft.draft_round);
+            let spent = Round {
+                draft_round,
+                lint_repairs_used: active.lint_repairs,
+                profile: self.profile(active, draft_round),
+            };
+            let held = |status, reason| Ok(hold_draft(subject, status, reason, spent));
+            let round = match self.charge(spent, active, pending.as_ref()) {
+                Ok(round) => round,
+                Err(reason) => return held(AlertStatus::NeedsDecision, reason),
+            };
+            let before = active.clone();
+            active.lint_repairs = round.lint_repairs_used;
+            let question = question(subject, (key, active), pending.as_ref(), round);
+            let role = question.role;
+            active.phase = Some(role);
+            let checkout = (subject.commit.as_str(), &subject.pass.source);
+            let answer = match self.ask(subject.issue, question, checkout).await? {
+                Ok(answer) => answer,
+                Err(Cap::DailyWakes) => {
+                    self.defer(subject.issue, key, before, pending).await?;
+                    return Ok(Outcome::Open);
+                }
+                Err(Cap::IssueWakes | Cap::LaneAttempts) => {
+                    return held(AlertStatus::BudgetExhausted, HoldReason::WakesExhausted);
+                }
+            };
+            let (markdown, review) = match pending {
+                Some(draft) if role == JudgeRole::Verifier => {
+                    let review = verified(subject, &draft, answer, round)?;
+                    (draft.markdown, review)
+                }
+                _ => {
+                    let markdown = parse_draft(answer)?;
+                    let review = self.review(subject, &markdown).await?;
+                    (markdown, review)
+                }
+            };
+            pending = match review {
+                Review::Next(next) => Some(PendingDraft {
+                    sha256: sha256_hex(markdown.as_bytes()),
+                    markdown,
+                    base_sha: subject.commit.clone(),
+                    draft_round: round.draft_round,
+                    next,
+                }),
+                Review::Accepted(draft) => return Ok(Outcome::Verified(draft)),
+                Review::Open => return Ok(Outcome::Open),
+                Review::Held(status, reason) => {
+                    return Ok(hold_draft(subject, status, reason, round));
+                }
+            };
+        }
+    }
+
+    /// Keeps a draft for the next day, together with the alert. Work without one stays as stored.
+    async fn defer(
+        &self,
+        issue: &Admitted,
+        key: &str,
+        active: ActiveWork,
+        pending: Option<PendingDraft>,
+    ) -> CoordResult<()> {
+        if pending.is_none() {
+            return self.report_exhausted(issue, Cap::DailyWakes).await;
+        }
+        let deferred = ActiveWork {
+            pending,
+            ..active.started()
+        };
+        let work = active_work(issue, key, &deferred);
+        let alert = self.exhausted_alert(issue, Cap::DailyWakes);
+        self.state
+            .settle_work(work, Some(alert), self.now())
+            .await?;
+        Ok(())
+    }
+
+    async fn review(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Review> {
         let lane = draft_lane(markdown);
         if let Ok(lane) = &lane {
             let hit = subject
@@ -628,26 +945,17 @@ impl Engine {
                 ));
             }
             DraftQuestions::Investigation(questions) => {
-                return Ok(Review::Rejected(
-                    investigate(questions).collect(),
-                    HoldReason::InvestigationQuestions,
-                ));
+                let findings = investigate(questions).collect();
+                return Ok(Review::Next(NextJob::Investigate { findings }));
             }
         }
-        let lane = match lane {
-            Ok(lane) => lane,
-            Err(problem) => {
-                let correction = "Correct the `## Foreman` block as `brief.template` shows.";
-                return Ok(Review::Malformed(vec![finding(problem, correction)]));
-            }
-        };
-        if let Some(refused) = self.preview(subject, markdown).await? {
-            return Ok(refused);
+        if let Err(problem) = lane {
+            return Ok(malformed_lane(problem));
         }
-        self.verify(subject, markdown, &lane, spent).await
+        self.preview(subject, markdown).await
     }
 
-    async fn preview(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Option<Review>> {
+    async fn preview(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Review> {
         let number = subject.issue.number();
         let revision = &subject.issue.live.revision;
         let result = self
@@ -655,62 +963,18 @@ impl Engine {
             .refine_preview(number, markdown, revision)
             .await?;
         if result.action == RefineAction::Applied {
-            return Ok(None);
+            return Ok(Review::Next(NextJob::Verify {}));
         }
         let findings = refusals(&result);
         let messages: Vec<_> = findings.iter().map(|f| f.evidence.as_str()).collect();
         log_declined(number, "preview", &messages.join("; "));
         let held = |status| Review::Held(status, HoldReason::PreviewRefused);
-        Ok(Some(match Refusal::of(&result) {
-            Refusal::Repair => Review::Malformed(findings),
+        Ok(match Refusal::of(&result) {
+            Refusal::Repair => Review::Next(NextJob::Repair { findings }),
             Refusal::Defer => Review::Open,
             Refusal::Hold => held(AlertStatus::NeedsDecision),
             Refusal::HoldForUi => held(AlertStatus::UiQaRequired),
-        }))
-    }
-
-    async fn verify(
-        &self,
-        subject: &Subject<'_>,
-        markdown: &str,
-        lane: &ForemanLane,
-        spent: (usize, u32),
-    ) -> CoordResult<Review> {
-        let sha256 = sha256_hex(markdown.as_bytes());
-        let mut context = subject.context();
-        context["draft_markdown"] = json!(markdown);
-        let Some(answer) = self
-            .ask_about(subject, (JudgeRole::Verifier, context), None)
-            .await?
-        else {
-            return Ok(Review::Open);
-        };
-        let verification = parse_verification(answer)?;
-        log_verification(subject, spent, &lane.touches, &verification);
-        let touches = lane.touches.iter().chain(&verification.touches);
-        let hit = subject.pass.gate.check(touches.map(String::as_str));
-        if let Some(status) = gate_status(hit) {
-            return Ok(Review::Held(status, HoldReason::GatedTouches));
-        }
-        let asks_founder = verification.questions.iter().any(|q| names_founder(q));
-        if verification.founder_questions || asks_founder {
-            let reason = HoldReason::FounderQuestions;
-            return Ok(Review::Held(AlertStatus::NeedsDecision, reason));
-        }
-        let mut findings = verification.findings;
-        if verification.investigation_questions {
-            findings.extend(investigate(verification.questions));
-            let reason = HoldReason::InvestigationQuestions;
-            return Ok(Review::Rejected(findings, reason));
-        }
-        if verification.verdict == Verdict::Revise {
-            return Ok(Review::Rejected(findings, HoldReason::RevisionsExhausted));
-        }
-        Ok(Review::Accepted(VerifiedDraft {
-            markdown: markdown.to_owned(),
-            sha256,
-            revision: subject.issue.live.revision.clone(),
-        }))
+        })
     }
 
     async fn apply(&self, issue: &Admitted, key: &str, draft: &VerifiedDraft) -> CoordResult<()> {

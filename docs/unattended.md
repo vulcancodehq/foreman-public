@@ -41,7 +41,16 @@ telegram:
   chat_id: 1000
 ```
 
-Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `budgets.max_lint_repairs` (`2`, from `0` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
+Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `fallback_judge`, `budgets.max_lint_repairs` (`2`, from `0` to `4`), `budgets.max_refine_rounds` (`2`, from `1` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
+
+`fallback_judge` names a second model for refinements. It takes `harness` (`claude` or `codex`), `model`, and optionally `effort` and an absolute `command`. It runs as `judge.user` with the same home, checkout and time limit, so it needs no other `sudo` rule, but that account needs a login for it.
+
+```yaml
+fallback_judge:
+  harness: codex
+  model: gpt-6.3-astra
+  effort: high
+```
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
 
@@ -84,9 +93,14 @@ The daemon follows the events of `foremand` and derives the due work again after
 
 - **Refinement.** One job drafts the lane specification, `foremand` previews it without a write, and a fresh job verifies the draft that passed. The daemon applies exactly the verified bytes to the revision that was verified.
   - A mechanical refusal, such as an invalid `## Foreman` block or a missing evidence plan, returns to the drafter before any verification. `max_lint_repairs` caps these repairs for each issue revision, also across passes and restarts.
-  - Findings of the verifier and `Investigation:` questions, which the repository can answer, share one further correction.
+  - Findings of the verifier and `Investigation:` questions, which the repository can answer, return to the drafter in a new round. `max_refine_rounds` caps the rounds, with the first draft.
   - A `Founder call:`, an unrecognized open question, a planned file that needs the founder and any other refusal go to the founder at once.
   - If the issue or the default branch moved, or `foremand` does not know the default-branch commit, the daemon drafts again in a later pass.
+  - If a judge times out, cannot run or gives an unusable answer, the daemon drafts again after 5 minutes, then after 30 minutes, then after 2 hours. The schedule survives a restart. A fourth failure of the same issue revision raises `needs_decision`.
+  - `fallback_judge` drafts and verifies the last round, and every round after a timeout or an unusable answer. If `max_refine_rounds` is `1`, it does every refinement.
+  - Every draft needs 3 wakes left for the issue: for itself, its verification and one stopped lane. A verification needs 2. Otherwise the daemon raises `budget_exhausted` and leaves the issue revision, so a `max_wakes_per_issue` below `3` allows no refinement.
+  - If the daily wakes are used up, the work continues on the next UTC day. A draft that waits for its verification or correction is kept, unless the default branch moves. A kept correction still obeys `max_lint_repairs` and `max_refine_rounds` if you lower them.
+  - Stored work that the daemon cannot read raises `needs_decision` and starts no judge.
 - **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
 - **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
 - **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.
@@ -95,6 +109,10 @@ The daemon follows the events of `foremand` and derives the due work again after
 Planned files and the whole diff are compared with the `visual_qa` policy, `migration_paths` and added schema statements. A match, or a diff that cannot be read in full, goes to the founder. A patch with fewer lines than its file changed counts as not read in full.
 
 A schema statement counts as changed if any of its lines is added or removed. It lasts until a `;` outside a dollar-quoted body, or until the end of the diff hunk, so other changes after a statement without `;` also go to the founder. GitHub shows only a few lines around a change. The daemon cannot recognize a changed line of inline SQL when the start of its statement lies above them. Keep schema statements in files that `migration_paths` covers.
+
+The daemon does not try a refinement again after it gave up on it. To queue it again, edit the issue body, which makes a new revision. This also applies to refinements that an earlier release gave up on after one failure. The wakes of an issue count over all its revisions, so raise `max_wakes_per_issue` if they are used up.
+
+Before you downgrade to a release without these retries, run `drain`, and wait until `open_judges` is `0`. An older release ignores the wait of a scheduled retry and drafts at once after `undrain`.
 
 If a judge survives the attempt to end it, the daemon raises `circuit_breaker` and starts no other judge. A restart or an emergency stop tries to end it again.
 

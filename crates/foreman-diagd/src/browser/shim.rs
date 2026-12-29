@@ -12,15 +12,28 @@ use foreman_runtime::subprocess::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::usage::TabOpening;
 use super::{BrowserError, BrowserError as BE};
 
 const MAX_LINE: u64 = MAX_ARTIFACT_FRAME_BYTES as u64;
 const MAX_STDERR: usize = 64 * 1024;
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, BrowserError>>>;
+struct PendingCall {
+    reply: oneshot::Sender<Result<Value, BrowserError>>,
+    opening: Option<TabOpening>,
+}
+
+impl PendingCall {
+    fn settle(self, result: Result<Value, BrowserError>) {
+        drop(self.opening);
+        let _ = self.reply.send(result);
+    }
+}
+
+type PendingMap = HashMap<u64, PendingCall>;
 type Pending = Arc<StdMutex<PendingMap>>;
 
 fn lock_pending(p: &Pending) -> std::sync::MutexGuard<'_, PendingMap> {
@@ -80,10 +93,16 @@ impl Drop for ShimChild {
 #[derive(Clone)]
 pub(super) struct ShimClient {
     writer_tx: mpsc::Sender<Vec<u8>>,
+    next_id: Arc<AtomicU64>,
     pending: Pending,
+    output_open: watch::Receiver<()>,
 }
 
 impl ShimClient {
+    pub(super) async fn exited(mut self) {
+        while self.output_open.changed().await.is_ok() {}
+    }
+
     pub(super) fn same_process(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
@@ -111,13 +130,19 @@ impl ShimProc {
         let err_io = process.child.stderr.take().ok_or_else(missing)?;
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let (writer_tx, writer) = spawn_writer(stdin, Arc::clone(&pending));
-        let reader = spawn_router(stdout, Arc::clone(&pending));
+        let (output_guard, output_open) = watch::channel(());
+        let reader = spawn_router(stdout, Arc::clone(&pending), output_guard);
         let stderr = tokio::spawn(async move {
             let bytes = drain_bounded_to_eof(err_io, MAX_STDERR).await;
             String::from_utf8_lossy(&bytes).trim().to_owned()
         });
         Ok(Self {
-            client: ShimClient { writer_tx, pending },
+            client: ShimClient {
+                writer_tx,
+                next_id: Arc::default(),
+                pending,
+                output_open,
+            },
             process,
             reader,
             writer,
@@ -127,7 +152,7 @@ impl ShimProc {
 
     pub(super) fn is_alive(&self) -> bool {
         matches!(child_has_exited(&self.process.child), Ok(false))
-            && !self.reader.is_finished()
+            && self.client.output_open.has_changed().is_ok()
             && !self.writer.is_finished()
     }
 
@@ -148,8 +173,8 @@ fn spawn_writer(
     let handle = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
-                for (_, p) in lock_pending(&pending).drain() {
-                    let _ = p.send(Err(BE::Closed("shim stdin write failed".into())));
+                for (_, call) in lock_pending(&pending).drain() {
+                    call.settle(Err(BE::Closed("shim stdin write failed".into())));
                 }
                 break;
             }
@@ -158,8 +183,13 @@ fn spawn_writer(
     (tx, handle)
 }
 
-fn spawn_router(stdout: tokio::process::ChildStdout, pending: Pending) -> JoinHandle<()> {
+fn spawn_router(
+    stdout: tokio::process::ChildStdout,
+    pending: Pending,
+    output_guard: watch::Sender<()>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let _output_guard = output_guard;
         let (mut reader, mut buf) = (BufReader::new(stdout), Vec::new());
         loop {
             buf.clear();
@@ -177,7 +207,7 @@ fn spawn_router(stdout: tokio::process::ChildStdout, pending: Pending) -> JoinHa
             let Some(id) = v.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            if let Some(tx) = lock_pending(&pending).remove(&id) {
+            if let Some(call) = lock_pending(&pending).remove(&id) {
                 let r = if v.get("ok").and_then(Value::as_bool) == Some(true) {
                     Ok(v.get("value").cloned().unwrap_or(Value::Null))
                 } else {
@@ -185,37 +215,39 @@ fn spawn_router(stdout: tokio::process::ChildStdout, pending: Pending) -> JoinHa
                     let m = v["error"]["message"].as_str().unwrap_or("unknown").into();
                     Err(BE::ShimRpc(c, m))
                 };
-                let _ = tx.send(r);
+                call.settle(r);
             }
         }
-        for (_, tx) in lock_pending(&pending).drain() {
-            let _ = tx.send(Err(BE::Closed("shim stdout closed".into())));
+        for (_, call) in lock_pending(&pending).drain() {
+            call.settle(Err(BE::Closed("shim stdout closed".into())));
         }
     })
 }
 
 impl ShimClient {
+    /// Holds `opening` until the shim answers or exits, even if the caller stops waiting.
     pub(super) async fn call(
         &self,
-        next_id: &AtomicU64,
         op: &str,
         params: Value,
         to: Duration,
+        opening: Option<TabOpening>,
     ) -> Result<Value, BrowserError> {
-        let id = next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock_pending(&self.pending).insert(id, tx);
-        let mut guard = PendingCleanupGuard {
-            pending: Arc::clone(&self.pending),
-            id,
-            armed: true,
-        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut raw = serde_json::to_vec(&json!({ "id": id, "op": op, "params": params }))
             .map_err(|e| BE::InvalidParam(e.to_string()))?;
         raw.push(b'\n');
-        if self.writer_tx.send(raw).await.is_err() {
+        let Ok(permit) = self.writer_tx.reserve().await else {
             return Err(BE::Closed("shim writer closed".into()));
-        }
+        };
+        let (reply, rx) = oneshot::channel();
+        let mut guard = PendingCleanupGuard {
+            pending: Arc::clone(&self.pending),
+            id,
+            armed: opening.is_none(),
+        };
+        lock_pending(&self.pending).insert(id, PendingCall { reply, opening });
+        permit.send(raw);
         match tokio::time::timeout(to, rx).await {
             Ok(Ok(res)) => {
                 guard.disarm();

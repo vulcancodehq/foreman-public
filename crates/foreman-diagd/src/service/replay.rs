@@ -18,6 +18,7 @@ use super::jobs::Cancellation;
 use super::{DiagService, check_cancelled, err};
 use crate::browser::{
     BrowserError, BrowserShimDriver, BrowserStep, DEFAULT_FIXED_CLOCK_ISO, OpenTabRequest,
+    WarmShimLease,
 };
 use crate::recipe::{BrowserProfile, BrowserTheme, ChecksRecipe, MAX_RECIPE_BYTES};
 use crate::rpc::{
@@ -92,9 +93,10 @@ impl DiagService {
                 .await
                 .map_err(|error| err(ERR_WORKSPACE_ERROR, error))?;
             check_cancelled(&cancel)?;
-            self.warm_browser(&profile).await?;
-            check_cancelled(&cancel)?;
-            let ctx = self.tab_context(p, profile, origin, Instant::now() + budget);
+            let deadline = Instant::now() + budget;
+            let _lease =
+                before_deadline(deadline, &mut cancel, self.warm_browser(&profile)).await?;
+            let ctx = self.tab_context(p, profile, origin, deadline);
             let (scenarios, timed_out) =
                 run_scenarios(ctx, &specs, &ws, &mut cancel, self.replay_grace()).await?;
             ReplayOutcome::new(scenarios, timed_out, &ws)
@@ -189,7 +191,7 @@ impl DiagService {
                 app.drive(check, spec.state.as_ref(), deadline, cancel)
                     .await?;
             }
-            before_deadline(deadline, cancel, self.warm_browser(&ctx.prof)).await?;
+            let _lease = before_deadline(deadline, cancel, self.warm_browser(&ctx.prof)).await?;
             let (captured, expired) = run_scenarios(
                 ctx.clone(),
                 std::slice::from_ref(spec),
@@ -260,11 +262,10 @@ impl DiagService {
         Ok(())
     }
 
-    async fn warm_browser(&self, profile: &BrowserProfile) -> Result<(), RpcError> {
+    async fn warm_browser(&self, profile: &BrowserProfile) -> Result<WarmShimLease, RpcError> {
         self.browser
-            .ensure_warm(profile)
+            .lease_warm(profile)
             .await
-            .map(drop)
             .map_err(|error| err(ERR_BROWSER_ERROR, error))
     }
 
@@ -397,7 +398,7 @@ async fn before_deadline<T>(
     tokio::select! {
         biased;
         reason = cancellation_reason(cancel) => Err(err(ERR_CANCELLED, reason)),
-        result = timeout_at(deadline, work) => result.map_err(|_| err(ERR_WORKSPACE_ERROR, "recipe replay deadline expired"))?,
+        result = timeout_at(deadline, work) => result.map_err(|_| err(ERR_WORKSPACE_ERROR, "replay deadline expired"))?,
     }
 }
 
@@ -502,6 +503,14 @@ struct TabCtx {
     deadline: Instant,
 }
 
+struct TabRelease<'a>(&'a dyn BrowserShimDriver, String);
+
+impl Drop for TabRelease<'_> {
+    fn drop(&mut self) {
+        self.0.release_tab(&self.1);
+    }
+}
+
 async fn run_tab(
     c: Arc<TabCtx>,
     sc: ReplayScenarioSpec,
@@ -538,6 +547,7 @@ async fn run_tab_inner(
         }
     };
     let client_tab_id = format!("tab-{}", Uuid::new_v4());
+    let _release = TabRelease(c.browser.as_ref(), client_tab_id.clone());
     let req = OpenTabRequest {
         tab_id: Some(client_tab_id.clone()),
         app_origin: c.origin.clone(),

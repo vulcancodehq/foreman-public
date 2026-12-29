@@ -1,22 +1,26 @@
 mod origin;
 mod shim;
+mod usage;
 
 pub use origin::{
     validate_app_origin, validate_app_origin_with_allowlist, validate_same_origin_target,
     validate_same_origin_target_with_allowlist,
 };
 use shim::{ShimClient, ShimProc};
+pub use usage::WarmShimLease;
+use usage::{TabOperation, Usage};
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -156,6 +160,16 @@ pub trait BrowserShimDriver: Send + Sync {
         &'a self,
         profile: &'a BrowserProfile,
     ) -> BoxFuture<'a, Result<WarmBrowserInfo, BrowserError>>;
+    /// Warms the shim like `ensure_warm` and blocks version switches until the lease drops.
+    fn lease_warm<'a>(
+        &'a self,
+        profile: &'a BrowserProfile,
+    ) -> BoxFuture<'a, Result<WarmShimLease, BrowserError>> {
+        Box::pin(async move {
+            self.ensure_warm(profile).await?;
+            Ok(WarmShimLease::default())
+        })
+    }
     fn open_tab<'a>(
         &'a self,
         req: OpenTabRequest,
@@ -166,8 +180,21 @@ pub trait BrowserShimDriver: Send + Sync {
         step: &'a BrowserStep,
     ) -> BoxFuture<'a, Result<BrowserStepResult, BrowserError>>;
     fn close_tab<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), BrowserError>>;
+    /// Stops counting an abandoned tab as active without contacting the shim. Callers must not
+    /// reuse the ids of tabs they release this way.
+    fn release_tab(&self, _tab_id: &str) {}
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserError>>;
     fn is_warm(&self) -> bool;
+}
+
+fn validate_tab_id(tab_id: &str) -> Result<(), BrowserError> {
+    if !tab_id.is_empty() && tab_id.bytes().all(|byte| byte.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(BE::InvalidParam(format!(
+            "tab_id must be printable ASCII without spaces: {tab_id:?}"
+        )))
+    }
 }
 
 struct WarmShim {
@@ -188,9 +215,10 @@ pub struct OsPlaywrightShimDriver {
     allowed_origins: Vec<String>,
     grace: Duration,
     rpc_timeout: Duration,
-    next_id: AtomicU64,
     warm: AtomicBool,
+    warm_turn: AsyncMutex<()>,
     state: AsyncMutex<Option<WarmShim>>,
+    usage: Usage,
 }
 
 impl OsPlaywrightShimDriver {
@@ -207,9 +235,10 @@ impl OsPlaywrightShimDriver {
             allowed_origins: cfg.allowed_app_origins.clone(),
             grace: Duration::from_secs(cfg.cleanup_grace_secs),
             rpc_timeout: RPC_TIMEOUT,
-            next_id: AtomicU64::new(1),
             warm: AtomicBool::new(false),
+            warm_turn: AsyncMutex::new(()),
             state: AsyncMutex::new(None),
+            usage: Usage::default(),
         }
     }
 
@@ -252,11 +281,7 @@ impl OsPlaywrightShimDriver {
             "browser_version": p.browser_version,
             "playwright_package_path": package,
         });
-        let value = match proc
-            .client
-            .call(&self.next_id, "init", init, RPC_TIMEOUT)
-            .await
-        {
+        let value = match proc.client.call("init", init, RPC_TIMEOUT, None).await {
             Ok(value) => value,
             Err(error) => {
                 let stderr = proc.stop(self.grace).await.await.unwrap_or_default();
@@ -279,6 +304,7 @@ impl OsPlaywrightShimDriver {
     async fn clear_proc(&self, slot: &mut Option<WarmShim>) {
         if let Some(warm) = slot.take() {
             self.warm.store(false, Ordering::SeqCst);
+            self.usage.retire();
             warm.proc.stop(self.grace).await.abort();
         }
     }
@@ -293,72 +319,99 @@ impl OsPlaywrightShimDriver {
         }
     }
 
-    async fn recover_timed_out_tab(
-        &self,
-        client: &ShimClient,
-        op: &str,
-        tab_id: Option<&str>,
-    ) -> bool {
-        if matches!(op, "close_tab" | "ping" | "shutdown") {
+    async fn recover_timed_out_tab(&self, client: &ShimClient, op: &str, tab_id: &str) -> bool {
+        if op == "close_tab" {
             return false;
         }
-        if let Some(tab_id) = tab_id
-            && client
-                .call(
-                    &self.next_id,
-                    "close_tab",
-                    json!({ "tab_id": tab_id }),
-                    HEALTH_PING_TIMEOUT,
-                )
-                .await
-                .is_err()
-        {
-            return false;
+        for (op, params) in [
+            ("close_tab", json!({ "tab_id": tab_id })),
+            ("ping", json!({})),
+        ] {
+            let reply = client.call(op, params, HEALTH_PING_TIMEOUT, None);
+            if reply.await.is_err() {
+                return false;
+            }
         }
-        client
-            .call(&self.next_id, "ping", json!({}), HEALTH_PING_TIMEOUT)
-            .await
-            .is_ok()
+        true
     }
 
-    async fn call<T: serde::de::DeserializeOwned>(
+    async fn warm_for(
         &self,
+        p: &BrowserProfile,
+    ) -> Result<(WarmBrowserInfo, WarmShimLease), BrowserError> {
+        let wanted = (p.playwright_version.clone(), p.browser_version.clone());
+        let _turn = self.warm_turn.lock().await;
+        let mut child_exits = signal(SignalKind::child())?;
+        loop {
+            let client = {
+                let mut state = self.state.lock().await;
+                if self.usage.is_closed() {
+                    return Err(BE::Closed("driver shut down".into()));
+                }
+                let alive = state.as_ref().filter(|warm| warm.proc.is_alive());
+                if let Some(warm) = alive.filter(|warm| warm.key == wanted) {
+                    return Ok((warm.info.clone(), self.usage.lease()));
+                }
+                if let Some(warm) = alive.filter(|_| !self.usage.is_idle()) {
+                    warm.proc.client.clone()
+                } else {
+                    self.clear_proc(&mut state).await;
+                    let warm = self.spawn(p).await?;
+                    let info = warm.info.clone();
+                    *state = Some(warm);
+                    self.warm.store(true, Ordering::SeqCst);
+                    return Ok((info, self.usage.lease()));
+                }
+            };
+            tokio::select! {
+                () = self.usage.wait_idle() => {}
+                () = client.exited() => {}
+                _ = child_exits.recv() => {}
+            }
+        }
+    }
+
+    async fn checkout(&self) -> Result<(ShimClient, WarmShimLease), BrowserError> {
+        let mut state = self.state.lock().await;
+        match state.as_ref() {
+            Some(warm) if warm.proc.is_alive() => {
+                Ok((warm.proc.client.clone(), self.usage.lease()))
+            }
+            Some(_) => {
+                self.clear_proc(&mut state).await;
+                Err(BE::Closed("shim exited".into()))
+            }
+            None => Err(BE::Closed("not initialized".into())),
+        }
+    }
+
+    async fn call_tab<T: serde::de::DeserializeOwned>(
+        &self,
+        client: &ShimClient,
+        operation: &mut TabOperation<'_>,
         op: &str,
         params: Value,
     ) -> Result<T, BrowserError> {
-        let client = {
-            let mut state = self.state.lock().await;
-            match state.as_ref() {
-                Some(warm) if warm.proc.is_alive() => warm.proc.client.clone(),
-                Some(_) => {
-                    self.clear_proc(&mut state).await;
-                    return Err(BE::Closed("shim exited".into()));
-                }
-                None => return Err(BE::Closed("not initialized".into())),
-            }
-        };
-        let tab_id = params
-            .get("tab_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match client
-            .call(&self.next_id, op, params, self.rpc_timeout)
-            .await
-        {
+        let opening = operation.take_opening();
+        match client.call(op, params, self.rpc_timeout, opening).await {
             Ok(value) => serde_json::from_value(value)
                 .map_err(|e| BE::ShimRpc(format!("bad_{op}"), e.to_string())),
             Err(error) => {
                 let clear = match error {
                     BE::Closed(_) | BE::Io(_) => true,
                     BE::Timeout(_) => {
-                        !self
-                            .recover_timed_out_tab(&client, op, tab_id.as_deref())
-                            .await
+                        let recovered = self
+                            .recover_timed_out_tab(client, op, operation.tab_id())
+                            .await;
+                        if recovered {
+                            operation.set_ends_tab(true);
+                        }
+                        !recovered
                     }
                     _ => false,
                 };
                 if clear {
-                    self.clear_if_current(&client).await;
+                    self.clear_if_current(client).await;
                 }
                 Err(error)
             }
@@ -372,19 +425,18 @@ impl BrowserShimDriver for OsPlaywrightShimDriver {
         p: &'a BrowserProfile,
     ) -> BoxFuture<'a, Result<WarmBrowserInfo, BrowserError>> {
         Box::pin(async move {
-            let wanted = (p.playwright_version.clone(), p.browser_version.clone());
-            let mut g = self.state.lock().await;
-            if let Some(cur) = g.as_mut() {
-                if cur.proc.is_alive() && cur.key == wanted {
-                    return Ok(cur.info.clone());
-                }
-                self.clear_proc(&mut g).await;
-            }
-            let proc = self.spawn(p).await?;
-            let info = proc.info.clone();
-            *g = Some(proc);
-            self.warm.store(true, Ordering::SeqCst);
+            let (info, _lease) = self.warm_for(p).await?;
             Ok(info)
+        })
+    }
+
+    fn lease_warm<'a>(
+        &'a self,
+        p: &'a BrowserProfile,
+    ) -> BoxFuture<'a, Result<WarmShimLease, BrowserError>> {
+        Box::pin(async move {
+            let (_, lease) = self.warm_for(p).await?;
+            Ok(lease)
         })
     }
 
@@ -395,11 +447,29 @@ impl BrowserShimDriver for OsPlaywrightShimDriver {
         Box::pin(async move {
             req.app_origin =
                 validate_app_origin_with_allowlist(&req.app_origin, &self.allowed_origins)?;
-            if req.tab_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                req.tab_id = Some(format!("tab-{}", Uuid::new_v4()));
-            }
+            let tab_id = req
+                .tab_id
+                .take()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| format!("tab-{}", Uuid::new_v4()));
+            validate_tab_id(&tab_id)?;
+            req.tab_id = Some(tab_id.clone());
             let params = serde_json::to_value(&req).map_err(|e| BE::InvalidParam(e.to_string()))?;
-            self.call("open_tab", params).await
+            let (client, lease) = self.checkout().await?;
+            let Some(mut operation) = lease.open_tab(&tab_id) else {
+                return Err(BE::ShimRpc("duplicate_tab".into(), tab_id));
+            };
+            let tab: TabHandle = self
+                .call_tab(&client, &mut operation, "open_tab", params)
+                .await?;
+            if tab.tab_id != tab_id {
+                return Err(BE::ShimRpc(
+                    "bad_open_tab".into(),
+                    format!("requested tab {tab_id:?}, shim returned {:?}", tab.tab_id),
+                ));
+            }
+            operation.set_ends_tab(false);
+            Ok(tab)
         })
     }
 
@@ -409,16 +479,33 @@ impl BrowserShimDriver for OsPlaywrightShimDriver {
         step: &'a BrowserStep,
     ) -> BoxFuture<'a, Result<BrowserStepResult, BrowserError>> {
         Box::pin(async move {
-            self.call("step", json!({ "tab_id": tab_id, "step": step }))
-                .await
+            validate_tab_id(tab_id)?;
+            let (client, lease) = self.checkout().await?;
+            let mut operation = lease.use_tab(tab_id, false);
+            let params = json!({ "tab_id": tab_id, "step": step });
+            self.call_tab(&client, &mut operation, "step", params).await
         })
     }
 
     fn close_tab<'a>(&'a self, tab_id: &'a str) -> BoxFuture<'a, Result<(), BrowserError>> {
         Box::pin(async move {
-            let _: Value = self.call("close_tab", json!({ "tab_id": tab_id })).await?;
+            validate_tab_id(tab_id)?;
+            let (client, lease) = self.checkout().await?;
+            let mut operation = lease.use_tab(tab_id, true);
+            let _: Value = self
+                .call_tab(
+                    &client,
+                    &mut operation,
+                    "close_tab",
+                    json!({ "tab_id": tab_id }),
+                )
+                .await?;
             Ok(())
         })
+    }
+
+    fn release_tab(&self, tab_id: &str) {
+        self.usage.release_tab(tab_id);
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), BrowserError>> {
@@ -426,13 +513,14 @@ impl BrowserShimDriver for OsPlaywrightShimDriver {
             let mut proc = {
                 let mut g = self.state.lock().await;
                 self.warm.store(false, Ordering::SeqCst);
+                self.usage.close();
                 g.take()
             };
             if let Some(ref p) = proc {
                 let _ = p
                     .proc
                     .client
-                    .call(&self.next_id, "shutdown", json!({}), self.grace)
+                    .call("shutdown", json!({}), self.grace, None)
                     .await;
             }
             self.clear_proc(&mut proc).await;

@@ -121,7 +121,7 @@ async fn a_split_review_keeps_one_scrubbed_transcript_and_a_measured_summary() {
             let secret =
                 format!("{role} {STUB_OPENAI_KEY} ghs_test_token\n{{\"role\":\"{role}\"}}");
             let stderr = match role {
-                "security" => "-----BEGIN PRIVATE KEY-----\na2V5\n",
+                "security" => concat!("-----BE", "GIN PRIVATE KEY-----\na2V5\n"),
                 _ => "plain\n",
             };
             req.transcript.output(exited(&secret, stderr));

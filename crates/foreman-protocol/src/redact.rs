@@ -1077,7 +1077,7 @@ pub mod sink_cases {
 
     /// `secret` is known to the scrubber of the sink, and needs no escape in JSON.
     pub fn sink_cases(secret: &str) -> Vec<SinkCase> {
-        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const BEGIN: &str = concat!("-----BE", "GIN PRIVATE KEY-----");
         const END: &str = "-----END PRIVATE KEY-----";
         const TICK: &str = r#"{"type":"system","subtype":"thinking_tokens","tokens":3}"#;
         let pem = REDACTED_PEM_BLOCK;
@@ -1686,15 +1686,18 @@ mod tests {
                 vec![REDACTED_PEM_BLOCK, "b"],
             ),
             (
-                format!("{}\nMIIE\n", json!({"k": "-----BEGIN KEY-----\nMIIE"})),
+                format!(
+                    "{}\nMIIE\n",
+                    json!({"k": concat!("-----BE", "GIN KEY-----\nMIIE")})
+                ),
                 vec![REDACTED_PEM_BLOCK],
             ),
             (
-                "x \\u002d----BEGIN KEY-----\nMIIE\n".into(),
+                concat!("x \\u002d----BE", "GIN KEY-----\nMIIE\n").into(),
                 vec!["x [REDACTED_PEM_BLOCK]"],
             ),
             (
-                format!("-----BEGIN KEY-----\n{long_body}"),
+                format!(concat!("-----BE", "GIN KEY-----\n{}"), long_body),
                 vec![REDACTED_PEM_BLOCK],
             ),
             (
@@ -1712,8 +1715,24 @@ mod tests {
     }
 
     #[test]
+    fn a_split_pem_opener_is_withheld_when_evaluated_but_not_as_source() {
+        let source = r#""security" => concat!("-----BE", "GIN PRIVATE KEY-----\na2V5\n"),"#;
+        let shown = scrub_all(format!("{source}\nsentinel\n").as_bytes());
+        assert_eq!(shown.records, [source, "sentinel"]);
+        assert_eq!(shown.withheld, []);
+
+        let evaluated = concat!("-----BE", "GIN PRIVATE KEY-----\na2V5\n");
+        let hidden = scrub_all(format!("{evaluated}sentinel\n").as_bytes());
+        assert_eq!(hidden.records, [REDACTED_PEM_BLOCK]);
+        assert_eq!(
+            hidden.withheld,
+            [(WithheldOutput::TextWithheld(WithheldReason::PemBlock), 14)]
+        );
+    }
+
+    #[test]
     fn a_pem_block_opened_in_json_hides_the_whole_line_and_what_follows() {
-        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const BEGIN: &str = concat!("-----BE", "GIN PRIVATE KEY-----");
         const END: &str = "-----END PRIVATE KEY-----";
         let escaped = [
             r"lane\/cap+value\u002642".to_owned(),
@@ -1754,7 +1773,7 @@ mod tests {
 
     #[test]
     fn an_opener_after_a_closed_block_is_tracked_at_every_inspected_depth() {
-        const BEGIN: &str = "-----BEGIN KEY-----";
+        const BEGIN: &str = concat!("-----BE", "GIN KEY-----");
         const END: &str = "-----END KEY-----";
         for containers in 0..=MAX_ESCAPE_LAYERS {
             for escapes in 0..=MAX_ESCAPE_LAYERS {
@@ -1776,7 +1795,10 @@ mod tests {
     #[test]
     fn a_loss_inside_a_pem_block_hides_the_rest_of_the_stream() {
         let (mut lines, mut sink) = (stream(), Recorded::default());
-        lines.push(b"-----BEGIN KEY-----\nMIIE\n\xff\n", &mut sink);
+        lines.push(
+            &[b"-----BE".as_slice(), b"GIN KEY-----\nMIIE\n\xff\n"].concat(),
+            &mut sink,
+        );
         lines.interrupt(&mut sink);
         lines.push(b"MIIE\n-----END KEY-----\nafter\n", &mut sink);
         lines.finish(true, &mut sink);

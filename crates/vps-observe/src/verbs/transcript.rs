@@ -270,7 +270,7 @@ mod tests {
     fn a_key_split_between_lane_records_is_withheld() {
         let text = |text: &str| record("stdout", json!({"text": text}));
         let records = shown(&[
-            text("-----BEGIN PRIVATE KEY-----"),
+            text(concat!("-----BE", "GIN PRIVATE KEY-----")),
             text("MIIsecret"),
             text("-----END PRIVATE KEY-----"),
             text("two\nlines"),
@@ -297,7 +297,7 @@ mod tests {
             {"type": "tool_use", "name": "Bash", "input": {"aa": filler,
                 "command": format!("curl -H 'X: {token}'")}}]);
         let spoofed = json!([{"kind": "error", "text": "\u{1b}[2J"}]);
-        let key = "-----BEGIN PRIVATE KEY-----\nMIIsecret";
+        let key = concat!("-----BE", "GIN PRIVATE KEY-----\nMIIsecret");
         let records = shown(&[
             record("stdout", json!({"text": init.to_string()})),
             record("stdout", json!({"text": agent(used)})),

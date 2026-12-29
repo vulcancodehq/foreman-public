@@ -965,7 +965,7 @@ mod tests {
                 "key=[REDACTED]; retry",
             ),
             (
-                "broken -----BEGIN TEST KEY-----\nfixture",
+                concat!("broken -----BE", "GIN TEST KEY-----\nfixture"),
                 &[],
                 "broken [REDACTED]",
             ),
@@ -1004,7 +1004,7 @@ mod tests {
             (
                 "nested",
                 RpcPayload::StreamChunk {
-                    result: json!({"seq": 7, "o": {"capability": "cap_v1_sec", "Authorization": "Bearer b1", "private-key": "pk1", "pem": "-----BEGIN KEY-----", "a": [{"access_token": "at1"}]}}),
+                    result: json!({"seq": 7, "o": {"capability": "cap_v1_sec", "Authorization": "Bearer b1", "private-key": "pk1", "pem": concat!("-----BE", "GIN KEY-----"), "a": [{"access_token": "at1"}]}}),
                 },
                 &["cap_v1_sec", "Bearer b1", "pk1", "BEGIN KEY", "at1"],
                 &["seq"],

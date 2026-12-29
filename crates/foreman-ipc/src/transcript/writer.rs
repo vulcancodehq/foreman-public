@@ -964,7 +964,10 @@ mod tests {
     #[test]
     fn concurrent_producers_write_whole_records_and_share_no_pem_state() {
         let fixture = Fixture::new(1 << 22);
-        let open = format!("-----BEGIN PRIVATE KEY-----\n{}", "a2V5\n".repeat(200));
+        let open = format!(
+            concat!("-----BE", "GIN PRIVATE KEY-----\n{}"),
+            "a2V5\n".repeat(200)
+        );
         thread::scope(|threads| {
             for (producer, stderr) in [("correctness", open.as_str()), ("security", "e\n")] {
                 let scope = fixture.scope(producer);

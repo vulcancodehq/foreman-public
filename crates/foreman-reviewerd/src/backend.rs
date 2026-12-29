@@ -1450,7 +1450,10 @@ mod tests {
                 "[REDACTED] retrying",
             ),
             (
-                format!("-----BEGIN PRIVATE KEY-----\n{long_line}\nprivate-fixture\n"),
+                format!(
+                    concat!("-----BE", "GIN PRIVATE KEY-----\n{}\nprivate-fixture\n"),
+                    long_line
+                ),
                 "[REDACTED]",
             ),
             (

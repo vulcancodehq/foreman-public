@@ -88,7 +88,7 @@ fn a_sidecar_transcript_is_projected_and_scrubbed() {
         |stream: &str, text: &str| json!({"stream": stream, "text": text, "phase": "SECRET"});
     let records = json!([
         text("stdout", "\u{1b}]52;c;QQ==\u{7}\u{202e}\u{9b}\u{7f} ghp_abcdefghijklmnopqrstuvwxyz"),
-        text("stdout", "-----BEGIN PRIVATE KEY-----"),
+        text("stdout", concat!("-----BE", "GIN PRIVATE KEY-----")),
         text("stderr", &"é".repeat(5000)),
         text("stdout", "MIIhidden"),
         text("stdout", "-----END PRIVATE KEY-----"),

@@ -706,80 +706,6 @@
       "sent_at": "2026-10-21T20:00:00Z",
       "channel": "push"
     },
-    "status": {
-      "github_budget": [
-        {
-          "credential": "operator",
-          "bucket": "core",
-          "remaining": 4200,
-          "limit": 5000,
-          "reset": "2026-10-20T13:00:00Z",
-          "calls_last_hour": {
-            "snapshot": 8,
-            "watch-poll": 60
-          },
-          "spent": 68,
-          "by_repo": {
-            "fixture/repo": 68
-          },
-          "by_command": {
-            "status": 8,
-            "watch": 60
-          }
-        }
-      ],
-      "watch": null,
-      "watch_service": null,
-      "repo": "fixture/repo",
-      "at": "2026-10-20T12:00:00Z",
-      "main": null,
-      "health": {
-        "latest": null,
-        "last_completed": null,
-        "release": null
-      },
-      "release_source": {
-        "source": "none",
-        "workflow": null,
-        "checks": [],
-        "reason": null
-      },
-      "paused": false,
-      "goal_pauses": [],
-      "running": [],
-      "ready": 0,
-      "refinable": 0,
-      "founder_queue": {
-        "decision": [],
-        "human": [],
-        "approval": [],
-        "questions": [],
-        "actions": [],
-        "design": [
-          {
-            "pr": 42,
-            "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "title": "Design search filters",
-            "issue": 12,
-            "product": 8
-          }
-        ]
-      },
-      "alerts": [],
-      "founder_notifications": [],
-      "holds": [],
-      "queued": [],
-      "sweep": null,
-      "checks": [],
-      "coordinator_owed": [
-        {
-          "issue": 42,
-          "item": 2,
-          "decision": "D1",
-          "work": "replay synthetic fixtures"
-        }
-      ]
-    },
     "design": {
       "version": 1,
       "repo": "example/tasks",
@@ -817,55 +743,6 @@
           "refreshed_at": "2026-11-14T16:00:00.000Z"
         }
       }
-    },
-    "handover": {
-      "repo": "owner/repo",
-      "at": "2026-11-14T12:00:00Z",
-      "main": {
-        "branch": "main",
-        "sha": null,
-        "ci": "unknown",
-        "last_completed": null
-      },
-      "checkout": {
-        "path": "/checkout",
-        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "origin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "equals_origin": true,
-        "origin_current": false
-      },
-      "pull_requests": [
-        {
-          "number": 42,
-          "title": "Design search filters",
-          "branch": "feat/12-design",
-          "closing_issues": [12],
-          "armed": false
-        }
-      ],
-      "lanes": [],
-      "findings": [],
-      "omitted_lanes": 0,
-      "worktrees": [],
-      "paused": false,
-      "goal_pauses": [],
-      "ready": [],
-      "refinable": [],
-      "founder_queue": {
-        "decision": [],
-        "human": [],
-        "approval": [],
-        "design": [
-          {
-            "pr": 42,
-            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "title": "Design search filters",
-            "issue": 12,
-            "product": 8
-          }
-        ]
-      },
-      "visual_findings": []
     },
     "pr-ready": {
       "dry_run": true,

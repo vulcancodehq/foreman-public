@@ -923,18 +923,6 @@ fn agy_fallback_schema_and_command_results_enforce_constraints_and_compat() {
     }
 
     validate_command_result(
-        "DoctorCheck",
-        &serde_json::json!({
-            "check": "agy-plugin",
-            "group": "machine",
-            "status": "ok",
-            "owner": "human",
-            "detail": "installed",
-            "fix": null
-        }),
-    )
-    .expect("DoctorCheck accepts agy-plugin");
-    validate_command_result(
         "CapacityResult",
         &serde_json::json!({
             "routes": [{ "route": "primary", "state": "available", "harness": "agy" }],

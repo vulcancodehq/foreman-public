@@ -370,12 +370,22 @@ mod tests {
     use foreman_protocol::WatchEvent;
     use serde_json::Value;
 
-    use super::{SCHEMA_FILES, compiled_named, validate_watch_event};
+    use super::{
+        SCHEMA_FILES, build_validator, compiled_named, schema_document, validate_watch_event,
+    };
 
     #[test]
     fn every_contract_schema_compiles_offline() {
         for &(name, _) in SCHEMA_FILES {
             compiled_named(name).unwrap_or_else(|e| panic!("schema {name} failed to compile: {e}"));
+        }
+
+        let results = schema_document("command-results").unwrap();
+        let id = results["$id"].as_str().unwrap();
+        for name in results["$defs"].as_object().unwrap().keys() {
+            let entry = serde_json::json!({ "$ref": format!("{id}#/$defs/{name}") });
+            build_validator(&entry)
+                .unwrap_or_else(|e| panic!("command result {name} failed to compile: {e}"));
         }
     }
 

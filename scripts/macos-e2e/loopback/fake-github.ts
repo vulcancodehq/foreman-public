@@ -62,6 +62,8 @@ export interface FakeGithubOptions {
   labels?: readonly string[];
   pinnedIssues?: readonly number[];
   now?: () => Date;
+  /** Unit tests pass 0 for any free port. The default stays below the lane ports. */
+  port?: 0;
 }
 
 /** What one request asked for. It never holds a credential or a body. */
@@ -187,7 +189,10 @@ export class FakeGithub {
 
   static async start(options: FakeGithubOptions): Promise<FakeGithub> {
     const github = new FakeGithub(options);
-    await listenBelowLanePorts(github.#server);
+    await listenBelowLanePorts(
+      github.#server,
+      options.port === undefined ? undefined : [options.port],
+    );
 
     return github;
   }

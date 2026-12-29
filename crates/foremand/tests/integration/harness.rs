@@ -11,8 +11,9 @@ use foreman_host_config::roles::{
     RolesError,
 };
 use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason};
-use foreman_runtime::{OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile};
-use foremand::ForemandError;
+use foreman_runtime::{
+    BoxFuture, OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile,
+};
 use foremand::config::{DaemonConfig, GovernorConfig, RouteEntry, VisualQaMode};
 use foremand::harness::{
     AGY_SEATBELT_SETTINGS_JSON, FOREMAN_RESULT_ENV, LANE_TCC_PROTECTED_SUBDIRS, LaneInvocationMode,
@@ -23,7 +24,37 @@ use foremand::harness::{
     resolve_pair_config_layers_with_source, resolve_route_target,
 };
 use foremand::scheduler::ResolvedRoute;
+use foremand::{
+    ForemandError, ForemandResult, MergePlanDecision, MergePlanEvaluator, MergePlanRequest,
+};
 use serde_json::{Value, json};
+
+pub(crate) struct ApproveMergePlan;
+
+impl MergePlanEvaluator for ApproveMergePlan {
+    fn evaluate(
+        &self,
+        request: MergePlanRequest,
+    ) -> BoxFuture<'_, ForemandResult<MergePlanDecision>> {
+        Box::pin(async move {
+            Ok(MergePlanDecision {
+                repo: request.repo,
+                pr: request.pr,
+                head_sha: request.head_sha,
+                arm: true,
+                reasons: Vec::new(),
+            })
+        })
+    }
+}
+
+pub(crate) fn names_account_path(workspaces_root: &Path, account_dir: &str, text: &str) -> bool {
+    text.lines().any(|line| {
+        Path::new(line)
+            .strip_prefix(workspaces_root)
+            .is_ok_and(|relative| relative.starts_with(account_dir))
+    })
+}
 
 fn sample_foreman_cfg(extra_yaml: &str) -> ForemanConfig {
     let yaml = format!(

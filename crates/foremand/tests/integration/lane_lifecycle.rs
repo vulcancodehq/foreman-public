@@ -51,6 +51,8 @@ use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot, watch};
 use uuid::Uuid;
 
+use crate::harness::{ApproveMergePlan, names_account_path};
+
 mod observability;
 mod pr_only;
 
@@ -3855,17 +3857,17 @@ async fn verify_reclaims_restricted_user_workspaces_the_founder_cannot_see() {
     assert_eq!(checks.len(), 2, "{checks:?}");
     let primary_check = checks
         .iter()
-        .find(|c| c.contains("/primary/"))
+        .find(|c| names_account_path(lc.workspaces_root(), "primary", c))
         .expect("primary check");
     for ws in &history {
         assert!(primary_check.lines().any(|l| Path::new(l) == ws));
     }
     for (prog, args, input) in r.calls.lock().unwrap().iter() {
-        let user = if input.contains("/routed/") || args.iter().any(|a| a.contains("/routed/")) {
-            routed.as_str()
-        } else {
-            primary.as_str()
-        };
+        let is_routed = args
+            .iter()
+            .chain([input])
+            .any(|text| names_account_path(lc.workspaces_root(), "routed", text));
+        let user = if is_routed { &routed } else { &primary };
         assert_eq!(
             (prog.as_str(), &args[..5]),
             (
@@ -5059,7 +5061,7 @@ async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
             .with_clock(clock.clone())
             .with_tracker_write(github.clone())
             .with_reviewer_provenance(provenance.clone())
-            .with_merge_planner(Arc::new(crate::webhooks_sync::ApproveMergePlan))
+            .with_merge_planner(Arc::new(ApproveMergePlan))
             .start()
             .await
             .unwrap();

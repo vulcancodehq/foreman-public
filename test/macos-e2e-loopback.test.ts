@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { jsonRecord } from "../scripts/distribution/json.ts";
@@ -154,6 +155,7 @@ test("the fixture's first state exists before any webhook is sent", async (t) =>
     product,
     evidence,
     webhook: { url, secret: "synthetic-webhook-secret" },
+    port: 0,
   });
 
   t.after(() => github.close());
@@ -344,6 +346,11 @@ test("the founder confirms the rearm of a pull request that no lane is linked to
   ]);
 });
 
+const SCRIPTED_LANE = resolve(
+  import.meta.dirname,
+  "../scripts/macos-e2e/drivers/scripted-lane.ts",
+);
+
 const FAKE_SERVICES = String.raw`#!/bin/sh
 state=open
 [ ! -e "$FOREMAN_RESULT" ] || state=handed-back
@@ -374,25 +381,21 @@ test("a lane has its pull request refused once before it hands back, and never a
     note: "n",
     after: "hand-back",
   }).split(/=(.*)/s);
-  const driver = "../scripts/macos-e2e/drivers/scripted-lane.ts";
-  const { status, stderr } = spawnSync(
-    process.execPath,
-    [resolve(import.meta.dirname, driver)],
-    {
-      cwd: workspace,
-      encoding: "utf8",
-      env: {
-        PATH: `${root}:${process.env.PATH ?? ""}`,
-        FAKE_CALLS: calls,
-        FOREMAN_E2E_CAPABILITY_FILE: join(root, "capability"),
-        FOREMAN_E2E_LANE: "implement",
-        FOREMAN_E2E_REPO: FIXTURE_REPO,
-        FOREMAN_E2E_RUN_DIR: root,
-        FOREMAN_RESULT: result,
-        [name]: plan,
-      },
+  const { status, stderr } = spawnSync(process.execPath, [SCRIPTED_LANE], {
+    cwd: workspace,
+    encoding: "utf8",
+    env: {
+      PATH: `${root}:${process.env.PATH ?? ""}`,
+      TMPDIR: tmpdir(),
+      FAKE_CALLS: calls,
+      FOREMAN_E2E_CAPABILITY_FILE: join(root, "capability"),
+      FOREMAN_E2E_LANE: "implement",
+      FOREMAN_E2E_REPO: FIXTURE_REPO,
+      FOREMAN_E2E_RUN_DIR: root,
+      FOREMAN_RESULT: result,
+      [name]: plan,
     },
-  );
+  });
   assert.equal(status, 0, stderr);
   const called = readFileSync(calls, "utf8")
     .split("\u001e")

@@ -46,10 +46,10 @@ use foremand::tracker_ops::{
 use foremand::{
     CatchupReason, Clock, DaemonCore, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull,
     DeltaPullMergeState, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
-    GitHubDeltaClient, HydratedRelations, InMemoryBrokerClient, MergePlanDecision,
-    MergePlanEvaluator, MergePlanRequest, MirrorAuthProvider, RegisterRepoInput,
-    RelationCompleteness, RepoConfigRead, SidecarEndpoints, SleepWakeDetector, TimeSource,
-    TrackerDeltaClient, TrackerWriteClient, WakeHandlingMode, WebhookServer, WriteMethod,
+    GitHubDeltaClient, HydratedRelations, InMemoryBrokerClient, MirrorAuthProvider,
+    RegisterRepoInput, RelationCompleteness, RepoConfigRead, SidecarEndpoints, SleepWakeDetector,
+    TimeSource, TrackerDeltaClient, TrackerWriteClient, WakeHandlingMode, WebhookServer,
+    WriteMethod,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -63,6 +63,8 @@ use wiremock::matchers::{
     body_partial_json, body_string_contains, header, method, path, query_param,
 };
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::harness::ApproveMergePlan;
 
 const TEST_CFG_YAML: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 8\n  max_running: 8\n";
 
@@ -5282,25 +5284,6 @@ async fn merge_events(d: &ForemandDaemon, pr: u64) -> Vec<(Option<u64>, Option<S
             _ => None,
         })
         .collect()
-}
-
-pub(crate) struct ApproveMergePlan;
-
-impl MergePlanEvaluator for ApproveMergePlan {
-    fn evaluate(
-        &self,
-        request: MergePlanRequest,
-    ) -> BoxFuture<'_, ForemandResult<MergePlanDecision>> {
-        Box::pin(async move {
-            Ok(MergePlanDecision {
-                repo: request.repo,
-                pr: request.pr,
-                head_sha: request.head_sha,
-                arm: true,
-                reasons: Vec::new(),
-            })
-        })
-    }
 }
 
 struct ApprovalRuntime {

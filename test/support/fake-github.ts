@@ -7,7 +7,10 @@ import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { isRecord, jsonRecord } from "../../scripts/distribution/json.ts";
 import { FIXTURE_REPO } from "../../scripts/macos-e2e/lib/fixture.ts";
-import { FakeGithub } from "../../scripts/macos-e2e/loopback/fake-github.ts";
+import {
+  FakeGithub,
+  type FakeGithubOptions,
+} from "../../scripts/macos-e2e/loopback/fake-github.ts";
 import {
   CI_ACTOR,
   MAINTAINER,
@@ -115,7 +118,7 @@ export class GithubHarness {
 
   static async start(
     t: TestContext,
-    options: { now?: () => Date } = {},
+    options: Pick<FakeGithubOptions, "now" | "port"> = {},
   ): Promise<GithubHarness> {
     const root = temporaryDirectory(t);
     const { received, url } = await webhookReceiver(t);
@@ -127,6 +130,7 @@ export class GithubHarness {
       evidence: bareRepository(root, "evidence", { "README.md": "evidence\n" }),
       webhook: { url, secret: SECRET },
       requiredChecks: [REVIEW, CI],
+      port: 0,
       ...options,
     });
 

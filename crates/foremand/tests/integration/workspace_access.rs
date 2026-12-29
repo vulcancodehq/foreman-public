@@ -33,6 +33,8 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::harness::names_account_path;
+
 const ENV_BIN_PATH: &str = "/usr/bin/env";
 const STAGE_DIR_NAME: &str = ".trash";
 const MAX_COMMAND_STDOUT_BYTES: usize = 1024 * 1024;
@@ -1050,7 +1052,10 @@ async fn restricted_reclaim_moves_entries_aside_as_the_lane_user_within_its_acco
     assert_eq!(fs::read_dir(&trash_root).unwrap().count(), 0);
     for call in shell.calls() {
         let args = &call.args;
-        let user = if args.iter().any(|a| a.contains("/routed/")) {
+        let user = if args
+            .iter()
+            .any(|a| names_account_path(&ws_root, "routed", a))
+        {
             "foreman-lane-b"
         } else {
             "foreman-lane-a"

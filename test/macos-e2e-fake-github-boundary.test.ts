@@ -142,7 +142,7 @@ test("Git reads need a synthetic token of the same repository", async (t) => {
 });
 
 test("the fake GitHub listens only where the packet filter keeps lanes away", async (t) => {
-  const { github } = await GithubHarness.start(t);
+  const { github } = await GithubHarness.start(t, { port: undefined });
   const port = Number(new URL(github.origin).port);
   assert.ok(port < FIRST_LANE_PORT, String(port));
 

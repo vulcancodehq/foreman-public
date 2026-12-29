@@ -1,19 +1,46 @@
+use std::fs;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use foreman_github::GitHubError;
 use foreman_ipc::current_euid;
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION};
-use foreman_protocol::{ERR_PR_ONLY, HarnessKind, PeerRole, RearmAction, RearmParams, RpcError};
+use foreman_protocol::{
+    ERR_PR_ONLY, HarnessKind, LaneState, MergeableLocal, NoticeKind, PeerRole, RearmAction,
+    RearmParams, RpcError, WatchEvent,
+};
 use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient as RelayBroker};
 use foreman_relayd::config::{RelayConfig, default_protected_branches};
 use foreman_relayd::server::{RelayServer, RelayService};
+use foreman_runtime::ProcessIdentity;
+use foreman_store::test_support::make_pull as store_pull;
+use foreman_store::{LaneRecord, PrFilesUpdate, format_rfc3339_utc};
+use foreman_test_support::{
+    AtomicClock, FifoRendezvous, MockUnixRpcServer, rpc_call as rpc, rpc_ok,
+};
 use foremand::config::VisualQaMode;
-use foremand::test_support::{RecordedCall, seed_repo_catalog};
+use foremand::test_support::{
+    InMemoryReviewerProvenance, MockPull, MockTrackerClient, RecordedCall, WhClient,
+    seed_repo_catalog,
+};
 use foremand::tracker_ops::handle_rearm;
+use foremand::{
+    Clock, DaemonConfig, ERR_INVALID_PARAMS, ForemandDaemon, ForemandError, InMemoryBrokerClient,
+    WorkspaceProvisioningMode,
+};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use uuid::Uuid;
 
-use foreman_github::GitHubError;
-
-use super::*;
+use super::{
+    CFG_YAML, GatedPosixRuntime, RecordingBroker, T0, builder, get_lane, jstr, lane_row,
+    launch_one, persist_test_lane_process, put_issue, put_pull, ready_issue, register_repo,
+    stop_kill, test_cfg, wait_for_event, wait_until,
+};
+use crate::harness::ApproveMergePlan;
 
 const NAME: &str = "acme/app";
 const SECRET: &str = "pr-only-test";
@@ -99,7 +126,7 @@ impl Rig {
             .with_broker(broker)
             .with_tracker_write(github.clone())
             .with_reviewer_provenance(provenance.clone())
-            .with_merge_planner(Arc::new(crate::webhooks_sync::ApproveMergePlan))
+            .with_merge_planner(Arc::new(ApproveMergePlan))
             .start()
             .await
             .unwrap();

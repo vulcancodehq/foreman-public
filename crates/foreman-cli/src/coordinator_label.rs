@@ -58,14 +58,20 @@ fn label_terminal(hc_bin: &Path, terminal_id: &str, repo: &str) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::symlink;
 
     use super::*;
+
+    const FAKE_HC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/coordinator-label/hc"
+    );
 
     #[test]
     fn labels_only_a_bare_terminal_and_survives_every_failure() {
         let dir = tempfile::tempdir().unwrap();
         let hc = dir.path().join("hc");
+        symlink(FAKE_HC, &hc).unwrap();
         let calls = dir.path().join("calls");
         for (terminal_id, repo, exit, expected) in [
             (
@@ -89,11 +95,7 @@ mod tests {
             ("a b", "acme/app", 0, ""),
             (&"t".repeat(129), "acme/app", 0, ""),
         ] {
-            let script = format!(
-                "#!/bin/sh\necho \"$*\" >>\"${{0%/*}}/calls\"\necho noise\necho noise >&2\nexit {exit}\n"
-            );
-            fs::write(&hc, script).unwrap();
-            fs::set_permissions(&hc, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(dir.path().join("exit"), format!("{exit}\n")).unwrap();
             fs::write(&calls, "").unwrap();
             label_terminal(&hc, terminal_id, repo);
             let called = fs::read_to_string(&calls).unwrap();

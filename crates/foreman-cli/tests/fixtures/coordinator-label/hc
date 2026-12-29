@@ -1,0 +1,7 @@
+#!/bin/sh
+dir=${0%/*}
+echo "$*" >>"$dir/calls"
+echo noise
+echo noise >&2
+read -r code <"$dir/exit"
+exit "$code"

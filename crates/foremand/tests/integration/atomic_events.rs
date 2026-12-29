@@ -30,7 +30,7 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::webhooks_sync::ApproveMergePlan;
+use super::harness::ApproveMergePlan;
 
 const REPO: &str = "acme/app";
 const SECRET: &str = "atomic-events";

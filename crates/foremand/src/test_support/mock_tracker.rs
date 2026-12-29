@@ -684,7 +684,7 @@ impl MockTrackerClient {
             "conclusion": conclusion, "output": { "summary": summary, "text": "" }
         });
         if let Some(app_id) = state.reviewer_app_id {
-            run["app"] = json!({ "id": app_id });
+            run["app"] = json!({ "id": app_id, "slug": "pair-reviewer" });
         }
         state.pair_reviews.push(run);
     }

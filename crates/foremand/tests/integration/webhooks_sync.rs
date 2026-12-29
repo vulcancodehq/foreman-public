@@ -15,7 +15,7 @@ use foreman_git::{ConflictCandidate, GitHttpAuth, MirrorManager, RepoSlug};
 use foreman_github::{
     AuthScope, GitHubClient, GitHubError, Priority, RateLimitBucket, RateLimitReason,
 };
-use foreman_protocol::events::LaneExitDetails;
+use foreman_protocol::events::{DiffGrowth, LaneExitDetails, ReviewLoopMetadata};
 use foreman_protocol::gates::{GateState, GateStatus, VerificationGate};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, AuthorityGrantParams, AuthorityRole, AuthorityRoleSetParams,
@@ -48,8 +48,8 @@ use foremand::tracker_ops::{
 };
 use foremand::{
     CatchupReason, Clock, DaemonCore, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull,
-    DeltaPullMergeState, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
-    GitHubDeltaClient, HydratedRelations, InMemoryBrokerClient, MirrorAuthProvider,
+    DeltaPullMergeState, DeltaReview, ForemandBuilder, ForemandDaemon, ForemandError,
+    ForemandResult, GitHubDeltaClient, HydratedRelations, InMemoryBrokerClient, MirrorAuthProvider,
     RegisterRepoInput, RelationCompleteness, RepoConfigRead, SidecarEndpoints, SleepWakeDetector,
     TimeSource, TrackerDeltaClient, TrackerWriteClient, WakeHandlingMode, WebhookServer,
     WriteMethod,
@@ -131,6 +131,7 @@ struct MockDeltaState {
     pulls: Option<Vec<DeltaPull>>,
     pull_files: HashMap<(String, u64), Vec<String>>,
     pull_checks: HashMap<String, Vec<DeltaCheckRun>>,
+    pull_reviews: HashMap<u64, Vec<DeltaReview>>,
     main_commits: Option<Vec<MainCommit>>,
     merge_state_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pulls_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -350,6 +351,14 @@ impl TrackerDeltaClient for MockDeltaClient {
             self.check_read("checks")?;
             Ok(self.0.lock().unwrap().pull_checks.get(head).cloned())
         })
+    }
+
+    fn fetch_pull_reviews<'a>(
+        &'a self,
+        _: &'a RepoSlug,
+        pr: u64,
+    ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaReview>>>> {
+        Box::pin(async move { Ok(self.0.lock().unwrap().pull_reviews.get(&pr).cloned()) })
     }
 
     fn fetch_default_branch_commits<'a>(
@@ -1611,7 +1620,16 @@ async fn delta_sync_catches_up_past_newer_webhook_rows() {
     gh.paged("/repos/acme/app/issues", "4", json!([])).await;
     gh.paged("/repos/acme/app/pulls", "4", json!([])).await;
     gh.get("/repos/acme/app/pulls/11/files", json!([])).await;
-    gh.get("/repos/acme/app/pulls/11/reviews", json!([])).await;
+    let marker = loop_metadata().marker().unwrap();
+    let review = json!({
+        "id": 1, "state": "CHANGES_REQUESTED", "user": { "login": "pair-reviewer[bot]" },
+        "submitted_at": "2026-01-01T00:00:00Z", "commit_id": head, "body": marker
+    });
+    let reviews = "/repos/acme/app/pulls/11/reviews";
+    gh.paged(reviews, "1", json!([review])).await;
+    gh.paged(reviews, "2", json!([])).await;
+    let tracker = Arc::new(MockTrackerClient::new(1));
+    tracker.seed_pair_review(&head, "failure", "");
     gh.get(
         &format!("/repos/acme/app/commits/{head}/check-runs"),
         json!({"check_runs": []}),
@@ -1639,6 +1657,7 @@ async fn delta_sync_catches_up_past_newer_webhook_rows() {
             .with_runtime(test_runtime())
             .with_clock(Arc::new(AtomicClock::new(t2 + 60)))
             .with_delta_client(delta.clone())
+            .with_tracker_write(tracker.clone())
             .start()
             .await
             .unwrap();
@@ -1668,6 +1687,11 @@ async fn delta_sync_catches_up_past_newer_webhook_rows() {
             .unwrap();
         let issues = store.list_issues(repo, None).await.unwrap();
         let pulls = store.list_pulls(repo, None).await.unwrap();
+        let unreviewed = make_pull(repo, 11, &head, &base);
+        store.upsert_pull(unreviewed).await.unwrap();
+        sync_watch_repo(&daemon).await;
+        let metadata = requested_changes(&daemon).await;
+        assert_eq!(metadata.last(), Some(&loop_metadata()));
         results.push((
             last_sync_at,
             issues.iter().map(|i| i.number).collect::<Vec<_>>(),
@@ -5699,11 +5723,155 @@ async fn start_ingress_test_with_provenance(
     daemon
 }
 
+fn loop_metadata() -> ReviewLoopMetadata {
+    serde_json::from_value(json!({
+        "changed_lines": 2_849,
+        "diff_growth": DiffGrowth::between(2_170, 2_849),
+        "oscillation_warning": {
+            "consecutive_heads": 3, "granularity": "file", "finding_ids": ["3.1"],
+            "paths": ["src/performance.rs"], "reason": "blocking findings hit the same file"
+        }
+    }))
+    .unwrap()
+}
+
+async fn requested_changes(daemon: &ForemandDaemon) -> Vec<ReviewLoopMetadata> {
+    let events = ingress_events(daemon).await.into_iter();
+    events
+        .filter(|event| matches!(event, WatchEvent::ReviewChangesRequested { .. }))
+        .map(|event| serde_json::from_value(json!(event)).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn only_an_active_request_of_the_reviewer_app_on_the_current_head_has_loop_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let remote = TestGitRemote::create();
+    let github = Arc::new(MockTrackerClient::new(1));
+    let delta = Arc::new(MockDeltaClient::new());
+    let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_runtime(test_runtime())
+        .with_clock(AtomicClock::arc(BOOT_NOW))
+        .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+            PressureLevel::Normal,
+        )))
+        .with_tracker_write(github.clone())
+        .with_delta_client(delta.clone())
+        .start()
+        .await
+        .unwrap();
+    let config = TEST_CFG_YAML.replace(": 8", ": 13");
+    register_acme(&daemon, &remote, &remote.base_sha, Some(&config)).await;
+    sync_watch_repo(&daemon).await;
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let marker = loop_metadata().marker().unwrap();
+    let genuine = format!("Pair review\n\n{marker}");
+    let quoted = format!("The PR says:\n{marker}\n\nReviewed by Pair");
+    let malformed = genuine.replace("2849", "-1");
+    let reviewer = "pair-reviewer[bot]";
+    let mut expected = Vec::new();
+    for (pr, (author, body, twist, trusted)) in (21..).zip([
+        (reviewer, &genuine, "", true),
+        ("Pair-Reviewer[bot]", &genuine, "", true),
+        ("alice", &genuine, "", false),
+        ("pair-reviewer", &genuine, "", false),
+        ("other-app[bot]", &genuine, "", false),
+        ("other-app[bot]", &genuine, "its own check", false),
+        (reviewer, &quoted, "", false),
+        (reviewer, &malformed, "", false),
+        (reviewer, &genuine, "no check", false),
+        (reviewer, &genuine, "unreadable checks", false),
+        (reviewer, &genuine, "check of another head", false),
+        (reviewer, &genuine, "older commit", false),
+        (reviewer, &genuine, "no commit", false),
+    ]) {
+        let head = format!("{pr:040x}");
+        let file = format!("{pr}.rs");
+        seed_open_pull(&daemon, pr, &head, &remote.base_sha, Some(&file)).await;
+        let (lane, _) = seed_parked_lane(&daemon, "acme/app", pr, pr).await;
+        github.seed_issue("acme/app", pr, MockIssue::task(pr, "", &[]));
+        let older = "a".repeat(40);
+        let app = match twist {
+            "its own check" => json!({ "id": 4321, "slug": "other-app" }),
+            _ => json!({ "id": github.state().reviewer_app_id, "slug": "pair-reviewer" }),
+        };
+        let [checked, commit] = match twist {
+            "check of another head" => [json!(older), json!(head)],
+            "older commit" => [json!(head), json!(older)],
+            "no commit" => [json!(head), Value::Null],
+            _ => [json!(head), json!(head)],
+        };
+        let run = json!({ "id": 9, "name": "Pair review", "head_sha": checked, "app": app });
+        github.override_response(Arc::new(move |_, _, call| {
+            matches!(call, RecordedCall::RestGet(path) if path.contains("check-runs")).then(|| {
+                match twist {
+                    "unreadable checks" => Err(ForemandError::Plan("unreadable".into())),
+                    "no check" => Ok(json!({ "check_runs": [] })),
+                    _ => Ok(json!({ "check_runs": [run] })),
+                }
+            })
+        }));
+        let review = json!({
+            "action": "submitted", "repository": { "full_name": "acme/app" },
+            "pull_request": { "number": pr },
+            "review": {
+                "id": pr, "state": "changes_requested", "user": { "login": author },
+                "commit_id": commit, "body": body
+            },
+        });
+        let answer = wh
+            .ok("pull_request_review", &format!("review-{pr}"), review)
+            .await;
+        assert_eq!(answer["detail"]["woken_lanes"], json!([lane]), "PR {pr}");
+        let stored = get_pull(&daemon, pr).await.reviews_json;
+        assert!(!stored.contains("pair-review-loop"), "PR {pr}");
+        expected.push(trusted.then(loop_metadata).unwrap_or_default());
+        assert_eq!(requested_changes(&daemon).await, expected, "PR {pr}");
+    }
+    github.clear_faults();
+    for (pr, commit, reviews, trusted) in [
+        (41, 41, "1 bot asks", true),
+        (42, 1, "1 bot asks", false),
+        (43, 43, "1 alice asks, 2 bot asks", true),
+        (44, 44, "1 bot asks, 2 alice asks", false),
+        (45, 45, "1 alice asks, 2 bot asks, 3 bot approved", false),
+        (46, 46, "1 alice asks, 2 bot asks, 2 bot dismissed", false),
+        (47, 47, "1 alice asks, 2 Bot asks, 3 bot approved", false),
+        (48, 48, "1 bot approved, 2 Bot asks, 3 bot commented", true),
+    ] {
+        let head = format!("{pr:040x}");
+        seed_open_pull(&daemon, pr, &head, &remote.base_sha, None).await;
+        github.seed_pair_review(&head, "failure", "");
+        let commit = format!("{commit:040x}");
+        let sent = reviews.split(", ").zip(1..).map(|(review, id)| {
+            let words: Vec<_> = review.split(' ').collect();
+            let author = words[1]
+                .replace("bot", reviewer)
+                .replace("Bot", "Pair-Reviewer[bot]");
+            DeltaReview {
+                id: Some(id),
+                body: (author != "alice").then(|| genuine.clone()),
+                author: Some(author),
+                state: words[2].replace("asks", "CHANGES_REQUESTED"),
+                submitted_at: words[0].parse().ok(),
+                commit_id: Some(commit.clone()),
+            }
+        });
+        let sent = sent.collect();
+        delta.0.lock().unwrap().pull_reviews.insert(pr, sent);
+        sync_watch_repo(&daemon).await;
+        expected.push(trusted.then(loop_metadata).unwrap_or_default());
+        assert_eq!(requested_changes(&daemon).await, expected, "PR {pr}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
 async fn ingress_events(daemon: &ForemandDaemon) -> Vec<WatchEvent> {
     daemon
         .core()
         .store
-        .query_events_since(Some("acme/app"), 0, 50)
+        .query_events_since(Some("acme/app"), 0, 200)
         .await
         .unwrap()
         .into_iter()

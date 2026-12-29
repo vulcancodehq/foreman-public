@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
+use foreman_protocol::events::DiffGrowth;
 use foreman_protocol::observability::ReviewPhase;
 use foreman_protocol::{RpcError, RpcResponse};
 use foreman_store::StoreResult;
@@ -20,18 +21,20 @@ use super::review_track::{PreparedReview, ReviewMaterials, ReviewRun, ReviewTrac
 use crate::backend::{Question, ReviewBackendOutput, ReviewerAnswer};
 use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
-use crate::decision::{DiffGrowth, LoopStopCause, after_review};
+use crate::decision::{LoopLimits, LoopStopCause, after_review};
 use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
 use crate::performance::{self, CaptureEnvironment, CaptureInterrupted, PerformanceCapture};
 use crate::prompt::{PromptContext, ReviewTask, build_verification_prompt};
 use crate::rpc::{
-    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS,
-    ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary, parse_review_params,
+    ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INTERNAL,
+    ERR_INVALID_PARAMS, ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary,
+    parse_review_params,
 };
 use crate::split::{self, Concern, ReviewStrategy};
 use crate::store::{
     AdmitOutcome, JobPayload, JobState, PRIMARY_REVIEWER, PendingReply, ReviewAdmission,
-    ReviewRoundRecord, ReviewTrackKey, ReviewVerdict, ReviewerStore, VerifiedCandidate,
+    ReviewRoundRecord, ReviewScope, ReviewTrackKey, ReviewVerdict, ReviewerStore,
+    VerifiedCandidate,
 };
 use crate::workspace::DiffSummary;
 
@@ -71,6 +74,10 @@ impl ReviewerService {
             Ok(v) => v,
             Err(err) => return RpcResponse::err(id, err),
         };
+        if matches!(caller, Caller::Lane { .. }) && parsed.scope == ReviewScope::NewLoop {
+            let refusal = "a lane cannot start another review loop; continue the current one, or hand back when its rounds are spent";
+            return RpcResponse::err(id, RpcError::new(ERR_FORBIDDEN, refusal));
+        }
         let target = PullTarget {
             repo: &parsed.repo,
             pr: parsed.pr,
@@ -413,10 +420,11 @@ impl ReviewRun<'_> {
                 ),
                 job.round,
                 &settled,
-                (
-                    svc.config.max_rounds,
-                    svc.config.oscillation_hand_back_heads,
-                ),
+                LoopLimits {
+                    max_rounds: svc.config.max_rounds,
+                    oscillation_heads: svc.config.oscillation_hand_back_heads,
+                    bloat_lines: svc.config.bloat_hand_back_lines,
+                },
             )),
             pending_replies: settled
                 .resolutions

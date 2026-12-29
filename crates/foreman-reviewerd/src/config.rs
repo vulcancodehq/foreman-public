@@ -18,10 +18,11 @@ use foreman_ipc::{
     map_trusted_file_error, parse_http_url, validate_model_id,
 };
 use foreman_protocol::{BROKER_SOCKET, HarnessKind, PeerRole, REVIEWER_SOCKET, SocketEndpoint};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::history::ABSOLUTE_BLOAT_LINES;
 use crate::peer::{PeerMapError, UidRoleMap};
 use crate::store::PRIMARY_REVIEWER;
 
@@ -56,6 +57,10 @@ pub enum ReviewMode {
     Auto,
 }
 
+fn null_as_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Option::deserialize(deserializer).map(|lines| Some(lines.unwrap_or_default()))
+}
+
 /// Full system configuration layer loaded ONLY from root-owned `/etc/pair/reviewerd.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +87,10 @@ pub struct PairConfigLayer {
     /// unset, recurrence only warns.
     #[serde(default)]
     pub oscillation_hand_back_heads: Option<u32>,
+    /// Hands a loop back once the PR grew by this many changed lines since the loop's first
+    /// whole-PR review. Unset: 600. `0` or `null` turns it off.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub bloat_hand_back_lines: Option<u64>,
     #[serde(default)]
     pub max_concurrent_per_repo: Option<usize>,
     #[serde(default)]
@@ -187,6 +196,7 @@ pub struct ReviewerConfig {
     pub pr_job_allowance: Option<u32>,
     pub pr_track_job_allowance: Option<u32>,
     pub oscillation_hand_back_heads: Option<u32>,
+    pub bloat_hand_back_lines: Option<u64>,
     pub max_concurrent_per_repo: usize,
     pub max_concurrent_total: usize,
     pub max_concurrent_sessions: usize,
@@ -322,6 +332,8 @@ impl ReviewerConfig {
             pr_job_allowance: sys.pr_job_allowance,
             pr_track_job_allowance: sys.pr_track_job_allowance,
             oscillation_hand_back_heads: sys.oscillation_hand_back_heads,
+            bloat_hand_back_lines: Some(sys.bloat_hand_back_lines.unwrap_or(ABSOLUTE_BLOAT_LINES))
+                .filter(|&lines| lines > 0),
             max_concurrent_per_repo: usr
                 .max_concurrent_per_repo
                 .or(sys.max_concurrent_per_repo)
@@ -655,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn oscillation_hand_back_is_a_system_only_limit_of_at_least_two_heads() {
+    fn loop_hand_backs_are_system_only_limits() {
         let home = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -693,11 +705,19 @@ mod tests {
                 "{heads}"
             );
         }
-        let in_user_config = load("{}", &limit(3));
-        assert!(matches!(
-            in_user_config,
-            Err(ReviewerConfigError::Json { .. })
-        ));
+        for (system, lines) in [
+            ("{}", Some(600)),
+            (r#"{"bloat_hand_back_lines":50}"#, Some(50)),
+            (r#"{"bloat_hand_back_lines":0}"#, None),
+            (r#"{"bloat_hand_back_lines":null}"#, None),
+        ] {
+            let config = load(system, "{}").unwrap();
+            assert_eq!(config.bloat_hand_back_lines, lines, "{system}");
+        }
+        for user in [&limit(3), r#"{"bloat_hand_back_lines":50}"#] {
+            let refused = load("{}", user);
+            assert!(matches!(refused, Err(ReviewerConfigError::Json { .. })));
+        }
     }
 
     #[test]

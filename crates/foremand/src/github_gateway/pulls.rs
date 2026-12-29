@@ -287,6 +287,8 @@ pub(crate) struct CheckRun {
 #[derive(Deserialize)]
 pub(crate) struct CheckRunApp {
     pub id: u64,
+    #[serde(default, deserialize_with = "default_if_invalid")]
+    pub slug: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

@@ -291,6 +291,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         pr_job_allowance: None,
         pr_track_job_allowance: None,
         oscillation_hand_back_heads: None,
+        bloat_hand_back_lines: None,
         max_concurrent_per_repo: active_limit as usize + 1,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,

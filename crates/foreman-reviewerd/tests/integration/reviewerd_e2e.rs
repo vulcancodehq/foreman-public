@@ -17,6 +17,7 @@ use std::time::Duration;
 use foreman_git::RepoSlug;
 use foreman_github::{GitHubClient, GovernorConfig};
 use foreman_ipc::{IpcError, bind_unix_socket};
+use foreman_protocol::events::ReviewLoopMetadata;
 use foreman_protocol::{
     FrameReader, HarnessKind, PeerRole, RpcRequest, RpcResponse, write_json_frame,
 };
@@ -37,8 +38,8 @@ use foreman_reviewerd::config::{ReviewMode, ReviewerConfig, ReviewerEffort, Revi
 use foreman_reviewerd::context::ReviewContext;
 use foreman_reviewerd::peer::Clock;
 use foreman_reviewerd::rpc::{
-    ERR_FORBIDDEN_OVERRIDE, ERR_GITHUB_ERROR, ERR_INVALID_PARAMS, ERR_JOB_CONFLICT, ERR_STALE_PR,
-    ERR_TIMEOUT, MergePlanResponse,
+    ERR_FORBIDDEN, ERR_FORBIDDEN_OVERRIDE, ERR_GITHUB_ERROR, ERR_INVALID_PARAMS, ERR_JOB_CONFLICT,
+    ERR_STALE_PR, ERR_TIMEOUT, MergePlanResponse,
 };
 use foreman_reviewerd::service::{ReviewerServer, ReviewerServerLimits, ReviewerService};
 use foreman_reviewerd::store::{
@@ -284,6 +285,7 @@ pub(super) fn test_config(
         pr_job_allowance: None,
         pr_track_job_allowance: None,
         oscillation_hand_back_heads: None,
+        bloat_hand_back_lines: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -1144,7 +1146,8 @@ async fn unix_socket_e2e_full_lifecycle_wait_timeout_discuss_stale_and_cancel() 
     assert!(body.len() <= 65_000);
     let mode = "\n\nReview mode: single (configured, 2 changed lines).\n\nContext included: ";
     assert!(body.contains(mode));
-    assert!(body.ends_with("\n\nReview performed by GPT-6.2-Sol, effort high"));
+    let footer = "\n\nReview performed by GPT-6.2-Sol, effort high\n\n<!-- pair-review-loop:v1 ";
+    assert!(body.contains(footer));
 
     let prompt = first_prompt.lock().unwrap().take().unwrap();
     let rubric = concat!(
@@ -1597,6 +1600,7 @@ fi
         pr_job_allowance: None,
         pr_track_job_allowance: None,
         oscillation_hand_back_heads: None,
+        bloat_hand_back_lines: None,
         max_concurrent_per_repo: 2,
         max_concurrent_total: 4,
         max_concurrent_sessions: 4,
@@ -2300,7 +2304,7 @@ async fn a_later_round_settles_the_open_findings_of_its_loop() {
 }
 
 #[tokio::test]
-async fn an_oscillation_warning_reaches_the_result_and_the_transcript_but_not_github() {
+async fn an_oscillation_warning_reaches_github_only_as_loop_metadata() {
     let h = LoopHarness::start().await;
     let answer = || reviewed(ReviewVerdict::RequestChanges, "s", vec![blocking("Again")]);
     let push = |content: &[u8]| {
@@ -2353,12 +2357,42 @@ async fn an_oscillation_warning_reaches_the_result_and_the_transcript_but_not_gi
     assert_eq!(warned["verdict"], "request_changes");
     let updates = h.check_updates(&warned["check_run_id"]).await;
     assert_eq!(shown_by(updates.last().unwrap()), "action_required");
+    let posted = h.gh_mock.received_requests().await.unwrap();
+    let metadata = ReviewLoopMetadata::parse(&h.last_review_body(&posted)).unwrap();
+    assert!(metadata.changed_lines.is_some());
+    assert_eq!(json!(metadata.diff_growth), warned["loop"]["diff_growth"]);
+    assert_eq!(&json!(metadata.oscillation_warning), warning);
     for request in h.gh_mock.received_requests().await.unwrap() {
         let body = String::from_utf8_lossy(&request.body).to_lowercase();
-        assert!(!body.contains("oscillat"), "{body}");
+        let is_review =
+            request.method.as_str() == "POST" && request.url.path().ends_with("/reviews");
+        assert!(is_review || !body.contains("oscillat"), "{body}");
         assert!(!request.url.path().contains("/labels"));
         assert!(!request.url.path().contains("/comments") || request.method.as_str() == "GET");
     }
+    h.svc.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_founder_starts_another_loop() {
+    let h = LoopHarness::start().await;
+    let answer = || reviewed(ReviewVerdict::RequestChanges, "s", vec![blocking("Again")]);
+    let first = h.review("full", Some(answer())).await;
+    let (head, base) = h.pull.lock().unwrap().clone();
+    let as_lane = async |scope: &str| {
+        let params = json!({
+            "repo": "acme/loop", "pr": 5, "scope": scope,
+            "head_sha": head, "base_sha": base, "base_ref_name": "main"
+        });
+        let request = RpcRequest::new("reviewer.review", params);
+        let response = h.svc.handle_request(Some(PeerRole::LanePrimary), request);
+        response.await.error().unwrap().code.clone()
+    };
+    assert_eq!(as_lane("new_loop").await, ERR_FORBIDDEN);
+    assert_ne!(as_lane("full").await, ERR_FORBIDDEN);
+    let second = h.review("new_loop", Some(answer())).await;
+    assert_eq!(second["state"], "completed");
+    assert_ne!(second["loop_id"], first["loop_id"]);
     h.svc.store().shutdown().await.unwrap();
 }
 
@@ -2459,7 +2493,7 @@ async fn a_configured_oscillation_stop_hands_back_and_survives_the_result_size_l
 }
 
 #[tokio::test]
-async fn an_oscillation_stop_never_replaces_another_decision() {
+async fn an_oscillation_stop_never_replaces_another_decision_but_explains_the_last_round() {
     let raise = |findings| reviewed(ReviewVerdict::RequestChanges, "s", findings);
     let again = || raise(vec![blocking("Again")]);
     let diverging = ReviewFinding {
@@ -2533,7 +2567,8 @@ async fn an_oscillation_stop_never_replaces_another_decision() {
         let decision = &second["loop"];
         assert_eq!(second["state"], "completed", "{name}");
         assert_eq!(decision["next"], next, "{name}");
-        assert_eq!(decision.get("stop_cause"), None, "{name}");
+        let cause = (name == "last round").then_some("oscillation");
+        assert_eq!(decision["stop_cause"], json!(cause), "{name}");
         assert_eq!(decision["rounds_left"], max_rounds - 2, "{name}");
         assert_eq!(
             decision["oscillation_warning"]["consecutive_heads"], heads,
@@ -2700,7 +2735,7 @@ async fn reviewer_roles_file_keeps_one_profile_through_a_split_review() {
     let body = h.last_review_body(&posted);
     assert!(body.contains("\n\nReview mode: split (human complexity: high label).\n\n"));
     assert!(
-        body.ends_with("Review performed by Opus, effort xhigh"),
+        body.contains("Review performed by Opus, effort xhigh\n\n<!-- pair-review-loop:v1 "),
         "{body}"
     );
 

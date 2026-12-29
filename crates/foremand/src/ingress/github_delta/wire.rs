@@ -157,6 +157,10 @@ pub(super) struct WireReview {
     pub(super) state: String,
     #[serde(default)]
     pub(super) submitted_at: Option<String>,
+    #[serde(default)]
+    pub(super) commit_id: Option<String>,
+    #[serde(default)]
+    pub(super) body: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct WireFileContent {

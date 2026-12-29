@@ -388,6 +388,8 @@ impl TrackerDeltaClient for GitHubDeltaClient {
                             .as_deref()
                             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                             .map(|dt| dt.timestamp()),
+                        commit_id: r.commit_id,
+                        body: r.body,
                     })
                     .collect(),
             ))

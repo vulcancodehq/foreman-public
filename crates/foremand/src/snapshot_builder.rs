@@ -75,12 +75,6 @@ pub struct ReviewDispositionSummary {
     pub changes_requested_rounds: u64,
 }
 
-struct ReviewDisposition {
-    changes_requested: bool,
-    submitted_at: Option<i64>,
-    order: usize,
-}
-
 /// Evaluates active review disposition per reviewer from `pulls.reviews_json`, ignoring
 /// `"commented"` and `"pending"` entries and respecting `submitted_at` ordering.
 pub fn summarize_reviews(reviews_json: &str) -> ReviewDispositionSummary {
@@ -95,13 +89,26 @@ pub fn summarize_reviews(reviews_json: &str) -> ReviewDispositionSummary {
             }
         }
     };
-    let mut rounds = 0u64;
-    let mut latest: HashMap<String, ReviewDisposition> = HashMap::new();
+    let requests = entries.iter().filter(|entry| requests_changes(entry));
+    let active = active_change_request(&entries);
+    ReviewDispositionSummary {
+        has_active_changes_requested: active.is_some(),
+        latest_changes_requested_at: active.and_then(|review| review.submitted_at),
+        changes_requested_rounds: requests.count() as u64,
+    }
+}
 
-    for (idx, entry) in entries.into_iter().enumerate() {
+fn requests_changes(review: &StoredReview) -> bool {
+    let state = review.state.trim();
+    state.eq_ignore_ascii_case("changes_requested")
+}
+
+/// The latest review that still requests changes, once each reviewer's later reviews replace their
+/// earlier ones.
+pub(crate) fn active_change_request(entries: &[StoredReview]) -> Option<&StoredReview> {
+    let mut latest: HashMap<String, (Option<i64>, usize)> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
         let state = entry.state.trim().to_ascii_lowercase();
-        let changes_requested = state == "changes_requested";
-        rounds = rounds.saturating_add(u64::from(changes_requested));
         if matches!(state.as_str(), "commented" | "pending") {
             continue;
         }
@@ -117,29 +124,15 @@ pub fn summarize_reviews(reviews_json: &str) -> ReviewDispositionSummary {
             (None, Some(id)) => format!("id:{id}"),
             (None, None) => format!("anon:{idx}"),
         };
-        if latest.get(&key).is_none_or(|previous| {
-            (entry.submitted_at, idx) >= (previous.submitted_at, previous.order)
-        }) {
-            latest.insert(
-                key,
-                ReviewDisposition {
-                    changes_requested,
-                    submitted_at: entry.submitted_at,
-                    order: idx,
-                },
-            );
-        }
+        let position = (entry.submitted_at, idx);
+        let newest = latest.entry(key).or_insert(position);
+        *newest = position.max(*newest);
     }
-
-    let active = latest
-        .values()
-        .filter(|review| review.changes_requested)
-        .max_by_key(|review| review.submitted_at);
-    ReviewDispositionSummary {
-        has_active_changes_requested: active.is_some(),
-        latest_changes_requested_at: active.and_then(|review| review.submitted_at),
-        changes_requested_rounds: rounds,
-    }
+    let (_, index) = latest
+        .into_values()
+        .filter(|&(_, index)| requests_changes(&entries[index]))
+        .max()?;
+    entries.get(index)
 }
 
 /// Returns deduplicated check names in `checks_json` whose normalized state indicates failure.
@@ -734,6 +727,11 @@ pub struct StoredReview {
     pub state: String,
     #[serde(default)]
     pub submitted_at: Option<i64>,
+    /// This and `body` are only on a review that GitHub just sent. The stored list leaves them out.
+    #[serde(skip)]
+    pub commit_id: Option<String>,
+    #[serde(skip)]
+    pub body: Option<String>,
 }
 
 pub(crate) fn parse_snapshot_checks(raw: &str) -> Vec<SnapshotCheck> {

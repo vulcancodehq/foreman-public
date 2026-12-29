@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use foreman_protocol::events::ReviewLoopMetadata;
 use secrecy::SecretString;
 use serde_json::Value;
 use tokio::sync::watch;
@@ -9,7 +10,7 @@ use super::job_lifecycle::{JobFailure, JobSuccess, check_not_cancelled, store_fa
 use super::review_panel::PanelResult;
 use super::review_track::{ReviewMaterials, ReviewRun};
 use crate::rpc::{ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL};
-use crate::store::{ReviewRoundRecord, RoundPublication};
+use crate::store::{ReviewRoundRecord, ReviewVerdict, RoundPublication};
 
 struct ReadyReview {
     token: SecretString,
@@ -85,6 +86,27 @@ impl ReviewRun<'_> {
             payload,
             review_url,
         })
+    }
+
+    /// Ends the review body, with the loop metadata on the last line.
+    fn signature(&self, result: &PanelResult) -> String {
+        let attribution = self.track.profile.attribution();
+        let verdict = self.track.github_verdict(result.settled.verdict);
+        let decision = result.payload.decision.as_ref();
+        let marker = decision
+            .filter(|_| verdict == ReviewVerdict::RequestChanges)
+            .and_then(|decision| {
+                ReviewLoopMetadata {
+                    changed_lines: result.payload.changed_lines,
+                    diff_growth: decision.diff_growth,
+                    oscillation_warning: decision.oscillation_warning.clone(),
+                }
+                .marker()
+            });
+        match marker {
+            Some(marker) => format!("{attribution}\n\n{marker}"),
+            None => attribution,
+        }
     }
 
     async fn stage(
@@ -164,7 +186,7 @@ impl ReviewRun<'_> {
             &format!(
                 "{mode}{}\n\n{}",
                 inputs.context.summary(),
-                self.track.profile.attribution()
+                self.signature(result)
             ),
         );
         Ok(ReadyReview {

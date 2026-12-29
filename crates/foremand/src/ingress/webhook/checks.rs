@@ -300,6 +300,8 @@ pub(super) async fn handle_pull_request_review(
         author: review.user.0.and_then(|u| u.login.0),
         state: state.clone(),
         submitted_at: parse_rfc3339_opt(review.submitted_at.0.as_deref()),
+        commit_id: review.commit_id.0,
+        body: review.body.0,
     };
     let notify_changes = action == "submitted" && state == "changes_requested";
     let tracker = ctx.tracker();

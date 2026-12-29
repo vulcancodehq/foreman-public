@@ -222,6 +222,13 @@ pub enum WatchEvent {
         repo: String,
         pr_number: u64,
         round: u32,
+        /// This and the next two come only from a review that the reviewer App wrote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed_lines: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_growth: Option<DiffGrowth>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oscillation_warning: Option<OscillationWarning>,
         ts_unix: i64,
     },
     HealthChanged {

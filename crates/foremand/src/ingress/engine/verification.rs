@@ -1,8 +1,10 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use foreman_contract::config::parse_config;
 use foreman_contract::gates::{GateState, GateStatus, VerificationGate, all_gates_passed};
 use foreman_contract::pr_attention::{check_gate_state, required_verification_gates};
+use foreman_protocol::events::ReviewLoopMetadata;
 use foreman_protocol::{LaneResumeReason, MergeableLocal, WatchEvent};
 use foreman_store::sidecar::{OwedFollowUp, PullFollowUp};
 use foreman_store::tracker::PullEffects;
@@ -10,10 +12,15 @@ use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
 
 use crate::error::ForemandResult;
-use crate::snapshot_builder::{StoredReview, normalize_check_state, summarize_reviews};
+use crate::github_gateway::GitHubGateway;
+use crate::snapshot_builder::{
+    StoredReview, active_change_request, normalize_check_state, summarize_reviews,
+};
 
 use super::TrackerStateEngine;
 use crate::ingress::{DeltaCheckRun, DeltaReview};
+
+const REVIEWER_IDENTITY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(in crate::ingress) struct CheckUpdate<'a> {
@@ -37,6 +44,7 @@ enum CheckObservation<'a> {
     Snapshot(Vec<DeltaCheckRun>),
 }
 
+#[derive(Clone)]
 enum ReviewObservation {
     Single {
         review: StoredReview,
@@ -138,6 +146,8 @@ impl TrackerStateEngine<'_> {
     ) -> ForemandResult<VerificationResult> {
         let name = &repo.repo;
         let core = &self.ctx.core;
+        let sent = update.reviews.as_ref();
+        let attributed = self.attributed_loop_claim(name, pr_number, sent).await?;
         let lock = core.pr_lock(name, pr_number);
         let guard = lock.lock().await;
         let Some(mut pr) = core.store.get_pull(name, pr_number).await? else {
@@ -160,7 +170,8 @@ impl TrackerStateEngine<'_> {
         let reviewed = update
             .reviews
             .map(|reviews| ReviewsUpdate::evaluate(&pr, reviews, now))
-            .transpose()?;
+            .transpose()?
+            .map(|review| review.trusting_only(attributed.as_ref()));
         let checks_passed = checked
             .as_ref()
             .is_some_and(|check| check.transitions.passed);
@@ -212,6 +223,63 @@ impl TrackerStateEngine<'_> {
             checks_changed,
             reviews_changed,
         })
+    }
+}
+
+impl TrackerStateEngine<'_> {
+    /// The loop metadata of the review that is about to request changes, once the reviewer App is
+    /// known to have written it. GitHub names a review's author only by login, so a `Pair review`
+    /// check of the same head links that login to the App ID.
+    async fn attributed_loop_claim(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        reviews: Option<&ReviewObservation>,
+    ) -> ForemandResult<Option<LoopClaim>> {
+        let Some(reviews) = reviews else {
+            return Ok(None);
+        };
+        let sent = match reviews {
+            ReviewObservation::Single { review, .. } => std::slice::from_ref(review),
+            ReviewObservation::Snapshot(reviews) => reviews,
+        };
+        let stated = |review: &StoredReview| ReviewLoopMetadata::parse(review.body.as_deref()?);
+        if !sent.iter().any(|review| stated(review).is_some()) {
+            return Ok(None);
+        }
+        let core = &self.ctx.core;
+        let (Some(writer), Some(pr)) = (
+            core.tracker_write(),
+            core.store.get_pull(repo, pr_number).await?,
+        ) else {
+            return Ok(None);
+        };
+        let update = ReviewsUpdate::evaluate(&pr, reviews.clone(), core.clock.now_unix())?;
+        let Some(claim) = update.loop_claim.filter(|_| update.requested_changes) else {
+            return Ok(None);
+        };
+        let github = GitHubGateway::new(&**writer, repo);
+        let Ok(app_id) = github.reviewer_app_id() else {
+            return Ok(None);
+        };
+        let checks = github.all_commit_check_runs(&claim.head_sha);
+        let Ok(Ok(runs)) = tokio::time::timeout(REVIEWER_IDENTITY_TIMEOUT, checks).await else {
+            warn!(
+                repo,
+                pr_number, "could not attribute the review's loop metadata"
+            );
+            return Ok(None);
+        };
+        let by_reviewer = runs
+            .into_iter()
+            .filter(|run| run.name.as_deref() == Some("Pair review"))
+            .filter(|run| {
+                let checked = run.head_sha.as_deref();
+                checked.is_some_and(|sha| sha.eq_ignore_ascii_case(&claim.head_sha))
+            })
+            .filter_map(|run| run.app.filter(|app| app.id == app_id)?.slug)
+            .any(|slug| claim.author.eq_ignore_ascii_case(&format!("{slug}[bot]")));
+        Ok(by_reviewer.then_some(claim))
     }
 }
 
@@ -319,9 +387,38 @@ struct ReviewsUpdate {
     round: u32,
     requested_changes: bool,
     cleared_changes_requested: bool,
+    loop_claim: Option<LoopClaim>,
+}
+
+/// Loop metadata as its review states it, from an author not yet checked.
+#[derive(PartialEq, Eq)]
+struct LoopClaim {
+    head_sha: String,
+    author: String,
+    metadata: ReviewLoopMetadata,
+}
+
+impl LoopClaim {
+    /// `None` unless the active change request reviewed the PR's current head.
+    fn of_active(pr: &PullRecord, reviews: &[StoredReview]) -> Option<Self> {
+        let active = active_change_request(reviews)?;
+        let reviewed = active.commit_id.as_deref().filter(|sha| !sha.is_empty())?;
+        Some(Self {
+            head_sha: reviewed
+                .eq_ignore_ascii_case(&pr.head_sha)
+                .then(|| pr.head_sha.clone())?,
+            author: active.author.clone()?,
+            metadata: ReviewLoopMetadata::parse(active.body.as_deref()?)?,
+        })
+    }
 }
 
 impl ReviewsUpdate {
+    fn trusting_only(mut self, attributed: Option<&LoopClaim>) -> Self {
+        self.loop_claim = self.loop_claim.filter(|claim| Some(claim) == attributed);
+        self
+    }
+
     fn evaluate(pr: &PullRecord, observation: ReviewObservation, now: i64) -> ForemandResult<Self> {
         let (reviews, notify_changes) = match observation {
             ReviewObservation::Single {
@@ -352,6 +449,7 @@ impl ReviewsUpdate {
             round,
             requested_changes,
             cleared_changes_requested,
+            loop_claim: LoopClaim::of_active(pr, &reviews),
         })
     }
 }
@@ -402,10 +500,16 @@ fn verification_events(
         }
     }
     if let Some(review) = reviews.filter(|review| review.requested_changes) {
+        let claim = review.loop_claim.as_ref();
+        let metadata = claim.map(|claim| claim.metadata.clone());
+        let metadata = metadata.unwrap_or_default();
         events.push(WatchEvent::ReviewChangesRequested {
             repo: pr.repo.clone(),
             pr_number: pr.number,
             round: review.round,
+            changed_lines: metadata.changed_lines,
+            diff_growth: metadata.diff_growth,
+            oscillation_warning: metadata.oscillation_warning,
             ts_unix: now,
         });
         wake_reasons.push(LaneResumeReason::ReviewChangesRequested);

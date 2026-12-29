@@ -1022,6 +1022,16 @@
           "type": "integer",
           "minimum": 0
         },
+        "changed_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "diff_growth": {
+          "$ref": "#/$defs/review-diff-growth"
+        },
+        "oscillation_warning": {
+          "$ref": "#/$defs/review-oscillation-warning"
+        },
         "ts_unix": {
           "type": "integer"
         }
@@ -1290,6 +1300,34 @@
     }
   ],
   "$defs": {
+    "review-diff-growth": {
+      "type": "object",
+      "properties": {
+        "initial_lines": { "type": "integer", "minimum": 1 },
+        "current_lines": { "type": "integer", "minimum": 0 },
+        "delta_lines": { "type": "integer" },
+        "growth_pct": { "type": "integer" }
+      },
+      "required": [
+        "initial_lines",
+        "current_lines",
+        "delta_lines",
+        "growth_pct"
+      ],
+      "additionalProperties": false
+    },
+    "review-oscillation-warning": {
+      "type": "object",
+      "properties": {
+        "consecutive_heads": { "type": "integer", "minimum": 2 },
+        "granularity": { "enum": ["lineage", "hotspot", "file"] },
+        "finding_ids": { "type": "array", "items": { "type": "string" } },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string" }
+      },
+      "required": ["consecutive_heads", "finding_ids", "paths", "reason"],
+      "additionalProperties": false
+    },
     "pr-attention-detail": {
       "oneOf": [
         {

@@ -51,6 +51,11 @@ fn land_and_wait_checks_evaluator_maps_all_frozen_exit_codes() {
             EXIT_CHECKS_FAILED,
         ),
         ("review_changes_requested", r#","round":2"#, EXIT_DISARMED),
+        (
+            "review_changes_requested",
+            r#","round":2,"changed_lines":9,"oscillation_warning":{"consecutive_heads":2,"granularity":"file","finding_ids":[],"paths":[],"reason":"r"}"#,
+            EXIT_DISARMED,
+        ),
         ("pr_closed", r#","head_sha":"2""#, EXIT_CLOSED),
         ("pr_base_changed", r#","base_ref":"rel""#, EXIT_BASE_CHANGED),
         (

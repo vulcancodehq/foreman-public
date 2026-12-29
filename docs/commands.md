@@ -551,6 +551,8 @@ The v2 envelope carries `seq`, `repo`, and `event`. The event payload supplies t
 
 PR attention that starts after a set time, such as `disarmed` or `review-stalled`, and readiness that waits for a `not_before` date are on the daemon's wake schedule. Their events are sent when the time comes, without waiting for a webhook or catch-up sync.
 
+`review_changes_requested` includes `changed_lines`, `diff_growth` and `oscillation_warning` when the latest review that still requests changes is from the Pair reviewer App, on the current PR head, and that head has its `Pair review` check. They are absent in every other case, or when the metadata or that check cannot be read. `oscillation_warning.granularity` is `lineage`, `hotspot` (nearby lines) or `file`.
+
 `lane_exited` includes the resolved `outcome` and the linked open or merged `pr` when available. It retains the process `exit` and `attempt_id`. For an attempt without a recorded PR, an open PR takes precedence over a merge, and a merged PR is eligible only when its update is at or after the attempt started.
 
 On a watched exit from a live generation or a parked generation that still owns the attempt, `foremand` reads `$FOREMAN_RESULT` before reclaiming the private temporary directory. It accepts regular UTF-8 files of up to 64 KiB.

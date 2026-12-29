@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use foreman_protocol::events::RecurrenceGranularity;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -25,8 +26,10 @@ const MAX_ALL_CARRIED_BYTES: usize = 128 * 1024;
 /// How far apart two findings in a file can be and still concern the same code.
 const MAX_HOTSPOT_LINES: u32 = 20;
 
-const MIN_BLOAT_ROUNDS: u32 = 2;
+pub const MIN_BLOAT_ROUNDS: u32 = 2;
 const MIN_BLOAT_LINES: u64 = 400;
+/// Growth that counts as bloat whatever the first size was.
+pub const ABSOLUTE_BLOAT_LINES: u64 = 600;
 
 const CARRIED_OVER: &str = "This review did not settle the finding, so it stays open.";
 
@@ -162,8 +165,8 @@ fn last_position<'a>(
 pub struct Recurrence<'a> {
     pub heads: u32,
     pub findings: Vec<&'a ReviewFinding>,
-    /// Whether the reviewer linked one of them to the finding that it raises again.
-    pub by_lineage: bool,
+    /// The loosest match in the closest chain of findings that spans every head.
+    pub granularity: RecurrenceGranularity,
 }
 
 pub const fn reviews_whole_pr(scope: ReviewScope) -> bool {
@@ -189,7 +192,7 @@ struct Lineage<'a> {
     finding: &'a ReviewFinding,
     /// The earlier finding that it raises again. It always has a lower index.
     parent: Option<usize>,
-    place: Option<(String, u32)>,
+    path: Option<String>,
     withdrawn: bool,
 }
 
@@ -226,11 +229,7 @@ impl<'a> Lineage<'a> {
                     round,
                     finding,
                     parent,
-                    place: finding
-                        .path
-                        .as_deref()
-                        .and_then(normalized_path)
-                        .zip(finding.line),
+                    path: finding.path.as_deref().and_then(normalized_path),
                     withdrawn: is_withdrawn(round, finding),
                 }
             }));
@@ -255,12 +254,12 @@ impl<'a> Lineage<'a> {
             && !self.withdrawn
     }
 
-    fn same_place(&self, other: &Self) -> bool {
-        self.place.as_ref().zip(other.place.as_ref()).is_some_and(
-            |((path, line), (other_path, other_line))| {
-                line.abs_diff(*other_line) <= MAX_HOTSPOT_LINES && path == other_path
-            },
-        )
+    fn shared_place(&self, other: &Self) -> Option<RecurrenceGranularity> {
+        use RecurrenceGranularity::{File, Hotspot};
+        let lines = self.finding.line.zip(other.finding.line);
+        let near = lines.is_some_and(|(line, other)| line.abs_diff(other) <= MAX_HOTSPOT_LINES);
+        let same_file = self.path.is_some() && self.path == other.path;
+        same_file.then_some(if near { Hotspot } else { File })
     }
 }
 
@@ -273,6 +272,11 @@ fn whole_pr_reviews(rounds: &[LoopRound]) -> Vec<usize> {
     (since..rounds.len())
         .filter(|&i| rounds[i].completed && reviews_whole_pr(rounds[i].scope))
         .collect()
+}
+
+/// How many whole-PR reviews completed since the last approval.
+pub fn whole_pr_rounds(rounds: &[LoopRound]) -> u32 {
+    u32::try_from(whole_pr_reviews(rounds).len()).unwrap_or(u32::MAX)
 }
 
 /// The changed lines at the first completed whole-PR review since the last approval. `None` when no
@@ -335,9 +339,10 @@ fn trace_recurrence<'a>(
             .map(|(index, _)| index)
             .collect()
     };
-    let mut newer = active_in(newest);
+    let start = |index| (index, RecurrenceGranularity::Lineage);
+    let mut newer: HashMap<_, _> = active_in(newest).into_iter().map(start).collect();
     let mut heads = vec![head];
-    let mut recurrence = None;
+    let mut recurrence: Option<Recurrence<'a>> = None;
     let same_head = |a: &usize, b: &usize| head_of(*a).eq_ignore_ascii_case(head_of(*b));
     for group in compared.chunk_by(same_head).rev() {
         let head = head_of(group[0]);
@@ -345,31 +350,41 @@ fn trace_recurrence<'a>(
             break;
         }
         let older = active_in(group);
-        let (mut recurring, mut hits, mut by_lineage) = (Vec::new(), HashSet::new(), false);
-        for &new in &newer {
-            let raised: Vec<_> = std::iter::successors(all[new].parent, |&i| all[i].parent)
+        let mut reached: HashMap<usize, RecurrenceGranularity> = HashMap::new();
+        let mut recurring = Vec::new();
+        for (&new, &so_far) in &newer {
+            let raised = std::iter::successors(all[new].parent, |&i| all[i].parent)
                 .filter(|i| older.binary_search(i).is_ok())
-                .collect();
-            by_lineage |= !raised.is_empty();
-            let before = older.iter().filter(|&&old| all[new].same_place(&all[old]));
-            let found: Vec<_> = raised.into_iter().chain(before.copied()).collect();
-            if !found.is_empty() {
-                recurring.push(all[new].finding);
-                hits.extend(found);
+                .map(|old| (old, RecurrenceGranularity::Lineage));
+            let nearby = older
+                .iter()
+                .filter_map(|&old| Some((old, all[new].shared_place(&all[old])?)));
+            let mut recurs = false;
+            for (old, step) in raised.chain(nearby) {
+                let chain = so_far.max(step);
+                let closest = reached.entry(old).or_insert(chain);
+                *closest = chain.min(*closest);
+                recurs = true;
+            }
+            if recurs {
+                recurring.push(new);
             }
         }
-        if hits.is_empty() {
+        let Some(&granularity) = reached.values().min() else {
             break;
-        }
+        };
         heads.push(head);
-        recurrence
-            .get_or_insert(Recurrence {
+        let streak = recurrence.get_or_insert_with(|| {
+            recurring.sort_unstable();
+            Recurrence {
                 heads: 0,
-                findings: recurring,
-                by_lineage,
-            })
-            .heads = u32::try_from(heads.len()).unwrap_or(u32::MAX);
-        newer = older.into_iter().filter(|i| hits.contains(i)).collect();
+                findings: recurring.iter().map(|&new| all[new].finding).collect(),
+                granularity,
+            }
+        });
+        streak.heads = u32::try_from(heads.len()).unwrap_or(u32::MAX);
+        streak.granularity = granularity;
+        newer = reached;
     }
     recurrence
 }
@@ -392,7 +407,7 @@ impl BoundaryAuditContext {
             prior_oscillation_heads: prior_oscillation_heads(rounds),
             initial_lines: initial_lines(rounds),
             current_lines,
-            prior_whole_rounds: u32::try_from(whole_pr_reviews(rounds).len()).unwrap_or(u32::MAX),
+            prior_whole_rounds: whole_pr_rounds(rounds),
         };
         (context.prior_oscillation_heads.is_some() || context.is_bloated()).then_some(context)
     }
@@ -400,8 +415,9 @@ impl BoundaryAuditContext {
     fn is_bloated(&self) -> bool {
         self.prior_whole_rounds >= MIN_BLOAT_ROUNDS
             && self.initial_lines.is_some_and(|initial| {
-                u128::from(self.current_lines) * 2 >= u128::from(initial) * 3
-                    && self.current_lines.saturating_sub(initial) >= MIN_BLOAT_LINES
+                let growth = self.current_lines.saturating_sub(initial);
+                let ballooned = u128::from(self.current_lines) * 2 >= u128::from(initial) * 3;
+                growth >= ABSOLUTE_BLOAT_LINES || (ballooned && growth >= MIN_BLOAT_LINES)
             })
     }
 }
@@ -1027,7 +1043,11 @@ pub(crate) mod tests {
                 ..round(number, ReviewVerdict::RequestChanges, vec![finding], vec![])
             }
         };
-        let apart = |lines| vec![raised(1, 100, lines), raised(2, 900, lines)];
+        let elsewhere = |mut round: LoopRound| {
+            round.record.findings[0].path = Some("src/other.rs".to_owned());
+            round
+        };
+        let apart = |lines| vec![raised(1, 100, lines), elsewhere(raised(2, 900, lines))];
         let recurring = || vec![raised(1, 3, 10), raised(2, 4, 10)];
         let and = |mut rounds: Vec<LoopRound>, more: Vec<LoopRound>| {
             rounds.extend(more);
@@ -1072,7 +1092,7 @@ pub(crate) mod tests {
             ),
             (
                 "the latest review ended the recurrence",
-                and(recurring(), vec![raised(3, 900, 10)]),
+                and(recurring(), vec![elsewhere(raised(3, 900, 10))]),
                 10,
                 None,
             ),
@@ -1103,6 +1123,9 @@ pub(crate) mod tests {
             ),
             ("bloat", apart(1_000), 1_500, Some((None, 2))),
             ("below 1.5 times", apart(1_000), 1_499, None),
+            ("PR #2189", apart(2_170), 2_849, Some((None, 2))),
+            ("600 lines", apart(5_000), 5_600, Some((None, 2))),
+            ("599 lines", apart(5_000), 5_599, None),
             ("odd size below 1.5 times", odd.clone(), 1_501, None),
             ("odd size at 1.5 times", odd, 1_502, Some((None, 2))),
             ("400 lines", apart(100), 500, Some((None, 2))),

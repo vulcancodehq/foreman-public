@@ -142,6 +142,8 @@ pub(super) struct WhReview {
     pub(super) user: Lenient<WhLogin>,
     pub(super) state: Lenient<String>,
     pub(super) submitted_at: Lenient<String>,
+    pub(super) commit_id: Lenient<String>,
+    pub(super) body: Lenient<String>,
 }
 
 #[derive(Deserialize, Default)]

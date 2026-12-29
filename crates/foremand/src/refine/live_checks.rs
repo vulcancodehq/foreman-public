@@ -3,10 +3,12 @@ use super::evidence::{lane_path_checks, lane_tree_paths};
 use super::snapshot::{VisualTree, pinned_paths};
 use super::visual::{
     MAX_SCENARIO_BYTES, REGRESSION_ELEMENT, is_design_directory, scenario_owned_by, scenario_value,
-    uses_foreign_approved_design, visual_draft_gap,
+    uses_foreign_approved_design, visual_acceptance_inputs, visual_draft_gap,
+    visual_required_recipes,
 };
 use crate::core::DaemonCore;
 use crate::error::ForemandResult;
+use crate::ingress::preview_screens;
 use crate::tracker_body::outside_fences;
 use foreman_contract::body::{
     Heading, headings, is_live_decision, normalized_ws_lower, parse_decisions,
@@ -90,6 +92,30 @@ pub(super) fn design_extension_gaps(
             )))
         })
         .collect()
+}
+
+/// Warns when the default branch holds no evidence that Visual QA could assess for this draft.
+pub(super) async fn screen_warnings(
+    core: &DaemonCore,
+    snapshot: &Snapshot,
+    touches: &[String],
+    policy: &VisualQaPolicy,
+    issue: u64,
+) -> Vec<String> {
+    let recipes = visual_required_recipes(touches, policy);
+    let Some(base) = snapshot.default_branch_sha.as_deref() else {
+        return Vec::new();
+    };
+    if recipes.is_empty() || !visual_acceptance_inputs(touches, policy).is_empty() {
+        return Vec::new();
+    }
+    match preview_screens(core, (&snapshot.repo, issue), base, policy, recipes).await {
+        Ok(rejected) => rejected
+            .iter()
+            .map(|named| format!("visual-screen-rejected: {named}"))
+            .collect(),
+        Err(error) => vec![format!("visual-screen-unverified: {error}")],
+    }
 }
 
 fn live_design_waivers(body: &str) -> Vec<String> {

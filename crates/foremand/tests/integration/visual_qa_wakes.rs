@@ -54,12 +54,15 @@ const UNGATED: &str = "[Pair review]";
 const GRANT_EXPIRES: i64 = NOW + 86_400;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
 
-struct ScheduledWakes(mpsc::UnboundedSender<i64>);
+type Warnings = Arc<Mutex<Vec<(String, String)>>>;
+
+struct ScheduledWakes(mpsc::UnboundedSender<i64>, Warnings);
 
 #[derive(Default)]
 struct WakeFields {
     message: String,
     due: Option<i64>,
+    reason: String,
 }
 
 impl Visit for WakeFields {
@@ -73,12 +76,17 @@ impl Visit for WakeFields {
         if field.name() == "message" {
             self.message = format!("{value:?}");
         }
+        if field.name() == "reason" {
+            self.reason = format!("{value:?}");
+        }
     }
 }
 
 impl Subscriber for ScheduledWakes {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target() == "foremand::core"
+        let target = metadata.target();
+        let qa = target.starts_with("foremand::ingress::visual_qa");
+        metadata.is_event() && (qa || target == "foremand::core")
     }
 
     fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
@@ -94,6 +102,9 @@ impl Subscriber for ScheduledWakes {
         event.record(&mut fields);
         if fields.message == "wake scheduled" {
             let _ = self.0.send(fields.due.unwrap());
+        } else if !fields.reason.is_empty() {
+            let warning = (fields.message, fields.reason);
+            self.1.lock().unwrap().push(warning);
         }
     }
 
@@ -403,6 +414,7 @@ struct Rig {
     sockets: [PathBuf; 2],
     base: String,
     heads: [String; 2],
+    warnings: Warnings,
 }
 
 fn with_rig<F: Future<Output = ()>>(changed_file: &'static str, test: impl FnOnce(Rig) -> F) {
@@ -454,6 +466,7 @@ fn with_host_at<F: Future<Output = ()>>(
     test: impl FnOnce(Rig) -> F,
 ) {
     let (log, scheduled) = mpsc::unbounded_channel();
+    let warnings = Warnings::default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -503,7 +516,7 @@ fn with_host_at<F: Future<Output = ()>>(
         .with_mirror_auth(Arc::new(ScriptedMirrorAuth(script.clone())))
         .with_tracker_write(github.clone())
         .with_merge_planner(Arc::new(planner.clone()));
-    tracing::subscriber::with_default(ScheduledWakes(log), || {
+    tracing::subscriber::with_default(ScheduledWakes(log, warnings.clone()), || {
         runtime.block_on(async {
             let daemon = builder.start().await.unwrap();
             finish_boot_wakes_before_any_repo_exists(&daemon).await;
@@ -525,6 +538,7 @@ fn with_host_at<F: Future<Output = ()>>(
                 sockets,
                 base,
                 heads,
+                warnings,
             })
             .await;
         });
@@ -639,9 +653,14 @@ fn serve_github(github: &MockTrackerClient, script: &Arc<Mutex<Script>>, pin: &s
                     let head = json!({"headRepository": {"nameWithOwner": owner}});
                     return Some(Ok(json!({"repository": {"pullRequest": head}})));
                 } else if query.contains("VisualQaScenarios") {
-                    return Some(Ok(
-                        json!({"repository": {"entry0": object(&vars["path0"])}}),
-                    ));
+                    let paths = vars.as_object().unwrap().iter();
+                    let entries: serde_json::Map<_, _> = paths
+                        .filter_map(|(name, key)| {
+                            let index = name.strip_prefix("path")?;
+                            Some((format!("entry{index}"), json!(object(key))))
+                        })
+                        .collect();
+                    return Some(Ok(json!({"repository": entries})));
                 } else if query.contains("VisualQaTree") {
                     json!(object(&vars["expr"]))
                 } else if query.contains("VisualQaMerge") {
@@ -2916,4 +2935,300 @@ fn a_delegated_pass_arms_or_merges_only_while_its_authority_lasts() {
             });
         }
     }
+}
+
+impl Rig {
+    fn reasons(&self) -> Value {
+        let classification = self.checks(CLASSIFICATION).pop().unwrap();
+        let text = classification["output"]["text"].as_str().unwrap();
+        let attestation: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        let listed = attestation["reasons"].as_array().unwrap().iter();
+        let listed: Vec<_> = listed.map(|reason| reason.as_str().unwrap()).collect();
+        assert_eq!(classification["conclusion"], "neutral");
+        assert_eq!(classification["output"]["summary"], listed.join(", "));
+        attestation["reasons"].clone()
+    }
+
+    async fn move_base(
+        &mut self,
+        digit: &str,
+        edit: impl FnOnce(&mut HashMap<String, Value>, &str),
+    ) {
+        self.base = digit.repeat(40);
+        {
+            let live = &mut self.script.lock().unwrap().live;
+            live.extend(ui_evidence(&self.base));
+            edit(live, &self.base);
+        }
+        let head = self.heads[0].clone();
+        self.publish_head(&head, true);
+        self.github.clear();
+        self.deliver_pull("synchronize", &head).await;
+    }
+
+    async fn review_again(&self) {
+        self.github.clear();
+        let review = self.checks("Pair review").pop().unwrap();
+        self.deliver_review(review).await;
+    }
+
+    fn tree_reads(&self) -> usize {
+        let calls = self.github.calls();
+        let reads = |call: &&RecordedCall| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.contains("VisualQaTree"));
+        calls.iter().filter(reads).count()
+    }
+
+    fn warned(&self, message: &str) -> Vec<String> {
+        let warnings = self.warnings.lock().unwrap();
+        let named = warnings.iter().filter(|(known, _)| known == message);
+        named.map(|(_, reason)| reason.clone()).collect()
+    }
+}
+
+const WITHHELD: &str = "Visual QA classification withheld";
+const EVIDENCE_REJECTED: &str = "Visual QA evidence rejected";
+
+fn edit_scenario(live: &mut HashMap<String, Value>, base: &str, field: &str, value: Value) {
+    let key = format!("{base}:qa/designs/7-demo/header.json");
+    let mut scenario: Value = serde_json::from_str(live[&key]["text"].as_str().unwrap()).unwrap();
+    scenario["implementation"]["commit"] = json!("c".repeat(40));
+    *scenario.pointer_mut(field).unwrap() = value;
+    let text = json!({"text": scenario.to_string(), "isTruncated": false});
+    live.insert(key, text);
+}
+
+fn crowd_scenarios(live: &mut HashMap<String, Value>, base: &str) {
+    let entry = json!({"name": "a", "oid": base, "size": 0, "mode": 0o040000});
+    let entries = json!({"entries": vec![entry; 2_001]});
+    live.insert(format!("{base}:qa"), entries);
+}
+
+fn remove_scenarios(live: &mut HashMap<String, Value>, base: &str) {
+    live.insert(format!("{base}:qa"), json!({"entries": []}));
+}
+
+#[test]
+fn a_rejected_screen_names_its_code_once_per_head_in_the_classification() {
+    for codes in [
+        "missing_reference",
+        "reference_sha_mismatch",
+        "invalid_recipe_pin",
+        "recipe_scenario_mismatch",
+        "no_eligible_scenario, unsupported_scenario",
+        "no_eligible_scenario",
+        "evidence_limit_exceeded",
+        "unverified_head_repository",
+        "mixed_acceptance_inputs",
+    ] {
+        let mut changed = vec!["ui/header.ts"];
+        let mut expected = vec!["ui_paths_touched"];
+        if codes == "mixed_acceptance_inputs" {
+            changed.insert(0, "generated.json");
+            expected.push("acceptance_inputs_changed");
+        }
+        expected.extend(codes.split(", "));
+        with_changes(changed, async |rig: Rig| {
+            {
+                let script = &mut *rig.script.lock().unwrap();
+                script.fork = (codes == "unverified_head_repository").then_some(PR);
+                let (live, base) = (&mut script.live, rig.base.as_str());
+                let mut edit = |field, value: &str| edit_scenario(live, base, field, json!(value));
+                match codes {
+                    "reference_sha_mismatch" => edit("/reference/sha256", "0"),
+                    "invalid_recipe_pin" => edit("/recipe/revision", "secret/branch"),
+                    "recipe_scenario_mismatch" => edit("/fixture/identity", "other"),
+                    "no_eligible_scenario, unsupported_scenario" => edit("/version", "2"),
+                    "no_eligible_scenario" => remove_scenarios(live, base),
+                    "evidence_limit_exceeded" => crowd_scenarios(live, base),
+                    "missing_reference" => {
+                        let key = format!("{base}:qa/designs/7-demo");
+                        let listed = listing_only(live, &key, Some(&["header.json"]));
+                        live.insert(key, listed);
+                    }
+                    _ => {}
+                }
+            }
+            for (logged, head) in rig.heads.iter().enumerate() {
+                rig.publish_head(head, true);
+                rig.deliver_pull("synchronize", head).await;
+                for _ in 0..3 {
+                    rig.review_again().await;
+                }
+                assert_eq!(rig.reasons(), json!(expected));
+                assert_eq!(rig.warned(WITHHELD), vec![codes; logged + 1]);
+            }
+            let detailed = rig.warned(EVIDENCE_REJECTED);
+            assert!(detailed.len() <= codes.split(", ").count(), "{detailed:?}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn an_unchanged_historical_scenario_is_logged_once_however_often_the_base_moves() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        for (digit, text, logged) in [("1", "{", 1), ("2", "{", 1), ("3", "{", 1), ("4", "{ ", 2)] {
+            let add_broken = |live: &mut HashMap<String, Value>, base: &str| {
+                let root = format!("{base}:qa");
+                add_file(live, &root, "old.json", text);
+                let old = json!({"text": text, "isTruncated": false});
+                live.insert(format!("{root}/old.json"), old);
+            };
+            rig.move_base(digit, add_broken).await;
+            let classification = rig.checks(CLASSIFICATION).pop().unwrap();
+            assert_eq!(classification["conclusion"], "success", "{digit}");
+            let found = rig.warned(EVIDENCE_REJECTED);
+            assert_eq!(found.len(), logged, "{digit}: {found:?}");
+        }
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn a_rejection_that_recurs_after_a_recovery_is_logged_again() {
+    for (failure, causes) in [("missing", 1), ("unsupported", 2), ("mismatch", 1)] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            for (base, logged) in "1234345".chars().zip([1, 1, 1, 2, 2, 3, 3]) {
+                let edit = |live: &mut _, sha: &_| match failure {
+                    _ if base == '3' => {}
+                    "missing" => remove_scenarios(live, sha),
+                    "unsupported" => edit_scenario(live, sha, "/version", json!(2)),
+                    _ => edit_scenario(live, sha, "/reference/sha256", json!("0")),
+                };
+                rig.move_base(&base.to_string(), edit).await;
+                let found = rig.warned(EVIDENCE_REJECTED);
+                assert_eq!(found.len(), causes * logged, "{failure} {base}: {found:?}");
+            }
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn oversized_evidence_is_read_again_only_after_its_backoff_or_for_another_base() {
+    with_rig("ui/header.ts", async |mut rig: Rig| {
+        rig.move_base("5", crowd_scenarios).await;
+        for (elapsed, reads) in [(0, 0), (14, 0), (1, 1), (15, 0), (14, 0), (1, 1)] {
+            rig.clock.advance(elapsed);
+            rig.review_again().await;
+            assert_eq!(rig.tree_reads(), reads, "after {elapsed} more seconds");
+        }
+        rig.move_base("4", crowd_scenarios).await;
+        assert_eq!(rig.tree_reads(), 1);
+        assert_eq!(rig.warned(WITHHELD), ["evidence_limit_exceeded"]);
+        rig.daemon.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn withheld_acceptance_names_a_code_and_never_a_path() {
+    use AuthorityAction::{AcceptanceChange, DesignApproval};
+
+    let origin = Origin::create();
+    for code in [
+        "unmatched_companion",
+        "invalid_companion",
+        "unmatched_path",
+        "allowlist_modified",
+        "outside_design_scope",
+    ] {
+        let (action, changed) = match code {
+            "unmatched_companion" => (AcceptanceChange, "generated.json"),
+            "invalid_companion" => (
+                AcceptanceChange,
+                "generated.json recipes/screen/checks.json",
+            ),
+            "unmatched_path" => (AcceptanceChange, "generated.json src/lib.rs"),
+            "allowlist_modified" => (DesignApproval, ".github/foreman.yml"),
+            _ => (DesignApproval, "qa/designs/9-other/header.json"),
+        };
+        let changed = changed.split(' ').collect();
+        with_changes_at(&origin, changed, async |rig: Rig| {
+            let head = rig.heads[0].clone();
+            {
+                let live = &mut rig.script.lock().unwrap().live;
+                let root = format!("{head}:");
+                live.insert(root.clone(), json!({"entries": []}));
+                add_file(live, &root, "generated.json", "{");
+            }
+            propose_acceptance(&rig, action, LaneState::Running).await;
+            let grant = acceptance_grant(action);
+            rig.run_founder_command_and_due_work("authority.grant", grant)
+                .await;
+            rig.publish_head(&head, true);
+            for _ in 0..3 {
+                rig.review_again().await;
+            }
+            let reason = format!("acceptance_only: {code}");
+            assert_eq!(rig.reasons(), json!(["acceptance_inputs_changed", reason]));
+            assert_eq!(rig.warned(WITHHELD).len(), 1, "{code}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_held_defect_never_delays_a_change_of_authority_review_or_head() {
+    let action = AuthorityAction::AcceptanceChange;
+    with_acceptance(&Origin::create(), action, async |rig: Rig| {
+        let heads = rig.heads.clone();
+        {
+            let live = &mut rig.script.lock().unwrap().live;
+            for (head, companion) in heads.iter().zip(["{", "{}"]) {
+                let root = format!("{head}:");
+                live.insert(root.clone(), json!({"entries": []}));
+                add_file(live, &root, "generated.json", companion);
+            }
+        }
+        propose_acceptance(&rig, action, LaneState::Running).await;
+        rig.publish_head(&heads[0], true);
+        let uncovered = format!(
+            "acceptance_only: acceptance-change authority does not cover issue #{}",
+            PR + 100
+        );
+        let defect = "acceptance_only: invalid_companion".to_owned();
+        let reasons = |last: &String| json!(["acceptance_inputs_changed", last]);
+        rig.review_again().await;
+        assert_eq!(rig.reasons(), reasons(&uncovered));
+
+        let (grant, revoke) = (
+            acceptance_grant(action),
+            json!({"repo": REPO, "id": "acceptance"}),
+        );
+        rig.run_founder_command_and_due_work("authority.grant", grant)
+            .await;
+        assert_eq!(rig.reasons(), reasons(&defect));
+        rig.review_again().await;
+        assert_eq!(rig.tree_reads(), 0);
+        rig.run_founder_command_and_due_work("authority.revoke", revoke)
+            .await;
+        assert_eq!(rig.reasons(), reasons(&uncovered));
+        let conclude_review = |conclusion: &str| {
+            let checks = &mut rig.github.state().check_runs;
+            let review = checks
+                .iter_mut()
+                .find(|check| check["name"] == "Pair review");
+            review.unwrap()["conclusion"] = json!(conclusion);
+        };
+        conclude_review("failure");
+        let mut again = acceptance_grant(action);
+        again["id"] = json!("again");
+        rig.run_founder_command_and_due_work("authority.grant", again)
+            .await;
+        assert_eq!(rig.reasons(), json!(["acceptance_inputs_changed"]));
+        conclude_review("success");
+        rig.review_again().await;
+        assert_eq!(rig.reasons(), reasons(&defect));
+
+        rig.move_live_pull(&heads[1], true);
+        let pushed = json!({"updated_at": foreman_store::format_rfc3339_utc(NOW + 60)});
+        rig.deliver_changed_pull("synchronize", &heads[1], pushed)
+            .await;
+        rig.review_again().await;
+        assert_eq!(
+            rig.gate_conclusion_and_delegation(),
+            (json!("success"), true)
+        );
+        rig.daemon.shutdown().await.unwrap();
+    });
 }

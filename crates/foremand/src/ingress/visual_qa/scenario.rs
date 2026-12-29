@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use foreman_contract::schema::validate_run_surface_reference;
@@ -18,6 +21,125 @@ pub(super) const MAX_SCENARIO_BYTES: usize = 1024 * 1024;
 const MAX_REFERENCE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_SCREEN_TIMEOUT_SECS: u64 = 120;
 const RECIPE_SCREEN_OVERHEAD_SECS: u64 = 180;
+const MAX_LOGGED_REJECTIONS: usize = 4096;
+const MAX_REJECTION_TEXT: usize = 1024;
+
+/// A code that is safe to publish, and the detail that only the daemon log may name.
+type Cause = (&'static str, String);
+
+fn cause(code: &'static str, detail: impl Into<String>) -> Cause {
+    (code, detail.into())
+}
+
+/// Cuts text that a rejected declaration controls, since rejections outlive the pass.
+pub(super) fn bounded(text: impl Into<String>) -> String {
+    let mut text = text.into();
+    text.truncate(text.floor_char_boundary(MAX_REJECTION_TEXT));
+    text.shrink_to_fit();
+    text
+}
+
+/// Why one scenario, or the evidence owed for a recipe, cannot be assessed.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rejection {
+    pub(super) path: String,
+    pub(super) recipe: String,
+    pub(super) code: &'static str,
+    pub(super) detail: String,
+    /// What recovers separately: a declaration, its screen, or the evidence owed together.
+    subject: String,
+}
+
+impl Rejection {
+    pub(super) fn new(path: &str, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            path: path.to_owned(),
+            code,
+            detail: bounded(detail),
+            subject: format!("declaration {path}"),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn owed(
+        owed: &str,
+        recipe: &str,
+        code: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            recipe: bounded(recipe),
+            subject: format!("owed {owed}"),
+            ..Self::new("", code, detail)
+        }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let texts = [&self.path, &self.recipe, &self.detail, &self.subject];
+        size_of::<Self>() + texts.map(String::len).iter().sum::<usize>()
+    }
+}
+
+/// Where the evidence of one repository is reported, if anywhere.
+#[derive(Clone, Copy)]
+pub(super) struct Report<'a> {
+    pub(super) repo: &'a str,
+    pub(super) log: Option<&'a RejectionLog>,
+}
+
+impl Report<'_> {
+    pub(super) fn rejected(self, rejection: &Rejection) {
+        if let Some(log) = self.log {
+            log.warn_evidence(self.repo, rejection);
+        }
+    }
+
+    pub(super) fn recovered(self, kind: &str, name: &str) {
+        if let Some(log) = self.log {
+            log.forget(self.repo, format!("{kind} {name}"));
+        }
+    }
+}
+
+/// The last warning about each subject, so that an unchanged rejection is logged once.
+#[derive(Default)]
+pub(super) struct RejectionLog(Mutex<HashMap<(String, String), String>>);
+
+impl RejectionLog {
+    fn is_new(&self, repo: &str, subject: String, cause: &str) -> bool {
+        let cause = sha256_hex(cause.as_bytes());
+        let mut logged = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (repo.to_owned(), subject);
+        if logged.len() >= MAX_LOGGED_REJECTIONS && !logged.contains_key(&key) {
+            logged.clear();
+        }
+        logged.insert(key, cause.clone()) != Some(cause)
+    }
+
+    fn forget(&self, repo: &str, subject: String) {
+        let mut logged = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        logged.remove(&(repo.to_owned(), subject));
+    }
+
+    pub(super) fn warn_evidence(&self, repo: &str, rejection: &Rejection) {
+        let (path, recipe) = (&rejection.path, &rejection.recipe);
+        let (code, reason) = (rejection.code, &rejection.detail);
+        let cause = format!("{code} {recipe} {reason}");
+        if self.is_new(repo, rejection.subject.clone(), &cause) {
+            warn!(%repo, scenario_path = %path, %recipe, code, %reason, "Visual QA evidence rejected");
+        }
+    }
+
+    pub(super) fn warn_unclassified(&self, repo: &str, (pr, head): (u64, &str), reason: &str) {
+        if self.is_new(repo, format!("#{pr}"), &format!("{head} {reason}")) {
+            warn!(%repo, pr, %head, %reason, "Visual QA classification withheld");
+        }
+    }
+
+    pub(super) fn classified(&self, repo: &str, pr: u64) {
+        self.forget(repo, format!("#{pr}"));
+    }
+}
 
 #[derive(Serialize)]
 pub(super) struct Obligation {
@@ -63,8 +185,15 @@ impl Screen {
         self.params["recipe_revision"].as_str()
     }
 
-    pub(super) fn warn_rejected(&self, repo: &str, reason: &str) {
-        warn_rejected(repo, &self.scenario, &self.recipe, reason);
+    pub(super) fn recovered(&self, report: Report<'_>) {
+        report.recovered("declaration", &self.scenario);
+        report.recovered("screen", &self.scenario);
+    }
+
+    /// What the screen retains beyond its request.
+    pub(super) fn identity_bytes(&self) -> ForemandResult<usize> {
+        let identity = serde_json::to_vec(&self.identity)?.len();
+        Ok(identity + self.recipe.len() + self.scenario.len())
     }
 }
 
@@ -83,17 +212,18 @@ pub(super) struct Scenario {
     pub(super) reference_path: String,
     viewport: Viewport,
     scope: Scope,
+    sha256: String,
 }
 
 impl Scenario {
-    pub(super) fn parse(repo: &str, path: String, raw: &[u8]) -> Option<Self> {
-        let declaration: Value = match serde_json::from_slice(raw) {
-            Ok(value) => value,
-            Err(_) => {
-                warn_rejected(repo, &path, "", "invalid scenario JSON");
-                return None;
-            }
+    pub(super) fn parse(repo: &str, path: String, raw: &[u8]) -> Result<Self, Rejection> {
+        let sha256 = sha256_hex(raw);
+        let reject = |recipe: &str, (code, detail): Cause| Rejection {
+            recipe: bounded(recipe),
+            ..Rejection::new(&path, code, format!("declaration {sha256}: {detail}"))
         };
+        let declaration: Value = serde_json::from_slice(raw)
+            .map_err(|_| reject("", cause("invalid_scenario", "invalid scenario JSON")))?;
         let recipe = declaration
             .pointer("/recipe/reference")
             .and_then(Value::as_str)
@@ -106,10 +236,16 @@ impl Scenario {
                     .is_none_or(|source| !repo.eq_ignore_ascii_case(source))
                 || declaration.get("native").is_some()
             {
-                return Err("unsupported scenario version, repository or platform");
+                return Err(cause(
+                    "unsupported_scenario",
+                    "unsupported scenario version, repository or platform",
+                ));
             }
             if !validate_run_surface_reference(&recipe) {
-                return Err("invalid recipe reference");
+                return Err(cause(
+                    "invalid_recipe_reference",
+                    "invalid recipe reference",
+                ));
             }
             let viewport = Viewport::deserialize(&declaration["viewport"])
                 .ok()
@@ -118,34 +254,33 @@ impl Scenario {
                         && (1..=8192).contains(&viewport.height)
                         && (0.01..=4.0).contains(&viewport.scale)
                 })
-                .ok_or("invalid viewport")?;
+                .ok_or_else(|| cause("invalid_scenario", "invalid viewport"))?;
             let issue = declaration
                 .get("issue")
                 .map(|value| {
                     value
                         .as_u64()
                         .filter(|&n| n > 0)
-                        .ok_or("invalid scenario issue")
+                        .ok_or_else(|| cause("invalid_scenario", "invalid scenario issue"))
                 })
                 .transpose()?;
             let reference_path = declaration
                 .pointer("/reference/path")
                 .and_then(Value::as_str)
                 .and_then(|reference| reference_path(&path, reference))
-                .ok_or("invalid reference PNG path")?;
+                .ok_or_else(|| cause("invalid_reference_path", "invalid reference PNG path"))?;
             let scope = declaration
                 .pointer("/reference/scope")
                 .filter(|value| !value.is_null())
                 .map(Scope::deserialize)
                 .transpose()
-                .map_err(|_| "invalid reference scope")?
+                .map_err(|_| cause("invalid_scenario", "invalid reference scope"))?
                 .unwrap_or_default();
             Ok((viewport, issue, reference_path, scope))
         };
-        let (viewport, issue, reference_path, scope) = parse()
-            .inspect_err(|reason| warn_rejected(repo, &path, &recipe, reason))
-            .ok()?;
-        Some(Self {
+        let (viewport, issue, reference_path, scope) =
+            parse().map_err(|cause| reject(&recipe, cause))?;
+        Ok(Self {
             declaration,
             path,
             recipe,
@@ -153,6 +288,7 @@ impl Scenario {
             reference_path,
             viewport,
             scope,
+            sha256,
         })
     }
 
@@ -169,78 +305,86 @@ impl Scenario {
             .filter(|id| !id.trim().is_empty())
     }
 
+    /// Builds the screen to assess, and reports a rejection or a failed read with its scenario.
     pub(super) async fn screen(
+        self,
+        github: &GitHubGateway<'_>,
+        tree: &mut Tree<'_>,
+        trusted_sha: &str,
+        report: Report<'_>,
+    ) -> ForemandResult<Result<Screen, Rejection>> {
+        let base = Rejection {
+            recipe: bounded(self.recipe.as_str()),
+            subject: format!("screen {}", self.path),
+            ..Rejection::new(&self.path, "", "")
+        };
+        let declaration = self.sha256.clone();
+        let reject = |code, detail: String| {
+            let rejection = Rejection {
+                code,
+                detail: bounded(format!("declaration {declaration}: {detail}")),
+                ..base
+            };
+            report.rejected(&rejection);
+            rejection
+        };
+        match self.load_screen(github, tree, trusted_sha).await {
+            Ok(Ok(screen)) => {
+                screen.recovered(report);
+                Ok(Ok(screen))
+            }
+            Ok(Err((code, detail))) => Ok(Err(reject(code, detail))),
+            Err(error) => {
+                reject("evidence_unreadable", error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    async fn load_screen(
         mut self,
         github: &GitHubGateway<'_>,
         tree: &mut Tree<'_>,
         trusted_sha: &str,
-    ) -> ForemandResult<Option<Screen>> {
-        let Some(revision) = self
-            .recipe_pin(github, trusted_sha)
-            .await
-            .inspect_err(|error| {
-                self.warn_rejected(github.repo(), &error.to_string());
-            })?
-        else {
-            self.warn_rejected(
-                github.repo(),
-                "recipe revision is missing or is not trusted",
-            );
-            return Ok(None);
+    ) -> ForemandResult<Result<Screen, Cause>> {
+        let Some(revision) = self.recipe_pin(github, trusted_sha).await? else {
+            let detail = "recipe revision is missing or is not trusted";
+            return Ok(Err(cause("invalid_recipe_pin", detail)));
         };
         let Some((dir, check_id)) = self.recipe.split_once('#') else {
-            self.warn_rejected(github.repo(), "recipe check id is missing");
-            return Ok(None);
+            let detail = "recipe check id is missing";
+            return Ok(Err(cause("invalid_recipe_reference", detail)));
         };
         let recipe_path = format!("{dir}/checks.json");
-        let raw = file_text(github, &revision, &recipe_path)
-            .await
-            .inspect_err(|error| {
-                self.warn_rejected(github.repo(), &error.to_string());
-            })?;
+        let raw = file_text(github, &revision, &recipe_path).await?;
         let Some(recipe) = raw
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         else {
-            self.warn_rejected(github.repo(), "pinned recipe is missing or invalid JSON");
-            return Ok(None);
+            let detail = format!("recipe at {revision} is missing or invalid JSON");
+            return Ok(Err(cause("missing_recipe", detail)));
         };
         let Some(check) = recipe["checks"]
             .as_array()
             .and_then(|checks| checks.iter().find(|check| check["id"] == check_id))
             .filter(|_| recipe["environment"] == "isolated")
         else {
-            self.warn_rejected(
-                github.repo(),
-                "pinned isolated recipe does not contain the check",
-            );
-            return Ok(None);
+            let detail = format!("isolated recipe at {revision} does not contain the check");
+            return Ok(Err(cause("missing_recipe_check", detail)));
         };
-        let Some(reference) = tree
-            .read(&self.reference_path, MAX_REFERENCE_BYTES)
-            .await
-            .inspect_err(|error| self.warn_rejected(github.repo(), &error.to_string()))?
-            .filter(|png| self.valid_reference(png))
-        else {
-            self.warn_rejected(
-                github.repo(),
-                "reference PNG is missing or does not match the declaration",
-            );
-            return Ok(None);
+        let Some(reference) = tree.read(&self.reference_path, MAX_REFERENCE_BYTES).await? else {
+            let detail = "reference PNG is missing, empty or too large";
+            return Ok(Err(cause("missing_reference", detail)));
         };
-        Ok(self
-            .make_screen(
-                (&revision, &recipe_path),
-                &recipe["launch"],
-                check,
-                &reference,
-            )
-            .inspect_err(|reason| self.warn_rejected(github.repo(), reason))
-            .ok())
-    }
-
-    pub(super) fn warn_rejected(&self, repo: &str, reason: &str) {
-        warn_rejected(repo, &self.path, &self.recipe, reason);
+        if let Err(defect) = self.check_reference(&reference) {
+            return Ok(Err(defect));
+        }
+        Ok(self.make_screen(
+            (&revision, &recipe_path),
+            &recipe["launch"],
+            check,
+            &reference,
+        ))
     }
 
     pub(super) fn owner(&self, scenario_dir: &str) -> Option<u64> {
@@ -284,16 +428,25 @@ impl Scenario {
         Ok(Some(revision))
     }
 
-    fn valid_reference(&self, bytes: &[u8]) -> bool {
+    fn check_reference(&self, bytes: &[u8]) -> Result<(), Cause> {
         let reference = &self.declaration["reference"];
         let viewport = &self.viewport;
-        reference["unavailable"] != true
-            && matches!(
+        if reference["unavailable"] == true
+            || !matches!(
                 reference["kind"].as_str(),
                 Some("approved_design" | "accepted_regression_baseline")
             )
-            && reference["sha256"] == sha256_hex(bytes)
-            && png_dimensions(bytes).is_some_and(|(width, height)| {
+        {
+            let detail = "reference is unavailable or its kind is not accepted";
+            return Err(cause("reference_not_accepted", detail));
+        }
+        let digest = sha256_hex(bytes);
+        if reference["sha256"] != digest {
+            let detail = format!("reference PNG has SHA-256 {digest}");
+            return Err(cause("reference_sha_mismatch", detail));
+        }
+        png_dimensions(bytes)
+            .filter(|&(width, height)| {
                 let expected_width = f64::from(viewport.width) * viewport.scale;
                 let expected_height = f64::from(viewport.height) * viewport.scale;
                 match self.scope {
@@ -301,6 +454,11 @@ impl Scenario {
                     Scope::FullPage => width >= expected_width && height >= expected_height,
                     Scope::Region => width > 0.0 && height > 0.0,
                 }
+            })
+            .map(|_| ())
+            .ok_or_else(|| {
+                let detail = "reference PNG does not match the declared viewport";
+                cause("reference_size_mismatch", detail)
             })
     }
 
@@ -310,12 +468,14 @@ impl Scenario {
         launch: &Value,
         check: &Value,
         png: &[u8],
-    ) -> Result<Screen, String> {
+    ) -> Result<Screen, Cause> {
+        let recipe_defect = |detail: &str| cause("invalid_recipe_check", detail);
+        let scenario_defect = |detail: &str| cause("invalid_scenario", detail);
         let declaration = &mut self.declaration;
         let command = Vec::<String>::deserialize(&check["drive"]["argv"])
-            .map_err(|_| "invalid recipe drive argv")?;
+            .map_err(|_| recipe_defect("invalid recipe drive argv"))?;
         if command.first().is_none_or(|value| value.trim().is_empty()) {
-            return Err("empty recipe drive argv".into());
+            return Err(recipe_defect("empty recipe drive argv"));
         }
         if check["state"] != declaration["state"]
             || check["fixture"] != declaration["fixture"]["identity"]
@@ -323,39 +483,40 @@ impl Scenario {
                 .as_str()
                 .is_none_or(|fixture| fixture.trim().is_empty())
         {
-            return Err("recipe state or fixture differs from the declaration".into());
+            let detail = "recipe state or fixture differs from the declaration";
+            return Err(cause("recipe_scenario_mismatch", detail));
         }
         let state = VisualState::deserialize(&declaration["state"])
             .ok()
             .filter(VisualState::is_valid)
-            .ok_or("invalid scenario state")?;
+            .ok_or_else(|| scenario_defect("invalid scenario state"))?;
         let details = Vec::<String>::deserialize(&declaration["acceptance"]["details"])
-            .map_err(|_| "invalid acceptance details")?;
+            .map_err(|_| scenario_defect("invalid acceptance details"))?;
         let differences =
             Vec::<Difference>::deserialize(&declaration["acceptance"]["accepted_differences"])
-                .map_err(|_| "invalid accepted differences")?;
+                .map_err(|_| scenario_defect("invalid accepted differences"))?;
         let scenario_id = sha256_hex(self.path.as_bytes());
         let viewport = &self.viewport;
         let viewport_key = format!("{}x{}@{}", viewport.width, viewport.height, viewport.scale);
-        let steps = capture_steps(check, self.scope)?;
+        let steps = capture_steps(check, self.scope).map_err(|detail| recipe_defect(&detail))?;
         let is_passing_baseline = declaration
             .pointer("/reference/kind")
             .and_then(Value::as_str)
             == Some("accepted_regression_baseline");
         let identity = declaration
             .as_object_mut()
-            .ok_or("invalid scenario declaration")?;
+            .ok_or_else(|| scenario_defect("invalid scenario declaration"))?;
         identity.remove("version");
         identity.remove("evaluator");
         identity
             .get_mut("reference")
             .and_then(Value::as_object_mut)
-            .ok_or("invalid scenario reference")?
+            .ok_or_else(|| scenario_defect("invalid scenario reference"))?
             .remove("path");
         identity
             .get_mut("recipe")
             .and_then(Value::as_object_mut)
-            .ok_or("invalid scenario recipe")?
+            .ok_or_else(|| scenario_defect("invalid scenario recipe"))?
             .insert("revision".into(), json!(revision));
         identity.remove("implementation");
         let stable_id = canonical_json_digest(declaration);
@@ -389,10 +550,6 @@ fn screen_timeout_secs(launch: &Value) -> u64 {
                 .saturating_add(RECIPE_SCREEN_OVERHEAD_SECS)
                 .clamp(DEFAULT_SCREEN_TIMEOUT_SECS, MAX_REPLAY_TIMEOUT_SECS)
         })
-}
-
-pub(super) fn warn_rejected(repo: &str, path: &str, recipe: &str, reason: &str) {
-    warn!(%repo, scenario_path = %path, %recipe, %reason, "Visual QA evidence rejected");
 }
 
 pub(super) fn design_owner(path: &str, scenario_dir: &str) -> Option<u64> {

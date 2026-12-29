@@ -9413,9 +9413,9 @@ fn opened_non_ui_pull_publishes_visual_classification() {
         );
         let cases: &[Case] = &[
             (1, &["src/lib.rs", "ui/README.md"], Some(&[])),
-            (2, &["ui/view#mobile.ts"], Some(&["ui_paths_touched"])),
-            (3, &["assets/shared.png"], Some(&["ui_paths_touched"])),
-            (4, &["ui/blank.md"], Some(&["ui_paths_touched"])),
+            (2, &["ui/view#mobile.ts"], Some(&["ui_paths_touched", "unverified_head_repository"])),
+            (3, &["assets/shared.png"], Some(&["ui_paths_touched", "unverified_head_repository"])),
+            (4, &["ui/blank.md"], Some(&["ui_paths_touched", "unverified_head_repository"])),
             (
                 5,
                 &[".github/foreman.yml"],
@@ -9601,7 +9601,7 @@ fn opened_non_ui_pull_publishes_visual_classification() {
         let text = att["output"]["text"].as_str().unwrap();
         let attestation: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
         assert_eq!(attestation["base_sha"], new_base);
-        assert_eq!(attestation["reasons"], json!(["ui_paths_touched"]));
+        assert_eq!(attestation["reasons"], json!(["ui_paths_touched", "unverified_head_repository"]));
         for (pr, superseded) in [(13, true), (14, false)] {
             let head = format!("{pr:040x}");
             let gate_id = format!("pair-qa-gate:v1:{pr}:{head}");

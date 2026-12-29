@@ -38,7 +38,8 @@ pub(super) use self::default_branch::{
 };
 use self::dispatch::{Assessment, Availability, EndedHold, Target, cancel_superseded};
 pub(super) use self::dispatch::{AssessmentJobs, JobKey};
-use self::evidence::{Evidence, EvidenceKey};
+use self::evidence::{Evidence, EvidenceKey, pull_evidence};
+use self::scenario::{Rejection, Report};
 use self::settlement::Settlement;
 pub(super) use self::settlement::settle_with_visual_qa;
 use self::tree::file_text;
@@ -585,8 +586,9 @@ async fn review_acceptance(
         seed_export: design.and_then(|design| design.seed_export.as_deref()),
         files: classification.files,
     };
-    let previous = classification.previous;
-    acceptance::evaluate(&ctx.core, github, revision, validation, previous)
+    let core = (&*ctx.core, &ctx.visual_qa_jobs.defects);
+    let known = (classification.digest, classification.previous);
+    acceptance::evaluate(core, github, revision, validation, known)
         .await
         .map(Some)
 }
@@ -656,10 +658,11 @@ async fn publish_acceptance(
         revoke_gate(inputs.pool, repo, revision, standing_pass).await?;
         (payload, withheld) = (withdrawn, reason);
     }
-    if previous != Some(&payload)
-        && let Some(reason) = withheld
-    {
-        warn_unclassified(repo, revision.pr, &reason);
+    let log = &ctx.visual_qa_jobs.rejections;
+    if let Some(reason) = withheld {
+        log.warn_unclassified(repo, (revision.pr, revision.head), &reason);
+    } else if is_delegated(&payload) {
+        log.classified(repo, revision.pr);
     }
     Ok(Some(payload))
 }
@@ -668,8 +671,8 @@ fn is_delegated(payload: &Value) -> bool {
     payload.get("delegation").is_some()
 }
 
-/// Classifies an acceptance-only change by the authority that holds now, and says why if a reviewed
-/// one is not delegated.
+/// Classifies an acceptance-only change by the authority that holds now, and says in detail for the
+/// log why a reviewed one is not delegated.
 async fn acceptance_verdict(
     core: &DaemonCore,
     repo: &str,
@@ -681,10 +684,11 @@ async fn acceptance_verdict(
     let classify = |reasons: &[&str]| classification_payload(revision, digest, "unknown", reasons);
     let delegation = match outcome {
         None => return Ok((classify(&[CHANGED]), None)),
-        Some(acceptance::Outcome::Withheld(reason)) => Err(reason.clone()),
-        Some(acceptance::Outcome::Delegated(acceptance)) => {
-            acceptance.delegation(core, repo).await?
-        }
+        Some(acceptance::Outcome::Withheld(withheld)) => Err(withheld.clone()),
+        Some(acceptance::Outcome::Delegated(acceptance)) => acceptance
+            .delegation(core, repo)
+            .await?
+            .map_err(acceptance::Withheld::authority),
     };
     Ok(match delegation {
         Ok(delegation) => {
@@ -693,9 +697,9 @@ async fn acceptance_verdict(
             payload["delegation"] = delegation;
             (payload, None)
         }
-        Err(reason) => (
-            classify(&[CHANGED, &format!("acceptance_only: {reason}")]),
-            Some(reason),
+        Err(withheld) => (
+            classify(&[CHANGED, &format!("acceptance_only: {}", withheld.reason)]),
+            Some(withheld.detail),
         ),
     })
 }
@@ -782,7 +786,7 @@ pub(super) async fn arming_authority(
             .delegation(&ctx.core, github.repo())
             .await?
             .map(|_| acceptance),
-        Err(reason) => Err(reason),
+        Err(withheld) => Err(withheld.detail),
     };
     Ok(match covered {
         Ok(acceptance) => ArmingAuthority::Covers(acceptance),
@@ -912,7 +916,9 @@ fn evidence_payload(
 ) -> ForemandResult<Value> {
     let screens = &evidence.screens.rows;
     let classification = if screens.is_empty() { "unknown" } else { "ui" };
-    let mut payload = classification_payload(revision, digest, classification, reasons);
+    let codes = evidence.rejection_codes();
+    let reasons: Vec<_> = reasons.iter().copied().chain(codes).collect();
+    let mut payload = classification_payload(revision, digest, classification, &reasons);
     let obligations: Vec<_> = screens
         .iter()
         .map(|screen| screen.obligation(revision.head))
@@ -930,32 +936,29 @@ async fn owed_evidence(
     owed: &Owed<'_>,
     settlement: Option<&Settlement<'_>>,
 ) -> ForemandResult<Option<Arc<Evidence>>> {
+    let repo = github.repo();
+    let log = &ctx.visual_qa_jobs.rejections;
+    let subject = (revision.pr, revision.head);
+    let withheld = |code: &'static str| {
+        log.warn_unclassified(repo, subject, code);
+        Ok(Some(Arc::new(Evidence::rejected(Rejection::new(
+            "", code, "",
+        )))))
+    };
     if owed.classification.reasons != ["ui_paths_touched"] {
-        if !owed
-            .classification
-            .previous
-            .is_some_and(|att| att["reasons"] == json!(owed.classification.reasons))
-        {
-            warn_unclassified(
-                github.repo(),
-                revision.pr,
-                &format!("{:?}", owed.classification.reasons),
-            );
-        }
-        return Ok(Some(Arc::default()));
+        return withheld("mixed_acceptance_inputs");
     }
     if !same_head_repository(github, revision.pr).await? {
-        warn_unclassified(github.repo(), revision.pr, "unverified head repository");
-        return Ok(Some(Arc::default()));
+        return withheld(acceptance::UNVERIFIED_HEAD);
     }
     if let Some(settlement) = settlement {
         settlement.settle().await;
     }
-    let Some(pull) = open_pull(ctx, github.repo(), revision.pr, revision.head).await? else {
+    let Some(pull) = open_pull(ctx, repo, revision.pr, revision.head).await? else {
         return Ok(None);
     };
     let key = EvidenceKey {
-        repo: github.repo().to_owned(),
+        repo: repo.to_owned(),
         base: revision.base.to_owned(),
         policy_digest: owed.classification.digest.to_owned(),
         recipes: owed.recipes.clone(),
@@ -964,15 +967,50 @@ async fn owed_evidence(
     let evidence = ctx
         .visual_qa_jobs
         .evidence
-        .get_or_load(github, owed.classification.policy, key)
-        .await;
-    match evidence {
-        Err(ForemandError::Plan(defect)) => {
-            warn_unclassified(github.repo(), revision.pr, &defect);
-            Ok(Some(Arc::default()))
-        }
-        read => read.map(Some),
+        .get_or_load(
+            github,
+            owed.classification.policy,
+            key,
+            (log, ctx.core.clock.now_unix()),
+        )
+        .await?;
+    if evidence.rejections.is_empty() {
+        log.classified(repo, revision.pr);
+    } else {
+        let codes: Vec<_> = evidence.rejection_codes().into_iter().collect();
+        log.warn_unclassified(repo, subject, &codes.join(", "));
     }
+    Ok(Some(evidence))
+}
+
+/// Names what would keep Visual QA from assessing a pull request that owes `recipes` for `issue`,
+/// by the rules that classification applies to the evidence at `base`. It runs no recipe.
+pub(crate) async fn preview_screens(
+    core: &DaemonCore,
+    (repo, issue): (&str, u64),
+    base: &str,
+    policy: &VisualQaPolicy,
+    recipes: BTreeSet<String>,
+) -> ForemandResult<Vec<String>> {
+    let github = GitHubGateway::for_repo(core, repo)?;
+    let key = EvidenceKey {
+        repo: github.repo().to_owned(),
+        base: base.to_owned(),
+        policy_digest: String::new(),
+        recipes,
+        issues: BTreeSet::from([issue]),
+    };
+    let repo = github.repo();
+    let evidence = pull_evidence(&github, policy, &key, Report { repo, log: None }).await?;
+    let named = evidence.rejections.into_iter().map(|rejection| {
+        let subject = if rejection.path.is_empty() {
+            rejection.recipe
+        } else {
+            rejection.path
+        };
+        format!("{subject}: {}", rejection.code)
+    });
+    Ok(named.collect())
 }
 
 async fn same_head_repository(github: &GitHubGateway<'_>, pr: u64) -> ForemandResult<bool> {
@@ -987,10 +1025,6 @@ async fn same_head_repository(github: &GitHubGateway<'_>, pr: u64) -> ForemandRe
     }
     let name = head["nameWithOwner"].as_str().ok_or_else(incomplete)?;
     Ok(name.eq_ignore_ascii_case(github.repo()))
-}
-
-fn warn_unclassified(repo: &str, pr: u64, reason: &str) {
-    warn!(%repo, pr, %reason, "Visual QA classification withheld");
 }
 
 fn current_ui(payload: &Value) -> bool {

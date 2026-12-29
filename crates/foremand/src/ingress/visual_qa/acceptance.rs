@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Display;
 
 use foreman_contract::body::{ForemanBlock, outside_fences};
 use foreman_contract::config::VisualQaPolicy;
@@ -8,24 +10,66 @@ use foreman_protocol::{AuthorityAction, AuthorityDecisionKind, is_clean_relative
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::evidence::acceptance_uncertified_references;
-use super::scenario::{MAX_SCENARIO_BYTES, Scenario};
+use super::evidence::{RefusedInputs, acceptance_uncertified_references, read_scenario};
+use super::scenario::{Rejection, Scenario, bounded};
 use super::tree::Tree;
 use super::{PullRevision, same_head_repository};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{ChangedFile, GitHubGateway, LiveIssue, LivePull};
-use crate::refine::visual_acceptance_matcher;
+use crate::refine::{
+    ALLOWLIST_PATH, recipe_directories, unpaired_companions, visual_acceptance_matcher,
+};
 use crate::tracker_body::branch_issue;
 use crate::tracker_ops::{eval_authority, trusted_design_block};
 
 const MAX_ACCEPTANCE_JSON_BYTES: usize = 1024 * 1024;
+pub(super) const UNVERIFIED_HEAD: &str = "unverified_head_repository";
 const MAX_DESIGN_TEXT_BYTES: usize = 8 * MAX_ACCEPTANCE_JSON_BYTES;
 
 pub(super) enum Outcome {
     Delegated(Acceptance),
-    Withheld(String),
+    Withheld(Withheld),
 }
+
+/// Why an acceptance is not delegated.
+#[derive(Clone)]
+pub(super) struct Withheld {
+    /// A code or authority text that is safe to publish.
+    pub(super) reason: Cow<'static, str>,
+    /// What only the daemon log may name.
+    pub(super) detail: String,
+}
+
+impl Withheld {
+    pub(super) fn authority(reason: String) -> Self {
+        Self {
+            detail: reason.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn code(code: &'static str, detail: impl Display) -> Self {
+        Self {
+            reason: code.into(),
+            detail: bounded(format!("{code}: {detail}")),
+        }
+    }
+}
+
+impl From<Rejection> for Withheld {
+    fn from(rejection: Rejection) -> Self {
+        let Rejection {
+            path, code, detail, ..
+        } = rejection;
+        Self::code(code, format_args!("{path}: {detail}"))
+    }
+}
+
+/// The repository, pull request, head, base and policy that a defect was found at.
+type RevisionKey = (String, u64, [String; 3]);
+
+pub(super) type DefectCache = RefusedInputs<RevisionKey, Withheld>;
 
 pub(super) struct Validation<'a> {
     pub(super) policy: &'a VisualQaPolicy,
@@ -56,29 +100,38 @@ impl Acceptance {
     }
 }
 
+/// Reads authority afresh each time; only a defect of the pinned inputs is kept between retries.
 pub(super) async fn evaluate(
-    core: &DaemonCore,
+    (core, defects): (&DaemonCore, &DefectCache),
     github: &GitHubGateway<'_>,
     revision: PullRevision<'_>,
     validation: Validation<'_>,
-    previous: Option<&Value>,
+    (digest, previous): (&str, Option<&Value>),
 ) -> ForemandResult<Outcome> {
     let acceptance = match find_acceptance(core, github, revision, &validation).await? {
         Ok(acceptance) => acceptance,
-        Err(reason) => return Ok(Outcome::Withheld(reason)),
+        Err(withheld) => return Ok(Outcome::Withheld(withheld)),
     };
     let delegation = match acceptance.delegation(core, github.repo()).await? {
         Ok(delegation) => delegation,
-        Err(reason) => return Ok(Outcome::Withheld(reason)),
+        Err(reason) => return Ok(Outcome::Withheld(Withheld::authority(reason))),
     };
     if previous.and_then(|payload| payload.get("delegation")) != Some(&delegation) {
-        match validation_defect(github, revision, validation).await {
-            Ok(Some(defect)) | Err(ForemandError::Plan(defect)) => {
-                return Ok(Outcome::Withheld(defect));
+        let inputs = [revision.head, revision.base, digest].map(str::to_owned);
+        let key = (github.repo().to_owned(), revision.pr, inputs);
+        let now = core.clock.now_unix();
+        if let Some(defect) = defects.held(&key, now) {
+            return Ok(Outcome::Withheld(defect));
+        }
+        let defect = match validation_defect(github, revision, validation).await {
+            Err(ForemandError::Plan(defect)) => {
+                Some(Withheld::code("evidence_limit_exceeded", defect))
             }
-            result => {
-                result?;
-            }
+            result => result?,
+        };
+        if let Some(defect) = defect {
+            defects.hold(key, defect.clone(), now);
+            return Ok(Outcome::Withheld(defect));
         }
     }
     Ok(Outcome::Delegated(acceptance))
@@ -90,7 +143,7 @@ pub(super) async fn find_acceptance(
     github: &GitHubGateway<'_>,
     revision: PullRevision<'_>,
     validation: &Validation<'_>,
-) -> ForemandResult<Result<Acceptance, String>> {
+) -> ForemandResult<Result<Acceptance, Withheld>> {
     let matches = visual_acceptance_matcher(validation.policy);
     if let Some(path) = validation
         .files
@@ -98,14 +151,14 @@ pub(super) async fn find_acceptance(
         .flat_map(ChangedFile::paths)
         .find(|path| !is_clean_relative_path(path) || !matches(path))
     {
-        return Ok(Err(format!("{path}: outside visual acceptance inputs")));
+        return Ok(Err(Withheld::code("unmatched_path", path)));
     }
     let (same_repository, live) = tokio::join!(
         same_head_repository(github, revision.pr),
         github.live_pull(revision.pr),
     );
     if !same_repository? {
-        return Ok(Err("unverified head repository".into()));
+        return Ok(Err(Withheld::code(UNVERIFIED_HEAD, "fork or unknown")));
     }
     let live = live?;
     if live.state != "open"
@@ -113,19 +166,19 @@ pub(super) async fn find_acceptance(
         || live.base_sha.as_deref() != Some(revision.base)
         || live.base_ref_name.as_deref() != Some(revision.base_ref)
     {
-        return Ok(Err("pull request revision changed".into()));
+        return Ok(Err(Withheld::code("revision_changed", revision.head)));
     }
     let Some(subject) = resolve_subject(core, github.repo(), revision.pr, &live).await? else {
-        return Ok(Err("no unambiguous issue for delegated acceptance".into()));
+        return Ok(Err(Withheld::code("ambiguous_issue", "no single issue")));
     };
     let issue = match github.live_issue(subject).await {
         Err(ForemandError::NotFound { .. }) => {
-            return Ok(Err(format!("issue #{subject}: not found")));
+            return Ok(Err(Withheld::code("issue_unavailable", subject)));
         }
         result => result?,
     };
     if issue.body.trim().is_empty() {
-        return Ok(Err(format!("issue #{subject}: body unavailable")));
+        return Ok(Err(Withheld::code("issue_unavailable", subject)));
     }
     Ok(required_acceptance(&issue, subject, validation))
 }
@@ -134,7 +187,7 @@ fn required_acceptance(
     issue: &LiveIssue,
     subject: u64,
     validation: &Validation<'_>,
-) -> Result<Acceptance, String> {
+) -> Result<Acceptance, Withheld> {
     let Some(product) = design_for(&issue.body) else {
         return Ok(Acceptance {
             action: AuthorityAction::AcceptanceChange,
@@ -143,11 +196,14 @@ fn required_acceptance(
     };
     let block = trusted_design_block(&issue.body, issue.issue_type.as_deref(), &issue.labels)
         .filter(|_| issue.state.eq_ignore_ascii_case("open"))
-        .ok_or_else(|| format!("issue #{subject}: design is not open and ready"))?;
+        .ok_or_else(|| Withheld::code("design_not_ready", subject))?;
     if let Some(path) = outside_design_scope(product, &block, validation) {
-        return Err(format!(
-            "{path}: outside the scope of design approval for issue #{product}"
-        ));
+        let code = if path == ALLOWLIST_PATH {
+            "allowlist_modified"
+        } else {
+            "outside_design_scope"
+        };
+        return Err(Withheld::code(code, path));
     }
     Ok(Acceptance {
         action: AuthorityAction::DesignApproval,
@@ -167,19 +223,13 @@ fn outside_design_scope<'a>(
         .lane
         .as_ref()
         .map_or(&[][..], |lane| lane.touches.as_slice());
-    let recipe_dirs: BTreeSet<_> = policy
-        .ui_paths
-        .iter()
-        .flat_map(|area| &area.recipes)
-        .chain(policy.shared_paths.iter().flat_map(|entry| &entry.affects))
-        .filter_map(|recipe| recipe.rsplit_once('#').map(|(dir, _)| dir))
-        .collect();
+    let recipe_dirs = recipe_directories(policy);
     validation
         .files
         .iter()
         .flat_map(ChangedFile::paths)
         .find(|path| {
-            if *path == ".github/foreman.yml" {
+            if *path == ALLOWLIST_PATH {
                 return true;
             }
             if path
@@ -255,7 +305,7 @@ async fn validation_defect(
         seed_export,
         files,
     }: Validation<'_>,
-) -> ForemandResult<Option<String>> {
+) -> ForemandResult<Option<Withheld>> {
     let mut tree = Tree::new(github, revision.head);
     let mut directories = BTreeSet::new();
     let scenario_root = format!("{}/", policy.scenario_dir);
@@ -265,7 +315,7 @@ async fn validation_defect(
             file.status.as_deref(),
             Some("added" | "modified" | "removed" | "renamed")
         ) {
-            return Ok(Some(format!("{path}: unverified file change")));
+            return Ok(Some(Withheld::code("unverified_file_change", path)));
         }
         directories.extend(
             file.paths()
@@ -278,13 +328,15 @@ async fn validation_defect(
         if !path.ends_with(".json") {
             continue;
         }
-        let Some(scenario) = read_scenario(&mut tree, github.repo(), path).await? else {
-            return Ok(Some(format!("{path}: invalid or unreadable scenario")));
+        let scenario = match read_scenario(github.repo(), &mut tree, path).await? {
+            Ok(scenario) => scenario,
+            Err(rejection) => return Ok(Some(rejection.into())),
         };
         let pin = scenario.recipe_revision().unwrap_or_default();
         if pin != "declaration" && !on_default_branch(github, pin, revision.base).await? {
-            return Ok(Some(format!(
-                "{path}: recipe.revision {pin} is not on the default branch"
+            return Ok(Some(Withheld::code(
+                "invalid_recipe_pin",
+                format_args!("{path}: recipe.revision {pin} is not on the default branch"),
             )));
         }
     }
@@ -310,30 +362,18 @@ async fn companion_defect(
     policy: &VisualQaPolicy,
     scenario_root: &str,
     files: &[ChangedFile],
-) -> ForemandResult<Option<String>> {
-    for companion in policy.generated_acceptance.iter().flatten() {
-        if !files
-            .iter()
-            .flat_map(ChangedFile::paths)
-            .any(|path| path == companion.path)
-        {
-            continue;
-        }
-        let paired = companion.recipes.iter().any(|recipe| {
-            let Some((directory, _)) = recipe.rsplit_once('#') else {
-                return false;
-            };
-            let checks = format!("{directory}/checks.json");
-            files
-                .iter()
-                .any(|file| file.filename == checks && file.status.as_deref() != Some("removed"))
-        });
-        if !paired {
-            return Ok(Some(format!(
-                "{}: associated recipe checks.json did not change",
-                companion.path
-            )));
-        }
+) -> ForemandResult<Option<Withheld>> {
+    let changed = |path: &str| files.iter().flat_map(ChangedFile::paths).any(|p| p == path);
+    let kept = |path: &str| {
+        let same = |file: &&ChangedFile| file.filename == path;
+        let kept = |file: &ChangedFile| file.status.as_deref() != Some("removed");
+        files.iter().filter(same).any(kept)
+    };
+    if let Some(companion) = unpaired_companions(policy, changed, kept).next() {
+        return Ok(Some(Withheld::code("unmatched_companion", &companion.path)));
+    }
+    let companions = policy.generated_acceptance.iter().flatten();
+    for companion in companions.filter(|companion| changed(&companion.path)) {
         for file in files.iter().filter(|file| file.filename == companion.path) {
             tree.confirm_listed(file, scenario_root).await?;
         }
@@ -341,24 +381,10 @@ async fn companion_defect(
             .read(&companion.path, MAX_ACCEPTANCE_JSON_BYTES)
             .await?;
         if !data.is_some_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok()) {
-            return Ok(Some(format!(
-                "{}: companion is missing, invalid or exceeds 1 MiB",
-                companion.path
-            )));
+            return Ok(Some(Withheld::code("invalid_companion", &companion.path)));
         }
     }
     Ok(None)
-}
-
-async fn read_scenario(
-    tree: &mut Tree<'_>,
-    repo: &str,
-    path: &str,
-) -> ForemandResult<Option<Scenario>> {
-    Ok(tree
-        .read(path, MAX_SCENARIO_BYTES)
-        .await?
-        .and_then(|bytes| Scenario::parse(repo, path.into(), &bytes)))
 }
 
 async fn on_default_branch(
@@ -394,7 +420,7 @@ async fn design_defect(
     directory: &str,
     seed: Option<(&mut Tree<'_>, &str)>,
     files: &[ChangedFile],
-) -> ForemandResult<Option<String>> {
+) -> ForemandResult<Option<Withheld>> {
     let entries = tree.directory(directory).await?.to_vec();
     let mut declarations = Vec::new();
     for entry in entries
@@ -402,10 +428,10 @@ async fn design_defect(
         .filter(|entry| entry.name.ends_with(".json") && !entry.is_directory())
     {
         let path = format!("{directory}/{}", entry.name);
-        let Some(scenario) = read_scenario(tree, repo, &path).await? else {
-            return Ok(Some(format!("{path}: invalid or unreadable scenario")));
-        };
-        declarations.push(scenario);
+        match read_scenario(repo, tree, &path).await? {
+            Ok(scenario) => declarations.push(scenario),
+            Err(rejection) => return Ok(Some(rejection.into())),
+        }
     }
     let references = declarations
         .iter()
@@ -413,7 +439,10 @@ async fn design_defect(
         .collect();
     let uncertified = match acceptance_uncertified_references(tree, directory, &references).await? {
         Ok(references) => references,
-        Err(defect) => return Ok(Some(format!("{directory}/uncertified.yml: {defect}"))),
+        Err(defect) => {
+            let detail = format_args!("{directory}/uncertified.yml: {defect}");
+            return Ok(Some(Withheld::code("invalid_uncertified_record", detail)));
+        }
     };
     for file in files {
         let path = &file.filename;
@@ -425,9 +454,7 @@ async fn design_defect(
             && (!tree.has_file(path).await?
                 || (!references.contains(path) && !uncertified.contains(path)))
         {
-            return Ok(Some(format!(
-                "{path}: reference has no certified declaration or uncertified state"
-            )));
+            return Ok(Some(Withheld::code("undeclared_reference", path)));
         }
     }
     if let Some((trusted_tree, export)) = seed {
@@ -458,14 +485,14 @@ async fn seed_defect(
     directory: &str,
     declarations: &[Scenario],
     export: &str,
-) -> ForemandResult<Option<String>> {
+) -> ForemandResult<Option<Withheld>> {
     let path = format!("{directory}/mockup.html");
     let mockup = tree.read(&path, MAX_DESIGN_TEXT_BYTES).await?;
     let Some(mockup) = mockup
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
     else {
-        return Ok((!declarations.is_empty()).then(|| format!("{path}: mockup is unreadable")));
+        return Ok((!declarations.is_empty()).then(|| Withheld::code("mockup_unreadable", &path)));
     };
     let normalized = mockup.to_ascii_lowercase();
     if !normalized.match_indices("data-seed").any(|(index, attr)| {
@@ -482,15 +509,13 @@ async fn seed_defect(
         .await?
         .and_then(|bytes| serde_yaml_ng::from_slice::<SeedCheck>(&bytes).ok());
     let Some(record) = record.filter(|record| record.version == 1) else {
-        return Ok(Some(format!("{path}: missing or invalid seed check")));
+        return Ok(Some(Withheld::code("invalid_seed_check", path)));
     };
     let trusted_export = trusted_tree.read(export, MAX_DESIGN_TEXT_BYTES).await?;
     if record.mockup_sha256 != sha256_hex(mockup.as_bytes())
         || trusted_export.is_none_or(|bytes| record.export_sha256 != sha256_hex(&bytes))
     {
-        return Ok(Some(format!(
-            "{path}: seed check does not match the mockup and trusted export"
-        )));
+        return Ok(Some(Withheld::code("seed_check_mismatch", path)));
     }
     let checked: BTreeSet<_> = record
         .states
@@ -501,5 +526,5 @@ async fn seed_defect(
     Ok(declarations
         .iter()
         .find(|scenario| scenario.state_id().is_none_or(|id| !checked.contains(id)))
-        .map(|scenario| format!("{path}: no positive seed check for {}", scenario.path)))
+        .map(|scenario| Withheld::code("seed_state_unchecked", &scenario.path)))
 }

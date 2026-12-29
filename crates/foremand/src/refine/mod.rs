@@ -9,6 +9,7 @@ pub(crate) use foreman_contract::refine::visual::{
     visual_acceptance_matcher, visual_recipes_for_paths,
 };
 pub(crate) use lane::{render_yaml_scalar_quoted, section_bytes, update_current_spec_hash};
+pub(crate) use visual::{ALLOWLIST_PATH, recipe_directories, unpaired_companions};
 mod apply;
 mod body_merge;
 mod brief;

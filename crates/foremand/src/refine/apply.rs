@@ -10,7 +10,8 @@ use super::evidence::{
 };
 use super::lane::is_lane_base;
 use super::live_checks::{
-    design_extension_gaps, design_issue_exists, design_needed_gaps, is_owned_design, lane_path_gaps,
+    design_extension_gaps, design_issue_exists, design_needed_gaps, is_owned_design,
+    lane_path_gaps, screen_warnings,
 };
 use super::snapshot::{
     apply_live_record_to_snapshot_issue, check_goal_scope, ensure_comparison, has_comparison,
@@ -18,7 +19,8 @@ use super::snapshot::{
     replace_issue_in_snapshot, resolve_today, short_sha,
 };
 use super::visual::{
-    visual_acceptance_inputs, visual_draft_gap, visual_evidence_gaps, visual_required_recipes,
+    acceptance_scope_gaps, allowlist_warning, visual_acceptance_inputs, visual_draft_gap,
+    visual_evidence_gaps, visual_required_recipes,
 };
 use crate::admin::handle_authority_check;
 use crate::core::DaemonCore;
@@ -231,6 +233,16 @@ impl ApplyReview<'_> {
         let structural = draft_structural_gaps(self.draft, bug, policy, &owns);
         result.gaps.extend(structural);
         result.gaps.extend(visual_gaps);
+        if let Some(policy) = policy {
+            let touches = &self.draft.lane.touches;
+            result.gaps.extend(acceptance_scope_gaps(touches, policy));
+            result.warnings.extend(allowlist_warning(touches));
+            if self.validate_visual {
+                let issue = live_issue.number;
+                let warnings = screen_warnings(self.core, self.snapshot, touches, policy, issue);
+                result.warnings.extend(warnings.await);
+            }
+        }
         if let Some(gap) = self.stale_draft(&result.base).await {
             result.gaps.push(gap);
         }

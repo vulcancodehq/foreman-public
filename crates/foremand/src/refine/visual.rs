@@ -1,5 +1,7 @@
 use super::snapshot::VisualTree;
 use crate::error::ForemandResult;
+use foreman_contract::config::{GeneratedAcceptance, VisualQaPolicy};
+use foreman_contract::glob::matches_glob;
 use foreman_contract::lint::visual_qa::{resolves_visual_recipe, scenario_recipe_reference};
 pub(super) use foreman_contract::refine::visual::{
     REGRESSION_ELEMENT, declared_scenarios, is_design_directory, visual_acceptance_inputs,
@@ -16,9 +18,116 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
+pub(crate) const ALLOWLIST_PATH: &str = ".github/foreman.yml";
 pub(super) const MAX_SCENARIOS: usize = 200;
 pub(super) const MAX_SCENARIO_BYTES: usize = 1024 * 1024;
 const MAX_REFERENCE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The `changed` companions without a `kept` `checks.json` of an associated recipe.
+pub(crate) fn unpaired_companions(
+    policy: &VisualQaPolicy,
+    changed: impl Fn(&str) -> bool,
+    kept: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &GeneratedAcceptance> {
+    let companions = policy.generated_acceptance.iter().flatten();
+    companions.filter(move |companion| {
+        changed(&companion.path) && !recipe_checks(companion).any(|checks| kept(&checks))
+    })
+}
+
+fn recipe_checks(companion: &GeneratedAcceptance) -> impl Iterator<Item = String> {
+    let directories = companion.recipes.iter().filter_map(|r| r.rsplit_once('#'));
+    directories.map(|(directory, _)| format!("{directory}/checks.json"))
+}
+
+/// Names the touches that would keep an acceptance-only pull request from being delegated.
+pub(super) fn acceptance_scope_gaps(
+    touches: &[String],
+    policy: &VisualQaPolicy,
+) -> Vec<RefineDraftGap> {
+    let unpaired = unpaired_companions(
+        policy,
+        |companion| covers(touches, companion),
+        |checks| covers(touches, checks),
+    );
+    let mut gaps: Vec<_> = unpaired
+        .map(|companion| {
+            let checks: BTreeSet<_> = recipe_checks(companion).collect();
+            let checks: Vec<_> = checks.into_iter().collect();
+            visual_draft_gap(
+                "visual-companion-unpaired",
+                format!(
+                    "{}: also touch the associated {}",
+                    companion.path,
+                    checks.join(" or ")
+                ),
+            )
+        })
+        .collect();
+    let scopes = touches.iter().map(|touch| (scope(touch, policy), touch));
+    let scopes: Vec<_> = scopes.collect();
+    let strongest = scopes.iter().map(|(scope, _)| *scope).max();
+    let unmatched = scopes.iter().filter(|(scope, _)| Some(*scope) < strongest);
+    gaps.extend(unmatched.map(|(_, path)| {
+        let detail = format_args!("{path}: not an acceptance input; split it into another issue");
+        visual_draft_gap("visual-acceptance-unmatched", detail)
+    }));
+    gaps
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    Other,
+    CoversInput,
+    Input,
+}
+
+fn scope(touch: &String, policy: &VisualQaPolicy) -> Scope {
+    let touch = std::slice::from_ref(touch);
+    if !visual_acceptance_inputs(touch, policy).is_empty() {
+        return Scope::Input;
+    }
+    let mut companions = policy.generated_acceptance.iter().flatten();
+    let covers_input = covers(touch, ALLOWLIST_PATH)
+        || companions.any(|input| covers(touch, &input.path))
+        || recipe_directories(policy).iter().any(|directory| {
+            ["checks.json", "SKILL.md"]
+                .iter()
+                .any(|name| covers(touch, &format!("{directory}/{name}")))
+        });
+    if covers_input && visual_required_recipes(touch, policy).is_empty() {
+        Scope::CoversInput
+    } else {
+        Scope::Other
+    }
+}
+
+pub(crate) fn recipe_directories(policy: &VisualQaPolicy) -> BTreeSet<&str> {
+    let areas = policy.ui_paths.iter().flat_map(|area| &area.recipes);
+    let shared = policy.shared_paths.iter().flat_map(|entry| &entry.affects);
+    let recipes = areas.chain(shared);
+    recipes
+        .filter_map(|recipe| recipe.rsplit_once('#').map(|(directory, _)| directory))
+        .collect()
+}
+
+pub(super) fn allowlist_warning(touches: &[String]) -> Option<String> {
+    covers(touches, ALLOWLIST_PATH)
+        .then(|| {
+            format!(
+                "visual-allowlist-modified: {ALLOWLIST_PATH}: Visual QA applies the default-branch policy to this pull request; land policy changes before the work that needs them"
+            )
+        })
+}
+
+fn covers(touches: &[String], path: &str) -> bool {
+    touches.iter().any(|touch| {
+        let touched = touch
+            .split_once('#')
+            .map_or(touch.as_str(), |(path, _)| path);
+        touched == path || matches_glob(path, touched)
+    })
+}
 
 pub(super) fn scenario_owned_by(scenario: &Value, issue: u64) -> bool {
     scenario.is_object()

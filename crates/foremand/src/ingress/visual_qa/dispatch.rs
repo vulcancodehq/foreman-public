@@ -18,7 +18,9 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::acceptance::DefectCache;
 use super::evidence::{EvidenceCache, Screens};
+use super::scenario::RejectionLog;
 use super::{GateConclusion, PullRevision, attempt_key, qa_error, qa_gate_pool};
 use crate::core::wakes::{RetryBackoff, Wake, WakeCause, WakeKey};
 use crate::core::{Wakes, quota_reset};
@@ -179,6 +181,8 @@ pub(in crate::ingress) struct AssessmentJobs {
     clock: Arc<dyn Clock>,
     wakes: Arc<Wakes>,
     pub(super) evidence: EvidenceCache,
+    pub(super) defects: DefectCache,
+    pub(super) rejections: RejectionLog,
 }
 
 impl AssessmentJobs {
@@ -189,6 +193,8 @@ impl AssessmentJobs {
             clock,
             wakes,
             evidence: EvidenceCache::default(),
+            defects: DefectCache::default(),
+            rejections: RejectionLog::default(),
         }
     }
 

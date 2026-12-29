@@ -1208,11 +1208,113 @@ async fn refine_visual_validation_accepts_acceptance_inputs_under_ui_globs()
     Ok(())
 }
 
+#[tokio::test]
+async fn refine_apply_previews_what_would_withhold_an_acceptance_only_pull()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let mut repo = core.store.get_repo("acme/app").await?.ok_or("no repo")?;
+    let companion = "  generated_acceptance:\n    - path: e2e/seed.json\n      recipes: ['recipes/ui#main']\ndesign:\n";
+    let config = TEST_CONFIG_YAML.replace("design:\n", companion);
+    repo.config_sha = Some(sha256_hex(config.as_bytes()));
+    repo.config_yaml = Some(config.clone());
+    core.store.upsert_repo(repo).await?;
+    writer.state().config_yaml = Some(config);
+    seed_visual_apply_issue(&core, &writer).await;
+    let unpaired = "visual-companion-unpaired: e2e/seed.json: also touch the associated recipes/ui/checks.json";
+    let unmatched = "visual-acceptance-unmatched: src/x.rs: ";
+    let unmatched_glob = "visual-acceptance-unmatched: recipes/ui/*: ";
+    let allowlist = "visual-allowlist-modified: .github/foreman.yml: ";
+    let rules = ["visual-companion-unpaired", "visual-acceptance-unmatched"];
+    for (touches, gaps, warned) in [
+        ("e2e/seed.json, recipes/ui/checks.json", &[][..], false),
+        ("e2e/seed.json, 'recipes/ui/*'", &[unmatched_glob], false),
+        ("e2e/seed.json", &[unpaired], false),
+        ("'e2e/*.json'", &[unpaired], false),
+        ("'e2e/**#seed'", &[unpaired], false),
+        ("'e2e/*.json', 'recipes/ui/*'", &[], false),
+        ("'e2e/*.yml'", &[], false),
+        ("'.github/*'", &[], true),
+        (
+            "e2e/seed.json, recipes/ui/checks.json, src/x.rs",
+            &[unmatched],
+            false,
+        ),
+        ("e2e/seed.json, src/x.rs", &[unpaired, unmatched], false),
+        (".github/foreman.yml", &[], true),
+        (".github/foreman.yml, src/x.rs", &[unmatched], true),
+        (
+            "'e2e/*.json', 'recipes/ui/*', src/x.rs",
+            &[unmatched],
+            false,
+        ),
+        ("'recipes/*/SKILL.md', src/x.rs", &[unmatched], false),
+        ("'.github/*', src/x.rs", &[unmatched], true),
+        ("'docs/scenarios/*', src/x.rs", &[unmatched], false),
+        ("'docs/**', src/x.rs", &[], false),
+        ("'src/ui/**', src/x.rs", &[], false),
+        ("src/x.rs", &[], false),
+    ] {
+        let mut request = visual_apply_request(true, touches, &[]);
+        for validate_visual in [true, false] {
+            request.validate_visual = validate_visual;
+            let result = apply_verified(&core, request.clone()).await?;
+            let found: Vec<_> = result
+                .gaps
+                .iter()
+                .filter(|gap| rules.contains(&gap.rule.as_str()))
+                .collect();
+            assert_eq!(found.len(), gaps.len(), "{touches}: {result:?}");
+            for (gap, expected) in found.iter().zip(gaps) {
+                assert!(gap.message.starts_with(expected), "{touches}: {gap:?}");
+            }
+            let warnings = result.warnings.iter();
+            let warnings = warnings.filter(|text| text.starts_with(allowlist)).count();
+            assert_eq!(warnings, usize::from(warned), "{touches}: {result:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refine_apply_previews_the_screen_rejections_that_a_ui_pull_would_meet()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let checks = ("recipes/ui/checks.json", VISUAL_CHECKS_JSON);
+    let missing = "visual-screen-rejected: recipes/ui#main: no_eligible_scenario";
+    let unsupported = "visual-screen-rejected: docs/scenarios/home.json: unsupported_scenario";
+    for (files, touch, expected) in [
+        (vec![checks], "src/ui/home.tsx", &[missing][..]),
+        (
+            vec![checks, (VISUAL_SCENARIO_PATH, VISUAL_SCENARIO_JSON)],
+            "src/ui/home.tsx",
+            &[unsupported, missing],
+        ),
+        (vec![checks], "src/core/engine.rs", &[]),
+    ] {
+        mock_visual_evidence(&writer, &files);
+        let request = visual_apply_request(true, touch, &[]);
+        let warnings = apply_verified(&core, request).await?.warnings;
+        let screens = warnings.iter().filter(|w| w.starts_with("visual-screen"));
+        assert_eq!(
+            screens.collect::<Vec<_>>(),
+            expected,
+            "{touch}: {warnings:?}"
+        );
+    }
+    Ok(())
+}
+
 const GITLINK: &[u8] = b"gitlink";
 
 fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
     let mut trees = BTreeMap::<String, BTreeMap<String, Value>>::new();
     let mut blobs = BTreeMap::new();
+    let text = |bytes: &[u8]| json!({"text": String::from_utf8_lossy(bytes), "isTruncated": false});
+    let texts = files
+        .iter()
+        .map(|(path, bytes)| ((*path).to_owned(), text(bytes)));
+    let texts: BTreeMap<_, _> = texts.collect();
     let lists_root = files.iter().any(|(path, _)| !path.contains('/'));
     for (index, (path, bytes)) in files.iter().enumerate() {
         let oid = format!("{:040x}", index + 1);
@@ -1246,7 +1348,21 @@ fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
     }
     writer.override_response(Arc::new(move |_, _, call| match call {
         RecordedCall::GraphqlQuery(query, variables)
-            if query.starts_with("query RefineVisualTree") =>
+            if query.starts_with("query VisualQaScenarios") =>
+        {
+            let paths = variables.as_object().unwrap().iter();
+            let entries: serde_json::Map<_, _> = paths
+                .filter_map(|(name, expr)| {
+                    let index = name.strip_prefix("path")?;
+                    let (_, path) = expr.as_str().unwrap().split_once(':').unwrap();
+                    Some((format!("entry{index}"), texts.get(path)?.clone()))
+                })
+                .collect();
+            Some(Ok(json!({ "repository": entries })))
+        }
+        RecordedCall::GraphqlQuery(query, variables)
+            if query.starts_with("query RefineVisualTree")
+                || query.starts_with("query VisualQaTree") =>
         {
             let expr = variables["expr"].as_str().unwrap();
             let (sha, path) = expr.split_once(':').unwrap();

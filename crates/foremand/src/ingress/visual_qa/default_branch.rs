@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use super::dispatch::{Assessment, Availability, DefaultPass, Target};
-use super::evidence::{Screens, insufficient_evidence, read_scenario};
-use super::scenario::warn_rejected;
+use super::evidence::{SCREEN_LIMIT, Screens, insufficient_evidence, read_scenario};
+use super::scenario::{Rejection, Report};
 use super::tree::{Tree, answered_object, file_text};
 use super::{PullRevision, incomplete_answer, keep_deadline, latest_check, qa_peer};
 use crate::core::wakes::{WakeKey, WakeRun};
@@ -238,16 +238,21 @@ async fn new_screens(
         .map(str::to_owned)
         .collect();
     paths.extend(closing_design_paths(&mut current, &design_root, closing_issues).await?);
+    let report = Report {
+        repo: github.repo(),
+        log: Some(&ctx.visual_qa_jobs.rejections),
+    };
     let mut screens = Screens::default();
     for path in paths {
-        let Some(scenario) = read_scenario(github, &mut current, path.clone()).await? else {
-            warn_rejected(
-                github.repo(),
-                &path,
-                "",
-                "default-branch scenario unavailable",
-            );
-            continue;
+        let scenario = match read_scenario(github.repo(), &mut current, &path).await? {
+            Ok(scenario) => {
+                report.recovered("declaration", &path);
+                scenario
+            }
+            Err(rejection) => {
+                report.rejected(&rejection);
+                continue;
+            }
         };
         let product_issue = scenario
             .path
@@ -257,17 +262,19 @@ async fn new_screens(
         let closes_product = product_issue.is_some_and(|issue| closing_issues.contains(&issue));
         if !closes_product
             && (pending_design(ctx, github.repo(), product_issue).await?
-                || read_scenario(github, &mut previous, scenario.path.clone())
+                || read_scenario(github.repo(), &mut previous, &path)
                     .await?
-                    .is_some())
+                    .is_ok())
         {
             continue;
         }
         let screen = scenario
-            .screen(github, &mut current, revision.head)
+            .screen(github, &mut current, revision.head, report)
             .await?
-            .ok_or_else(insufficient_evidence)?;
-        if !screens.push(github.repo(), screen)? {
+            .map_err(|_| insufficient_evidence())?;
+        if !screens.push(screen)? {
+            let code = "screen_limit_exceeded";
+            report.rejected(&Rejection::owed(revision.head, "", code, SCREEN_LIMIT));
             return Err(insufficient_evidence());
         }
     }

@@ -685,6 +685,39 @@ async fn retention_removes_transcripts_and_phase_times_but_never_a_job() {
 }
 
 #[tokio::test]
+async fn startup_and_maintenance_bound_the_base_trees_of_a_repository() {
+    let h = LoopHarness::start().await;
+    let repo = h.svc.config().state_dir.join("bases/acme/loop");
+    let tree = |digit: char| repo.join(digit.to_string().repeat(40));
+    let seal = |digit: char, mode| {
+        fs::set_permissions(tree(digit), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let plant = |digits: &str| {
+        for digit in digits.chars() {
+            fs::create_dir_all(tree(digit)).unwrap();
+            fs::write(tree(digit).join("file"), b"sealed").unwrap();
+            let age = Duration::from_secs(digit.to_digit(10).unwrap().into());
+            let dir = fs::File::open(tree(digit)).unwrap();
+            dir.set_modified(std::time::UNIX_EPOCH + age).unwrap();
+            seal(digit, 0o555);
+        }
+    };
+    let retained = || -> String { ('1'..='7').filter(|&digit| tree(digit).exists()).collect() };
+
+    plant("12345");
+    h.svc.recover_orphaned_jobs().await.unwrap();
+    let after_startup = retained();
+    plant("67");
+    h.svc.prune_observability().await;
+    let after_maintenance = retained();
+    after_maintenance
+        .chars()
+        .for_each(|digit| seal(digit, 0o755));
+    assert_eq!([after_startup, after_maintenance], ["345", "567"]);
+    h.svc.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_founder_can_name_the_lane_of_a_review_but_not_invent_one() {
     let h = LoopHarness::start().await;
     let (head, base) = h.pull.lock().unwrap().clone();

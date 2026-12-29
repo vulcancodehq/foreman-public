@@ -107,7 +107,8 @@ impl ReviewerService {
         read_transcript(&self.transcripts, (&job_id, range), server_max, status).await
     }
 
-    /// Removes old transcripts and phase times. A failure of one leaves the other in effect.
+    /// Removes old transcripts, phase times and base trees. A failure of one leaves the others in
+    /// effect.
     pub async fn prune_observability(&self) {
         let now_ms = self.now_ms();
         let swept = sweep_transcripts(&self.transcripts, &self.store, now_ms, TRANSCRIPT_SWEEP);
@@ -117,6 +118,7 @@ impl ReviewerService {
         for error in [swept, pruned].into_iter().filter_map(Result::err) {
             tracing::warn!(%error, "cannot apply the retention of reviewer job history");
         }
+        self.workspaces.prune_base_trees().await;
     }
 
     pub fn spawn_observability_pruning(

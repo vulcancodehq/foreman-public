@@ -696,3 +696,57 @@ setInterval(() => {}, 60000);"#;
 
     env.stop().await;
 }
+
+/// Adds sealed base trees named after `digits`, each newer than the one before it.
+fn plant_base_trees(repo_bases: &Path, digits: &str) {
+    for (age, digit) in digits.chars().rev().enumerate() {
+        let tree = repo_bases.join(digit.to_string().repeat(40));
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("file"), b"sealed").unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 - age as u64);
+        let dir = fs::File::open(&tree).unwrap();
+        dir.set_modified(modified).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+}
+
+fn retained_base_trees(repo_bases: &Path) -> String {
+    ('0'..='9')
+        .filter(|digit| repo_bases.join(digit.to_string().repeat(40)).exists())
+        .collect()
+}
+
+fn unseal_base_trees(repo_bases: &Path) {
+    for entry in fs::read_dir(repo_bases).unwrap() {
+        let writable = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(entry.unwrap().path(), writable).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_bounds_the_base_trees_of_each_repository() {
+    let env = TestEnv::start(Arc::new(MockBrowser::default()), UID_FOUNDER, 1, 1);
+    env.handle.abort();
+    let repos = ["bases/acme/app", "bases/acme/other"].map(|repo| env.tmp.path().join(repo));
+    plant_base_trees(&repos[0], "12345");
+    plant_base_trees(&repos[1], "12");
+    env.svc.sweep_orphaned_dirs().await;
+    let retained = repos.each_ref().map(|repo| retained_base_trees(repo));
+    repos.iter().for_each(|repo| unseal_base_trees(repo));
+    assert_eq!(retained, ["345", "12"]);
+}
+
+#[tokio::test]
+async fn a_serving_daemon_prunes_base_trees_without_a_restart() {
+    let env = TestEnv::start(Arc::new(MockBrowser::default()), UID_FOUNDER, 1, 1);
+    let repo = env.tmp.path().join("bases/acme/app");
+    plant_base_trees(&repo, "12345");
+    let pruned = wait_until_async(HANG_GUARD, async || {
+        (retained_base_trees(&repo) == "345").then_some(())
+    })
+    .await;
+    env.sd.send(true).unwrap();
+    env.handle.await.unwrap().unwrap();
+    unseal_base_trees(&repo);
+    pruned.expect("base trees beyond the bound stayed");
+}

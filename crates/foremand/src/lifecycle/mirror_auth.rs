@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use foreman_git::{
-    GitError, GitHttpAuth, GitResult, RepoSlug, validate_commit_sha, validate_remote_url,
+    BaseTreePin, GitError, GitHttpAuth, GitResult, RepoSlug, validate_commit_sha,
+    validate_remote_url,
 };
 use foreman_runtime::BoxFuture;
 use foreman_store::RepoRecord;
@@ -190,6 +191,8 @@ pub(super) enum LoadedRepoPair {
 pub(super) enum AuthoritativeRepoPair {
     None,
     CheckoutDir(PathBuf),
+    /// A base tree that pruning leaves in place while this value lives.
+    PinnedBaseDir(PathBuf, BaseTreePin),
     MirrorBlob {
         source_label: String,
         bytes: Vec<u8>,
@@ -201,6 +204,7 @@ impl AuthoritativeRepoPair {
         match self {
             Self::None => RepoPairSource::None,
             Self::CheckoutDir(dir) => RepoPairSource::CheckoutDir(dir.as_path()),
+            Self::PinnedBaseDir(dir, _pin) => RepoPairSource::CheckoutDir(dir.as_path()),
             Self::MirrorBlob {
                 source_label,
                 bytes,
@@ -317,6 +321,8 @@ fn configured_mirror_url(remote_url: Option<&str>) -> Option<&str> {
 pub(super) struct GitCowContext {
     pub(super) mirror_path: PathBuf,
     pub(super) base_tree: PathBuf,
+    /// Keeps `base_tree` and its Git snapshot in place until every clone is done.
+    pub(super) _base_pin: BaseTreePin,
     pub(super) base_sha: String,
     pub(super) origin_url: String,
     pub(super) base_cache_hit: bool,
@@ -537,14 +543,20 @@ impl LaneLifecycle {
     ) -> ForemandResult<GitCowContext> {
         let started = Instant::now();
         let (mirror_path, origin_url) = self.prepare_mirror_commit(slug, repo, &sha).await?;
+        let base_err = |e| ws_err(format!("base tree {}@{sha}: {e}", repo.repo));
+        let pin = self
+            .base_trees
+            .pin_base_tree(slug, &sha)
+            .map_err(base_err)?;
         let base = self
             .base_trees
             .refresh_base_tree(&mirror_path, slug, &sha)
             .await
-            .map_err(|e| ws_err(format!("base tree {}@{sha}: {e}", repo.repo)))?;
+            .map_err(base_err)?;
         Ok(GitCowContext {
             mirror_path,
             base_tree: base.path,
+            _base_pin: pin,
             base_sha: sha,
             origin_url,
             base_cache_hit: base.cache_hit,
@@ -671,11 +683,11 @@ impl LaneLifecycle {
         let defer = allow_defer
             && self.core.config.workspace_provisioning == WorkspaceProvisioningMode::GitCow;
         if let Some(sha) = base_sha {
-            if let Ok(base_dir) = self.base_trees.base_tree_path(slug, sha)
-                && base_dir.is_dir()
+            if let Ok(Some((base_dir, pin))) =
+                self.base_trees.pin_existing_base_tree(slug, sha).await
             {
                 return Ok(LoadedRepoPair::Authoritative(
-                    AuthoritativeRepoPair::CheckoutDir(base_dir),
+                    AuthoritativeRepoPair::PinnedBaseDir(base_dir, pin),
                 ));
             }
             if self.mirrors.mirror_path(slug).join("HEAD").is_file()
@@ -1142,6 +1154,48 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
                 "{case}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_base_tree_in_use_by_a_launch_or_a_config_read_is_not_pruned() {
+        let fixture = TestGitRepo::empty();
+        let sha = fixture.commit_file("README.md", b"base\n", "base");
+        fixture.push_ref("main");
+        let storage = tempfile::tempdir().unwrap();
+        let auth = EnvMirrorAuthProvider::with_static_auth(None, Vec::new());
+        let lifecycle = test_lifecycle(storage.path(), auth);
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let mut repo = make_repo(slug.as_str());
+        repo.checkout_path = Some(fixture.origin_url().to_owned());
+        let prune = async || lifecycle.base_trees.prune_all_repos(0).await.unwrap();
+
+        let launch = lifecycle
+            .prepare_batch_base(&slug, &repo, sha.clone())
+            .await
+            .unwrap();
+        let base = launch.base_tree.clone();
+        let lane = launch.clone();
+        drop(launch);
+        assert_eq!(prune().await, 0);
+        assert!(base.join("README.md").is_file());
+
+        let load = async || {
+            let loaded = lifecycle.load_trusted_repo_pair(&slug, &repo, Some(&sha), false);
+            match loaded.await.unwrap() {
+                LoadedRepoPair::Authoritative(pair) => pair,
+                LoadedRepoPair::DeferredUntilMirrorReady => panic!("the pair was deferred"),
+            }
+        };
+        let pair = load().await;
+        drop(lane);
+        assert!(matches!(pair.as_source(), RepoPairSource::CheckoutDir(dir) if dir == base));
+        assert_eq!(prune().await, 0);
+        assert!(base.join("README.md").is_file());
+
+        drop(pair);
+        assert_eq!(prune().await, 1);
+        assert!(!base.exists());
+        assert!(matches!(load().await, AuthoritativeRepoPair::None));
     }
 
     #[derive(Default)]

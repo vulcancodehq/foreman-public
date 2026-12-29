@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use foreman_git::path_guard::ensure_dir_root;
 use foreman_git::{
-    BaseTreeManager, GitError, ManifestEnvSalt, MirrorManager, ProvisionOptions,
-    ReclaimedWorkspace, RepoSlug, WorkspaceReaper, WorkspaceReaperConfig,
+    BaseTreeManager, DEFAULT_RETAINED_BASE_TREES, GitError, ManifestEnvSalt, MirrorManager,
+    ProvisionOptions, ReclaimedWorkspace, RepoSlug, WorkspaceReaper, WorkspaceReaperConfig,
     compute_dependency_manifest_hash, provision_workspace, provision_workspace_cancel_safe_with,
     validate_commit_sha,
 };
@@ -140,6 +140,15 @@ impl DiagWorkspaceManager {
         self.reaper.sweep_workspaces_root().await
     }
 
+    /// Removes each repository's old base trees, except those that a job still has to clone. A
+    /// failure is only logged: the next maintenance cycle tries again.
+    pub async fn prune_base_trees(&self) {
+        let pruned = self.bases.prune_all_repos(DEFAULT_RETAINED_BASE_TREES);
+        if let Err(error) = pruned.await {
+            tracing::warn!(%error, "old diagnostic base trees were not all removed");
+        }
+    }
+
     /// Consumes the manager and shuts down `WorkspaceReaper` cleanly when no other
     /// `Arc<WorkspaceReaper>` references remain (falling back to `drain()` otherwise).
     pub async fn shutdown(self) {
@@ -267,6 +276,7 @@ impl DiagWorkspaceManager {
                 sha.into(),
             ));
         }
+        let pin = self.bases.pin_base_tree(slug, sha)?;
         let base_tree = self
             .bases
             .ensure_base_tree_from_mirror(&self.mirrors, slug, sha)
@@ -289,9 +299,12 @@ impl DiagWorkspaceManager {
             dest,
             opts,
             Arc::clone(&self.reaper),
-            move |guard| match mode {
-                WorkspaceMode::ConfiguredPrCheck => Ok((guard, None, false)),
-                _ => attach_seed(guard, &ws_root, &seeds, &salt, make_writable),
+            move |guard| {
+                let _pin = pin;
+                match mode {
+                    WorkspaceMode::ConfiguredPrCheck => Ok((guard, None, false)),
+                    _ => attach_seed(guard, &ws_root, &seeds, &salt, make_writable),
+                }
             },
         )
         .await
@@ -362,5 +375,59 @@ impl<'a> RestorePermissions<'a> {
 impl Drop for RestorePermissions<'_> {
     fn drop(&mut self) {
         let _ = fs::set_permissions(self.path, self.original.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foreman_test_support::{HANG_GUARD, TestGitRepo, test_uid_role_map, wait_until_async};
+
+    use super::*;
+
+    /// With its only blocking thread held, a runtime queues a clone but cannot start it.
+    #[test]
+    fn a_base_stays_while_a_cancelled_provision_still_has_to_clone_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let repo = TestGitRepo::empty();
+            let sha = repo.commit_file("a.txt", b"a", "first");
+            repo.push_ref("main");
+            let root = repo.root().join("state");
+            let socket = root.join("diag.sock");
+            let config = DiagConfig::for_testing(&root, socket, test_uid_role_map());
+            let manager = DiagWorkspaceManager::start(&config).unwrap();
+            let slug = RepoSlug::parse("acme/app").unwrap();
+            let mirror = manager.mirrors.ensure_mirror(&slug, repo.origin_url());
+            mirror.await.unwrap();
+            let provision = |job| manager.provision_isolated_workspace(&slug, &sha, job);
+            drop(provision("warm").await.unwrap());
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let idle = Arc::strong_count(&manager.reaper);
+            let queued = wait_until_async(HANG_GUARD, async || {
+                (Arc::strong_count(&manager.reaper) > idle).then_some(())
+            });
+            tokio::select! {
+                biased;
+                _ = provision("cancelled") => panic!("the clone ran on a held thread"),
+                queued = queued => queued.unwrap(),
+            }
+            tokio::select! {
+                biased;
+                pruned = manager.bases.prune_all_repos(0) => assert_eq!(pruned.unwrap(), 0),
+                () = std::future::ready(()) => panic!("pruning tried to remove a base in use"),
+            }
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(manager.bases.prune_all_repos(0).await.unwrap(), 1);
+            manager.shutdown().await;
+        });
     }
 }

@@ -101,8 +101,10 @@ impl DiagService {
 
     /// Sweeps pre-existing orphaned workspace directories under `workspaces_root` and orphaned
     /// per-job temp directories under `<diag_home>/tmp` (preserving `playwright`) on startup.
+    /// Also removes old base trees.
     pub async fn sweep_orphaned_dirs(&self) -> (usize, usize) {
         let ws_swept = self.workspaces.sweep_orphaned_workspaces().await;
+        self.workspaces.prune_base_trees().await;
         let tmp_root = self.config.diag_home.join("tmp");
         let tmp_swept = tokio::task::spawn_blocking(move || {
             let Ok(entries) = std::fs::read_dir(&tmp_root) else {

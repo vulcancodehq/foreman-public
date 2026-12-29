@@ -26,10 +26,12 @@ use foreman_store::{IssueRecord, is_active_lane_state};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use nix::dir::{Dir, Type as EntryKind};
 use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
+use nix::sys::stat::fstat;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -607,7 +609,8 @@ async fn cached_visual_entries<'a>(
 }
 
 struct LocalVisualTree {
-    root: OwnedFd,
+    /// Locked, so that pruning defers the deletion of the tree until the reads are done.
+    root: Flock<OwnedFd>,
     path: PathBuf,
 }
 
@@ -615,11 +618,15 @@ impl LocalVisualTree {
     fn open(root: &Path, repo: &RepoSlug, sha: &str) -> Option<Self> {
         let path = BaseTreeManager::new(root).base_tree_path(repo, sha).ok()?;
         let relative = path.strip_prefix(root).ok()?.to_str()?;
-        let dirs: Vec<_> = relative.split('/').collect();
-        Some(Self {
-            root: open_subdir_nofollow(root, &dirs).ok()?,
-            path,
-        })
+        let (repo_dir, name) = relative.rsplit_once('/')?;
+        let dirs: Vec<_> = repo_dir.split('/').collect();
+        let repo_dir = open_subdir_nofollow(root, &dirs).ok()?;
+        let tree = open_child_dir(&repo_dir, OsStr::new(name)).ok()?;
+        let root = Flock::lock(tree, FlockArg::LockSharedNonblock).ok()?;
+        let locked = fstat(&*root).ok()?;
+        let named = child_stat_nofollow(&repo_dir, &CString::new(name).ok()?).ok()?;
+        ((locked.st_dev, locked.st_ino) == (named.st_dev, named.st_ino))
+            .then_some(Self { root, path })
     }
 
     fn directory(&self, path: &str) -> ForemandResult<Option<OwnedFd>> {
@@ -932,6 +939,34 @@ mod tests {
             let reference = reference_for(name)?;
             assert!(reference.digest.is_none() && reference.error.is_some());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_visual_base_stays_readable_until_a_prune_after_its_last_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::TempDir::new()?;
+        let repo = RepoSlug::parse("acme/app")?;
+        let sha = "0123456789012345678901234567890123456789";
+        let bases = BaseTreeManager::new(root.path());
+        let base = bases.base_tree_path(&repo, sha)?;
+        fs::create_dir_all(base.join("scenarios"))?;
+        fs::write(base.join("scenarios/a.json"), b"{}")?;
+        let open = || LocalVisualTree::open(root.path(), &repo, sha);
+
+        let removing = Flock::lock(fs::File::open(&base)?, FlockArg::LockExclusive);
+        assert!(open().is_none());
+        drop(removing);
+
+        let tree = open().ok_or("missing base tree")?;
+        assert_eq!(bases.prune_base_trees(&repo, &[], 0).await?, 1);
+        assert!(open().is_none());
+        assert_eq!(tree.read("scenarios", "a.json", 16)?, Some(b"{}".to_vec()));
+
+        drop(tree);
+        bases.prune_base_trees(&repo, &[], 0).await?;
+        let repo_dir = base.parent().ok_or("missing repository directory")?;
+        assert_eq!(fs::read_dir(repo_dir)?.count(), 0);
         Ok(())
     }
 

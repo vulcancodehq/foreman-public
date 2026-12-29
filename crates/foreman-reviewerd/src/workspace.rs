@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use foreman_git::{
-    BaseTreeManager, CloneStrategy, DiffTreeOptions, GitError, GitHttpAuth, MirrorManager,
-    ProvisionOptions, ReclaimedWorkspace, RepoSlug, WorkspaceReaper, WorkspaceReaperConfig,
-    provision_workspace_cancel_safe, redact_url_credentials, validate_commit_sha,
+    BaseTreeManager, CloneStrategy, DEFAULT_RETAINED_BASE_TREES, DiffTreeOptions, GitError,
+    GitHttpAuth, MirrorManager, ProvisionOptions, ReclaimedWorkspace, RepoSlug, WorkspaceReaper,
+    WorkspaceReaperConfig, provision_workspace_cancel_safe_with, redact_url_credentials,
+    validate_commit_sha,
 };
 use foreman_runtime::subprocess::{
     IsolatedSubprocessOptions, OutputDrainPolicy, SubprocessOutcome, run_isolated_subprocess,
@@ -154,6 +155,15 @@ impl ReviewerWorkspaceManager {
         self.reaper.sweep_workspaces_root().await
     }
 
+    /// Removes each repository's old base trees, except those that a job still has to clone. A
+    /// failure is only logged: the next maintenance cycle tries again.
+    pub async fn prune_base_trees(&self) {
+        let pruned = self.bases.prune_all_repos(DEFAULT_RETAINED_BASE_TREES);
+        if let Err(error) = pruned.await {
+            tracing::warn!(%error, "old reviewer base trees were not all removed");
+        }
+    }
+
     /// Consumes the manager and shuts down the background `WorkspaceReaper` cleanly when no
     /// other `Arc<WorkspaceReaper>` references remain (falling back to `drain()` otherwise).
     pub async fn shutdown(self) {
@@ -226,6 +236,7 @@ impl ReviewerWorkspaceManager {
                 head_sha: head.clone(),
             })?;
 
+        let pin = self.bases.pin_base_tree(slug, &head)?;
         let base_tree = self
             .bases
             .ensure_base_tree(&mirror_path, slug, &head)
@@ -237,9 +248,13 @@ impl ReviewerWorkspaceManager {
             .join(c.name())
             .join(job_id);
         let opts = ProvisionOptions::new(&self.workspaces_root).with_make_writable(true);
+        let reaper = Arc::clone(&self.reaper);
         let guard =
-            provision_workspace_cancel_safe(base_tree, ws_dest, opts, Arc::clone(&self.reaper))
-                .await?;
+            provision_workspace_cancel_safe_with(base_tree, ws_dest, opts, reaper, move |guard| {
+                let _pin = pin;
+                Ok::<_, GitError>(guard)
+            })
+            .await?;
 
         Ok(ProvisionedJobWorkspace {
             path: guard.path().to_path_buf(),
@@ -524,6 +539,7 @@ impl ReviewerWorkspaceManager {
 #[cfg(test)]
 mod tests {
     use foreman_test_support::git::TestGitRepo;
+    use foreman_test_support::{HANG_GUARD, wait_until_async};
 
     use super::*;
 
@@ -556,6 +572,51 @@ mod tests {
             Err(WorkspaceError::Git(GitError::InvalidSha { .. }))
         ));
         let _ = manager.shutdown().await;
+    }
+
+    /// With its only blocking thread held, a runtime queues a clone but cannot start it.
+    #[test]
+    fn a_base_stays_while_a_cancelled_provision_still_has_to_clone_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let files: &[(&str, &[u8])] = &[("a.txt", b"a")];
+            let (repo, base, head) =
+                TestGitRepo::with_pr_branch("acme", "app", "next", files, &[("b.txt", b"b")]);
+            let state = repo.root().join("state");
+            let manager =
+                ReviewerWorkspaceManager::start(&state, repo.git_base_url.clone()).unwrap();
+            let slug = RepoSlug::parse("acme/app").unwrap();
+            let provision =
+                |job| manager.prepare_job_workspace((&slug, 1), (&head, &base), None, job);
+            drop(provision("warm").await.unwrap());
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let idle = Arc::strong_count(&manager.reaper);
+            let queued = wait_until_async(HANG_GUARD, async || {
+                (Arc::strong_count(&manager.reaper) > idle).then_some(())
+            });
+            tokio::select! {
+                biased;
+                _ = provision("cancelled") => panic!("the clone ran on a held thread"),
+                queued = queued => queued.unwrap(),
+            }
+            tokio::select! {
+                biased;
+                pruned = manager.bases.prune_all_repos(0) => assert_eq!(pruned.unwrap(), 0),
+                () = std::future::ready(()) => panic!("pruning tried to remove a base in use"),
+            }
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(manager.bases.prune_all_repos(0).await.unwrap(), 1);
+            manager.shutdown().await;
+        });
     }
 
     #[tokio::test]

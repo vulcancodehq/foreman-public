@@ -32,7 +32,7 @@ use foreman_runtime::{RuntimeError, process_live_start_time_ns};
 use foreman_test_support::{
     FixedClock, SwitchPeerAuth, TestGitRepo, UID_BROKER, UID_DIAGNOSTIC, UID_FOUNDER,
     UID_LANE_PRIMARY, UID_LANE_ROUTED, UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN,
-    assert_dropped, rpc_call_with_limit, test_uid_role_map,
+    assert_dropped, rpc_call_with_limit, test_uid_role_map, wait_until_async,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;

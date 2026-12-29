@@ -249,6 +249,7 @@ impl ReviewerService {
         if swept > 0 {
             tracing::warn!(swept, "reclaimed orphaned reviewer workspace directories");
         }
+        self.workspaces.prune_base_trees().await;
         Ok(orphans.len())
     }
 

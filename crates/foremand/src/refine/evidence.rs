@@ -1,23 +1,28 @@
 use super::draft::ParsedDraft;
-use super::snapshot::is_design_directory;
+use super::lane::canonical_entry;
+use super::snapshot::{VisualTree, is_design_directory, pinned_paths};
 use super::visual::{
-    REGRESSION_ELEMENT, scenario_owned_by, scenario_value, uses_foreign_approved_design,
-    visual_acceptance_inputs, visual_draft_gap, visual_required_recipes,
+    MAX_SCENARIO_BYTES, REGRESSION_ELEMENT, scenario_owned_by, scenario_value,
+    uses_foreign_approved_design, visual_acceptance_inputs, visual_draft_gap,
+    visual_required_recipes,
 };
 use crate::core::DaemonCore;
 use crate::error::ForemandResult;
 use crate::tracker_body::outside_fences;
 use foreman_contract::body::{
     FenceIndent, FenceLine, FenceScanner, Heading, PerformanceObligation, headings,
-    is_live_decision, normalize_lines, normalized_ws_lower, parse_decisions,
+    is_live_decision, normalize_lines, normalized_ws_lower, parse_decisions, section,
 };
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy};
 use foreman_contract::glob::matches_glob;
 use foreman_contract::planner::state::design_for;
+use foreman_contract::planner::symbols::names_anchor;
 use foreman_contract::schema::is_valid_calendar_date;
-use foreman_contract::snapshot::{Issue, VisualEvidence};
+use foreman_contract::snapshot::{Issue, Snapshot, VisualEvidence};
+use foreman_git::validate_repo_path;
+use foreman_protocol::refine_measure::unwrap_path;
 use foreman_protocol::{RefineDraftGap, RefineGapSection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) async fn design_issue_exists(
     core: &DaemonCore,
@@ -201,6 +206,217 @@ fn extract_performance_plan(text: &str) -> (String, Option<String>) {
         }
     }
     (id, None)
+}
+
+/// Reads a `New file:` path: a code or quote span verbatim, or else the whole line.
+fn new_file_path(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default();
+    let emphasized = ["**", "__"].iter().find_map(|mark| line.strip_prefix(mark));
+    let span = ['`', '"', '\''].iter().find_map(|mark| {
+        let rest = emphasized.unwrap_or(line).strip_prefix(*mark)?;
+        let (path, prose) = rest.split_once(*mark)?;
+        (*mark == '`' || !prose.starts_with(char::is_alphanumeric)).then_some(path)
+    });
+    span.map_or_else(|| unwrap_path(line), str::to_owned)
+}
+
+/// Keeps a trailing `/`, and drops a name with `#`, which no lane entry can spell.
+fn declared_new_files(bullets: &[String]) -> BTreeSet<String> {
+    bullets
+        .iter()
+        .filter_map(|bullet| bullet.strip_prefix("New file:"))
+        .map(|text| canonical_entry(&new_file_path(text)))
+        .filter(|entry| !entry.contains('#') && tree_path(entry).is_some())
+        .collect()
+}
+
+fn tree_path(entry: &str) -> Option<&str> {
+    let path = without_slash(entry.split('#').next().unwrap_or(entry));
+    validate_repo_path(path).is_ok().then_some(path)
+}
+
+fn without_slash(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
+fn looks_like_glob(path: &str) -> bool {
+    let class = path
+        .split_once('[')
+        .is_some_and(|(_, rest)| rest.contains(']'));
+    class || path.contains(['*', '?', '{'])
+}
+
+#[derive(Debug)]
+enum LanePath {
+    Present,
+    Created,
+    Glob,
+    Missing(String),
+}
+
+/// Applies the first rule that fits. `tree` maps each pinned path to whether it is a directory.
+fn classify(
+    creates: bool,
+    entry: &str,
+    tree: &BTreeMap<String, bool>,
+    declared: &BTreeSet<String>,
+) -> LanePath {
+    let missing = |reason: &str| LanePath::Missing(reason.to_owned());
+    let Some(path) = tree_path(entry) else {
+        return missing("is not a repository path; correct or remove it");
+    };
+    let slash = entry
+        .split('#')
+        .next()
+        .is_some_and(|path| path.ends_with('/'));
+    match tree.get(path) {
+        Some(false) if slash => missing("is a file; remove the trailing slash"),
+        Some(_) => LanePath::Present,
+        None if declared.iter().any(|entry| without_slash(entry) == path) => {
+            if !creates {
+                missing("is a new file, so the lane cannot read it; remove it")
+            } else if slash || !declared.contains(path) {
+                missing("is declared by New file:, which names one file; drop the trailing slash")
+            } else {
+                LanePath::Created
+            }
+        }
+        None if looks_like_glob(path) => LanePath::Glob,
+        None if creates => LanePath::Missing(format!(
+            "does not exist; correct it, or if the lane creates it add the Choices bullet - New file: `{path}`"
+        )),
+        None => missing("does not exist; correct or remove it"),
+    }
+}
+
+/// Checks the lane's paths and anchors in the pinned tree. Only a path proven absent is a gap.
+pub(super) async fn lane_path_gaps(
+    core: &DaemonCore,
+    snapshot: &Snapshot,
+    draft: &ParsedDraft,
+    base: &str,
+) -> ForemandResult<(Vec<RefineDraftGap>, Vec<String>)> {
+    let touches = draft.lane.touches.iter().map(|entry| ("touches", entry));
+    let reads = draft.lane.reads.iter().flatten();
+    let entries: Vec<_> = touches.chain(reads.map(|entry| ("reads", entry))).collect();
+    let (mut gaps, mut warnings) = (Vec::new(), Vec::new());
+    if entries.is_empty() {
+        return Ok((gaps, warnings));
+    }
+    let paths = entries.iter().filter_map(|(_, entry)| tree_path(entry));
+    let tree = pinned_paths(core, snapshot, &paths.map(str::to_owned).collect()).await?;
+    let declared = declared_new_files(&draft.bullets);
+    let mut present = Vec::new();
+    for (field, entry) in entries {
+        match classify(field == "touches", entry, &tree, &declared) {
+            LanePath::Present => present.push(entry.as_str()),
+            LanePath::Created => {}
+            LanePath::Glob => warnings.push(format!(
+                "lane-path-unverified: {field} entry {entry} looks like a glob; name literal paths"
+            )),
+            LanePath::Missing(reason) => gaps.push(RefineDraftGap {
+                section: RefineGapSection::Foreman,
+                rule: "lane-path-missing".to_owned(),
+                message: format!("lane-path-missing: at {base}, {field} path {entry} {reason}"),
+            }),
+        }
+    }
+    warnings.extend(anchor_warnings(core, snapshot, &present, base).await?);
+    Ok((gaps, warnings))
+}
+
+async fn anchor_warnings(
+    core: &DaemonCore,
+    snapshot: &Snapshot,
+    entries: &[&str],
+    base: &str,
+) -> ForemandResult<Vec<String>> {
+    let mut anchors = BTreeMap::<String, BTreeSet<&str>>::new();
+    for (path, anchor) in entries.iter().filter_map(|entry| entry.split_once('#')) {
+        if !anchor.is_empty() {
+            anchors.entry(path.to_owned()).or_default().insert(anchor);
+        }
+    }
+    let files: Vec<_> = anchors.keys().cloned().collect();
+    let Some(mut tree) = VisualTree::open(core, snapshot)? else {
+        return Ok(Vec::new());
+    };
+    let texts = match tree.read_many(&files, MAX_SCENARIO_BYTES).await {
+        Ok(texts) => texts,
+        Err(error) => return Ok(vec![format!("lane-anchor-unverified: {error}")]),
+    };
+    let mut warnings = Vec::new();
+    for (path, bytes) in texts {
+        let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
+        for anchor in &anchors[&path] {
+            if !names_anchor(&path, &text, anchor) {
+                warnings.push(format!(
+                    "lane-anchor-unverified: {path}#{anchor} was not located at {base}; check the name"
+                ));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+/// Matches the paths that `foreman-relayd` refuses in `createCommitOnBranch`, in any spelling.
+fn is_workflow_path(entry: &str) -> bool {
+    let path = entry.split('#').next().unwrap_or(entry).trim();
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(
+                segment
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(['.', ' ']),
+            ),
+        }
+    }
+    matches!(segments.as_slice(), [top, next, ..]
+        if top.eq_ignore_ascii_case(".github") && next.eq_ignore_ascii_case("workflows"))
+}
+
+fn declares_production_effects(body: &str) -> bool {
+    section(body, "Production effects").is_some_and(|section| {
+        let text = section.content.trim();
+        let text = text.strip_prefix("- ").unwrap_or(text);
+        let text = text.trim_matches(|c: char| c.is_whitespace() || "*_`.".contains(c));
+        !text.is_empty() && !text.eq_ignore_ascii_case("none")
+    })
+}
+
+/// Names the work a lane cannot finish alone, without refusing the draft.
+pub(super) fn preflight_warnings(
+    draft: &ParsedDraft,
+    body: &str,
+    cfg: &ForemanConfig,
+) -> Vec<String> {
+    let touches = draft.lane.touches.iter();
+    let mut warnings: Vec<_> = touches
+        .filter(|touch| is_workflow_path(touch))
+        .map(|touch| {
+            format!("workflow-founder-push: lanes cannot push {touch}; hand the .github/workflows change to the founder to push")
+        })
+        .collect();
+    if declares_production_effects(body) {
+        warnings.push("production-effects-sign-off: the issue declares Production effects; get founder sign-off before launch".to_owned());
+    }
+    let mut commands = BTreeSet::new();
+    for bullet in &draft.bullets {
+        if !bullet.starts_with("Dropped choice:") && !bullet.starts_with("Limit:") {
+            commands.extend(cfg.lanes.unsupported_commands_in(bullet));
+        }
+    }
+    warnings.extend(commands.into_iter().map(|pattern| {
+        format!("unsupported-command: Choices made names a command matching {pattern:?} in lanes.unsupported_commands; lanes cannot run it")
+    }));
+    warnings
 }
 
 type GapSink<'a> = dyn FnMut(&str, String) + 'a;
@@ -645,7 +861,98 @@ fn visual_gaps(
 
 #[cfg(test)]
 mod tests {
-    use super::{TouchScope, touch_scope};
+    use super::{
+        TouchScope, classify, declared_new_files, declares_production_effects, is_workflow_path,
+        touch_scope,
+    };
+
+    #[test]
+    fn workflow_paths_match_every_spelling_the_relay_refuses() {
+        for (path, expected) in [
+            (".github/workflows/ci.yml", true),
+            (".github/workflows", true),
+            (".GITHUB/Workflows/release.yml#jobs", true),
+            ("./.github/workflows/ci.yml", true),
+            (".github//./workflows/ci.yml", true),
+            ("docs/../.github/workflows/ci.yml", true),
+            (".github\\workflows\\ci.yml", true),
+            (".github./workflows /ci.yml", true),
+            (".github/workflows::$DATA/ci.yml", true),
+            (".github/foreman.yml", false),
+            (".github/workflows-old/ci.yml", false),
+            ("docs/.github/workflows/ci.yml", false),
+        ] {
+            assert_eq!(is_workflow_path(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn production_effects_need_sign_off_only_when_declared() {
+        for (section, expected) in [
+            ("", false),
+            ("\n## Production effects\n", false),
+            ("\n## Production effects\n\nNone.\n", false),
+            ("\n## Production effects\n- **none**\n", false),
+            ("\n## Production effects\nNone until launch.\n", true),
+            ("\n## Production effects\n- Runs a migration.\n", true),
+        ] {
+            let body = format!("## Goal\nShip.\n{section}\n## Out of scope\nNone.\n");
+            assert_eq!(declares_production_effects(&body), expected, "{section}");
+        }
+    }
+
+    #[test]
+    fn lane_entries_follow_the_first_matching_rule() {
+        let tree = [("a.md", false), ("dir", true), ("[id].ts", false)];
+        let tree = tree.map(|(path, dir)| (path.to_owned(), dir)).into();
+        let declared = ["new.md", "[new].ts", "newdir/", "a.md"].map(str::to_owned);
+        let declared = declared.into();
+        for (entry, touched, read) in [
+            ("../a.md", "Missing", "Missing"),
+            ("a.md/", "Missing", "Missing"),
+            ("a.md#x", "Present", "Present"),
+            ("dir/", "Present", "Present"),
+            ("[id].ts", "Present", "Present"),
+            ("new.md#x", "Created", "Missing"),
+            ("[new].ts", "Created", "Missing"),
+            ("new.md/", "Missing", "Missing"),
+            ("[new].ts/", "Missing", "Missing"),
+            ("newdir", "Missing", "Missing"),
+            ("newdir/", "Missing", "Missing"),
+            ("[ab].ts", "Glob", "Glob"),
+            ("dir/*", "Glob", "Glob"),
+            ("other.md", "Missing", "Missing"),
+        ] {
+            for (creates, expected) in [(true, touched), (false, read)] {
+                let found = format!("{:?}", classify(creates, entry, &tree, &declared));
+                assert!(found.starts_with(expected), "{entry}: {found}");
+            }
+        }
+    }
+
+    #[test]
+    fn new_file_bullets_declare_a_whole_path_or_nothing_real() {
+        for (text, expected) in [
+            ("src/a.rs", "src/a.rs"),
+            ("**src/a.rs**", "src/a.rs"),
+            ("__tests__/a.ts", "__tests__/a.ts"),
+            ("docs/a - b.md\n  because", "docs/a - b.md"),
+            ("docs/Guide (v2).md, why", "docs/Guide (v2).md, why"),
+            ("`./docs/Guide (v2).md`, why", "docs/Guide (v2).md"),
+            ("**`docs/a, b.md`** (why)", "docs/a, b.md"),
+            ("__\"docs/a: b.md\"__ why", "docs/a: b.md"),
+            ("`docs/guide.md`を追加。", "docs/guide.md"),
+            ("'docs/it's.md'", "'docs/it's.md'"),
+            ("`docs/new/` why", "docs/new/"),
+            ("`docs/C#.md`", ""),
+            ("../a.rs", ""),
+            ("", ""),
+        ] {
+            let found = declared_new_files(&[format!("New file: {text}")]);
+            let found: Vec<_> = found.iter().map(String::as_str).collect();
+            assert_eq!(found.concat(), expected, "{text}");
+        }
+    }
 
     #[test]
     fn touch_scope_counts_distinct_files_and_buckets() {

@@ -252,10 +252,15 @@ pub(super) fn is_design_directory(path: &str, scenario_dir: &str, issue: u64) ->
 
 const MAX_TREE_ENTRIES: usize = 2_000;
 const MAX_SCENARIO_DEPTH: usize = 4;
+const MAX_PATH_DIRECTORY_ENTRIES: usize = 50_000;
 const MAX_VISUAL_GITHUB_CONCURRENCY: usize = 8;
 
 fn visual_tree_limit() -> ForemandError {
     ForemandError::Plan("visual scenario tree exceeds the traversal limit".to_owned())
+}
+
+fn path_check_limit() -> ForemandError {
+    ForemandError::Plan("lane paths exceed the pinned-tree lookup limit".to_owned())
 }
 
 #[derive(Default)]
@@ -296,12 +301,7 @@ impl<'a> VisualTree<'a> {
         core: &'a DaemonCore,
         snapshot: &'a Snapshot,
     ) -> ForemandResult<Option<Self>> {
-        let Some(sha) = snapshot
-            .default_branch_sha
-            .as_deref()
-            .and_then(|sha| validate_commit_sha(sha).ok())
-            .filter(|sha| !is_zero_sha(sha))
-        else {
+        let Some(sha) = pinned_sha(snapshot) else {
             return Ok(None);
         };
         let repo = &snapshot.repo;
@@ -480,8 +480,8 @@ impl<'a> VisualTree<'a> {
             VisualSource::Base(base) => paths
                 .iter()
                 .map(|path| {
-                    let bytes = match path.rsplit_once('/') {
-                        Some((parent, name)) if validate_repo_path(path).is_ok() => {
+                    let bytes = match split_parent(path) {
+                        (parent, name) if validate_repo_path(path).is_ok() => {
                             base.read(parent, name, limit)?
                         }
                         _ => None,
@@ -493,14 +493,14 @@ impl<'a> VisualTree<'a> {
                 let parents: Vec<String> = paths
                     .iter()
                     .filter(|path| validate_repo_path(path).is_ok())
-                    .filter_map(|path| path.rsplit_once('/').map(|(parent, _)| parent.to_owned()))
+                    .map(|path| split_parent(path).0.to_owned())
                     .collect();
                 self.prefetch_directories(&parents).await?;
                 let targets: Vec<(String, Option<VisualTreeEntry>)> = paths
                     .iter()
                     .map(|path| {
-                        let entry = match path.rsplit_once('/') {
-                            Some((parent, name)) if validate_repo_path(path).is_ok() => self
+                        let entry = match split_parent(path) {
+                            (parent, name) if validate_repo_path(path).is_ok() => self
                                 .directories
                                 .get(parent)
                                 .and_then(|entries| {
@@ -533,6 +533,72 @@ impl<'a> VisualTree<'a> {
     }
 }
 
+fn split_parent(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn pinned_sha(snapshot: &Snapshot) -> Option<String> {
+    let sha = validate_commit_sha(snapshot.default_branch_sha.as_deref()?).ok()?;
+    (!is_zero_sha(&sha)).then_some(sha)
+}
+
+/// Returns the `paths` that Git records in the pinned commit, and whether each is a directory.
+/// A materialized base tree cannot answer this: it leaves out submodules and may ignore case.
+pub(super) async fn pinned_paths(
+    core: &DaemonCore,
+    snapshot: &Snapshot,
+    paths: &BTreeSet<String>,
+) -> ForemandResult<BTreeMap<String, bool>> {
+    let (Some(sha), Some(writer)) = (pinned_sha(snapshot), core.tracker_write()) else {
+        return Err(ForemandError::Plan("no pinned tree source".to_owned()));
+    };
+    let parents: BTreeSet<String> = paths
+        .iter()
+        .flat_map(|path| {
+            path.match_indices('/')
+                .map(|(end, _)| path[..end].to_owned())
+        })
+        .chain([String::new()])
+        .collect();
+    if parents.len().max(paths.len()) > MAX_SCENARIOS {
+        return Err(path_check_limit());
+    }
+    let gateway = GitHubGateway::new(writer.as_ref(), &snapshot.repo);
+    let (gateway, sha) = (&gateway, &sha);
+    let listings: Vec<(String, Vec<VisualTreeEntry>)> = stream::iter(parents)
+        .map(|parent| async move {
+            let entries = github_tree_entries(gateway, sha, &parent, MAX_PATH_DIRECTORY_ENTRIES)
+                .await?
+                .ok_or_else(path_check_limit)?;
+            Ok::<_, ForemandError>((parent, entries))
+        })
+        .buffered(MAX_VISUAL_GITHUB_CONCURRENCY)
+        .try_collect()
+        .await?;
+    if listings
+        .iter()
+        .any(|(at, rows)| at.is_empty() && rows.is_empty())
+    {
+        return Err(ForemandError::Plan(
+            "pinned commit has no readable tree".to_owned(),
+        ));
+    }
+    let mut found = BTreeMap::new();
+    for (parent, entries) in listings {
+        for entry in entries {
+            let path = if parent.is_empty() {
+                entry.name
+            } else {
+                format!("{parent}/{}", entry.name)
+            };
+            if paths.contains(&path) {
+                found.insert(path, matches!(entry.mode, 0o040000 | 0o160000));
+            }
+        }
+    }
+    Ok(found)
+}
+
 async fn cached_visual_entries<'a>(
     directories: &'a mut BTreeMap<String, Vec<VisualTreeEntry>>,
     github: &GitHubGateway<'_>,
@@ -563,7 +629,7 @@ impl LocalVisualTree {
 
     fn directory(&self, path: &str) -> ForemandResult<Option<OwnedFd>> {
         let mut dir = self.root.try_clone()?;
-        for name in path.split('/') {
+        for name in path.split_terminator('/') {
             dir = match open_child_dir(dir, OsStr::new(name)) {
                 Ok(child) => child,
                 Err(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) => return Ok(None),
@@ -632,21 +698,30 @@ async fn github_visual_entries(
     sha: &str,
     parent: &str,
 ) -> ForemandResult<Vec<VisualTreeEntry>> {
+    github_tree_entries(github, sha, parent, MAX_TREE_ENTRIES)
+        .await?
+        .ok_or_else(visual_tree_limit)
+}
+
+/// Lists a directory at `sha`, empty when absent and `None` beyond `limit` entries.
+async fn github_tree_entries(
+    github: &GitHubGateway<'_>,
+    sha: &str,
+    parent: &str,
+    limit: usize,
+) -> ForemandResult<Option<Vec<VisualTreeEntry>>> {
     const QUERY: &str = "query RefineVisualTree($owner: String!, $repo: String!, $expr: String!) { repository(owner: $owner, name: $repo) { object(expression: $expr) { ... on Tree { entries { name mode oid size } } } } }";
     let data = github
         .repo_query(QUERY, json!({ "expr": format!("{sha}:{parent}") }))
         .await?;
     let entries = &data["repository"]["object"]["entries"];
-    if entries
-        .as_array()
-        .is_some_and(|rows| rows.len() > MAX_TREE_ENTRIES)
-    {
-        return Err(visual_tree_limit());
+    if entries.as_array().is_some_and(|rows| rows.len() > limit) {
+        return Ok(None);
     }
     if entries.is_null() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    Ok(Vec::deserialize(entries)?)
+    Ok(Some(Vec::deserialize(entries)?))
 }
 
 async fn read_github_visual_file(

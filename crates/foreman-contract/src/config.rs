@@ -349,6 +349,8 @@ pub struct LanesConfig {
     pub refine_ahead: usize,
     #[serde(default)]
     pub soft_doc_touches: Vec<String>,
+    #[serde(default)]
+    pub unsupported_commands: Vec<String>,
     #[serde(default = "default_review_round_alert")]
     pub review_round_alert: u64,
     #[serde(default = "default_disarmed_alert_minutes")]
@@ -359,6 +361,28 @@ pub struct LanesConfig {
     pub overdue_p90_multiple: u64,
     #[serde(default = "default_review_stalled_minutes")]
     pub review_stalled_minutes: u64,
+}
+
+impl LanesConfig {
+    /// Returns the `unsupported_commands` patterns whose command `text` names (contract §2.2).
+    pub fn unsupported_commands_in(&self, text: &str) -> Vec<&str> {
+        self.unsupported_commands
+            .iter()
+            .map(String::as_str)
+            .filter(|pattern| {
+                let words: Vec<_> = pattern
+                    .split_whitespace()
+                    .map(|word| regex::escape(word).replace(r"\*", r"[^\s`]*"))
+                    .collect();
+                !words.is_empty()
+                    && regex::Regex::new(&format!(
+                        r"(?:^|[^\w./-]){}(?:$|[^\w./-]|\.(?:\s|$))",
+                        words.join(r"\s+")
+                    ))
+                    .is_ok_and(|command| command.is_match(text))
+            })
+            .collect()
+    }
 }
 
 /// Merge configuration.
@@ -578,6 +602,7 @@ pub fn explain_config_rows(
     let pair = expected_pair_config(cfg);
     let auto_merge = cfg.pair.as_ref().and_then(|p| p.auto_merge);
     let post_as = cfg.pair.as_ref().and_then(|p| p.post_as);
+    let lanes = &cfg.lanes;
     let mut rows = vec![
         explicit("contract", json!(cfg.contract)),
         explicit("areas", json!(cfg.areas)),
@@ -588,18 +613,19 @@ pub fn explain_config_rows(
         explicit("merge.required_checks", json!(cfg.merge.required_checks)),
         explain_pair_setting("pair.auto_merge", auto_merge, Some(pair.auto_merge), source),
         explain_pair_setting("pair.post_as", post_as, pair.post_as, source),
-        field("lanes", "max_parallel", json!(cfg.lanes.max_parallel)),
-        field("lanes", "max_running", json!(cfg.lanes.max_running)),
-        field("lanes", "refine_ahead", json!(cfg.lanes.refine_ahead)),
+        field("lanes", "max_parallel", json!(lanes.max_parallel)),
+        field("lanes", "max_running", json!(lanes.max_running)),
+        field("lanes", "refine_ahead", json!(lanes.refine_ahead)),
+        field("lanes", "soft_doc_touches", json!(lanes.soft_doc_touches)),
         field(
             "lanes",
-            "soft_doc_touches",
-            json!(cfg.lanes.soft_doc_touches),
+            "unsupported_commands",
+            json!(lanes.unsupported_commands),
         ),
         field(
             "lanes",
             "stalled_alert_minutes",
-            json!(cfg.lanes.stalled_alert_minutes),
+            json!(lanes.stalled_alert_minutes),
         ),
         field(
             "budget",
@@ -879,6 +905,38 @@ mod tests {
             serde_json::to_value(&pair).expect("serialize")["post_as"],
             "self"
         );
+    }
+
+    #[test]
+    fn unsupported_commands_match_whole_words_as_written() {
+        let base = "contract: 2\nareas: [core]\nmerge: {required_checks: [CI]}\n";
+        assert!(
+            parse_config(base)
+                .unwrap()
+                .lanes
+                .unsupported_commands
+                .is_empty()
+        );
+        let with =
+            |list: &str| parse_config(&format!("{base}lanes: {{unsupported_commands: {list}}}\n"));
+        for invalid in ["docker", "['']", "[' ']", "[1]"] {
+            assert!(with(invalid).is_err(), "{invalid}");
+        }
+        let lanes = with("['docker', 'xcodebuild test', 'pnpm e2e:*']")
+            .unwrap()
+            .lanes;
+        for (text, expected) in [
+            ("run `docker compose up`", &["docker"][..]),
+            ("Run docker.", &["docker"]),
+            ("edit docs/docker.md and docker-compose.yml", &[]),
+            ("dockerize the app", &[]),
+            ("`xcodebuild\n  test -scheme App`", &["xcodebuild test"]),
+            ("`xcodebuild build`", &[]),
+            ("`pnpm e2e:ios` then `docker ps`", &["docker", "pnpm e2e:*"]),
+            ("`pnpm test`", &[]),
+        ] {
+            assert_eq!(lanes.unsupported_commands_in(text), expected, "{text}");
+        }
     }
 
     #[test]

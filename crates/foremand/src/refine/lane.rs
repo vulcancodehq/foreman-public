@@ -24,6 +24,22 @@ pub(super) fn is_lane_base(base: &str) -> bool {
         && base.bytes().any(|b| b != b'0')
 }
 
+/// Spells a lane entry as the planner compares it: no `.` or empty segments, the anchor kept.
+pub(super) fn canonical_entry(entry: &str) -> String {
+    let (path, anchor) = entry.split_at(entry.find('#').unwrap_or(entry.len()));
+    let path = path.trim();
+    let segments: Vec<_> = path
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .collect();
+    if path.starts_with('/') || segments.is_empty() {
+        return entry.to_owned();
+    }
+    let directory = path.ends_with('/') || path.ends_with("/.");
+    let slash = if directory { "/" } else { "" };
+    format!("{}{slash}{anchor}", segments.join("/"))
+}
+
 struct YamlFence {
     whole: Range<usize>,
     content: Range<usize>,
@@ -85,7 +101,16 @@ pub(super) fn parse_draft_lane(section: &str) -> Result<ForemanLane, String> {
     }
     lane.insert("refreshed_at".to_owned(), json!("1970-01-01T00:00:00Z"));
     validate_foreman_block(&root).map_err(|e| format!("invalid lane: {e}"))?;
-    serde_json::from_value(root["lane"].take()).map_err(|e| format!("invalid lane: {e}"))
+    let mut lane: ForemanLane =
+        serde_json::from_value(root["lane"].take()).map_err(|e| format!("invalid lane: {e}"))?;
+    for entry in lane
+        .touches
+        .iter_mut()
+        .chain(lane.reads.iter_mut().flatten())
+    {
+        *entry = canonical_entry(entry);
+    }
+    Ok(lane)
 }
 
 fn saved_fields(fence: Option<&str>) -> ForemandResult<Mapping> {
@@ -311,8 +336,26 @@ fn replace_lane_lines(yaml: &str, updates: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::refreshed_foreman_section;
+    use super::{canonical_entry, refreshed_foreman_section};
     use foreman_protocol::ERR_INVALID_PARAMS;
+
+    #[test]
+    fn lane_entries_have_one_spelling_per_path() {
+        for (entry, expected) in [
+            ("README.md", "README.md"),
+            ("./README.md#usage", "README.md#usage"),
+            ("././docs//./a.md", "docs/a.md"),
+            (" src/a.rs ", "src/a.rs"),
+            ("dir/", "dir/"),
+            ("./dir//.", "dir/"),
+            ("src/lib.rs#a/./b", "src/lib.rs#a/./b"),
+            ("/etc/hosts", "/etc/hosts"),
+            ("../a", "../a"),
+            ("./", "./"),
+        ] {
+            assert_eq!(canonical_entry(entry), expected, "{entry}");
+        }
+    }
 
     #[test]
     fn malformed_foreman_yaml_reports_invalid_params() {

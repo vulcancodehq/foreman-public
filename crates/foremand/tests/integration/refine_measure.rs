@@ -8,6 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
 use foreman_contract::schema::validate_command_result;
 use foreman_contract::sha256::sha256_hex;
+use foreman_git::{BaseTreeManager, RepoSlug};
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, AuthorityGrantParams, AuthorityRevokeParams, DesignMode,
@@ -1167,16 +1168,19 @@ async fn refine_visual_validation_accepts_acceptance_inputs_under_ui_globs()
     Ok(())
 }
 
+const GITLINK: &[u8] = b"gitlink";
+
 fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
     let mut trees = BTreeMap::<String, BTreeMap<String, Value>>::new();
     let mut blobs = BTreeMap::new();
+    let lists_root = files.iter().any(|(path, _)| !path.contains('/'));
     for (index, (path, bytes)) in files.iter().enumerate() {
         let oid = format!("{:040x}", index + 1);
-        let (mut directory, name) = path.rsplit_once('/').unwrap();
+        let (mut directory, name) = path.rsplit_once('/').unwrap_or(("", path));
         trees.entry(directory.into()).or_default().insert(
             name.into(),
             json!({
-                "name": name, "mode": 0o100644, "oid": oid, "size": bytes.len()
+                "name": name, "mode": if *bytes == GITLINK { 0o160000 } else { 0o100644 }, "oid": oid, "size": bytes.len()
             }),
         );
         blobs.insert(oid.clone(), json!({
@@ -1190,6 +1194,14 @@ fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
                 }),
             );
             directory = parent;
+        }
+        if lists_root && !directory.is_empty() {
+            trees.entry(String::new()).or_default().insert(
+                directory.into(),
+                json!({
+                    "name": directory, "mode": 0o040000, "oid": VISUAL_BASE, "size": 0
+                }),
+            );
         }
     }
     writer.override_response(Arc::new(move |_, _, call| match call {
@@ -1210,6 +1222,160 @@ fn mock_visual_evidence(writer: &MockTrackerClient, files: &[(&str, &[u8])]) {
         }
         _ => None,
     }));
+}
+
+#[tokio::test]
+async fn refine_apply_checks_lane_paths_in_the_pinned_tree() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let files: &[(&str, &[u8])] = &[
+        ("README.md", b"# App\n\n## Usage\n"),
+        (
+            "crates/foreman-contract/src/lib.rs",
+            b"pub fn parse_config() {}\n",
+        ),
+        ("cmd/main.go", b"func (s *Server) Run() {}\n"),
+        ("src/[id].ts", b"export const page = 1;\n"),
+        (
+            ".gitmodules",
+            b"[submodule \"x\"]\n\tpath = \"vendor/x\"\n[submodule \"old\"]\n\tpath = vendor/old\n",
+        ),
+        ("vendor/x", GITLINK),
+    ];
+    let slug = RepoSlug::parse("acme/app").unwrap();
+    let local = BaseTreeManager::new(&core.config.bases_root)
+        .base_tree_path(&slug, VISUAL_BASE)
+        .unwrap();
+    let typo = "crates/foremand-contract/src/lib.rs";
+    let lib = "crates/foreman-contract/src/lib.rs";
+    let missing = "lane-path-missing: ";
+    let anchor = "lane-anchor-unverified: ";
+    let glob = "lane-path-unverified: ";
+    let macro_made = "crates/foreman-contract/src/lib.rs#generated_by_macro";
+    let anchors = "crates/foreman-contract/src/lib.rs#parse_config, cmd/main.go#Server.Run";
+    let spaced = "docs/Guide (v2).md";
+    let page = "'src/[new].ts'";
+    for (name, touches, reads, new_file, refusals, warning) in [
+        ("typo", typo, "", "", 1, ""),
+        ("typo and read", typo, typo, "", 2, ""),
+        ("existing", lib, "README.md", "", 0, ""),
+        ("dot prefix", "./README.md", "", "", 0, ""),
+        ("directory", "crates/foreman-contract/", "", "", 0, ""),
+        ("slash on a file", "README.md/", "", "", 1, ""),
+        ("wrong case", "readme.md", "", "", 1, ""),
+        ("parent traversal", "../README.md", "", "", 1, ""),
+        ("located anchors", anchors, "README.md#usage", "", 0, ""),
+        ("unlocated Rust anchor", macro_made, "", "", 0, anchor),
+        ("unlocated section", "README.md#install", "", "", 0, anchor),
+        ("new file", "src/new.rs", "", "src/new.rs", 0, ""),
+        ("new file elsewhere", typo, "", "src/new.rs", 1, ""),
+        ("read of a new file", lib, "src/new.rs", "src/new.rs", 1, ""),
+        ("new file with a space", spaced, "", spaced, 0, ""),
+        ("prefix of a new file", "docs/Guide", "", spaced, 1, ""),
+        ("bracket glob", "'src/[ab].rs'", "", "", 0, glob),
+        ("literal brackets", "'src/[id].ts#page'", "", "", 0, ""),
+        ("new brackets", page, "", "src/[new].ts", 0, ""),
+        ("read of new brackets", page, page, "src/[new].ts", 1, ""),
+        ("slash on a new file", "docs/a.md/", "", "docs/a.md", 1, ""),
+        ("new directory", "docs/a.md", "", "docs/a.md/", 1, ""),
+        ("submodule", "vendor/x", "vendor/x/", "", 0, ""),
+        ("stale submodule", lib, "vendor/old", "", 1, ""),
+    ] {
+        for (base, materialized) in [(VISUAL_BASE, false), (&VISUAL_BASE[..7], true)] {
+            if materialized {
+                for (path, bytes) in files.iter().filter(|(_, bytes)| *bytes != GITLINK) {
+                    std::fs::create_dir_all(local.join(path).parent().unwrap()).unwrap();
+                    std::fs::write(local.join(path), bytes).unwrap();
+                }
+            } else if local.exists() {
+                std::fs::remove_dir_all(&local).unwrap();
+            }
+            mock_visual_evidence(&writer, files);
+            let choices = match new_file {
+                "" => String::new(),
+                path => format!("- **New file:** `{path}`, holds the parser\n"),
+            };
+            let mut request = visual_apply_request_with_choices(true, touches, &choices);
+            request.validate_visual = false;
+            request.draft_body = request
+                .draft_body
+                .replace(VISUAL_BASE, base)
+                .replace("reads: []", &format!("reads: [{reads}]"));
+            let result = apply_verified(&core, request).await.unwrap();
+            let found = result.findings.iter();
+            let found = found.filter(|text| text.contains(missing)).count();
+            assert_eq!(found, refusals, "{name}: {result:?}");
+            let applied = result.action == RefineAction::Applied;
+            assert_eq!(applied, refusals == 0, "{name}: {result:?}");
+            let mut lane = result.warnings;
+            lane.retain(|text| text.starts_with("lane-"));
+            let expected = usize::from(!warning.is_empty());
+            assert_eq!(lane.len(), expected, "{name}: {lane:?}");
+            assert!(
+                lane.iter().all(|text| text.starts_with(warning)),
+                "{name}: {lane:?}"
+            );
+        }
+    }
+
+    writer.fail_when(|call| matches!(call, RecordedCall::GraphqlQuery(query, _) if query.starts_with("query RefineVisualTree")));
+    let mut request = visual_apply_request(true, typo, &[]);
+    request.validate_visual = false;
+    let result = apply_verified(&core, request).await.unwrap();
+    assert_eq!(result.action, RefineAction::Applied, "{result:?}");
+    assert!(result.warnings.iter().any(|text| text.starts_with(glob)));
+}
+
+#[tokio::test]
+async fn refine_apply_saves_lane_paths_as_the_planner_compares_them() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let touches = "./README.md#usage, ././docs//a.md, docs/./, src/lib.rs#sym";
+    let mut request = visual_apply_request(false, touches, &[]);
+    request.draft_body = request.draft_body.replace("reads: []", "reads: [./b.md]");
+    let result = apply_verified(&core, request).await.unwrap();
+    assert_eq!(result.action, RefineAction::Applied, "{result:?}");
+    let issue = core.store.get_issue("acme/app", 60).await.unwrap().unwrap();
+    let lane = valid_foreman_block(&issue.body).unwrap().lane.unwrap();
+    let saved = ["README.md#usage", "docs/a.md", "docs/", "src/lib.rs#sym"];
+    assert_eq!(lane.touches, saved);
+    assert_eq!(lane.reads.unwrap(), ["b.md"]);
+}
+
+#[tokio::test]
+async fn refine_apply_warns_about_work_a_lane_cannot_finish() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let mut repo = core.store.get_repo("acme/app").await.unwrap().unwrap();
+    let config = format!("{TEST_CONFIG_YAML}lanes:\n  unsupported_commands: [docker]\n");
+    repo.config_sha = Some(sha256_hex(config.as_bytes()));
+    repo.config_yaml = Some(config.clone());
+    core.store.upsert_repo(repo).await.unwrap();
+    writer.state().config_yaml = Some(config);
+    let effects = "\n## Production effects\nRuns a migration.\n";
+    let none = "\n## Production effects\nNone.\n";
+    let command = "- Evidence plan (risky change): `docker compose up` works.\n";
+    let limit = "- Limit: `docker` is unavailable to the lane.\n";
+    let workflow = "workflow-founder-push: ";
+    let sign_off = "production-effects-sign-off: ";
+    let unsupported = "unsupported-command: ";
+    for (touch, section, choices, expected) in [
+        ("src/a.rs", "", "", None),
+        ("src/a.rs", none, limit, None),
+        (".github/workflows/ci.yml", "", "", Some(workflow)),
+        (".GITHUB/Workflows/release.yml", "", "", Some(workflow)),
+        ("./.github/workflows/ci.yml", "", "", Some(workflow)),
+        ("src/a.rs", effects, "", Some(sign_off)),
+        ("src/a.rs", "", command, Some(unsupported)),
+    ] {
+        let body = format!("{VISUAL_ISSUE_BODY}{section}");
+        seed_draft_issue(&core, &writer, "Task", &body).await;
+        let request = visual_apply_request_with_choices(true, touch, choices);
+        let result = apply_verified(&core, request).await.unwrap();
+        assert_eq!(result.action, RefineAction::Applied, "{touch}: {result:?}");
+        let mut found = vec![workflow, sign_off, unsupported];
+        found.retain(|rule| result.warnings.iter().any(|text| text.starts_with(rule)));
+        assert_eq!(found, Vec::from_iter(expected), "{touch}: {result:?}");
+    }
 }
 
 #[tokio::test]

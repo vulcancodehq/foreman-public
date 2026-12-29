@@ -19,7 +19,7 @@ const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
     "Open questions",
 ];
 
-pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
+pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 18] = [
     "Refinement path:",
     "Evidence plan (",
     "Callers:",
@@ -33,6 +33,7 @@ pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
     "Dropped choice:",
     "Done-when coverage:",
     "Empty touches:",
+    "New file:",
     "Visual scenario:",
     "Redesign proposal:",
     "Scope rationale:",

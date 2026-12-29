@@ -424,6 +424,51 @@ pub fn locate_section(source: &str, anchor: &str) -> LocatedDeclaration {
     LocatedDeclaration::Found(extent.join("\n"))
 }
 
+/// Returns whether `source` names `anchor`: a unique Markdown section, a top-level JS/TS
+/// declaration, or, in any other language, every identifier in the anchor.
+pub fn names_anchor(path: &str, source: &str, anchor: &str) -> bool {
+    let located = if is_markdown(path) {
+        locate_section(source, anchor)
+    } else if is_scannable(path) {
+        locate_declaration(source, anchor)
+    } else {
+        let mut names = anchor
+            .split(|c| !is_ident_char(c))
+            .filter(|name| !name.is_empty())
+            .peekable();
+        return names.peek().is_some() && names.all(|name| contains_identifier(source, name));
+    };
+    matches!(located, LocatedDeclaration::Found(_))
+}
+
+#[cfg(test)]
+#[test]
+fn names_anchor_reads_each_language_without_claiming_a_parse() {
+    let rust = "impl Store {\n    pub fn open_all() {}\n}\n";
+    for (path, source, anchor, expected) in [
+        ("src/store.rs", rust, "open_all", true),
+        ("src/store.rs", rust, "Store::open_all", true),
+        ("src/store.rs", rust, "open", false),
+        ("src/store.rs", rust, "::", false),
+        (
+            "store.go",
+            "func (s *Store) Open() {}\n",
+            "Store.Open",
+            true,
+        ),
+        ("a.ts", "export const one = 1;\n", "one", true),
+        ("a.ts", "export const one = 1;\n", "two", false),
+        ("a.md", "# Set up\n", "set-up", true),
+        ("a.md", "# Set up\n", "setup", false),
+    ] {
+        assert_eq!(
+            names_anchor(path, source, anchor),
+            expected,
+            "{path}#{anchor}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn symbol_paths_selects_watched_files_that_need_text() {

@@ -352,6 +352,16 @@
           },
           "default": []
         },
+        "unsupported_commands": {
+          "description": "Commands lanes cannot run in their sandbox. Refinement warns when a draft names one; `*` matches within a word.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "default": []
+        },
         "review_round_alert": {
           "type": "integer",
           "minimum": 1,

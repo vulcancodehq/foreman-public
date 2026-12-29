@@ -8,7 +8,7 @@ use super::edit::{
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
-    refinement_path, touch_scope,
+    lane_path_gaps, preflight_warnings, refinement_path, touch_scope,
 };
 use super::lane::is_lane_base;
 use super::snapshot::{
@@ -225,6 +225,19 @@ impl ApplyReview<'_> {
         if let Some(gap) = self.stale_draft(&result.base).await {
             result.gaps.push(gap);
         }
+        match lane_path_gaps(self.core, self.snapshot, self.draft, &result.base).await {
+            Ok((gaps, warnings)) => {
+                extend_unique(&mut result.gaps, gaps);
+                extend_unique(&mut result.warnings, warnings);
+            }
+            Err(error) => result.warnings.push(format!(
+                "lane-path-unverified: cannot read the tree at {}: {error}",
+                result.base
+            )),
+        }
+        result
+            .warnings
+            .extend(preflight_warnings(self.draft, &live_issue.body, self.cfg));
         validate_staging(
             self.core,
             repo,

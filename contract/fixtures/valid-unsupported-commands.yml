@@ -1,0 +1,14 @@
+description: A repository can list the commands its lanes cannot run.
+config: |
+  contract: 2
+  areas: [app]
+  merge:
+    required_checks: [check]
+  control_issue: 1
+  lanes:
+    unsupported_commands: [docker, 'xcodebuild test', 'pnpm e2e:*']
+snapshot:
+  issues:
+    - number: 1
+      title: Foreman control
+expect: []

@@ -116,7 +116,7 @@ pub async fn handle_refine_next(
     p: RefineNextParams,
 ) -> ForemandResult<RefineNextResult> {
     let repo = norm_repo(&p.repo)?;
-    let wake = WakeState::parse(&p)?;
+    let mut wake = WakeState::parse(&p)?;
     let goal = parse_goal_param(p.goal.as_ref())?;
     let today = resolve_today(core, p.today.as_deref())?;
     let (_repo_rec, cfg, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
@@ -141,6 +141,7 @@ pub async fn handle_refine_next(
         plan_with_states(&snapshot, &inputs).map_err(|e| ForemandError::Plan(e.to_string()))?;
     let lint_report = lint_snapshot(&snapshot, None);
     let issues: HashMap<_, _> = snapshot.issues.iter().map(|i| (i.number, i)).collect();
+    wake.pass_over_exhausted(core, &repo, &issues).await?;
     let states: HashMap<_, _> = states.iter().map(|s| (s.number, s)).collect();
     let repairs = adoption_repairs(
         &snapshot,
@@ -167,6 +168,7 @@ pub async fn handle_refine_next(
     let (selected, reason) =
         wake.select(&selection, (&repairs, &planned), &issues, (count, p.limit));
     let mut candidates = [repairs, planned].concat();
+    candidates.retain(|number| !wake.exhausted.contains(number));
     let unlisted = |number: &u64| !candidates.contains(number);
     let promoted: Vec<u64> = selected.iter().copied().filter(unlisted).collect();
     candidates.extend(promoted);
@@ -211,6 +213,7 @@ struct WakeState {
     tried: HashSet<u64>,
     written: HashSet<u64>,
     in_progress: HashSet<u64>,
+    exhausted: HashSet<u64>,
 }
 
 impl WakeState {
@@ -222,6 +225,7 @@ impl WakeState {
             tried: p.tried.iter().copied().collect(),
             written: p.written.iter().copied().collect(),
             in_progress: p.in_progress.iter().copied().collect(),
+            exhausted: HashSet::new(),
         };
         if (p.count.is_none() && (!wake.tried.is_empty() || !wake.in_progress.is_empty()))
             || wake
@@ -234,6 +238,17 @@ impl WakeState {
             ));
         }
         Ok(wake)
+    }
+
+    async fn pass_over_exhausted(
+        &mut self,
+        core: &DaemonCore,
+        repo: &str,
+        issues: &HashMap<u64, &Issue>,
+    ) -> ForemandResult<()> {
+        let body_of = |number| issues.get(&number).map(|issue| issue.body.as_str());
+        self.exhausted = core.exhausted_drafts(repo, body_of).await?;
+        Ok(())
     }
 
     fn select(
@@ -281,7 +296,11 @@ impl WakeState {
         candidates
             .iter()
             .copied()
-            .filter(|number| !self.tried.contains(number) && !self.in_progress.contains(number))
+            .filter(|number| {
+                ![&self.tried, &self.in_progress, &self.exhausted]
+                    .iter()
+                    .any(|set| set.contains(number))
+            })
             .filter(|number| {
                 issues.get(number).is_some_and(|issue| {
                     design_for(&issue.body).is_none_or(|product| issues.contains_key(&product))

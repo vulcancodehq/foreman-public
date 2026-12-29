@@ -15,8 +15,10 @@ use super::lane::CapabilityLifetime;
 use super::{parse, recv_revocation, to_rpc_json};
 use crate::core::{DaemonCore, PersistedWatchEvent};
 use crate::error::{ERR_INVALID_PARAMS, ForemandError};
+use crate::peer::Clock;
 
 const EVENT_REPLAY_BATCH_SIZE: usize = 512;
+const WALL_CLOCK_CHECK: Duration = Duration::from_secs(1);
 
 struct StreamCursor<'a> {
     id: Uuid,
@@ -26,10 +28,12 @@ struct StreamCursor<'a> {
     limit: Option<usize>,
     last_seq: i64,
     sent: usize,
+    done: Option<&'static str>,
 }
 
 impl StreamCursor<'_> {
-    async fn send_done(&self, conn: &mut RpcConnection, reason: &str) {
+    async fn send_done(&mut self, conn: &mut RpcConnection, reason: &'static str) {
+        self.done = Some(reason);
         let _ = conn
             .send_done(
                 self.id,
@@ -129,8 +133,8 @@ impl StreamCursor<'_> {
             }
             match wait.next(conn, self).await {
                 EventWake::Done(reason) => {
-                    self.send_done(conn, self.cap_failure().unwrap_or(reason))
-                        .await;
+                    let reason = self.cap_failure().unwrap_or(reason);
+                    self.send_done(conn, reason).await;
                     return ControlFlow::Break(());
                 }
                 EventWake::PeerClosed => return ControlFlow::Break(()),
@@ -165,12 +169,44 @@ fn readable_event(row: EventRecord) -> Option<PersistedWatchEvent> {
     })
 }
 
+/// Passes when either clock reaches it. macOS stops the monotonic clock while the host sleeps,
+/// and the wall clock can be set backwards.
+#[derive(Clone, Copy)]
+struct Deadline {
+    monotonic: Instant,
+    wall_unix: i64,
+}
+
+impl Deadline {
+    /// Allows one more wall second because `now_unix` drops the fraction of the current one.
+    fn after_secs(clock: &dyn Clock, secs: u64) -> Self {
+        let wall_secs = i64::try_from(secs).unwrap_or(i64::MAX).saturating_add(1);
+        Self {
+            monotonic: Instant::now() + Duration::from_secs(secs),
+            wall_unix: clock.now_unix().saturating_add(wall_secs),
+        }
+    }
+
+    async fn passed(deadline: Option<Self>, clock: &dyn Clock) {
+        let Some(Self {
+            monotonic,
+            wall_unix,
+        }) = deadline
+        else {
+            return std::future::pending().await;
+        };
+        while Instant::now() < monotonic && clock.now_unix() < wall_unix {
+            tokio::time::sleep_until(monotonic.min(Instant::now() + WALL_CLOCK_CHECK)).await;
+        }
+    }
+}
+
 struct EventWait {
     events: broadcast::Receiver<PersistedWatchEvent>,
     revocations: Option<broadcast::Receiver<Uuid>>,
     shutdown: watch::Receiver<bool>,
-    cap_expiry: Option<Instant>,
-    idle: Option<Instant>,
+    cap_expiry: Option<Deadline>,
+    idle: Option<Deadline>,
     batch: Option<Instant>,
     batch_window_ms: Option<u64>,
 }
@@ -190,6 +226,7 @@ impl EventWait {
     }
 
     async fn next(&mut self, conn: &mut RpcConnection, cursor: &StreamCursor<'_>) -> EventWake {
+        let clock = cursor.core.clock.as_ref();
         loop {
             let next = tokio::select! {
                 biased;
@@ -201,7 +238,7 @@ impl EventWait {
                     }
                 }
                 () = conn.wait_closed() => EventWake::PeerClosed,
-                () = wait_until(self.cap_expiry) => EventWake::Done("capability_expired"),
+                () = Deadline::passed(self.cap_expiry, clock) => EventWake::Done("capability_expired"),
                 rev = recv_revocation(&mut self.revocations) => {
                     let Some(cap) = cursor.cap else { continue };
                     let revoked = match rev {
@@ -215,7 +252,7 @@ impl EventWait {
                     EventWake::Done("capability_revoked")
                 }
                 () = wait_until(self.batch) => EventWake::Done("batch_complete"),
-                () = wait_until(self.idle) => EventWake::Done("heartbeat_timeout"),
+                () = Deadline::passed(self.idle, clock) => EventWake::Done("heartbeat_timeout"),
                 recv = self.events.recv() => EventWake::Event(recv),
             };
             return next;
@@ -249,6 +286,7 @@ pub(super) async fn handle_events_subscribe_conn(
         limit: params.limit,
         last_seq: i64::try_from(params.since_seq.unwrap_or(0)).unwrap_or(i64::MAX),
         sent: 0,
+        done: None,
     };
     if let Some(reason) = cursor.cap_failure() {
         cursor.send_done(conn, reason).await;
@@ -256,7 +294,7 @@ pub(super) async fn handle_events_subscribe_conn(
     }
     let idle = params
         .max_wait_secs
-        .map(|s| Instant::now() + Duration::from_secs(s));
+        .map(|secs| Deadline::after_secs(core.clock.as_ref(), secs));
     if cursor.replay(conn).await.is_break() {
         return;
     }
@@ -266,9 +304,9 @@ pub(super) async fn handle_events_subscribe_conn(
         cursor.send_done(conn, "shutdown").await;
         return;
     }
-    let cap_expiry = capability.map(|cap| {
-        let remaining = cap.remaining(core.clock.now_unix());
-        Instant::now() + remaining
+    let cap_expiry = capability.map(|cap| Deadline {
+        monotonic: Instant::now() + cap.remaining(core.clock.now_unix()),
+        wall_unix: cap.expires_at,
     });
     let _ = cursor
         .follow(
@@ -284,6 +322,12 @@ pub(super) async fn handle_events_subscribe_conn(
             },
         )
         .await;
+    if let (None, Some(repo), Some(reason @ ("heartbeat_timeout" | "batch_complete"))) =
+        (capability, &cursor.repo_filter, cursor.done)
+    {
+        let expired_empty = reason == "heartbeat_timeout";
+        core.record_wake_admission(repo, expired_empty).await;
+    }
 }
 
 pub(super) fn parse_subscribe_params(params: Value) -> Result<EventsSubscribeParams, RpcError> {

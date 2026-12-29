@@ -40,7 +40,7 @@ pub(crate) use auth::{
     ParkArmedAuthorization, lane_matches_capability, spawn_revocation_retry_loop,
 };
 pub(crate) use foreman_runtime::WeakLockMap;
-pub(crate) use planning::LoadedRepoState;
+pub(crate) use planning::{AdmissionTrigger, LoadedRepoState, RefinementProgress};
 pub(crate) use repositories::validate_checkout_path;
 pub use review_provenance::ReviewerProvenance;
 use review_provenance::UnixSidecarReviewerProvenance;
@@ -209,6 +209,7 @@ pub struct DaemonCore {
     relation_completeness: std::sync::Mutex<HashMap<String, RelationCompleteness>>,
     repo_catalog: std::sync::Mutex<planning::RepoCatalogCache>,
     base_comparisons: BaseComparisonCache,
+    admission_sessions: std::sync::Mutex<planning::AdmissionSessions>,
     head_observed_at: std::sync::Mutex<HashMap<(String, u64), i64>>,
     pr_locks: WeakLockMap<(String, u64)>,
     repo_sync_locks: WeakLockMap<String>,
@@ -284,6 +285,7 @@ impl DaemonCore {
             relation_completeness: std::sync::Mutex::new(HashMap::new()),
             repo_catalog: std::sync::Mutex::new(planning::RepoCatalogCache::default()),
             base_comparisons: BaseComparisonCache::default(),
+            admission_sessions: std::sync::Mutex::default(),
             head_observed_at: std::sync::Mutex::default(),
             pr_locks: WeakLockMap::new(256),
             repo_sync_locks: WeakLockMap::new(128),

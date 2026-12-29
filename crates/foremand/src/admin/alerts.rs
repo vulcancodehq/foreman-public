@@ -2,6 +2,8 @@ use foreman_protocol::{
     AlertAction, AlertChannel, AlertCheckParams, AlertDeliveredParams, AlertListParams,
     AlertListResult, AlertRecordParams, AlertResult, AlertView, HealthFailureKind,
 };
+use std::collections::HashSet;
+
 use foreman_store::{AdminAlertWriteOutcome, AlertLifecycle, AlertRecord, format_rfc3339_utc};
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +11,36 @@ use super::{DispatchResult, Value, normalize_repo_slug};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::rpc_dispatch::call;
+use crate::tracker_body::body_revision;
 
 const ALERT_RETENTION_SECS: i64 = 30 * 86_400;
 const ADMIN_ALERT_PREFIX: &str = "admin:";
+
+impl DaemonCore {
+    /// Returns the issues whose current body has an active `refine:<issue>:<revision>` alert.
+    /// A coordinator records one when it gives up on drafting that revision.
+    pub(crate) async fn exhausted_drafts<'a>(
+        &self,
+        repo: &str,
+        body_of: impl Fn(u64) -> Option<&'a str>,
+    ) -> ForemandResult<HashSet<u64>> {
+        let prefix = format!("{ADMIN_ALERT_PREFIX}{repo}:refine:");
+        let now = self.clock.now_unix();
+        let alerts = (self.store)
+            .list_alerts_by_prefix(Some(repo), &prefix, false)
+            .await?;
+        Ok(alerts
+            .iter()
+            .filter(|alert| now.saturating_sub(alert.created_at) < ALERT_RETENTION_SECS)
+            .filter_map(|alert| alert.fingerprint.strip_prefix(&prefix)?.split_once(':'))
+            .filter_map(|(issue, revision)| Some((issue.parse().ok()?, revision)))
+            .filter(|(issue, revision)| {
+                body_of(*issue).is_some_and(|body| body_revision(body) == *revision)
+            })
+            .map(|(issue, _)| issue)
+            .collect())
+    }
+}
 
 pub(super) async fn dispatch(core: &DaemonCore, op: &str, params: Value) -> DispatchResult {
     match op {

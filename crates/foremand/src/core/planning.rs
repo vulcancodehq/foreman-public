@@ -8,7 +8,7 @@ use foreman_contract::goal::{
     ClosedGoalSelection, Expression, GoalInput, effective_goal, offline_goal_closure_review,
     resolve_goal, resolve_goal_including_closed, under_only_roots,
 };
-use foreman_contract::planner::GoalOutcome;
+use foreman_contract::planner::{GoalOutcome, Plan};
 use foreman_contract::snapshot::{BaseComparison, MainCommit, Snapshot};
 use foreman_contract::{GOAL_CLOSURE_CANDIDATE_LIMIT, GoalClosureReview, goal_closure_review};
 use foreman_git::RepoSlug;
@@ -16,8 +16,8 @@ use foreman_github::GitHubError;
 use foreman_protocol::{LaneState, MergeableLocal};
 use foreman_store::snapshots::{RepoPlanRows, RepoSnapshot};
 use foreman_store::{
-    IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PullRecord, RepoRecord,
-    can_transition_lane_state,
+    GLOBAL_EVENT_REPO, IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PullRecord,
+    RepoRecord, can_transition_lane_state,
 };
 
 use super::reconcile_guide::reconcile_action_entry;
@@ -30,6 +30,119 @@ use crate::snapshot_builder::{
     ComputedRepoPlan, RelationCompleteness, RepoPlanInput, SnapshotInput, build_snapshot,
     build_snapshot_with_config, compute_repo_plan, extract_failed_check_names, summarize_reviews,
 };
+use crate::tracker_body::body_revision;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdmissionTrigger {
+    Plan,
+    Bootstrap,
+    EventsWake,
+}
+
+impl AdmissionTrigger {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Bootstrap => "bootstrap",
+            Self::EventsWake => "events_wake",
+        }
+    }
+}
+
+/// A change to the drafts one coordinator session has in flight.
+pub(crate) enum RefinementProgress {
+    Listed(BTreeSet<u64>),
+    Drafting(u64),
+    Settled(u64),
+}
+
+/// What the daemon has observed of each coordinator session, for admission evidence only.
+#[derive(Default)]
+pub(super) struct AdmissionSessions {
+    last_goal: HashMap<String, Option<GoalInput>>,
+    refinements: HashMap<String, BTreeSet<u64>>,
+    empty_expiries: HashMap<String, u32>,
+}
+
+struct WaitInputs {
+    now_unix: i64,
+    active_lanes: usize,
+    quota_reset_unix: Option<i64>,
+    refinable: bool,
+    empty_expiries: u32,
+}
+
+/// Mirrors the coordinator skill's "Bounded wait" rules, in the same order.
+fn recommended_wait_secs(inputs: &WaitInputs) -> u64 {
+    let quota_wait = (inputs.quota_reset_unix)
+        .and_then(|reset| u64::try_from(reset.saturating_sub(inputs.now_unix)).ok())
+        .filter(|secs| *secs > 0);
+    if inputs.active_lanes > 0 {
+        600
+    } else if let Some(secs) = quota_wait {
+        secs.clamp(30, 600)
+    } else if inputs.refinable {
+        (30 << inputs.empty_expiries.min(4)).min(300)
+    } else {
+        600
+    }
+}
+
+fn admission_session(repo: &str, goal: Option<&GoalInput>) -> String {
+    let repo = canonical_repo_key(repo);
+    match goal {
+        Some(goal) => format!("{repo} {}", serde_json::json!(goal.goal)),
+        None => repo,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AdmissionEvidence {
+    eligible: Vec<u64>,
+    refinable: bool,
+    occupied_slots: usize,
+    hold_reason: String,
+}
+
+impl AdmissionEvidence {
+    fn new(plan: &Plan, exhausted: &HashSet<u64>) -> Self {
+        let scope = plan.scope.as_ref().map(effective_goal);
+        let in_scope = |number: &u64| scope.as_ref().is_none_or(|scope| scope.contains(number));
+        let eligible: BTreeSet<u64> = (plan.ready.iter().map(|item| item.number))
+            .chain(plan.refinable.iter().map(|item| item.number))
+            .chain(plan.refine_ahead_candidates.iter().map(|item| item.number))
+            .filter(in_scope)
+            .collect();
+        let held: BTreeSet<&str> = (plan.ready.iter().map(|item| (item.number, &item.reasons)))
+            .chain((plan.paused_refinable.iter()).map(|item| (item.number, &item.reasons)))
+            .filter(|(number, _)| in_scope(number))
+            .flat_map(|(_, reasons)| reasons.iter().map(String::as_str))
+            .collect();
+        let hold_reason = if plan.paused {
+            "paused".to_owned()
+        } else if !held.is_empty() {
+            Vec::from_iter(held).join("; ")
+        } else if !plan.batch.is_empty() {
+            "none".to_owned()
+        } else if eligible.is_empty() {
+            "no eligible work".to_owned()
+        } else if eligible.iter().all(|number| exhausted.contains(number)) {
+            "refinement exhausted".to_owned()
+        } else {
+            "awaiting refinement".to_owned()
+        };
+        Self {
+            eligible: eligible.into_iter().collect(),
+            refinable: !plan.paused
+                && (plan.refinable.iter())
+                    .any(|item| in_scope(&item.number) && !exhausted.contains(&item.number)),
+            occupied_slots: (plan.running.iter())
+                .filter(|item| item.issue.is_some())
+                .count(),
+            hold_reason,
+        }
+    }
+}
 
 pub(crate) struct LoadedRepoState {
     pub issues: Vec<IssueRecord>,
@@ -599,7 +712,166 @@ impl DaemonCore {
                 );
             }
         }
+        if today.is_none() {
+            self.record_admission(AdmissionTrigger::Plan, goal, &computed.plan, &loaded)
+                .await;
+        }
         Ok(computed)
+    }
+
+    fn admission_sessions(&self) -> std::sync::MutexGuard<'_, AdmissionSessions> {
+        self.admission_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn observe_refinement(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+        progress: RefinementProgress,
+    ) {
+        let session = admission_session(repo, goal);
+        let mut sessions = self.admission_sessions();
+        let drafts = sessions.refinements.entry(session.clone()).or_default();
+        match progress {
+            RefinementProgress::Listed(issues) => *drafts = issues,
+            RefinementProgress::Drafting(issue) => {
+                drafts.insert(issue);
+            }
+            RefinementProgress::Settled(issue) => {
+                drafts.remove(&issue);
+                sessions.empty_expiries.remove(&session);
+            }
+        }
+    }
+
+    /// Logs the evidence that a later reader needs to tell held work from an idle coordinator.
+    /// List fields hold JSON arrays.
+    pub(crate) async fn record_admission(
+        &self,
+        trigger: AdmissionTrigger,
+        goal: Option<&GoalInput>,
+        plan: &Plan,
+        state: &LoadedRepoState,
+    ) {
+        let session = admission_session(&plan.repo, goal);
+        let quota_reset_unix = self.quota_reset_unix().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read quota windows for admission evidence");
+            None
+        });
+        let (in_flight, empty_expiries) = {
+            let mut sessions = self.admission_sessions();
+            if !matches!(trigger, AdmissionTrigger::EventsWake) {
+                sessions
+                    .last_goal
+                    .insert(canonical_repo_key(&plan.repo), goal.cloned());
+            }
+            (
+                (sessions.refinements.get(&session).cloned()).unwrap_or_default(),
+                (sessions.empty_expiries.get(&session).copied()).unwrap_or_default(),
+            )
+        };
+        let body_of = |number| {
+            let issue = state.issues.iter().find(|issue| issue.number == number);
+            issue.map(|issue| issue.body.as_str())
+        };
+        let exhausted = (self
+            .exhausted_drafts(&canonical_repo_key(&plan.repo), body_of)
+            .await)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read exhausted drafts for admission evidence");
+                HashSet::new()
+            });
+        let evidence = AdmissionEvidence::new(plan, &exhausted);
+        let revisions: Vec<_> = (state.issues.iter())
+            .filter(|issue| evidence.eligible.binary_search(&issue.number).is_ok())
+            .map(|issue| {
+                serde_json::json!({
+                    "issue": issue.number, "revision": body_revision(&issue.body)
+                })
+            })
+            .collect();
+        let active_lanes = (state.lanes.iter())
+            .filter(|lane| is_coding_lane_state(lane.state))
+            .count();
+        let recommended_wait_secs = recommended_wait_secs(&WaitInputs {
+            now_unix: state.now_utc.timestamp(),
+            active_lanes,
+            quota_reset_unix,
+            refinable: evidence.refinable,
+            empty_expiries,
+        });
+        tracing::info!(
+            target: "foremand::admission",
+            trigger = trigger.as_str(),
+            session,
+            observed_unix = state.now_utc.timestamp(),
+            eligible_issue_revisions = serde_json::json!(revisions).to_string(),
+            occupied_slots = evidence.occupied_slots,
+            active_lanes,
+            admitted_batch = serde_json::json!(plan.batch).to_string(),
+            in_flight_refinements = serde_json::json!(in_flight).to_string(),
+            hold_reason = evidence.hold_reason,
+            recommended_wait_secs,
+            "admission evidence"
+        );
+    }
+
+    /// Returns the earliest reset among the quota windows that raised a `rate_limit_alert`.
+    async fn quota_reset_unix(&self) -> ForemandResult<Option<i64>> {
+        let windows: Option<String> = self
+            .store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT state_json FROM repo_watch_state WHERE repo = ?1)",
+                    [GLOBAL_EVENT_REPO],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        let now = self.clock.now_unix();
+        Ok(windows
+            .and_then(|json| serde_json::from_str::<BTreeMap<String, i64>>(&json).ok())
+            .and_then(|windows| windows.into_values().filter(|reset| *reset > now).min()))
+    }
+
+    /// Records evidence for the goal last planned in `repo`, from stored state only.
+    /// Records nothing before the first plan.
+    pub(crate) async fn record_wake_admission(&self, repo: &str, expired_empty: bool) {
+        let goal = {
+            let mut sessions = self.admission_sessions();
+            let Some(goal) = sessions.last_goal.get(&canonical_repo_key(repo)).cloned() else {
+                return;
+            };
+            let session = admission_session(repo, goal.as_ref());
+            let expiries = sessions.empty_expiries.entry(session).or_default();
+            *expiries = if expired_empty {
+                expiries.saturating_add(1)
+            } else {
+                0
+            };
+            goal
+        };
+        if let Err(error) = self.plan_wake_admission(repo, goal.as_ref()).await {
+            tracing::warn!(repo, %error, "could not record admission evidence for a wake");
+        }
+    }
+
+    async fn plan_wake_admission(
+        &self,
+        repo: &str,
+        goal: Option<&GoalInput>,
+    ) -> ForemandResult<()> {
+        let Some(repo_rec) = self.store.get_repo(repo).await? else {
+            return Ok(());
+        };
+        let state = self.load_repo_state(&repo_rec, false).await?;
+        let excluded = self.excluded_issue_numbers(repo, &state.issues, goal);
+        let plan = state.plan(&repo_rec, goal, Some(&excluded), None)?.plan;
+        self.record_admission(AdmissionTrigger::EventsWake, goal, &plan, &state)
+            .await;
+        Ok(())
     }
 
     pub async fn reconcile(
@@ -945,6 +1217,76 @@ mod tests {
         assert!(!cache.publish("acme/app", older_failure, None));
         assert!(cache.publish("acme/app", newer_success, Some(new.clone())));
         assert_eq!(cache.get("acme/app"), Some(new));
+    }
+
+    #[test]
+    fn a_wait_follows_lanes_then_quota_then_refinable_work() {
+        const NOW: i64 = 1_776_000_000;
+        for (active_lanes, reset_in, refinable, empty_expiries, expected) in [
+            (1, Some(100), true, 0, 600),
+            (0, Some(5), true, 0, 30),
+            (0, Some(100), true, 3, 100),
+            (0, Some(7_200), false, 0, 600),
+            (0, Some(0), true, 0, 30),
+            (0, Some(-5), true, 1, 60),
+            (0, None, true, 3, 240),
+            (0, None, true, 4, 300),
+            (0, None, true, u32::MAX, 300),
+            (0, None, false, 0, 600),
+        ] {
+            let inputs = WaitInputs {
+                now_unix: NOW,
+                active_lanes,
+                quota_reset_unix: reset_in.map(|secs| NOW + secs),
+                refinable,
+                empty_expiries,
+            };
+            assert_eq!(
+                recommended_wait_secs(&inputs),
+                expected,
+                "{active_lanes} {reset_in:?} {refinable} {empty_expiries}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_wake_record_keeps_the_newer_planned_goal() {
+        let dir = TempDir::new().unwrap();
+        let config = test_daemon_config(dir.path(), None);
+        let schema = StoreConfig::default().with_schema_profile(SchemaProfile::Foremand);
+        let store = Store::open_with_config(&config.db_path, schema).unwrap();
+        let repo = "acme/app";
+        let record = RepoRecord {
+            config_yaml: Some(
+                "contract: 2\nareas: [app]\nmerge:\n  required_checks: [CI]\n".into(),
+            ),
+            ..foreman_store::test_support::make_repo(repo)
+        };
+        store.upsert_repo(record).await.unwrap();
+        let core = DaemonCore::new(
+            config,
+            store,
+            Arc::new(InMemoryBrokerClient::new()),
+            AtomicClock::arc(1_776_000_000),
+            SidecarEndpoints::default(),
+        )
+        .unwrap();
+        let labelled = IssueRecord {
+            labels: vec!["ship".into()],
+            ..foreman_store::test_support::make_issue(repo, 2, "open")
+        };
+        core.store.upsert_issue(labelled).await.unwrap();
+        core.set_relation_completeness(repo, RelationCompleteness::complete());
+        let newer = GoalInput {
+            goal: Goal {
+                version: 1,
+                select: Expression::Label("ship".into()),
+            },
+        };
+        core.plan_repo(repo, None, None).await.unwrap();
+        core.plan_repo(repo, Some(&newer), None).await.unwrap();
+        core.plan_wake_admission(repo, None).await.unwrap();
+        assert_eq!(core.admission_sessions().last_goal[repo], Some(newer));
     }
 
     fn closed_node(number: u64) -> Value {

@@ -18,6 +18,7 @@ implementer:
       max_output_tokens: 64000
 lanes:
   max_parallel: 4
+  refine_ahead: 0
   commit_statuses: true
   review_round_alert: 5
   disarmed_alert_minutes: 30

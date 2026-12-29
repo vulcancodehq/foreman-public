@@ -16,19 +16,22 @@ use foreman_contract::snapshot::{BaseComparison, ComparisonStatus, MainCommit, S
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
 use foreman_protocol::{
-    ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION, FrameReader, HarnessKind, IssueRelationKind,
-    LaneAccount, LaneExitOutcome, LaneState, MAX_CONTROL_FRAME_BYTES, MergeableLocal, NoticeKind,
-    PressureLevel, RpcError, RpcPayload, RpcRequest, RpcResponse, WatchEvent, write_json_frame,
+    CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
+    FrameReader, HarnessKind, IssueRelationKind, LaneAccount, LaneExitOutcome, LaneState,
+    MAX_CONTROL_FRAME_BYTES, MergeableLocal, NoticeKind, PressureLevel, RpcError, RpcPayload,
+    RpcRequest, RpcResponse, WatchEvent, sha256_hex, sign_capability, write_json_frame,
 };
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::lanes::LaneReservation;
 use foreman_store::test_support::{make_issue, make_pull, make_relation, make_repo, starting_lane};
 use foreman_store::{
-    IssueRecord, LaneRecord, LaneRetirement, LaneRoleSelection, LaneTransition, NoticeRecord,
-    PrFilesUpdate, PullRecord, RepoRecord, SchemaProfile, Store, StoreConfig, StoredCommitCheck,
-    StoredMainHealthCommit,
+    GLOBAL_EVENT_REPO, IssueRecord, LaneRecord, LaneRetirement, LaneRoleSelection, LaneTransition,
+    NoticeRecord, PrFilesUpdate, PullRecord, RepoRecord, SchemaProfile, Store, StoreConfig,
+    StoredCommitCheck, StoredMainHealthCommit,
 };
-use foreman_test_support::{AtomicClock, rpc_call as rpc, rpc_ok, wait_until_async};
+use foreman_test_support::{
+    AtomicClock, SwitchPeerAuth, rpc_call as rpc, rpc_ok, wait_until_async,
+};
 use foremand::test_support::{
     MockPull, MockTrackerClient, RecordedCall, WhClient, complete_repo_catalog, seed_repo_catalog,
     test_daemon_config,
@@ -37,10 +40,10 @@ use foremand::{
     BrokerClient, BrokerPingResult, Clock, DaemonConfig, DeltaCheckRun, DeltaFetchOutcome,
     DeltaIssue, DeltaPull, ERR_INVALID_PARAMS, ERR_NOT_FOUND, ERR_NOT_IMPLEMENTED, ERR_UNKNOWN_OP,
     ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult, FounderPeerPolicy,
-    HydratedRelations, InMemoryBrokerClient, MintLaneCapRequest, MintedLaneCapability,
-    PeerAuthenticator, PeerCredentials, PersistedWatchEvent, PrAttentionRows, RegisterRepoInput,
-    RelationCompleteness, RepoPlanInput, SidecarEndpoints, TrackerDeltaClient,
-    compute_pr_attention, compute_repo_plan,
+    HydratedRelations, InMemoryBrokerClient, LaneIdentityPolicy, MintLaneCapRequest,
+    MintedLaneCapability, PeerAuthenticator, PeerCredentials, PersistedWatchEvent, PrAttentionRows,
+    RegisterRepoInput, RelationCompleteness, RepoPlanInput, SidecarEndpoints, TrackerDeltaClient,
+    UidGidIdentity, compute_pr_attention, compute_repo_plan,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1074,6 +1077,13 @@ async fn frame(sub: &mut UnixStream) -> RpcPayload {
         .payload
 }
 
+async fn read_to_close(stream: &mut UnixStream) {
+    let mut rest = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(stream, &mut rest)
+        .await
+        .unwrap();
+}
+
 fn assert_deadline(start: tokio::time::Instant, expected: Duration) {
     // Tokio rounds the paused clock's deadline up to the next millisecond tick.
     let elapsed = start.elapsed();
@@ -1128,13 +1138,40 @@ async fn events_batch_drains_replay_and_times_out_only_when_idle() {
     h.shutdown().await.unwrap();
 }
 
-/// Records the fields of each warning.
-#[derive(Clone, Default)]
-struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+pub(super) type LogFields = serde_json::Map<String, serde_json::Value>;
 
-impl tracing::Subscriber for Warnings {
+/// Records the fields of each log event that `selects` accepts.
+#[derive(Clone)]
+pub(super) struct LogCapture {
+    selects: fn(&tracing::Metadata<'_>) -> bool,
+    events: Arc<std::sync::Mutex<Vec<LogFields>>>,
+}
+
+impl LogCapture {
+    fn new(selects: fn(&tracing::Metadata<'_>) -> bool) -> Self {
+        Self {
+            selects,
+            events: Arc::default(),
+        }
+    }
+
+    /// While only one dispatcher exists, `tracing` disables a callsite for good if another thread
+    /// reaches it first, so this keeps a second one alive.
+    pub(super) fn install(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        (
+            tracing::Dispatch::new(self.clone()),
+            tracing::subscriber::set_default(self.clone()),
+        )
+    }
+
+    pub(super) fn take(&self) -> Vec<LogFields> {
+        std::mem::take(&mut self.events.lock().unwrap())
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
+        (self.selects)(metadata)
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -1142,15 +1179,25 @@ impl tracing::Subscriber for Warnings {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields(String);
+        struct Fields(LogFields);
         impl tracing::field::Visit for Fields {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{field}={value:?};"));
+                self.0
+                    .insert(field.name().into(), format!("{value:?}").into());
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().into(), value.into());
             }
         }
-        let mut fields = Fields(String::new());
+        let mut fields = Fields(LogFields::new());
         event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
+        self.events.lock().unwrap().push(fields.0);
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -1171,8 +1218,8 @@ async fn replay_warns_about_an_unreadable_event_and_delivers_the_next() {
         })
         .await
         .unwrap();
-    let warnings = Warnings::default();
-    let logging = tracing::subscriber::set_default(warnings.clone());
+    let warnings = LogCapture::new(|metadata| *metadata.level() == tracing::Level::WARN);
+    let logging = warnings.install();
     let mut sub = subscribe(&h, json!({"limit": 2})).await;
     for seq in [1, 3] {
         assert!(
@@ -1180,13 +1227,453 @@ async fn replay_warns_about_an_unreadable_event_and_delivers_the_next() {
         );
     }
     drop(logging);
-    let logged = warnings.0.lock().unwrap().clone();
-    let skipped: Vec<_> = logged.iter().filter(|w| w.contains("seq=2;")).collect();
+    let logged = warnings.take();
+    let skipped: Vec<_> = (logged.iter())
+        .filter(|w| w.get("seq") == Some(&json!(2)))
+        .collect();
     assert!(
-        matches!(skipped.as_slice(), [warning] if warning.contains("error=")),
+        matches!(skipped.as_slice(), [warning] if warning.contains_key("error")),
         "{logged:?}"
     );
     h.shutdown().await.unwrap();
+}
+
+async fn start_planned_repo(dir: &Path, clock: Arc<AtomicClock>) -> ForemandDaemon {
+    let h = start_core_daemon(dir, clock).await;
+    let registration = json!({
+        "repo": "Acme/App", "default_branch": "main", "default_sha": "a".repeat(40),
+        "config_yaml": CFG_YAML,
+    });
+    rpc_ok(h.socket_path(), "repo.register", registration).await;
+    seed_repo_catalog(h.core(), "acme/app", "main", Some(CFG_YAML));
+    h.core()
+        .set_relation_completeness("acme/app", RelationCompleteness::complete());
+    let store = &h.core().store;
+    store.upsert_issue(control_issue()).await.unwrap();
+    seed_green_main(store).await;
+    h
+}
+
+fn draft_issue(number: u64) -> IssueRecord {
+    let mut draft = issue_rec(number, "Feature", false, None);
+    draft.labels.push("spec: draft".into());
+    draft
+}
+
+pub(super) fn admission_log() -> LogCapture {
+    LogCapture::new(|metadata| metadata.target() == "foremand::admission")
+}
+
+pub(super) fn list(record: &LogFields, field: &str) -> serde_json::Value {
+    serde_json::from_str(record[field].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_dated_refinement_query_keeps_live_drafts() {
+    let tmp = TempDir::new().unwrap();
+    let h = start_planned_repo(tmp.path(), AtomicClock::arc(1_797_000_000)).await;
+    let sock = h.socket_path();
+    let log = admission_log();
+    let _logging = log.install();
+    let live = json!({ "repo": "acme/app", "count": 2, "in_progress": [4, 7] });
+    rpc_ok(sock, "refine.next", live).await;
+    let dated = json!({ "repo": "acme/app", "count": 2, "today": "2026-12-29" });
+    rpc_ok(sock, "refine.next", dated).await;
+    rpc_ok(sock, "plan", json!({ "repo": "acme/app" })).await;
+    let record = log.take().remove(0);
+    assert_eq!(list(&record, "in_flight_refinements"), json!([4, 7]));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_coordinator_backs_off_and_waits_for_quota_despite_unrelated_prs() {
+    const NOW: i64 = 1_797_000_000;
+    let tmp = TempDir::new().unwrap();
+    let clock = AtomicClock::arc(NOW);
+    let h = start_planned_repo(tmp.path(), clock.clone()).await;
+    let (sock, store) = (h.socket_path(), &h.core().store);
+    store.upsert_issue(draft_issue(4)).await.unwrap();
+    store.upsert_issue(draft_issue(20)).await.unwrap();
+    let unrelated = PullRecord {
+        closing_issues: vec![20],
+        ..make_pull("acme/app", 21, &"b".repeat(40), &"a".repeat(40))
+    };
+    store.upsert_pull(unrelated).await.unwrap();
+    let log = admission_log();
+    let _logging = log.install();
+    let scope = json!({ "repo": "acme/app", "goal": { "version": 1, "select": { "issue": 4 } } });
+    rpc_ok(sock, "plan", scope.clone()).await;
+    let record = log.take().remove(0);
+    assert_eq!(record["occupied_slots"], 1);
+    assert_eq!(record["recommended_wait_secs"], 30);
+
+    let wake = |since: i64| {
+        json!({
+            "repo": "acme/app", "since_seq": since, "max_wait_secs": 1, "batch_window_ms": 0
+        })
+    };
+    tokio::time::pause();
+    let since = h.core().latest_event_cursor().await.unwrap();
+    for expected in [60, 120, 240, 300, 300] {
+        let mut stream = subscribe(&h, wake(since)).await;
+        read_to_close(&mut stream).await;
+        assert_eq!(log.take()[0]["recommended_wait_secs"], expected);
+    }
+    let current = notice_ev("acme/app", NOW - 2_000);
+    h.core().emit_event(current).await.unwrap();
+    let mut stream = subscribe(&h, wake(since)).await;
+    read_to_close(&mut stream).await;
+    assert_eq!(log.take()[0]["recommended_wait_secs"], 30, "after an event");
+    tokio::time::resume();
+
+    let window = HashMap::from([("graphql".to_owned(), NOW + 700)]);
+    store
+        .reconcile_watch_state_with_events(
+            GLOBAL_EVENT_REPO,
+            NOW,
+            move |_: Option<HashMap<String, i64>>| (window, Vec::new()),
+        )
+        .await
+        .unwrap();
+    for (at, expected) in [(0, 600), (600, 100), (699, 30), (700, 30)] {
+        clock.set(NOW + at);
+        rpc_ok(sock, "plan", scope.clone()).await;
+        let wait = log.take()[0]["recommended_wait_secs"].clone();
+        assert_eq!(wait, expected, "{at}s into the quota window");
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refinement_passes_over_an_exhausted_revision_until_its_body_changes() {
+    let tmp = TempDir::new().unwrap();
+    let clock = AtomicClock::arc(1_797_000_000);
+    let h = start_planned_repo(tmp.path(), clock.clone()).await;
+    let (sock, store) = (h.socket_path(), &h.core().store);
+    for number in [4, 7] {
+        store.upsert_issue(draft_issue(number)).await.unwrap();
+    }
+    let selected = async |case: &str, expected: u64, candidates: serde_json::Value| {
+        let params = json!({ "repo": "acme/app", "count": 1 });
+        let answer = rpc_ok(sock, "refine.next", params).await;
+        assert_eq!(answer["next"].as_array().unwrap().len(), 1, "{case}");
+        assert_eq!(answer["next"][0]["issue"], expected, "{case}");
+        assert_eq!(answer["candidates"], candidates, "{case}");
+    };
+    let exhaust = async |body: &str| {
+        let key = format!("refine:4:{}", sha256_hex(body.as_bytes()));
+        let alert = json!({ "repo": "Acme/App", "key": key, "message": "Three drafts failed" });
+        let answer = rpc_ok(sock, "alert.record", alert).await;
+        assert_eq!(answer["action"], "recorded");
+    };
+    selected("fresh", 4, json!([4, 7])).await;
+    exhaust(EPIC_BODY).await;
+    selected("idle", 7, json!([7])).await;
+
+    let log = admission_log();
+    let logging = log.install();
+    let only_exhausted =
+        json!({ "repo": "acme/app", "goal": { "version": 1, "select": { "issue": 4 } } });
+    rpc_ok(sock, "plan", only_exhausted.clone()).await;
+    let record = log.take().remove(0);
+    assert_eq!(record["hold_reason"], "refinement exhausted");
+    assert_eq!(record["recommended_wait_secs"], 600);
+    let answer = rpc_ok(sock, "refine.next", only_exhausted).await;
+    assert_eq!(
+        (&answer["next"], &answer["complete"]),
+        (&json!([]), &json!(true))
+    );
+    drop(logging);
+
+    for number in [8, 9] {
+        let ready = issue_rec(number, "Feature", true, Some("src/z.rs"));
+        store.upsert_issue(ready).await.unwrap();
+        let running = LaneRecord {
+            state: LaneState::Running,
+            ..starting_lane(&Uuid::new_v4().to_string(), "acme/app", number, 1)
+        };
+        store.insert_lane(running).await.unwrap();
+    }
+    selected("lanes running", 7, json!([7])).await;
+
+    let body = format!("{EPIC_BODY}\nA new constraint.\n");
+    let changed = IssueRecord {
+        body: body.clone(),
+        ..draft_issue(4)
+    };
+    store.upsert_issue(changed).await.unwrap();
+    selected("body changed", 4, json!([4, 7])).await;
+    exhaust(&body).await;
+    selected("exhausted again", 7, json!([7])).await;
+    clock.advance(30 * 86_400);
+    selected("alert expired", 4, json!([4, 7])).await;
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admission_evidence_explains_admitted_held_and_idle_plans() {
+    let tmp = TempDir::new().unwrap();
+    let h = start_planned_repo(tmp.path(), AtomicClock::arc(1_797_000_000)).await;
+    let (sock, store) = (h.socket_path(), &h.core().store);
+
+    let log = admission_log();
+    let logging = log.install();
+    let plan = json!({ "repo": "Acme/App" });
+    let wake = json!({ "repo": "acme/app", "max_wait_secs": 1 });
+    let one = |context: &str, mut records: Vec<LogFields>| {
+        assert_eq!(records.len(), 1, "{context}: {records:?}");
+        records.remove(0)
+    };
+
+    tokio::time::pause();
+    rpc(sock, "events.subscribe", wake.clone()).await;
+    assert_eq!(log.take(), [], "no goal has been planned");
+    tokio::time::resume();
+
+    let draft = draft_issue(4);
+    let ready = issue_rec(5, "Feature", true, Some("src/a.rs"));
+    let conflicting = issue_rec(6, "Feature", true, Some("src/a.rs"));
+    let cases = [
+        ("idle", None, json!([]), json!([]), "no eligible work"),
+        (
+            "unrefined",
+            Some(draft),
+            json!([4]),
+            json!([]),
+            "awaiting refinement",
+        ),
+        ("admitted", Some(ready), json!([4, 5]), json!([5]), "none"),
+        (
+            "held",
+            Some(conflicting),
+            json!([4, 5, 6]),
+            json!([5]),
+            "#5",
+        ),
+    ];
+    for (name, issue, eligible, batch, hold) in cases {
+        if let Some(issue) = issue {
+            store.upsert_issue(issue).await.unwrap();
+        }
+        for op in ["plan", "bootstrap", "events.subscribe"] {
+            let params = if op == "events.subscribe" {
+                tokio::time::pause();
+                wake.clone()
+            } else {
+                plan.clone()
+            };
+            let mut stream = UnixStream::connect(sock).await.unwrap();
+            write_json_frame(
+                &mut stream,
+                &RpcRequest::new(op, params),
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            frame(&mut stream).await;
+            if op == "events.subscribe" {
+                read_to_close(&mut stream).await;
+                tokio::time::resume();
+            }
+            let record = one(&format!("{name} {op}"), log.take());
+            let trigger = if op == "events.subscribe" {
+                "events_wake"
+            } else {
+                op
+            };
+            assert_eq!(record["trigger"], trigger, "{name}");
+            assert_eq!(record["session"], "acme/app", "{name}");
+            assert_eq!(record["occupied_slots"], 0, "{name}");
+            assert_eq!(list(&record, "admitted_batch"), batch, "{name} {op}");
+            assert_eq!(list(&record, "in_flight_refinements"), json!([]), "{name}");
+            let revisions = list(&record, "eligible_issue_revisions");
+            let numbers: Vec<_> = (revisions.as_array().unwrap().iter())
+                .map(|entry| entry["issue"].clone())
+                .collect();
+            assert_eq!(json!(numbers), eligible, "{name} {op}");
+            let reason = record["hold_reason"].as_str().unwrap();
+            assert!(reason.contains(hold), "{name} {op}: {reason}");
+        }
+    }
+
+    let goal = json!({ "version": 1, "select": { "issue": 4 } });
+    let scoped = json!({ "repo": "acme/app", "goal": goal });
+    let mut next = scoped.clone();
+    next["count"] = json!(1);
+    next["in_progress"] = json!([4]);
+    rpc_ok(sock, "refine.next", next).await;
+    let running = LaneRecord {
+        state: LaneState::Running,
+        ..starting_lane(&Uuid::new_v4().to_string(), "acme/app", 5, 1)
+    };
+    store.insert_lane(running).await.unwrap();
+    rpc_ok(sock, "plan", scoped).await;
+    let record = one("scoped plan", log.take());
+    let session = record["session"].as_str().unwrap();
+    let (repo, selected) = session.split_once(' ').unwrap();
+    assert_eq!(repo, "acme/app");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(selected).unwrap(),
+        goal
+    );
+    assert_eq!(list(&record, "in_flight_refinements"), json!([4]));
+    assert_eq!(record["occupied_slots"], 1);
+    assert_eq!(record["active_lanes"], 1);
+    assert_eq!(
+        list(&record, "eligible_issue_revisions"),
+        json!([{ "issue": 4, "revision": sha256_hex(EPIC_BODY.as_bytes()) }])
+    );
+    rpc_ok(sock, "plan", plan).await;
+    assert_eq!(
+        list(&one("repository plan", log.take()), "in_flight_refinements"),
+        json!([])
+    );
+    drop(logging);
+    h.shutdown().await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DuringWait {
+    MoveWallClock(i64),
+    Revoke,
+    Shutdown,
+}
+
+#[tokio::test]
+async fn an_idle_wait_ends_on_the_first_clock_and_yields_to_terminal_causes() {
+    const NOW: i64 = 1_800_000_000;
+    const LANE_UID: u32 = 3001;
+    let long = Duration::from_secs(1800);
+    let prompt = Duration::ZERO..Duration::from_secs(60);
+    let full = long..long + Duration::from_secs(1);
+    let cases = [
+        (
+            DuringWait::MoveWallClock(1_801),
+            "heartbeat_timeout",
+            prompt.clone(),
+        ),
+        (
+            DuringWait::MoveWallClock(60),
+            "heartbeat_timeout",
+            full.clone(),
+        ),
+        (
+            DuringWait::MoveWallClock(-86_400),
+            "heartbeat_timeout",
+            full,
+        ),
+        (
+            DuringWait::MoveWallClock(3_600),
+            "capability_expired",
+            prompt.clone(),
+        ),
+        (DuringWait::Revoke, "capability_revoked", prompt.clone()),
+        (DuringWait::Shutdown, "shutdown", prompt),
+    ];
+    for (action, reason, window) in cases {
+        let tmp = TempDir::new().unwrap();
+        let secret = CapabilitySecret::new([0x42; 32]);
+        let mut cfg = DaemonConfig::in_dir(tmp.path());
+        let lane_sock = tmp.path().join("run/foremand-lane.sock");
+        cfg.lane_socket_path = Some(lane_sock.clone());
+        let lane_user = |uid| UidGidIdentity {
+            uid,
+            gid: uid,
+            supplementary_gids: vec![],
+        };
+        cfg.lane_identity = LaneIdentityPolicy::DropUidGid {
+            primary: lane_user(LANE_UID),
+            routed: lane_user(LANE_UID + 1),
+        };
+        let clock = AtomicClock::arc(NOW);
+        let h = ForemandBuilder::new(cfg)
+            .with_clock(clock.clone())
+            .with_broker(Arc::new(InMemoryBrokerClient::with_clock(clock.clone())))
+            .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
+                PressureLevel::Normal,
+            )))
+            .with_authenticator(Arc::new(SwitchPeerAuth::new(LANE_UID)))
+            .start()
+            .await
+            .unwrap();
+        h.core()
+            .store
+            .upsert_repo(make_repo("acme/app"))
+            .await
+            .unwrap();
+        let (attempt_id, cap_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let exp_unix = NOW + 3_600;
+        let token = sign_capability(
+            &secret,
+            &CapClaims {
+                cap_id,
+                aud: CapabilityAudience::Relay,
+                repo: "acme/app".into(),
+                issue: 7,
+                attempt_id,
+                account: LaneAccount::Primary,
+                exp_unix,
+            },
+        )
+        .unwrap();
+        h.core()
+            .store
+            .insert_lane(LaneRecord {
+                state: LaneState::Running,
+                pid: Some(std::process::id()),
+                start_time_ns: Some(1),
+                capability_id: Some(cap_id.to_string()),
+                token_sha256: Some(sha256_hex(token.as_bytes())),
+                token_exp_unix: Some(exp_unix),
+                started_at: NOW,
+                ..starting_lane(&attempt_id.to_string(), "acme/app", 7, 1)
+            })
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        let mut sub = UnixStream::connect(&lane_sock).await.unwrap();
+        let request = RpcRequest::new(
+            "events.subscribe",
+            json!({ "capability": token, "repo": "acme/app", "max_wait_secs": 1800 }),
+        );
+        write_json_frame(&mut sub, &request, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap();
+        while h.core().event_subscriber_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let start = tokio::time::Instant::now();
+        let mut daemon = Some(h);
+        match action {
+            DuringWait::MoveWallClock(secs) => clock.advance(secs),
+            DuringWait::Revoke => daemon
+                .as_ref()
+                .unwrap()
+                .core()
+                .unregister_capability(cap_id, Some(exp_unix)),
+            DuringWait::Shutdown => tokio::time::resume(),
+        }
+        let stop = async {
+            if matches!(action, DuringWait::Shutdown) {
+                daemon.take().unwrap().shutdown().await.unwrap();
+            }
+        };
+        let (payload, ()) = tokio::join!(frame(&mut sub), stop);
+        assert!(
+            matches!(&payload, RpcPayload::StreamDone { result } if result["reason"] == reason),
+            "{action:?}: {payload:?}"
+        );
+        assert!(
+            window.contains(&start.elapsed()),
+            "{action:?}: {:?}",
+            start.elapsed()
+        );
+        if let Some(daemon) = daemon {
+            tokio::time::resume();
+            daemon.shutdown().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

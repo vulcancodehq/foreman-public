@@ -37,7 +37,7 @@ use super::{
 };
 use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_authority_show};
 use crate::core::wakes::{Wake, WakeCause, WakeKey};
-use crate::core::{DaemonCore, LoadedRepoState};
+use crate::core::{AdmissionTrigger, DaemonCore, LoadedRepoState, RefinementProgress};
 use crate::error::{
     ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
     ForemandResult,
@@ -445,7 +445,7 @@ async fn dispatch_by_namespace(
         "quota" | "route" => return handle_governor_unary(core, op, params).await,
         "launch" => return handle_launch_queue(lifecycle, op, params).await,
         "tracker" => dispatch_tracker_unary(core, lifecycle, op, params).await,
-        "refine" => dispatch_refine_unary(core, op, params).await,
+        "refine" => dispatch_refine(core, op, params).await,
         "measure" => Box::pin(dispatch_measure_unary(core, op, params)).await,
         "repo" | "activity" | "handover" | "recovery_prompt" | "project" => {
             dispatch_parity_unary(core, op, params).await
@@ -453,6 +453,50 @@ async fn dispatch_by_namespace(
         _ => None,
     };
     response.unwrap_or_else(|| Err(unknown_op(op)))
+}
+
+async fn dispatch_refine(
+    core: &Arc<DaemonCore>,
+    op: &str,
+    params: Value,
+) -> Option<Result<Value, RpcError>> {
+    let repo = params["repo"].as_str().map(str::to_owned);
+    let goal = params.get("goal").filter(|goal| !goal.is_null()).cloned();
+    let issue = params["issue"].as_u64();
+    let in_progress = params["in_progress"].as_array().cloned();
+    let hypothetical = !params["today"].is_null();
+    let response = dispatch_refine_unary(core, op, params).await;
+    if hypothetical {
+        return response;
+    }
+    if let (Some(Ok(result)), Some(repo)) = (&response, repo)
+        && let Ok(goal) = parse_goal_param(goal.as_ref())
+        && let Some(progress) = refinement_progress(op, issue, in_progress, result)
+    {
+        core.observe_refinement(&repo, goal.as_ref(), progress);
+    }
+    response
+}
+
+fn refinement_progress(
+    op: &str,
+    issue: Option<u64>,
+    in_progress: Option<Vec<Value>>,
+    result: &Value,
+) -> Option<RefinementProgress> {
+    match (op, result["action"].as_str()) {
+        ("refine.next", _) => Some(RefinementProgress::Listed(
+            (in_progress.iter().flatten())
+                .filter_map(Value::as_u64)
+                .collect(),
+        )),
+        ("refine.brief", Some("brief")) => issue.map(RefinementProgress::Drafting),
+        (
+            "refine.apply" | "refine.refresh",
+            Some("applied" | "refreshed" | "design-declared" | "current"),
+        ) if result["dry_run"] == false => issue.map(RefinementProgress::Settled),
+        _ => None,
+    }
 }
 
 async fn handle_launch_queue(
@@ -642,6 +686,15 @@ async fn load_bootstrap(core: &DaemonCore, p: RepoScopeParams) -> ForemandResult
     computed.plan.excluded_labels = excluded_labels.clone();
     core.silence_handed_back(&repo_rec, &state.pulls, &mut computed.pr_attention)
         .await?;
+    if p.today.is_none() {
+        core.record_admission(
+            AdmissionTrigger::Bootstrap,
+            goal.as_ref(),
+            &computed.plan,
+            &state,
+        )
+        .await;
+    }
     Ok(BootstrapData {
         repo: repo_rec,
         state,
@@ -1073,5 +1126,41 @@ mod tests {
                 "last_sync_at": 123,
             })
         );
+    }
+
+    #[test]
+    fn a_draft_is_in_flight_from_its_brief_until_a_live_write() {
+        let drafts = |op: &str, result: Value| {
+            let progress = refinement_progress(op, Some(4), Some(vec![json!(7)]), &result);
+            progress.map(|progress| match progress {
+                RefinementProgress::Listed(issues) => ("listed", Vec::from_iter(issues)),
+                RefinementProgress::Drafting(issue) => ("drafting", vec![issue]),
+                RefinementProgress::Settled(issue) => ("settled", vec![issue]),
+            })
+        };
+        let write = |action: &str, dry_run: bool| json!({"action": action, "dry_run": dry_run});
+        for (op, result, expected) in [
+            ("refine.next", json!({}), Some(("listed", vec![7]))),
+            (
+                "refine.brief",
+                json!({"action": "brief"}),
+                Some(("drafting", vec![4])),
+            ),
+            ("refine.brief", json!({"action": "refused"}), None),
+            (
+                "refine.apply",
+                write("applied", false),
+                Some(("settled", vec![4])),
+            ),
+            ("refine.apply", write("applied", true), None),
+            ("refine.apply", write("refused", false), None),
+            (
+                "refine.refresh",
+                write("refreshed", false),
+                Some(("settled", vec![4])),
+            ),
+        ] {
+            assert_eq!(drafts(op, result.clone()), expected, "{op} {result}");
+        }
     }
 }

@@ -46,6 +46,8 @@ use foremand::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::core_rpc::{admission_log, list};
+
 const TEST_CONFIG_YAML: &str = "\
 contract: 2
 control_issue: 99
@@ -5936,6 +5938,34 @@ async fn start_with_founder_backlog(dir: &Path, writer: Arc<MockTrackerClient>) 
         stored.await.unwrap();
     }
     daemon
+}
+
+#[tokio::test]
+async fn an_applied_draft_is_admitted_while_its_sibling_is_still_in_flight() {
+    let dir = TempDir::new().unwrap();
+    let daemon =
+        start_with_founder_backlog(dir.path(), Arc::new(MockTrackerClient::new(500))).await;
+    let sock = daemon.socket_path();
+    let log = admission_log();
+    let _logging = log.install();
+    let drafting = json!({"repo": "acme/app", "count": 2, "in_progress": [60, 61]});
+    let started = rpc_call(sock, "refine.next", drafting).await;
+    assert!(started.is_ok(), "{started:?}");
+    let planned = async || {
+        let answer = rpc_call(sock, "plan", json!({"repo": "acme/app"})).await;
+        let batch = answer.result().unwrap()["plan"]["batch"].clone();
+        let admits = batch.as_array().unwrap().contains(&json!(60));
+        (admits, list(&log.take()[0], "in_flight_refinements"))
+    };
+    assert_eq!(planned().await, (false, json!([60, 61])));
+
+    let mut request = visual_apply_request(false, "src/core/engine.rs", &[]);
+    request.verified_sha256 = Some(sha256_hex(request.draft_body.as_bytes()));
+    request.expect_revision = Some(sha256_hex(VISUAL_ISSUE_BODY.as_bytes()));
+    let applied = rpc_call(sock, "refine.apply", json!(request)).await;
+    assert_eq!(applied.result().unwrap()["action"], "applied");
+    assert_eq!(planned().await, (true, json!([61])));
+    daemon.shutdown().await.unwrap();
 }
 
 /// The repository's announced issue changes: each event's type and issues.

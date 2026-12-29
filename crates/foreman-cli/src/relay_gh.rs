@@ -5,7 +5,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use clap::Args;
 use foreman_ipc::cli::CliError;
-use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
+use foreman_ipc::peer::{parse_expected_uid_value, resolve_sidecar_expected_peer_uid};
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient, non_empty_os_path};
 use foreman_protocol::relay::{
     GH_EXEC_TIMEOUT_SECS, MAX_GH_STDIN_BYTES, RelayGhResult, gh_value_flag, split_gh_flag,
@@ -14,6 +14,8 @@ use foreman_protocol::{FOREMAN_LANE_CAP_ENV, RELAY_SOCKET, SocketEndpoint};
 use serde_json::json;
 
 use crate::RpcOptions;
+
+const PAIR_RELAY_UID_ENV: &str = "PAIR_RELAY_UID";
 
 #[derive(Debug, Args)]
 pub(crate) struct RelayGhArgs {
@@ -38,8 +40,14 @@ pub(crate) fn run(rpc: RpcOptions<'_>, args: RelayGhArgs) -> Result<i32, CliErro
 
     let socket = non_empty_os_path(std::env::var_os("FOREMAN_RELAY_SOCKET").as_deref())
         .unwrap_or_else(|| PathBuf::from(RELAY_SOCKET));
-    let expected_peer_uid = resolve_sidecar_expected_peer_uid(&socket, SocketEndpoint::Relay, None)
-        .map_err(|err| error(format!("relay-gh peer UID: {err}")))?;
+    let env_uid = parse_expected_uid_value(
+        std::env::var_os(PAIR_RELAY_UID_ENV).as_deref(),
+        PAIR_RELAY_UID_ENV,
+    )
+    .map_err(|err| CliError::usage(err.to_string()))?;
+    let expected_peer_uid =
+        resolve_sidecar_expected_peer_uid(&socket, SocketEndpoint::Relay, env_uid)
+            .map_err(|err| error(format!("relay-gh peer UID: {err}")))?;
     let mut params = json!({ "capability": cap, "argv": args.args });
     if reads_stdin(&args.args) && !io::stdin().is_terminal() {
         let mut bytes = Vec::new();

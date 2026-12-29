@@ -3,6 +3,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
+use foreman_ipc::peer::current_euid;
 use foreman_protocol::{EXIT_USAGE_OR_ERROR, FOREMAN_LANE_CAP_ENV, RpcError};
 use foreman_test_support::{ChildGuard, MockUnixRpcServer};
 use serde_json::json;
@@ -30,6 +31,7 @@ fn relay_gh_forwards_only_requested_stdin_and_propagates_binary_output() {
         command
             .env("FOREMAN_RELAY_SOCKET", &relay.socket_path)
             .env(FOREMAN_LANE_CAP_ENV, cap)
+            .env_remove("PAIR_RELAY_UID")
             .args(["--timeout-ms", "5000", "relay-gh"]);
         command
     };
@@ -94,4 +96,44 @@ fn relay_gh_forwards_only_requested_stdin_and_propagates_binary_output() {
             "capability": cap, "argv": ["pr", "edit", "5", "--body-file=-"], "stdin_b64": "AID/",
         })
     );
+}
+
+#[test]
+fn relay_gh_honours_the_relay_uid_override_and_refuses_before_rpc() {
+    let cap = "fixture-relay-gh-uid-capability";
+    let relay = MockUnixRpcServer::start("relay-gh-uid.sock", |_, _| {
+        Ok(json!({ "exit_code": 0, "stdout_b64": "", "stderr_b64": "" }))
+    });
+    let run = |uid: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_foreman"));
+        command
+            .env("FOREMAN_RELAY_SOCKET", &relay.socket_path)
+            .env(FOREMAN_LANE_CAP_ENV, cap)
+            .env_remove("PAIR_RELAY_UID")
+            .args(["--timeout-ms", "5000", "relay-gh", "pr", "view", "5"]);
+        if let Some(uid) = uid {
+            command.env("PAIR_RELAY_UID", uid);
+        }
+        let output = command.output().unwrap();
+        let requests = std::mem::take(&mut *relay.captured.lock().unwrap()).len();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains(cap));
+        ((output.status.code(), requests), stderr)
+    };
+
+    let accepted = (Some(0), 1);
+    let refused = (Some(EXIT_USAGE_OR_ERROR), 0);
+    let matching = current_euid().to_string();
+    let other = current_euid().wrapping_add(1).to_string();
+    for (uid, expected) in [
+        (None, accepted),
+        (Some(matching.as_str()), accepted),
+        (Some(other.as_str()), refused),
+    ] {
+        assert_eq!(run(uid).0, expected, "{uid:?}");
+    }
+
+    let (outcome, stderr) = run(Some("relay-user"));
+    assert_eq!(outcome, refused);
+    assert!(stderr.contains("PAIR_RELAY_UID"));
 }

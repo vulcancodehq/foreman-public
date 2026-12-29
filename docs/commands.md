@@ -932,11 +932,11 @@ foreman [--timeout-ms <MS>] relay-gh <GH_ARG>...
 foreman relay-gh pr view 42 --json number,title
 ```
 
-Sends the GitHub CLI arguments and `FOREMAN_LANE_CAP` to `relay.gh` at `FOREMAN_RELAY_SOCKET` or `/var/run/foreman/relay/relay.sock`. The client checks the socket peer UID. The relay takes the repository from the capability and validates any explicit repository or URL against it. `pr create` needs exactly one `--head` that names the lane's own branch as `<type>/<issue>-<slug>`, without an owner prefix. Supply a selector for commands that otherwise infer a PR from a checkout. [GitHub CLI command reference](https://cli.github.com/manual/gh_pr_create).
+Sends the GitHub CLI arguments and `FOREMAN_LANE_CAP` to `relay.gh` at `FOREMAN_RELAY_SOCKET` or `/var/run/foreman/relay/relay.sock`. The client checks the socket peer UID. `PAIR_RELAY_UID` overrides the expected UID, for example when `FOREMAN_RELAY_SOCKET` points to a relay that runs under another account. The relay takes the repository from the capability and validates any explicit repository or URL against it. `pr create` needs exactly one `--head` that names the lane's own branch as `<type>/<issue>-<slug>`, without an owner prefix. Supply a selector for commands that otherwise infer a PR from a checkout. [GitHub CLI command reference](https://cli.github.com/manual/gh_pr_create).
 
 For `gh api`, `GET` and `HEAD` can read paths in the lane repository. `POST` is limited to creating issue comments, PR review comments, and replies to PR review comments. Field and input flags select `POST` unless an explicit method is passed. `--input` requires `POST`. [GitHub CLI API reference](https://cli.github.com/manual/gh_api).
 
-The client forwards up to 1 MiB from a pipe for `--body-file -`, `api --input -`, or `api --field name=@-`. It writes GitHub CLI output bytes to their original streams and propagates the GitHub CLI exit code. A missing capability, relay refusal, or RPC error exits `2` with a diagnostic on stderr. The default RPC read timeout is 75 seconds.
+The client forwards up to 1 MiB from a pipe for `--body-file -`, `api --input -`, or `api --field name=@-`. It writes GitHub CLI output bytes to their original streams and propagates the GitHub CLI exit code. A missing capability, invalid `PAIR_RELAY_UID`, peer UID mismatch, relay refusal, or RPC error exits `2` with a diagnostic on stderr. The default RPC read timeout is 75 seconds.
 
 ---
 

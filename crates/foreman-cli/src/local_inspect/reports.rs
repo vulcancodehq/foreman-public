@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use clap::Args;
 use foreman_ipc::cli::{CliError, emit_json_or, emit_result, write_stdout_line};
 use foreman_protocol::{
-    ActivityReportParams, ActivityReportResult, EXIT_OK, HandoverParams, HandoverResult,
-    RecoveryPromptParams, RecoveryPromptResult, RepoLanesParams, RepoLanesResult,
+    ActivityReportParams, ActivityReportResult, ActivitySloSummary, AdmissionLogStatus, EXIT_OK,
+    HandoverParams, HandoverResult, RecoveryPromptParams, RecoveryPromptResult, RepoLanesParams,
+    RepoLanesResult,
 };
 
 use super::{context::detect_git_repo_info, resolve_cwd};
@@ -65,6 +66,84 @@ pub(crate) struct ActivityArgs {
     /// Maximum rows per table (1..=1000, default: 200).
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
+    /// Add how long eligible work had no running lane, and how refinement attempts ended.
+    #[arg(long)]
+    slo: bool,
+    /// `foremand` log with the admission evidence (default: the log of its LaunchAgent).
+    #[arg(long, value_name = "PATH", requires = "slo")]
+    admission_log: Option<PathBuf>,
+}
+
+const ADMISSION_LOG: &str = "Library/Logs/foreman/foremand.out.log";
+
+fn admission_log(given: Option<PathBuf>) -> Result<Option<PathBuf>, CliError> {
+    match given {
+        Some(path) => std::path::absolute(&path).map(Some).map_err(|error| {
+            CliError::usage(format!(
+                "invalid --admission-log {}: {error}",
+                path.display()
+            ))
+        }),
+        None => Ok(std::env::home_dir().map(|home| home.join(ADMISSION_LOG))),
+    }
+}
+
+fn slo_lines(slo: &ActivitySloSummary) -> Vec<String> {
+    let ratio = (slo.zero_active_eligible_ratio).map_or("unknown".to_owned(), |ratio| {
+        format!("{:.1}%", ratio * 100.0)
+    });
+    let evidence = match slo.admission_log {
+        AdmissionLogStatus::Read => format!(
+            "{} admission records, {} malformed",
+            slo.admission_records, slo.malformed_records
+        ),
+        AdmissionLogStatus::NotGiven => "no admission log given".to_owned(),
+        AdmissionLogStatus::Unreadable => "admission log unreadable".to_owned(),
+    };
+    let work = &slo.refinements;
+    let counts = |counts: &std::collections::BTreeMap<String, u64>| {
+        let counts: Vec<_> = counts
+            .iter()
+            .map(|(name, n)| format!("{name}={n}"))
+            .collect();
+        if counts.is_empty() {
+            "none".to_owned()
+        } else {
+            counts.join(", ")
+        }
+    };
+    let mut lines = vec![
+        format!(
+            "  zero-lane idle: {ratio} ({:.1} of {:.1} eligible minutes; {:.1} minutes unknown; {evidence})",
+            slo.zero_active_eligible_minutes,
+            slo.all_in_session_eligible_minutes,
+            slo.unknown_minutes
+        ),
+        format!(
+            "  barrier delay: {:.1} minutes in {} event(s)",
+            slo.barrier_delay_minutes, slo.barrier_delay_events
+        ),
+        format!(
+            "  refinement attempts: {} ({} dry runs); outcomes: {}; failures: {}",
+            work.attempts,
+            work.dry_runs,
+            counts(&work.outcomes),
+            counts(&work.failure_codes)
+        ),
+    ];
+    for (stage, latency) in [
+        ("preview", work.preview),
+        ("apply", work.apply),
+        ("total", work.total),
+    ] {
+        if let Some(latency) = latency {
+            lines.push(format!(
+                "  refinement {stage}: median {} ms, p95 {} ms",
+                latency.median_ms, latency.p95_ms
+            ));
+        }
+    }
+    lines
 }
 
 pub(crate) fn run_activity(rpc: RpcOptions<'_>, args: ActivityArgs) -> Result<i32, CliError> {
@@ -75,6 +154,12 @@ pub(crate) fn run_activity(rpc: RpcOptions<'_>, args: ActivityArgs) -> Result<i3
         since: args.since,
         repo: args.repo,
         limit: args.limit,
+        slo: args.slo,
+        admission_log: if args.slo {
+            admission_log(args.admission_log)?
+        } else {
+            None
+        },
     };
     let raw = rpc.call_unary("activity.report", &params)?;
     let res: ActivityReportResult = serde_json::from_value(raw)
@@ -95,6 +180,7 @@ pub(crate) fn run_activity(rpc: RpcOptions<'_>, args: ActivityArgs) -> Result<i3
                 r.event_count
             ));
         }
+        lines.extend(res.slo.iter().flat_map(slo_lines));
         lines.join("\n")
     })
 }

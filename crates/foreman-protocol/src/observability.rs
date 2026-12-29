@@ -168,6 +168,97 @@ telemetry_enum! {
     }
 }
 
+telemetry_enum! {
+    /// How a refinement attempt ended.
+    RefineOutcome {
+        Applied,
+        /// A dry run that found nothing to fix.
+        DryRunOk,
+        /// The body was written, but not all labels.
+        Partial,
+        /// The draft has gaps or findings.
+        RefusedGaps,
+        /// The issue body changed, or the caller named no revision to compare it with.
+        RefusedConflict,
+        /// The issue cannot be refined now, whatever the draft says.
+        RefusedIneligible,
+        /// The draft is not the one that the verifier passed.
+        VerifierRejected,
+        Error,
+    }
+}
+
+telemetry_enum! {
+    /// Why a refinement attempt did not end as `applied` or `dry_run_ok`.
+    RefineFailureCode {
+        DraftMalformed,
+        DraftGaps,
+        DraftFindings,
+        DraftStale,
+        DraftUnverified,
+        RevisionUnverified,
+        RevisionStale,
+        BaseUnavailable,
+        IssueIneligible,
+        LabelWriteFailed,
+        BodyWriteUnconfirmed,
+        InvalidParams,
+        InvalidConfig,
+        NotFound,
+        Conflict,
+        GithubError,
+        GitError,
+        StoreError,
+        InternalError,
+    }
+}
+
+/// One finished `refine.apply` call. Holds no text of the issue or the draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefineAttemptSummary {
+    pub attempt_id: String,
+    pub repo: String,
+    pub issue: u64,
+    /// SHA-256 of the issue body that the draft was judged against.
+    pub body_revision: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub outcome: RefineOutcome,
+    pub failure_code: Option<RefineFailureCode>,
+    /// Time until the first write to GitHub, or the whole attempt if it wrote nothing.
+    pub preview_ms: u64,
+    pub apply_ms: Option<u64>,
+    pub total_ms: u64,
+    pub dry_run: bool,
+    pub gap_count: u64,
+    pub warning_count: u64,
+}
+
+/// Parameters of `observability.list_refine_attempts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ListRefineAttemptsParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Earliest `started_at_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+}
+
+/// Newest-first page of `observability.list_refine_attempts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRefineAttemptsResult {
+    pub cutoff_ms: i64,
+    pub attempts: Vec<RefineAttemptSummary>,
+    pub next_cursor: Option<String>,
+}
+
 /// Parameters of `observability.list_generations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

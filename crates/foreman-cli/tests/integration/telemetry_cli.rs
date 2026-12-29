@@ -35,12 +35,7 @@ fn listing(
 
 fn host(lanes: Vec<Value>, jobs: Vec<Value>, assessments: Vec<Value>) -> Host {
     Host::new()
-        .foremand(listing(
-            "observability.list_generations",
-            "generations",
-            "started_at_ms",
-            lanes,
-        ))
+        .foremand(foremand(lanes, Vec::new()))
         .reviewer(listing("reviewer.list_jobs", "jobs", "order_ts_ms", jobs))
         .qa(listing(
             "qa.list_assessments",
@@ -48,6 +43,92 @@ fn host(lanes: Vec<Value>, jobs: Vec<Value>, assessments: Vec<Value>) -> Host {
             "started_at_ms",
             assessments,
         ))
+}
+
+fn attempt(changes: Value) -> Value {
+    let mut row = json!({
+        "attempt_id": ATTEMPT, "repo": "acme/app", "issue": 7, "body_revision": "leak-revision",
+        "started_at_ms": 500, "finished_at_ms": 530, "outcome": "refused_gaps",
+        "failure_code": "draft_gaps", "preview_ms": 30, "apply_ms": null, "total_ms": 30,
+        "dry_run": true, "gap_count": 2, "warning_count": 1,
+    });
+    let changes = changes.as_object().unwrap().clone();
+    row.as_object_mut().unwrap().extend(changes);
+    row
+}
+
+fn foremand(
+    lanes: Vec<Value>,
+    attempts: Vec<Value>,
+) -> impl Fn(&str, &Value) -> Result<Value, RpcError> + Send + Sync + 'static {
+    let lanes = listing(
+        "observability.list_generations",
+        "generations",
+        "started_at_ms",
+        lanes,
+    );
+    let op = "observability.list_refine_attempts";
+    let attempts = listing(op, "attempts", "started_at_ms", attempts);
+    move |called, params| {
+        if called == op {
+            attempts(called, params)
+        } else {
+            lanes(called, params)
+        }
+    }
+}
+
+#[test]
+fn refinement_attempts_are_merged_filtered_and_scrubbed() {
+    let host = Host::new().foremand(foremand(
+        vec![generation(json!({"started_at_ms": 3_000}))],
+        vec![
+            attempt(json!({"started_at_ms": 4_000, "repo": "acme/web"})),
+            attempt(json!({"started_at_ms": 3_000, "outcome": "applied", "failure_code": null})),
+            attempt(json!({})),
+        ],
+    ));
+    let export = |args: &[&str]| {
+        let (status, out, err) = host.run(&[&["telemetry", "export"][..], args].concat());
+        assert_eq!(status, Some(EXIT_OK), "{err}");
+        assert!(!out.contains("leak"), "{out}");
+        records(&out)
+    };
+    let kinds = |rows: &[Value]| -> Vec<bool> {
+        rows.iter()
+            .map(|row| row["kind"] == "refine_attempt")
+            .collect()
+    };
+    let all = export(&[]);
+    assert_eq!(kinds(&all), [true, false, true, true]);
+    let expected = json!({
+        "schema_version": 1, "kind": "refine_attempt", "repo": "acme/app", "issue": 7,
+        "attempt_id": ATTEMPT, "dry_run": true, "outcome": "refused_gaps",
+        "failure_code": "draft_gaps", "started_at_ms": 500, "ended_at_ms": 530,
+        "duration_ms": 30, "phases_ms": {"preview_ms": 30, "apply_ms": null}, "gap_count": 2,
+        "warning_count": 1,
+    });
+    assert_eq!(all[3], expected);
+    assert_eq!(kinds(&export(&["--last", "1"])), [true]);
+    assert_eq!(kinds(&export(&["--repo", "acme/web"])), [true]);
+    let since = export(&["--since", "1970-01-01T00:00:03Z"]);
+    assert_eq!(kinds(&since), [true, false, true]);
+    let scrubbed = export(&["--scrub-repo-names"]);
+    assert!(scrubbed.iter().all(|row| !row.to_string().contains("acme")));
+}
+
+#[test]
+fn an_older_foremand_exports_without_refinement_attempts() {
+    let lanes = vec![generation(json!({}))];
+    let host = Host::new().foremand(listing(
+        "observability.list_generations",
+        "generations",
+        "started_at_ms",
+        lanes,
+    ));
+    let (status, out, err) = host.run(&["telemetry", "export"]);
+    assert_eq!((status, records(&out).len()), (Some(EXIT_OK), 1), "{err}");
+    assert!(err.contains("refinement attempts"), "{err}");
 }
 
 fn records(output: &str) -> Vec<Value> {
@@ -509,12 +590,14 @@ fn a_listing_that_breaks_off_or_repeats_itself_fails_the_export() {
     let row = |at: i64| generation(json!({"started_at_ms": at}));
     let next = |cursor: &str, rows: Value| json!({"cutoff_ms": 0, "generations": rows, "next_cursor": cursor});
     for name in ["refused", "repeated", "empty"] {
-        let host = Host::new().foremand(move |_, params| match (params["cursor"].as_str(), name) {
-            (None, _) => Ok(next("1", json!([row(5_000)]))),
-            (_, "refused") => Err(RpcError::new("internal_error", "no")),
-            (_, "repeated") => Ok(next("1", json!([row(5_000)]))),
-            _ => Ok(next("2", json!([]))),
-        });
+        let host =
+            Host::new().foremand(move |op, params| match (params["cursor"].as_str(), name) {
+                _ if op != "observability.list_generations" => unknown_op(op),
+                (None, _) => Ok(next("1", json!([row(5_000)]))),
+                (_, "refused") => Err(RpcError::new("internal_error", "no")),
+                (_, "repeated") => Ok(next("1", json!([row(5_000)]))),
+                _ => Ok(next("2", json!([]))),
+            });
         let file = host.home.join("partial.jsonl");
         let args = ["telemetry", "export", "--out", file.to_str().unwrap()];
         let (status, _, err) = host.run(&args);

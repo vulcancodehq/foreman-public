@@ -1,4 +1,4 @@
-//! Founder-only reads of lane generations. Every page, envelope and cursor included, stays within
+//! Founder-only reads of lane generations and refinement attempts. Every page, envelope and cursor included, stays within
 //! the caller's byte budget, and so does every error.
 
 use base64::Engine as _;
@@ -6,12 +6,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use foreman_git::RepoSlug;
 use foreman_protocol::observability::{
     ERR_PAGE_TOO_SMALL, LaneDetailParams, LaneDetailResult, ListGenerationsParams,
-    ListGenerationsResult, MAX_GENERATIONS_PAGE, MIN_OBSERVABILITY_RESPONSE_BYTES,
+    ListGenerationsResult, ListRefineAttemptsParams, ListRefineAttemptsResult,
+    MAX_GENERATIONS_PAGE, MIN_OBSERVABILITY_RESPONSE_BYTES,
 };
 use foreman_protocol::{
     ERR_NOT_FOUND, MAX_CONTROL_FRAME_BYTES, RpcError, RpcResponse, parse_strict_params,
 };
-use foreman_store::{GenerationFilter, GenerationPosition, LaneDetailItem, LaneDetailPosition};
+use foreman_store::{
+    GenerationFilter, GenerationPosition, LaneDetailItem, LaneDetailPosition, RefineAttemptPosition,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,9 +28,9 @@ use crate::error::ERR_INVALID_PARAMS;
 const DEFAULT_PAGE: u32 = 50;
 
 #[derive(Serialize, Deserialize)]
-struct ListCursor {
+struct ListCursor<P> {
     cutoff_ms: i64,
-    after: GenerationPosition,
+    after: P,
 }
 
 pub(super) async fn dispatch_observability(
@@ -43,6 +46,10 @@ pub(super) async fn dispatch_observability(
     let result = match op {
         "observability.list_generations" => match parse_strict_params(params, op) {
             Ok(params) => list_generations(core, params).await,
+            Err(error) => Err(error),
+        },
+        "observability.list_refine_attempts" => match parse_strict_params(params, op) {
+            Ok(params) => list_refine_attempts(core, params).await,
             Err(error) => Err(error),
         },
         "observability.lane_detail" => match parse_strict_params(params, op) {
@@ -65,20 +72,10 @@ fn fit_error(op: &str, error: RpcError, budget: usize) -> RpcError {
 }
 
 async fn list_generations(core: &DaemonCore, p: ListGenerationsParams) -> Result<Value, RpcError> {
-    let limit = p.limit.unwrap_or(DEFAULT_PAGE);
-    if !(1..=MAX_GENERATIONS_PAGE).contains(&limit) {
-        return Err(invalid(format!("limit not in 1-{MAX_GENERATIONS_PAGE}")));
-    }
+    let limit = page_limit(p.limit)?;
     let budget = response_budget(p.max_response_bytes)?;
-    let repo = p
-        .repo
-        .map(|repo| RepoSlug::parse(&repo).map(|slug| slug.canonical_key()))
-        .transpose()
-        .map_err(|error| map_err(error.into()))?;
-    let (cutoff_ms, after) = match p.cursor.as_deref().map(decode_cursor).transpose()? {
-        Some(ListCursor { cutoff_ms, after }) => (cutoff_ms, Some(after)),
-        None => (core.clock.now_utc().timestamp_millis(), None),
-    };
+    let repo = repo_key(p.repo)?;
+    let (cutoff_ms, after) = list_start(core, p.cursor.as_deref())?;
     let filter = GenerationFilter {
         repo,
         issue: p.issue,
@@ -87,7 +84,6 @@ async fn list_generations(core: &DaemonCore, p: ListGenerationsParams) -> Result
         role: p.role,
         since_ms: p.since_ms,
     };
-    let limit = limit as usize;
     let rows = core
         .store
         .list_lane_generations(filter, cutoff_ms, after, limit + 1)
@@ -110,6 +106,63 @@ async fn list_generations(core: &DaemonCore, p: ListGenerationsParams) -> Result
             generations: page.to_vec(),
             next_cursor,
         })
+    })
+}
+
+async fn list_refine_attempts(
+    core: &DaemonCore,
+    p: ListRefineAttemptsParams,
+) -> Result<Value, RpcError> {
+    let limit = page_limit(p.limit)?;
+    let budget = response_budget(p.max_response_bytes)?;
+    let repo = repo_key(p.repo)?;
+    let (cutoff_ms, after) = list_start(core, p.cursor.as_deref())?;
+    let rows = core
+        .store
+        .list_refine_attempts((repo, p.since_ms), cutoff_ms, after, limit + 1)
+        .await
+        .map_err(|error| map_err(error.into()))?;
+    fit_page(&rows, limit, budget, |page, continues| {
+        let next_cursor = match page.last().filter(|_| continues) {
+            Some(last) => Some(encode_cursor(&ListCursor {
+                cutoff_ms,
+                after: RefineAttemptPosition {
+                    started_at_ms: last.started_at_ms,
+                    attempt_id: last.attempt_id.clone(),
+                },
+            })?),
+            None => None,
+        };
+        to_value(ListRefineAttemptsResult {
+            cutoff_ms,
+            attempts: page.to_vec(),
+            next_cursor,
+        })
+    })
+}
+
+fn page_limit(limit: Option<u32>) -> Result<usize, RpcError> {
+    let limit = limit.unwrap_or(DEFAULT_PAGE);
+    if !(1..=MAX_GENERATIONS_PAGE).contains(&limit) {
+        return Err(invalid(format!("limit not in 1-{MAX_GENERATIONS_PAGE}")));
+    }
+    Ok(limit as usize)
+}
+
+fn repo_key(repo: Option<String>) -> Result<Option<String>, RpcError> {
+    repo.map(|repo| RepoSlug::parse(&repo).map(|slug| slug.canonical_key()))
+        .transpose()
+        .map_err(|error| map_err(error.into()))
+}
+
+/// Returns the cutoff of the listing and the position after which its page starts.
+fn list_start<P: DeserializeOwned>(
+    core: &DaemonCore,
+    cursor: Option<&str>,
+) -> Result<(i64, Option<P>), RpcError> {
+    Ok(match cursor.map(decode_cursor).transpose()? {
+        Some(ListCursor { cutoff_ms, after }) => (cutoff_ms, Some(after)),
+        None => (core.clock.now_utc().timestamp_millis(), None),
     })
 }
 

@@ -10,6 +10,7 @@ use foreman_contract::schema::validate_command_result;
 use foreman_contract::sha256::sha256_hex;
 use foreman_git::{BaseTreeManager, RepoSlug};
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
+use foreman_protocol::observability::{RefineAttemptSummary, RefineFailureCode, RefineOutcome};
 use foreman_protocol::{
     AuthorityAction, AuthorityBasis, AuthorityGrantParams, AuthorityRevokeParams, DesignMode,
     DesignParams, ERR_FORBIDDEN, IssueRelationKind, LaneState, MAX_CONTROL_FRAME_BYTES,
@@ -209,6 +210,23 @@ Source: synthetic tracker #42
 Filed on 2026-01-02 at the founder's request
 ";
 
+async fn attempts(core: &DaemonCore) -> Vec<RefineAttemptSummary> {
+    let listed = (core.store).list_refine_attempts((None, None), i64::MAX, None, 100);
+    listed.await.unwrap()
+}
+
+/// Removes and returns the outcomes of the recorded attempts, in no particular order.
+async fn take_outcomes(core: &DaemonCore) -> Vec<(RefineOutcome, Option<RefineFailureCode>)> {
+    let rows = attempts(core).await;
+    core.store
+        .write_tx(|tx| Ok(tx.execute("DELETE FROM refine_attempts", [])?))
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| (row.outcome, row.failure_code))
+        .collect()
+}
+
 async fn apply_verified(
     core: &Arc<DaemonCore>,
     mut request: RefineApplyParams,
@@ -289,7 +307,6 @@ async fn refine_apply_refuses_unverified_drafts_and_unconfirmed_revisions()
     let edited = format!("{draft}\n");
     let live = sha256_hex(VISUAL_ISSUE_BODY.as_bytes());
     let stale = "0".repeat(64);
-
     for (name, dry_run, revision, rule) in [
         ("live, no revision", false, None, "revision-unverified: "),
         (
@@ -312,6 +329,13 @@ async fn refine_apply_refuses_unverified_drafts_and_unconfirmed_revisions()
         assert_eq!(result.action, RefineAction::Refused, "{name}");
         assert!(result.reasons[0].starts_with(rule), "{name}: {result:?}");
         assert_eq!(writer.write_count(), writes_before, "{name}");
+        let code = if revision.is_some() {
+            RefineFailureCode::RevisionStale
+        } else {
+            RefineFailureCode::RevisionUnverified
+        };
+        let expected = [(RefineOutcome::RefusedConflict, Some(code))];
+        assert_eq!(take_outcomes(&core).await, expected, "{name}");
     }
 
     for (name, dry_run, body, digest, expected) in [
@@ -383,6 +407,21 @@ async fn refine_apply_refuses_unverified_drafts_and_unconfirmed_revisions()
             expected == RefineAction::Applied && !dry_run,
             "{name}"
         );
+        let recorded = attempts(&core).await.remove(0);
+        assert_eq!(
+            (recorded.dry_run, recorded.apply_ms.is_some()),
+            (dry_run, wrote),
+            "{name}"
+        );
+        let expected = match (expected, dry_run) {
+            (RefineAction::Refused, _) => (
+                RefineOutcome::VerifierRejected,
+                Some(RefineFailureCode::DraftUnverified),
+            ),
+            (_, true) => (RefineOutcome::DryRunOk, None),
+            (_, false) => (RefineOutcome::Applied, None),
+        };
+        assert_eq!(take_outcomes(&core).await, [expected], "{name}");
     }
     Ok(())
 }
@@ -478,6 +517,8 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
         failing.goal = Some(json!({}));
         assert!(apply_verified(&core, failing).await.is_err());
         assert_eq!(REFINE_EVENTS.take().len(), 1, "{name}");
+        let failed = (RefineOutcome::Error, Some(RefineFailureCode::InvalidParams));
+        assert_eq!(take_outcomes(&core).await, [failed], "{name}");
         let result = if name == "unverified" {
             handle_refine_apply(&core, request).await.unwrap()
         } else {
@@ -503,6 +544,13 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
             "applied": applied,
         })];
         assert_eq!(REFINE_EVENTS.take(), expected, "{name}: {result:?}");
+        let code = match name {
+            "malformed" => RefineFailureCode::DraftMalformed,
+            "gap" | "path outside the fixed words" => RefineFailureCode::DraftGaps,
+            _ => continue,
+        };
+        let refused = [(RefineOutcome::RefusedGaps, Some(code))];
+        assert_eq!(take_outcomes(&core).await, refused, "{name}");
     }
 }
 
@@ -3099,6 +3147,16 @@ lane:
             RefineAction::Partial,
             "{interruption:?}: {partial_res:?}"
         );
+        let recorded = attempts(&core).await;
+        assert!(
+            recorded.iter().any(|row| row.apply_ms.is_some()
+                && (row.outcome, row.failure_code)
+                    == (
+                        RefineOutcome::Partial,
+                        Some(RefineFailureCode::LabelWriteFailed)
+                    )),
+            "{interruption:?}: {recorded:?}"
+        );
         assert!(
             partial_res
                 .reasons
@@ -4659,7 +4717,12 @@ lane:
     );
     assert_eq!(comparison_reads(&writer), 1);
     assert_eq!(writer.write_count(), 0);
-    assert_eq!(sqlite_changes(&core).await, changes_before);
+    let stored = attempts(&core).await.len() as u64;
+    let attempts_only = async || {
+        let recorded = attempts(&core).await.len() as u64 - stored + 1;
+        sqlite_changes(&core).await == changes_before + recorded
+    };
+    assert!(attempts_only().await);
 
     let watched_comparison = json!({
         "status": "ahead",
@@ -4702,7 +4765,17 @@ lane:
         writer.clear_faults();
         assert_eq!(comparison_reads(&writer), reads);
         assert_eq!(writer.write_count(), 0);
-        assert_eq!(sqlite_changes(&core).await, changes_before);
+        assert!(attempts_only().await);
+        let stale = (
+            RefineOutcome::RefusedGaps,
+            Some(RefineFailureCode::DraftStale),
+        );
+        let newest = attempts(&core).await;
+        assert!(
+            newest
+                .iter()
+                .any(|row| (row.outcome, row.failure_code) == stale)
+        );
     }
 
     writer.state().issues.get_mut("I_acme/app#60").unwrap().node["issueType"] =

@@ -17,8 +17,9 @@ use foreman_ipc::peer::{
 use foreman_ipc::{IpcError, SyncRpcConfig, SyncUnixRpcClient, current_euid, non_empty_os_path};
 use foreman_protocol::observability::{
     AssessmentSummary, CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationSummary, ListAssessmentsResult,
-    ListGenerationsResult, ListJobsResult, MAX_GENERATIONS_PAGE, MAX_SIDECAR_PAGE,
-    ReviewJobSummary, TranscriptMode, TranscriptPage, TranscriptStatus,
+    ListGenerationsResult, ListJobsResult, ListRefineAttemptsResult, MAX_GENERATIONS_PAGE,
+    MAX_SIDECAR_PAGE, RefineAttemptSummary, ReviewJobSummary, TranscriptMode, TranscriptPage,
+    TranscriptStatus,
 };
 use foreman_protocol::redact::{MAX_ENCODED_RECORD_BYTES, neutralize_controls};
 use foreman_protocol::{EXIT_USAGE_OR_ERROR, RepoSlug, SocketEndpoint, StatusParams};
@@ -40,7 +41,7 @@ pub(crate) const MAX_PAGE_LINES: u32 = 2_000;
 /// Most bytes of records in one page. Any stored record fits.
 const TRANSCRIPT_PAGE_BYTES: usize = 2 * MAX_ENCODED_RECORD_BYTES;
 
-/// Rows of a listing in one page. An export holds a page of each of three listings.
+/// Rows of a listing in one page. An export holds a page of each of its listings.
 pub(crate) const MAX_PAGE_ROWS: u32 = 100;
 
 const _: () = assert!(MAX_PAGE_ROWS <= MAX_GENERATIONS_PAGE && MAX_PAGE_ROWS <= MAX_SIDECAR_PAGE);
@@ -345,6 +346,24 @@ impl Row for GenerationSummary {
 
     fn key(&self) -> Key<'_> {
         (self.started_at_ms, &self.attempt_id, self.generation)
+    }
+
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+}
+
+impl Row for RefineAttemptSummary {
+    const SERVICE: Service = Service::Foremand;
+    const OP: &'static str = "observability.list_refine_attempts";
+    type Page = ListRefineAttemptsResult;
+
+    fn split(page: Self::Page) -> (Vec<Self>, Option<String>) {
+        (page.attempts, page.next_cursor)
+    }
+
+    fn key(&self) -> Key<'_> {
+        (self.started_at_ms, &self.attempt_id, 0)
     }
 
     fn repo(&self) -> &str {

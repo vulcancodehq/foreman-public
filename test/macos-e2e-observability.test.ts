@@ -78,6 +78,14 @@ const telemetryRecords = () => ({
     ),
     phases_ms: fields("provision_ms=1 spawn_ms= first_observed_pr_ms="),
   },
+  refine: {
+    ...fields(
+      `schema_version=1 kind=refine_attempt issue=6 attempt_id=${ID} outcome=refused_gaps failure_code=draft_gaps started_at_ms=1000 ended_at_ms=1030 duration_ms=30 gap_count=1 warning_count=0`,
+    ),
+    repo: `repo-${sha256(FIXTURE_REPO).slice(0, 12)}`,
+    dry_run: true,
+    phases_ms: fields("preview_ms=30 apply_ms="),
+  },
 });
 
 const ROW = '{"text":"synthetic"}\n';
@@ -172,8 +180,10 @@ const judge = (...records: object[]) => {
 };
 
 test("a telemetry export breaks the rule that its defect concerns", () => {
-  const { qa, review, lane } = telemetryRecords();
+  const { qa, review, lane, refine } = telemetryRecords();
   assert.deepEqual(judge(qa, review, lane), []);
+  assert.deepEqual(judge(qa, review, lane, refine), []);
+  assert.deepEqual(judge(refine, qa, review, lane), [ORDERED]);
   for (const [change, rules] of [
     [{ schema_version: 2 }, ["every record has schema version 1"]],
     [{ started_at_ms: 2_001 }, [ORDERED]],
@@ -236,6 +246,8 @@ const ALWAYS_SET = {
   review:
     "schema_version kind repo pr job_id reviewer_id job_kind scope round state discussion_exchanges capture_status findings_by_severity.low findings_by_severity.medium findings_by_severity.high findings_by_severity.blocker resolutions_by_disposition.fix resolutions_by_disposition.discuss resolutions_by_disposition.withdrawn resolutions_by_disposition.maintained resolutions_by_disposition.resolved verifier_decisions.kept verifier_decisions.rejected verifier_decisions.duplicate",
   lane: "schema_version kind repo issue attempt_id attempt_num generation route account harness started_at_ms phases_ms current_lane_state capture_status",
+  refine:
+    "schema_version kind repo issue attempt_id dry_run outcome started_at_ms ended_at_ms duration_ms phases_ms phases_ms.preview_ms gap_count warning_count",
 };
 
 /** Every field of a record by its path, with a copy of the record that holds another value there. */
@@ -259,7 +271,7 @@ test("each telemetry field accepts only values of its own type", () => {
       DOCUMENTED,
     );
 
-  for (const kind of ["qa", "review", "lane"] as const) {
+  for (const kind of ["qa", "review", "lane", "refine"] as const) {
     const required = new Set(ALWAYS_SET[kind].split(" "));
     assert.ok(isDocumented(records[kind]), kind);
     for (const { field, set } of variantsOf(records[kind])) {
@@ -278,7 +290,7 @@ test("each telemetry field accepts only values of its own type", () => {
         "arbitrary",
       ];
       const accepted = wrong.filter((value) => isDocumented(set(value)));
-      assert.deepEqual(accepted, [], name);
+      assert.deepEqual(accepted, field === "dry_run" ? [true] : [], name);
     }
   }
 });

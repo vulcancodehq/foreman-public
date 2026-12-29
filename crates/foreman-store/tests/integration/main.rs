@@ -5,4 +5,5 @@ mod lanes_events_governance;
 mod migrations_and_schema;
 mod qa_assessments;
 mod qa_store;
+mod refine_attempts;
 mod tracker_and_cte;

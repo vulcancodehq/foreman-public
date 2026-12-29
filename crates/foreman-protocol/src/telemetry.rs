@@ -15,8 +15,8 @@ use crate::models::HarnessKind;
 use crate::observability::{
     AssessmentStatus, AssessmentSummary, AssessmentTargetKind, CaptureStatus, CorrelationSource,
     DispositionCounts, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute,
-    GenerationSummary, ParkDisposition, QaPhases, ReviewJobSummary, ReviewPhases, SeverityCounts,
-    StreamMetrics, VerifierCounts,
+    GenerationSummary, ParkDisposition, QaPhases, RefineAttemptSummary, RefineFailureCode,
+    RefineOutcome, ReviewJobSummary, ReviewPhases, SeverityCounts, StreamMetrics, VerifierCounts,
 };
 use crate::types::LaneState;
 use crate::wire_enum;
@@ -289,11 +289,34 @@ struct QaAssessmentRecord {
 }
 
 #[derive(Debug, Serialize)]
+struct RefineStages {
+    preview_ms: u64,
+    apply_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct RefineAttemptRecord {
+    repo: String,
+    issue: u64,
+    attempt_id: Uuid,
+    dry_run: bool,
+    outcome: RefineOutcome,
+    failure_code: Option<RefineFailureCode>,
+    started_at_ms: i64,
+    ended_at_ms: i64,
+    duration_ms: u64,
+    phases_ms: RefineStages,
+    gap_count: u64,
+    warning_count: u64,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Body {
     LaneGeneration(Box<LaneGenerationRecord>),
     ReviewJob(Box<ReviewJobRecord>),
     QaAssessment(Box<QaAssessmentRecord>),
+    RefineAttempt(Box<RefineAttemptRecord>),
 }
 
 /// One exported line. Only [`TelemetryExporter`] makes one, so it holds no stored free text.
@@ -458,6 +481,28 @@ impl TelemetryExporter {
             bytes_dropped: row.bytes_dropped,
         };
         Some(Body::QaAssessment(Box::new(record)).into())
+    }
+
+    /// Returns `None` if the row's repository or ID is not valid.
+    pub fn refine_attempt(&self, row: &RefineAttemptSummary) -> Option<TelemetryExportRecord> {
+        let record = RefineAttemptRecord {
+            repo: self.repo(&row.repo)?,
+            issue: row.issue,
+            attempt_id: uuid(&row.attempt_id)?,
+            dry_run: row.dry_run,
+            outcome: row.outcome,
+            failure_code: row.failure_code,
+            started_at_ms: row.started_at_ms,
+            ended_at_ms: row.finished_at_ms,
+            duration_ms: row.total_ms,
+            phases_ms: RefineStages {
+                preview_ms: row.preview_ms,
+                apply_ms: row.apply_ms,
+            },
+            gap_count: row.gap_count,
+            warning_count: row.warning_count,
+        };
+        Some(Body::RefineAttempt(Box::new(record)).into())
     }
 }
 

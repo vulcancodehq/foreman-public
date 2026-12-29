@@ -805,22 +805,30 @@ A daemon that is missing or refuses a request only causes a warning. A daemon th
 foreman telemetry export [--last <N>] [--repo <REPO>] [--since <TIME>] [--scrub-repo-names] [--out <NEW_FILE>]
 ```
 
-Writes one JSON object per line for each lane generation, review job and Visual QA assessment, newest first. The records hold metadata only and are meant for analysis on another host.
+Writes one JSON object per line for each lane generation, review job, Visual QA assessment and refinement attempt, newest first. The records hold metadata only and are meant for analysis on another host.
 
 - `--last <N>` stops after the newest `N` records of all kinds together.
 - `--since <TIME>` takes an ISO 8601 time with an offset, or a date, which starts at midnight UTC.
 - `--scrub-repo-names` replaces each repository by `repo-` and 12 digits of a SHA-256 hash of its name. The pseudonym is the same in every export, so someone who guesses a name can confirm it.
 - `--out` creates a new `0600` file. It refuses any existing path, a path that ends in `/` or `/.`, and the same links and ACLs as [foreman debug-bundle](#foreman-debug-bundle). It then prints the number of records, or with `--json` an object with `path`, `records` and `unavailable`.
 
-Records are ordered by `started_at_ms` for generations and assessments, and by admission for review jobs, also those that never started. `--since` compares the same times.
+Records are ordered by `started_at_ms` for generations, assessments and refinement attempts, and by admission for review jobs, also those that never started. `--since` compares the same times.
 
-Every record has `schema_version` (`1`), `kind`, `repo`, `pr`, `harness`, `model`, `effort`, `started_at_ms`, `ended_at_ms`, `duration_ms`, `phases_ms` and `capture_status`. An unknown or unmeasured value is `null`, never `0`. The other fields depend on `kind`:
+Every record has `schema_version` (`1`), `kind`, `repo`, `started_at_ms`, `ended_at_ms`, `duration_ms` and `phases_ms`. Every record except a `refine_attempt` also has `pr`, `harness`, `model`, `effort` and `capture_status`. An unknown or unmeasured value is `null`, never `0`. The other fields depend on `kind`:
 
 | `kind`            | Other fields                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `lane_generation` | `issue`, `attempt_id`, `attempt_num`, `generation`, `role`, `skill`, `route`, `account`, `provider`, `current_lane_state`, `outcome`, `exit_code`, `park_disposition`, `rounds_reported`, `followups_count`, `peak_input_tokens`, `context_window_tokens`, `auto_compact_tokens`, `compaction_count`, `uncached_input_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `output_tokens`, `bytes_captured`, `bytes_dropped` |
 | `review_job`      | `head_sha`, `origin_issue`, `origin_attempt_id`, `corr_issue`, `corr_attempt_id`, `corr_source`, `loop_id`, `job_id`, `reviewer_id`, `job_kind`, `scope`, `round`, `state`, `verdict`, `admitted_at_ms`, `findings_by_severity`, `resolutions_by_disposition`, `verifier_decisions`, `discussion_exchanges`, `error_code`, `transcript_bytes`, `bytes_dropped`                                                                          |
 | `qa_assessment`   | `head_sha`, `corr_issue`, `corr_attempt_id`, `corr_source`, `assessment_id`, `target_kind`, `status`, `screens_total`, `screens_passed`, `screens_failed`, `vision_invoked`, `error_code`, `transcript_bytes`, `bytes_dropped`                                                                                                                                                                                                          |
+| `refine_attempt`  | `issue`, `attempt_id`, `dry_run`, `outcome`, `failure_code`, `gap_count`, `warning_count`                                                                                                                                                                                                                                                                                                                                               |
+
+A `refine_attempt` is one `foreman refine --apply` call that named a valid repository and issue, also a dry run or a refused one:
+
+- `outcome` is `applied`, `dry_run_ok`, `partial` (the body was written, but not all labels), `refused_gaps`, `refused_conflict`, `refused_ineligible`, `verifier_rejected` (the draft is not the one that was verified) or `error`.
+- `failure_code` names the cause from a fixed list, and is `null` for `applied` and `dry_run_ok`.
+- `phases_ms.preview_ms` ends at the first write to GitHub, and `phases_ms.apply_ms` is `null` if there was none.
+- Foreman keeps attempts for 90 days. An older `foremand` that records none is named on stderr, and the export goes on.
 
 The token fields of a generation hold what its harness reported in its output:
 
@@ -1154,10 +1162,19 @@ Manages bounded performance measurement tickets, atomic claims, versioned observ
 #### foreman activity
 
 ```sh
-foreman activity [--since <ISO|DATE>] [--repo <REPO>] [--limit <N>] [--json]
+foreman activity [--since <ISO|DATE>] [--repo <REPO>] [--limit <N>] [--slo [--admission-log <PATH>]] [--json]
 ```
 
 Summarizes bounded lane and event activity across repositories (or one `--repo`) from `--since` (`YYYY-MM-DD` or RFC 3339, default last 24h), capped by `--limit` (`1..=1000`, default `200`). Reports `truncated` when capped.
+
+`--slo` adds an `slo` object that measures how long eligible work had no running lane. It joins the admission records in the `foremand` log with stored lane generations, events and refinement attempts, and `--limit` does not apply to it. `--admission-log` names another log than `~/Library/Logs/foreman/foremand.out.log`; `foremand` reads it.
+
+- An admission record is valid until the next record of the same session, if that follows within 31 minutes. All other time counts only as `unknown_minutes`. A malformed record also ends the interval before it, of its own session or, if it names none, of every session. Overlapping sessions of a repository count once, and minutes add up over repositories.
+- Time counts as eligible while a session has issues to launch or refine. A paused session, or one whose drafts are all exhausted, has none. If the plan holds an issue and admits none, the record does not tell whether other work was possible, so that time is unknown.
+- `zero_active_eligible_ratio` is `zero_active_eligible_minutes` divided by `all_in_session_eligible_minutes`. It is `null`, not `0`, when no eligible minute is known.
+- `barrier_delay_minutes` and `barrier_delay_events` count the time in which an issue that the plan had admitted to a free slot was not launched while another issue was being refined.
+- `admission_log` is `read`, `not_given` or `unreadable`. `admission_records` and `malformed_records` count its records; the malformed ones cover the whole log, for every repository.
+- `refinements` counts the attempts that started in the window by outcome and failure code, with the median and 95th percentile of each stage.
 
 #### foreman project-sync
 

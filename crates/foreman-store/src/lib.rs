@@ -11,6 +11,7 @@ pub mod lanes;
 pub mod migrations;
 pub mod qa;
 pub mod qa_assessments;
+pub mod refine_attempts;
 pub mod repos;
 pub mod scheduler;
 pub mod sidecar;
@@ -59,6 +60,7 @@ pub use qa_assessments::{
     QaAssessmentPosition, QaTranscriptUse, ScreenResult, UnfinishedScreen,
     interrupt_qa_assessments_on,
 };
+pub use refine_attempts::RefineAttemptPosition;
 pub use repos::{RepoRecord, RepoRegistration};
 #[cfg(any(test, feature = "test-support"))]
 pub use scheduler::HostPressureSampleRecord;

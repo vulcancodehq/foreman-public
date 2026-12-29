@@ -1,4 +1,4 @@
-//! `foreman telemetry export`: metadata-only records of lanes, reviews and assessments as JSONL.
+//! `foreman telemetry export`: metadata-only records of the daemons' work as JSONL.
 
 use std::cmp::Reverse;
 use std::io::{BufWriter, Write};
@@ -7,12 +7,12 @@ use chrono::{DateTime, NaiveDate, NaiveTime};
 use foreman_host_config::models::{ALL_EFFORTS, find_model};
 use foreman_host_config::providers::is_valid_provider_id;
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
-use foreman_protocol::EXIT_OK;
 use foreman_protocol::observability::{
     AssessmentSummary, GenerationSummary, ListAssessmentsParams, ListGenerationsParams,
-    ListJobsParams, ReviewJobSummary,
+    ListJobsParams, ListRefineAttemptsParams, RefineAttemptSummary, ReviewJobSummary,
 };
 use foreman_protocol::telemetry::{ExportCatalogue, TelemetryExportRecord, TelemetryExporter};
+use foreman_protocol::{ERR_UNKNOWN_OP, EXIT_OK};
 use serde_json::json;
 
 use crate::history::{HistoryError, Listing, MAX_PAGE_ROWS, Row, Service, parse_repo};
@@ -93,11 +93,12 @@ fn write_records(
     Ok(written)
 }
 
-/// The three listings, of which each holds one page.
+/// The listings, of which each holds one page.
 struct Feeds {
     lanes: Option<Listing<GenerationSummary>>,
     assessments: Option<Listing<AssessmentSummary>>,
     reviews: Option<Listing<ReviewJobSummary>>,
+    refinements: Option<Listing<RefineAttemptSummary>>,
     since_ms: Option<i64>,
     unavailable: Vec<Service>,
 }
@@ -128,7 +129,7 @@ impl Feeds {
         };
         let assessments = available(Listing::open(rpc, &assessments), &mut failures)?;
         let reviews = ListJobsParams {
-            repo,
+            repo: repo.clone(),
             since_ms,
             limit,
             ..ListJobsParams::default()
@@ -141,6 +142,19 @@ impl Feeds {
                 reasons.join("; ")
             )));
         }
+        let refinements = ListRefineAttemptsParams {
+            repo,
+            since_ms,
+            limit,
+            ..ListRefineAttemptsParams::default()
+        };
+        let refinements = match lanes.as_ref().map(|_| Listing::open(rpc, &refinements)) {
+            Some(Err(error)) if error.remote_code() == Some(ERR_UNKNOWN_OP) => {
+                notice("exporting without refinement attempts: foremand is too old to list them");
+                None
+            }
+            listing => listing.transpose()?,
+        };
         for failure in &failures {
             notice(&format!("exporting without {failure}"));
         }
@@ -148,6 +162,7 @@ impl Feeds {
             lanes,
             assessments,
             reviews,
+            refinements,
             since_ms,
             unavailable: failures.iter().map(HistoryError::service).collect(),
         })
@@ -163,6 +178,7 @@ impl Feeds {
             head(&mut self.lanes, self.since_ms)?.map(|at| (at, Reverse(0))),
             head(&mut self.assessments, self.since_ms)?.map(|at| (at, Reverse(1))),
             head(&mut self.reviews, self.since_ms)?.map(|at| (at, Reverse(2))),
+            head(&mut self.refinements, self.since_ms)?.map(|at| (at, Reverse(3))),
         ]
         .into_iter()
         .flatten()
@@ -174,9 +190,11 @@ impl Feeds {
             Some((_, Reverse(1))) => {
                 take(&mut self.assessments)?.map(|row| (Service::Qad, exporter.qa_assessment(&row)))
             }
-            Some(_) => {
+            Some((_, Reverse(2))) => {
                 take(&mut self.reviews)?.map(|row| (Service::Reviewerd, exporter.review_job(&row)))
             }
+            Some(_) => take(&mut self.refinements)?
+                .map(|row| (Service::Foremand, exporter.refine_attempt(&row))),
         })
     }
 }

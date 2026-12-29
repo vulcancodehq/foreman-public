@@ -3,6 +3,7 @@
 //! `project.sync`) shared by `foreman-cli` and `foremand`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -194,6 +195,62 @@ pub struct ActivityReportParams {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Adds [`ActivityReportResult::slo`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slo: bool,
+    /// Absolute path of the `foremand` log that holds the admission evidence for `slo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_log: Option<PathBuf>,
+}
+
+wire_enum!(
+    /// Whether the admission evidence behind an SLO could be read.
+    "snake_case",
+    pub enum AdmissionLogStatus {
+        Read,
+        NotGiven,
+        Unreadable,
+    }
+);
+
+/// Nearest-rank latencies of the refinement attempts that reached a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityLatency {
+    pub median_ms: u64,
+    pub p95_ms: u64,
+}
+
+/// Refinement attempts that started in the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityRefinements {
+    pub attempts: u64,
+    pub dry_runs: u64,
+    pub outcomes: BTreeMap<String, u64>,
+    pub failure_codes: BTreeMap<String, u64>,
+    pub preview: Option<ActivityLatency>,
+    pub apply: Option<ActivityLatency>,
+    pub total: Option<ActivityLatency>,
+}
+
+/// How long eligible work had no running lane. Minutes add up over repositories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivitySloSummary {
+    pub admission_log: AdmissionLogStatus,
+    pub admission_records: u64,
+    pub malformed_records: u64,
+    pub zero_active_eligible_minutes: f64,
+    pub all_in_session_eligible_minutes: f64,
+    /// `None` if no eligible minute is known.
+    pub zero_active_eligible_ratio: Option<f64>,
+    /// Minutes of the window without valid evidence. Part of no other value.
+    pub unknown_minutes: f64,
+    /// Minutes in which an admitted launch waited while another issue was being refined.
+    pub barrier_delay_minutes: f64,
+    pub barrier_delay_events: u64,
+    pub refinements: ActivityRefinements,
 }
 
 /// Aggregate lane counts over an activity window.
@@ -235,7 +292,7 @@ pub struct ActivityRepoSummary {
 }
 
 /// Structured response for `activity.report`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivityReportResult {
     pub since: String,
@@ -248,6 +305,8 @@ pub struct ActivityReportResult {
     pub total_events: usize,
     pub repos: Vec<ActivityRepoSummary>,
     pub events: Vec<ActivityEventSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo: Option<ActivitySloSummary>,
 }
 
 /// Open pull request summary in a handover report.

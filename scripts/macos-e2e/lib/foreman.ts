@@ -224,11 +224,15 @@ const reviewerId: Field = (value) => {
   return digits !== undefined && BigInt(digits) <= MAX_SECONDARY;
 };
 
-const SHARED: Shape = {
-  ...each("schema_version", count),
-  ...each("ended_at_ms duration_ms bytes_dropped", optionalCount),
-  kind: oneOf("lane_generation review_job qa_assessment"),
+const EVERY_KIND: Shape = {
+  schema_version: count,
+  kind: oneOf("lane_generation review_job qa_assessment refine_attempt"),
   repo: matches(/^repo-[0-9a-f]{12}$/),
+};
+
+const SHARED: Shape = {
+  ...EVERY_KIND,
+  ...each("ended_at_ms duration_ms bytes_dropped", optionalCount),
   /** The export replaces the name of any model that is not in Foreman's catalogue by `custom`. */
   model: optional(
     memberOf([
@@ -339,7 +343,26 @@ const RECORDS: Readonly<Record<string, Field>> = {
       ),
     ),
   }),
+  refine_attempt: shaped({
+    ...EVERY_KIND,
+    ...each("issue started_at_ms ended_at_ms duration_ms", count),
+    ...each("gap_count warning_count", count),
+    attempt_id: uuid,
+    dry_run: (value) => typeof value === "boolean",
+    outcome: oneOf(
+      "applied dry_run_ok partial refused_gaps refused_conflict refused_ineligible verifier_rejected error",
+    ),
+    failure_code: optional(
+      oneOf(
+        "draft_malformed draft_gaps draft_findings draft_stale draft_unverified revision_unverified revision_stale base_unavailable issue_ineligible label_write_failed body_write_unconfirmed invalid_params invalid_config not_found conflict github_error git_error store_error internal_error",
+      ),
+    ),
+    phases_ms: shaped({ preview_ms: count, apply_ms: optionalCount }),
+  }),
 };
+
+/** The kinds that every run of the suite produces. It refines no issue. */
+const EXPECTED_KINDS = ["lane_generation", "review_job", "qa_assessment"];
 
 const isDocumented = (record: Fields) =>
   RECORDS[String(record.kind)]?.(record) === true;
@@ -373,9 +396,9 @@ export function telemetryRules(
     "every record has schema version 1": records.every(
       ({ schema_version }) => schema_version === 1,
     ),
-    "lanes, reviews and assessments are all present": Object.keys(
-      RECORDS,
-    ).every((kind) => kinds.has(kind)),
+    "lanes, reviews and assessments are all present": EXPECTED_KINDS.every(
+      (kind) => kinds.has(kind),
+    ),
     "each repository appears only as its pseudonym":
       records.every(({ repo }) => repo === PSEUDONYM) &&
       FIXTURE_REPO.split("/").every((name) => !content.includes(name)),

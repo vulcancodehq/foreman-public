@@ -1906,3 +1906,56 @@ fn cli_usage_validation_rejects_invalid_inputs_and_never_echoes_env_values() {
         assert!(!stderr.contains(secret_marker));
     }
 }
+
+#[test]
+fn activity_slo_sends_an_absolute_log_and_never_shows_an_unknown_ratio_as_zero() {
+    let server = MockUnixRpcServer::start("activity.sock", |op, params| {
+        assert_eq!(op, "activity.report");
+        let counts = json!({
+            "total": 0, "starting": 0, "running": 0, "parked_armed": 0, "resuming": 0,
+            "exited": 0, "merged": 0, "retired": 0,
+        });
+        let mut report = json!({
+            "since": "a", "until": "b", "limit": 200, "truncated": false, "total_lanes": counts,
+            "total_events": 0, "repos": [], "events": [],
+        });
+        if params["slo"] == true {
+            assert!(Path::new(params["admission_log"].as_str().unwrap()).is_absolute());
+            report["slo"] = json!({
+                "admission_log": "unreadable", "admission_records": 0, "malformed_records": 0,
+                "zero_active_eligible_minutes": 0.0, "all_in_session_eligible_minutes": 0.0,
+                "zero_active_eligible_ratio": null, "unknown_minutes": 60.0,
+                "barrier_delay_minutes": 0.0, "barrier_delay_events": 0,
+                "refinements": {
+                    "attempts": 0, "dry_runs": 0, "outcomes": {}, "failure_codes": {},
+                    "preview": null, "apply": null, "total": null,
+                },
+            });
+        } else {
+            assert_eq!(params, &json!({}));
+        }
+        Ok(report)
+    });
+    let run = |args: &[&str]| {
+        let output = Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .arg("activity")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), text)
+    };
+    let (status, text) = run(&["--slo", "--admission-log", "relative.log"]);
+    assert_eq!(status, Some(EXIT_OK));
+    assert!(text.contains("unknown") && !text.contains('%'), "{text}");
+    let (_, json) = run(&["--slo", "--json"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["slo"]["zero_active_eligible_ratio"], Value::Null);
+    let (_, plain) = run(&["--json"]);
+    let plain: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(plain.get("slo"), None);
+    let (status, _) = run(&["--admission-log", "x"]);
+    assert_eq!(status, Some(EXIT_USAGE_OR_ERROR));
+}

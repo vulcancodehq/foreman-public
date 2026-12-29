@@ -83,8 +83,9 @@ pub use models::{
     ALLOWED_AI_CREDENTIAL_ENV, HarnessKind, MAX_SESSION_ID_BYTES, is_valid_session_id,
 };
 pub use parity::{
-    ActivityEventSummary, ActivityLaneCounts, ActivityRepoSummary, ActivityReportParams,
-    ActivityReportResult, ConfigExplainRow, ConfigExplainStatus, HandoverFindingSummary,
+    ActivityEventSummary, ActivityLaneCounts, ActivityLatency, ActivityRefinements,
+    ActivityRepoSummary, ActivityReportParams, ActivityReportResult, ActivitySloSummary,
+    AdmissionLogStatus, ConfigExplainRow, ConfigExplainStatus, HandoverFindingSummary,
     HandoverGoalPause, HandoverIssueSummary, HandoverNoticeSummary, HandoverParams,
     HandoverPrSummary, HandoverQuestionSummary, HandoverReadyItem, HandoverRefinableItem,
     HandoverResult, IssueDerivedState, ProjectBoardStatus, ProjectSyncEntry, ProjectSyncOpKind,

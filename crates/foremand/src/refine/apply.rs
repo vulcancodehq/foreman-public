@@ -24,7 +24,7 @@ use super::visual::{
 };
 use crate::admin::handle_authority_check;
 use crate::core::DaemonCore;
-use crate::error::ForemandResult;
+use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::snapshot_builder::{base_names_commit, parse_goal_param};
 use crate::tracker_body::{added_amendments, amendment_notices, amendment_refusals, body_revision};
@@ -38,13 +38,16 @@ use foreman_contract::planner::state::stale_base_reasons;
 use foreman_contract::refine::check_body_choices;
 use foreman_contract::sha256::sha256_hex;
 use foreman_contract::snapshot::{Issue, Snapshot};
+use foreman_protocol::observability::{RefineAttemptSummary, RefineFailureCode, RefineOutcome};
 use foreman_protocol::{
     AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, RefineAction, RefineApplyParams,
     RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult, StagingReason,
 };
-use foreman_store::{IssueRecord, format_rfc3339_utc};
+use foreman_store::{IssueRecord, StoreError, format_rfc3339_utc};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
+use uuid::Uuid;
 
 use crate::tracker_body::DetectedAmendment;
 
@@ -54,16 +57,128 @@ pub async fn handle_refine_apply(
 ) -> ForemandResult<RefineResult> {
     let repo = norm_repo(&p.repo)?;
     require_pos(p.issue, "issue")?;
+    let started_at_ms = core.clock.now_utc().timestamp_millis();
+    let started = Instant::now();
+    let mut published = None;
+    let applied = apply_draft(core, &p, &repo, &mut published).await;
+    let total_ms = elapsed_ms(started, Instant::now());
+    let (outcome, failure_code) = classify(&applied);
+    let result = applied.as_ref().ok();
+    let attempt = RefineAttemptSummary {
+        attempt_id: Uuid::new_v4().to_string(),
+        repo,
+        issue: p.issue,
+        body_revision: result.and_then(|result| result.revision_before.clone()),
+        started_at_ms,
+        finished_at_ms: started_at_ms.saturating_add_unsigned(total_ms),
+        outcome,
+        failure_code,
+        preview_ms: published.map_or(total_ms, |at| elapsed_ms(started, at)),
+        apply_ms: published.map(|at| total_ms.saturating_sub(elapsed_ms(started, at))),
+        total_ms,
+        dry_run: p.dry_run,
+        gap_count: result.map_or(0, |result| result.gaps.len() as u64),
+        warning_count: result.map_or(0, |result| result.warnings.len() as u64),
+    };
+    if let Err(error) = core.store.record_refine_attempt(attempt).await {
+        tracing::warn!(issue = p.issue, %error, "could not record a refinement attempt");
+    }
+    applied
+}
+
+fn elapsed_ms(from: Instant, to: Instant) -> u64 {
+    u64::try_from(to.saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
+}
+
+fn classify(applied: &ForemandResult<RefineResult>) -> (RefineOutcome, Option<RefineFailureCode>) {
+    use RefineFailureCode as Code;
+    let result = match applied {
+        Ok(result) => result,
+        Err(error) => return (RefineOutcome::Error, Some(error_code(error))),
+    };
+    let reason = |prefix: &str| result.reasons.iter().any(|text| text.starts_with(prefix));
+    let (outcome, code) = match result.action {
+        RefineAction::Partial => (RefineOutcome::Partial, Code::LabelWriteFailed),
+        RefineAction::Failed => (RefineOutcome::Error, Code::BodyWriteUnconfirmed),
+        RefineAction::Refused if reason(DRAFT_UNVERIFIED) => {
+            (RefineOutcome::VerifierRejected, Code::DraftUnverified)
+        }
+        RefineAction::Refused if reason(REVISION_UNVERIFIED) => {
+            (RefineOutcome::RefusedConflict, Code::RevisionUnverified)
+        }
+        RefineAction::Refused if reason(STALE_REVISION) => {
+            (RefineOutcome::RefusedConflict, Code::RevisionStale)
+        }
+        RefineAction::Refused if reason(BASE_UNAVAILABLE) => {
+            (RefineOutcome::RefusedIneligible, Code::BaseUnavailable)
+        }
+        RefineAction::Refused if !result.reasons.is_empty() => {
+            (RefineOutcome::RefusedIneligible, Code::IssueIneligible)
+        }
+        RefineAction::Refused if result.gaps.iter().any(|gap| gap.rule == "draft-stale") => {
+            (RefineOutcome::RefusedGaps, Code::DraftStale)
+        }
+        RefineAction::Refused if !result.gaps.is_empty() => {
+            (RefineOutcome::RefusedGaps, Code::DraftGaps)
+        }
+        RefineAction::Refused if result.revision_before.is_none() => {
+            (RefineOutcome::RefusedGaps, Code::DraftMalformed)
+        }
+        RefineAction::Refused => (RefineOutcome::RefusedGaps, Code::DraftFindings),
+        RefineAction::Applied
+        | RefineAction::Refreshed
+        | RefineAction::DesignDeclared
+        | RefineAction::Current => {
+            let outcome = if result.dry_run {
+                RefineOutcome::DryRunOk
+            } else {
+                RefineOutcome::Applied
+            };
+            return (outcome, None);
+        }
+    };
+    (outcome, Some(code))
+}
+
+const fn error_code(error: &ForemandError) -> RefineFailureCode {
+    match error {
+        ForemandError::InvalidParams(_) | ForemandError::Plan(_) => {
+            RefineFailureCode::InvalidParams
+        }
+        ForemandError::InvalidConfig { .. } => RefineFailureCode::InvalidConfig,
+        ForemandError::NotFound { .. } | ForemandError::Store(StoreError::NotFound { .. }) => {
+            RefineFailureCode::NotFound
+        }
+        ForemandError::Conflict(_) => RefineFailureCode::Conflict,
+        ForemandError::GitHub(_) => RefineFailureCode::GithubError,
+        ForemandError::Git(_) => RefineFailureCode::GitError,
+        ForemandError::Store(_) => RefineFailureCode::StoreError,
+        _ => RefineFailureCode::InternalError,
+    }
+}
+
+const DRAFT_UNVERIFIED: &str = "draft-unverified: ";
+const REVISION_UNVERIFIED: &str = "revision-unverified: ";
+const STALE_REVISION: &str = "stale issue body: ";
+const BASE_UNAVAILABLE: &str = "default branch SHA unavailable";
+
+async fn apply_draft(
+    core: &Arc<DaemonCore>,
+    p: &RefineApplyParams,
+    repo: &str,
+    published: &mut Option<Instant>,
+) -> ForemandResult<RefineResult> {
     let expect_rev = check_rev_format(p.expect_revision.as_deref())?;
     resolve_today(core, p.today.as_deref())?;
-    let (_repo_rec, config, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
+    let (_repo_rec, config, snapshot, running) = load_snapshot_and_running(core, repo).await?;
     let cfg = config.ok_or_else(no_config)?;
     let base = short_sha(snapshot.default_branch_sha.as_deref());
     let result = empty_refine_result(p.issue, base, p.dry_run);
     let reading = parse_draft(&p.draft_body, cfg.design.is_some());
     let loaded = (&cfg, snapshot, &running);
-    let request = (&p, repo.as_str(), expect_rev);
-    let reviewed = review_request(core, request, loaded, &reading, result.clone()).await;
+    let request = (p, repo, expect_rev);
+    let reviewed =
+        review_request(core, request, loaded, &reading, (result.clone(), published)).await;
     let (pr_only, draft) = (core.config.disable_auto_merge, reading.draft.as_ref().ok());
     log_apply(pr_only, draft, reviewed.as_ref().unwrap_or(&result));
     reviewed
@@ -74,7 +189,7 @@ async fn review_request(
     (p, repo, expect_rev): (&RefineApplyParams, &str, Option<&str>),
     (cfg, mut snapshot, running): (&ForemanConfig, Snapshot, &HashSet<u64>),
     reading: &DraftReading,
-    mut result: RefineResult,
+    (mut result, published): (RefineResult, &mut Option<Instant>),
 ) -> ForemandResult<RefineResult> {
     if let Some(unverified) = unverified_draft(p) {
         result.reasons.push(unverified);
@@ -139,6 +254,7 @@ async fn review_request(
         draft,
         goal: goal.as_ref(),
         validate_visual: p.validate_visual,
+        published,
     };
     result.findings = reading.changed_read_only(&live_issue.body);
     review.run(live_issue, live_rec, design_gaps, result).await
@@ -181,17 +297,17 @@ fn log_apply(pr_only: bool, draft: Option<&ParsedDraft>, result: &RefineResult) 
 fn unverified_draft(p: &RefineApplyParams) -> Option<String> {
     let Some(verified) = p.verified_sha256.as_deref() else {
         return (!p.dry_run).then(|| {
-            "draft-unverified: live apply requires the verified draft's SHA-256".to_owned()
+            format!("{DRAFT_UNVERIFIED}live apply requires the verified draft's SHA-256")
         });
     };
     let received = sha256_hex(p.draft_body.as_bytes());
     if verified != received {
         return Some(format!(
-            "draft-unverified: verified SHA-256 {verified} does not match draft {received}"
+            "{DRAFT_UNVERIFIED}verified SHA-256 {verified} does not match draft {received}"
         ));
     }
     (!p.dry_run && p.expect_revision.is_none()).then(|| {
-        "revision-unverified: live apply requires the expected issue body revision".to_owned()
+        format!("{REVISION_UNVERIFIED}live apply requires the expected issue body revision")
     })
 }
 
@@ -202,6 +318,8 @@ struct ApplyReview<'a> {
     draft: &'a ParsedDraft,
     goal: Option<&'a foreman_contract::goal::GoalInput>,
     validate_visual: bool,
+    /// Set when the attempt starts to write to GitHub.
+    published: &'a mut Option<Instant>,
 }
 
 impl ApplyReview<'_> {
@@ -213,9 +331,7 @@ impl ApplyReview<'_> {
         mut result: RefineResult,
     ) -> ForemandResult<RefineResult> {
         if !is_lane_base(&result.base) {
-            result
-                .reasons
-                .push("default branch SHA unavailable".to_owned());
+            result.reasons.push(BASE_UNAVAILABLE.to_owned());
             return Ok(result);
         }
         let repo = live_rec.repo.as_str();
@@ -277,6 +393,7 @@ impl ApplyReview<'_> {
         };
         result.action = RefineAction::Applied;
         if !result.dry_run {
+            *self.published = Some(Instant::now());
             publish_apply(self.core, live_rec, edit, self.goal, &mut result).await?;
         }
         Ok(result)

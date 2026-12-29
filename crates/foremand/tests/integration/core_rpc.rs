@@ -4257,3 +4257,99 @@ async fn a_disarm_is_announced_once_before_and_after_its_webhook() {
     assert_eq!(announced().await, expected);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn activity_slo_joins_the_log_with_stored_history_of_the_requested_repo() {
+    const NOW: i64 = 1_797_000_000;
+    let tmp = TempDir::new().unwrap();
+    let h = start_planned_repo(tmp.path(), AtomicClock::arc(NOW)).await;
+    let sock = h.socket_path();
+    let apply = json!({ "repo": "acme/app", "issue": 4, "draft_body": "" });
+    for _ in 0..3 {
+        let refused = rpc_ok(sock, "refine.apply", apply.clone()).await;
+        assert_eq!(refused["action"], "refused");
+    }
+    let op = "observability.list_refine_attempts";
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = serde_json::Value::Null;
+    for more in [true, true, false] {
+        let mut params = json!({ "repo": "Acme/App", "limit": 1 });
+        if !cursor.is_null() {
+            params["cursor"] = cursor;
+        }
+        let page = rpc_ok(sock, op, params).await;
+        assert_eq!(page["attempts"][0]["outcome"], "verifier_rejected");
+        assert!(seen.insert(page["attempts"][0]["attempt_id"].to_string()));
+        cursor = page["next_cursor"].clone();
+        assert_eq!(cursor.is_string(), more);
+    }
+
+    let line = |repo: &str, ago: i64| {
+        format!(
+            " INFO foremand::admission: admission evidence session=\"{repo}\" observed_unix={} eligible_issue_revisions=\"[{{}}]\" occupied_slots=0 active_lanes=0 admitted_batch=\"[5]\" in_flight_refinements=\"[4]\" hold_reason=\"none\"\n",
+            NOW - ago
+        )
+    };
+    let log = tmp.path().join("foremand.out.log");
+    let lines = [
+        ("acme/app", 900),
+        ("acme/web", 800),
+        ("acme/app", 300),
+        ("acme/web", 0),
+    ];
+    std::fs::write(&log, lines.map(|(repo, ago)| line(repo, ago)).concat()).unwrap();
+    let report = async |log: &Path| {
+        let params = json!({
+            "repo": "acme/app", "since": foreman_store::format_rfc3339_utc(NOW - 3_600), "slo": true,
+            "admission_log": log,
+        });
+        rpc(sock, "activity.report", params).await
+    };
+    let slo = |response: RpcResponse| match response.payload {
+        RpcPayload::Ok { result } => result["slo"].clone(),
+        other => panic!("{other:?}"),
+    };
+    let measured = slo(report(&log).await);
+    let field = |slo: &serde_json::Value, name: &str| slo[name].clone();
+    for (name, expected) in [
+        ("admission_log", json!("read")),
+        ("admission_records", json!(2)),
+        ("zero_active_eligible_minutes", json!(10.0)),
+        ("all_in_session_eligible_minutes", json!(10.0)),
+        ("zero_active_eligible_ratio", json!(1.0)),
+        ("unknown_minutes", json!(50.0)),
+        ("barrier_delay_minutes", json!(10.0)),
+        ("barrier_delay_events", json!(1)),
+    ] {
+        assert_eq!(field(&measured, name), expected, "{name}");
+    }
+    assert_eq!(
+        measured["refinements"]["outcomes"],
+        json!({ "verifier_rejected": 3 })
+    );
+    for (hold, unknown) in [("paused", 50.0), ("no free slot", 60.0)] {
+        let held = lines
+            .map(|(repo, ago)| line(repo, ago).replace("\"none\"", &format!("{hold:?}")))
+            .concat()
+            .replace("[5]", "[]");
+        std::fs::write(&log, held).unwrap();
+        let held = slo(report(&log).await);
+        assert_eq!(
+            field(&held, "all_in_session_eligible_minutes"),
+            0.0,
+            "{hold}"
+        );
+        assert_eq!(field(&held, "zero_active_eligible_minutes"), 0.0, "{hold}");
+        assert_eq!(field(&held, "zero_active_eligible_ratio"), json!(null));
+        assert_eq!(field(&held, "unknown_minutes"), unknown, "{hold}");
+    }
+    for unreadable in [tmp.path().join("missing.log"), tmp.path().to_owned()] {
+        let unknown = slo(report(&unreadable).await);
+        assert_eq!(field(&unknown, "admission_log"), "unreadable");
+        assert_eq!(field(&unknown, "zero_active_eligible_ratio"), json!(null));
+        assert_eq!(field(&unknown, "unknown_minutes"), 60.0);
+    }
+    let relative = report(Path::new("foremand.out.log")).await;
+    assert_eq!(relative.error().unwrap().code, ERR_INVALID_PARAMS);
+    h.shutdown().await.unwrap();
+}

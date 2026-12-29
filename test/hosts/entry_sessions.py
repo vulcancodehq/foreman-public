@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -15,6 +16,25 @@ from host_sessions import (Terminal, answer_prompts, agy_session,
                            assert_disposable_home, Fixture, CLAUDE_PROMPTS,
                            CODEX_ARGS, CODEX_PROMPTS, ANSWER, FAKE_KEY,
                            real_user_home, run)
+
+
+def claude_menu_entry(home, name):
+    path = home / ".claude/skills" / name / "SKILL.md"
+    frontmatter = re.match(r"---\n(.*?)^---[ \t]*$", path.read_text(), re.DOTALL | re.MULTILINE)
+    assert frontmatter, f"{path} has no frontmatter"
+    scalar = re.search(r"^description:[ \t]+(\S.*)$", frontmatter[1], re.MULTILINE)
+    assert scalar, f"{path} frontmatter has no description"
+    description = scalar[1].strip()
+    if description.startswith('"'):
+        description = json.loads(description)
+    elif description.startswith("'"):
+        quoted = re.fullmatch(r"'((?:[^']|'')*)'", description)
+        assert quoted, f"{path} description has invalid quoting"
+        description = quoted[1].replace("''", "'")
+    words = description.split()[:4]
+    assert words, f"{path} description is blank"
+    boundary = r"\b" if re.search(r"\w$", words[-1]) else ""
+    return rf"/{name}\s+" + r"\s+".join(map(re.escape, words)) + boundary
 
 
 def main():
@@ -57,9 +77,9 @@ def main():
             with contextlib.closing(Terminal(["claude"], home, {**env, "ANTHROPIC_API_KEY": FAKE_KEY})) as terminal:
                 answer_prompts(terminal, CLAUDE_PROMPTS, r"for shortcuts|shift\+tab to cycle")
                 terminal.send("/foreman")
-                terminal.expect(r"/foreman\s+Route an explicit founder request")
+                terminal.expect(claude_menu_entry(home, "foreman"))
                 terminal.send("-coordinator")
-                terminal.expect(r"/foreman-coordinator\s+Interactive coordinator")
+                terminal.expect(claude_menu_entry(home, "foreman-coordinator"))
             assert len(Fixture.requests) == before, "Claude menu made a model request"
             verified.extend(("Claude", "Codex"))
         if shutil.which("agy", path=env["PATH"]):

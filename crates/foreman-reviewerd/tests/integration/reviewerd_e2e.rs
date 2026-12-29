@@ -19,7 +19,10 @@ use foreman_github::{GitHubClient, GovernorConfig};
 use foreman_ipc::{IpcError, bind_unix_socket};
 use foreman_protocol::events::ReviewLoopMetadata;
 use foreman_protocol::{
-    FrameReader, HarnessKind, PeerRole, RpcRequest, RpcResponse, write_json_frame,
+    FrameReader, HarnessKind, MeasureDecisionBudget, MeasureIssueDecision,
+    MeasureObligationDecision, MeasureObservedStats, MeasureParameterSetRef,
+    MeasurePerformanceDecision, MeasureVerdictKind, PeerRole, RpcRequest, RpcResponse,
+    write_json_frame,
 };
 use foreman_reviewerd::backend::{
     BackendError, BoxFuture as BackendBoxFuture, OsReviewBackend, Question, ReviewBackend,
@@ -374,6 +377,69 @@ async fn seed_approved_round(
         .unwrap();
 }
 
+pub(super) fn passed_performance_issue(number: u64, block_digest: &str) -> MeasureIssueDecision {
+    MeasureIssueDecision {
+        number,
+        block_digest: block_digest.into(),
+        obligations: vec![MeasureObligationDecision {
+            id: "startup".into(),
+            workload: "cli-startup".into(),
+            input_class: "warm".into(),
+            verdict: MeasureVerdictKind::Passed,
+            reasons: vec![],
+            ticket: Some("ticket-1".into()),
+            workload_digest: Some("e".repeat(64)),
+            budget: Some(MeasureDecisionBudget {
+                statistic: "p95".into(),
+                ceiling: 5.0,
+                unit: "ms".into(),
+                samples: 30,
+                warmup: 3,
+                load: "quiet".into(),
+            }),
+            parameter_set: Some(MeasureParameterSetRef {
+                id: "default".into(),
+                version: 1,
+                digest: None,
+            }),
+            staging_grant: None,
+            observed: Some(MeasureObservedStats {
+                low: 3.5,
+                high: Some(4.25),
+                ok: 30,
+                censored: 0,
+                invalid: 0,
+            }),
+            improvement: Some(0.125),
+        }],
+    }
+}
+
+pub(super) fn performance_decision(
+    (repo, pr, head): (&str, u64, &str),
+    declaration_identity: &str,
+    verdict: MeasureVerdictKind,
+    issues: Vec<MeasureIssueDecision>,
+) -> MeasurePerformanceDecision {
+    MeasurePerformanceDecision {
+        version: 1,
+        repo: repo.into(),
+        pr,
+        head: head.into(),
+        decided_at: "2023-11-14T22:13:20Z".into(),
+        declaration_identity: declaration_identity.into(),
+        verdict,
+        issues,
+    }
+}
+
+pub(super) fn performance_decision_summary(decision: &MeasurePerformanceDecision) -> String {
+    format!(
+        "{PERFORMANCE_DECISION_MARKER}{}",
+        serde_json::to_string(decision).unwrap()
+    )
+}
+
 #[tokio::test]
 async fn merge_performance_zero_commit_scan_sha_anchored_and_base_comparison_gate() {
     let (repo, base_sha, head_sha) = create_pr_repo("acme", "app");
@@ -397,15 +463,12 @@ async fn merge_performance_zero_commit_scan_sha_anchored_and_base_comparison_gat
     )
     .await;
 
-    let summary = format!(
-        "{PERFORMANCE_DECISION_MARKER}{}",
-        json!({
-            "version": 1, "repo": "acme/app", "pr": 7, "head": head_sha,
-            "decided_at": "2023-11-14T22:13:20Z", "declaration_identity": decl_id,
-            "verdict": "passed",
-            "issues": [{ "number": 101, "block_digest": digest_a, "obligations": [{ "verdict": "passed" }] }]
-        })
-    );
+    let summary = performance_decision_summary(&performance_decision(
+        ("acme/app", 7, &head_sha),
+        &decl_id,
+        MeasureVerdictKind::Passed,
+        vec![passed_performance_issue(101, digest_a)],
+    ));
 
     Mock::given(method("GET"))
         .and(path(format!(

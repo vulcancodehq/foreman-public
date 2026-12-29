@@ -32,11 +32,10 @@ pub use broker::{
 };
 pub use comparison::{
     ComparisonOutcome, JobComparisonAnchor, PERFORMANCE_CHECK_NAME, PERFORMANCE_DECISION_MARKER,
-    PerformanceBlockReason, PerformanceCheckRun, PerformanceDecisionIssue,
-    PerformanceDecisionPayload, PerformanceDecisionSource, PerformanceGateInput,
-    PerformanceGateOutcome, PerformanceIssueDeclaration, PerformanceObligationVerdict,
-    PrComparisonSnapshot, StaleReason, combined_issues_block_digest, confirm_comparison,
-    evaluate_performance_gate, parse_performance_decision, unchanged_pr,
+    PerformanceBlockReason, PerformanceCheckRun, PerformanceDecisionSource, PerformanceGateInput,
+    PerformanceGateOutcome, PerformanceIssueDeclaration, PrComparisonSnapshot, StaleReason,
+    combined_issues_block_digest, confirm_comparison, evaluate_performance_gate,
+    parse_performance_decision, unchanged_pr,
 };
 pub use config::{
     PairConfigLayer, ReviewMode, ReviewerConfig, ReviewerConfigError, ReviewerEffort,

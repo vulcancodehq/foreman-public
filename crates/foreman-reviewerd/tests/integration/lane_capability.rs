@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use foreman_protocol::{
-    CapClaims, ERR_CAPABILITY_REVOKED, ERR_UNAUTHORIZED_CAPABILITY, LaneAccount, PeerRole,
-    RpcRequest, RpcResponse,
+    CapClaims, ERR_CAPABILITY_REVOKED, ERR_UNAUTHORIZED_CAPABILITY, LaneAccount,
+    MeasureIssueDecision, MeasureVerdictKind, PeerRole, RpcRequest, RpcResponse,
 };
+use foreman_reviewerd::AdmitOutcome;
 use foreman_reviewerd::backend::BackendError;
 use foreman_reviewerd::rpc::{
     ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INVALID_PARAMS, ERR_STALE_PR,
@@ -13,7 +14,6 @@ use foreman_reviewerd::store::{
     FindingCategory, FindingSeverity, JobCompletionUpdate, JobOrigin, JobState, ReviewAdmission,
     ReviewFinding, ReviewRoundRecord, ReviewScope, ReviewTrackKey, ReviewVerdict,
 };
-use foreman_reviewerd::{AdmitOutcome, PERFORMANCE_DECISION_MARKER};
 use foreman_test_support::{AtomicClock, FakeCapabilityBroker, TestGitRepo, lane_claims};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -23,7 +23,10 @@ use uuid::Uuid;
 use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::reviewerd_e2e::{ScriptedBackend, StubBroker, build_service_with_config, test_config};
+use super::reviewerd_e2e::{
+    ScriptedBackend, StubBroker, build_service_with_config, passed_performance_issue,
+    performance_decision, performance_decision_summary, test_config,
+};
 
 const NOW: i64 = 1_700_000_000;
 const REPO: &str = "acme/lanes";
@@ -236,22 +239,19 @@ impl Lanes {
         plan.result().unwrap()["performance"].clone()
     }
 
-    fn performance_check(&self, declaration: &str, verdict: &str, issues: Value) -> Mock {
-        let decision = json!({
-            "version": 1, "repo": REPO, "pr": OWN_PR, "head": self.head,
-            "decided_at": "2023-11-14T22:13:20Z", "declaration_identity": declaration,
-            "verdict": verdict, "issues": issues
-        });
-        Mock::given(method("GET"))
-            .and(path_regex("/commits/[0-9a-f]+/check-runs$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "total_count": 1, "check_runs": [{
-                    "id": 1, "name": "Performance evidence", "head_sha": self.head,
-                    "status": "completed", "conclusion": "success", "app": { "id": 999 },
-                    "output": { "summary": format!("{PERFORMANCE_DECISION_MARKER}{decision}") }
-                }]
-            })))
-            .with_priority(1)
+    fn performance_run(
+        &self,
+        declaration: &str,
+        verdict: MeasureVerdictKind,
+        issues: Vec<MeasureIssueDecision>,
+    ) -> Value {
+        let decision =
+            performance_decision((REPO, OWN_PR, &self.head), declaration, verdict, issues);
+        json!({
+            "id": 1, "name": "Performance evidence", "head_sha": self.head,
+            "status": "completed", "conclusion": "success", "app": { "id": 999 },
+            "output": { "summary": performance_decision_summary(&decision) }
+        })
     }
 
     fn stored_rows(&self) -> Vec<String> {
@@ -745,6 +745,93 @@ async fn a_founder_capability_must_still_be_a_string() {
     lanes.stop().await;
 }
 
+fn performance_checks(runs: &[Value]) -> Mock {
+    Mock::given(method("GET"))
+        .and(path_regex("/commits/[0-9a-f]+/check-runs$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": runs.len(), "check_runs": runs
+        })))
+        .with_priority(1)
+}
+
+#[tokio::test]
+async fn merge_plan_arms_performance_only_on_the_newest_trusted_run_for_the_exact_head() {
+    let yaml = "contract: 2\nareas: [core]\n";
+    let trusted = foreman_contract::sha256::sha256_hex(yaml.as_bytes());
+    let digest = "d".repeat(64);
+    let lanes = Lanes::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+            "repository": { "object": { "text": yaml } }
+        } })))
+        .with_priority(1)
+        .mount(&lanes.github)
+        .await;
+    let passing = lanes.performance_run(
+        &trusted,
+        MeasureVerdictKind::Passed,
+        vec![passed_performance_issue(ISSUE, &digest)],
+    );
+    let with = |field: &str, value: Value| {
+        let mut run = passing.clone();
+        run[field] = value;
+        run
+    };
+    let mut newer_failure = with("id", json!(2));
+    newer_failure["conclusion"] = json!("failure");
+    let mut no_sha = passing.clone();
+    no_sha.as_object_mut().unwrap().remove("head_sha");
+    let blocked = |reason: &str| Some(json!({ "status": "blocked", "reasons": [reason] }));
+    let rows = [
+        (
+            "spoofed issuer",
+            vec![with("app", json!({ "id": 1 }))],
+            blocked("no-decision"),
+        ),
+        (
+            "no issuer",
+            vec![with("app", Value::Null)],
+            blocked("no-decision"),
+        ),
+        (
+            "another head",
+            vec![with("head_sha", json!("c".repeat(40)))],
+            blocked("no-decision"),
+        ),
+        (
+            "superseded run",
+            vec![newer_failure, passing.clone()],
+            blocked("decision-not-success"),
+        ),
+        ("missing sha", vec![no_sha], None),
+        (
+            "trusted run",
+            vec![passing.clone()],
+            Some(json!({ "status": "allowed", "verdict": "passed", "source": "check_run" })),
+        ),
+    ];
+    for (case, runs, expected) in rows {
+        performance_checks(&runs)
+            .up_to_n_times(1)
+            .mount(&lanes.github)
+            .await;
+        let params = json!({
+            "repo": REPO, "pr": OWN_PR, "head_sha": lanes.head, "base_sha": lanes.base,
+            "base_ref_name": "main", "default_branch": "main",
+            "issues": [{ "number": ISSUE, "block_digest": digest, "has_bullet": true }]
+        });
+        let plan = lanes
+            .call(PeerRole::Founder, "reviewer.merge_plan", params)
+            .await;
+        match expected {
+            Some(expected) => assert_eq!(plan.result().unwrap()["performance"], expected, "{case}"),
+            None => assert_eq!(plan.error().unwrap().code, ERR_GITHUB_ERROR, "{case}"),
+        }
+    }
+    lanes.stop().await;
+}
+
 #[tokio::test]
 async fn merge_plan_judges_performance_by_the_trusted_declaration_and_never_by_the_hint() {
     let yaml = "contract: 2\r\nareas: [core]\r\n";
@@ -768,13 +855,12 @@ async fn merge_plan_judges_performance_by_the_trusted_declaration_and_never_by_t
             .with_priority(1)
             .mount(&lanes.github)
             .await;
-        let decided_issues = json!([{
-            "number": ISSUE, "block_digest": digest, "obligations": [{ "verdict": "passed" }]
-        }]);
-        lanes
-            .performance_check(decided, "passed", decided_issues)
-            .mount(&lanes.github)
-            .await;
+        let run = lanes.performance_run(
+            decided,
+            MeasureVerdictKind::Passed,
+            vec![passed_performance_issue(ISSUE, &digest)],
+        );
+        performance_checks(&[run]).mount(&lanes.github).await;
         let issues = json!([{ "number": ISSUE, "block_digest": digest, "has_bullet": true }]);
         let performance = lanes.performance(issues, hint).await;
         if allowed {
@@ -820,8 +906,8 @@ async fn merge_plan_finds_a_stored_performance_decision_without_a_declaration_hi
         })
     );
 
-    lanes
-        .performance_check(&trusted, "none", json!([]))
+    let run = lanes.performance_run(&trusted, MeasureVerdictKind::None, vec![]);
+    performance_checks(&[run])
         .up_to_n_times(1)
         .mount(&lanes.github)
         .await;

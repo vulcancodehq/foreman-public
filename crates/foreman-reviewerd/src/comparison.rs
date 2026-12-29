@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use foreman_contract::schema::validate_performance_decision;
 use foreman_git::{ConflictCandidate, ConflictOracle, GitError, validate_commit_sha};
-use foreman_protocol::MergeableLocal;
+use foreman_protocol::{
+    MeasureIssueDecision, MeasurePerformanceDecision, MeasureVerdictKind, MergeableLocal,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -147,31 +150,17 @@ pub struct PerformanceIssueDeclaration {
     pub block_unreadable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PerformanceObligationVerdict {
-    pub verdict: PerformanceVerdict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PerformanceDecisionIssue {
-    pub number: u64,
-    pub block_digest: String,
-    pub obligations: Vec<PerformanceObligationVerdict>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PerformanceDecisionPayload {
-    pub version: u32,
-    pub repo: String,
-    pub pr: u64,
-    pub head: String,
-    pub decided_at: String,
-    pub declaration_identity: String,
-    pub verdict: PerformanceVerdict,
-    pub issues: Vec<PerformanceDecisionIssue>,
+impl From<MeasureVerdictKind> for PerformanceVerdict {
+    fn from(verdict: MeasureVerdictKind) -> Self {
+        match verdict {
+            MeasureVerdictKind::Passed => Self::Passed,
+            MeasureVerdictKind::Failed => Self::Failed,
+            MeasureVerdictKind::Inconclusive => Self::Inconclusive,
+            MeasureVerdictKind::Blocked => Self::Blocked,
+            MeasureVerdictKind::Staged => Self::Staged,
+            MeasureVerdictKind::None => Self::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,21 +246,11 @@ pub fn combined_issues_block_digest(issues: &[PerformanceIssueDeclaration]) -> S
     data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
-pub fn parse_performance_decision(run: &PerformanceCheckRun) -> Option<PerformanceDecisionPayload> {
+pub fn parse_performance_decision(run: &PerformanceCheckRun) -> Option<MeasurePerformanceDecision> {
     let first_line = run.summary.as_deref()?.lines().next()?;
-    let payload: PerformanceDecisionPayload =
-        serde_json::from_str(first_line.strip_prefix(PERFORMANCE_DECISION_MARKER)?).ok()?;
-    let valid = payload.version == 1
-        && payload.pr > 0
-        && foreman_protocol::is_hex_len(&payload.head, 40)
-        && foreman_protocol::is_hex_len(&payload.declaration_identity, 64)
-        && chrono::DateTime::parse_from_rfc3339(&payload.decided_at).is_ok()
-        && payload.issues.iter().all(|i| {
-            i.number > 0
-                && foreman_protocol::is_hex_len(&i.block_digest, 64)
-                && !i.obligations.is_empty()
-        });
-    valid.then_some(payload)
+    let json = first_line.strip_prefix(PERFORMANCE_DECISION_MARKER)?;
+    validate_performance_decision(&serde_json::from_str(json).ok()?).ok()?;
+    serde_json::from_str(json).ok()
 }
 
 fn blocked(reason: PerformanceBlockReason) -> PerformanceGateOutcome {
@@ -286,11 +265,11 @@ pub fn evaluate_performance_gate(input: &PerformanceGateInput<'_>) -> Performanc
 }
 
 /// Evaluates performance evidence strictly on `head_sha`, returning the matched check-run
-/// [`PerformanceDecisionPayload`] alongside an allowed [`PerformanceDecisionSource::CheckRun`]
+/// [`MeasurePerformanceDecision`] alongside an allowed [`PerformanceDecisionSource::CheckRun`]
 /// outcome so callers do not need to re-scan or re-parse check runs.
 pub(crate) fn evaluate_performance_gate_with_decision(
     input: &PerformanceGateInput<'_>,
-) -> (PerformanceGateOutcome, Option<PerformanceDecisionPayload>) {
+) -> (PerformanceGateOutcome, Option<MeasurePerformanceDecision>) {
     if let Some(reason) = input.issues.iter().find_map(incomplete_declaration) {
         return (blocked(reason), None);
     }
@@ -331,7 +310,7 @@ pub(crate) fn evaluate_performance_gate_with_decision(
         let outcome = validate_decision_anchor(
             input,
             (&dec.repo, dec.pr, &dec.head, &dec.declaration_identity),
-            (dec.verdict, &dec.issues),
+            (dec.verdict.into(), &dec.issues),
             PerformanceDecisionSource::CheckRun,
         );
         let matched = matches!(outcome, PerformanceGateOutcome::Allowed { .. }).then_some(dec);
@@ -342,7 +321,7 @@ pub(crate) fn evaluate_performance_gate_with_decision(
         if stored.block_digest != combined_issues_block_digest(input.issues) {
             return (blocked(PerformanceBlockReason::DecisionDigestDiffers), None);
         }
-        let Ok(issues) = serde_json::from_str::<Vec<PerformanceDecisionIssue>>(&stored.issues_json)
+        let Ok(issues) = serde_json::from_str::<Vec<MeasureIssueDecision>>(&stored.issues_json)
         else {
             return (blocked(PerformanceBlockReason::DecisionUnreadable), None);
         };
@@ -388,7 +367,7 @@ fn incomplete_declaration(issue: &PerformanceIssueDeclaration) -> Option<Perform
 fn validate_decision_anchor(
     input: &PerformanceGateInput<'_>,
     (repo, pr, head, declaration_identity): (&str, u64, &str, &str),
-    (verdict, issues): (PerformanceVerdict, &[PerformanceDecisionIssue]),
+    (verdict, issues): (PerformanceVerdict, &[MeasureIssueDecision]),
     source: PerformanceDecisionSource,
 ) -> PerformanceGateOutcome {
     if !repo.eq_ignore_ascii_case(input.repo) || pr != input.pr_number {
@@ -425,7 +404,7 @@ fn validate_decision_anchor(
             !i.obligations.is_empty()
                 && i.obligations
                     .iter()
-                    .all(|o| o.verdict.is_obligation_passing())
+                    .all(|o| PerformanceVerdict::from(o.verdict).is_obligation_passing())
         });
     if !passed {
         return blocked(PerformanceBlockReason::DecisionNotSuccess);

@@ -310,7 +310,7 @@ impl ReviewerService {
                     head_sha: parsed.head_sha.clone(),
                     declaration_identity: dec.declaration_identity,
                     block_digest: combined_digest,
-                    verdict: dec.verdict,
+                    verdict: dec.verdict.into(),
                     issues_json: serde_json::to_string(&dec.issues).unwrap_or_default(),
                     decided_at,
                     recorded_at: self.clock.now_unix(),

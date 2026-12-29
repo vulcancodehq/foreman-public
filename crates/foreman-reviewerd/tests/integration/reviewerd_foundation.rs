@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use foreman_git::{ConflictOracle, MirrorManager, RepoSlug};
-use foreman_protocol::{HarnessKind, PeerRole};
+use foreman_protocol::{HarnessKind, MeasureVerdictKind, PeerRole};
 use foreman_reviewerd::backend::{
     BackendError, OsReviewBackend, Question, ReviewBackend, ReviewBackendRequest, ReviewerAnswer,
     build_agy_readonly_settings, build_backend_argv, build_backend_stdin,
@@ -17,9 +17,8 @@ use foreman_reviewerd::backend::{
 };
 use foreman_reviewerd::comparison::{
     ComparisonOutcome, JobComparisonAnchor, PERFORMANCE_CHECK_NAME, PERFORMANCE_DECISION_MARKER,
-    PerformanceBlockReason, PerformanceCheckRun, PerformanceDecisionIssue,
-    PerformanceDecisionSource, PerformanceGateInput, PerformanceGateOutcome,
-    PerformanceIssueDeclaration, PerformanceObligationVerdict, PrComparisonSnapshot, StaleReason,
+    PerformanceBlockReason, PerformanceCheckRun, PerformanceDecisionSource, PerformanceGateInput,
+    PerformanceGateOutcome, PerformanceIssueDeclaration, PrComparisonSnapshot, StaleReason,
     combined_issues_block_digest, confirm_comparison, evaluate_performance_gate, unchanged_pr,
 };
 use foreman_reviewerd::config::{ReviewMode, ReviewerConfig, ReviewerConfigError, ReviewerEffort};
@@ -40,10 +39,14 @@ use foreman_test_support::{
     UID_QA, UID_RELAY, UID_REVIEWER, UID_UNKNOWN, test_uid_role_map,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+
+use super::reviewerd_e2e::{
+    passed_performance_issue, performance_decision, performance_decision_summary,
+};
 
 const HEAD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -156,15 +159,14 @@ async fn confirm_comparison_and_unchanged_pr_allow_disjoint_main_and_reject_stal
 
 #[test]
 fn evaluate_performance_gate_is_zero_commit_scan_sha_anchored_and_ttl_free() {
-    let summary = format!(
-        "{PERFORMANCE_DECISION_MARKER}{}",
-        json!({
-            "version": 1, "repo": "acme/app", "pr": 7, "head": HEAD_A,
-            "decided_at": "2023-11-14T22:13:20Z", "declaration_identity": DECL_ID,
-            "verdict": "passed",
-            "issues": [{ "number": 101, "block_digest": DIGEST_A, "obligations": [{ "verdict": "passed" }] }]
-        })
-    );
+    let decided_issues = vec![passed_performance_issue(101, DIGEST_A)];
+    let issues_json = serde_json::to_string(&decided_issues).unwrap();
+    let summary = performance_decision_summary(&performance_decision(
+        ("acme/app", 7, HEAD_A),
+        DECL_ID,
+        MeasureVerdictKind::Passed,
+        decided_issues,
+    ));
     let runs = [PerformanceCheckRun {
         id: 5001,
         name: PERFORMANCE_CHECK_NAME.into(),
@@ -239,14 +241,7 @@ fn evaluate_performance_gate_is_zero_commit_scan_sha_anchored_and_ttl_free() {
         declaration_identity: DECL_ID.into(),
         block_digest: combined_issues_block_digest(&issues_a),
         verdict: PerformanceVerdict::Passed,
-        issues_json: serde_json::to_string(&vec![PerformanceDecisionIssue {
-            number: 101,
-            block_digest: DIGEST_A.into(),
-            obligations: vec![PerformanceObligationVerdict {
-                verdict: PerformanceVerdict::Passed,
-            }],
-        }])
-        .unwrap(),
+        issues_json,
         decided_at: 1_700_000_000,
         recorded_at: 1_700_000_001,
     };
@@ -262,6 +257,107 @@ fn evaluate_performance_gate_is_zero_commit_scan_sha_anchored_and_ttl_free() {
         evaluate_performance_gate(&store_in),
         blocked(PerformanceBlockReason::DecisionDigestDiffers)
     );
+}
+
+#[test]
+fn performance_gate_refuses_malformed_misanchored_and_non_passing_decisions() {
+    use PerformanceBlockReason::{DecisionHeadMismatch, DecisionNotSuccess, DecisionUnreadable};
+
+    let decision = serde_json::to_value(performance_decision(
+        ("acme/app", 7, HEAD_A),
+        DECL_ID,
+        MeasureVerdictKind::Passed,
+        vec![passed_performance_issue(101, DIGEST_A)],
+    ))
+    .unwrap();
+    let issues = [PerformanceIssueDeclaration {
+        number: 101,
+        block_digest: Some(DIGEST_A.into()),
+        has_bullet: true,
+        block_unreadable: false,
+    }];
+    let gate = |decision: &Value, issues: &[PerformanceIssueDeclaration]| {
+        let runs = [PerformanceCheckRun {
+            id: 1,
+            name: PERFORMANCE_CHECK_NAME.into(),
+            head_sha: HEAD_A.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            app_id: Some(999),
+            summary: Some(format!("{PERFORMANCE_DECISION_MARKER}{decision}")),
+        }];
+        evaluate_performance_gate(&PerformanceGateInput {
+            repo: "acme/app",
+            pr_number: 7,
+            head_sha: HEAD_A,
+            base_ref_name: "main",
+            default_branch: "main",
+            declaration_identity: DECL_ID,
+            performance_app_id: Some(999),
+            issues,
+            head_check_runs: &runs,
+            stored_decision: None,
+        })
+    };
+    let blocked = |reason| PerformanceGateOutcome::Blocked {
+        reasons: vec![reason],
+    };
+
+    let obligation = "/issues/0/obligations/0";
+    let verdict = "/issues/0/obligations/0/verdict";
+    for (pointer, value, reason) in [
+        ("/version", json!(2), DecisionUnreadable),
+        ("/pr", json!(0), DecisionUnreadable),
+        ("/head", json!("abc"), DecisionUnreadable),
+        ("/declaration_identity", json!("abc"), DecisionUnreadable),
+        ("/decided_at", json!("yesterday"), DecisionUnreadable),
+        ("/issues/0/number", json!(0), DecisionUnreadable),
+        ("/issues/0/block_digest", json!("abc"), DecisionUnreadable),
+        ("/issues/0/obligations", json!([]), DecisionUnreadable),
+        (
+            obligation,
+            json!({ "verdict": "passed" }),
+            DecisionUnreadable,
+        ),
+        (verdict, json!("approved"), DecisionUnreadable),
+        (verdict, json!("none"), DecisionUnreadable),
+        (
+            "/issues/0/obligations/0/budget/ceiling",
+            json!("5"),
+            DecisionUnreadable,
+        ),
+        ("/head", json!(HEAD_C), DecisionHeadMismatch),
+        ("/verdict", json!("inconclusive"), DecisionNotSuccess),
+        (verdict, json!("failed"), DecisionNotSuccess),
+    ] {
+        let mut changed = decision.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(gate(&changed, &issues), blocked(reason), "{changed}");
+    }
+
+    for field in [
+        "reasons",
+        "ticket",
+        "workload_digest",
+        "budget",
+        "parameter_set",
+        "staging_grant",
+        "observed",
+    ] {
+        let mut incomplete = decision.clone();
+        let fields = incomplete.pointer_mut(obligation).unwrap();
+        assert!(fields.as_object_mut().unwrap().remove(field).is_some());
+        assert_eq!(
+            gate(&incomplete, &issues),
+            blocked(DecisionUnreadable),
+            "obligation without {field}"
+        );
+    }
+
+    let mut without_issues = decision;
+    without_issues["verdict"] = json!("none");
+    without_issues.as_object_mut().unwrap().remove("issues");
+    assert_eq!(gate(&without_issues, &[]), blocked(DecisionUnreadable));
 }
 
 #[tokio::test]

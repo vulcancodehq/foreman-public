@@ -36,10 +36,14 @@ terminal() {
 
 hc_run() {
   given=
+  parent=
   labels=
   while [ "$1" != -- ]; do
     case $1 in
-      --parent) [ ! -f "$dir/lost_parents" ] || ! grep -qxF -- "$2" "$dir/lost_parents" || fail not_found ;;
+      --parent)
+        [ ! -f "$dir/lost_parents" ] || ! grep -qxF -- "$2" "$dir/lost_parents" || fail not_found
+        parent=$2
+        ;;
       --name) given=$2 ;;
       --label) labels="$labels$2
 " ;;
@@ -52,9 +56,17 @@ hc_run() {
   echo "$number" >"$dir/last_terminal"
   address=t$number
   printf %s "$labels" >"$dir/terminals/$address.labels"
+  [ -z "$parent" ] || printf %s ",\"parent\":\"$parent\"" >"$dir/terminals/$address.facts"
   echo live >"$dir/terminals/$address.state"
   [ -f "$dir/no_follower" ] || follow hc.screen "$dir/terminals/$address.state" "$@"
   echo "{\"address\":\"$address\"}"
+}
+
+refuse_end() {
+  [ -f "$dir/refuse_$1" ] || return 0
+  code=$(cat "$dir/refuse_$1")
+  [ "$code" != not_found ] || rm "$dir/terminals/$2.labels" "$dir/terminals/$2.state"
+  fail "$code"
 }
 
 hc_ls() {
@@ -144,10 +156,12 @@ case "$name $1 $2" in
   "hc get "*) terminal "$2" ;;
   "hc kill "*)
     note "$name $*"
+    refuse_end kill "$2"
     echo finished >"$dir/terminals/$2.state"
     ;;
   "hc rm "*)
     note "$name $*"
+    refuse_end rm "$2"
     rm "$dir/terminals/$2.labels" "$dir/terminals/$2.state"
     ;;
   "herdr pane get") herdr_pane pane "$3" ;;

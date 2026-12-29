@@ -71,6 +71,8 @@ pub struct Launch {
     pub nonce: String,
     pub slug: String,
     pub socket: PathBuf,
+    /// Nonce of the pane that this one takes over from, which has to stay for now.
+    pub replaces: Option<String>,
 }
 
 /// What became of a pane from an earlier run.
@@ -136,13 +138,27 @@ impl BackendError {
 
 /// Creates, reports and removes panes. No method touches a pane that it cannot prove to own.
 pub trait PaneBackend: Send {
-    /// Creates a pane, after removing what an interrupted attempt for the same agent left.
+    /// Creates a pane, after removing what an interrupted attempt for the same agent left. The
+    /// pane that [`Launch::replaces`] names stays, whatever comes of this.
     fn create(&self, launch: &Launch) -> Result<Created, BackendError>;
 
     /// Starts the follower, if [`Self::create`] did not.
     fn start(&self, target: &Target, launch: &Launch) -> Result<(), BackendError>;
 
     fn check(&self, target: &Target, id: &AgentId, nonce: &str) -> Result<Found, BackendError>;
+
+    /// Whether the parent of a pane ended or gave way to a newer coordinator, and
+    /// [`Self::create`] would now find a better place. Never true for a parent or place that the
+    /// founder chose.
+    fn is_misplaced(
+        &self,
+        _target: &Target,
+        _id: &AgentId,
+        _nonce: &str,
+        _repo: &str,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
 
     /// Reports a state that the follower cannot show itself.
     fn report(

@@ -13,6 +13,7 @@ use crate::model::{AgentId, AgentRole, AgentView};
 const MIRROR_LABEL: &str = "foreman_mirror=1";
 const SPACE_LABEL: &str = "herdr.space";
 const COORDINATOR_LABEL: &str = "foreman_coordinator";
+const MAX_NAME_BYTES: usize = 32;
 const EXIT_POLL: Duration = Duration::from_millis(100);
 /// Looks at a terminal while its follower ends by itself, and again after `hc kill`.
 const SHUTDOWN_LOOKS: u32 = 20;
@@ -39,6 +40,7 @@ enum Placement {
 
 struct Terminal {
     address: String,
+    parent: Option<String>,
     is_finished: bool,
     id: Option<AgentId>,
     nonce: String,
@@ -52,6 +54,17 @@ impl Terminal {
 
 fn label<'a>(terminal: &'a Value, key: &str) -> Option<&'a str> {
     terminal.get("labels")?.get(key)?.as_str()
+}
+
+fn is_live(terminal: &Value) -> bool {
+    terminal.get("state").and_then(Value::as_str) == Some("live")
+}
+
+fn coordinator_rank(address: &str, terminal: &Value, repo: &str) -> Option<(Option<i64>, String)> {
+    let of = label(terminal, COORDINATOR_LABEL)?;
+    let created = terminal.get("created_ms").and_then(Value::as_i64);
+    of.eq_ignore_ascii_case(repo)
+        .then(|| (created, address.to_owned()))
 }
 
 /// Ranks how well a terminal shows that its space belongs to a repository. Lower is better.
@@ -91,12 +104,18 @@ impl HcBackend {
         }
     }
 
+    fn describe(&self, address: &str) -> Result<Option<Value>, BackendError> {
+        match call(&self.program, &["get", address, "--json"]) {
+            Err(error) if error.code() == Some("not_found") => Ok(None),
+            answer => answer.map(Some),
+        }
+    }
+
     /// Reads a mirror terminal. `hc ls` leaves labels out of its answer, so only this proves
     /// who owns a terminal.
     fn get(&self, address: &str) -> Result<Option<Terminal>, BackendError> {
-        let answer = match call(&self.program, &["get", address, "--json"]) {
-            Err(error) if error.code() == Some("not_found") => return Ok(None),
-            answer => answer?,
+        let Some(answer) = self.describe(address)? else {
+            return Ok(None);
         };
         let state = answer.get("state").and_then(Value::as_str);
         let state = state.ok_or(BackendError::Invalid("hc get"))?;
@@ -107,6 +126,10 @@ impl HcBackend {
         }
         Ok(Some(Terminal {
             address: address.to_owned(),
+            parent: answer
+                .get("parent")
+                .and_then(Value::as_str)
+                .and_then(opaque),
             is_finished: state == "finished",
             id: label(&answer, "foreman_id").and_then(|id| id.parse().ok()),
             nonce: label(&answer, "foreman_nonce")
@@ -131,25 +154,26 @@ impl HcBackend {
         let addresses = self.list(&[&["ls"], filter, &["--json"]].concat())?;
         let terminals = addresses.into_iter().filter_map(|address| {
             let terminal = call(&self.program, &["get", &address, "--json"]).ok()?;
-            let is_live = terminal.get("state").and_then(Value::as_str) == Some("live");
-            is_live.then_some((address, terminal))
+            is_live(&terminal).then_some((address, terminal))
         });
         Ok(terminals.collect())
     }
 
     /// Finds the newest terminal in which someone coordinates this repository.
     fn interactive_coordinator(&self, repo: &str) -> Result<Option<String>, BackendError> {
+        let newest = self.newest_coordinator(repo)?;
+        Ok(newest.map(|(_, address)| address))
+    }
+
+    fn newest_coordinator(
+        &self,
+        repo: &str,
+    ) -> Result<Option<(Option<i64>, String)>, BackendError> {
         let wanted = format!("{COORDINATOR_LABEL}={}", repo.to_ascii_lowercase());
         let found = self.live(&["--label", &wanted])?.into_iter();
-        let newest = found
-            .filter(|(_, terminal)| {
-                label(terminal, COORDINATOR_LABEL).is_some_and(|of| of.eq_ignore_ascii_case(repo))
-            })
-            .max_by_key(|(address, terminal)| {
-                let created = terminal.get("created_ms").and_then(Value::as_i64);
-                (created, address.clone())
-            });
-        Ok(newest.map(|(address, _)| address))
+        let ranks =
+            found.filter_map(|(address, terminal)| coordinator_rank(&address, &terminal, repo));
+        Ok(ranks.max())
     }
 
     fn mirrored_coordinator(&self, repo: &str) -> Result<Option<String>, BackendError> {
@@ -203,31 +227,41 @@ impl HcBackend {
         Ok(owned)
     }
 
+    fn end(&self, verb: &str, address: &str) -> Result<(), BackendError> {
+        match call(&self.program, &[verb, address]) {
+            Err(error) if error.code() == Some("not_found") => Ok(()),
+            answer => answer.map(drop),
+        }
+    }
+
     /// Waits for the program of a terminal to end and removes it. Checks the owner every time.
     fn retire(&self, address: &str, id: &AgentId, nonce: &str) -> Result<(), BackendError> {
         for looks in [SHUTDOWN_LOOKS, KILL_LOOKS] {
             for _ in 0..looks {
                 match self.get(address)?.filter(|found| found.is(id, nonce)) {
                     None => return Ok(()),
-                    Some(found) if found.is_finished => {
-                        call(&self.program, &["rm", address])?;
-                        return Ok(());
-                    }
+                    Some(found) if found.is_finished => return self.end("rm", address),
                     Some(_) => (self.pause)(EXIT_POLL),
                 }
             }
             if looks == SHUTDOWN_LOOKS {
-                call(&self.program, &["kill", address])?;
+                self.end("kill", address)?;
             }
         }
         Err(BackendError::StillRunning(address.to_owned()))
     }
 
     fn place(&self, launch: &Launch, placement: &Placement) -> Result<Target, BackendError> {
-        match self.run(launch, placement, Some(&launch.slug)) {
-            Err(error) if error.code() == Some("name_taken") => self.run(launch, placement, None),
-            target => target,
+        let other = format!("{}-b", launch.slug);
+        let has_other = launch.replaces.is_some() && other.len() <= MAX_NAME_BYTES;
+        for name in [Some(&launch.slug), has_other.then_some(&other)] {
+            let Some(name) = name else { continue };
+            match self.run(launch, placement, Some(name)) {
+                Err(error) if error.code() == Some("name_taken") => {}
+                target => return target,
+            }
         }
+        self.run(launch, placement, None)
     }
 
     fn run(
@@ -271,7 +305,9 @@ impl HcBackend {
 
 impl PaneBackend for HcBackend {
     fn create(&self, launch: &Launch) -> Result<Created, BackendError> {
-        for left in self.owned(Some(&launch.id))? {
+        let mut left = self.owned(Some(&launch.id))?;
+        left.retain(|left| launch.replaces.as_ref() != Some(&left.nonce));
+        for left in left {
             self.retire(&left.address, &launch.id, &left.nonce)?;
         }
         if let Some(parent) = &self.parent {
@@ -314,6 +350,34 @@ impl PaneBackend for HcBackend {
             Some(terminal) if !terminal.is_finished => Found::Running,
             _ => Found::Gone,
         })
+    }
+
+    fn is_misplaced(
+        &self,
+        target: &Target,
+        id: &AgentId,
+        nonce: &str,
+        repo: &str,
+    ) -> Result<bool, BackendError> {
+        let Target::Hc { address } = target else {
+            return Ok(false);
+        };
+        if self.parent.is_some() {
+            return Ok(false);
+        }
+        let own = self.get(address)?;
+        let own = own.filter(|found| found.is(id, nonce) && !found.is_finished);
+        let Some(parent) = own.and_then(|found| found.parent) else {
+            return Ok(false);
+        };
+        let terminal = self.describe(&parent)?.filter(is_live);
+        let newest = self.newest_coordinator(repo)?;
+        match terminal {
+            Some(terminal) => Ok(newest > coordinator_rank(&parent, &terminal, repo)),
+            None => Ok(newest.is_some()
+                || self.space.is_some()
+                || self.mirrored_coordinator(repo)?.is_some()),
+        }
     }
 
     fn report(&self, _: &Target, _: &AgentView, _: bool) -> Result<(), BackendError> {

@@ -202,6 +202,97 @@ fn log_records_are_parsed_whole_and_then_cut() {
 }
 
 #[test]
+fn missing_output_shows_only_a_known_reason_and_size() {
+    for (event, fields, expected) in [
+        ("record_suppressed", json!({}), "[record_suppressed]"),
+        (
+            "record_suppressed",
+            json!({"reason": "oversized_record", "dropped_bytes": 1_100_000}),
+            "[record_suppressed: oversized_record, 1075 KiB]",
+        ),
+        (
+            "record_omitted",
+            json!({"reason": "oversized_record", "omitted_bytes": 1}),
+            "[record_omitted: oversized_record, 1 KiB]",
+        ),
+        (
+            "text_withheld",
+            json!({"reason": "unknown_after_loss", "dropped_bytes": 0}),
+            "[text_withheld: unknown_after_loss]",
+        ),
+        (
+            "stream_discontinuity",
+            json!({"reason": "pipe_drop", "dropped_bytes": null}),
+            "[stream_discontinuity: pipe_drop]",
+        ),
+        (
+            "record_omitted",
+            json!({"reason": "\u{1b}]52;c;x\u{7}", "omitted_bytes": 2048}),
+            "[record_omitted: 2 KiB]",
+        ),
+        (
+            "record_omitted",
+            json!({"reason": "ghp_synthetic012345678901234567890123456", "omitted_bytes": 2048}),
+            "[record_omitted: 2 KiB]",
+        ),
+        (
+            "record_suppressed",
+            json!({"reason": "from_the_future", "dropped_bytes": 2048}),
+            "[record_suppressed: 2 KiB]",
+        ),
+        (
+            "record_suppressed",
+            json!({"reason": "undecodable_utf8"}),
+            "[record_suppressed: undecodable_utf8]",
+        ),
+        (
+            "fragment_discarded",
+            json!({"reason": "unterminated_eof"}),
+            "[fragment_discarded: unterminated_eof]",
+        ),
+        (
+            "fragment_discarded",
+            json!({"reason": "stream_loss"}),
+            "[fragment_discarded: stream_loss]",
+        ),
+        (
+            "text_withheld",
+            json!({"reason": "pem_block"}),
+            "[text_withheld: pem_block]",
+        ),
+        (
+            "stream_discontinuity",
+            json!({"reason": "recorder_drop"}),
+            "[stream_discontinuity: recorder_drop]",
+        ),
+        (
+            "transcript_end",
+            json!({"capture_status": "ghp_synthetic012345678901234567890123456"}),
+            "[transcript_end]",
+        ),
+        (
+            "record_suppressed",
+            json!({"reason": "zu groß", "dropped_bytes": -1}),
+            "[record_suppressed]",
+        ),
+        (
+            "record_suppressed",
+            json!({"reason": 7, "dropped_bytes": "\u{1b}[2J"}),
+            "[record_suppressed]",
+        ),
+    ] {
+        let mut record = json!({"gen": 1, "seq": 1, "stream": "meta", "event": event});
+        let fields = fields.as_object().unwrap().clone();
+        record.as_object_mut().unwrap().extend(fields);
+        let record = record.to_string();
+        let lane = records::log(record.as_bytes()).unwrap().lines;
+        let texts: Vec<_> = lane.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, [expected], "{record}");
+        assert_eq!(records::sidecar_lines(record.as_bytes()), lane);
+    }
+}
+
+#[test]
 fn only_a_policy_refusal_ends_the_retries() {
     for (code, stderr, end) in [
         (

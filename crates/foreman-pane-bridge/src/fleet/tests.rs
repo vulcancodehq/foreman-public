@@ -233,6 +233,292 @@ fn a_dead_follower_of_a_running_lane_gets_a_new_pane_with_a_new_nonce() {
     assert!(matches!(jobs(&rig.step())[..], [Job::Create(_)]));
 }
 
+const HC: BackendKind = BackendKind::Hc;
+
+fn connected() -> Rig {
+    let mut rig = Rig::new(&[HC], PaneRecords::new());
+    rig.show(view(AgentState::Working, true));
+    rig.connect(HC);
+    rig
+}
+
+fn begin_move(rig: &mut Rig) -> Launch {
+    rig.now += LOCATE_MS;
+    let nonce = rig.nonce(HC);
+    let actions = rig.step();
+    let [Job::Locate(..)] = jobs(&actions)[..] else {
+        panic!("{actions:?}");
+    };
+    let actions = rig.done(HC, Outcome::Located { is_misplaced: true });
+    let [Job::Replace(launch)] = jobs(&actions)[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(launch.replaces.as_ref(), Some(&nonce));
+    assert!(actions.contains(&Action::Open(key(HC), launch.nonce.clone())));
+    assert!(!actions.contains(&Action::Close(key(HC))));
+    assert_eq!(rig.nonce(HC), nonce);
+    launch.clone()
+}
+
+fn moved_target() -> Target {
+    Target::Hc {
+        address: "t8".to_owned(),
+    }
+}
+
+fn replaced(launch: &Launch) -> Outcome {
+    Outcome::Replaced {
+        nonce: launch.nonce.clone(),
+        target: Some(moved_target()),
+    }
+}
+
+fn record_hub(rig: &mut Rig, nonce: &str, is_ready: bool) {
+    let (key, nonce) = (key(HC), nonce.to_owned());
+    let event = if is_ready {
+        HubEvent::Ready { key, nonce }
+    } else {
+        HubEvent::Gone { key, nonce }
+    };
+    let is_live = rig.views.values().any(|view| view.live);
+    assert!(
+        rig.fleet
+            .on_hub(event, is_live, rig.now)
+            .iter()
+            .all(|action| matches!(action, Action::Close(_) | Action::Run(_, Job::Remove(..))))
+    );
+}
+
+fn record_outcome(rig: &mut Rig, outcome: Outcome) {
+    let actions = rig.fleet.on_outcome(&key(HC), outcome, true, rig.now);
+    assert!(actions.is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_running_hc_pane_looks_for_its_parent_one_look_at_a_time() {
+    let mut rig = connected();
+    let nonce = rig.nonce(HC);
+    let locate = Job::Locate(target(HC), nonce.clone(), "acme/app".to_owned());
+    for _ in 0..3 {
+        rig.now += LOCATE_MS - 1;
+        assert!(jobs(&rig.step()).is_empty());
+        rig.now += 1;
+        assert_eq!(jobs(&rig.step()), [&locate]);
+        rig.now += LOCATE_MS;
+        assert!(jobs(&rig.step()).is_empty());
+        let kept = rig.done(
+            HC,
+            Outcome::Located {
+                is_misplaced: false,
+            },
+        );
+        assert!(jobs(&kept).is_empty());
+        assert_eq!(rig.nonce(HC), nonce);
+    }
+    rig.now += LOCATE_MS;
+    rig.step();
+    rig.show(view(AgentState::Blocked, false));
+    let ended = rig.done(HC, Outcome::Located { is_misplaced: true });
+    assert!(jobs(&ended).is_empty());
+    rig.now += LOCATE_MS;
+    assert!(jobs(&rig.step()).is_empty());
+}
+
+#[test]
+fn repeated_moves_replace_the_pane_without_a_delay_and_only_failures_back_off() {
+    for is_ready_first in [false, true] {
+        let mut rig = connected();
+        for _ in 0..5 {
+            let launch = begin_move(&mut rig);
+            let old = rig.fleet.panes[&key(HC)].record.clone();
+            if is_ready_first {
+                record_hub(&mut rig, &launch.nonce, true);
+                assert!(rig.step().is_empty());
+                record_outcome(&mut rig, replaced(&launch));
+            } else {
+                assert!(rig.done(HC, replaced(&launch)).is_empty());
+                record_hub(&mut rig, &launch.nonce, true);
+            }
+            let actions = rig.step();
+            assert_eq!(actions[0], Action::Promote(key(HC), launch.nonce.clone()));
+            let retire = Job::Retire(old.target.unwrap(), old.nonce, AgentRole::Lane);
+            let retired = jobs(&actions).into_iter().filter(|job| **job == retire);
+            assert_eq!(retired.count(), 1, "{actions:?}");
+            assert!(jobs(&rig.done(HC, Outcome::Retired)).is_empty());
+            let pane = &rig.fleet.panes[&key(HC)];
+            assert_eq!(pane.record.nonce, launch.nonce);
+            assert_eq!(pane.record.target, Some(moved_target()));
+            assert_eq!(pane.attempts, 0);
+        }
+    }
+}
+
+#[test]
+fn a_failed_replacement_leaves_the_pane_live_and_backs_off() {
+    for has_left in [false, true] {
+        let mut rig = connected();
+        let record = rig.fleet.records();
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let launch = begin_move(&mut rig);
+            let failed_at = rig.now;
+            if has_left {
+                record_hub(&mut rig, &launch.nonce, true);
+                record_hub(&mut rig, &launch.nonce, false);
+            } else {
+                let (nonce, target) = (launch.nonce, None);
+                record_outcome(&mut rig, Outcome::Replaced { nonce, target });
+            }
+            assert_eq!(rig.step(), [Action::Abandon(key(HC))]);
+            assert_eq!(rig.fleet.records(), record);
+            let Stage::Live {
+                relocation: Relocation::Resting { look_at },
+                ..
+            } = rig.fleet.panes[&key(HC)].stage
+            else {
+                panic!("the move is over");
+            };
+            waits.push(look_at - failed_at - LOCATE_MS);
+            rig.now = look_at - LOCATE_MS;
+        }
+        assert_eq!(waits, [0, 2_000, 4_000, 8_000]);
+    }
+}
+
+#[test]
+fn a_replacement_that_never_takes_over_is_retired_until_it_is_gone() {
+    for case in ["silent", "ended", "closed", "forgotten", "closed early"] {
+        let mut rig = connected();
+        let old = rig.nonce(HC);
+        let launch = begin_move(&mut rig);
+        let mut actions = Vec::new();
+        if case != "closed early" {
+            assert!(rig.done(HC, replaced(&launch)).is_empty());
+        }
+        match case {
+            "silent" => {
+                rig.now += READY_MS;
+                actions.extend(rig.step());
+            }
+            "ended" => actions.extend(rig.show(view(AgentState::Blocked, false))),
+            "forgotten" => {
+                rig.views.clear();
+                actions.extend(rig.step());
+            }
+            _ => actions.extend(rig.hub(HC, false)),
+        }
+        if case == "closed early" {
+            actions.extend(rig.done(HC, replaced(&launch)));
+        }
+        let stays = matches!(case, "silent" | "ended");
+        assert_eq!(actions.contains(&Action::Abandon(key(HC))), stays, "{case}");
+        let removes = |job: &&Job| matches!(job, Job::Remove(_, nonce, _) if *nonce == old);
+        assert_eq!(jobs(&actions).iter().any(removes), !stays, "{case}");
+        let retire = Job::Retire(moved_target(), launch.nonce.clone(), AgentRole::Lane);
+        let retires = |job: &&Job| **job == retire;
+        assert_eq!(jobs(&actions).into_iter().filter(retires).count(), 1);
+        assert_eq!(rig.nonce(HC), old);
+        if case == "forgotten" {
+            rig.done(HC, Outcome::Removed);
+        }
+        let mut again = rig.done(HC, Outcome::RetireFailed);
+        rig.now += MAX_BACKOFF_MS;
+        again.extend(rig.step());
+        assert_eq!(jobs(&again).into_iter().filter(retires).count(), 1);
+        rig.done(HC, Outcome::Retired);
+        assert_eq!(rig.fleet.panes.is_empty(), case == "forgotten");
+    }
+}
+
+#[test]
+fn a_pane_that_closes_in_the_batch_that_finds_it_misplaced_is_only_recreated() {
+    for is_located_first in [true, false] {
+        let mut rig = connected();
+        let old = rig.nonce(HC);
+        rig.now += LOCATE_MS;
+        rig.step();
+        let located = Outcome::Located { is_misplaced: true };
+        if is_located_first {
+            record_outcome(&mut rig, located.clone());
+        }
+        record_hub(&mut rig, &old, false);
+        if !is_located_first {
+            record_outcome(&mut rig, located);
+        }
+        assert!(jobs(&rig.step()).is_empty());
+        let actions = rig.done(HC, Outcome::Removed);
+        let [Job::Create(launch)] = jobs(&actions)[..] else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(launch.replaces, None);
+        rig.connect(HC);
+        begin_move(&mut rig);
+    }
+}
+
+#[test]
+fn a_lane_that_ends_during_a_move_keeps_its_pane_in_every_order() {
+    for order in [
+        "ready replaced end",
+        "replaced ready end",
+        "ready end replaced",
+        "replaced end ready",
+        "end ready replaced",
+        "end replaced ready",
+    ] {
+        for is_one_batch in [true, false] {
+            let mut rig = connected();
+            let record = rig.fleet.records();
+            let launch = begin_move(&mut rig);
+            let mut actions = Vec::new();
+            let steps: Vec<_> = order.split(' ').collect();
+            let end = steps.iter().position(|step| *step == "end").unwrap();
+            for (at, step) in steps.iter().enumerate() {
+                match *step {
+                    "ready" => record_hub(&mut rig, &launch.nonce, true),
+                    "replaced" => record_outcome(&mut rig, replaced(&launch)),
+                    _ => {
+                        let ended = view(AgentState::Blocked, false);
+                        rig.views.insert(ended.id.clone(), ended);
+                    }
+                }
+                let is_decided = at + 1 == end && end == 2;
+                if !is_one_batch && !is_decided {
+                    actions.extend(rig.step());
+                }
+            }
+            actions.extend(rig.step());
+            let count = |wanted: &Action| actions.iter().filter(|a| *a == wanted).count();
+            let role = AgentRole::Lane;
+            let retire = Job::Retire(moved_target(), launch.nonce.clone(), role);
+            assert_eq!(count(&Action::Abandon(key(HC))), 1, "{order}");
+            assert_eq!(count(&Action::Run(key(HC), retire)), 1, "{order}");
+            assert_eq!(jobs(&actions).len(), 1, "{order}");
+            assert!(!actions.contains(&Action::Promote(key(HC), launch.nonce)));
+            assert_eq!(rig.fleet.records(), record, "{order}");
+        }
+    }
+}
+
+#[test]
+fn coordinators_and_herdr_panes_look_for_no_parent() {
+    for (backend, role) in [
+        (BackendKind::Hc, AgentRole::Coordinator),
+        (BackendKind::Herdr, AgentRole::Lane),
+    ] {
+        let mut rig = Rig::new(&[backend], PaneRecords::new());
+        rig.show(AgentView {
+            role,
+            ..view(AgentState::Working, true)
+        });
+        rig.connect(backend);
+        rig.now += LOCATE_MS;
+        let actions = rig.step();
+        let jobs = jobs(&actions);
+        assert!(!jobs.iter().any(|job| matches!(job, Job::Locate(..))));
+    }
+}
+
 #[test]
 fn closing_every_pane_of_an_ended_lane_dismisses_it() {
     let both = [BackendKind::Hc, BackendKind::Herdr];

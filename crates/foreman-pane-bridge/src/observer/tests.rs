@@ -1,7 +1,7 @@
 use foreman_protocol::{DisplayKind, LaneState};
 
 use super::*;
-use crate::model::{AgentState, BlockedKind, LogEnding, LogStream, WarningKind};
+use crate::model::{AgentState, BlockedKind, Gap, LogEnding, LogStream, WarningKind};
 
 mod coordinator;
 mod sidecars;
@@ -212,6 +212,51 @@ fn a_record_shows_all_its_lines_and_a_silent_one_still_advances() {
         let effects = rig.send(Input::Log(token, with_lines(seq, sent)));
         assert_eq!(texts(&effects), expected, "{seq} {sent:?}");
     }
+}
+
+#[test]
+fn consecutive_reports_of_the_same_missing_output_show_as_one() {
+    let mut rig = Rig::new(Ledger::default());
+    rig.send(Input::Tick);
+    let token = follow_token(&rig.send(snapshot(10, running(&[1]))));
+    let gap = |event: &str, bytes| LogLine::from(Gap::new(event, Some("oversized_record"), bytes));
+    let mut seq = 0;
+    let mut send = |rig: &mut Rig, lines: Vec<LogLine>| {
+        seq += 1;
+        let record = LogRecord {
+            lines,
+            ..record(1, seq, "")
+        };
+        rig.send(Input::Log(token, record))
+    };
+    for _ in 0..3 {
+        assert_eq!(send(&mut rig, vec![gap("record_omitted", 1024)]), []);
+        assert_eq!(send(&mut rig, Vec::new()), []);
+    }
+    let shown = send(&mut rig, vec![gap("record_suppressed", 100)]);
+    assert_eq!(
+        texts(&shown),
+        ["[record_omitted: oversized_record, 3 KiB, 3 times]"]
+    );
+    let shown = send(&mut rig, vec![gap("record_suppressed", 0)]);
+    assert_eq!(
+        texts(&shown),
+        ["[record_suppressed: oversized_record, 1 KiB]"]
+    );
+    let shown = send(&mut rig, vec![LogLine::meta("next")]);
+    assert_eq!(
+        texts(&shown),
+        ["[record_suppressed: oversized_record]", "next"]
+    );
+
+    send(&mut rig, vec![gap("record_omitted", 1024)]);
+    assert_eq!(texts(&rig.wait(GAP_MS - 1)), [""; 0]);
+    send(&mut rig, vec![gap("record_omitted", 1024)]);
+    assert_eq!(
+        texts(&rig.wait(1)),
+        ["[record_omitted: oversized_record, 2 KiB, 2 times]"]
+    );
+    assert_eq!(texts(&rig.wait(GAP_MS)), [""; 0]);
 }
 
 #[test]

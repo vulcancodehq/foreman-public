@@ -54,7 +54,7 @@ enum Message {
 
 enum Work {
     Sweep(Vec<(AgentId, String)>),
-    Pane(PaneKey, Job),
+    Pane(PaneKey, Box<Job>),
 }
 
 struct Worker {
@@ -80,6 +80,34 @@ fn now_ms() -> i64 {
 
 fn warn(what: &str, error: &dyn std::fmt::Display) {
     eprintln!("foreman-pane-bridge: {what}: {error}");
+}
+
+#[derive(Default)]
+struct Failures(BTreeMap<(&'static str, String), String>);
+
+impl Failures {
+    fn check<T>(
+        &mut self,
+        (what, whom): (&'static str, &str),
+        result: Result<T, impl std::fmt::Display>,
+        warn: &mut impl FnMut(&str, &dyn std::fmt::Display),
+    ) -> Option<T> {
+        let key = (what, whom.to_owned());
+        match result {
+            Ok(value) => {
+                self.0.remove(&key);
+                Some(value)
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if self.0.get(&key) != Some(&error) {
+                    warn(what, &error);
+                    self.0.insert(key, error);
+                }
+                None
+            }
+        }
+    }
 }
 
 /// Runs until `stop` becomes readable. `backends` gets the tag that marks the panes as ours.
@@ -116,7 +144,7 @@ pub fn run(
         .into_iter()
         .map(|(kind, backend)| worker(kind, backend, sender.clone()))
         .collect::<io::Result<_>>()?;
-    let answer = answerer(Arc::clone(&source), config.health_file);
+    let answer = answerer(Arc::clone(&source), config.health_file, warn);
     let queries = querier("queries", sender.clone(), answer)?;
     let answer = sidecar_answerer(Arc::clone(&source));
     let sidecar_queries = querier("sidecars", sender.clone(), answer)?;
@@ -244,8 +272,10 @@ impl Bridge {
                 let _ = fs::remove_file(path.with_added_extension("lock"));
             }
             Action::Close(key) => self.hub.close(key),
+            Action::Promote(key, nonce) => self.hub.promote(key, nonce),
+            Action::Abandon(key) => self.hub.abandon(key),
             Action::Present(key, state) => self.hub.show_state(&key, state),
-            Action::Run(key, job) => self.work(key.backend, Work::Pane(key, job)),
+            Action::Run(key, job) => self.work(key.backend, Work::Pane(key, Box::new(job))),
             Action::Sweep(kind, keep) => self.work(kind, Work::Sweep(keep)),
             Action::Dismissed(id) => self.local.push_back(Input::Dismissed(id)),
         }
@@ -324,7 +354,7 @@ impl Bridge {
     /// Takes back reported states, then hangs up on the followers and ends every program.
     fn stop(mut self) {
         for (key, job) in self.fleet.release() {
-            self.work(key.backend, Work::Pane(key, job));
+            self.work(key.backend, Work::Pane(key, Box::new(job)));
         }
         let threads: Vec<_> = self.workers.into_iter().map(|w| w.thread).collect();
         wait_until(STOP_GRACE, || threads.iter().all(JoinHandle::is_finished));
@@ -363,25 +393,25 @@ fn querier(
 fn answerer(
     source: Arc<dyn ForemanSource>,
     health_file: Option<PathBuf>,
+    mut warn: impl FnMut(&str, &dyn std::fmt::Display),
 ) -> impl FnMut(Query) -> Option<Input> {
-    let logged = |what: &str, error: SourceError| warn(what, &error);
+    let mut failures = Failures::default();
     move |query| {
         Some(match query {
             Query::Status => {
-                let status = source.status().map_err(|e| logged("no status", e));
-                Input::Status(status.ok())
+                Input::Status(failures.check(("no status", ""), source.status(), &mut warn))
             }
             Query::Lanes(repo) => {
-                let lanes = source.lanes(&repo).map_err(|e| logged("no lanes", e));
-                Input::Lanes(repo, lanes.ok())
+                let lanes = source.lanes(&repo);
+                let lanes = failures.check(("no lanes", &repo), lanes, &mut warn);
+                Input::Lanes(repo, lanes)
             }
             Query::Health => {
                 let health = match &health_file {
                     Some(path) => read_health(path),
                     None => source.coordinator_health(),
                 };
-                let health = health.map_err(|e| logged("no coordinator health", e));
-                Input::Health(health.ok())
+                Input::Health(failures.check(("no coordinator health", ""), health, &mut warn))
             }
             _ => return None,
         })
@@ -449,6 +479,7 @@ fn worker(
     let thread = thread::Builder::new()
         .name(kind.as_str().to_owned())
         .spawn(move || {
+            let mut failures = Failures::default();
             for work in jobs {
                 match work {
                     Work::Sweep(keep) => {
@@ -457,7 +488,7 @@ fn worker(
                         }
                     }
                     Work::Pane(key, job) => {
-                        let outcome = perform(&*backend, &key.id, job);
+                        let outcome = perform(&*backend, &key.id, *job, &mut failures);
                         let outcome = outcome.unwrap_or_else(|error| {
                             warn(key.id.as_str(), &error);
                             Outcome::Failed
@@ -470,9 +501,28 @@ fn worker(
     Ok(Worker { kind, work, thread })
 }
 
-fn perform(backend: &dyn PaneBackend, id: &AgentId, job: Job) -> Result<Outcome, BackendError> {
+fn perform(
+    backend: &dyn PaneBackend,
+    id: &AgentId,
+    job: Job,
+    failures: &mut Failures,
+) -> Result<Outcome, BackendError> {
     Ok(match job {
         Job::Check(target, nonce) => Outcome::Checked(backend.check(&target, id, &nonce)?),
+        Job::Locate(target, nonce, repo) => {
+            let found = backend.is_misplaced(&target, id, &nonce, &repo);
+            let whom = ("cannot look for the parent of a pane", id.as_str());
+            let is_misplaced = failures.check(whom, found, &mut warn).unwrap_or(false);
+            Outcome::Located { is_misplaced }
+        }
+        Job::Retire(target, nonce, role) => {
+            let retired = backend.remove(&target, id, &nonce, role);
+            let whom = ("cannot remove a replaced pane", id.as_str());
+            match failures.check(whom, retired, &mut warn) {
+                Some(()) => Outcome::Retired,
+                None => Outcome::RetireFailed,
+            }
+        }
         Job::Create(launch) => match backend.create(&launch) {
             Err(error) if error.is_ambiguous() => {
                 warn(id.as_str(), &error);
@@ -482,6 +532,19 @@ fn perform(backend: &dyn PaneBackend, id: &AgentId, job: Job) -> Result<Outcome,
             Ok(Created::Deferred) => Outcome::Deferred,
             Err(error) => return Err(error),
         },
+        Job::Replace(launch) => {
+            let created = backend.create(&launch).unwrap_or_else(|error| {
+                warn(id.as_str(), &error);
+                Created::Deferred
+            });
+            Outcome::Replaced {
+                nonce: launch.nonce,
+                target: match created {
+                    Created::Opened(target) => Some(target),
+                    Created::Deferred => None,
+                },
+            }
+        }
         Job::Start(target, launch) => {
             backend.start(&target, &launch)?;
             Outcome::Started
@@ -504,3 +567,6 @@ fn perform(backend: &dyn PaneBackend, id: &AgentId, job: Job) -> Result<Outcome,
         }
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -694,9 +694,18 @@ foreman logs daemon <foremand | brokerd | relayd | reviewerd | qad | diagd> [--t
 
 Before it stores a line, `foremand` replaces the lane capability, credentials that it recognizes by name or format, and PEM blocks, and makes terminal control characters visible. Free text can still contain secrets that it cannot recognize, so treat the logs as sensitive.
 
-Foreman leaves out output that it cannot check, and records how many bytes that is:
+`foremand` inspects a whole line of up to 1 MiB before it shortens it or leaves it out. A stored record is at most 64 KiB. Some output is left out on purpose, once the whole line was inspected and holds no PEM block:
 
-- a line longer than 64 KiB as stored, or one that is not UTF-8 (`record_suppressed`). Such a line can hide the start of a PEM block, so the lines after it on the same stream are withheld until a PEM end marker or the next generation (`text_withheld`)
+- If a record is too long, the strings of its tool results are cut to 1 KiB each, and each cut string says how many bytes are missing.
+- A record that is still too long is replaced by a `record_omitted` record with its `reason`, `source` and `omitted_bytes`.
+- `thinking_tokens` progress records are dropped without a record of their own.
+
+`bytes_omitted` in `generation_end` and `capture_interrupted` is the sum of these bytes. They are not a loss: they do not count in `bytes_dropped`, and `summary.capture_status` can still be `complete`.
+
+Foreman also leaves out output that it cannot check or must not show. It counts these bytes in `bytes_dropped`, and the status is then `partial` at best:
+
+- a line longer than 1 MiB, or one that is not UTF-8 (`record_suppressed`). Such a line can hide the start of a PEM block, so all later lines on the same stream are withheld until the generation ends (`text_withheld` with the reason `unknown_after_loss`). A PEM end marker does not end this
+- the lines of a PEM block that continues after its first line, up to its end marker, and a line longer than 64 KiB that holds a PEM block (`text_withheld` with the reason `pem_block`)
 - output dropped because the lane wrote faster than it could be read or stored (`stream_discontinuity`), with the same effect on the lines after it
 - a last line without a newline (`fragment_discarded`).
 
@@ -704,16 +713,16 @@ One log holds at most 32 MiB. After that, output is dropped and the lane keeps r
 
 `summary.capture_status` reports the state of the log. `summary` is `null` while `foremand` is offline.
 
-| Status         | Meaning                                                                   |
-| -------------- | ------------------------------------------------------------------------- |
-| `active`       | The generation is running                                                 |
-| `complete`     | All output is stored, apart from redacted secrets                         |
-| `partial`      | Some output was dropped or withheld                                       |
-| `truncated`    | The log reached 32 MiB                                                    |
-| `interrupted`  | `foremand` stopped while the lane was running. Later output is not stored |
-| `write_failed` | Writing failed                                                            |
-| `pruned`       | Retention removed the log                                                 |
-| `unavailable`  | No output was stored                                                      |
+| Status         | Meaning                                                                                              |
+| -------------- | ---------------------------------------------------------------------------------------------------- |
+| `active`       | The generation is running                                                                            |
+| `complete`     | All output is stored, apart from redacted secrets and what was omitted on purpose                    |
+| `partial`      | Some output was dropped or withheld, or something still held the output open when the process exited |
+| `truncated`    | The log reached 32 MiB                                                                               |
+| `interrupted`  | `foremand` stopped while the lane was running. Later output is not stored                            |
+| `write_failed` | Writing failed                                                                                       |
+| `pruned`       | Retention removed the log                                                                            |
+| `unavailable`  | No output was stored                                                                                 |
 
 **Review and QA transcripts.** `logs review` shows what the models of one review or discussion job wrote, and `logs qa` does the same for one Visual QA assessment. `foreman-reviewerd` and `foreman-qad` keep these [transcripts](architecture.md#sidecar-history) and serve them to the founder, so no `sudo` is needed. A UUID names a job or an assessment.
 

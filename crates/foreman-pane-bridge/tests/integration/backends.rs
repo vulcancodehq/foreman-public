@@ -24,6 +24,7 @@ fn launch(host: &Host, nonce: &str) -> Launch {
         nonce: format!("{OWNER}{nonce}"),
         slug: "fm-pros-1-a1b2c3".to_owned(),
         socket: host.root.join("a.sock"),
+        replaces: None,
     }
 }
 
@@ -180,6 +181,209 @@ fn hc_nests_under_the_best_live_coordinator() {
             .iter()
             .all(|at| host.has_terminal(at))
     );
+}
+
+#[test]
+fn hc_moves_a_pane_whose_coordinator_ended_or_was_replaced_and_then_leaves_it() {
+    let human = format!("foreman_coordinator={REPO}\n");
+    let other = format!(
+        "foreman_mirror=1\nforeman_id={}\nforeman_nonce=ffff01\n",
+        id()
+    );
+    let ended = |at: &str| format!("terminals/{at}.state");
+    for (name, space, change, expected) in [
+        (
+            "nothing changed",
+            None,
+            &(|_: &Host| {}) as &dyn Fn(&Host),
+            None,
+        ),
+        (
+            "an older coordinator is live too",
+            None,
+            &|host| host.live_terminal("t2", &human, ",\"created_ms\":10"),
+            None,
+        ),
+        (
+            "ended, with another one",
+            None,
+            &|host| {
+                host.write(&ended("t3"), "finished");
+                host.live_terminal("t2", &human, ",\"created_ms\":10");
+            },
+            Some("t2"),
+        ),
+        (
+            "ended, with a mirrored one",
+            Some("sp9"),
+            &|host| {
+                host.write(&ended("t3"), "finished");
+                host.live_terminal("t6", &mirrored_coordinator(), "");
+            },
+            Some("t6"),
+        ),
+        (
+            "removed, with another one",
+            None,
+            &|host| {
+                fs::remove_file(host.root.join("terminals/t3.labels")).unwrap();
+                host.live_terminal("t2", &human, ",\"created_ms\":10");
+            },
+            Some("t2"),
+        ),
+        (
+            "replaced by a newer one",
+            None,
+            &|host| host.live_terminal("t4", &human, ",\"created_ms\":40"),
+            Some("t4"),
+        ),
+        (
+            "ended, with a chosen space",
+            Some("sp9"),
+            &|host| host.write(&ended("t3"), "finished"),
+            Some("space sp9"),
+        ),
+        (
+            "ended, with no place to go",
+            None,
+            &|host| host.write(&ended("t3"), "finished"),
+            None,
+        ),
+        (
+            "ended, with a coordinator of another repository",
+            None,
+            &|host| {
+                host.write(&ended("t3"), "finished");
+                host.live_terminal("t5", "foreman_coordinator=acme/b\n", "");
+            },
+            None,
+        ),
+    ] {
+        let mut host = Host::new();
+        host.write("no_follower", "");
+        host.live_terminal("t3", &human, ",\"created_ms\":30");
+        host.live_terminal("t8", &other, ",\"parent\":\"t3\"");
+        let backend = placed_hc(&host, None, space);
+        let look = |target: &Target, nonce: &str| {
+            let nonce = format!("{OWNER}{nonce}");
+            backend.is_misplaced(target, &id(), &nonce, REPO).unwrap()
+        };
+        let first = opened(backend.create(&launch(&host, "01")).unwrap());
+        assert_eq!(placements(&mut host), ["t3"]);
+        change(&host);
+        assert_eq!(look(&first, "01"), expected.is_some(), "{name}");
+        assert!(!look(&first, "02"), "another nonce: {name}");
+        let pinned = placed_hc(&host, Some("t3"), None);
+        let nonce = format!("{OWNER}01");
+        assert!(!pinned.is_misplaced(&first, &id(), &nonce, REPO).unwrap());
+
+        if let Some(expected) = expected {
+            backend.remove(&first, &id(), &nonce, ROLE).unwrap();
+            let second = opened(backend.create(&launch(&host, "02")).unwrap());
+            assert_eq!(placements(&mut host), [expected], "{name}");
+            assert!(!host.has_terminal(address(&first)));
+            assert!(!look(&second, "02"), "moved twice: {name}");
+        }
+        assert!(host.has_terminal("t8"));
+    }
+}
+
+#[test]
+fn hc_keeps_the_replaced_pane_whatever_comes_of_its_replacement() {
+    let human = format!("foreman_coordinator={REPO}\n");
+    for is_lost in [true, false] {
+        let mut host = Host::new();
+        host.write("no_follower", "");
+        host.live_terminal("t3", &human, "");
+        let backend = placed_hc(&host, None, None);
+        let first = opened(backend.create(&launch(&host, "01")).unwrap());
+        host.live_terminal("t5", "", "");
+        let nonce = |n: &str| format!("{OWNER}{n}");
+        let leftover = format!(
+            "foreman_mirror=1\nforeman_id={}\nforeman_nonce={}\n",
+            id(),
+            nonce("00")
+        );
+        host.terminal("t6", &leftover);
+        host.write("terminals/t3.state", "finished");
+        host.live_terminal("t4", &human, "");
+        assert!(
+            backend
+                .is_misplaced(&first, &id(), &nonce("01"), REPO)
+                .unwrap()
+        );
+        if is_lost {
+            host.write("terminals/t4.state", "finished");
+        }
+        let replacement = Launch {
+            replaces: Some(nonce("01")),
+            ..launch(&host, "02")
+        };
+        let created = backend.create(&replacement).unwrap();
+        assert_eq!(created == Created::Deferred, is_lost);
+        let check = |target: &Target, n: &str| backend.check(target, &id(), &nonce(n)).unwrap();
+        assert_eq!(check(&first, "01"), Found::Running);
+        assert!(!host.has_terminal("t6") && host.has_terminal("t5"));
+        let expected: &[&str] = if is_lost { &["t3"] } else { &["t3", "t4"] };
+        assert_eq!(placements(&mut host), expected);
+        if let Created::Opened(second) = created {
+            backend.remove(&first, &id(), &nonce("01"), ROLE).unwrap();
+            assert!(!host.has_terminal(address(&first)));
+            assert_eq!(check(&second, "02"), Found::Running);
+        }
+    }
+}
+
+#[test]
+fn hc_names_a_replacement_beside_the_pane_it_replaces() {
+    let mut host = Host::new();
+    host.write("name_taken", "");
+    host.write("no_follower", "");
+    for (slug, tried) in [("a".to_owned(), 3), ("a".repeat(31), 2)] {
+        let replacement = Launch {
+            replaces: Some(format!("{OWNER}01")),
+            slug: slug.clone(),
+            ..launch(&host, "02")
+        };
+        hc(&host).create(&replacement).unwrap();
+        let calls = host.rest_of_calls();
+        let runs: Vec<_> = calls.iter().filter(|c| c.starts_with("hc run")).collect();
+        assert_eq!(runs.len(), tried);
+        let other = format!("--name {slug}-b ");
+        assert_eq!(runs.iter().any(|run| run.contains(&other)), tried == 3);
+    }
+}
+
+#[test]
+fn hc_leaves_no_failure_when_a_terminal_vanishes_while_it_is_retired() {
+    for (verb, code, state, is_retired) in [
+        ("kill", "not_found", "live", true),
+        ("rm", "not_found", "live", true),
+        ("rm", "not_found", "finished", true),
+        ("kill", "permission_denied", "live", false),
+        ("rm", "permission_denied", "live", false),
+        ("rm", "permission_denied", "finished", false),
+    ] {
+        let host = Host::new();
+        let nonce = format!("{OWNER}01");
+        let labels = format!(
+            "foreman_mirror=1\nforeman_id={}\nforeman_nonce={nonce}\n",
+            id()
+        );
+        host.live_terminal("t1", &labels, "");
+        host.write("terminals/t1.state", state);
+        host.write(&format!("refuse_{verb}"), code);
+        let address = "t1".to_owned();
+        let removed = hc(&host).remove(&Target::Hc { address }, &id(), &nonce, ROLE);
+        match removed {
+            Ok(()) => assert!(is_retired, "{verb} {code}"),
+            Err(BackendError::Refused { code: given, .. }) => {
+                assert_eq!((given.as_str(), is_retired), (code, false), "{verb}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+        assert_eq!(host.has_terminal("t1"), !is_retired);
+    }
 }
 
 #[test]

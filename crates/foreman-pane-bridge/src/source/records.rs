@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{
-    LaneRow, LogEnding, LogLine, LogRecord, LogStream, ReviewState, SidecarRow, SidecarSnapshot,
-    SidecarStatus, SidecarTranscript, StatusSnapshot, canonical_id, is_repo,
+    Gap, LaneRow, LogEnding, LogLine, LogRecord, LogStream, ReviewState, SidecarRow,
+    SidecarSnapshot, SidecarStatus, SidecarTranscript, StatusSnapshot, canonical_id, is_repo,
 };
 use crate::text::{MAX_DISPLAY_BYTES, clean, code};
 
@@ -105,10 +105,19 @@ struct Record {
     text: Option<String>,
     event: Option<String>,
     capture_status: Option<String>,
+    #[serde(flatten)]
+    missing: Missing,
     role: Option<String>,
     model: Option<String>,
     #[serde(default)]
     display: Vec<DisplayLine>,
+}
+
+#[derive(Deserialize)]
+struct Missing {
+    reason: Option<Value>,
+    dropped_bytes: Option<Value>,
+    omitted_bytes: Option<Value>,
 }
 
 /// The lines of a record with content. Agent output is parsed before it is cut.
@@ -150,8 +159,11 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
     ) {
         (Some(lines), _) => lines,
         (None, Some(event)) => {
-            let line = capture_line(event, record.capture_status.as_deref());
-            vec![LogLine::meta(line)]
+            vec![event_line(
+                event,
+                record.capture_status.as_deref(),
+                &record.missing,
+            )]
         }
         (None, None) if record.event.is_none() && position.is_some() => Vec::new(),
         (None, None) => return None,
@@ -170,10 +182,23 @@ pub(super) fn log(line: &[u8]) -> Option<LogRecord> {
     })
 }
 
-fn capture_line(event: &str, status: Option<&str>) -> String {
-    match status.and_then(code) {
-        Some(status) => format!("[{event}: {status}]"),
-        None => format!("[{event}]"),
+fn event_line(event: &str, status: Option<&str>, missing: &Missing) -> LogLine {
+    match event {
+        "record_suppressed"
+        | "record_omitted"
+        | "text_withheld"
+        | "fragment_discarded"
+        | "stream_discontinuity" => {
+            let reason = missing.reason.as_ref().and_then(Value::as_str);
+            let bytes = missing.dropped_bytes.as_ref();
+            let bytes = bytes.or(missing.omitted_bytes.as_ref());
+            let bytes = bytes.and_then(Value::as_u64).unwrap_or(0);
+            Gap::new(event, reason, bytes).into()
+        }
+        _ => LogLine::meta(match status.and_then(code) {
+            Some(status) => format!("[{event}: {status}]"),
+            None => format!("[{event}]"),
+        }),
     }
 }
 
@@ -188,7 +213,7 @@ pub(super) fn oversized() -> LogRecord {
 }
 
 fn suppressed() -> LogLine {
-    LogLine::meta("[record_suppressed]")
+    Gap::new("record_suppressed", None, 0).into()
 }
 
 /// A review job as `foreman-reviewerd` or `vps-observe` reports it.
@@ -277,6 +302,8 @@ struct SidecarRecord {
     text: Option<String>,
     event: Option<String>,
     capture_status: Option<String>,
+    #[serde(flatten)]
+    missing: Missing,
     #[serde(default)]
     display: Vec<DisplayLine>,
 }
@@ -304,7 +331,7 @@ fn sidecar_display(record: &SidecarRecord) -> Vec<LogLine> {
     }
     let event = record.event.as_deref().and_then(code);
     vec![event.map_or_else(suppressed, |event| {
-        LogLine::meta(capture_line(&event, record.capture_status.as_deref()))
+        event_line(&event, record.capture_status.as_deref(), &record.missing)
     })]
 }
 

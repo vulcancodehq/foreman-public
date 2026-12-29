@@ -6,6 +6,8 @@ use foreman_protocol::{DisplayKind, LaneAccount, LaneState};
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant};
 
+use crate::text::code;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
@@ -325,6 +327,77 @@ pub struct LogLine {
     pub text: String,
     #[serde(default)]
     pub kind: DisplayKind,
+    /// The missing output that the text stands for.
+    #[serde(skip)]
+    pub gap: Option<Gap>,
+}
+
+const GAP_REASONS: [&str; 8] = [
+    "oversized_record",
+    "undecodable_utf8",
+    "unterminated_eof",
+    "stream_loss",
+    "pem_block",
+    "unknown_after_loss",
+    "pipe_drop",
+    "recorder_drop",
+];
+
+/// Output that Foreman left out of a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    event: String,
+    reason: Option<&'static str>,
+    bytes: u64,
+    count: u64,
+}
+
+impl Gap {
+    /// Drops a reason that Foreman does not give.
+    pub fn new(event: &str, reason: Option<&str>, bytes: u64) -> Self {
+        Self {
+            event: code(event).unwrap_or_else(|| "record_suppressed".to_owned()),
+            reason: GAP_REASONS.into_iter().find(|known| Some(*known) == reason),
+            bytes,
+            count: 1,
+        }
+    }
+
+    /// Adds `next` if it is of the same sort. Known and unknown sizes do not mix, so that a sum
+    /// is never too low.
+    pub fn absorb(&mut self, next: &Self) -> bool {
+        let is_same = self.event == next.event
+            && self.reason == next.reason
+            && (self.bytes == 0) == (next.bytes == 0);
+        if is_same {
+            self.bytes = self.bytes.saturating_add(next.bytes);
+            self.count = self.count.saturating_add(next.count);
+        }
+        is_same
+    }
+
+    fn text(&self) -> String {
+        let size = (self.bytes > 0).then(|| format!("{} KiB", self.bytes.div_ceil(1024)));
+        let count = (self.count > 1).then(|| format!("{} times", self.count));
+        let details: Vec<_> = [self.reason.map(str::to_owned), size, count]
+            .into_iter()
+            .flatten()
+            .collect();
+        if details.is_empty() {
+            format!("[{}]", self.event)
+        } else {
+            format!("[{}: {}]", self.event, details.join(", "))
+        }
+    }
+}
+
+impl From<Gap> for LogLine {
+    fn from(gap: Gap) -> Self {
+        Self {
+            gap: Some(gap.clone()),
+            ..Self::meta(gap.text())
+        }
+    }
 }
 
 impl LogLine {
@@ -334,6 +407,7 @@ impl LogLine {
             stream,
             text: text.into(),
             kind: DisplayKind::Plain,
+            gap: None,
         }
     }
 

@@ -20,7 +20,7 @@ use follow::Follows;
 pub use sidecar::{SidecarEntry, TranscriptAnswer};
 
 use crate::model::{
-    AgentId, AgentView, CoordinatorHealth, LaneRow, LogLine, LogRecord, ObserverEvent,
+    AgentId, AgentView, CoordinatorHealth, Gap, LaneRow, LogLine, LogRecord, ObserverEvent,
     SequencedEvent, SidecarSnapshot, StatusSnapshot,
 };
 use crate::source::{LogEnd, Query};
@@ -37,6 +37,7 @@ const RECHECK_MS: i64 = 1_000;
 const CONFIRM_MS: i64 = 5_000;
 const STABLE_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 30_000;
+const GAP_MS: i64 = 5_000;
 
 /// Doubles from one second up to 30 seconds.
 fn backoff_ms(attempts: u32) -> i64 {
@@ -159,6 +160,7 @@ pub struct Observer {
     health_due_at: Option<i64>,
     polls: sidecar::Polls,
     sidecars_due_at: Option<i64>,
+    gaps: BTreeMap<AgentId, (Gap, i64)>,
     next_token: u64,
     effects: Vec<Effect>,
 }
@@ -182,6 +184,7 @@ impl Observer {
             asked_lanes: Vec::new(),
             health: None,
             reported: None,
+            gaps: BTreeMap::new(),
             next_token: 0,
             effects: Vec::new(),
         };
@@ -233,7 +236,7 @@ impl Observer {
             }
             Input::Event(token, event) => self.on_event(token, event, now),
             Input::EventsEnded(token) => self.on_events_ended(token, now),
-            Input::Log(token, record) => self.on_log(token, record),
+            Input::Log(token, record) => self.on_log(token, record, now),
             Input::LogEnded(token, end) => {
                 let id = self.follows.id(token);
                 let live = id.and_then(|id| self.ledger.entries.get(id));
@@ -246,8 +249,7 @@ impl Observer {
                 let every = self.config.sidecar_ms.unwrap_or_default();
                 if let Some(entry) = self.ledger.sidecars.get(&id) {
                     let lines = self.polls.answer(entry, answer, (now, every));
-                    let shown = lines.into_iter().map(|line| Effect::Show(id.clone(), line));
-                    self.effects.extend(shown);
+                    self.show(&id, lines, now);
                 }
             }
             Input::Dismissed(id) => {
@@ -277,6 +279,10 @@ impl Observer {
         if self.health_due_at.is_some_and(|due| due <= now) {
             self.health_due_at = None;
             self.effects.push(Effect::Ask(Query::Health));
+        }
+        let due = self.gaps.iter().filter(|(_, (_, at))| *at <= now);
+        for id in due.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            self.show_gap(&id);
         }
         if self.awaits_coordinator {
             return;
@@ -432,6 +438,7 @@ impl Observer {
         self.ledger.entries.remove(id);
         self.ledger.sidecars.remove(id);
         self.polls.remove(id);
+        self.gaps.remove(id);
         self.effects.extend(self.follows.remove(id));
     }
 
@@ -576,16 +583,35 @@ impl Observer {
         }
     }
 
-    fn on_log(&mut self, token: u64, record: LogRecord) {
+    fn on_log(&mut self, token: u64, record: LogRecord, now: i64) {
         let Some(id) = self.follows.accept(token, &record) else {
             return;
         };
         if let Some(entry) = self.ledger.entries.get_mut(&id) {
             entry.designer |= record.designer;
             entry.model = record.model.or(entry.model.take());
-            let shown = record.lines.into_iter();
-            self.effects
-                .extend(shown.map(|line| Effect::Show(id.clone(), line)));
+            self.show(&id, record.lines, now);
+        }
+    }
+
+    fn show(&mut self, id: &AgentId, lines: Vec<LogLine>, now: i64) {
+        for line in lines {
+            if let (Some((last, _)), Some(gap)) = (self.gaps.get_mut(id), &line.gap)
+                && last.absorb(gap)
+            {
+                continue;
+            }
+            self.show_gap(id);
+            match line.gap {
+                Some(gap) => drop(self.gaps.insert(id.clone(), (gap, now + GAP_MS))),
+                None => self.effects.push(Effect::Show(id.clone(), line)),
+            }
+        }
+    }
+
+    fn show_gap(&mut self, id: &AgentId) {
+        if let Some((gap, _)) = self.gaps.remove(id) {
+            self.effects.push(Effect::Show(id.clone(), gap.into()));
         }
     }
 

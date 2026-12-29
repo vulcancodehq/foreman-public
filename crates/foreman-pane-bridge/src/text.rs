@@ -1,4 +1,4 @@
-use foreman_protocol::redact::neutralize_controls;
+use foreman_protocol::redact::{neutralize_controls, redact_secrets};
 
 /// Longest displayed text of one log line.
 pub const MAX_DISPLAY_BYTES: usize = 4096;
@@ -13,10 +13,11 @@ pub fn clean(text: &str, max: usize) -> String {
     cut(&neutralize_controls(text), max).to_owned()
 }
 
-/// Accepts short machine codes and rejects prose.
+/// Accepts short machine codes and rejects prose and recognizable credentials.
 pub fn code(text: &str) -> Option<String> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
-    (!text.is_empty() && text.len() <= 64 && text.chars().all(allowed)).then(|| text.to_owned())
+    let is_code = !text.is_empty() && text.len() <= 64 && text.chars().all(allowed);
+    (is_code && redact_secrets(text, &[]) == text).then(|| text.to_owned())
 }
 
 #[cfg(test)]

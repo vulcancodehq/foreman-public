@@ -18,6 +18,7 @@ const READY_MS: i64 = 20_000;
 const RENEW_MS: i64 = 30 * 60 * 1000;
 const STABLE_MS: i64 = 10 * 60 * 1000;
 const DEFER_MS: i64 = 5_000;
+const LOCATE_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 5 * 60 * 1000;
 /// A `herdr` pane whose follower never connected may stay open as a shell, so there are few.
 const MAX_UNCONNECTED: u32 = 3;
@@ -36,7 +37,11 @@ pub struct PaneRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
     Check(Target, String),
+    /// Asks whether the pane, with this nonce and repository, should move to another parent.
+    Locate(Target, String, String),
     Create(Launch),
+    /// Opens a second pane beside the one that it may replace.
+    Replace(Launch),
     Start(Target, Launch),
     Report {
         target: Target,
@@ -45,12 +50,22 @@ pub enum Job {
     },
     Release(Target, AgentRole),
     Remove(Target, String, AgentRole),
+    /// Removes a pane that another one replaced.
+    Retire(Target, String, AgentRole),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Checked(Found),
+    Located {
+        is_misplaced: bool,
+    },
     Created(Target),
+    /// The replacement with this nonce, or no target if there is none.
+    Replaced {
+        nonce: String,
+        target: Option<Target>,
+    },
     /// Creation is waiting for a coordinator parent to appear.
     Deferred,
     /// A pane may be open, but no answer tells which.
@@ -58,6 +73,8 @@ pub enum Outcome {
     Started,
     Reported,
     Removed,
+    Retired,
+    RetireFailed,
     Failed,
 }
 
@@ -66,6 +83,10 @@ pub enum Action {
     /// Listens for the follower with this nonce.
     Open(PaneKey, String),
     Close(PaneKey),
+    /// Lets the connected follower with this nonce take over the pane.
+    Promote(PaneKey, String),
+    /// Hangs up on the follower of a replacement.
+    Abandon(PaneKey),
     Present(PaneKey, StateUpdate),
     Run(PaneKey, Job),
     /// Removes the panes of this bridge that none of these agents has.
@@ -81,7 +102,23 @@ enum Then {
     Drop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Replacement {
+    nonce: String,
+    target: Option<Target>,
+    is_connected: bool,
+    deadline: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Relocation {
+    Resting { look_at: i64 },
+    Looking,
+    Due,
+    Replacing(Replacement),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stage {
     /// From an earlier run.
     Unchecked {
@@ -102,6 +139,7 @@ enum Stage {
     },
     Live {
         since: i64,
+        relocation: Relocation,
     },
     Removing(Then),
     RemoveFailed {
@@ -109,6 +147,12 @@ enum Stage {
         retry_at: i64,
     },
     Dismissed,
+}
+
+struct Retiring {
+    target: Target,
+    nonce: String,
+    retry_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +174,7 @@ struct Pane {
     reported: Option<Reported>,
     reporting: Option<Reported>,
     report_at: i64,
+    retiring: Option<Retiring>,
 }
 
 impl Pane {
@@ -145,6 +190,7 @@ impl Pane {
             reported: None,
             reporting: None,
             report_at: 0,
+            retiring: None,
         }
     }
 
@@ -156,6 +202,7 @@ impl Pane {
             nonce: self.record.nonce.clone(),
             slug: slug.to_owned(),
             socket: socket_path(sockets, &self.record.nonce),
+            replaces: None,
         }
     }
 
@@ -175,6 +222,7 @@ impl Pane {
         if key.backend == BackendKind::Hc || self.record.target.is_none() {
             actions.push(Action::Close(key.clone()));
         }
+        self.retire_replacement(now);
         self.is_ready = false;
         self.presented = None;
         self.reported = None;
@@ -337,9 +385,31 @@ impl Fleet {
                 actions.push(Action::Run(key.clone(), Job::Create(launch)));
             }
             pane.advance(key, view, now, &mut actions);
+            if pane.is_move_due() {
+                let nonce = format!("{}{:016x}", self.owner, fastrand::u64(..));
+                let launch = Launch {
+                    socket: socket_path(&self.sockets, &nonce),
+                    replaces: Some(pane.record.nonce.clone()),
+                    nonce: nonce.clone(),
+                    ..pane.launch(key, &view.slug, &self.sockets)
+                };
+                actions.push(Action::Open(key.clone(), nonce.clone()));
+                actions.push(Action::Run(key.clone(), Job::Replace(launch)));
+                pane.set_relocation(Relocation::Replacing(Replacement {
+                    nonce,
+                    target: None,
+                    is_connected: false,
+                    deadline: i64::MAX,
+                }));
+            }
+        }
+        for (key, pane) in &mut self.panes {
+            pane.retry_retiring(key, now, &mut actions);
         }
         self.panes.retain(|key, pane| {
-            views.contains_key(&key.id) || !matches!(pane.stage, Stage::Dismissed)
+            views.contains_key(&key.id)
+                || pane.retiring.is_some()
+                || !matches!(pane.stage, Stage::Dismissed)
         });
         for (id, view) in views.iter().filter(|(_, view)| !view.live) {
             let mut panes = self.panes.iter().filter(|(key, _)| key.id == *id);
@@ -373,7 +443,7 @@ impl Fleet {
         let Some(pane) = self.panes.get_mut(key) else {
             return actions;
         };
-        match (pane.stage, outcome) {
+        match (&pane.stage, outcome) {
             (Stage::Checking, Outcome::Checked(found)) => {
                 actions = pane.checked(key, found, now);
             }
@@ -400,10 +470,36 @@ impl Fleet {
                 pane.never_connected(key, now, &mut actions);
             }
             (Stage::Starting, Outcome::Started) => pane.wait(now),
+            (Stage::Live { relocation, .. }, Outcome::Located { is_misplaced }) => {
+                if *relocation == Relocation::Looking {
+                    pane.set_relocation(if is_misplaced {
+                        Relocation::Due
+                    } else {
+                        Relocation::Resting {
+                            look_at: now + LOCATE_MS,
+                        }
+                    });
+                }
+            }
+            (_, Outcome::Replaced { nonce, target }) => {
+                if let Some(replacement) = pane.replacement(&nonce) {
+                    replacement.deadline = target.as_ref().map_or(now, |_| now + READY_MS);
+                    replacement.target = target;
+                } else if let Some(target) = target {
+                    pane.retire(target, nonce, now);
+                }
+            }
+            (_, Outcome::Retired) => pane.retiring = None,
+            (_, Outcome::RetireFailed) => {
+                let retry_at = pane.backoff(now);
+                if let Some(retiring) = &mut pane.retiring {
+                    retiring.retry_at = Some(retry_at);
+                }
+            }
             (Stage::Live { .. }, Outcome::Reported) => {
                 pane.reported = pane.reporting.take();
             }
-            (Stage::Removing(then), Outcome::Removed) => {
+            (&Stage::Removing(then), Outcome::Removed) => {
                 actions.push(Action::Close(key.clone()));
                 pane.removed(then, now);
             }
@@ -416,23 +512,29 @@ impl Fleet {
     pub fn on_hub(&mut self, event: HubEvent, is_live: bool, now: i64) -> Vec<Action> {
         let mut actions = Vec::new();
         let (HubEvent::Ready { key, nonce } | HubEvent::Gone { key, nonce }) = &event;
-        let pane = self.panes.get_mut(key);
-        let Some(pane) = pane.filter(|pane| pane.record.nonce == *nonce) else {
+        let Some(pane) = self.panes.get_mut(key) else {
             return actions;
         };
+        if pane.record.nonce != *nonce {
+            if let Some(replacement) = pane.replacement(nonce) {
+                replacement.is_connected = matches!(event, HubEvent::Ready { .. });
+                if !replacement.is_connected {
+                    replacement.deadline = now;
+                }
+            }
+            return actions;
+        }
         pane.is_ready = matches!(event, HubEvent::Ready { .. });
         match pane.stage {
             Stage::Waiting { .. } if pane.is_ready => pane.connected(now),
             Stage::Waiting { .. } => pane.remove(key, Then::Recreate, now, &mut actions),
-            Stage::Live { since } if !pane.is_ready => {
-                if now - since >= STABLE_MS {
-                    pane.attempts = 0;
-                }
+            Stage::Live { since, .. } if !pane.is_ready => {
                 let then = if is_live {
                     Then::Recreate
                 } else {
                     Then::Dismiss
                 };
+                pane.settle(since, now);
                 pane.remove(key, then, now, &mut actions);
             }
             _ => {}
@@ -459,7 +561,123 @@ impl Pane {
 
     fn connected(&mut self, now: i64) {
         self.unconnected = 0;
-        self.stage = Stage::Live { since: now };
+        self.stage = Stage::Live {
+            since: now,
+            relocation: Relocation::Resting {
+                look_at: now + LOCATE_MS,
+            },
+        };
+    }
+
+    fn settle(&mut self, since: i64, now: i64) {
+        if now - since >= STABLE_MS {
+            self.attempts = 0;
+        }
+    }
+
+    fn set_relocation(&mut self, next: Relocation) {
+        if let Stage::Live { relocation, .. } = &mut self.stage {
+            *relocation = next;
+        }
+    }
+
+    fn replacement(&mut self, nonce: &str) -> Option<&mut Replacement> {
+        match &mut self.stage {
+            Stage::Live {
+                relocation: Relocation::Replacing(replacement),
+                ..
+            } => Some(replacement).filter(|replacement| replacement.nonce == nonce),
+            _ => None,
+        }
+    }
+
+    fn is_move_due(&self) -> bool {
+        let is_due = matches!(
+            self.stage,
+            Stage::Live {
+                relocation: Relocation::Due,
+                ..
+            }
+        );
+        is_due && self.retiring.is_none()
+    }
+
+    fn relocate(&mut self, key: &PaneKey, view: &AgentView, now: i64, actions: &mut Vec<Action>) {
+        let Stage::Live { since, relocation } = &self.stage else {
+            return;
+        };
+        let (since, is_nested) = (*since, view.live && view.role != AgentRole::Coordinator);
+        match relocation {
+            Relocation::Resting { look_at }
+                if is_nested && *look_at <= now && self.retiring.is_none() =>
+            {
+                if let Some(target) = &self.record.target {
+                    let nonce = self.record.nonce.clone();
+                    let job = Job::Locate(target.clone(), nonce, view.repo.clone());
+                    actions.push(Action::Run(key.clone(), job));
+                    self.set_relocation(Relocation::Looking);
+                }
+            }
+            Relocation::Due if !view.live => {
+                self.set_relocation(Relocation::Resting { look_at: now });
+            }
+            Relocation::Replacing(Replacement {
+                nonce,
+                target: Some(target),
+                is_connected: true,
+                ..
+            }) if view.live => {
+                let (nonce, target) = (nonce.clone(), target.clone());
+                actions.push(Action::Promote(key.clone(), nonce.clone()));
+                self.settle(since, now);
+                let nonce = std::mem::replace(&mut self.record.nonce, nonce);
+                if let Some(former) = self.record.target.replace(target) {
+                    self.retire(former, nonce, now);
+                }
+                self.connected(now);
+            }
+            Relocation::Replacing(replacement) if !view.live || replacement.deadline <= now => {
+                actions.push(Action::Abandon(key.clone()));
+                self.retire_replacement(now);
+                let look_at = if view.live {
+                    self.backoff(now) + LOCATE_MS
+                } else {
+                    now
+                };
+                self.set_relocation(Relocation::Resting { look_at });
+            }
+            _ => {}
+        }
+    }
+
+    fn retire_replacement(&mut self, now: i64) {
+        if let Stage::Live {
+            relocation: Relocation::Replacing(replacement),
+            ..
+        } = &self.stage
+            && let Some(target) = replacement.target.clone()
+        {
+            self.retire(target, replacement.nonce.clone(), now);
+        }
+    }
+
+    fn retire(&mut self, target: Target, nonce: String, now: i64) {
+        self.retiring = Some(Retiring {
+            target,
+            nonce,
+            retry_at: Some(now),
+        });
+    }
+
+    fn retry_retiring(&mut self, key: &PaneKey, now: i64, actions: &mut Vec<Action>) {
+        if let Some(retiring) = &mut self.retiring
+            && retiring.retry_at.is_some_and(|at| at <= now)
+        {
+            let (target, nonce) = (retiring.target.clone(), retiring.nonce.clone());
+            let job = Job::Retire(target, nonce, self.record.role);
+            actions.push(Action::Run(key.clone(), job));
+            retiring.retry_at = None;
+        }
     }
 
     /// Whether a new pane has to be created now.
@@ -488,8 +706,9 @@ impl Pane {
             Stage::Waiting { .. } => self.present(key, view, actions),
             Stage::Live { .. } => {
                 self.present(key, view, actions);
-                if key.backend == BackendKind::Herdr {
-                    self.report(key, view, now, actions);
+                match key.backend {
+                    BackendKind::Hc => self.relocate(key, view, now, actions),
+                    BackendKind::Herdr => self.report(key, view, now, actions),
                 }
             }
             Stage::RemoveFailed { then, retry_at } if retry_at <= now => {

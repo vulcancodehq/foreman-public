@@ -76,6 +76,8 @@ enum Command {
         socket: BoundUnixSocket,
     },
     Close(PaneKey),
+    Promote(PaneKey, String),
+    Abandon(PaneKey),
     Stop,
 }
 
@@ -124,7 +126,8 @@ impl Hub {
         Ok(Self { shared, thread })
     }
 
-    /// Lets the follower with `nonce` connect to `socket`.
+    /// Lets the follower with `nonce` connect to `socket`. A follower that is connected already
+    /// keeps the pane until [`Self::promote`].
     pub fn open(&self, key: PaneKey, nonce: String, socket: BoundUnixSocket) {
         lock(&self.shared.queues).entry(key.clone()).or_default();
         self.command(Command::Open { key, nonce, socket });
@@ -134,6 +137,16 @@ impl Hub {
     pub fn close(&self, key: PaneKey) {
         lock(&self.shared.queues).remove(&key);
         self.command(Command::Close(key));
+    }
+
+    /// Hands the pane to the connected follower with `nonce`, and hangs up on the earlier one.
+    pub fn promote(&self, key: PaneKey, nonce: String) {
+        self.command(Command::Promote(key, nonce));
+    }
+
+    /// Hangs up on a follower that was to take over.
+    pub fn abandon(&self, key: PaneKey) {
+        self.command(Command::Abandon(key));
     }
 
     pub fn show_state(&self, key: &PaneKey, state: StateUpdate) {
@@ -190,6 +203,7 @@ struct Pane {
     socket: Option<BoundUnixSocket>,
     follower: Option<Follower>,
     is_closing: bool,
+    successor: Option<Box<Pane>>,
 }
 
 struct Server<F> {
@@ -215,8 +229,8 @@ impl<F: FnMut(HubEvent)> Server<F> {
             let Ok(ready) = self.wait(is_busy) else {
                 return;
             };
-            for key in ready {
-                self.receive(&key);
+            for (key, is_successor) in ready {
+                self.receive(&key, is_successor);
             }
         }
     }
@@ -235,12 +249,42 @@ impl<F: FnMut(HubEvent)> Server<F> {
                         socket: Some(socket),
                         follower: None,
                         is_closing: false,
+                        successor: None,
                     };
-                    self.panes.insert(key, pane);
+                    let displaced = match self.panes.get_mut(&key) {
+                        Some(current) if current.is_connected() => {
+                            current.successor.replace(Box::new(pane))
+                        }
+                        _ => {
+                            let earlier = self.panes.insert(key.clone(), pane);
+                            earlier.and_then(|pane| pane.successor)
+                        }
+                    };
+                    if let Some(lost) = displaced.filter(|pane| pane.is_connected()) {
+                        let nonce = lost.nonce;
+                        (self.on_event)(HubEvent::Gone { key, nonce });
+                    }
                 }
                 Command::Close(key) => {
                     if let Some(pane) = self.panes.get_mut(&key) {
                         pane.close();
+                    }
+                }
+                Command::Promote(key, nonce) => {
+                    if let Some(pane) = self.panes.get_mut(&key)
+                        && let Some(successor) = pane
+                            .successor
+                            .take_if(|next| next.nonce == nonce && next.is_connected())
+                    {
+                        *pane = *successor;
+                        if let Some(queue) = lock(&self.shared.queues).get_mut(&key) {
+                            queue.is_state_new = true;
+                        }
+                    }
+                }
+                Command::Abandon(key) => {
+                    if let Some(pane) = self.panes.get_mut(&key) {
+                        pane.successor = None;
                     }
                 }
                 Command::Stop => return false,
@@ -250,18 +294,16 @@ impl<F: FnMut(HubEvent)> Server<F> {
     }
 
     /// Waits for a wake-up or a socket, and returns the panes with something to read.
-    fn wait(&mut self, is_busy: bool) -> Result<Vec<PaneKey>, Errno> {
+    fn wait(&mut self, is_busy: bool) -> Result<Vec<(PaneKey, bool)>, Errno> {
         let mut fds = vec![PollFd::new(self.woken.as_fd(), PollFlags::POLLIN)];
         let mut keys = Vec::new();
         for (key, pane) in &self.panes {
-            if let Some(follower) = &pane.follower {
-                let mut flags = PollFlags::POLLIN;
-                flags.set(PollFlags::POLLOUT, !follower.output.is_empty());
-                fds.push(PollFd::new(follower.stream.as_fd(), flags));
-                keys.push(key);
-            } else if let Some(socket) = &pane.socket {
-                fds.push(PollFd::new(socket.listener().as_fd(), PollFlags::POLLIN));
-                keys.push(key);
+            let successor = pane.successor.as_deref();
+            for (pane, is_successor) in [(Some(pane), false), (successor, true)] {
+                if let Some(fd) = pane.and_then(Pane::poll_fd) {
+                    fds.push(fd);
+                    keys.push((key, is_successor));
+                }
             }
         }
         let timeout = if is_busy {
@@ -279,7 +321,7 @@ impl<F: FnMut(HubEvent)> Server<F> {
         let ready = fds[1..].iter().zip(keys);
         let ready = ready
             .filter(|(fd, _)| has_input(fd))
-            .map(|(_, key)| key.clone())
+            .map(|(_, (key, is_successor))| (key.clone(), is_successor))
             .collect();
         if has_input(&fds[0]) {
             let _ = (&self.woken).read(&mut [0; 64]);
@@ -287,10 +329,16 @@ impl<F: FnMut(HubEvent)> Server<F> {
         Ok(ready)
     }
 
-    fn receive(&mut self, key: &PaneKey) {
-        let Some(pane) = self.panes.get_mut(key) else {
+    fn receive(&mut self, key: &PaneKey, is_successor: bool) {
+        let Some(current) = self.panes.get_mut(key) else {
             return;
         };
+        let pane = if is_successor {
+            current.successor.as_deref_mut()
+        } else {
+            Some(&mut *current)
+        };
+        let Some(pane) = pane else { return };
         let nonce = pane.nonce.clone();
         let key = key.clone();
         match pane.receive(&key.id) {
@@ -306,7 +354,14 @@ impl<F: FnMut(HubEvent)> Server<F> {
             }
             Received::End => {
                 let was_told = pane.is_closing;
-                self.panes.remove(&key);
+                if is_successor {
+                    current.successor = None;
+                } else {
+                    current.follower = None;
+                }
+                if current.follower.is_none() && current.successor.is_none() {
+                    self.panes.remove(&key);
+                }
                 if !was_told {
                     (self.on_event)(HubEvent::Gone { key, nonce });
                 }
@@ -322,7 +377,22 @@ enum Received {
 }
 
 impl Pane {
+    fn is_connected(&self) -> bool {
+        !self.is_closing && self.follower.as_ref().is_some_and(|f| f.is_ready)
+    }
+
+    fn poll_fd(&self) -> Option<PollFd<'_>> {
+        if let Some(follower) = &self.follower {
+            let mut flags = PollFlags::POLLIN;
+            flags.set(PollFlags::POLLOUT, !follower.output.is_empty());
+            return Some(PollFd::new(follower.stream.as_fd(), flags));
+        }
+        let socket = self.socket.as_ref()?;
+        Some(PollFd::new(socket.listener().as_fd(), PollFlags::POLLIN))
+    }
+
     fn close(&mut self) {
+        self.successor = None;
         self.is_closing = true;
         self.socket = None;
         self.follower = self.follower.take().filter(|follower| follower.is_ready);

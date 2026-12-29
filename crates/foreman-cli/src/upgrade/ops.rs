@@ -395,14 +395,7 @@ impl UpgradeOps for RealUpgradeOps {
         if use_sudo && foreman_ipc::current_euid() != 0 {
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
-            let mut cmd = Command::new("sudo");
-            cmd.arg("--")
-                .arg(program)
-                .args(args)
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .stdout(interactive_stdout(json_mode));
-            let status = cmd
+            let status = elevated_service_command(program, args, json_mode)
                 .status()
                 .map_err(|e| format!("failed to execute sudo {program}: {e}"))?;
             if !status.success() {
@@ -452,6 +445,17 @@ impl UpgradeOps for RealUpgradeOps {
     fn now(&self) -> Instant {
         Instant::now()
     }
+}
+
+fn elevated_service_command(program: &str, args: &[&OsStr], json_mode: bool) -> Command {
+    let mut cmd = Command::new("/usr/bin/sudo");
+    cmd.arg("--")
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdout(interactive_stdout(json_mode));
+    cmd
 }
 
 fn sidecar_error(err: IpcError) -> SidecarCallError {
@@ -518,3 +522,7 @@ fn find_executable_on_path(bin: &str, path_env: &str) -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "../../tests/integration/upgrade/ops.rs"]
+mod tests;

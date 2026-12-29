@@ -50,7 +50,7 @@ Exit status follows the Foreman CLI contract:
 | Setup       | [routes](#foreman-routes)                     | Offline       | None; resolves host routes, skill locations and plugin enablement                          | Read-only   |
 | Main loop   | [bootstrap](#foreman-bootstrap)               | Daemon RPC    | Labels its `hc` terminal with `--startup` (best effort); otherwise none                    | None        |
 | Main loop   | [state](#foreman-state)                       | Offline / RPC | None; derives per-issue workflow state                                                     | Read-only   |
-| Main loop   | [refine](#foreman-refine)                     | Offline / RPC | `--apply`, `--refresh`: GitHub; `--brief-file`, `patch-draft`, `verifier-session`: local   | `--dry-run` |
+| Main loop   | [refine](#foreman-refine)                     | Offline / RPC | `--apply`, `--refresh`: GitHub; `--brief-file`, some offline subcommands: local            | `--dry-run` |
 | Main loop   | [plan](#foreman-plan)                         | Offline / RPC | None; computes ready queues, parallel batches, and refinement candidates                   | Read-only   |
 | Main loop   | [launch](#foreman-launch)                     | Daemon RPC    | Provisions CoW workspaces, mints lane capabilities, and spawns implementer lanes           | `--dry-run` |
 | Main loop   | [park-armed](#foreman-park-armed)             | Daemon RPC    | Transitions lane to `parked_armed` and revokes `FOREMAN_LANE_CAP`                          | None        |
@@ -375,9 +375,14 @@ foreman refine validate-draft --brief <CONTEXT_JSON> --draft <FILE|-> --checkout
 foreman refine patch-draft --expect-sha256 <SHA256> [--json] < edits.json
 foreman refine verifier-session bind --brief <CONTEXT_JSON> --host <claude|codex|agy> --expect-revision <SHA256> [--drafter-handle <ID>] [--verifier-handle <ID>] [--reset] [--json]
 foreman refine verifier-session check --brief <CONTEXT_JSON> --host <claude|codex|agy> --expect-revision <SHA256> --main <SHA> [--candidate-handle <ID>] [--json]
+foreman refine pass-state arm-reader --state <PATH> --repo <REPO> --handle <ID> --cursor <SEQ> [--json]
+foreman refine pass-state consume-reader --state <PATH> --repo <REPO> --handle <ID> --cursor <SEQ> [--json]
+foreman refine pass-state reserve --state <PATH> --repo <REPO> --issues <ISSUES> [--json]
+foreman refine pass-state complete --state <PATH> --repo <REPO> --issue <ISSUE> [--written] [--json]
+foreman refine pass-state refresh-pass --state <PATH> --repo <REPO> [--open-written <ISSUES>] [--json]
 ```
 
-`validate-draft`, `patch-draft` and `verifier-session` run offline. `--apply` and `--refresh` write to GitHub, and `--dry-run` previews only those writes. `--brief-file`, `patch-draft` and `verifier-session bind` write only private local files. The other forms are four mutually exclusive modes via `foremand`:
+`validate-draft`, `patch-draft`, `verifier-session` and `pass-state` run offline. `--apply` and `--refresh` write to GitHub, and `--dry-run` previews only those writes. `--brief-file`, `patch-draft`, `verifier-session bind` and `pass-state` write only private local files. The other forms are four mutually exclusive modes via `foremand`:
 
 - `--next`: selects the next refinement candidates (`redraft`, `refresh`, or `adopt` for design issues) using caller-supplied wake state (`--tried`, `--written`, `--in-progress`, `--count`, `--limit`). New drafts stay within the capacity that is free now, after in-progress and written issues are reserved once. Omit `--count` to refill slots as work merges during the wake; an explicit `--count` also caps the wake's total, including its written and in-progress issues. `--written` issues must be in `--tried` and not in `--in-progress`. A written issue stops reserving capacity when it closes. Running lanes and earlier writes do not end the wake while capacity and untried candidates remain. Design adoptions and drafts share this budget. With nothing in progress, one adoption can be returned even when the budget is zero. A candidate whose lane conflicts with a running, admitted, written, in-progress or already selected issue is left out. Paths in backticks in an issue without a lane only move it behind candidates with no overlap. An issue whose current body revision already has an active `refine:<issue>:<rev>` escalation alert is skipped until its body changes.
 - `<ISSUE>` (brief): read-only drafting brief including current default SHA, issue context, parent Epic/siblings/blockers, hotspots, lane note, production gates, and a draft template filled from the issue (`--force` bypasses non-existence refusals).
@@ -422,7 +427,17 @@ Stdin holds at most 1 MiB of JSON, `{"edits":[{"old":"…","new":"…"}]}`. The 
 
 Continue a verifier only when every `bind` for the brief reported `bound` and `check --candidate-handle <its handle>` reports `resume`. Otherwise, or when the host cannot continue that agent, start a new verifier for a full check.
 
-`bind` reports `bound` or `refused`. `fresh` and `refused` carry a `reason`. Both commands exit `0`, `1` for `refused`, and `2` for invalid arguments or a missing, malformed or unsafe file. The command trusts the handles that the coordinator records; it cannot ask the host which agent a handle names. Its JSON is not part of the refine result schema.
+`bind` reports `bound` or `refused`. `fresh` and `refused` carry a `reason`. Both commands exit `0`, `1` for `refused`, and `2` for invalid arguments, a missing, malformed or unsafe file, a record whose mode is not `0600`, or a record that would exceed 1 MiB. The command trusts the handles that the coordinator records; it cannot ask the host which agent a handle names. Its JSON is not part of the refine result schema.
+
+`pass-state` lets a coordinator keep reading events while refinement workers run, with one pending `foreman events` reader and one active draft per issue. `--state` names an absolute private `0600` file, under the same directory lock and symlink refusals as `patch-draft`. The first successful call creates it and binds it to `--repo`. Each verb changes the file atomically or refuses and leaves it unchanged:
+
+- `arm-reader`: records the pending reader and its cursor. Run it before the reader starts. Refused while any reader is pending.
+- `consume-reader`: clears the pending reader and advances the cursor. Refused for any other handle.
+- `reserve`: adds every issue to `in_progress` and `tried`. Refused as a whole when one of them is already in progress or written.
+- `complete`: removes a reserved issue from `in_progress`, and with `--written` adds it to `written`. It stays in `tried`. Refused when the issue is not in progress.
+- `refresh-pass`: starts a pass. It keeps `in_progress`, keeps only the `written` issues that `--open-written` names, and resets `tried` to those two sets. Without the flag, or with an empty value, it drops every written issue. Refused when the flag names an issue that is not written.
+
+Every verb is also refused for another repository, and both reader verbs for a cursor behind the recorded one. A success reports its `action` (`armed`, `consumed`, `reserved`, `completed` or `refreshed`) with `repo`, `event_cursor`, `pending_reader`, `in_progress`, `tried` and `written`, the sets for `--next`. `refused` carries a `reason`. The command exits `0`, `1` for `refused`, and `2` for invalid arguments, a malformed or unsafe file, a mode other than `0600`, or a state that would exceed 1 MiB. An exit `2` before the replacement leaves the file unchanged. It trusts the caller to run it before it starts a reader or a draft. Its JSON is not part of the refine result schema.
 
 `--apply` also reads the context file beside a draft file, before it contacts `foremand`. It refuses a draft whose context names another repository or issue as `draft-mismatch`, and a draft that is unchanged since the brief was written as `draft-leftover`. Neither refusal removes the draft; revise a leftover for the current brief. A context file that is a symlink or is malformed exits `2`. A draft without a context file beside it, or read from stdin, skips this check. The context does not detect an issue body that changed after the brief; use `--expect-revision` for that.
 

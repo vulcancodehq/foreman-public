@@ -880,9 +880,15 @@ fn verifier_session_fails_closed_on_unsafe_files() {
         assert_eq!(fs::read_to_string(&world.session).unwrap(), text, "{name}");
     }
 
+    fs::write(&world.session, &valid).unwrap();
+    fs::set_permissions(&world.session, fs::Permissions::from_mode(0o644)).unwrap();
+    world.assert_unusable("mode 644");
+    assert_eq!(fs::read_to_string(&world.session).unwrap(), valid);
+
     let root = world.context.parent().unwrap().to_owned();
     let target = root.join("target.json");
     fs::write(&target, &valid).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     for link in [&target, &root.join("absent")] {
         fs::remove_file(&world.session).unwrap();
         symlink(link, &world.session).unwrap();
@@ -907,4 +913,291 @@ fn verifier_session_fails_closed_on_unsafe_files() {
         world.assert_unusable(world.context.to_str().unwrap());
     }
     assert!(!world.session.exists());
+}
+
+struct PassWorld {
+    _dir: TempDir,
+    state: PathBuf,
+}
+
+impl PassWorld {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().canonicalize().unwrap().join("pass.json");
+        Self { _dir: dir, state }
+    }
+
+    fn run_as(&self, repo: &str, args: &[&str]) -> SessionOutput {
+        let output = Command::new(env!("CARGO_BIN_EXE_foreman"))
+            .args(["--json", "refine", "pass-state", args[0], "--repo", repo])
+            .arg("--state")
+            .arg(&self.state)
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        let result = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code(), result)
+    }
+
+    fn reader(&self, verb: &str, handle: &str, cursor: &str) -> SessionOutput {
+        self.run_as("acme/app", &[verb, "--handle", handle, "--cursor", cursor])
+    }
+
+    fn assert_refused(&self, repo: &str, args: &[&str]) {
+        let before = fs::read(&self.state).ok();
+        let (code, result) = self.run_as(repo, args);
+        assert_eq!(code, Some(EXIT_FINDINGS), "{args:?}: {result}");
+        assert_eq!(result["action"], "refused", "{args:?}");
+        assert!(result["reason"].is_string(), "{args:?}: {result}");
+        assert_eq!(fs::read(&self.state).ok(), before, "{args:?}");
+    }
+
+    fn assert_unusable(&self, name: &str) {
+        for args in [
+            &["arm-reader", "--handle", "r9", "--cursor", "999"][..],
+            &["consume-reader", "--handle", "r1", "--cursor", "999"],
+            &["reserve", "--issues", "99"],
+            &["complete", "--issue", "20"],
+            &["refresh-pass"],
+        ] {
+            let (code, result) = self.run_as("acme/app", args);
+            assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{name} {args:?}: {result}");
+            assert!(result.get("action").is_none(), "{name} {args:?}: {result}");
+        }
+    }
+}
+
+fn assert_pass((code, result): SessionOutput, action: &str, sets: [&[u64]; 3]) {
+    assert_eq!(code, Some(EXIT_OK), "{action}: {result}");
+    assert_eq!(result["action"], action);
+    let [in_progress, tried, written] = sets;
+    assert_eq!(result["in_progress"], json!(in_progress), "{result}");
+    assert_eq!(result["tried"], json!(tried), "{result}");
+    assert_eq!(result["written"], json!(written), "{result}");
+}
+
+#[test]
+fn pass_state_backfills_after_a_merge_while_a_verifier_is_blocked() {
+    let event_first = [
+        ("consume-reader --handle r1 --cursor 105", "consumed"),
+        ("refresh-pass", "refreshed"),
+        ("reserve --issues 20", "refused"),
+        ("reserve --issues 21", "reserved"),
+        ("arm-reader --handle r2 --cursor 105", "armed"),
+        ("complete --issue 20", "completed"),
+    ];
+    let completion_first = [
+        ("complete --issue 20", "completed"),
+        ("reserve --issues 21", "reserved"),
+        ("arm-reader --handle r2 --cursor 105", "refused"),
+        ("consume-reader --handle r1 --cursor 105", "consumed"),
+        ("refresh-pass", "refreshed"),
+        ("arm-reader --handle r2 --cursor 105", "armed"),
+    ];
+    for (steps, tried) in [
+        (event_first, json!([20, 21])),
+        (completion_first, json!([21])),
+    ] {
+        let world = PassWorld::new();
+        let run = |command: &str, action: &str| {
+            let args: Vec<_> = command.split(' ').collect();
+            if action == "refused" {
+                return world.assert_refused("acme/app", &args);
+            }
+            let (code, result) = world.run_as("Acme/App", &args);
+            assert_eq!(code, Some(EXIT_OK), "{command}: {result}");
+            assert_eq!(result["action"], action, "{command}");
+        };
+        run("reserve --issues 10", "reserved");
+        run("complete --issue 10 --written", "completed");
+        run("arm-reader --handle r1 --cursor 100", "armed");
+        run("reserve --issues 20", "reserved");
+        for (command, action) in steps {
+            run(command, action);
+        }
+        run("reserve --issues 21", "refused");
+        run("arm-reader --handle r3 --cursor 106", "refused");
+        let state: Value = serde_json::from_slice(&fs::read(&world.state).unwrap()).unwrap();
+        let expected = json!({
+            "repo": "acme/app", "event_cursor": 105, "pending_reader": "r2",
+            "in_progress": [21], "tried": tried, "written": []
+        });
+        assert_eq!(state, expected);
+        let mode = fs::metadata(&world.state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn private_state_that_would_exceed_the_read_limit_is_not_published() {
+    const LIMIT: usize = 1024 * 1024;
+    let world = PassWorld::new();
+    let run = |args: &[&str]| world.run_as("acme/app", args);
+    assert_eq!(run(&["refresh-pass"]).0, Some(EXIT_OK));
+    let mut state: Value = serde_json::from_slice(&fs::read(&world.state).unwrap()).unwrap();
+    let entry = "1000000000,".len();
+    let count = (LIMIT - state.to_string().len()) / entry;
+    state["tried"] = (0..count).map(|n| 1_000_000_000 + n).collect();
+    let full = state.to_string();
+    assert!((LIMIT - entry..=LIMIT).contains(&full.len()));
+    fs::write(&world.state, &full).unwrap();
+    let (code, result) = run(&["reserve", "--issues", "20000000000"]);
+    assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{result}");
+    assert_eq!(fs::read_to_string(&world.state).unwrap(), full);
+    assert_pass(run(&["refresh-pass"]), "refreshed", [&[], &[], &[]]);
+
+    let world = SessionWorld::new();
+    assert_session("bind", world.bind(BOTH), "bound");
+    let mut session: Value = serde_json::from_slice(&fs::read(&world.session).unwrap()).unwrap();
+    let filler = "x".repeat(LIMIT - session.to_string().len());
+    session["drafter_handles"] = json!([filler]);
+    let full = session.to_string();
+    assert!(full.len() <= LIMIT);
+    fs::write(&world.session, &full).unwrap();
+    let (code, result) = world.bind("--drafter-handle corrector-beyond-the-limit");
+    assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{result}");
+    assert_eq!(fs::read_to_string(&world.session).unwrap(), full);
+    assert_session("still readable", world.check(None), "resume");
+}
+
+#[test]
+fn pass_state_refuses_a_second_event_reader() {
+    let world = PassWorld::new();
+    let consume = |handle, cursor| {
+        world.assert_refused(
+            "acme/app",
+            &["consume-reader", "--handle", handle, "--cursor", cursor],
+        );
+    };
+    let arm = |handle, cursor| {
+        world.assert_refused(
+            "acme/app",
+            &["arm-reader", "--handle", handle, "--cursor", cursor],
+        );
+    };
+    consume("r1", "100");
+    assert!(!world.state.exists());
+    assert_eq!(world.reader("arm-reader", "r1", "100").0, Some(EXIT_OK));
+    for handle in ["r1", "r2"] {
+        arm(handle, "101");
+    }
+    consume("r2", "101");
+    consume("r1", "99");
+    assert_eq!(world.reader("consume-reader", "r1", "100").0, Some(EXIT_OK));
+    consume("r1", "100");
+    arm("r2", "99");
+    for handle in ["", "a b", "a\nb"] {
+        let (code, _) = world.reader("arm-reader", handle, "100");
+        assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{handle:?}");
+    }
+    assert_eq!(world.reader("arm-reader", "r2", "100").0, Some(EXIT_OK));
+}
+
+#[test]
+fn pass_state_refuses_a_duplicate_active_draft() {
+    let world = PassWorld::new();
+    let run = |args: &[&str]| world.run_as("acme/app", args);
+    let refuse = |args: &[&str]| world.assert_refused("acme/app", args);
+    refuse(&["complete", "--issue", "20"]);
+    run(&["reserve", "--issues", "20,21,23"]);
+    assert_eq!(world.reader("arm-reader", "r2", "105").0, Some(EXIT_OK));
+
+    refuse(&["arm-reader", "--handle", "r3", "--cursor", "106"]);
+    refuse(&["reserve", "--issues", "20,22"]);
+    refuse(&["reserve", "--issues", "22,20"]);
+    refuse(&["complete", "--issue", "22"]);
+    let completed = run(&["complete", "--issue", "20", "--written"]);
+    assert_pass(completed, "completed", [&[21, 23], &[20, 21, 23], &[20]]);
+    refuse(&["reserve", "--issues", "20,22"]);
+    refuse(&["complete", "--issue", "20", "--written"]);
+    let completed = run(&["complete", "--issue", "23"]);
+    assert_pass(completed, "completed", [&[21], &[20, 21, 23], &[20]]);
+
+    refuse(&["refresh-pass", "--open-written", "20,21"]);
+    let kept = run(&["refresh-pass", "--open-written", "20"]);
+    assert_pass(kept, "refreshed", [&[21], &[20, 21], &[20]]);
+    let retired = run(&["refresh-pass", "--open-written", ""]);
+    assert_eq!(retired.1["pending_reader"], "r2");
+    assert_eq!(retired.1["event_cursor"], 105);
+    assert_pass(retired, "refreshed", [&[21], &[21], &[]]);
+    let again = run(&["reserve", "--issues", "20,23"]);
+    assert_pass(again, "reserved", [&[20, 21, 23], &[20, 21, 23], &[]]);
+}
+
+#[test]
+fn pass_state_fails_closed_on_another_repository_and_unsafe_files() {
+    let mut world = PassWorld::new();
+    let run = |args: &[&str]| world.run_as("acme/app", args);
+    run(&["reserve", "--issues", "20,21"]);
+    run(&["complete", "--issue", "21", "--written"]);
+    assert_eq!(world.reader("arm-reader", "r1", "100").0, Some(EXIT_OK));
+    for args in [
+        &["arm-reader", "--handle", "r2", "--cursor", "101"][..],
+        &["consume-reader", "--handle", "r1", "--cursor", "101"],
+        &["reserve", "--issues", "22"],
+        &["complete", "--issue", "20"],
+        &["refresh-pass", "--open-written", "21"],
+    ] {
+        world.assert_refused("acme/other", args);
+    }
+    for issues in ["", "0", "22,", "22,x"] {
+        let (code, _) = run(&["reserve", "--issues", issues]);
+        assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{issues:?}");
+    }
+
+    let valid = fs::read_to_string(&world.state).unwrap();
+    for (name, text) in [
+        ("empty", String::new()),
+        ("truncated", valid[..valid.len() / 2].to_owned()),
+        ("unknown field", valid.replacen('{', "{\"goal\":null,", 1)),
+        (
+            "missing reader",
+            valid.replace("\"pending_reader\":\"r1\",", ""),
+        ),
+        ("reader with a space", valid.replace("\"r1\"", "\"r 1\"")),
+        ("invalid repo", valid.replace("acme/app", "acme")),
+        ("untried issue", valid.replace("[20,21]", "[21]")),
+        ("written in progress", valid.replace("[21]", "[20]")),
+    ] {
+        assert_ne!(text, valid, "{name}");
+        fs::write(&world.state, &text).unwrap();
+        world.assert_unusable(name);
+        assert_eq!(fs::read_to_string(&world.state).unwrap(), text, "{name}");
+    }
+
+    fs::write(&world.state, &valid).unwrap();
+    for mode in [0o644, 0o640, 0o602, 0o700] {
+        fs::set_permissions(&world.state, fs::Permissions::from_mode(mode)).unwrap();
+        world.assert_unusable(&format!("mode {mode:o}"));
+        assert_eq!(fs::read_to_string(&world.state).unwrap(), valid);
+        let kept = fs::metadata(&world.state).unwrap().permissions().mode();
+        assert_eq!(kept & 0o777, mode);
+    }
+
+    let root = world.state.parent().unwrap().to_owned();
+    let target = root.join("target.json");
+    fs::write(&target, &valid).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    for link in [&target, &root.join("absent")] {
+        fs::remove_file(&world.state).unwrap();
+        symlink(link, &world.state).unwrap();
+        world.assert_unusable("symlinked state");
+    }
+    assert!(!root.join("absent").exists());
+
+    let linked = root.join("linked");
+    symlink(&root, &linked).unwrap();
+    for state in [
+        PathBuf::from("target.json"),
+        root.join("target.json/"),
+        root.join("target.json/."),
+        root.join("../target.json"),
+        linked.join("target.json"),
+        root.join("absent/pass.json"),
+        root.clone(),
+    ] {
+        world.state = state;
+        world.assert_unusable(world.state.to_str().unwrap());
+        assert_eq!(fs::read_to_string(&target).unwrap(), valid);
+    }
 }

@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, Permissions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -47,6 +47,9 @@ use crate::skills;
 use crate::tracker::{call_tracker, parse_enum, read_body_file, resolve_optional_basis};
 use crate::upgrade::validate_absolute_path;
 
+#[path = "refine_loop.rs"]
+mod refine_loop;
+
 const MAX_LOCAL_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Subcommand)]
@@ -60,6 +63,87 @@ enum RefineOffline {
     PatchDraft(PatchDraftArgs),
     /// Bind the verifier of a draft to its brief, or decide whether to continue that verifier.
     VerifierSession(VerifierSessionArgs),
+    /// Track the one pending event reader and the candidates of a refinement pass.
+    PassState(PassStateArgs),
+}
+
+#[derive(Debug, Args)]
+struct PassStateArgs {
+    #[command(subcommand)]
+    command: PassStateCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PassStateCommand {
+    /// Record the next event reader before it starts. Refused while another one is pending.
+    ArmReader(PassReaderArgs),
+    /// Record that the pending event reader ended.
+    ConsumeReader(PassReaderArgs),
+    /// Reserve candidates before their work starts. One conflict refuses them all.
+    Reserve(PassReserveArgs),
+    /// End the work on a reserved candidate.
+    Complete(PassCompleteArgs),
+    /// Start a new pass that keeps active candidates and open written issues.
+    RefreshPass(PassRefreshArgs),
+}
+
+#[derive(Debug, Args)]
+struct PassTarget {
+    /// Absolute private state file of this coordinator session.
+    #[arg(long, value_name = "PATH")]
+    state: PathBuf,
+
+    /// Repository slug (`owner/repo`) that the state file is bound to.
+    #[arg(long, value_name = "REPO")]
+    repo: String,
+}
+
+#[derive(Debug, Args)]
+struct PassReaderArgs {
+    #[command(flatten)]
+    target: PassTarget,
+
+    /// Label or host handle of the reader.
+    #[arg(long, value_name = "ID", value_parser = parse_handle)]
+    handle: String,
+
+    /// Highest processed event `seq`. It never decreases.
+    #[arg(long, value_name = "SEQ")]
+    cursor: u64,
+}
+
+#[derive(Debug, Args)]
+struct PassReserveArgs {
+    #[command(flatten)]
+    target: PassTarget,
+
+    /// Comma-separated issue numbers to reserve.
+    #[arg(long, value_name = "ISSUES")]
+    issues: String,
+}
+
+#[derive(Debug, Args)]
+struct PassCompleteArgs {
+    #[command(flatten)]
+    target: PassTarget,
+
+    /// Reserved issue whose work ended.
+    #[arg(long, value_name = "ISSUE")]
+    issue: u64,
+
+    /// The issue received a tracker write.
+    #[arg(long)]
+    written: bool,
+}
+
+#[derive(Debug, Args)]
+struct PassRefreshArgs {
+    #[command(flatten)]
+    target: PassTarget,
+
+    /// Comma-separated written issues that are still open. Every other written issue is dropped.
+    #[arg(long, value_name = "ISSUES")]
+    open_written: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -567,6 +651,9 @@ pub(crate) fn run_refine(rpc: RpcOptions<'_>, mut args: RefineArgs) -> Result<i3
         Some(RefineOffline::VerifierSession(args)) => {
             return run_verifier_session(rpc.json, args.command);
         }
+        Some(RefineOffline::PassState(args)) => {
+            return refine_loop::run_pass_state(rpc.json, args.command);
+        }
         None => {}
     }
     let repo = args.repo.take().unwrap_or_default();
@@ -763,7 +850,7 @@ fn run_verifier_session(json_mode: bool, command: VerifierSessionCommand) -> Res
         .map_err(|err| refused(&err))?;
     let context =
         parse_brief_context(&bytes).map_err(|err| refused(&format!("invalid context: {err}")))?;
-    let session = read_verifier_session(&dir, &session_leaf, &brief.with_file_name(&session_leaf))?;
+    let session = read_verifier_session(dir.as_fd(), &session_leaf)?;
     let refuse = |reason| VerifierSessionDecision::Refused { reason };
     let mut current = VerifierBinding {
         repo: context.repo,
@@ -783,11 +870,7 @@ fn run_verifier_session(json_mode: bool, command: VerifierSessionCommand) -> Res
                 current.verifier_handle = args.verifier_handle;
                 match bind_verifier_session(session, current, args.drafter_handle, args.reset) {
                     Ok(session) => {
-                        publish_verifier_session(dir.as_fd(), &session_leaf, &session).map_err(
-                            |err| {
-                                CliError::runtime(format!("cannot publish {session_leaf}: {err}"))
-                            },
-                        )?;
+                        publish_private_state(dir.as_fd(), &session_leaf, &session)?;
                         VerifierSessionDecision::Bound {
                             verifier_handle: session
                                 .binding
@@ -813,31 +896,55 @@ fn verifier_session_leaf(context_leaf: &str) -> Option<String> {
     (!stem.is_empty()).then(|| format!("{stem}.verifier-session.json"))
 }
 
-fn publish_verifier_session(
+/// Reads a regular `0600` file of this user in the locked `dir`. Only absence gives `None`.
+fn read_private_state(dir: BorrowedFd<'_>, leaf: &str) -> Result<Option<Vec<u8>>, CliError> {
+    let unusable = |err: io::Error| CliError::usage(format!("cannot read {leaf}: {err}"));
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(dir, leaf, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(err) => return Err(unusable(err.into())),
+    };
+    let meta = file.metadata().map_err(unusable)?;
+    if !meta.is_file() || meta.uid() != current_euid() || meta.mode() & 0o7777 != 0o600 {
+        let expected = "expected a regular file of this user with mode 0600";
+        return Err(unusable(io::Error::other(expected)));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unusable)?;
+    if bytes.len() > MAX_LOCAL_FILE_BYTES {
+        return Err(unusable(ErrorKind::FileTooLarge.into()));
+    }
+    Ok(Some(bytes))
+}
+
+/// Refuses a state that [`read_private_state`] could not read back.
+fn publish_private_state(
     dir: BorrowedFd<'_>,
     leaf: &str,
-    session: &VerifierSession,
-) -> io::Result<()> {
-    publish_files(dir, [(leaf, &serde_json::to_string(session)?)])
+    state: &impl Serialize,
+) -> Result<(), CliError> {
+    let text = json!(state).to_string();
+    if text.len() > MAX_LOCAL_FILE_BYTES {
+        return Err(CliError::usage(format!(
+            "{leaf} would exceed {MAX_LOCAL_FILE_BYTES} bytes"
+        )));
+    }
+    publish_files(dir, [(leaf, &text)])
+        .map_err(|err| CliError::runtime(format!("cannot publish {leaf}: {err}")))
 }
 
 fn read_verifier_session(
-    dir: &OwnedFd,
+    dir: BorrowedFd<'_>,
     leaf: &str,
-    path: &Path,
 ) -> Result<Option<VerifierSession>, CliError> {
-    let bytes = match read_regular_file_at_nofollow(dir, leaf, path, MAX_LOCAL_FILE_BYTES) {
-        Ok(bytes) => bytes,
-        Err(TrustedFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(err) => return Err(CliError::usage(err.to_string())),
+    let Some(bytes) = read_private_state(dir, leaf)? else {
+        return Ok(None);
     };
     let invalid = |err: &dyn std::fmt::Display| {
-        CliError::usage(format!(
-            "{} is not a verifier session: {err}",
-            path.display()
-        ))
+        CliError::usage(format!("{leaf} is not a verifier session: {err}"))
     };
     let session: VerifierSession = serde_json::from_slice(&bytes).map_err(|err| invalid(&err))?;
     for handle in session
@@ -1090,11 +1197,10 @@ fn write_brief_context(
         .and_then(|()| lock_trusted_dir(parent))
         .map_err(write_error)?;
     if let Some(session_leaf) = verifier_session_leaf(&leaf)
-        && let Some(mut session) =
-            read_verifier_session(&dir, &session_leaf, &path.with_file_name(&session_leaf))?
+        && let Some(mut session) = read_verifier_session(dir.as_fd(), &session_leaf)?
     {
         session.binding = None;
-        publish_verifier_session(dir.as_fd(), &session_leaf, &session).map_err(write_error)?;
+        publish_private_state(dir.as_fd(), &session_leaf, &session)?;
     }
     publish_files(dir.as_fd(), [(&leaf, &text)]).map_err(write_error)?;
     Ok(path)

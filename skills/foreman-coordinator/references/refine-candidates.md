@@ -2,7 +2,7 @@
 
 Do not insert Why into an existing issue that lacks it.
 
-`git -C <checkout> fetch origin` once. Per redraft/refresh, scoped `foreman refine <repo> <issue> --brief-file <path> --checkout <checkout> --host <host> --json` at unique private absolute paths.
+Run `git -C <checkout> fetch origin` when a pinned commit is missing locally. Running workers keep theirs. Per redraft/refresh, scoped `foreman refine <repo> <issue> --brief-file <path> --checkout <checkout> --host <host> --json` at unique private absolute paths.
 
 Use startup/recovery `roles.harnesses`. `drafter` also corrects. Unset: host defaults.
 <!-- host:claude -->
@@ -26,6 +26,6 @@ Decide from receipts and replies; receipts fill prompts.
 4. Correct at most once, in parallel. Send `Follow "<correction_assignment_path>". Disputes, findings and rulings follow.` Bind the corrector as `--drafter-handle` too. Preview. `check` with those first three flags, `--main <main>` and `--candidate-handle <verifier>`. On `resume` send it the correction and rulings. Never resume otherwise or after a failed bind. If not resumed, start a fresh verifier.
 5. After the last `pass` and clean preview of that draft, apply serially, same scope/validation, with its `--verified-sha256`. File [redesigns](refine-exits.md#redesign).
 
-After each live apply/refresh, [launch](launch-and-refine.md#launch-once) at once. End the wake after the last launch pass; do not run a second refinement pass.
+After each live apply/refresh, [launch](launch-and-refine.md#launch-once) at once.
 
 [Adopt](refine-adopt.md#adopt), [blockers](refine-prerequisites.md#prerequisites), [refresh](refine-refresh.md#refresh), [design](refine-design-gaps.md#design), [rows](refine-post-merge-row.md#post-merge), [questions](refine-questions.md#questions), [investigation](refine-investigation.md#investigation), [exits](refine-exits.md#exits).

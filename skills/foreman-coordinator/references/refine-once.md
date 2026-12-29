@@ -1,10 +1,20 @@
 ## Refine once
 
-After the launch pass, after startup and every event batch, run `foreman refine <repo> --next --json` (passing the goal selectors when scoped). On later calls pass the wake's `--tried`, `--written`, `--in-progress` sets and initial `--count` returned by the first call. Follow `next`, each candidate's `disposition` and `reasons`, and `complete`; ask the command again as candidates finish.
+After the launch pass, after startup and every event batch, run `foreman refine <repo> --next --json` (passing the goal selectors when scoped). Pass the non-empty `--tried`, `--written` and `--in-progress` sets from [Full duplex](refine-once.md#full-duplex). Omit `--count` so freed slots backfill at once. Follow `next`, each candidate's `disposition` and `reasons`, and `complete`; ask the command again as candidates finish.
 
-Complete the selected bounded refinement pass before returning to the event stream or ending routine wake processing. Urgent gates take precedence: a `disarm` and a founder message in the session. After handling an interruption, resume the same pass with the same wake inputs. An exit 2 runtime failure of `foreman refine` stops the whole wake: run no further refine command, apply, or launch pass, and drop pending drafts unapplied.
+Urgent gates take precedence: a `disarm` and a founder message in the session. After handling an interruption, resume the same pass from its state. An exit 2 runtime failure of `foreman refine` stops the whole wake: run no further refine command, apply, or launch pass, except `complete` for each pending draft, which you drop unapplied.
 
 When `next` first names a candidate in the session, open [Refinement candidates](refine-candidates.md#refinement-candidates) for candidate handling.
+
+### Full duplex
+
+Use one new private absolute `<state>` file per session, outside the checkout. These verbs belong to `foreman refine pass-state` and all take `--state <state> --repo <repo> --json`. Obey `refused`.
+
+- Before each `foreman events` reader starts, run `arm-reader --handle <label> --cursor <event_cursor>` with a new label. When it ends, run `consume-reader` with that label and the highest `seq`. Never arm a second event reader while one is pending.
+- Re-arm before waiting on workers. Wake on an event batch or a worker completion. Handle one at a time, and apply serially.
+- On each event wake start a pass with `refresh-pass --open-written <issues>`, naming the `written` issues still open.
+- Before any work on `next`, run `reserve --issues <issues>`. Never start a duplicate active draft for an in-progress issue.
+- When a candidate ends, run `complete --issue <issue>`, with `--written` after a live write. Then ask `--next` again.
 
 ### Retries across wakes
 

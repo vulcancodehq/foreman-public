@@ -5126,7 +5126,10 @@
         "title": { "type": "string" },
         "labels": { "type": "array", "items": { "type": "string" } },
         "state": { "type": "string" },
-        "reasons": { "$ref": "#/$defs/reasons" }
+        "reasons": { "$ref": "#/$defs/reasons" },
+        "issue_type": { "type": "string" },
+        "existing_choices": { "type": "array", "items": { "type": "string" } },
+        "done_when_count": { "type": "integer", "minimum": 0 }
       },
       "required": ["number", "title", "labels", "state", "reasons"],
       "additionalProperties": false

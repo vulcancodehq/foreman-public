@@ -1,10 +1,10 @@
 use super::body_merge::{MergedDraft, merge_draft_into_body};
 use super::choices::{classify_choices, contradiction_gaps, own_section_text};
 use super::coverage::coverage_gaps;
-use super::draft::{ParsedDraft, is_valid_dated_decision_heading, parse_draft};
+use super::draft::{DraftReading, ParsedDraft, is_valid_dated_decision_heading, parse_draft};
 use super::edit::{
-    check_live_record_exclusion, check_live_revision, empty_refine_result, has_spec_label,
-    no_config, promote_labels, publish_body, record_gap_findings,
+    check_live_record_exclusion, check_live_revision, empty_refine_result, extend_unique,
+    has_spec_label, no_config, promote_labels, publish_body, record_gap_findings,
 };
 use super::evidence::{
     design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
@@ -40,6 +40,7 @@ use foreman_protocol::{
     StagingReason,
 };
 use foreman_store::{IssueRecord, format_rfc3339_utc};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::tracker_body::DetectedAmendment;
@@ -52,11 +53,27 @@ pub async fn handle_refine_apply(
     require_pos(p.issue, "issue")?;
     let expect_rev = check_rev_format(p.expect_revision.as_deref())?;
     resolve_today(core, p.today.as_deref())?;
-    let (_repo_rec, config, mut snapshot, running) = load_snapshot_and_running(core, &repo).await?;
+    let (_repo_rec, config, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
     let cfg = config.ok_or_else(no_config)?;
     let base = short_sha(snapshot.default_branch_sha.as_deref());
-    let mut result = empty_refine_result(p.issue, base, p.dry_run);
-    if let Some(unverified) = unverified_draft(&p) {
+    let result = empty_refine_result(p.issue, base, p.dry_run);
+    let reading = parse_draft(&p.draft_body, cfg.design.is_some());
+    let loaded = (&cfg, snapshot, &running);
+    let request = (&p, repo.as_str(), expect_rev);
+    let reviewed = review_request(core, request, loaded, &reading, result.clone()).await;
+    let (pr_only, draft) = (core.config.disable_auto_merge, reading.draft.as_ref().ok());
+    log_apply(pr_only, draft, reviewed.as_ref().unwrap_or(&result));
+    reviewed
+}
+
+async fn review_request(
+    core: &DaemonCore,
+    (p, repo, expect_rev): (&RefineApplyParams, &str, Option<&str>),
+    (cfg, mut snapshot, running): (&ForemanConfig, Snapshot, &HashSet<u64>),
+    reading: &DraftReading,
+    mut result: RefineResult,
+) -> ForemandResult<RefineResult> {
+    if let Some(unverified) = unverified_draft(p) {
         result.reasons.push(unverified);
         return Ok(result);
     }
@@ -67,30 +84,32 @@ pub async fn handle_refine_apply(
     let goal = parse_goal_param(p.goal.as_ref())?;
     if let Some(prior) = snapshot.issues.iter().find(|i| i.number == p.issue)
         && let Some(excluded) =
-            core.excluded_issue_reason(&repo, prior.number, &prior.labels, goal.as_ref())
+            core.excluded_issue_reason(repo, prior.number, &prior.labels, goal.as_ref())
     {
         result.reasons.push(excluded);
         return Ok(result);
     }
 
-    let (draft, design_needed) = parse_draft(&p.draft_body, cfg.design.is_some());
-    let design_gaps = design_needed_gaps(core, &repo, p.issue, &cfg, &design_needed).await?;
-    let draft = match draft {
+    let design_gaps = design_needed_gaps(core, repo, p.issue, cfg, &reading.design_needed).await?;
+    let prior = snapshot.issues.iter().find(|i| i.number == p.issue);
+    let draft = match &reading.draft {
         Ok(draft) => draft,
         Err(findings) => {
             result.gaps = design_gaps;
             record_gap_findings(&mut result);
-            result.findings.extend(findings);
+            extend_unique(&mut result.findings, findings.iter().cloned());
+            if let Some(prior) = prior {
+                extend_unique(&mut result.findings, reading.changed_read_only(&prior.body));
+            }
             return Ok(result);
         }
     };
-    let prior = snapshot.issues.iter().find(|i| i.number == p.issue);
-    result.reasons = issue_refusal(prior, &running, &snapshot, Some(&cfg), true);
+    result.reasons = issue_refusal(prior, running, &snapshot, Some(cfg), true);
     let Some(prior) = prior.filter(|_| result.reasons.is_empty()) else {
         return Ok(result);
     };
 
-    let (live_rec, live_meta) = load_issue_for_write(core, &repo, p.issue, p.dry_run).await?;
+    let (live_rec, live_meta) = load_issue_for_write(core, repo, p.issue, p.dry_run).await?;
     if let Some(excluded) =
         check_live_record_exclusion(core, &live_rec, live_meta.as_ref(), goal.as_ref())
     {
@@ -105,7 +124,7 @@ pub async fn handle_refine_apply(
         .state
         .eq_ignore_ascii_case("open")
         .then(|| apply_live_record_to_snapshot_issue(prior, &live_rec));
-    result.reasons = issue_refusal(live_issue.as_ref(), &running, &snapshot, Some(&cfg), true);
+    result.reasons = issue_refusal(live_issue.as_ref(), running, &snapshot, Some(cfg), true);
     let Some(live_issue) = live_issue.filter(|_| result.reasons.is_empty()) else {
         return Ok(result);
     };
@@ -113,16 +132,13 @@ pub async fn handle_refine_apply(
     let review = ApplyReview {
         core,
         snapshot: &mut snapshot,
-        cfg: &cfg,
-        draft: &draft,
+        cfg,
+        draft,
         goal: goal.as_ref(),
         validate_visual: p.validate_visual,
     };
-    let result = review
-        .run(live_issue, live_rec, design_gaps, result)
-        .await?;
-    log_apply(core.config.disable_auto_merge, &draft, &result);
-    Ok(result)
+    result.findings = reading.changed_read_only(&live_issue.body);
+    review.run(live_issue, live_rec, design_gaps, result).await
 }
 
 /// Only a PR-only host can run `foreman-coordinatord`, whose applies look like interactive ones.
@@ -134,19 +150,24 @@ const fn coordinator_route(pr_only: bool) -> &'static str {
     }
 }
 
-fn log_apply(pr_only: bool, draft: &ParsedDraft, result: &RefineResult) {
-    let scope = touch_scope(&draft.lane.touches);
+fn log_apply(pr_only: bool, draft: Option<&ParsedDraft>, result: &RefineResult) {
+    let touches = draft.map_or(&[][..], |draft| &draft.lane.touches);
+    let reads = draft.and_then(|draft| draft.lane.reads.as_ref());
+    let scope = touch_scope(touches);
     tracing::info!(
         target: "foremand::refine",
         coordinator_route = coordinator_route(pr_only),
         issue = result.issue,
         dry_run = result.dry_run,
-        refinement_path = refinement_path(&draft.bullets).unwrap_or("unknown"),
-        touches_count = draft.lane.touches.len(),
+        refinement_path = draft
+            .and_then(|draft| refinement_path(&draft.bullets))
+            .unwrap_or("unknown"),
+        parse_failed = draft.is_none(),
+        touches_count = touches.len(),
         unique_touch_files = scope.files,
         touched_crates_count = scope.crates,
         scope_fanout_triggered = scope.fans_out(),
-        reads_count = draft.lane.reads.as_ref().map_or(0, Vec::len),
+        reads_count = reads.map_or(0, Vec::len),
         gaps_count = result.gaps.len(),
         findings_count = result.findings.len(),
         applied = result.action == RefineAction::Applied,
@@ -213,11 +234,9 @@ impl ApplyReview<'_> {
         )
         .await?;
 
-        if !result.gaps.is_empty() {
-            record_gap_findings(&mut result);
-            return Ok(result);
-        }
-        let Some(edit) = self.prepare_edit(&live_issue, &mut result).await? else {
+        let edit = self.prepare_edit(&live_issue, &mut result).await?;
+        record_gap_findings(&mut result);
+        let Some(edit) = edit else {
             return Ok(result);
         };
         result.action = RefineAction::Applied;
@@ -314,23 +333,23 @@ impl ApplyReview<'_> {
             return Ok(None);
         };
         let refreshed_at = format_rfc3339_utc(self.core.clock.now_unix());
+        let merged = merge_draft_into_body(&live_issue.body, draft, &result.base, &refreshed_at);
         let MergedDraft {
             body,
             changes,
             skipped,
+            refused,
             decisions,
-        } = match merge_draft_into_body(&live_issue.body, draft, &result.base, &refreshed_at)? {
-            Ok(merged) => merged,
-            Err(findings) => {
-                result.findings = findings;
+        } = match merged {
+            Err(error) if is_refused(result) => {
+                result.findings.push(error.to_string());
                 return Ok(None);
             }
+            merged => merged?,
         };
-        result.gaps = coverage_gaps(&body, &draft.own_choices, &draft.lane, &body);
-        if !result.gaps.is_empty() {
-            record_gap_findings(result);
-            return Ok(None);
-        }
+        result.findings.extend(refused);
+        let gaps = coverage_gaps(&body, &draft.own_choices, &draft.lane, &body);
+        extend_unique(&mut result.gaps, gaps);
 
         let amendments = added_amendments(&live_issue.body, &body);
         if !amendments.is_empty() {
@@ -351,15 +370,11 @@ impl ApplyReview<'_> {
                         message,
                     }),
             );
-            if !result.gaps.is_empty() {
-                record_gap_findings(result);
-                return Ok(None);
-            }
         }
 
         let labels = ready_labels(live_issue);
-        result.findings = edited_lint(self.snapshot, live_issue, &body, labels.as_deref());
-        if !result.findings.is_empty() {
+        edited_lint(self.snapshot, live_issue, &body, labels.as_deref(), result);
+        if is_refused(result) {
             return Ok(None);
         }
         result.refreshed_at = Some(refreshed_at);
@@ -405,6 +420,7 @@ fn check_body_choices(
     result: &mut RefineResult,
 ) -> Option<RefineChoiceChanges> {
     let live_headings = headings(body);
+    let mut ambiguous = false;
     for name in ["Choices made", "Foreman"] {
         if live_headings
             .iter()
@@ -413,8 +429,11 @@ fn check_body_choices(
             > 1
         {
             result.findings.push(format!("ambiguous {name} sections"));
-            return None;
+            ambiguous = true;
         }
+    }
+    if ambiguous {
+        return None;
     }
 
     if let Some(dw) = draft.done_when.as_ref()
@@ -422,25 +441,22 @@ fn check_body_choices(
             .decisions
             .iter()
             .any(|decision| is_valid_dated_decision_heading(&decision.heading))
-        && own_section_text(body, "Done when").unwrap_or_default() != dw.trim()
+        && own_section_text(body, "Done when").unwrap_or_default() != *dw
     {
         result.gaps.push(RefineDraftGap {
             section: RefineGapSection::DoneWhen,
             rule: "done-when-decision".to_owned(),
             message: "changed Done when needs a dated Decision".to_owned(),
         });
-        record_gap_findings(result);
-        return None;
     }
 
     let existing = own_section_text(body, "Choices made").unwrap_or_default();
     let (choices, missing) = classify_choices(&existing, &draft.own_choices);
-    if !missing.is_empty() {
-        result.findings = missing.into_iter().map(|t| format!(
+    result.findings.extend(missing.into_iter().map(|t| {
+        format!(
             r#"missing existing choice: "{t}"; keep it or declare a Dropped choice with a reason"#
-        )).collect();
-        return None;
-    }
+        )
+    }));
 
     let dw_source = draft.done_when.as_ref().map(|dw| {
         format!(
@@ -448,19 +464,19 @@ fn check_body_choices(
 {dw}"
         )
     });
-    result.gaps = coverage_gaps(
+    let gaps = coverage_gaps(
         dw_source.as_deref().unwrap_or(body),
         &draft.own_choices,
         &draft.lane,
         body,
     );
+    extend_unique(&mut result.gaps, gaps);
     result.gaps.extend(contradiction_gaps(&choices));
-    if result.gaps.is_empty() {
-        Some(choices)
-    } else {
-        record_gap_findings(result);
-        None
-    }
+    Some(choices)
+}
+
+fn is_refused(result: &RefineResult) -> bool {
+    !(result.gaps.is_empty() && result.findings.is_empty())
 }
 
 fn ready_labels(issue: &Issue) -> Option<Vec<String>> {
@@ -483,7 +499,8 @@ fn edited_lint(
     issue: &Issue,
     body: &str,
     labels: Option<&[String]>,
-) -> Vec<String> {
+    result: &mut RefineResult,
+) {
     let mut patched_issue = issue.clone();
     patched_issue.body = body.to_owned();
     if let Some(labels) = labels {
@@ -491,12 +508,15 @@ fn edited_lint(
     }
     let snapshot = replace_issue_in_snapshot(snapshot, &patched_issue);
     let subject = format!("#{}", issue.number);
-    lint_snapshot(&snapshot, None)
-        .findings
-        .into_iter()
-        .filter(|f| f.subject == subject && f.severity == Severity::Error)
-        .map(|f| format!("{}: {}", f.rule.as_str(), f.message))
-        .collect()
+    for finding in lint_snapshot(&snapshot, None).findings {
+        let list = match finding.severity {
+            _ if finding.subject != subject => continue,
+            Severity::Error => &mut result.findings,
+            Severity::Warning => &mut result.warnings,
+        };
+        let text = format!("{}: {}", finding.rule.as_str(), finding.message);
+        extend_unique(list, [text]);
+    }
 }
 
 struct ApplyEdit {

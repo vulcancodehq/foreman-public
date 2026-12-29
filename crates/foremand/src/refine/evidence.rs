@@ -391,9 +391,9 @@ fn performance_gaps(
 
 pub(super) fn refinement_path(bullets: &[String]) -> Option<&str> {
     bullets
-        .first()
-        .and_then(|b| b.strip_prefix("Refinement path:"))
-        .map(str::trim)
+        .iter()
+        .find_map(|b| b.strip_prefix("Refinement path:"))
+        .map(|rest| rest.trim_start_matches([' ', '\t', '*', '_', '`']))
         .and_then(|rest| {
             let word = rest
                 .split(|c: char| !c.is_ascii_alphanumeric())
@@ -417,7 +417,7 @@ fn evidence_gaps(
     if path.is_none() {
         add(
             "refinement-path",
-            "first bullet must name Refinement path: routine, feature, bug, refactor or architecture"
+            "a bullet must name Refinement path: routine, feature, bug, refactor or architecture"
                 .to_owned(),
         );
     }

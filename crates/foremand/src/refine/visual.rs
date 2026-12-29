@@ -11,6 +11,7 @@ use foreman_contract::snapshot::{
     ImageDimensions, ReferenceEvidence, ScenarioEvidence, VisualEvidence,
 };
 use foreman_git::validate_repo_path;
+use foreman_protocol::refine_measure::{unwrap_label, unwrap_path};
 use foreman_protocol::{RefineDraftGap, RefineGapSection};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,14 +49,14 @@ pub(super) fn scenario_elements(choices: &str) -> Vec<(String, Vec<String>)> {
             .take_while(|b| *b == b' ' || *b == b'\t')
             .count();
         let trimmed_start = line.get(ind..).unwrap_or("");
-        if let Some(rest) = trimmed_start.strip_prefix("- Visual scenario: ") {
-            let path = rest.trim();
-            let unquoted = path
-                .strip_prefix('`')
-                .and_then(|s| s.strip_suffix('`'))
-                .unwrap_or(path);
-            if !unquoted.is_empty() && !unquoted.contains(char::is_whitespace) {
-                scenarios.push((unquoted.to_owned(), Vec::new()));
+        let label = parse_unordered_bullet(&line).map(|(_, content)| unwrap_label(content));
+        if let Some(rest) = label
+            .as_deref()
+            .and_then(|l| l.strip_prefix("Visual scenario:"))
+        {
+            let path = unwrap_path(rest.trim());
+            if !path.is_empty() && !path.contains(char::is_whitespace) {
+                scenarios.push((path, Vec::new()));
                 current = Some(ScenarioSpan {
                     index: scenarios.len() - 1,
                     indent: ind,
@@ -68,7 +69,7 @@ pub(super) fn scenario_elements(choices: &str) -> Vec<(String, Vec<String>)> {
             if !line.trim().is_empty() && (ind <= span.indent || is_bullet) {
                 current = None;
             } else if ind > span.indent
-                && let Some(elem) = trimmed_start.strip_prefix("Rendered element:")
+                && let Some(elem) = unwrap_label(trimmed_start).strip_prefix("Rendered element:")
             {
                 let elem = elem.trim();
                 if !elem.is_empty() {

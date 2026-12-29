@@ -1,7 +1,9 @@
+use super::draft::CHOICES_AFTER_DECISION_PREFIXES;
 use crate::tracker_body::outside_fences;
 use foreman_contract::body::{
     FenceIndent, FenceLine, FenceScanner, heading_matches, headings, normalize_lines,
 };
+use foreman_protocol::refine_measure::unwrap_label;
 use foreman_protocol::{
     RefineChoiceChanges, RefineDraftGap, RefineDroppedChoice, RefineGapSection,
 };
@@ -22,11 +24,25 @@ const STOPWORDS: [&str; 29] = [
     "its", "our", "their", "then", "than",
 ];
 
+const DETAIL_LABELS: [&str; 4] = [
+    "Rendered element:",
+    "Design needed:",
+    "narrowed:",
+    "post-merge:",
+];
+
 pub(super) fn is_decision_heading(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.starts_with("decision needed,")
         || lower.starts_with("decision,")
         || lower.starts_with("resolved by #")
+}
+
+/// Drops blank lines at both ends and trailing space, but keeps the indent of the first line.
+pub(super) fn trim_blank_lines(text: &str) -> &str {
+    let text = text.trim_end();
+    let blank = &text[..text.len() - text.trim_start().len()];
+    &text[blank.rfind(['\n', '\r']).map_or(0, |end| end + 1)..]
 }
 
 pub(super) fn own_section_text(body: &str, name: &str) -> Option<String> {
@@ -49,16 +65,7 @@ pub(super) fn own_section_text(body: &str, name: &str) -> Option<String> {
         .get(heading.line + 1..own_end)
         .unwrap_or(&[])
         .join("\n");
-    if name == "Choices made" {
-        let trimmed_start = own
-            .split('\n')
-            .skip_while(|l| l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Some(trimmed_start.trim_end().to_owned())
-    } else {
-        Some(own.trim().to_owned())
-    }
+    Some(trim_blank_lines(&own).to_owned())
 }
 
 pub(super) fn outside_code_spans(text: &str) -> String {
@@ -177,6 +184,41 @@ pub(super) fn parse_unordered_bullet(line: &str) -> Option<(usize, &str)> {
     Some((ind, after.get(ws..)?))
 }
 
+fn canonical_label(text: &str) -> Option<String> {
+    let plain = unwrap_label(text);
+    let is_item = |label: &str| {
+        let number = label.strip_prefix("Item ");
+        number.is_some_and(|number| number.parse::<usize>().is_ok())
+    };
+    if let Some((label, value)) = plain.split_once(':')
+        && (label == "Dropped choice" || is_item(label))
+    {
+        let value = value.trim_start();
+        let value = canonical_label(value).unwrap_or_else(|| value.to_owned());
+        return Some(format!("{label}: {value}").trim_end().to_owned());
+    }
+    CHOICES_AFTER_DECISION_PREFIXES
+        .iter()
+        .chain(&DETAIL_LABELS)
+        .any(|label| plain.starts_with(label))
+        .then_some(plain)
+}
+
+/// Removes emphasis and code marks around the labels that apply and later readers of the body match.
+pub(super) fn canonicalize_labels(lines: &mut [String]) {
+    let mut fenced = FenceScanner::new(FenceIndent::Any);
+    for line in lines {
+        if fenced.is_fenced(line) {
+            continue;
+        }
+        let content = parse_unordered_bullet(line).map_or(line.trim_start(), |(_, text)| text);
+        if let Some(label) = canonical_label(content) {
+            let start = line.len() - content.len();
+            line.replace_range(start.., &label);
+        }
+    }
+}
+
 fn is_provenance_line(line: &str) -> bool {
     line.starts_with("Source:") || line.starts_with("Filed on ")
 }
@@ -260,11 +302,17 @@ fn collapsed_bullets(text: &str) -> Vec<String> {
     result
 }
 
+/// The recorded choices, without the coverage map that each draft replaces.
+pub(super) fn existing_choices(section: &str) -> Vec<String> {
+    let mut lines = normalize_lines(section);
+    canonicalize_labels(&mut lines);
+    let mut bullets = collapsed_bullets(&lines.join("\n"));
+    bullets.retain(|text| !text.starts_with("Done-when coverage:"));
+    bullets
+}
+
 pub(super) fn classify_choices(existing: &str, draft: &str) -> (RefineChoiceChanges, Vec<String>) {
-    let before: Vec<String> = collapsed_bullets(existing)
-        .into_iter()
-        .filter(|t| !t.starts_with("Done-when coverage:"))
-        .collect();
+    let before = existing_choices(existing);
     let after = collapsed_bullets(draft);
     let after_set: HashSet<&str> = after.iter().map(String::as_str).collect();
     let kept: Vec<String> = before

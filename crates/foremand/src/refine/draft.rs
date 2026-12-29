@@ -1,6 +1,6 @@
 use super::choices::{
-    choice_bullets_raw, is_decision_heading, outside_code_spans, own_section_text,
-    parse_unordered_bullet,
+    canonicalize_labels, choice_bullets_raw, is_decision_heading, outside_code_spans,
+    own_section_text, parse_unordered_bullet, trim_blank_lines,
 };
 use super::lane::parse_draft_lane;
 use super::visual::{declared_scenarios, scenario_elements};
@@ -9,7 +9,7 @@ use foreman_contract::body::{
     section,
 };
 use foreman_contract::schema::is_valid_calendar_date;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
     "Choices made",
@@ -19,7 +19,7 @@ const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
     "Open questions",
 ];
 
-const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
+pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
     "Refinement path:",
     "Evidence plan (",
     "Callers:",
@@ -38,6 +38,57 @@ const CHOICES_AFTER_DECISION_PREFIXES: [&str; 17] = [
     "Scope rationale:",
     "Commit boundary:",
 ];
+
+const READ_ONLY_SECTIONS: [&str; 4] = ["Goal", "Why", "Out of scope", "Production effects"];
+
+pub(super) struct DraftReading {
+    pub(super) draft: Result<ParsedDraft, Vec<String>>,
+    pub(super) design_needed: Vec<String>,
+    read_only: Vec<(String, String)>,
+}
+
+impl DraftReading {
+    /// Names each read-only section whose text differs from the issue's own section.
+    pub(super) fn changed_read_only(&self, body: &str) -> Vec<String> {
+        let settled = |text: &str| {
+            let lines = normalize_lines(text);
+            let lines: Vec<_> = lines.iter().map(|line| line.trim_end()).collect();
+            trim_blank_lines(&lines.join("\n")).to_owned()
+        };
+        self.read_only
+            .iter()
+            .filter(|(name, text)| {
+                section(body, name).is_none_or(|live| settled(&live.content) != settled(text))
+            })
+            .map(|(name, _)| {
+                format!("read-only section changed: {name}; remove it or copy it unchanged from the issue")
+            })
+            .collect()
+    }
+}
+
+/// Blanks the read-only sections, so line numbers stay, and canonicalizes the labels of the rest.
+fn split_read_only(text: &str) -> (String, Vec<(String, String)>) {
+    let mut lines = normalize_lines(text);
+    let mut sections = headings(text);
+    sections.retain(|heading| heading.level <= 2);
+    let mut read_only = Vec::new();
+    for (index, heading) in sections.iter().enumerate() {
+        let end = sections
+            .get(index + 1)
+            .map_or(lines.len(), |next| next.line);
+        let own = &mut lines[heading.line..end];
+        match (heading.level, heading.text.as_str()) {
+            (2, name) if READ_ONLY_SECTIONS.contains(&name) => {
+                read_only.push((name.to_owned(), own[1..].join("\n")));
+                own.fill(String::new());
+            }
+            (2, "Choices made" | "Open questions") => canonicalize_labels(&mut own[1..]),
+            _ => {}
+        }
+    }
+    (lines.join("\n"), read_only)
+}
 
 pub(super) struct ParsedDraft {
     pub(super) choices: String,
@@ -94,11 +145,23 @@ fn is_valid_draft_decision_heading(text: &str) -> bool {
     is_decision_heading(text)
 }
 
-pub(super) fn parse_draft(
+pub(super) fn parse_draft(text: &str, design_enabled: bool) -> DraftReading {
+    let mut findings: Vec<_> = unclosed_section_fence(text).into_iter().collect();
+    let (text, read_only) = split_read_only(text);
+    let (draft, design_needed) = parse_editable(&text, design_enabled, &mut findings);
+    DraftReading {
+        draft: draft.ok_or(findings),
+        design_needed,
+        read_only,
+    }
+}
+
+fn parse_editable(
     text: &str,
     design_enabled: bool,
-) -> (Result<ParsedDraft, Vec<String>>, Vec<String>) {
-    let mut findings = validate_sections(text);
+    findings: &mut Vec<String>,
+) -> (Option<ParsedDraft>, Vec<String>) {
+    findings.extend(validate_sections(text));
     let choices_sec = section(text, "Choices made");
     let choices_content = choices_sec.as_ref().map_or("", |s| &s.content);
     if choices_content.trim().is_empty() {
@@ -137,23 +200,15 @@ pub(super) fn parse_draft(
     }
 
     let decision_sec = section(text, "Decisions");
-    let (choices_text, mut all_decisions) = split_choices(choices_content, &mut findings);
+    let (choices_text, mut all_decisions) = split_choices(choices_content, findings);
     all_decisions.extend(draft_decisions(
         text,
         decision_sec.as_ref().map(|s| s.content.as_str()),
-        &mut findings,
+        findings,
     ));
 
-    if !findings.is_empty() {
-        let mut seen = HashSet::new();
-        findings.retain(|finding| seen.insert(finding.clone()));
-        return (Err(findings), design_needed);
-    }
-    let Some(lane) = lane else {
-        return (
-            Err(vec!["Foreman needs one yaml fence".to_owned()]),
-            design_needed,
-        );
+    let Some(lane) = lane.filter(|_| findings.is_empty()) else {
+        return (None, design_needed);
     };
     let joined = std::iter::once(choices_text.as_str())
         .chain(all_decisions.iter().map(|decision| decision.text.as_str()))
@@ -173,12 +228,12 @@ pub(super) fn parse_draft(
         own_choices: own_section_text(text, "Choices made").unwrap_or_default(),
         choices: choices_text,
         lane,
-        done_when: section(text, "Done when").map(|s| s.content.trim().to_owned()),
+        done_when: section(text, "Done when").map(|s| trim_blank_lines(&s.content).to_owned()),
         decisions: all_decisions,
         has_decisions: decision_sec.is_some(),
         has_open_questions: questions_sec.is_some(),
     };
-    (Ok(draft), design_needed)
+    (Some(draft), design_needed)
 }
 
 fn unclosed_section_fence(text: &str) -> Option<String> {
@@ -211,7 +266,7 @@ fn unclosed_section_fence(text: &str) -> Option<String> {
 }
 
 fn validate_sections(text: &str) -> Vec<String> {
-    let mut findings: Vec<_> = unclosed_section_fence(text).into_iter().collect();
+    let mut findings = Vec::new();
     let hs = headings(text);
     let prose = outside_code_spans(text);
     for entity in ["&lt;", "&gt;", "&amp;"] {
@@ -341,7 +396,7 @@ fn split_choices(text: &str, findings: &mut Vec<String>) -> (String, Vec<DraftDe
         })
         .collect();
 
-    let choices_text = choices_lines
+    let choices_text: Vec<_> = choices_lines
         .iter()
         .enumerate()
         .filter(|(idx, _)| {
@@ -350,10 +405,8 @@ fn split_choices(text: &str, findings: &mut Vec<String>) -> (String, Vec<DraftDe
                 .any(|&(heading, end)| *idx >= heading.line && *idx < end)
         })
         .map(|(_, l)| l.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned();
+        .collect();
+    let choices_text = trim_blank_lines(&choices_text.join("\n")).to_owned();
 
     let nested_decisions: Vec<_> = nested_spans
         .iter()

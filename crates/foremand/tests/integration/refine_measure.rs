@@ -261,14 +261,13 @@ lane:
 }
 
 async fn seed_visual_apply_issue(core: &DaemonCore, writer: &MockTrackerClient) {
-    seed_issue_both(
-        core,
-        writer,
-        (60, "Small change"),
-        VISUAL_ISSUE_BODY,
-        (Some("Task"), &["area: ui", "priority: p1", "spec: draft"]),
-    )
-    .await;
+    seed_draft_issue(core, writer, "Task", VISUAL_ISSUE_BODY).await;
+}
+
+async fn seed_draft_issue(core: &DaemonCore, writer: &MockTrackerClient, kind: &str, body: &str) {
+    let labels = ["area: ui", "priority: p1", "spec: draft"];
+    let title = (60, "Small change");
+    seed_issue_both(core, writer, title, body, (Some(kind), &labels)).await;
 }
 
 #[tokio::test]
@@ -429,6 +428,7 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
             Some(("unknown", 1, false)),
         ),
         ("malformed", false, true, ("## Foreman", "## Other"), None),
+        ("unverified", false, false, ("## Foreman", "## Other"), None),
     ] {
         let (_dir, mut core, _clock, writer) =
             build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
@@ -440,28 +440,313 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
             .replace("reads: []", "reads: [src/core/a.rs, src/core/b.rs]")
             .replacen(from, to, 1);
         RefineEvents::record();
-        let result = apply_verified(&core, request).await.unwrap();
-        let expected: Vec<_> = expected
-            .into_iter()
-            .map(|(path, gaps, applied)| {
-                json!({
-                    "message": "reviewed a draft",
-                    "coordinator_route": if pr_only { "unattributed" } else { "interactive_roles" },
-                    "issue": 60,
-                    "dry_run": dry_run,
-                    "refinement_path": path,
-                    "touches_count": 1,
-                    "unique_touch_files": 1,
-                    "touched_crates_count": 1,
-                    "scope_fanout_triggered": false,
-                    "reads_count": 2,
-                    "gaps_count": gaps,
-                    "findings_count": gaps,
-                    "applied": applied,
-                })
-            })
-            .collect();
+        let mut failing = request.clone();
+        failing.goal = Some(json!({}));
+        assert!(apply_verified(&core, failing).await.is_err());
+        assert_eq!(REFINE_EVENTS.take().len(), 1, "{name}");
+        let result = if name == "unverified" {
+            handle_refine_apply(&core, request).await.unwrap()
+        } else {
+            apply_verified(&core, request).await.unwrap()
+        };
+        let parsed = usize::from(expected.is_some());
+        let (path, gaps, applied) = expected.unwrap_or(("unknown", 0, false));
+        let findings = if name == "malformed" { 3 } else { gaps };
+        let expected = [json!({
+            "message": "reviewed a draft",
+            "coordinator_route": if pr_only { "unattributed" } else { "interactive_roles" },
+            "issue": 60,
+            "dry_run": dry_run,
+            "refinement_path": path,
+            "parse_failed": parsed == 0,
+            "touches_count": parsed,
+            "unique_touch_files": parsed,
+            "touched_crates_count": parsed,
+            "scope_fanout_triggered": false,
+            "reads_count": 2 * parsed,
+            "gaps_count": gaps,
+            "findings_count": findings,
+            "applied": applied,
+        })];
         assert_eq!(REFINE_EVENTS.take(), expected, "{name}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_previews_every_independent_defect_in_one_pass() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let body = VISUAL_ISSUE_BODY
+        .replace(
+            "- [ ] The feature works.\n",
+            "- [ ] The feature works for every saved report.\n- [ ] The report loads.\n",
+        )
+        .replace("Existing note.", "Check the budget before release.");
+    let labels = (Some("Task"), &["area: ui", "spec: draft"][..]);
+    seed_issue_both(&core, &writer, (60, "Small change"), &body, labels).await;
+    let mut request = visual_apply_request_with_choices(
+        true,
+        "src/ui/home.tsx",
+        "- Check the budget after release.\n- Alternatives: one or two.\n",
+    );
+    for (from, to) in [
+        (
+            "Refinement path: routine",
+            "Check the budget before release.",
+        ),
+        ("- Existing note.\n", ""),
+        (
+            "implements the feature",
+            "narrowed: \"works for every saved report\" partly",
+        ),
+    ] {
+        request.draft_body = request.draft_body.replace(from, to);
+    }
+    request.draft_body += "\n## Open questions\nDesign needed: report panel\n";
+    let result = apply_verified(&core, request).await.unwrap();
+    assert_eq!(result.action, RefineAction::Refused);
+    for rule in [
+        "design-needed",
+        "refinement-path",
+        "selected-shape",
+        "visual-scenario-missing",
+        "visual-scenario-unvalidated",
+        "done-when-unmapped",
+        "choice-contradiction",
+        "scope-amendment-unauthorized",
+    ] {
+        let gaps: Vec<_> = result.gaps.iter().filter(|gap| gap.rule == rule).collect();
+        let [gap] = gaps.as_slice() else {
+            panic!("{rule}: {result:?}");
+        };
+        let finding = format!("{}: {}", gap.section.as_str(), gap.message);
+        assert!(result.findings.contains(&finding), "{rule}: {result:?}");
+    }
+    let has = |list: &[String], rule: &str| list.iter().any(|text| text.starts_with(rule));
+    assert!(has(&result.findings, "priority-missing: "), "{result:?}");
+    let warning = "done-when-amendment-unauthorized: ";
+    assert!(has(&result.warnings, warning) && !has(&result.findings, warning));
+    assert_eq!(writer.write_count(), 0);
+}
+
+#[tokio::test]
+async fn refine_apply_reads_wrapped_labels_and_stores_them_plain() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let png = foreman_test_support::make_seeded_png(1, 1, 42);
+    mock_visual_evidence(
+        &writer,
+        &[
+            (VISUAL_SCENARIO_PATH, VISUAL_SCENARIO_JSON),
+            ("docs/scenarios/home.png", &png),
+            ("recipes/ui/checks.json", VISUAL_CHECKS_JSON),
+        ],
+    );
+    for (marker, path, evidence) in [
+        ("-", "**Refinement path:** bug", "`Evidence plan (bug):`"),
+        ("*", "`Refinement path`: `bug`", "**Evidence plan (bug)**:"),
+        (
+            "+",
+            "__Refinement path: bug__",
+            "**`Evidence plan (bug):`**",
+        ),
+    ] {
+        let body = VISUAL_ISSUE_BODY.replace("- Existing", "- **Limit:** Existing");
+        seed_draft_issue(&core, &writer, "Bug", &body).await;
+        let mut request = visual_apply_request_with_choices(
+            false,
+            "`src/ui/home.tsx`",
+            &format!(
+                "{marker} {path}\n{marker} **Visual scenario:** `{VISUAL_SCENARIO_PATH}`\n  **Rendered element:** header\n"
+            ),
+        );
+        request.draft_body = request
+            .draft_body
+            .replace("- Refinement path: routine\n", "")
+            .replace("- Existing", "- **Limit:** Existing")
+            .replace("Evidence plan (other):", evidence)
+            .replace("Done-when coverage:", "**Done-when coverage:**")
+            .replace("Item 1:", "**Item 1:**");
+        let result = apply_verified(&core, request).await.unwrap();
+        assert_eq!(result.action, RefineAction::Applied, "{path}: {result:?}");
+        let stored = core.store.get_issue("acme/app", 60).await.unwrap();
+        let stored = stored.unwrap().body;
+        for text in [
+            "Refinement path: ",
+            "- Evidence plan (bug): Done-when",
+            "- Limit: Existing note.",
+            "- Done-when coverage:\n  - Item 1: implements the feature",
+        ] {
+            assert!(stored.contains(text), "{text}: {stored}");
+        }
+        let lane = valid_foreman_block(&stored).unwrap().lane.unwrap();
+        assert_eq!(lane.touches, ["src/ui/home.tsx"]);
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_keeps_every_item_of_an_indented_done_when() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let done = "## Done when\n  - [ ] The feature works.\n  - [ ] The report loads.\n";
+    let mut request = visual_apply_request(false, "src/core/engine.rs", &[]);
+    request.draft_body = request.draft_body.replace(
+        "implements the feature\n",
+        "implements the feature\n  - Item 2: loads the report\n",
+    );
+    request.draft_body += &format!(
+        "\n{done}\n## Decisions\n### Decision, 2025-10-12 (founder)\n\nLoad the report.\n"
+    );
+    let result = apply_verified(&core, request).await.unwrap();
+    assert_eq!(result.action, RefineAction::Applied, "{result:?}");
+    let stored = core.store.get_issue("acme/app", 60).await.unwrap();
+    let stored = stored.unwrap().body;
+    assert!(stored.contains(done), "{stored}");
+}
+
+#[tokio::test]
+async fn refine_apply_counts_a_wrapped_narrowing_as_a_scope_amendment() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let body = VISUAL_ISSUE_BODY.replace("The feature works.", "The feature works for reports.");
+    seed_draft_issue(&core, &writer, "Task", &body).await;
+    let row = "**Item 1:** `narrowed:` \"The feature works for reports.\" partly";
+    let mut request = visual_apply_request(true, "src/core/engine.rs", &[]);
+    request.draft_body = request
+        .draft_body
+        .replace("Item 1: implements the feature", row);
+    let refusals = draft_refusals(&core, request).await;
+    assert_eq!(refusals, ["scope-amendment-unauthorized"]);
+}
+
+#[tokio::test]
+async fn refine_apply_ignores_only_unchanged_read_only_sections() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let body = format!(
+        "## Why\nReports  matter &amp; help.\n\n{VISUAL_ISSUE_BODY}\n## Production effects\nNone.\n"
+    );
+    seed_draft_issue(&core, &writer, "Task", &body).await;
+    let copies = "## Why\nReports  matter &amp; help.\n\n## Out of scope\nNone.\n\n## Production effects\nNone.\n";
+    for (copied, changed) in [
+        ("## Goal\r\n\r\nDeliver a small change.  \r\n", None),
+        (copies, None),
+        ("## Goal\nMore.\n", Some("Goal")),
+        ("## Goal\n    Deliver a small change.\n", Some("Goal")),
+        ("## Why\n", Some("Why")),
+        (
+            "## Out of scope\nNone. Except tests.\n",
+            Some("Out of scope"),
+        ),
+        ("## Production effects\n", Some("Production effects")),
+        ("## Goal\nMore.\n\n## Notes\n", Some("Goal")),
+    ] {
+        let malformed = copied.contains("## Notes");
+        let mut request = visual_apply_request(true, "src/core/engine.rs", &[]);
+        request.draft_body = format!("{copied}\n{}", request.draft_body);
+        let result = apply_verified(&core, request).await.unwrap();
+        let prefix = "read-only section changed: ";
+        let findings = result.findings.iter();
+        let found: Vec<_> = findings.filter_map(|f| f.strip_prefix(prefix)).collect();
+        assert_eq!(found.len(), changed.iter().len(), "{result:?}");
+        assert!(
+            found
+                .iter()
+                .zip(changed)
+                .all(|(f, name)| f.starts_with(name))
+        );
+        assert_eq!(result.findings.len() > found.len(), malformed, "{result:?}");
+        let applied = result.action == RefineAction::Applied;
+        assert_eq!(applied, changed.is_none(), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn refine_brief_scaffolds_a_draft_from_the_issue() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    let choices = "- Existing note.\n  Continued\nlazily.\n- Done-when coverage:\n  - Item 1: old row\n- Usage sketch:\n  ```rust\n  run();\n  ```\nSource: synthetic tracker #42\n";
+    let body = format!(
+        "## Goal\nLoad.\n\n## Done when\n- [ ] It loads.\n- [x] It saves.\n\n## Out of scope\nNone.\n\n## Choices made\n{choices}"
+    );
+    let indented = body
+        .replace(
+            "- Existing note.\n  Continued\nlazily.",
+            "  - Existing note.",
+        )
+        .replace("- Done-when", "  - Done-when")
+        .replace("  - Item", "    - Item")
+        .replace(
+            "- Usage sketch:\n  ```rust\n  run();\n  ```",
+            "  - Limit: one.",
+        );
+    let with_intro = indented.replace("  - Existing", "  Intro.\n\n  - Existing");
+    let full = [
+        "Existing note. Continued lazily.",
+        "Usage sketch: ```rust run(); ```",
+    ];
+    let short = ["Existing note.", "Limit: one."];
+    for (issue_type, body, choices) in [
+        ("Bug", &body, full),
+        ("Task", &body, full),
+        ("Bug", &indented, short),
+        ("Bug", &with_intro, short),
+    ] {
+        seed_draft_issue(&core, &writer, issue_type, body).await;
+        let result = handle_refine_brief(
+            &core,
+            RefineBriefParams {
+                repo: "acme/app".into(),
+                issue: 60,
+                goal: None,
+                force: false,
+                today: None,
+            },
+        )
+        .await
+        .unwrap();
+        let brief = result.brief.unwrap();
+        assert_eq!(brief.issue.issue_type.as_deref(), Some(issue_type));
+        assert_eq!(brief.issue.done_when_count, Some(2));
+        assert_eq!(brief.issue.existing_choices, choices);
+        let mut payload = json!(brief);
+        validate_command_result("refine", &payload).unwrap();
+        for field in ["issue_type", "existing_choices", "done_when_count"] {
+            payload["issue"].as_object_mut().unwrap().remove(field);
+        }
+        validate_command_result("refine", &payload).unwrap();
+        serde_json::from_value::<foreman_protocol::RefineBriefPayload>(payload).unwrap();
+
+        let bug = issue_type == "Bug";
+        let template = brief.template;
+        for (text, present) in [
+            ("<!-- Bug: ", bug),
+            ("- Evidence plan (bug):\n", bug),
+            ("  base: \"abcdef1\"\n  touches: []\n", true),
+            ("old row", false),
+        ] {
+            assert_eq!(template.contains(text), present, "{text}: {template}");
+        }
+
+        let apply = |draft_body: String| {
+            let request = RefineApplyParams {
+                draft_body,
+                validate_visual: false,
+                ..visual_apply_request(true, "", &[])
+            };
+            apply_verified(&core, request)
+        };
+        let unfilled = apply(template.clone()).await.unwrap();
+        assert_eq!(unfilled.action, RefineAction::Refused, "{unfilled:?}");
+        let touched = template.replace("touches: []", "touches: [src/core/a.rs]");
+        let unfilled = apply(touched.clone()).await.unwrap();
+        let rules: Vec<_> = unfilled.gaps.iter().map(|gap| gap.rule.as_str()).collect();
+        let missing = ["refinement-path", "evidence-plan"][usize::from(bug)];
+        assert_eq!(rules, [missing, "done-when-unmapped", "done-when-unmapped"]);
+        let filled = touched
+            .replace("<routine|feature|bug|refactor|architecture>", "feature")
+            .replace("<bug|refactor|risky change|other>", "other")
+            .replace("):\n", "): it fails\n")
+            .replace("Item 1:", "Item 1: loads")
+            .replace("Item 2:", "Item 2: saves");
+        let applied = apply(filled).await.unwrap();
+        assert_eq!(applied.action, RefineAction::Applied, "{applied:?}");
+        assert_eq!(applied.choices.kept, brief.issue.existing_choices);
     }
 }
 

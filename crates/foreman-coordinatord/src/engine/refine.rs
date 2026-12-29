@@ -5,6 +5,7 @@ use foreman_contract::body::{
     normalize_lines, read_draft_foreman_block, valid_foreman_block,
 };
 use foreman_contract::sha256::sha256_hex;
+use foreman_protocol::refine_measure::{unwrap_label, unwrap_lane_paths};
 use foreman_protocol::{
     RefineAction, RefineBriefAction, RefineBriefPayload, RefineDisposition, RefineResult,
 };
@@ -80,6 +81,7 @@ const MECHANICAL_FINDINGS: Messages = Messages {
         "unknown section: ",
         "duplicate section: ",
         "malformed decision heading: ",
+        "read-only section changed: ",
         "missing existing choice: \"",
     ],
 };
@@ -336,7 +338,7 @@ impl DraftQuestions {
                 let Some(question) = investigation(line) else {
                     return Self::Founder;
                 };
-                questions.push(question.to_owned());
+                questions.push(question);
             }
         }
         if questions.is_empty() {
@@ -361,16 +363,16 @@ fn names_founder(question: &str) -> bool {
     })
 }
 
-fn investigation(line: &str) -> Option<&str> {
-    let text = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .unwrap_or(line)
-        .trim_start();
+fn investigation(line: &str) -> Option<String> {
+    let text = ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|marker| line.strip_prefix(marker))
+        .unwrap_or(line);
+    let text = unwrap_label(text.trim_start());
     let (prefix, question) = text.split_once(':')?;
     let is_investigation = prefix.eq_ignore_ascii_case("Investigation");
     let is_question = !question.trim().is_empty() && !names_founder(question);
-    (is_investigation && is_question).then(|| question.trim())
+    (is_investigation && is_question).then(|| question.trim().to_owned())
 }
 
 fn investigate(questions: Vec<String>) -> impl Iterator<Item = Finding> {
@@ -397,6 +399,7 @@ impl Subject<'_> {
                 "number": issue.number,
                 "title": issue.title,
                 "labels": issue.labels,
+                "issue_type": issue.issue_type,
                 "body": issue.body,
             },
             "brief": self.brief,
@@ -472,7 +475,7 @@ fn finding(evidence: impl Into<String>, correction: &str) -> Finding {
 }
 
 fn draft_lane(markdown: &str) -> Result<ForemanLane, String> {
-    match read_draft_foreman_block(markdown) {
+    match read_draft_foreman_block(&unwrap_lane_paths(markdown)) {
         ForemanBlockRead::Absent {
             section: AbsentSection::Missing,
         } => Err("The draft has no `## Foreman` section.".to_owned()),
@@ -1046,6 +1049,43 @@ fn stored_draft(work: &Work) -> Option<VerifiedDraft> {
 mod tests {
     use super::*;
     use foreman_contract::config::parse_config;
+
+    #[test]
+    fn wrapped_investigations_are_not_founder_questions() {
+        for (line, is_investigation) in [
+            ("- Investigation: who calls it?", true),
+            ("- **Investigation:** who calls it?", true),
+            ("* **Investigation**: who calls it?", true),
+            ("+ `Investigation:` who calls it?", true),
+            ("__Investigation: who calls it?__", true),
+            ("- **Investigation:**", false),
+            ("- **Founder call:** which limit?", false),
+            ("- **Investigation:** **Founder call:** which limit?", false),
+            ("- **Which limit?**", false),
+        ] {
+            match DraftQuestions::read(&format!("## Open questions\n\n{line}\n")) {
+                DraftQuestions::Investigation(asked) if is_investigation => {
+                    assert_eq!(asked, ["who calls it?"], "{line}");
+                }
+                DraftQuestions::Founder if !is_investigation => {}
+                _ => panic!("{line}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_touches_reach_the_gates_as_plain_paths() {
+        for touches in ["[`web/a.tsx`]", "['**web/a.tsx**']", "\n    - `web/a.tsx`"] {
+            let draft = format!(
+                "## Foreman\n```yaml\nlane:\n  base: \"1111111\"\n  touches: {touches}\n  reads: []\n```\n"
+            );
+            assert_eq!(
+                draft_lane(&draft).unwrap().touches,
+                ["web/a.tsx"],
+                "{touches}"
+            );
+        }
+    }
 
     #[test]
     fn touches_and_gate_hits_are_attributed_to_the_verifier_alone() {

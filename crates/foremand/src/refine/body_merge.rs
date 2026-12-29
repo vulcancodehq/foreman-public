@@ -1,4 +1,4 @@
-use super::choices::{is_decision_heading, provenance_lines};
+use super::choices::{is_decision_heading, provenance_lines, trim_blank_lines};
 use super::draft::{DraftDecision, ParsedDraft, is_valid_dated_decision_heading};
 use super::lane::write_foreman_block;
 use crate::error::{ForemandError, ForemandResult};
@@ -86,6 +86,8 @@ pub(super) struct MergedDraft {
     pub(super) body: String,
     pub(super) changes: Vec<RefineSectionChange>,
     pub(super) skipped: Vec<String>,
+    /// Findings for draft decisions that apply cannot add; the body omits them.
+    pub(super) refused: Vec<String>,
     pub(super) decisions: RefineDecisionCounts,
 }
 
@@ -94,12 +96,9 @@ pub(super) fn merge_draft_into_body(
     draft: &ParsedDraft,
     base: &str,
     refreshed_at: &str,
-) -> ForemandResult<Result<MergedDraft, Vec<String>>> {
+) -> ForemandResult<MergedDraft> {
     let mut edit = BodyEditor::new(body)?;
-    let (decisions, skipped) = match new_decisions(&edit.headings, &draft.decisions) {
-        Ok(decisions) => decisions,
-        Err(findings) => return Ok(Err(findings)),
-    };
+    let (decisions, skipped, refused) = new_decisions(&edit.headings, &draft.decisions);
     let decision_counts = RefineDecisionCounts {
         kept: edit
             .headings
@@ -123,18 +122,19 @@ pub(super) fn merge_draft_into_body(
     edit.edits.retain(|edit| edit.change.section != "Foreman");
     edit.put_foreman(&write_foreman_block(body, lane, base, refreshed_at)?);
     let (body, changes) = edit.finish();
-    Ok(Ok(MergedDraft {
+    Ok(MergedDraft {
         body,
         changes,
         skipped,
+        refused,
         decisions: decision_counts,
-    }))
+    })
 }
 
 fn new_decisions(
     headings: &[Heading],
     draft: &[DraftDecision],
-) -> Result<(Vec<String>, Vec<String>), Vec<String>> {
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut headings_seen: HashSet<_> = headings.iter().map(|h| h.text.as_str()).collect();
     let existing: HashSet<_> = headings
         .iter()
@@ -143,7 +143,7 @@ fn new_decisions(
         .collect();
     let mut append = Vec::new();
     let mut skipped = Vec::new();
-    let mut findings = Vec::new();
+    let mut refused = Vec::new();
     for entry in draft {
         let heading = entry.heading.as_str();
         if decision_identity_key(heading).is_some_and(|key| existing.contains(&key))
@@ -153,16 +153,12 @@ fn new_decisions(
         } else if is_valid_dated_decision_heading(heading) {
             append.push(entry.text.clone());
         } else {
-            findings.push(format!(
+            refused.push(format!(
                 "Decision subsection cannot be added by refine --apply: {heading}"
             ));
         }
     }
-    if findings.is_empty() {
-        Ok((append, skipped))
-    } else {
-        Err(findings)
-    }
+    (append, skipped, refused)
 }
 
 struct SectionBounds {
@@ -243,7 +239,7 @@ impl<'a> BodyEditor<'a> {
 
     fn put_choices(&mut self, choices: &str, decisions: &[String]) {
         let eol = self.eol;
-        let choices = choices.trim();
+        let choices = trim_blank_lines(choices);
         let decisions: String = decisions
             .iter()
             .map(|decision| self.paragraph(decision))
@@ -271,12 +267,13 @@ impl<'a> BodyEditor<'a> {
 
     fn put_done_when(&mut self, done: &str) {
         if let Some(bounds) = self.bounds("Done when")
-            && self.body[bounds.content..bounds.own_end].trim() != done.trim()
+            && trim_blank_lines(&self.body[bounds.content..bounds.own_end])
+                != trim_blank_lines(done)
         {
             self.put(
                 "Done when",
                 bounds.content..bounds.own_end,
-                self.paragraph(done.trim()),
+                self.paragraph(trim_blank_lines(done)),
             );
         }
     }
@@ -422,7 +419,7 @@ mod tests {
         let draft = format!(
             "## Choices made\n{CHOICE}\n\n## Foreman\n{FOREMAN_FENCE}\n\n## Decisions\n{DECISION}\nKeep the current gate.\n"
         );
-        parse_draft(&draft, false).0.unwrap()
+        parse_draft(&draft, false).draft.unwrap()
     }
 
     #[test]
@@ -430,9 +427,7 @@ mod tests {
         let draft = draft_with_decision();
         for tail in ["".to_owned(), format!("## Foreman\n{FOREMAN_FENCE}\n")] {
             let body = format!("## Goal\nMeasure the query.\n\n## Choices made\n{tail}");
-            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT)
-                .unwrap()
-                .unwrap();
+            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT).unwrap();
             let choices = section(&merged.body, "Choices made").unwrap();
             let choice_at = choices.content.find(CHOICE).unwrap();
             let decision_at = choices.content.find(DECISION).unwrap();
@@ -457,12 +452,12 @@ mod tests {
             let draft = format!(
                 "## Choices made\n{CHOICE}\n\n{draft_provenance}\n\n## Foreman\n{FOREMAN_FENCE}"
             );
-            let (draft, _) = parse_draft(&draft, false);
+            let draft = parse_draft(&draft, false).draft;
             let mut draft = draft.map_err(|findings| ForemandError::Plan(findings.join(", ")))?;
             if empty {
                 draft.choices.clear();
             }
-            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT)?.unwrap();
+            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT)?;
             let lines = normalize_lines(&merged.body);
             for provenance in [source, filed] {
                 assert_eq!(
@@ -494,9 +489,7 @@ mod tests {
             let body = format!(
                 "## Goal\r\nMeasure the query.\n{keep}{ending}Context remains.\r\n\r\n## Choices made\r\n{moved}\r\n"
             );
-            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT)
-                .unwrap()
-                .unwrap();
+            let merged = merge_draft_into_body(&body, &draft, BASE, REFRESHED_AT).unwrap();
             let lines = normalize_lines(&merged.body);
             for marker in [&keep, &moved] {
                 assert_eq!(

@@ -9,6 +9,91 @@ use serde_json::Value;
 use crate::tracker::{AuthorityBasis, TrackerFounderNotice, TrackerIssueState};
 use crate::wire_enum;
 
+/// Removes `**`, `__` and backtick pairs that open the text, so `**Label:** x` reads `Label: x`.
+#[must_use]
+pub fn unwrap_label(text: &str) -> String {
+    const MAX_NESTED_MARKS: usize = 4;
+    let mut plain = text.to_owned();
+    for _ in 0..MAX_NESTED_MARKS {
+        let mut marks = ["**", "__", "`"].iter();
+        match marks.find_map(|mark| plain.strip_prefix(mark)?.split_once(mark)) {
+            Some((wrapped, rest)) => plain = format!("{wrapped}{rest}"),
+            None => break,
+        }
+    }
+    plain
+}
+
+/// Removes emphasis or code marks around a whole path, but keeps globs and names like `__tests__`.
+/// An outer `__` pair is emphasis only if every name inside it keeps its own `__` marks paired.
+#[must_use]
+pub fn unwrap_path(text: &str) -> String {
+    let path = text.replace('`', "");
+    let inner = |mark| path.strip_prefix(mark)?.strip_suffix(mark);
+    let is_whole_path = |inner: &&str| {
+        let mut names = inner.split(['/', '#']);
+        inner.contains(['/', '#', '.']) && names.all(|name| name.matches("__").count() % 2 == 0)
+    };
+    inner("**")
+        .or_else(|| inner("__").filter(is_whole_path))
+        .filter(|inner| !inner.is_empty() && !inner.starts_with('/') && !inner.ends_with('/'))
+        .map_or_else(|| path.clone(), str::to_owned)
+}
+
+/// Splits a YAML value from its trailing comment and the space before it.
+fn split_comment(text: &str) -> (&str, &str) {
+    let (mut quote, mut before, mut end) = (None, ' ', text.len());
+    for (at, c) in text.char_indices() {
+        let is_quote = matches!(c, '"' | '\'' | '`');
+        if quote == Some(c) && !(c == '"' && before == '\\') {
+            quote = None;
+        } else if quote.is_none() && is_quote && (before == c || " \t[,".contains(before)) {
+            quote = Some(c);
+        } else if quote.is_none() && c == '#' && before.is_whitespace() {
+            end = at;
+            break;
+        }
+        before = c;
+    }
+    text.split_at(text[..end].trim_end().len())
+}
+
+/// Rewrites wrapped `touches` and `reads` entries as quoted YAML paths; other lines stay as written.
+#[must_use]
+pub fn unwrap_lane_paths(yaml: &str) -> String {
+    let token = |raw: &str| {
+        let written = raw.trim().trim_matches(['"', '\'']);
+        let path = unwrap_path(written);
+        if path == written || path.contains(char::is_whitespace) {
+            raw.to_owned()
+        } else {
+            Value::String(path).to_string()
+        }
+    };
+    let mut in_paths = false;
+    let lines = yaml.split('\n').map(|line| {
+        let body = line.trim_start();
+        let indent = &line[..line.len() - body.len()];
+        if let Some(item) = body.strip_prefix("- ") {
+            if in_paths {
+                let (item, comment) = split_comment(item);
+                return format!("{indent}- {}{comment}", token(item));
+            }
+        } else if let Some((key, value)) = body.split_once(':').filter(|_| !body.starts_with('#')) {
+            in_paths = matches!(key, "touches" | "reads");
+            let (value, comment) = split_comment(value);
+            let list = value.trim().strip_prefix('[');
+            let list = list.and_then(|list| list.strip_suffix(']'));
+            if let Some(list) = list.filter(|_| in_paths) {
+                let paths: Vec<_> = list.split(',').map(token).collect();
+                return format!("{indent}{key}: [{}]{comment}", paths.join(","));
+            }
+        }
+        line.to_owned()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 wire_enum!(
     /// Refinement candidate disposition selected by `refine.next`.
     "kebab-case",
@@ -165,6 +250,13 @@ pub struct RefineBriefIssue {
     pub state: String,
     #[serde(default)]
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_type: Option<String>,
+    /// Bullets that a draft must keep or drop with a reason, each on one line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_when_count: Option<usize>,
 }
 
 /// Read-only drafting brief payload returned by `refine.brief`.
@@ -834,5 +926,51 @@ mod tests {
             .is_err(),
         ];
         assert!(bad_cases.into_iter().all(|rejected| rejected));
+    }
+
+    #[test]
+    fn wrapped_paths_are_unwrapped_and_globs_and_names_are_kept() {
+        for (written, path) in [
+            ("__src/__init__.py__", "src/__init__.py"),
+            ("`src/a.rs`", "src/a.rs"),
+            ("`src/a.rs`#run", "src/a.rs#run"),
+            ("**src/a.rs**", "src/a.rs"),
+            ("__src/a.rs__", "src/a.rs"),
+            ("__tests__", "__tests__"),
+            ("src/__init__.py", "src/__init__.py"),
+            ("**/ui/**", "**/ui/**"),
+            ("**", "**"),
+            ("**/*.rs", "**/*.rs"),
+            ("src/**", "src/**"),
+            ("**README**", "README"),
+            ("__README__", "__README__"),
+            ("__src/__tests____", "src/__tests__"),
+            ("__src/a.py#__init____", "src/a.py#__init__"),
+            ("#__init__", "#__init__"),
+            ("__tests__/__fixtures__", "__tests__/__fixtures__"),
+            ("__tests__/__init__.py", "__tests__/__init__.py"),
+            ("__main__.py#__init__", "__main__.py#__init__"),
+            ("__src/a.py#__init__", "__src/a.py#__init__"),
+            ("____tests__/a.ts__", "__tests__/a.ts"),
+        ] {
+            assert_eq!(unwrap_path(written), path);
+        }
+        for (written, plain) in [
+            (
+                "reads: []\nresources:\n  - `d`",
+                "reads: []\nresources:\n  - `d`",
+            ),
+            ("reads:\n# b: c\n- `a` # d", "reads:\n# b: c\n- \"a\" # d"),
+            ("reads:\n- `a#b`", "reads:\n- \"a#b\""),
+            ("reads:\n- `a # b`", "reads:\n- `a # b`"),
+            (
+                "reads: ['`a`', \"b #c\"] # d",
+                "reads: [\"a\", \"b #c\"] # d",
+            ),
+            ("reads: ['**README**']", "reads: [\"README\"]"),
+            ("reads: ['**/x/**']", "reads: ['**/x/**']"),
+        ] {
+            assert_eq!(unwrap_lane_paths(written), plain);
+        }
     }
 }

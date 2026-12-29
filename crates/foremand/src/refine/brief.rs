@@ -1,6 +1,11 @@
 use super::brief_context::{issue_blockers, issue_family};
+use super::choices::{
+    canonicalize_labels, choice_bullets_raw, existing_choices, own_section_text,
+    parse_unordered_bullet, trim_blank_lines,
+};
 use super::edit::no_config;
-use super::lane::is_lane_base;
+use super::evidence::is_bug;
+use super::lane::{is_lane_base, render_yaml_scalar_quoted};
 use super::snapshot::{
     VisualTree, check_goal_scope, draft_path_for, is_design_directory, issue_refusal,
     load_snapshot_and_running, resolve_today, short_sha,
@@ -10,7 +15,9 @@ use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::snapshot_builder::parse_goal_param;
+use crate::tracker_body::done_when_items;
 use crate::tracker_ops::{norm_repo, require_pos};
+use foreman_contract::body::{FenceIndent, FenceScanner, normalize_lines};
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy};
 use foreman_contract::planner::state::{derive_states, lane_spec, stale_reasons};
 use foreman_contract::planner::{PlanInputs, plan_with_states};
@@ -29,23 +36,67 @@ const DRAFTER_ASSIGNMENT: &str = include_str!("../refine_assignment_drafter.md")
 const VERIFIER_ASSIGNMENT: &str = include_str!("../refine_assignment_verifier.md");
 const CORRECTION_ASSIGNMENT: &str = include_str!("../refine_assignment_correction.md");
 
-const DRAFT_TEMPLATE: &str = "\
-## Choices made
-- Describe all implementation choices.
+const BUG_BANNER: &str = "<!-- Bug: apply refuses this draft until the Evidence plan (bug): bullet names the smallest check that fails at the base commit before the fix. -->\n\n";
 
-## Foreman
-```yaml
-lane:
-  base: \"<main>\"
-  touches: <edited files and symbols>
-  reads: []
-  resources: []
-  run_surface: none
-```
+/// Reads the recorded choices without the coverage map that each draft replaces. Returns the lines
+/// before the first bullet or subsection, the other lines, and the indent of the top bullets.
+fn recorded_choices(section: &str) -> (String, String, String) {
+    let mut lines = normalize_lines(section.trim_end());
+    canonicalize_labels(&mut lines);
+    let mut fenced = FenceScanner::new(FenceIndent::Any);
+    let (mut intro, mut rest) = (Vec::new(), Vec::new());
+    let (mut top, mut in_coverage, mut in_intro) = (None, false, true);
+    for line in lines {
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let is_fenced = fenced.is_fenced(&line);
+        let bullet = parse_unordered_bullet(&line).filter(|_| !is_fenced);
+        in_intro &= bullet.is_none() && (is_fenced || !line.starts_with('#'));
+        if let Some((_, text)) = bullet
+            && top.get_or_insert_with(|| indent.to_owned()).len() == indent.len()
+        {
+            in_coverage = text.trim() == "Done-when coverage:";
+        } else if !line.trim().is_empty() {
+            in_coverage &= top.as_ref().is_some_and(|top| indent.len() > top.len());
+        }
+        if !in_coverage {
+            (if in_intro { &mut intro } else { &mut rest }).push(line);
+        }
+    }
+    (intro.join("\n"), rest.join("\n"), top.unwrap_or_default())
+}
 
-## Open questions
-None.
-";
+/// Renders a draft whose blank rows and empty touches stay refused until the drafter fills them.
+fn render_draft_scaffold(issue: &Issue, base: &str, recorded: &str) -> String {
+    let bug = is_bug(issue);
+    let (intro, rest, indent) = recorded_choices(recorded);
+    let bullets = choice_bullets_raw(&rest);
+    let has = |label: &str| bullets.iter().any(|bullet| bullet.starts_with(label));
+    let (path, evidence, kind) = if bug {
+        ("bug", "Evidence plan (bug):", "bug")
+    } else {
+        let path = "<routine|feature|bug|refactor|architecture>, because <reason>";
+        (path, "Evidence plan (", "<bug|refactor|risky change|other>")
+    };
+    let mut choices = String::new();
+    if !has("Refinement path:") {
+        choices.push_str(&format!("{indent}- Refinement path: {path}\n"));
+    }
+    if !has(evidence) {
+        choices.push_str(&format!("{indent}- Evidence plan ({kind}):\n"));
+    }
+    let done_when_count = done_when_items(&issue.body).len();
+    if done_when_count > 0 {
+        choices.push_str(&format!("{indent}- Done-when coverage:\n"));
+        choices.extend((1..=done_when_count).map(|item| format!("{indent}  - Item {item}:\n")));
+    }
+    let choices = [intro, choices, rest].join("\n");
+    let choices = trim_blank_lines(&choices);
+    let banner = if bug { BUG_BANNER } else { "" };
+    let base = render_yaml_scalar_quoted(base);
+    format!(
+        "{banner}## Choices made\n{choices}\n\n## Foreman\n```yaml\nlane:\n  base: {base}\n  touches: []\n  reads: []\n  resources: []\n  run_surface: none\n```\n\n## Open questions\nNone.\n"
+    )
+}
 
 fn strip_conditional_block(text: &str, tag: &str, keep: bool) -> String {
     let start_marker = format!("<!-- {tag}:start -->\n");
@@ -234,6 +285,10 @@ async fn build_brief(
         evidence_repeat.as_deref(),
     );
 
+    let main = short_sha(snapshot.default_branch_sha.as_deref());
+    let recorded = own_section_text(&issue.body, "Choices made").unwrap_or_default();
+    let template = render_draft_scaffold(issue, &main, &recorded);
+
     Ok(RefineBriefPayload {
         version: 1,
         repo: repo.to_owned(),
@@ -246,13 +301,16 @@ async fn build_brief(
                 .map(|d| d.state.as_str().to_owned())
                 .unwrap_or_else(|| "refinable".to_owned()),
             reasons: derived.map(|d| d.reasons.clone()).unwrap_or_default(),
+            issue_type: issue.issue_type.clone(),
+            existing_choices: existing_choices(&recorded),
+            done_when_count: Some(done_when_items(&issue.body).len()),
         },
         epic: family.parent,
         siblings: family.siblings,
         siblings_complete: family.complete,
         blockers,
         production_gates,
-        main: short_sha(snapshot.default_branch_sha.as_deref()),
+        main,
         lane: lane.as_ref().map(serde_json::to_value).transpose()?,
         changed_files: comparison.map(|c| c.files.clone()).unwrap_or_default(),
         truncated: comparison.is_some_and(|c| c.truncated),
@@ -273,7 +331,7 @@ async fn build_brief(
         performance: brief_performance(cfg),
         visual_qa: brief_visual_qa(core, snapshot, issue.number, cfg.visual_qa.as_ref()).await,
         instructions,
-        template: DRAFT_TEMPLATE.to_owned(),
+        template,
         lane_note,
     })
 }

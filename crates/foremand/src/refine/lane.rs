@@ -5,6 +5,7 @@ use foreman_contract::body::{
     headings, normalize_lines, section, valid_foreman_block,
 };
 use foreman_contract::schema::{is_valid_calendar_date, validate_foreman_block};
+use foreman_protocol::refine_measure::unwrap_lane_paths;
 use serde_json::{Value, json};
 
 use std::ops::Range;
@@ -63,7 +64,7 @@ pub(super) fn parse_draft_lane(section: &str) -> Result<ForemanLane, String> {
     let [fence] = fences.as_slice() else {
         return Err("Foreman needs one yaml fence".to_owned());
     };
-    let raw = serde_yaml_ng::from_str::<Yaml>(&section[fence.content.clone()])
+    let raw = serde_yaml_ng::from_str::<Yaml>(&unwrap_lane_paths(&section[fence.content.clone()]))
         .map_err(|e| format!("invalid YAML: {e}"))?;
     let mut root = yaml_to_json(raw).map_err(|e| format!("invalid YAML: {e}"))?;
     let lane = root

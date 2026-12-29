@@ -447,12 +447,13 @@ impl Scenario {
         }
         png_dimensions(bytes)
             .filter(|&(width, height)| {
-                let expected_width = f64::from(viewport.width) * viewport.scale;
-                let expected_height = f64::from(viewport.height) * viewport.scale;
+                let scaled = |side: u32| (f64::from(side) * viewport.scale).round() as u64;
+                let expected = (scaled(viewport.width), scaled(viewport.height));
+                let is_visible = expected.0 > 0 && expected.1 > 0;
                 match self.scope {
-                    Scope::Viewport => width == expected_width && height == expected_height,
-                    Scope::FullPage => width >= expected_width && height >= expected_height,
-                    Scope::Region => width > 0.0 && height > 0.0,
+                    Scope::Viewport => is_visible && (width, height) == expected,
+                    Scope::FullPage => is_visible && width >= expected.0 && height >= expected.1,
+                    Scope::Region => true,
                 }
             })
             .map(|_| ())
@@ -569,11 +570,11 @@ struct Difference {
     reason: String,
 }
 
-fn png_dimensions(bytes: &[u8]) -> Option<(f64, f64)> {
+fn png_dimensions(bytes: &[u8]) -> Option<(u64, u64)> {
     let dimensions = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
     let width = u32::from_be_bytes(dimensions.get(..4)?.try_into().ok()?);
     let height = u32::from_be_bytes(dimensions.get(4..8)?.try_into().ok()?);
-    Some((f64::from(width), f64::from(height)))
+    (width > 0 && height > 0).then_some((width.into(), height.into()))
 }
 
 fn reference_path(path: &str, reference: &str) -> Option<String> {
@@ -630,6 +631,56 @@ mod tests {
             assert_eq!(
                 screen.params["reference_is_passing_baseline"], expected,
                 "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_must_have_the_rounded_and_positive_size_of_its_viewport() {
+        for (scope, viewport, png, accepted) in [
+            ("viewport", (393, 851, 2.75), (1081, 2340), true),
+            ("viewport", (393, 851, 2.75), (1080, 2340), false),
+            ("viewport", (393, 851, 2.75), (1081, 2341), false),
+            ("viewport", (800, 600, 1.1), (880, 660), true),
+            ("viewport", (1, 1, 0.5), (1, 1), true),
+            ("viewport", (1, 1, 0.01), (0, 0), false),
+            ("viewport", (1, 1, 0.01), (1, 1), false),
+            ("full_page", (393, 851, 2.75), (1081, 2340), true),
+            ("full_page", (393, 851, 2.75), (1081, 9000), true),
+            ("full_page", (393, 851, 2.75), (1081, 2339), false),
+            ("full_page", (800, 600, 1.1), (880, 660), true),
+            ("full_page", (1, 1, 0.01), (0, 0), false),
+            ("full_page", (1, 1, 0.01), (1, 1), false),
+            ("region", (1, 1, 0.01), (5, 7), true),
+            ("region", (393, 851, 2.75), (0, 7), false),
+            ("region", (393, 851, 2.75), (5, 0), false),
+        ] {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            bytes.extend(u32::to_be_bytes(png.0));
+            bytes.extend(u32::to_be_bytes(png.1));
+            let declaration = json!({
+                "version": 1,
+                "repository": "acme/app",
+                "reference": {
+                    "kind": "approved_design",
+                    "path": "header.png",
+                    "scope": scope,
+                    "sha256": sha256_hex(&bytes),
+                },
+                "recipe": {"reference": "recipes/screen#header"},
+                "viewport": {"width": viewport.0, "height": viewport.1, "scale": viewport.2},
+            });
+            let scenario = Scenario::parse(
+                "acme/app",
+                "scenarios/header.json".into(),
+                declaration.to_string().as_bytes(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                scenario.check_reference(&bytes).map_err(|(code, _)| code),
+                accepted.then_some(()).ok_or("reference_size_mismatch"),
+                "{scope} {viewport:?} {png:?}"
             );
         }
     }

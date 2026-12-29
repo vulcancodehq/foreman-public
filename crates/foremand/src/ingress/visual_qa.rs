@@ -51,7 +51,8 @@ use super::{MergePlanRequest, SyncContext};
 
 pub(super) const CLASSIFICATION_CHECK: &str = "Visual QA classification";
 pub(super) const GATE_CHECK: &str = "Visual QA";
-const ATTESTATION_MARKER: &str = "<!-- foreman-visual-attest:v1 -->\n";
+const GATE_MARKER: &str = "<!-- pair-qa-gate:v1 -->";
+const ATTESTATION_MARKER: &str = "<!-- foreman-visual-attest:v1 -->";
 
 pub(super) enum VisualQaTrigger {
     PullUpdated(Option<RefreshedPullFiles>),
@@ -1077,7 +1078,7 @@ async fn publish_classification(
                 .join(", "),
         ),
     };
-    let text = format!("{ATTESTATION_MARKER}{payload}");
+    let text = format!("{ATTESTATION_MARKER}\n{payload}");
     github
         .create_check_run(json!({
             "name": CLASSIFICATION_CHECK, "head_sha": revision.head, "external_id": revision.attestation_id(),
@@ -1199,16 +1200,14 @@ fn latest_check<'a>(
         .max_by_key(|run| run.id)
 }
 
+fn marked_payload(text: &str, marker: &str) -> Option<Value> {
+    let mut lines = text.lines();
+    lines.find(|line| *line == marker)?;
+    serde_json::from_str(lines.next()?).ok()
+}
+
 fn gate_payload(run: &CheckRun) -> Option<Value> {
-    let payload = run
-        .output
-        .text
-        .as_deref()?
-        .split_once("<!-- pair-qa-gate:v1 -->\n")?
-        .1
-        .lines()
-        .next()?;
-    serde_json::from_str(payload).ok()
+    marked_payload(run.output.text.as_deref()?, GATE_MARKER)
 }
 
 fn gate_outcome(run: &CheckRun, conclusion: &str, reason: &str) -> bool {
@@ -1229,29 +1228,42 @@ fn gate_has_outcome(
         .is_some_and(|run| gate_outcome(run, conclusion, reason))
 }
 
+fn gate_run_pr(run: &CheckRun, head: &str, qa_app_id: u64) -> Option<u64> {
+    if run.name.as_deref() != Some(GATE_CHECK)
+        || !run.head_sha.as_deref()?.eq_ignore_ascii_case(head)
+        || run.app.as_ref()?.id != qa_app_id
+    {
+        return None;
+    }
+    let (number, bound_head) = run
+        .external_id
+        .as_deref()?
+        .strip_prefix("pair-qa-gate:v1:")?
+        .split_once(':')?;
+    number.parse().ok().filter(|pr: &u64| {
+        *pr > 0 && pr.to_string() == number && bound_head.eq_ignore_ascii_case(head)
+    })
+}
+
 fn automatic_gate_passes(
     runs: &[CheckRun],
     PullRevision { pr, head, .. }: PullRevision<'_>,
     qa_app_id: u64,
     default_target: bool,
 ) -> (bool, bool) {
-    let gate_id = format!("pair-qa-gate:v1:{pr}:{head}");
     let mut latest = BTreeMap::new();
     for run in runs {
-        if run.name.as_deref() == Some(GATE_CHECK)
-            && run.head_sha.as_deref() == Some(head)
-            && run.app.as_ref().is_some_and(|app| app.id == qa_app_id)
-            && let Some(external_id) = run.external_id.as_deref()
-            && (default_target || external_id == gate_id)
+        if let Some(gate_pr) = gate_run_pr(run, head, qa_app_id)
+            && (default_target || gate_pr == pr)
         {
-            let current = latest.entry(external_id).or_insert(run);
+            let current = latest.entry(gate_pr).or_insert(run);
             if run.id > current.id {
                 *current = run;
             }
         }
     }
     let previous_pass = latest
-        .get(gate_id.as_str())
+        .get(&pr)
         .is_some_and(|run| gate_outcome(run, "success", "non_ui_classification"));
     (
         previous_pass,
@@ -1291,7 +1303,7 @@ fn classification_reasons(
 }
 
 fn attestation_payload(text: &str) -> Option<Value> {
-    serde_json::from_str(text.split_once(ATTESTATION_MARKER)?.1.lines().next()?).ok()
+    marked_payload(text, ATTESTATION_MARKER)
 }
 
 async fn qa_peer(ctx: &SyncContext) -> ForemandResult<(&UnixRpcPool, AppPins)> {
@@ -1397,4 +1409,109 @@ async fn qa_gate_pool(ctx: &SyncContext) -> ForemandResult<&UnixRpcPool> {
             ))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate_run(id: u64, external_id: &str, text: &str) -> CheckRun {
+        serde_json::from_value(json!({
+            "id": id, "name": GATE_CHECK, "head_sha": "a".repeat(40),
+            "status": "completed", "conclusion": "success", "app": {"id": 3001},
+            "external_id": external_id, "output": {"text": text},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn payloads_are_read_only_from_the_line_after_a_whole_line_marker() {
+        for (template, readable) in [
+            ("MARKER\n{\"reasons\":[]}", true),
+            ("MARKER\r\n{\"reasons\":[]}\r\n", true),
+            ("Summary\r\nMARKER\r\n{\"reasons\":[]}\r\nend", true),
+            ("Quoted MARKER\n{}\nMARKER\n{\"reasons\":[]}", true),
+            ("Quoted MARKER\n{\"reasons\":[]}", false),
+            (" MARKER\n{\"reasons\":[]}", false),
+            ("MARKER {\"reasons\":[]}", false),
+            ("MARKER\n\n{\"reasons\":[]}", false),
+            ("MARKER\n{\"reasons\":", false),
+            ("MARKER\n", false),
+            ("MARKER", false),
+            ("", false),
+        ] {
+            let expected = readable.then(|| json!({"reasons": []}));
+            let gate = template.replace("MARKER", "<!-- pair-qa-gate:v1 -->");
+            assert_eq!(gate_payload(&gate_run(1, "", &gate)), expected, "{gate:?}");
+            let attestation = template.replace("MARKER", "<!-- foreman-visual-attest:v1 -->");
+            assert_eq!(
+                attestation_payload(&attestation),
+                expected,
+                "{attestation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_passes_need_a_well_formed_id_bound_to_the_head() {
+        let head = "a".repeat(40);
+        let upper = "A".repeat(40);
+        let other = "b".repeat(40);
+        let pass = "<!-- pair-qa-gate:v1 -->\n{\"reasons\":[\"non_ui_classification\"]}";
+        let unknown = "<!-- pair-qa-gate:v1 -->\n{\"reasons\":[\"visual_classification_unknown\"]}";
+        let passes = |runs: &[CheckRun], default_target| {
+            let revision = PullRevision {
+                pr: 7,
+                head: &head,
+                base: &other,
+                base_ref: "main",
+            };
+            automatic_gate_passes(runs, revision, 3001, default_target)
+        };
+        for (id, on_default, elsewhere) in [
+            (
+                format!("pair-qa-gate:v1:7:{head}"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                format!("pair-qa-gate:v1:7:{upper}"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                format!("pair-qa-gate:v1:8:{head}"),
+                (false, true),
+                (false, false),
+            ),
+        ] {
+            let runs = [gate_run(1, &id, pass)];
+            assert_eq!(passes(&runs, true), on_default, "{id}");
+            assert_eq!(passes(&runs, false), elsewhere, "{id}");
+        }
+        for id in [
+            format!("pair-qa-gate:v1:7:{other}"),
+            format!("pair-qa-gate:v1:7:{head}:1"),
+            format!("pair-qa-gate:v1:0:{head}"),
+            format!("pair-qa-gate:v1:07:{head}"),
+            format!("pair-qa-gate:v1:+7:{head}"),
+            format!("pair-qa-gate:v1:-7:{head}"),
+            format!("pair-qa-gate:v1: 7:{head}"),
+            format!("pair-qa-gate:v1::{head}"),
+            format!("pair-qa-gate:v1:18446744073709551616:{head}"),
+            format!("pair-qa-gate:v2:7:{head}"),
+            format!("x-pair-qa-gate:v1:7:{head}"),
+            "pair-qa-gate:v1:7".to_owned(),
+            String::new(),
+        ] {
+            let runs = [gate_run(1, &id, pass)];
+            assert_eq!(passes(&runs, true), (false, false), "{id}");
+            assert_eq!(passes(&runs, false), (false, false), "{id}");
+        }
+        let replaced = [
+            gate_run(2, &format!("pair-qa-gate:v1:7:{upper}"), unknown),
+            gate_run(1, &format!("pair-qa-gate:v1:7:{head}"), pass),
+        ];
+        assert_eq!(passes(&replaced, true), (false, false));
+    }
 }

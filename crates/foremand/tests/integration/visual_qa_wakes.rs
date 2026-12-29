@@ -2285,6 +2285,44 @@ fn an_answer_that_evidence_does_not_exist_still_withdraws_the_automatic_pass() {
 }
 
 #[test]
+fn only_a_well_formed_automatic_pass_is_revoked() {
+    let origin = Origin::create();
+    let head = &origin.heads[0];
+    let marker = "<!-- pair-qa-gate:v1 -->";
+    let payload = r#"{"reasons":["non_ui_classification"]}"#;
+    let valid = format!("{marker}\n{payload}");
+    let id = |pr: u64| format!("pair-qa-gate:v1:{pr}:{head}");
+    for (case, external_id, text, expected) in [
+        ("another pull", id(99), valid.clone(), "action_required"),
+        (
+            "CRLF",
+            id(PR),
+            format!("Passed\r\n{marker}\r\n{payload}\r\n"),
+            "action_required",
+        ),
+        (
+            "inline marker",
+            id(PR),
+            format!("Quoted {marker}\n{payload}"),
+            "success",
+        ),
+        ("malformed id", id(0), valid, "success"),
+    ] {
+        with_changes_at(&origin, vec!["ui/header.ts"], async |rig: Rig| {
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, false);
+            let mut gate = gate_check(8_000, &head, "success", "non_ui_classification");
+            gate["external_id"] = json!(external_id);
+            gate["output"]["text"] = json!(text);
+            rig.github.state().check_runs.push(gate);
+            rig.deliver_pull("opened", &head).await;
+            assert_eq!(rig.checks("Visual QA")[0]["conclusion"], expected, "{case}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
 fn each_default_branch_commit_is_assessed_again_at_its_own_deadline() {
     with_rig("ui/header.ts", async |mut rig: Rig| {
         let [first, second] = rig.heads.clone();
@@ -3059,6 +3097,42 @@ fn a_rejected_screen_names_its_code_once_per_head_in_the_classification() {
             }
             let detailed = rig.warned(EVIDENCE_REJECTED);
             assert!(detailed.len() <= codes.split(", ").count(), "{detailed:?}");
+            rig.daemon.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_reference_captured_at_a_fractional_scale_is_assessed() {
+    for (viewport, [width, height]) in [
+        (
+            json!({"width": 393, "height": 851, "scale": 2.75}),
+            [1081_u32, 2340],
+        ),
+        (
+            json!({"width": 800, "height": 800, "scale": 1.1}),
+            [880, 880],
+        ),
+    ] {
+        with_rig("ui/header.ts", async |mut rig: Rig| {
+            let base64 = &base64::engine::general_purpose::STANDARD;
+            let mut png = base64.decode(PNG).unwrap();
+            png[16..20].copy_from_slice(&width.to_be_bytes());
+            png[20..24].copy_from_slice(&height.to_be_bytes());
+            {
+                let live = &mut rig.script.lock().unwrap().live;
+                let blob = format!("/repos/{REPO}/git/blobs/{}", "b".repeat(40));
+                live.get_mut(&blob).unwrap()["content"] = json!(base64.encode(&png));
+                let digest = json!(sha256_hex(&png));
+                edit_scenario(live, &rig.base, "/reference/sha256", digest);
+                edit_scenario(live, &rig.base, "/viewport", viewport.clone());
+            }
+            let head = rig.heads[0].clone();
+            rig.publish_head(&head, true);
+            rig.deliver_pull("opened", &head).await;
+            let classification = rig.checks(CLASSIFICATION).pop().unwrap();
+            assert_eq!(classification["conclusion"], "success", "{viewport}");
+            assert_eq!(rig.assessment().await["head_sha"], head);
             rig.daemon.shutdown().await.unwrap();
         });
     }

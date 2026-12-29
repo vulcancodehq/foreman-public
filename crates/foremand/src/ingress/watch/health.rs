@@ -11,7 +11,7 @@ use foreman_contract::health::{
 use foreman_contract::snapshot::MainCommit;
 use foreman_protocol::events::{HealthIncidentCheck, HealthIncidentSummary};
 use foreman_protocol::{HealthStatus, ReleaseLifecycleState, WatchEvent};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::core::DaemonCore;
 
@@ -40,10 +40,25 @@ struct TerminalHealth {
     #[serde(default)]
     fingerprint: Option<String>,
     /// Every check seen failing while the failure is open.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "saved_identities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     failing: Vec<CheckIdentity>,
     #[serde(default)]
     evidence: Evidence,
+}
+
+/// Older releases saved commit statuses without a creator as `status:github`.
+fn saved_identities<'de, D: Deserializer<'de>>(saved: D) -> Result<Vec<CheckIdentity>, D::Error> {
+    let mut checks = Vec::<CheckIdentity>::deserialize(saved)?;
+    for check in &mut checks {
+        if check.issuer == "status:github" {
+            check.issuer = "unknown".to_owned();
+        }
+    }
+    Ok(checks)
 }
 
 /// A failure that a later result ended.

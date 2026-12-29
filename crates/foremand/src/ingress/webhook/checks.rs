@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::error::ForemandResult;
 use crate::snapshot_builder::{StoredReview, normalize_check_state};
 
+use super::super::commit_status_issuer;
 use super::super::engine::{CheckUpdate, VerificationResult, is_required_check};
 use super::super::visual_qa::{
     CLASSIFICATION_CHECK, GATE_CHECK, PullPass, VisualQaTrigger, settle_with_visual_qa,
@@ -138,17 +139,8 @@ pub(super) async fn handle_commit_status(
         return skip("missing_context");
     };
     let normalized = normalize_check_state(ev.state.0.as_deref().unwrap_or("pending"));
-    let login = ev
-        .commit
-        .0
-        .as_ref()
-        .and_then(|c| c.author.0.as_ref())
-        .and_then(|a| non_empty_str(&a.login.0))
-        .or_else(|| ev.sender.0.as_ref().and_then(|s| non_empty_str(&s.login.0)));
-    let issuer = match login {
-        Some(l) => format!("status:{l}"),
-        None => "status:github".to_owned(),
-    };
+    let sender = ev.sender.0.as_ref();
+    let issuer = commit_status_issuer(sender.and_then(|sender| sender.login.0.as_deref()));
     let prs = resolve_check_pull_numbers(
         ctx,
         &repo_rec.repo,
@@ -165,7 +157,7 @@ pub(super) async fn handle_commit_status(
             is_completed: normalized != "PENDING",
             check_name: context,
             normalized_state: &normalized,
-            issuer: Some(&issuer),
+            issuer: issuer.as_deref(),
             head_sha: &head_sha,
         },
         CheckLocation {

@@ -366,7 +366,7 @@ fn find_commit<'a>(
 fn record_check(checks: &mut Vec<StoredCommitCheck>, check: StoredCommitCheck) {
     if let Some(existing) = checks
         .iter_mut()
-        .find(|c| c.name == check.name && c.issuer == check.issuer)
+        .find(|c| check_identity(c) == check_identity(&check))
     {
         *existing = check;
     } else {
@@ -381,11 +381,23 @@ fn push_check(checks: &mut Vec<StoredCommitCheck>, check: StoredCommitCheck) {
     checks.push(check);
 }
 
-type CheckKey = (String, String, Option<String>);
+/// Without an issuer, only the job id tells a check run from a commit status of the same name.
+fn check_identity(check: &StoredCommitCheck) -> (&str, Option<&str>, bool) {
+    let issuer = check.issuer.as_deref();
+    (&check.name, issuer, issuer.is_none() && check.job.is_some())
+}
+
+type CheckKey = (String, String, Option<String>, bool);
 
 fn check_key(oid: &str, check: &StoredCommitCheck) -> CheckKey {
-    let oid = oid.to_ascii_lowercase();
-    (oid, check.name.clone(), check.issuer.clone())
+    let (name, issuer, unissued_run) = check_identity(check);
+    let issuer = issuer.map(ToOwned::to_owned);
+    (
+        oid.to_ascii_lowercase(),
+        name.to_owned(),
+        issuer,
+        unissued_run,
+    )
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

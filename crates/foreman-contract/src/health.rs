@@ -435,7 +435,7 @@ fn check_matches(check: &WatchCheck, entry: &CheckEntry) -> bool {
         && check.name == entry.name()
         && match entry.app() {
             None => true,
-            Some(app) => check_issuer(check) == app,
+            Some(app) => check.issuer.as_deref() == Some(app),
         }
 }
 

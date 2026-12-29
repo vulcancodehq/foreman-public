@@ -49,6 +49,11 @@ fn validate_sync_ref(value: &str) -> ForemandResult<()> {
         .map_err(|_| ForemandError::InvalidParams("invalid default branch ref".into()))
 }
 
+fn commit_status_issuer(login: Option<&str>) -> Option<String> {
+    let login = login.map(str::trim).filter(|login| !login.is_empty())?;
+    Some(format!("status:{login}"))
+}
+
 fn valid_candidate(pr_number: u64, head_sha: &str) -> Option<ConflictCandidate> {
     validate_commit_sha(head_sha)
         .ok()

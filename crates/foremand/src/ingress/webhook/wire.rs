@@ -131,12 +131,6 @@ pub(super) struct WhCheckObj {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct WhCommit {
-    pub(super) author: Lenient<WhLogin>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
 pub(super) struct WhReview {
     pub(super) id: Lenient<u64>,
     pub(super) user: Lenient<WhLogin>,
@@ -188,7 +182,6 @@ pub(super) struct WhPayload {
     pub(super) context: Lenient<String>,
     pub(super) target_url: Lenient<String>,
     pub(super) state: Lenient<String>,
-    pub(super) commit: Lenient<WhCommit>,
     pub(super) sender: Lenient<WhLogin>,
     pub(super) pull_requests: Lenient<Vec<Lenient<WhNumber>>>,
     pub(super) review: Lenient<WhReview>,

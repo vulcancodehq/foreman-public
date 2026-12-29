@@ -560,7 +560,9 @@ fn upsert_check(mut current: Vec<DeltaCheckRun>, update: CheckUpdate<'_>) -> Vec
         None => current
             .iter_mut()
             .filter(|check| {
-                check.name == update.check_name && check.issuer.as_deref() == update.issuer
+                check.name == update.check_name
+                    && check.issuer.as_deref() == update.issuer
+                    && (update.issuer.is_some() || check.id.is_some() == update.id.is_some())
             })
             .max_by_key(|check| check.id),
     };

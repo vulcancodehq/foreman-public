@@ -1251,6 +1251,22 @@ fn health_and_release_classification_fingerprints() {
         .status,
         CommitHealthStatus::Pending
     );
+    let unknown_app = CheckPolicy {
+        checks: vec![CheckEntry::Qualified {
+            name: "check".to_owned(),
+            app: "unknown".to_owned(),
+        }],
+        strict: true,
+    };
+    let issuerless = WatchCheck {
+        issuer: None,
+        ..mk("check", "SUCCESS", "")
+    };
+    assert_eq!(
+        classify_commit(&commit("a", vec![issuerless]), &unknown_app).status,
+        CommitHealthStatus::None,
+        "a check without an issuer matches no app entry"
+    );
     let strict_two = CheckPolicy {
         checks: vec![
             CheckEntry::Name("check".to_owned()),

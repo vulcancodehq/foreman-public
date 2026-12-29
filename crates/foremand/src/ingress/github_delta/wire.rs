@@ -7,6 +7,7 @@ use crate::snapshot_builder::{
     extract_closing_issues, normalize_check_run_state, normalize_check_state,
 };
 
+use super::super::commit_status_issuer;
 use super::{DeltaIssue, DeltaPull, SnapshotCheck};
 
 #[derive(Deserialize)]
@@ -131,12 +132,12 @@ pub(super) struct WireCommitStatusItem {
 pub(super) fn wire_status_to_snapshot(repo: &str, status: WireCommitStatusItem) -> SnapshotCheck {
     let login = status
         .creator
-        .map(|creator| creator.login)
-        .filter(|login| !login.trim().is_empty());
+        .as_ref()
+        .map(|creator| creator.login.as_str());
     SnapshotCheck {
+        issuer: commit_status_issuer(login),
         name: status.context,
         state: normalize_check_state(&status.state),
-        issuer: Some(format!("status:{}", login.as_deref().unwrap_or("github"))),
         run: None,
         job: None,
         url: check_location(repo, [status.target_url.as_deref(), None]).url,

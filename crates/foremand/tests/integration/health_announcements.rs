@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 
 const REPO: &str = "acme/app";
 const WEBHOOK_SECRET: &str = "health-announcements";
-const ISSUER: &str = "status:github";
+const ISSUER: &str = "status:ci-bot";
 const PUBLISH: &str = "publish";
 const PUBLISH_AND_SHIP: &str = "publish, ship";
 
@@ -739,6 +739,63 @@ async fn an_upgrade_reads_the_failed_checks_from_the_commits_it_replaces() {
 }
 
 #[tokio::test]
+async fn an_upgrade_recovers_failures_saved_with_the_former_issuer_of_creatorless_statuses() {
+    for failing in ["CI", "publish"] {
+        let commit = |state: &str| {
+            let check = |name: &str| SnapshotCheck {
+                name: name.into(),
+                state: if name == failing { state } else { "SUCCESS" }.into(),
+                ..SnapshotCheck::default()
+            };
+            vec![MainCommit {
+                oid: sha('b'),
+                checks: vec![check("CI"), check("publish")],
+            }]
+        };
+        let dir = TempDir::new().unwrap();
+        let branch = Arc::new(MainBranch::default());
+        let daemon = start_with_repo(dir.path(), branch.clone(), PUBLISH).await;
+        sync(&daemon).await;
+        *branch.commits.lock().unwrap() = commit("FAILURE");
+        sync(&daemon).await;
+        edit_saved_health(&daemon, |health| {
+            let saved = health.to_string();
+            let former = saved.replace(r#""issuer":"unknown""#, r#""issuer":"status:github""#);
+            assert_ne!(former, saved);
+            *health = serde_json::from_str(&former).unwrap();
+        })
+        .await;
+        daemon.shutdown().await.unwrap();
+
+        *branch.commits.lock().unwrap() = commit("SUCCESS");
+        let daemon = start(dir.path(), branch).await;
+        sync(&daemon).await;
+        let store = &daemon.core().store;
+        let rows = store.query_events_since(Some(REPO), 0, 10).await.unwrap();
+        let (mut failed, mut recovered) = (Vec::new(), Vec::new());
+        for row in rows {
+            if let WatchEvent::HealthChanged {
+                incident,
+                recovered: ended,
+                ..
+            }
+            | WatchEvent::ReleaseChanged {
+                incident,
+                recovered: ended,
+                ..
+            } = serde_json::from_str(&row.payload_json).unwrap()
+            {
+                failed.extend(incident.map(|incident| incident.fingerprint));
+                recovered.extend(ended);
+            }
+        }
+        assert_eq!(failed.len(), 1, "{failing}");
+        assert_eq!(recovered, failed, "{failing}");
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_recovery_acknowledges_exactly_the_advisories_of_the_failures_it_ends() {
     let fingerprint = |commit, name: &str| {
         let (name, issuer) = (name.into(), ISSUER.into());
@@ -813,11 +870,8 @@ async fn a_recovery_acknowledges_exactly_the_advisories_of_the_failures_it_ends(
 }
 
 async fn save_health_like_an_older_release(daemon: &ForemandDaemon) {
-    let update = daemon.core().store.write_tx(|tx| {
-        let read = "SELECT state_json FROM repo_watch_state WHERE repo = ?1";
-        let saved: String = tx.query_row(read, [REPO], |row| row.get(0))?;
-        let mut state: serde_json::Value = serde_json::from_str(&saved)?;
-        let health = state["health"].as_object_mut().unwrap();
+    edit_saved_health(daemon, |health| {
+        let health = health.as_object_mut().unwrap();
         health.remove("commits");
         for series in ["source", "release"] {
             for result in health[series].as_object_mut().unwrap().values_mut() {
@@ -825,6 +879,16 @@ async fn save_health_like_an_older_release(daemon: &ForemandDaemon) {
                 result.retain(|field, _| field == "status" || field == "fingerprint");
             }
         }
+    })
+    .await;
+}
+
+async fn edit_saved_health(daemon: &ForemandDaemon, edit: fn(&mut serde_json::Value)) {
+    let update = daemon.core().store.write_tx(move |tx| {
+        let read = "SELECT state_json FROM repo_watch_state WHERE repo = ?1";
+        let saved: String = tx.query_row(read, [REPO], |row| row.get(0))?;
+        let mut state: serde_json::Value = serde_json::from_str(&saved)?;
+        edit(&mut state["health"]);
         let write = "UPDATE repo_watch_state SET state_json = ?1 WHERE repo = ?2";
         tx.execute(write, [&state.to_string(), REPO])?;
         Ok(())
@@ -996,7 +1060,7 @@ async fn deliver(daemon: &ForemandDaemon, delivery: usize, webhook: &Webhook) {
     let (event, body) = match *webhook {
         Check(commit, state) => (
             "status",
-            json!({"repository": repository, "sha": sha(commit), "context": "CI", "state": state}),
+            json!({"repository": repository, "sha": sha(commit), "context": "CI", "state": state, "sender": {"login": "ci-bot"}}),
         ),
         Push(commit) | ForcedPush(commit) => (
             "push",

@@ -8523,7 +8523,6 @@ fn commit_check(name: &str, state: &str) -> SnapshotCheck {
     SnapshotCheck {
         name: name.into(),
         state: state.into(),
-        issuer: Some("status:github".into()),
         ..SnapshotCheck::default()
     }
 }
@@ -8622,6 +8621,152 @@ async fn health_and_release_emit_terminal_transitions_with_merge_and_recovery_ev
     assert!(matches!(&events[4], WatchEvent::ReleaseChanged {
         status: foreman_protocol::ReleaseLifecycleState::Passed, pr: Some(9), recovered: Some(fingerprint), ..
     } if fingerprint.starts_with("sha256:")));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_commit_status_keeps_one_issuer_across_webhooks_and_delta_sync() {
+    let repo = "acme/app";
+    let slug = RepoSlug::new("acme", "app").unwrap();
+    let (head, main) = ("a".repeat(40), "b".repeat(40));
+    for (creator, issuer) in [
+        (json!({ "login": "ci-bot" }), Some("status:ci-bot")),
+        (Value::Null, None),
+        (json!({ "login": "" }), None),
+        (json!({ "login": " \t" }), None),
+    ] {
+        let gh = MockGh::start().await;
+        gh.get("/repos/acme/app/commits", json!([{ "sha": main }]))
+            .await;
+        for sha in [&head, &main] {
+            let commit = format!("/repos/acme/app/commits/{sha}");
+            let runs = json!({ "check_runs": [] });
+            gh.get(&format!("{commit}/check-runs"), runs).await;
+            let combined = |state| json!({ "statuses": [{ "context": "CI", "state": state, "creator": creator }] });
+            let path = format!("{commit}/status");
+            gh.get_once(&path, combined("failure")).await;
+            gh.get(&path, combined("success")).await;
+        }
+        let github = gh.delta_client();
+        let tmp = TempDir::new().unwrap();
+        let delta = Arc::new(MockDeltaClient::new());
+        let daemon = start_ingress_test(&tmp, delta.clone()).await;
+        let store = &daemon.core().store;
+        let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+        let status = |sha: &str, state: &str| {
+            json!({
+                "repository": { "full_name": repo }, "sha": sha, "context": "CI", "state": state,
+                "commit": { "author": { "login": "commit-author" } }, "sender": creator,
+            })
+        };
+        let sync_main = async || {
+            let commits = github.fetch_default_branch_commits(&slug, "main", 1).await;
+            delta.0.lock().unwrap().main_commits = commits.unwrap();
+            sync_watch_repo(&daemon).await;
+        };
+
+        sync_main().await;
+        for state in ["success", "failure"] {
+            wh.ok("status", &format!("main-{state}"), status(&main, state))
+                .await;
+        }
+        let stored = store.list_main_health_commits(repo).await.unwrap().unwrap();
+        let stored: Vec<_> = stored[0]
+            .checks
+            .iter()
+            .map(|check| (check.state.as_str(), check.issuer.as_deref()))
+            .collect();
+        assert_eq!(stored, [("FAILURE", issuer)], "creator {creator}");
+        sync_main().await;
+
+        seed_open_pull(&daemon, 1, &head, &"c".repeat(40), None).await;
+        let checks = github.fetch_pull_checks(&slug, &head).await.unwrap();
+        let pull_checks = HashMap::from([(head.clone(), checks.unwrap())]);
+        delta.0.lock().unwrap().pull_checks = pull_checks;
+        let suite = json!({
+            "action": "completed", "repository": { "full_name": repo },
+            "check_suite": { "head_sha": head, "pull_requests": [{ "number": 1 }] }
+        });
+        wh.ok("check_suite", "pull-failure", suite).await;
+        wh.ok("status", "pull-success", status(&head, "success"))
+            .await;
+        let checks: Vec<DeltaCheckRun> =
+            serde_json::from_str(&get_pull(&daemon, 1).await.checks_json).unwrap();
+        let checks: Vec<_> = checks
+            .iter()
+            .map(|check| (check.state.as_str(), check.issuer.as_deref()))
+            .collect();
+        assert_eq!(checks, [("SUCCESS", issuer)], "creator {creator}");
+
+        let events = ingress_events(&daemon).await;
+        let health: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WatchEvent::HealthChanged {
+                    status, recovered, ..
+                } => Some((
+                    matches!(status, foreman_protocol::HealthStatus::Passed),
+                    recovered.is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let (failed, recovered) = ((false, false), (true, true));
+        assert_eq!(
+            health,
+            [recovered, failed, recovered],
+            "creator {creator}: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WatchEvent::ChecksPassed { pr_number: 1, .. })),
+            "creator {creator}: {events:?}"
+        );
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_status_without_a_creator_never_replaces_a_check_run_without_an_app() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start_ingress_test(&tmp, Arc::new(MockDeltaClient::new())).await;
+    let store = &daemon.core().store;
+    let head = "a".repeat(40);
+    seed_open_pull(&daemon, 1, &head, &"c".repeat(40), None).await;
+    store
+        .record_main_health_head_commit("acme/app", &head)
+        .await
+        .unwrap();
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let run = json!({
+        "action": "completed", "repository": { "full_name": "acme/app" },
+        "check_run": { "id": 7, "name": "CI", "head_sha": head, "status": "completed",
+            "conclusion": "failure", "pull_requests": [{ "number": 1 }] }
+    });
+    let status = |state: &str| {
+        json!({
+            "repository": { "full_name": "acme/app" }, "sha": head, "context": "CI", "state": state,
+        })
+    };
+    wh.ok("check_run", "run-failure", run.clone()).await;
+    wh.ok("status", "status-pending", status("pending")).await;
+    wh.ok("status", "status-success", status("success")).await;
+    wh.ok("check_run", "run-failure-again", run).await;
+
+    let expected = [(Some(7), "FAILURE"), (None, "SUCCESS")];
+    let checks: Vec<DeltaCheckRun> =
+        serde_json::from_str(&get_pull(&daemon, 1).await.checks_json).unwrap();
+    let checks: Vec<_> = checks.iter().map(|c| (c.id, c.state.as_str())).collect();
+    assert_eq!(checks, expected);
+    let main = store.list_main_health_commits("acme/app").await;
+    let main = main.unwrap().unwrap();
+    let main: Vec<_> = main[0]
+        .checks
+        .iter()
+        .map(|c| (c.job, c.state.as_str()))
+        .collect();
+    assert_eq!(main, expected);
     daemon.shutdown().await.unwrap();
 }
 

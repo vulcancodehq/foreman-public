@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard};
@@ -179,6 +179,39 @@ impl Wakes {
     }
 }
 
+/// Repositories whose stored default head moved and whose base is not pre-warmed yet, oldest move
+/// first. Each is listed once, so later moves collapse into the first.
+#[derive(Default)]
+pub(crate) struct MovedDefaultHeads {
+    repos: std::sync::Mutex<VecDeque<String>>,
+    added: Notify,
+}
+
+impl MovedDefaultHeads {
+    fn repos(&self) -> MutexGuard<'_, VecDeque<String>> {
+        self.repos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, repo: String) {
+        let mut repos = self.repos();
+        if !repos.contains(&repo) {
+            repos.push_back(repo);
+        }
+        drop(repos);
+        self.added.notify_one();
+    }
+
+    pub(crate) async fn next(&self) -> String {
+        loop {
+            let next = self.repos().pop_front();
+            match next {
+                Some(repo) => return repo,
+                None => self.added.notified().await,
+            }
+        }
+    }
+}
+
 pub(crate) fn quota_reset(error: &ForemandError) -> Option<i64> {
     let error = match error {
         ForemandError::GitHub(error) => error,
@@ -215,6 +248,7 @@ pub struct DaemonCore {
     repo_sync_locks: WeakLockMap<String>,
     watch_reconcile_locks: WeakLockMap<String>,
     pub(crate) wakes: Arc<Wakes>,
+    pub(crate) moved_default_heads: MovedDefaultHeads,
     event_publish_lock: TokioMutex<()>,
     event_tx: broadcast::Sender<PersistedWatchEvent>,
     pub webhook_stats: WebhookStats,
@@ -291,6 +325,7 @@ impl DaemonCore {
             repo_sync_locks: WeakLockMap::new(128),
             watch_reconcile_locks: WeakLockMap::new(128),
             wakes: Arc::default(),
+            moved_default_heads: MovedDefaultHeads::default(),
             event_publish_lock: TokioMutex::new(()),
             event_tx,
             webhook_stats: WebhookStats::default(),
@@ -677,4 +712,24 @@ fn canonical_repo_key(repo: &str) -> String {
     RepoSlug::parse(repo)
         .map(|s| s.canonical().as_str().to_owned())
         .unwrap_or_else(|_| repo.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_repository_that_keeps_moving_does_not_starve_the_others() {
+        let heads = MovedDefaultHeads::default();
+        for repo in ["a/a", "a/a", "b/b", "a/a"] {
+            heads.add(repo.to_owned());
+        }
+        for expected in ["a/a", "b/b", "a/a", "a/a"] {
+            assert_eq!(heads.next().await, expected);
+            heads.add("a/a".to_owned());
+            heads.add("a/a".to_owned());
+        }
+        assert_eq!(heads.next().await, "a/a");
+        assert!(heads.repos().is_empty());
+    }
 }

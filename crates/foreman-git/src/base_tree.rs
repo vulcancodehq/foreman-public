@@ -58,6 +58,14 @@ struct StagingHooks {
     before_rename: Option<StagingHook>,
 }
 
+/// A sealed base tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseTree {
+    pub path: PathBuf,
+    /// Whether an earlier build was reused, including one that this call waited for.
+    pub cache_hit: bool,
+}
+
 /// Materializes immutable, read-only clean base trees under
 /// `<root>/bases/<owner>/<repo>/<sha>/`.
 ///
@@ -163,6 +171,17 @@ impl BaseTreeManager {
         slug: &RepoSlug,
         sha: &str,
     ) -> GitResult<PathBuf> {
+        let base = self.refresh_base_tree(mirror_path, slug, sha).await?;
+        Ok(base.path)
+    }
+
+    /// Does the work of [`Self::ensure_base_tree`] and also reports whether it reused the tree.
+    pub async fn refresh_base_tree(
+        &self,
+        mirror_path: &Path,
+        slug: &RepoSlug,
+        sha: &str,
+    ) -> GitResult<BaseTree> {
         let mirror = MirrorRead::owned(mirror_path, slug)?;
         self.ensure_base_tree_with_hook(mirror, slug, sha, StagingHooks::default())
             .await
@@ -178,6 +197,7 @@ impl BaseTreeManager {
         let mirror = mirrors.read_mirror(slug)?;
         self.ensure_base_tree_with_hook(mirror, slug, sha, StagingHooks::default())
             .await
+            .map(|base| base.path)
     }
 
     async fn ensure_base_tree_with_hook(
@@ -186,7 +206,7 @@ impl BaseTreeManager {
         slug: &RepoSlug,
         sha: &str,
         hooks: StagingHooks,
-    ) -> GitResult<PathBuf> {
+    ) -> GitResult<BaseTree> {
         let sha_lower = validate_commit_sha(sha)?;
 
         let lock = self.build_lock(slug, &sha_lower);
@@ -208,8 +228,11 @@ impl BaseTreeManager {
             let repo_bases_fd = open_pinned_dir(&repo_bases_dir)?;
             let target = repo_bases_dir.join(&sha_lower);
 
-            if let Some(existing) = check_existing_target(&target)? {
-                return Ok(existing);
+            if let Some(path) = check_existing_target(&target)? {
+                return Ok(BaseTree {
+                    path,
+                    cache_hit: true,
+                });
             }
 
             let entries = list_tree_entries(&mirror, &sha_lower, &mut cancel_rx).await?;
@@ -241,7 +264,12 @@ impl BaseTreeManager {
                 .await?
             };
 
-            staging_guard.publish(&staging, target, &target_cstr, hooks.before_rename)
+            let cache_hit =
+                staging_guard.publish(&staging, &target, &target_cstr, hooks.before_rename)?;
+            Ok(BaseTree {
+                path: target,
+                cache_hit,
+            })
         });
 
         handle
@@ -293,6 +321,14 @@ pub fn git_snapshot_path(base_tree: &Path) -> GitResult<PathBuf> {
     Ok(base_tree.with_file_name(name))
 }
 
+/// A checked Git snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSnapshot {
+    pub digest: String,
+    /// Whether an earlier build was reused.
+    pub cache_hit: bool,
+}
+
 /// Ensures that the read-only Git directory paired with `base_tree` has a detached `HEAD` and a
 /// matching index at `sha`, and the mirror's current branches as `refs/remotes/origin/*`.
 ///
@@ -305,6 +341,16 @@ pub async fn ensure_git_snapshot(
     mirror_path: &Path,
     sha: &str,
 ) -> GitResult<String> {
+    let snapshot = refresh_git_snapshot(base_tree, mirror_path, sha).await?;
+    Ok(snapshot.digest)
+}
+
+/// Does the work of [`ensure_git_snapshot`] and also reports whether it reused the snapshot.
+pub async fn refresh_git_snapshot(
+    base_tree: &Path,
+    mirror_path: &Path,
+    sha: &str,
+) -> GitResult<GitSnapshot> {
     let sha = validate_commit_sha(sha)?;
     let target = git_snapshot_path(base_tree)?;
     tokio::time::timeout(
@@ -624,7 +670,7 @@ impl SnapshotRepo {
     }
 }
 
-async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitResult<String> {
+async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitResult<GitSnapshot> {
     let invalid = || GitError::InvalidBaseTree {
         path: target.to_path_buf(),
     };
@@ -652,7 +698,10 @@ async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitRe
     if let Ok((dir, digest)) = repo.open_unchanged(sha)
         && check_packed_refs(&dir, target, &heads).is_ok()
     {
-        return Ok(digest);
+        return Ok(GitSnapshot {
+            digest,
+            cache_hit: true,
+        });
     }
     if repo.record_is_directory(sha)? {
         return Err(invalid_snapshot(target, "its digest record is a directory"));
@@ -668,7 +717,7 @@ async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitRe
     };
     repo.retire(sha)?;
     repo.write_record(sha, &digest)?;
-    guard.publish(&staging, target.to_path_buf(), &name, None)?;
+    guard.publish(&staging, target, &name, None)?;
 
     let others = repo
         .newest_first()?
@@ -677,7 +726,10 @@ async fn refresh_snapshot(target: &Path, mirror_path: &Path, sha: &str) -> GitRe
     for old in others.skip(RETAINED_SNAPSHOTS - 1) {
         repo.retire(&old)?;
     }
-    Ok(digest)
+    Ok(GitSnapshot {
+        digest,
+        cache_hit: false,
+    })
 }
 
 /// The packs of an unchanged snapshot, and the commits that a fetch need not transfer again.
@@ -870,15 +922,16 @@ struct StagingGuard {
 }
 
 impl StagingGuard {
+    /// Returns whether `target` already existed and was kept instead of this build.
     fn publish(
         mut self,
         staging: &Path,
-        target: PathBuf,
+        target: &Path,
         target_name: &CStr,
         before_rename: Option<StagingHook>,
-    ) -> GitResult<PathBuf> {
-        if let Some(existing) = check_existing_target(&target)? {
-            return Ok(existing);
+    ) -> GitResult<bool> {
+        if check_existing_target(target)?.is_some() {
+            return Ok(true);
         }
 
         let staging_fd = openat_dir_nofollow(&self.parent_fd, &self.staging_cstr, staging)?;
@@ -893,16 +946,19 @@ impl StagingGuard {
             &self.parent_fd,
             target_name,
         ) {
-            return check_existing_target(&target)?.ok_or_else(|| io_errno(&target, error));
+            let existing = check_existing_target(target)?;
+            return existing
+                .map(|_| true)
+                .ok_or_else(|| io_errno(target, error));
         }
 
         let seal = fchmod(&staging_fd, Mode::from_bits_truncate(0o555));
         self.armed = false;
         if let Err(error) = seal {
             let _ = remove_entry_cstr_in_dir_fd(&self.parent_fd, &self.parent_path, target_name);
-            return Err(io_errno(&target, error));
+            return Err(io_errno(target, error));
         }
-        Ok(target)
+        Ok(false)
     }
 }
 
@@ -1299,7 +1355,7 @@ mod tests {
     use super::*;
     use crate::mirror::MirrorManager;
     use foreman_test_support::TestGitRepo;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Barrier;
     use tempfile::TempDir;
 
@@ -1356,7 +1412,8 @@ mod tests {
                     },
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .path;
             observation.await.unwrap();
             assert_eq!(mode(&published), 0o555);
             for &(path, expected) in descendants {
@@ -1366,6 +1423,52 @@ mod tests {
             let reused = bases.ensure_base_tree(&mirror_path, &slug, &sha).await;
             assert!(bases.remove_base_tree(&slug, &sha).await.unwrap());
             assert_eq!(reused.unwrap(), published);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_overtaken_by_another_manager_reports_that_it_reused_the_tree() {
+        let fixture = TestGitRepo::empty();
+        let sha = fixture.commit_file("file", b"payload\n", "init");
+        fixture.push_ref("main");
+        let slug = RepoSlug::parse("vulcancodehq/two-managers").unwrap();
+
+        for before_rename in [false, true] {
+            let storage = TempDir::new().unwrap();
+            let mirror = MirrorManager::new(storage.path())
+                .ensure_mirror(&slug, fixture.origin_url())
+                .await
+                .unwrap();
+            let [slow, fast] = [(); 2].map(|()| BaseTreeManager::new(storage.path()));
+            let (entered, building) = oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let hook: StagingHook = Box::new(move |_| {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            let mut hooks = StagingHooks::default();
+            if before_rename {
+                hooks.before_rename = Some(hook);
+            } else {
+                hooks.on_created = Some(hook);
+            }
+            let read = MirrorRead::owned(&mirror, &slug).unwrap();
+            let overtake = async {
+                building.await.unwrap();
+                let published = fast.refresh_base_tree(&mirror, &slug, &sha).await.unwrap();
+                let inode = fs::metadata(&published.path).unwrap().ino();
+                release.send(()).unwrap();
+                (published, inode)
+            };
+            let (overtaken, (published, inode)) = tokio::join!(
+                slow.ensure_base_tree_with_hook(read, &slug, &sha, hooks),
+                overtake
+            );
+            let overtaken = overtaken.unwrap();
+            let hits = (published.cache_hit, overtaken.cache_hit);
+            assert_eq!(hits, (false, true), "before_rename: {before_rename}");
+            assert_eq!(fs::metadata(&overtaken.path).unwrap().ino(), inode);
+            assert!(fast.remove_base_tree(&slug, &sha).await.unwrap());
         }
     }
 

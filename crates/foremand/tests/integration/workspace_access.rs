@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
@@ -11,16 +11,18 @@ use std::time::{Duration, Instant};
 use foreman_protocol::LaneAccount;
 use foreman_runtime::seatbelt::LANE_TOOLCHAIN_CACHES;
 use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH, SudoSignalAuthority};
-#[cfg(target_os = "macos")]
-use foreman_test_support::TestGitRepo;
-use foreman_test_support::{create_fifo, git};
+use foreman_store::IssueRecord;
+use foreman_store::test_support::{make_issue, make_repo};
+use foreman_test_support::{TestGitRepo, create_fifo, git};
+use foremand::test_support::test_daemon_config;
 use foremand::workspace_access::{
     CredentialMode, LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError,
-    LauncherRequest, PrepareFailure, PrepareStage, RestrictedLaunch, RestrictedResume,
-    WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output,
+    LauncherRequest, PrepareFailure, PrepareStage, ProvisionStages, RestrictedLaunch,
+    RestrictedResume, WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output,
 };
 use foremand::{
-    CommandOutput, CommandRunner, ForemandError, ForemandResult, LaneIdentityPolicy,
+    CommandOutput, CommandRunner, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
+    InMemoryBrokerClient, LaneIdentityPolicy, LaunchBatchResult, LaunchRequest, MirrorAuthProvider,
     OsCommandRunner, OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer,
     RestrictedGitCheckout, RestrictedWorkspaceDeleter, WorkspaceAccessPreparer,
     WorkspaceProvisioningMode, WorkspaceReclaimManager,
@@ -30,7 +32,10 @@ use nix::sys::stat::{Mode, umask};
 use nix::unistd;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Metadata, Subscriber, span};
 use uuid::Uuid;
 
 use crate::harness::names_account_path;
@@ -1311,8 +1316,10 @@ fn grant_coalesces_concurrent_walks_and_detects_imported_repositories() {
             .count(),
         1
     );
-    prep.grant_lane_code_access("foreman-lane", &[&code])
-        .unwrap();
+    assert!(
+        prep.grant_lane_code_access("foreman-lane", &[&code])
+            .unwrap()
+    );
     assert_eq!(runner.calls().len(), calls.len());
     runner.take_calls();
     for path in ["acme/two.git", "new/three.git", "acme/one.git"] {
@@ -1325,8 +1332,11 @@ fn grant_coalesces_concurrent_walks_and_detects_imported_repositories() {
         fs::create_dir(&import).unwrap();
         fs::write(import.join("HEAD"), b"import").unwrap();
         fs::rename(import, &dest).unwrap();
-        prep.grant_lane_code_access("foreman-lane", &[&code])
-            .unwrap();
+        assert!(
+            !prep
+                .grant_lane_code_access("foreman-lane", &[&code])
+                .unwrap()
+        );
         assert!(
             runner
                 .grants()
@@ -2997,6 +3007,7 @@ type BeforeLane = Box<dyn FnOnce(&mut Call) + Send>;
 
 #[cfg(target_os = "macos")]
 struct SnapshotFixture {
+    _bases: SealedBases,
     lane: RestrictedAccount,
     repo: TestGitRepo,
     git_root: PathBuf,
@@ -3005,6 +3016,7 @@ struct SnapshotFixture {
     sha: String,
     before_lane: Arc<Mutex<Option<BeforeLane>>>,
     lane_stderr: Arc<Mutex<String>>,
+    stages: Mutex<Vec<ProvisionStages>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -3039,6 +3051,7 @@ impl SnapshotFixture {
             .await
             .unwrap();
         Arc::new(Self {
+            _bases: SealedBases(git_root.join("bases")),
             lane,
             repo,
             git_root,
@@ -3047,6 +3060,7 @@ impl SnapshotFixture {
             sha,
             before_lane,
             lane_stderr,
+            stages: Mutex::default(),
         })
     }
 
@@ -3079,9 +3093,10 @@ impl SnapshotFixture {
             .access
             .prepare_restricted_launches(&self.lane.root, &sudo_lane(), Some(git), &launches)
             .unwrap();
-        for result in results {
-            result.unwrap();
-        }
+        *self.stages.lock().unwrap() = results
+            .into_iter()
+            .map(|result| result.unwrap().stages)
+            .collect();
         workspaces
     }
 
@@ -3133,16 +3148,6 @@ impl SnapshotFixture {
 }
 
 #[cfg(target_os = "macos")]
-impl Drop for SnapshotFixture {
-    fn drop(&mut self) {
-        let bases = self.git_root.join("bases");
-        if let Ok(dir) = foreman_git::path_guard::open_pinned_dir(&bases) {
-            let _ = foreman_git::path_guard::make_dir_fd_writable(dir, &bases);
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn confirmed_git_snapshot_gives_lanes_isolated_checkouts_without_a_fetch() {
     let fixture = SnapshotFixture::new().await;
@@ -3163,6 +3168,12 @@ async fn confirmed_git_snapshot_gives_lanes_isolated_checkouts_without_a_fetch()
         });
         checkouts.extend(fixture.launch_as_founder(&fixture.base, names).await);
         assert!(!fixture.lane_fetched());
+        for stages in fixture.stages.lock().unwrap().iter() {
+            assert_eq!(stages.snapshot_cache_hit, Some(names != ["single"]));
+            let checkout = stages.checkout;
+            assert!(!stages.git_refresh.is_zero() && !checkout.clone.is_zero());
+            assert!(!checkout.mode_restore.is_zero() && !checkout.git_setup.is_zero());
+        }
     }
     let calls = fixture.lane.runner.calls();
     let ops: Vec<_> = calls
@@ -3344,4 +3355,348 @@ async fn a_skipped_or_failed_founder_refresh_makes_lanes_fetch_the_advanced_mirr
         fixture.assert_checkout(ws);
         assert_eq!(git(ws, &["rev-parse", "origin/topic"]), topic);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_racing_a_snapshot_build_reuses_one_sealed_snapshot() {
+    let fixture = SnapshotFixture::new().await;
+    let (warmed, checkouts) = tokio::join!(
+        foreman_git::refresh_git_snapshot(&fixture.base, &fixture.mirror, &fixture.sha),
+        fixture.launch_as_founder(&fixture.base, &["racing"]),
+    );
+    let launch_hit = fixture.stages.lock().unwrap()[0].snapshot_cache_hit;
+    assert_ne!(Some(warmed.unwrap().cache_hit), launch_hit);
+    assert!(!fixture.lane_fetched());
+    fixture.assert_checkout(&checkouts[0]);
+    let snapshot = fixture.snapshot();
+    assert_eq!(mode(&snapshot), 0o555);
+    assert_eq!(mode(&snapshot.join("HEAD")), 0o444);
+}
+
+type LogFields = BTreeMap<String, String>;
+type PendingLaunch = JoinHandle<ForemandResult<LaunchBatchResult>>;
+
+struct FinishedWork(mpsc::UnboundedSender<LogFields>);
+
+struct FieldText(LogFields);
+
+impl Visit for FieldText {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+impl Subscriber for FinishedWork {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target().starts_with("foremand::")
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = FieldText(LogFields::new());
+        event.record(&mut fields);
+        let _ = self.0.send(fields.0);
+    }
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
+
+/// Reports each request for credentials, then waits for a permit to answer it.
+struct GatedMirrorAuth {
+    asked: mpsc::UnboundedSender<()>,
+    permits: Arc<Semaphore>,
+}
+
+impl MirrorAuthProvider for GatedMirrorAuth {
+    fn http_auth_for(
+        &self,
+        _: &foreman_git::RepoSlug,
+        _: &str,
+    ) -> foreman_runtime::BoxFuture<'_, ForemandResult<Option<foreman_git::GitHttpAuth>>> {
+        Box::pin(async {
+            let _ = self.asked.send(());
+            self.permits.acquire().await.unwrap().forget();
+            Ok(None)
+        })
+    }
+}
+
+struct PrewarmRig {
+    _bases: SealedBases,
+    _tmp: TempDir,
+    remote: TestGitRepo,
+    first: String,
+    daemon: ForemandDaemon,
+    log: mpsc::UnboundedReceiver<LogFields>,
+    asked: mpsc::UnboundedReceiver<()>,
+    permits: Arc<Semaphore>,
+    _logging: tracing::subscriber::DefaultGuard,
+}
+
+impl PrewarmRig {
+    const REPO: &str = "acme/app";
+    const FINISHED: &str = "base pre-warm finished";
+    const FAILED: &str = "base pre-warm failed; the next launch builds the base";
+
+    async fn start(permits: usize, identity: LaneIdentityPolicy, acl: Arc<FakeRunner>) -> Self {
+        foreman_protocol::fs::trust_process_temp_dir().unwrap();
+        let (send, log) = mpsc::unbounded_channel();
+        let logging = tracing::subscriber::set_default(FinishedWork(send));
+        let remote = TestGitRepo::empty();
+        let first = remote.commit_file("a.txt", b"0", "first");
+        remote.push_ref("main");
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_daemon_config(tmp.path(), None);
+        config.workspace_provisioning = WorkspaceProvisioningMode::GitCow;
+        config.lane_identity = identity;
+        let permits = Arc::new(Semaphore::new(permits));
+        let (ask, asked) = mpsc::unbounded_channel();
+        let daemon = ForemandBuilder::new(config)
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_mirror_auth(Arc::new(GatedMirrorAuth {
+                asked: ask,
+                permits: permits.clone(),
+            }))
+            .with_workspace_access(Arc::new(OsWorkspaceAccessPreparer::with_runner_for_tests(
+                acl.clone(),
+                None,
+            )))
+            .with_workspace_deleter(Arc::new(OsRestrictedWorkspaceDeleter::with_runner(acl)))
+            .start()
+            .await
+            .unwrap();
+        let mut repo = make_repo(Self::REPO);
+        repo.checkout_path = Some(remote.origin_url().to_owned());
+        repo.config_yaml = Some("contract: 2\nareas: [core]\ncontrol_issue: 99\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 3\n  max_running: 3\n".into());
+        daemon.core().store.upsert_repo(repo).await.unwrap();
+        Self {
+            _bases: SealedBases(daemon.core().config.bases_root.join("bases")),
+            _tmp: tmp,
+            remote,
+            first,
+            daemon,
+            log,
+            asked,
+            permits,
+            _logging: logging,
+        }
+    }
+
+    async fn unrestricted(permits: usize) -> Self {
+        let identity = LaneIdentityPolicy::UnsafeCurrentUserForTests;
+        Self::start(permits, identity, FakeRunner::recording()).await
+    }
+
+    async fn advance(&self, sha: &str) {
+        let core = self.daemon.core();
+        core.update_repo_default_sha(Self::REPO, sha).await.unwrap();
+    }
+
+    async fn logged(&mut self, message: &str) -> LogFields {
+        loop {
+            let fields = self.log.recv().await.unwrap();
+            if fields.get("message").is_some_and(|text| text == message) {
+                return fields;
+            }
+        }
+    }
+
+    fn base(&self, sha: &str) -> PathBuf {
+        let bases = &self.daemon.core().config.bases_root;
+        bases.join("bases/acme/app").join(sha)
+    }
+
+    async fn start_launch(&self, issue: u64, base: &str) -> PendingLaunch {
+        let body = format!(
+            "## Goal\nShip\n\n## Done when\n- [ ] Ok\n\n## Out of scope\nNone\n\n## Choices made\nDefault\n\n## Foreman\n```yaml\nlane:\n  base: {base}\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [src/{issue}.rs]\n```\n"
+        );
+        let record = IssueRecord {
+            body,
+            issue_type: Some("Task".into()),
+            labels: paths(&["area: core", "priority: p1", "spec: ready"]),
+            foreman_block_json: None,
+            ..make_issue(Self::REPO, issue, "open")
+        };
+        let core = self.daemon.core();
+        core.store.upsert_issue(record).await.unwrap();
+        let request: LaunchRequest =
+            serde_json::from_value(json!({"repo": Self::REPO, "issues": [issue]})).unwrap();
+        let lifecycle = Arc::clone(self.daemon.try_lifecycle().unwrap());
+        tokio::spawn(async move { lifecycle.launch_batch(request).await })
+    }
+
+    async fn finish_launch(&mut self, launch: PendingLaunch, base: &str) -> LogFields {
+        let launched = launch.await.unwrap().unwrap().launched;
+        let workspace = &launched[0].workspace_path;
+        assert_eq!(git(workspace, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git(workspace, &["status", "--porcelain"]), "");
+        self.logged("lane batch launch finished").await
+    }
+
+    async fn launch(&mut self, issue: u64, base: &str) -> LogFields {
+        let launch = self.start_launch(issue, base).await;
+        self.finish_launch(launch, base).await
+    }
+}
+
+/// Lets the temporary directory remove sealed base trees.
+struct SealedBases(PathBuf);
+
+impl Drop for SealedBases {
+    fn drop(&mut self) {
+        if let Ok(dir) = foreman_git::path_guard::open_pinned_dir(&self.0) {
+            let _ = foreman_git::path_guard::make_dir_fd_writable(dir, &self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_moved_default_head_warms_the_base_that_the_next_launch_uses() {
+    let mut rig = PrewarmRig::unrestricted(Semaphore::MAX_PERMITS).await;
+    let first = rig.first.clone();
+    let store = &rig.daemon.core().store;
+    store
+        .update_repo_default_sha(PrewarmRig::REPO, &first)
+        .await
+        .unwrap();
+    let cold = rig.launch(1, &first).await;
+    assert_eq!(cold["base_cache_hit"], "false");
+
+    let second = rig.remote.commit_on_branch("main", "a.txt", b"1", "second");
+    let core = rig.daemon.core();
+    core.update_repo_default_sha_if_expected(PrewarmRig::REPO, Some(&first), &second)
+        .await
+        .unwrap();
+    let warmed = rig.logged(PrewarmRig::FINISHED).await;
+    assert_eq!(warmed["base_cache_hit"], "false");
+    assert_eq!(mode(&rig.base(&second)), 0o555);
+    assert_eq!(mode(&rig.base(&second).join("a.txt")), 0o444);
+    let inode = fs::metadata(rig.base(&second)).unwrap().ino();
+
+    rig.advance(&second).await;
+    let repeated = rig.logged(PrewarmRig::FINISHED).await;
+    assert_eq!(repeated["base_cache_hit"], "true");
+    let warm = rig.launch(2, &second).await;
+    assert_eq!(warm["base_cache_hit"], "true");
+    assert_eq!(fs::metadata(rig.base(&second)).unwrap().ino(), inode);
+    let timed = |stage: &str| warm[stage].parse::<f64>().unwrap() > 0.0;
+    assert!(timed("git_refresh_ms") && timed("clone_ms"));
+    assert!(timed("mode_restore_ms") && timed("git_setup_ms"));
+    assert!(!warm.contains_key("acl_cache_hit"));
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_prewarm_leaves_the_next_head_and_launch_working() {
+    let mut rig = PrewarmRig::unrestricted(Semaphore::MAX_PERMITS).await;
+    let absent = "d".repeat(40);
+    rig.advance(&absent).await;
+    rig.logged(PrewarmRig::FAILED).await;
+    assert!(!rig.base(&absent).exists());
+
+    let first = rig.first.clone();
+    let origin = Path::new(rig.remote.origin_url()).to_path_buf();
+    let away = origin.with_extension("away");
+    fs::rename(&origin, &away).unwrap();
+    fs::remove_dir_all(rig.daemon.core().config.mirrors_root.join("mirrors/acme")).unwrap();
+    rig.advance(&first).await;
+    rig.logged(PrewarmRig::FAILED).await;
+    fs::rename(&away, &origin).unwrap();
+    let launched = rig.launch(1, &first).await;
+    assert_eq!(launched["base_cache_hit"], "false");
+
+    rig.advance(&first).await;
+    let warmed = rig.logged(PrewarmRig::FINISHED).await;
+    assert_eq!(warmed["base_cache_hit"], "true");
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn heads_that_move_during_a_prewarm_collapse_to_the_latest_and_shutdown_cancels_it() {
+    let mut rig = PrewarmRig::unrestricted(0).await;
+    let first = rig.first.clone();
+    let [second, third] = ["second", "third"].map(|message| {
+        rig.remote
+            .commit_on_branch("main", "a.txt", message.as_bytes(), message)
+    });
+    rig.advance(&first).await;
+    rig.asked.recv().await.unwrap();
+    rig.advance(&second).await;
+    rig.advance(&third).await;
+    rig.permits.add_permits(2);
+    for sha in [&first, &third] {
+        let warmed = rig.logged(PrewarmRig::FINISHED).await;
+        assert_eq!(warmed["base_sha"], *sha);
+    }
+    assert!(!rig.base(&second).exists());
+    rig.asked.recv().await.unwrap();
+    assert!(rig.asked.try_recv().is_err());
+
+    rig.advance(&second).await;
+    rig.asked.recv().await.unwrap();
+    let base = rig.base(&second);
+    rig.daemon.shutdown().await.unwrap();
+    assert!(!base.exists());
+    assert!(rig.asked.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn a_launch_overtaken_by_a_prewarm_of_the_same_head_reuses_its_base() {
+    let mut rig = PrewarmRig::unrestricted(0).await;
+    let first = rig.first.clone();
+    rig.advance(&first).await;
+    rig.asked.recv().await.unwrap();
+    let launch = rig.start_launch(1, &first).await;
+    rig.asked.recv().await.unwrap();
+    assert!(!rig.base(&first).exists());
+
+    rig.permits.add_permits(1);
+    let warmed = rig.logged(PrewarmRig::FINISHED).await;
+    assert_eq!(warmed["base_cache_hit"], "false");
+    let inode = fs::metadata(rig.base(&first)).unwrap().ino();
+    rig.permits.add_permits(1);
+    let launched = rig.finish_launch(launch, &first).await;
+    assert_eq!(launched["base_cache_hit"], "true");
+    assert_eq!(fs::metadata(rig.base(&first)).unwrap().ino(), inode);
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_prewarm_for_restricted_lanes_also_readies_the_snapshot_and_grants() {
+    let acl = FakeRunner::recording();
+    let mut rig = PrewarmRig::start(Semaphore::MAX_PERMITS, restricted_policy(), acl.clone()).await;
+    let first = rig.first.clone();
+    rig.advance(&first).await;
+    let warmed = rig.logged(PrewarmRig::FINISHED).await;
+    assert_eq!(warmed["snapshot_cache_hit"], "false");
+    let base = rig.base(&first);
+    let snapshot = foreman_git::git_snapshot_path(&base).unwrap();
+    let granted: BTreeSet<_> = acl.grants().into_iter().map(|(path, _)| path).collect();
+    for path in [&base, &snapshot] {
+        assert!(granted.contains(path), "{}", path.display());
+    }
+
+    let mirror = rig
+        .daemon
+        .core()
+        .config
+        .mirrors_root
+        .join("mirrors/acme/app.git");
+    let reused = foreman_git::refresh_git_snapshot(&base, &mirror, &first)
+        .await
+        .unwrap();
+    assert!(reused.cache_hit);
+    acl.take_calls();
+    let lifecycle = rig.daemon.try_lifecycle().unwrap();
+    lifecycle.grant_lane_code_access().await;
+    assert!(acl.calls().is_empty());
+    rig.daemon.shutdown().await.unwrap();
 }

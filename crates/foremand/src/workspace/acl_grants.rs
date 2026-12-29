@@ -281,7 +281,8 @@ impl CodeGrants {
         self.directory_id = Arc::new(identity);
     }
 
-    pub(super) fn grant(&self, user: &str, code_dirs: &[&Path]) -> ForemandResult<()> {
+    /// Returns whether every grant was already in place.
+    pub(super) fn grant(&self, user: &str, code_dirs: &[&Path]) -> ForemandResult<bool> {
         validate_restricted_target_user(user)?;
         let uid = if let Some(lookup) = self.lookup {
             let Some(uid) = grant_uid(
@@ -290,7 +291,7 @@ impl CodeGrants {
                 lookup(user),
             )?
             else {
-                return Ok(());
+                return Ok(true);
             };
             Some(uid)
         } else {
@@ -301,6 +302,7 @@ impl CodeGrants {
         #[cfg(not(feature = "test-support"))]
         let identity = directory_id;
         let dirs = validated_code_dirs(code_dirs, identity)?;
+        let mut in_place = true;
         for (&configured, dir) in code_dirs.iter().zip(dirs) {
             let root = dir
                 .parent()
@@ -313,10 +315,10 @@ impl CodeGrants {
                 .or_default()
                 .clone();
             let mut cache = lock.lock().map_err(|_| ws_err("grant interrupted"))?;
-            self.refresh_parent(user, configured, root, &mut cache)?;
-            self.refresh_tree(user, configured, &dir, &mut cache.trees)?;
+            in_place &= self.refresh_parent(user, configured, root, &mut cache)?;
+            in_place &= self.refresh_tree(user, configured, &dir, &mut cache.trees)?;
         }
-        Ok(())
+        Ok(in_place)
     }
 
     fn refresh_parent(
@@ -325,9 +327,10 @@ impl CodeGrants {
         configured: &Path,
         root: &Path,
         cache: &mut GrantCache,
-    ) -> ForemandResult<()> {
+    ) -> ForemandResult<bool> {
         // chmod can clear the POSIX ACL mask without changing the directory's identity.
-        if cache.parent != Some(parent_stamp(root)?) {
+        let in_place = cache.parent == Some(parent_stamp(root)?);
+        if !in_place {
             let parent = configured
                 .parent()
                 .ok_or_else(|| ws_err("code directory has no parent"))?;
@@ -336,7 +339,7 @@ impl CodeGrants {
             }
             cache.parent = Some(parent_stamp(root)?);
         }
-        Ok(())
+        Ok(in_place)
     }
 
     fn refresh_tree(
@@ -345,10 +348,10 @@ impl CodeGrants {
         configured: &Path,
         dir: &Path,
         seen: &mut GrantInventory,
-    ) -> ForemandResult<()> {
+    ) -> ForemandResult<bool> {
         let now = code_inventory(dir)?;
         let changed = |path: &Path| now.get(path).is_some_and(|id| seen.get(path) != Some(id));
-        let mut complete = true;
+        let (mut complete, mut in_place) = (true, true);
         for path in now.keys() {
             if changed(path) && !path.ancestors().skip(1).any(changed) {
                 let suffix = path.strip_prefix(dir).map_err(|e| ws_err(e.to_string()))?;
@@ -357,6 +360,7 @@ impl CodeGrants {
                 } else {
                     configured.join(suffix)
                 };
+                in_place = false;
                 complete &= self.grant_code_tree(user, configured, &target)?;
             }
         }
@@ -364,7 +368,7 @@ impl CodeGrants {
             seen.retain(|p, _| !p.starts_with(dir));
             seen.extend(now);
         }
-        Ok(())
+        Ok(in_place)
     }
 
     /// Applies `grant` to `paths` in batches and returns whether every path was granted. A

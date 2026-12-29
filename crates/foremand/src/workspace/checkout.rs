@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foreman_git::path_guard::{
     make_dir_fd_writable, open_child_dir, open_pinned_dir, remove_entry_in_dir_fd,
@@ -24,6 +24,7 @@ use nix::unistd::{self, UnlinkatFlags};
 use crate::error::ForemandResult;
 
 use super::paths::{create_err, errno_err, io_path, is_clean_abs_path, path_utf8, ws_err};
+use super::prepare::CheckoutTimings;
 use super::runner::{PROVISION_STEP_PREFIX, lane_command};
 use super::staging::{PROVISION_STAGE_PREFIX, STAGE_DIR_NAME, create_provision_stage};
 
@@ -227,19 +228,20 @@ pub(super) fn provision_checkout(
         helper,
         deadline_ms,
     }: CheckoutRequest<'_>,
-) -> ForemandResult<()> {
+) -> ForemandResult<CheckoutTimings> {
     let staging = format!("{PROVISION_STAGE_PREFIX}{}", uuid::Uuid::new_v4().simple());
     let trash_path = account.join(STAGE_DIR_NAME);
     let stage_path = trash_path.join(&staging);
     let (trash, stage) = create_provision_stage(&account_fd, &staging)?;
     let result = (|| {
-        let fd = clone_writable(
+        let (fd, mut timings) = clone_writable(
             account,
             (&stage, name, ws),
             &stage_path.join(name),
             git.base_tree,
             helper,
         )?;
+        let setup = Instant::now();
         let snapshot = snapshot_digest.map(|digest| (account, digest));
         init_lane_git(snapshot, &fd, (&stage_path, name, ws), git)?;
         if let Some(deadline) = deadline_ms
@@ -249,7 +251,9 @@ pub(super) fn provision_checkout(
                 io::Error::new(io::ErrorKind::TimedOut, "workspace provision expired").into(),
             );
         }
-        publish_checkout(&fd, &stage, parent, name, ws)
+        publish_checkout(&fd, &stage, parent, name, ws)?;
+        timings.git_setup = setup.elapsed();
+        Ok(timings)
     })();
     if result.is_err() {
         let _ = remove_entry_in_dir_fd(trash, &trash_path, OsStr::new(&staging));
@@ -265,14 +269,22 @@ fn clone_writable(
     dest: &Path,
     base: &Path,
     helper: Option<&Path>,
-) -> ForemandResult<OwnedFd> {
+) -> ForemandResult<(OwnedFd, CheckoutTimings)> {
     report_provision_step("clone/writable");
     let result = (|| {
+        let started = Instant::now();
         clone_checkout(account, dest, base, helper)?;
+        let clone = started.elapsed();
+        let restoring = Instant::now();
         let fd = open_child_dir(stage, name).map_err(|e| io_path(ws, e.into()))?;
         stat::fchmod(&fd, Mode::S_IRWXU).map_err(|e| errno_err("fchmod", ws, e))?;
         make_dir_fd_writable(fd.try_clone().map_err(|e| io_path(ws, e))?, ws)?;
-        Ok(fd)
+        let timings = CheckoutTimings {
+            clone,
+            mode_restore: restoring.elapsed(),
+            ..CheckoutTimings::default()
+        };
+        Ok((fd, timings))
     })();
     result.map_err(|err: crate::error::ForemandError| {
         ws_err(format!("clone/writable (workspace copy): {err}"))

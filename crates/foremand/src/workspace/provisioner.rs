@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foreman_git::path_guard::{open_child_dir, open_partition, open_pinned_dir};
-use foreman_git::{GitError, ensure_git_snapshot, validate_commit_sha};
+use foreman_git::{GitError, GitSnapshot, refresh_git_snapshot, validate_commit_sha};
 use foreman_protocol::LaneAccount;
 use foreman_runtime::{PrivilegeStrategy, SUDO_BIN_PATH};
 use nix::errno::Errno;
@@ -40,8 +40,8 @@ use super::paths::{
     ws_err,
 };
 use super::prepare::{
-    BatchEntry, CheckoutSpec, LaneFilesRequest, LaunchSpec, LauncherRequest, PrepareError,
-    PrepareErrorKind, PrepareReply, PrepareStage, ResumeSpec,
+    BatchEntry, CheckoutSpec, CheckoutTimings, LaneFilesRequest, LaunchSpec, LauncherRequest,
+    PrepareError, PrepareErrorKind, PrepareReply, PrepareStage, ResumeSpec,
 };
 use super::private_files::{validate_safe_lane_filename, write_local_private_file};
 use super::reclaim::WorkspaceReclaimManager;
@@ -69,6 +69,40 @@ pub struct LaneFiles {
     pub tmpdir: Option<PathBuf>,
     /// The launcher file, and the account home whose credentials the lane reads when it starts.
     pub launcher: Option<(PathBuf, Option<PathBuf>)>,
+    pub stages: ProvisionStages,
+}
+
+/// How long the stages of preparing a lane's checkout took. A cache state is `None` when the
+/// stage did not run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProvisionStages {
+    pub git_refresh: Duration,
+    pub snapshot_cache_hit: Option<bool>,
+    pub acl_repair: Duration,
+    pub acl_cache_hit: Option<bool>,
+    pub checkout: CheckoutTimings,
+}
+
+impl ProvisionStages {
+    /// Combines two lanes: the slowest time of each stage, and a hit only if both were hits.
+    pub(crate) fn slowest(self, other: Self) -> Self {
+        let both = |a: Option<bool>, b: Option<bool>| match (a, b) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        };
+        let (a, b) = (self.checkout, other.checkout);
+        Self {
+            git_refresh: self.git_refresh.max(other.git_refresh),
+            snapshot_cache_hit: both(self.snapshot_cache_hit, other.snapshot_cache_hit),
+            acl_repair: self.acl_repair.max(other.acl_repair),
+            acl_cache_hit: both(self.acl_cache_hit, other.acl_cache_hit),
+            checkout: CheckoutTimings {
+                clone: a.clone.max(b.clone),
+                mode_restore: a.mode_restore.max(b.mode_restore),
+                git_setup: a.git_setup.max(b.git_setup),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -144,9 +178,14 @@ pub trait WorkspaceAccessPreparer: Send + Sync {
     ) -> ForemandResult<()>;
 
     /// Lets `lane_user` read the repository code kept in each of `code_dirs` (the mirrors and
-    /// base-tree directories), and traverse their founder-only parent roots. Run on a blocking worker.
-    fn grant_lane_code_access(&self, _lane_user: &str, _code_dirs: &[&Path]) -> ForemandResult<()> {
-        Ok(())
+    /// base-tree directories), and traverse their founder-only parent roots. Returns whether every
+    /// grant was already in place. Run on a blocking worker.
+    fn grant_lane_code_access(
+        &self,
+        _lane_user: &str,
+        _code_dirs: &[&Path],
+    ) -> ForemandResult<bool> {
+        Ok(true)
     }
 
     /// Atomically writes a private mode-`0600` file owned by the lane's execution account inside
@@ -451,6 +490,7 @@ fn prepared_files(
         PrepareReply::Ready {
             tmpdir,
             launcher_path,
+            checkout,
         } => {
             let launcher_matches = match (&tmpdir, &requested.launcher) {
                 (Some(dir), Some(launcher)) => {
@@ -470,6 +510,10 @@ fn prepared_files(
             Ok(LaneFiles {
                 tmpdir,
                 launcher: launcher_path.map(|path| (path, lane_home)),
+                stages: ProvisionStages {
+                    checkout: checkout.unwrap_or_default(),
+                    ..ProvisionStages::default()
+                },
             })
         }
         PrepareReply::Missing => Err(PrepareFailure::unknown_outcome(ws_err(format!(
@@ -539,7 +583,7 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
         };
         Ok((path, home))
     }
-    fn grant_lane_code_access(&self, user: &str, code_dirs: &[&Path]) -> ForemandResult<()> {
+    fn grant_lane_code_access(&self, user: &str, code_dirs: &[&Path]) -> ForemandResult<bool> {
         self.grants.grant(user, code_dirs)
     }
 
@@ -553,8 +597,14 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
         let PrivilegeStrategy::SudoOnce { target_user, .. } = privilege else {
             return Err(ws_err("lane account is not restricted"));
         };
-        let snapshot_digest = git.and_then(refresh_git_snapshot);
-        let checkout = git.map(|git| (git, snapshot_digest.as_deref()));
+        let refreshing = Instant::now();
+        let snapshot = git.and_then(|git| {
+            let runtime = tokio::runtime::Handle::try_current().ok()?;
+            runtime.block_on(refresh_launch_snapshot(git))
+        });
+        let git_refresh = refreshing.elapsed();
+        let digest = snapshot.as_ref().map(|snapshot| snapshot.digest.as_str());
+        let checkout = git.map(|git| (git, digest));
         let mut lanes = Vec::with_capacity(launches.len());
         let mut account_root = None;
         for launch in launches {
@@ -594,7 +644,11 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
             .zip(replies)
             .map(|(BatchEntry { lane, .. }, reply)| {
                 let reply = reply.map_err(PrepareFailure::unknown_outcome)?;
-                prepared_files(op, reply, &lane.files, lane.lane_home)
+                let mut files = prepared_files(op, reply, &lane.files, lane.lane_home)?;
+                files.stages.git_refresh = git_refresh;
+                files.stages.snapshot_cache_hit =
+                    git.map(|_| snapshot.as_ref().is_some_and(|snapshot| snapshot.cache_hit));
+                Ok(files)
             })
             .collect())
     }
@@ -669,16 +723,14 @@ impl WorkspaceAccessPreparer for OsWorkspaceAccessPreparer {
     }
 }
 
-/// Prepares the Git directory that the lanes copy, and returns its digest once it matches the
-/// mirror. Without a digest each lane fetches from the mirror.
-fn refresh_git_snapshot(git: RestrictedGitCheckout<'_>) -> Option<String> {
+/// Prepares the Git directory that restricted lanes copy, and returns it once it matches the
+/// mirror. Without one each lane fetches from the mirror.
+pub(crate) async fn refresh_launch_snapshot(git: RestrictedGitCheckout<'_>) -> Option<GitSnapshot> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    let refresh = ensure_git_snapshot(git.base_tree, git.mirror_path, git.base_sha);
-    runtime
-        .block_on(refresh)
+    refresh_git_snapshot(git.base_tree, git.mirror_path, git.base_sha)
+        .await
         .inspect_err(|error| {
             tracing::warn!(%error, base_sha = git.base_sha, "lanes will fetch from the mirror");
         })
@@ -830,7 +882,7 @@ pub(super) fn provision_as_lane(
     account: &Path,
     ws: &Path,
     checkout: Option<CheckoutRequest<'_>>,
-) -> ForemandResult<()> {
+) -> ForemandResult<Option<CheckoutTimings>> {
     let relative = workspace_relative(account, ws)?;
     let account_fd = pin_account(account).map_err(provision_access_error)?;
     if let Some(CheckoutRequest { git, .. }) = &checkout {
@@ -861,7 +913,8 @@ pub(super) fn provision_as_lane(
         Err(e) => return Err(io_path(ws, e.into())),
     }
     let Some(checkout) = checkout else {
-        return stat::mkdirat(&parent_fd, name, Mode::S_IRWXU).map_err(|e| create_err(ws, e));
+        stat::mkdirat(&parent_fd, name, Mode::S_IRWXU).map_err(|e| create_err(ws, e))?;
+        return Ok(None);
     };
-    provision_checkout(account, account_fd, (&parent_fd, name, ws), checkout)
+    provision_checkout(account, account_fd, (&parent_fd, name, ws), checkout).map(Some)
 }

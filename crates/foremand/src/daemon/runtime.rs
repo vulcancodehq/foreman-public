@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout_at};
 use tracing::warn;
 
@@ -28,6 +28,11 @@ pub(super) fn spawn_maintenance_loop(
     stop: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut prewarm = JoinSet::new();
+        if let Some(lifecycle) = &lifecycle {
+            let (core, lifecycle) = (Arc::clone(&core), Arc::clone(lifecycle));
+            prewarm.spawn(prewarm_moved_bases(core, lifecycle, stop.clone()));
+        }
         let mut ticks = PeriodicTicks::new(MAINTENANCE_TICK, stop);
         loop {
             if let Some(lifecycle) = &lifecycle
@@ -36,11 +41,37 @@ pub(super) fn spawn_maintenance_loop(
                 report_maintenance_result("prune_lane_observability", result);
             }
             if !ticks.next().await {
-                return;
+                break;
             }
             maintain_store(&core).await;
         }
+        prewarm.join_next().await;
     })
+}
+
+/// Builds the base of each repository whose default head moves, one at a time. Shutdown cancels a
+/// build, but waits for lane grants, whose blocking walk cannot be cancelled.
+async fn prewarm_moved_bases(
+    core: Arc<DaemonCore>,
+    lifecycle: Arc<LaneLifecycle>,
+    mut stop: watch::Receiver<bool>,
+) {
+    while let Some(repo) = until_shutdown(&mut stop, core.moved_default_heads.next()).await {
+        let Some(built) = until_shutdown(&mut stop, lifecycle.prewarm_base(&repo)).await else {
+            return;
+        };
+        match built {
+            Ok(Some(base)) => {
+                let granting = Instant::now();
+                lifecycle.grant_lane_code_access().await;
+                base.log(&repo, granting.elapsed());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(repo, %error, "base pre-warm failed; the next launch builds the base");
+            }
+        }
+    }
 }
 
 async fn maintain_store(core: &DaemonCore) {

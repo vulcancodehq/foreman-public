@@ -24,13 +24,13 @@ pub(crate) use lane_exec::{LaneCredentials, lane_exec_command};
 pub use lane_ops::{WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output};
 pub use paths::{account_dir, validate_restricted_target_user};
 pub(crate) use paths::{is_lane_tmp_name, lane_tmp_prefix};
-pub use prepare::{LaneFilesRequest, LauncherRequest, PrepareStage};
+pub use prepare::{CheckoutTimings, LaneFilesRequest, LauncherRequest, PrepareStage};
 pub use private_files::{LaneResultFile, LaneResultFileError};
-pub(crate) use provisioner::repeat_error;
 pub use provisioner::{
-    LaneFiles, OsWorkspaceAccessPreparer, PrepareFailure, RestrictedLaunch, RestrictedResume,
-    WorkspaceAccessPreparer,
+    LaneFiles, OsWorkspaceAccessPreparer, PrepareFailure, ProvisionStages, RestrictedLaunch,
+    RestrictedResume, WorkspaceAccessPreparer,
 };
+pub(crate) use provisioner::{refresh_launch_snapshot, repeat_error};
 pub use reclaim::WorkspaceReclaimManager;
 pub use runner::{CommandOutput, CommandRunner, OsCommandRunner};
 

@@ -15,8 +15,8 @@ pub mod slug;
 pub use foreman_protocol;
 
 pub use base_tree::{
-    BaseTreeManager, clone_git_snapshot, ensure_git_snapshot, git_snapshot_digest,
-    git_snapshot_path,
+    BaseTree, BaseTreeManager, GitSnapshot, clone_git_snapshot, ensure_git_snapshot,
+    git_snapshot_digest, git_snapshot_path, refresh_git_snapshot,
 };
 pub use cow::{
     CloneFallbackReason, CloneStrategy, CopyFallbackReason, FallbackCloneMethod, ProvisionOptions,

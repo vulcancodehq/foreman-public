@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use foreman_git::path_guard::{open_partition, remove_entry_in_dir_fd};
 use serde::de::DeserializeOwned;
@@ -100,6 +101,15 @@ pub(super) struct BatchEntry<T> {
     pub(super) lane: T,
 }
 
+/// How long each stage of one checkout took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutTimings {
+    pub clone: Duration,
+    pub mode_restore: Duration,
+    /// Setting up the Git directory, from the snapshot or by a fetch, and publishing the checkout.
+    pub git_setup: Duration,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrepareStage {
@@ -157,6 +167,8 @@ pub(super) enum PrepareReply {
     Ready {
         tmpdir: Option<PathBuf>,
         launcher_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<CheckoutTimings>,
     },
     Missing,
     Failed(PrepareError),
@@ -174,16 +186,19 @@ pub(super) fn prepare_launch(account: &Path, spec: &LaunchSpec) -> PrepareReply 
         .map(CheckoutSpec::request)
         .transpose()
         .and_then(|checkout| provision_as_lane(account, &spec.workspace, checkout));
-    if let Err(err) = workspace {
-        return PrepareReply::Failed(PrepareError::new(PrepareStage::Workspace, &err));
-    }
-    create_lane_files(account, &spec.files, spec.lane_home.as_deref())
+    let checkout = match workspace {
+        Ok(checkout) => checkout,
+        Err(err) => {
+            return PrepareReply::Failed(PrepareError::new(PrepareStage::Workspace, &err));
+        }
+    };
+    create_lane_files(account, &spec.files, spec.lane_home.as_deref(), checkout)
         .unwrap_or_else(|err| PrepareReply::Failed(err.after_discarding(account, &spec.workspace)))
 }
 
 pub(super) fn prepare_resume(account: &Path, spec: &ResumeSpec) -> PrepareReply {
     match resume_workspace(account, &spec.workspace, spec.mode) {
-        Ok(true) => create_lane_files(account, &spec.files, spec.lane_home.as_deref())
+        Ok(true) => create_lane_files(account, &spec.files, spec.lane_home.as_deref(), None)
             .unwrap_or_else(PrepareReply::Failed),
         Ok(false) => PrepareReply::Missing,
         Err(err) => PrepareReply::Failed(PrepareError::new(PrepareStage::Workspace, &err)),
@@ -242,6 +257,7 @@ fn create_lane_files(
     account: &Path,
     files: &LaneFilesRequest,
     lane_home: Option<&Path>,
+    checkout: Option<CheckoutTimings>,
 ) -> Result<PrepareReply, PrepareError> {
     let failed = |err: ForemandError| PrepareError::new(PrepareStage::LaneFiles, &err);
     let tmpdir = create_tmpdir(account, &files.tmpdirs).map_err(failed)?;
@@ -264,6 +280,7 @@ fn create_lane_files(
     Ok(PrepareReply::Ready {
         tmpdir: tmpdir.map(Path::to_path_buf),
         launcher_path,
+        checkout,
     })
 }
 
@@ -274,7 +291,7 @@ fn create_tmpdir<'a>(
     let mut occupied = None;
     for path in candidates {
         match provision_as_lane(account, path, None) {
-            Ok(()) => return Ok(Some(path)),
+            Ok(_) => return Ok(Some(path)),
             Err(err @ ForemandError::WorkspaceEntryExists(_)) => occupied = Some(err),
             Err(err) => return Err(err),
         }

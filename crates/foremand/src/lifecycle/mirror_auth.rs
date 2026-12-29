@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use foreman_git::{
     GitError, GitHttpAuth, GitResult, RepoSlug, validate_commit_sha, validate_remote_url,
@@ -318,6 +319,9 @@ pub(super) struct GitCowContext {
     pub(super) base_tree: PathBuf,
     pub(super) base_sha: String,
     pub(super) origin_url: String,
+    pub(super) base_cache_hit: bool,
+    /// Time spent on readying the mirror and the base tree.
+    pub(super) base_refresh: Duration,
 }
 
 impl LaneLifecycle {
@@ -531,17 +535,20 @@ impl LaneLifecycle {
         repo: &RepoRecord,
         sha: String,
     ) -> ForemandResult<GitCowContext> {
+        let started = Instant::now();
         let (mirror_path, origin_url) = self.prepare_mirror_commit(slug, repo, &sha).await?;
-        let base_tree = self
+        let base = self
             .base_trees
-            .ensure_base_tree(&mirror_path, slug, &sha)
+            .refresh_base_tree(&mirror_path, slug, &sha)
             .await
             .map_err(|e| ws_err(format!("base tree {}@{sha}: {e}", repo.repo)))?;
         Ok(GitCowContext {
             mirror_path,
-            base_tree,
+            base_tree: base.path,
             base_sha: sha,
             origin_url,
+            base_cache_hit: base.cache_hit,
+            base_refresh: started.elapsed(),
         })
     }
     pub(super) async fn ensure_repo_mirror_and_commit(

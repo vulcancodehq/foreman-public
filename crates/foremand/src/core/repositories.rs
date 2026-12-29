@@ -23,6 +23,7 @@ impl DaemonCore {
         let key = RepoSlug::parse(repo)?.canonical().as_str().to_owned();
         let sha = validate_commit_sha(default_sha)?;
         self.store.update_repo_default_sha(&key, &sha).await?;
+        self.moved_default_heads.add(key);
         Ok(())
     }
 
@@ -36,10 +37,14 @@ impl DaemonCore {
     ) -> ForemandResult<bool> {
         let key = RepoSlug::parse(repo)?.canonical().as_str().to_owned();
         let sha = validate_commit_sha(new_sha)?;
-        Ok(self
+        let moved = self
             .store
             .update_repo_default_sha_if_expected(&key, expected_prev, &sha)
-            .await?)
+            .await?;
+        if moved {
+            self.moved_default_heads.add(key);
+        }
+        Ok(moved)
     }
 
     /// Atomically deletes a single issue relation edge without racing with sibling edges.

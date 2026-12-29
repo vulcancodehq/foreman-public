@@ -50,9 +50,10 @@ use crate::measure::declaration_identity;
 use crate::scheduler::ResolvedRoute;
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
-    CredentialMode, LaneCredentials, LaneFiles, LaneFilesRequest, LauncherRequest, PrepareFailure,
-    PrepareStage, RestrictedGitCheckout, RestrictedLaunch, account_dir, init_git_checkout_with,
-    lane_exec_command, lane_tmp_prefix, repeat_error,
+    CheckoutTimings, CredentialMode, LaneCredentials, LaneFiles, LaneFilesRequest, LauncherRequest,
+    PrepareFailure, PrepareStage, ProvisionStages, RestrictedGitCheckout, RestrictedLaunch,
+    account_dir, init_git_checkout_with, lane_exec_command, lane_tmp_prefix,
+    refresh_launch_snapshot, repeat_error,
 };
 
 use super::admission::{
@@ -204,6 +205,28 @@ pub(super) enum LaunchExecution {
     Explicit(PathBuf),
 }
 
+/// A base built before any launch needed it.
+pub(crate) struct PrewarmedBase {
+    base_sha: String,
+    base_cache_hit: bool,
+    snapshot_cache_hit: Option<bool>,
+    git_refresh: Duration,
+}
+
+impl PrewarmedBase {
+    pub(crate) fn log(&self, repo: &str, acl_repair: Duration) {
+        tracing::info!(
+            repo,
+            base_sha = self.base_sha,
+            base_cache_hit = self.base_cache_hit,
+            snapshot_cache_hit = self.snapshot_cache_hit,
+            git_refresh_ms = millis(self.git_refresh),
+            acl_repair_ms = millis(acl_repair),
+            "base pre-warm finished"
+        );
+    }
+}
+
 struct PreparedLaunch {
     cow_ctx: Option<GitCowContext>,
     tree_paths: Option<Vec<String>>,
@@ -250,6 +273,7 @@ struct PreparedLane {
     minted: MintedLaneCapability,
     workspace: PathBuf,
     files: Option<LaneFiles>,
+    stages: ProvisionStages,
     provision: Duration,
 }
 
@@ -264,6 +288,7 @@ type PrepareQueue = mpsc::UnboundedSender<PrepareTicket>;
 struct LaneTiming {
     prep: Duration,
     spawn: Duration,
+    stages: ProvisionStages,
 }
 
 impl LaneTiming {
@@ -271,17 +296,29 @@ impl LaneTiming {
         Self {
             prep: self.prep.max(other.prep),
             spawn: self.spawn.max(other.spawn),
+            stages: self.stages.slowest(other.stages),
         }
     }
 
     fn log(&self, batch: &BatchLaunchEnv, lanes: usize, failed: usize) {
+        let stages = &self.stages;
+        let cow = batch.cow_ctx.as_ref();
+        let base_refresh = cow.map_or(Duration::ZERO, |cow| cow.base_refresh);
         tracing::info!(
             repo = %batch.repo,
             lanes,
             failed,
-            prep_ms = self.prep.as_secs_f64() * 1e3,
-            spawn_ms = self.spawn.as_secs_f64() * 1e3,
-            total_ms = batch.admission_started.elapsed().as_secs_f64() * 1e3,
+            base_cache_hit = cow.map(|cow| cow.base_cache_hit),
+            snapshot_cache_hit = stages.snapshot_cache_hit,
+            git_refresh_ms = millis(base_refresh + stages.git_refresh),
+            acl_cache_hit = stages.acl_cache_hit,
+            acl_repair_ms = millis(stages.acl_repair),
+            clone_ms = millis(stages.checkout.clone),
+            mode_restore_ms = millis(stages.checkout.mode_restore),
+            git_setup_ms = millis(stages.checkout.git_setup),
+            prep_ms = millis(self.prep),
+            spawn_ms = millis(self.spawn),
+            total_ms = millis(batch.admission_started.elapsed()),
             "lane batch launch finished"
         );
     }
@@ -290,6 +327,34 @@ impl LaneTiming {
 impl LaneLifecycle {
     fn code_dirs(&self) -> [PathBuf; 2] {
         [self.mirrors.mirrors_dir(), self.base_trees.bases_dir()]
+    }
+
+    /// Builds what a launch at `repo`'s stored default head reads, except the lane grants.
+    /// Returns `None` if launches need no base.
+    pub(crate) async fn prewarm_base(&self, repo: &str) -> ForemandResult<Option<PrewarmedBase>> {
+        let cfg = &self.core.config;
+        let repo = self.load_repo(repo).await?;
+        let (WorkspaceProvisioningMode::GitCow, Some(sha)) =
+            (cfg.workspace_provisioning, repo.default_sha.as_deref())
+        else {
+            return Ok(None);
+        };
+        let slug = RepoSlug::parse(&repo.repo)?.canonical();
+        let started = Instant::now();
+        let sha = validate_commit_sha(sha)?;
+        let cow = self.prepare_batch_base(&slug, &repo, sha).await?;
+        let snapshot_cache_hit = if cfg.lane_identity.restricted_users().is_empty() {
+            None
+        } else {
+            let snapshot = refresh_launch_snapshot(cow.checkout()).await;
+            Some(snapshot.is_some_and(|snapshot| snapshot.cache_hit))
+        };
+        Ok(Some(PrewarmedBase {
+            base_sha: cow.base_sha,
+            base_cache_hit: cow.base_cache_hit,
+            snapshot_cache_hit,
+            git_refresh: started.elapsed(),
+        }))
     }
 
     /// Grants every configured restricted lane user read access to the mirrors and base trees.
@@ -887,11 +952,20 @@ impl LaneLifecycle {
         let lanes = launches.len();
         tokio::task::spawn_blocking(move || {
             let git = shared.cow_ctx.as_ref().map(GitCowContext::checkout);
+            let granting = Instant::now();
+            let mut acl_cache_hit = None;
             if let (Some(_), PrivilegeStrategy::SudoOnce { target_user, .. }) = (git, &privilege) {
                 let dirs: Vec<&Path> = code_dirs.iter().map(PathBuf::as_path).collect();
-                prep.grant_lane_code_access(target_user, &dirs)?;
+                acl_cache_hit = Some(prep.grant_lane_code_access(target_user, &dirs)?);
             }
-            prep.prepare_restricted_launches(&ws_root, &privilege, git, &launches)
+            let acl_repair = granting.elapsed();
+            let mut lanes =
+                prep.prepare_restricted_launches(&ws_root, &privilege, git, &launches)?;
+            for files in lanes.iter_mut().flatten() {
+                files.stages.acl_repair = acl_repair;
+                files.stages.acl_cache_hit = acl_cache_hit;
+            }
+            Ok(lanes)
         })
         .await
         .unwrap_or_else(|err| {
@@ -914,6 +988,9 @@ impl LaneLifecycle {
             .prepare_reserved_lane(batch, &record, (&planned, queue), &mut rollback)
             .await;
         let prep = started.elapsed();
+        let stages = prepared
+            .as_ref()
+            .map_or_else(|_| ProvisionStages::default(), |prepared| prepared.stages);
 
         let lock = self.attempt_locks.get(record.attempt_id.clone());
         let _guard = lock.lock().await;
@@ -929,6 +1006,7 @@ impl LaneLifecycle {
         let timing = LaneTiming {
             prep,
             spawn: spawning.elapsed(),
+            stages,
         };
         let result = match started {
             Ok(entry) => Ok(entry),
@@ -955,15 +1033,16 @@ impl LaneLifecycle {
             .await
             .map_err(LaunchFailure::Mint)?;
         rollback.capability = Some((minted.cap_id, minted.claims.exp_unix));
-        let (workspace, files) = match queue {
+        let (workspace, files, stages) = match queue {
             Some(queue) => {
                 let files = self
                     .prepare_restricted_lane(planned, lane, queue, rollback)
                     .await?;
-                (planned.workspace.clone(), Some(files))
+                let stages = files.stages;
+                (planned.workspace.clone(), Some(files), stages)
             }
             None => {
-                let workspace = self
+                let (workspace, checkout) = self
                     .provision_launch_workspace(
                         &planned.workspace,
                         batch.cow_ctx.clone(),
@@ -971,7 +1050,11 @@ impl LaneLifecycle {
                     )
                     .await
                     .map_err(LaunchFailure::Provision)?;
-                (workspace, None)
+                let stages = ProvisionStages {
+                    checkout,
+                    ..ProvisionStages::default()
+                };
+                (workspace, None, stages)
             }
         };
         rollback.workspace = Some(workspace.clone());
@@ -979,6 +1062,7 @@ impl LaneLifecycle {
             minted,
             workspace,
             files,
+            stages,
             provision: Duration::ZERO,
         })
     }
@@ -1046,6 +1130,7 @@ impl LaneLifecycle {
             workspace,
             files,
             provision,
+            ..
         } = prepared;
         let lane = match self.require_starting_lane(&record.attempt_id).await {
             Ok(lane) => lane,
@@ -1602,14 +1687,14 @@ impl LaneLifecycle {
         ws_dest: &Path,
         cow_ctx: Option<GitCowContext>,
         privilege: &PrivilegeStrategy,
-    ) -> ForemandResult<PathBuf> {
+    ) -> ForemandResult<(PathBuf, CheckoutTimings)> {
         let (ws_root, ws_dest, prep, priv_copy) = (
             self.reclaimer.workspaces_root().to_path_buf(),
             ws_dest.to_path_buf(),
             Arc::clone(&self.workspace_access),
             privilege.clone(),
         );
-        tokio::task::spawn_blocking(move || -> ForemandResult<PathBuf> {
+        tokio::task::spawn_blocking(move || {
             match fs::symlink_metadata(&ws_dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => {
@@ -1625,21 +1710,21 @@ impl LaneLifecycle {
                     });
                 }
             }
-            let dest = if let Some(ctx) = cow_ctx {
+            let (dest, timings) = if let Some(ctx) = cow_ctx {
                 clone_launch_checkout(&ctx, &ws_dest, &ws_root)?
             } else {
                 fs::create_dir_all(&ws_dest).map_err(|source| ForemandError::IoPath {
                     path: ws_dest.clone(),
                     source,
                 })?;
-                ws_dest
+                (ws_dest, CheckoutTimings::default())
             };
             let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
             if let Err(err) = prep.prepare_workspace_access(&dest, &ws_root, &priv_copy) {
                 let _ = fs::remove_dir_all(&dest);
                 return Err(err);
             }
-            Ok(dest)
+            Ok((dest, timings))
         })
         .await
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
@@ -1747,7 +1832,11 @@ impl LaneLifecycle {
             }
             _ => None,
         };
-        Ok(LaneFiles { tmpdir, launcher })
+        Ok(LaneFiles {
+            tmpdir,
+            launcher,
+            ..LaneFiles::default()
+        })
     }
 
     async fn provision_first_unused_tmpdir(
@@ -1899,6 +1988,10 @@ fn stored_capability(minted: &MintedLaneCapability) -> LaneCapability {
     )
 }
 
+fn millis(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64() * 1e3
+}
+
 fn whole_ms(elapsed: Duration) -> Option<u64> {
     u64::try_from(elapsed.as_millis()).ok()
 }
@@ -1977,9 +2070,10 @@ fn clone_launch_checkout(
     ctx: &GitCowContext,
     workspace: &Path,
     root: &Path,
-) -> ForemandResult<PathBuf> {
+) -> ForemandResult<(PathBuf, CheckoutTimings)> {
     let clone = provision_workspace(&ctx.base_tree, workspace, &ProvisionOptions::new(root))
         .map_err(|err| ws_err(format!("clone/writable (workspace copy): {err}")))?;
+    let setup = Instant::now();
     let result = init_git_checkout_with(
         ctx.checkout(),
         &clone.destination.join(".git"),
@@ -1990,7 +2084,12 @@ fn clone_launch_checkout(
         let _ = fs::remove_dir_all(&clone.destination);
         return Err(err);
     }
-    Ok(clone.destination)
+    let timings = CheckoutTimings {
+        clone: clone.clone_time,
+        mode_restore: clone.mode_restore_time,
+        git_setup: setup.elapsed(),
+    };
+    Ok((clone.destination, timings))
 }
 
 fn isolated_git(cwd: &Path, args: &[&str]) -> StdCommand {
@@ -2049,7 +2148,7 @@ mod tests {
         let lifecycle = LaneLifecycle::new(Arc::new(core), runtime, None, None, None).unwrap();
         let files = LaneFiles {
             tmpdir: Some(root.join("lane-tmp")),
-            launcher: None,
+            ..LaneFiles::default()
         };
         for account in [LaneAccount::Primary, LaneAccount::Routed] {
             let mut spec = SpawnSpec {

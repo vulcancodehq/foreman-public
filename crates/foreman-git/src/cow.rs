@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
@@ -112,6 +113,8 @@ pub enum CloneStrategy {
 pub struct ProvisionResult {
     pub destination: PathBuf,
     pub strategy: CloneStrategy,
+    pub clone_time: Duration,
+    pub mode_restore_time: Duration,
 }
 
 struct PinnedSource<'a> {
@@ -155,6 +158,7 @@ where
         full_path: base_tree,
     };
 
+    let cloning = Instant::now();
     let strategy = match cloner(&src, &dst) {
         Ok(strategy) => strategy,
         Err(err) => {
@@ -166,6 +170,9 @@ where
         }
     };
 
+    let clone_time = cloning.elapsed();
+
+    let restoring = Instant::now();
     if options.make_writable
         && let Err(err) = make_tree_writable_at(&dst.parent_fd, &dst.leaf_name, &dst.full_path)
     {
@@ -176,6 +183,8 @@ where
     Ok(ProvisionResult {
         destination: dst.full_path,
         strategy,
+        clone_time,
+        mode_restore_time: restoring.elapsed(),
     })
 }
 
@@ -520,7 +529,7 @@ mod tests {
     use super::*;
     use crate::path_guard::{make_tree_readonly, remove_tree_force};
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
 
     #[test]
@@ -616,6 +625,35 @@ mod tests {
         assert_eq!(fs::read(&sentinel).unwrap(), b"external intact");
 
         let _ = remove_tree_force(&base);
+    }
+
+    #[test]
+    fn mode_restoration_follows_the_pinned_parent_when_its_path_is_replaced() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("file"), b"payload").unwrap();
+        make_tree_readonly(&base).unwrap();
+        let root = tmp.path().join("workspaces");
+        let (parent, moved) = (root.join("lane"), root.join("moved"));
+
+        let opts = ProvisionOptions::new(&root);
+        provision_with_cloner(&base, &parent.join("ws"), &opts, |src, dst| {
+            recursive_copy_tree_at(src, dst)?;
+            fs::rename(&parent, &moved).unwrap();
+            fs::create_dir_all(parent.join("ws")).unwrap();
+            fs::write(parent.join("ws/file"), b"decoy").unwrap();
+            make_tree_readonly(&parent.join("ws")).unwrap();
+            Ok(CloneStrategy::ApfsClonefile)
+        })
+        .unwrap();
+
+        for (dir, write_bit) in [(&moved, 0o200), (&parent, 0)] {
+            let file = fs::metadata(dir.join("ws/file")).unwrap();
+            assert_eq!(file.permissions().mode() & 0o200, write_bit);
+        }
+        remove_tree_force(&base).unwrap();
+        remove_tree_force(&parent).unwrap();
     }
 
     #[cfg(target_os = "macos")]

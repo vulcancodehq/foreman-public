@@ -10,6 +10,7 @@ pub mod history;
 mod model;
 pub mod panel_authority;
 pub mod peer;
+mod performance;
 mod prompt;
 pub mod rpc;
 pub mod service;
@@ -56,8 +57,9 @@ pub use store::{
     AdmitOutcome, AdmittedDiscussJob, AdmittedReviewJob, DiscussionActor, DiscussionTurnRecord,
     FindingCategory, FindingDisposition, FindingResolution, FindingSeverity, JobKind, JobOrigin,
     JobPayload, JobState, LoopHistory, LoopRound, PanelHeadRecord, PendingReply,
-    PerformanceVerdict, REVIEWERD_MIGRATION_VERSION, ReviewFinding, ReviewJobRecord,
-    ReviewLoopRecord, ReviewRoundRecord, ReviewScope, ReviewVerdict, ReviewerStore, SettledFinding,
-    SpentReviews, StoredPerformanceDecision,
+    PerformanceObligationRecord, PerformanceRecord, PerformanceVerdict,
+    REVIEWERD_MIGRATION_VERSION, ReviewFinding, ReviewJobRecord, ReviewLoopRecord,
+    ReviewRoundRecord, ReviewScope, ReviewVerdict, ReviewerStore, SettledFinding, SpentReviews,
+    StoredPerformanceDecision,
 };
 pub use workspace::{ChangedPaths, DiffSummary, ProvisionedJobWorkspace, ReviewerWorkspaceManager};

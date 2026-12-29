@@ -22,9 +22,10 @@ use crate::comparison::JobComparisonAnchor;
 use crate::config::ReviewerProfile;
 use crate::context::ReviewContext;
 use crate::history::{BoundaryAuditContext, render_history};
+use crate::performance::PerformanceCapture;
 use crate::prompt::{
-    Blocks, ChangedRange, EarlierRounds, MAX_RANGE_BYTES, MAX_REBASE_DIFF_BYTES, ReviewTask,
-    build_review_prompt,
+    Blocks, ChangedRange, EarlierRounds, MAX_RANGE_BYTES, MAX_REBASE_DIFF_BYTES, PromptContext,
+    ReviewTask, build_review_prompt,
 };
 use crate::rpc::{
     ERR_BROKER_ERROR, ERR_INTERNAL, ERR_SCOPE_MISMATCH, ERR_WORKSPACE_ERROR, ReviewParams,
@@ -102,6 +103,7 @@ pub(super) struct ReviewMaterials<'a> {
     pub task: &'a ReviewTask<'a>,
     pub tracked_files: Option<TrackedFiles>,
     pub credentials: HashMap<String, SecretString>,
+    pub performance: Option<&'a PerformanceCapture>,
 }
 
 impl ReviewRun<'_> {
@@ -524,7 +526,10 @@ impl ReviewRun<'_> {
         let prompt = build_review_prompt(
             (self.params, self.job.round),
             &setup.anchor,
-            inputs.context,
+            PromptContext {
+                context: inputs.context,
+                performance: inputs.performance.map(PerformanceCapture::prompt),
+            },
             inputs.task,
             concern,
         )

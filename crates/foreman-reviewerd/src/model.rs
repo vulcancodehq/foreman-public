@@ -254,6 +254,8 @@ pub struct JobPayload {
     pub changed_lines: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification: Vec<VerifiedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<PerformanceRecord>,
 }
 
 impl JobPayload {
@@ -556,4 +558,29 @@ pub struct StoredPerformanceDecision {
     pub issues_json: String,
     pub decided_at: i64,
     pub recorded_at: i64,
+}
+
+/// Performance obligations and capture digests bound to a reviewed head.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerformanceRecord {
+    #[serde(default)]
+    pub declaration_identity: Option<String>,
+    #[serde(default)]
+    pub obligations: Vec<PerformanceObligationRecord>,
+}
+
+/// One obligation's capture result for a head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerformanceObligationRecord {
+    pub issue: u64,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub workload: Option<String>,
+    #[serde(default)]
+    pub input_class: Option<String>,
+    #[serde(default)]
+    pub workload_digest: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }

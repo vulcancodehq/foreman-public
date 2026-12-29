@@ -5,7 +5,10 @@ use foreman_store::{StoreResult, u64_to_sql};
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, ToSql, params, params_from_iter};
 
-use super::{JobPayload, JobState, ReviewFinding, ReviewVerdict, ReviewerStore};
+use super::{
+    JobPayload, JobState, PRIMARY_REVIEWER, PerformanceRecord, ReviewFinding, ReviewVerdict,
+    ReviewerStore,
+};
 use crate::panel_authority::{
     AggregateDecision, AggregatePanelState, PanelHeadAnchor, PanelPolicySnapshot, TrackHeadStatus,
     evaluate_panel,
@@ -460,6 +463,58 @@ impl ReviewerStore {
             .read(move |conn| match key.load(conn)? {
                 Some(panel) => key.track_statuses(conn, &panel),
                 None => Ok(BTreeMap::new()),
+            })
+            .await
+    }
+
+    /// The primary track's latest completed review record for this comparison.
+    pub async fn panel_performance_record(
+        &self,
+        anchor: &PanelHeadAnchor,
+    ) -> StoreResult<Option<PerformanceRecord>> {
+        let key = AnchorInDb::new(anchor)?;
+        self.store
+            .read(move |conn| {
+                let Some(panel) = key.load(conn)? else {
+                    return Ok(None);
+                };
+                let Some(track) = panel
+                    .policy
+                    .tracks
+                    .iter()
+                    .find(|track| track.reviewer_id == PRIMARY_REVIEWER)
+                else {
+                    return Ok(None);
+                };
+                let scope: TrackScope = [
+                    key.repo.clone().into(),
+                    key.pr_number.into(),
+                    track.reviewer_id.clone().into(),
+                    key.head.clone().into(),
+                    key.merge_base.clone().into(),
+                    track.backend.as_str().to_owned().into(),
+                    track.model.clone().into(),
+                    track.effort.as_str().to_owned().into(),
+                    panel.evidence_after.into(),
+                ];
+                let payload: Option<String> = query_opt(
+                    conn,
+                    "SELECT j.payload_json
+                     FROM review_jobs j
+                     LEFT JOIN review_rounds r ON r.loop_id = j.loop_id AND r.round = j.round
+                     WHERE (j.repo, j.pr_number, j.reviewer_id) = (?1, ?2, ?3)
+                       AND j.rowid > ?9 AND j.kind = 'review' AND j.state = 'completed'
+                       AND (j.harness, j.model, j.effort) = (?6, ?7, ?8)
+                       AND ((j.head_sha = ?4 AND j.merge_base_sha IN (?5, ''))
+                            OR (r.head_sha, r.merge_base_sha) = (?4, ?5))
+                     ORDER BY j.rowid DESC LIMIT 1",
+                    params_from_iter(scope),
+                    |row| Ok(row.get::<_, Option<String>>(0)?),
+                )?
+                .flatten();
+                Ok(payload
+                    .and_then(|json| JobPayload::parse(&json).ok())
+                    .and_then(|payload| payload.performance))
             })
             .await
     }
@@ -1418,6 +1473,54 @@ mod tests {
             recompute(&store, &at, 2).await.1,
             AggregatePanelState::Approved
         );
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn performance_record_is_scoped_to_the_primary_track_and_its_review() {
+        let (_temp, store) = open();
+        let at = anchor("h1", "mb1");
+        store
+            .upsert_panel_head(&at, &policy("opus"), 1)
+            .await
+            .unwrap();
+        let payload = r#"{"findings":[],"resolutions":[],"performance":{"declaration_identity":"decl","obligations":[{"issue":42,"id":"search-p95","workload":"search","input_class":"large","workload_digest":"digest","reason":null}]}}"#;
+        add_job(&store, "primary", "p review 1 completed mb1 - approve").await;
+        run_sql(
+            &store,
+            format!("UPDATE review_jobs SET payload_json = '{payload}' WHERE job_id = 'p'"),
+        )
+        .await;
+        let record = store.panel_performance_record(&at).await.unwrap().unwrap();
+        assert_eq!(record.declaration_identity.as_deref(), Some("decl"));
+        assert_eq!(record.obligations.len(), 1);
+        assert_eq!(record.obligations[0].id.as_deref(), Some("search-p95"));
+
+        add_job(&store, "primary", "d discuss 1 completed mb1 - -").await;
+        assert_eq!(
+            store.panel_performance_record(&at).await.unwrap(),
+            Some(record.clone())
+        );
+
+        run_sql(
+            &store,
+            "UPDATE review_jobs SET payload_json = '{\"findings\":[],\"resolutions\":[]}' WHERE job_id = 'p'"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(store.panel_performance_record(&at).await.unwrap(), None);
+
+        run_sql(
+            &store,
+            format!("UPDATE review_jobs SET payload_json = '{payload}' WHERE job_id = 'p'"),
+        )
+        .await;
+        let other_policy = policy("sonnet");
+        store
+            .upsert_panel_head(&at, &other_policy, 2)
+            .await
+            .unwrap();
+        assert_eq!(store.panel_performance_record(&at).await.unwrap(), None);
         store.shutdown().await.unwrap();
     }
 }

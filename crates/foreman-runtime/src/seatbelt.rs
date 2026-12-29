@@ -196,6 +196,9 @@ pub struct SandboxPolicy {
     /// TCC-protected user folders) so `Sandbox.kext` returns `EPERM` before invoking `tccd`.
     #[serde(default)]
     pub deny_read_paths: Vec<PathBuf>,
+    /// Denies all network operations in the profile, including Unix-domain sockets.
+    #[serde(default)]
+    pub deny_network: bool,
     /// Optional Unix domain socket paths or directories expected for lane IPC (e.g. `/var/run/foreman`).
     ///
     /// Validated fail-closed during profile rendering for forward-compatibility; `(allow default)`
@@ -213,6 +216,7 @@ impl SandboxPolicy {
             session_dir: None,
             extra_write_paths: Vec::new(),
             deny_read_paths: Vec::new(),
+            deny_network: false,
             allowed_unix_sockets: Vec::new(),
         }
     }
@@ -238,6 +242,12 @@ impl SandboxPolicy {
     /// Appends an allowed Unix domain socket path or directory.
     pub fn with_allowed_unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.allowed_unix_sockets.push(path.into());
+        self
+    }
+
+    /// Denies all network operations, including network-outbound and Unix-domain sockets.
+    pub fn with_deny_network(mut self, deny: bool) -> Self {
+        self.deny_network = deny;
         self
     }
 
@@ -352,9 +362,10 @@ pub(crate) fn validate_and_resolve_sbpl_path(label: &str, path: &Path) -> Runtim
 /// hardlink and APFS clonefile escapes) while permitting minimal POSIX pseudo-devices and the
 /// canonicalized writable paths in `policy`. Also blocks `file-read-data` on macOS volume/automount
 /// roots, direct `mach-lookup` to `com.apple.tccd*`, and `file-read*` on `deny_read_paths` so
-/// `Sandbox.kext` returns `EPERM` without invoking `tccd`. Because `(allow default)` is active,
-/// `network-outbound` Unix-socket IPC remains permitted while `allowed_unix_sockets` paths are
-/// still validated fail-closed.
+/// `Sandbox.kext` returns `EPERM` without invoking `tccd`. A `workspace_path` nested inside a
+/// denied read path stays readable, with metadata access allowed on its intervening ancestors.
+/// Because `(allow default)` is active, `network-outbound` Unix-socket IPC remains permitted while
+/// `allowed_unix_sockets` paths are still validated fail-closed.
 ///
 /// Fails closed with [`RuntimeError::InvalidConfig`] if any configured path is relative,
 /// contains traversal (`..`), resolves to `"/"`, is non-UTF-8, or contains control characters,
@@ -362,11 +373,10 @@ pub(crate) fn validate_and_resolve_sbpl_path(label: &str, path: &Path) -> Runtim
 pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> RuntimeResult<String> {
     const VOLUME_DENY_PREFIXES: [&str; 3] = ["/Volumes", "/Network", "/System/Volumes/Data/home"];
 
+    let workspace =
+        validate_and_resolve_sbpl_path("sandbox.workspace_path", &policy.workspace_path)?;
     let mut writable = BTreeSet::new();
-    writable.insert(validate_and_resolve_sbpl_path(
-        "sandbox.workspace_path",
-        &policy.workspace_path,
-    )?);
+    writable.insert(workspace.clone());
     writable.insert(validate_and_resolve_sbpl_path(
         "sandbox.tmpdir",
         &policy.tmpdir,
@@ -403,8 +413,13 @@ pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> RuntimeResult<String> 
          (allow default)\n\
          (deny file-write* (subpath \"/\"))\n\
          (deny file-link (subpath \"/\"))\n\
-         (deny file-clone (subpath \"/\"))\n\
-         (deny file-read-data (with no-report)\n\
+         (deny file-clone (subpath \"/\"))\n",
+    );
+    if policy.deny_network {
+        sbpl.push_str("(deny network*)\n");
+    }
+    sbpl.push_str(
+        "(deny file-read-data (with no-report)\n\
            (subpath \"/Volumes\")\n\
            (subpath \"/Network\")\n\
            (subpath \"/System/Volumes/Data/home\")\n\
@@ -441,8 +456,54 @@ pub fn render_seatbelt_profile(policy: &SandboxPolicy) -> RuntimeResult<String> 
         "(deny file-read* (with no-report)",
         denied_reads.iter().map(String::as_str),
     );
+    append_read_override_rules(&mut sbpl, &workspace, &denied_reads);
 
     Ok(sbpl)
+}
+
+fn append_read_override_rules(sbpl: &mut String, workspace: &str, denied_reads: &BTreeSet<String>) {
+    let Some(ancestors) = workspace_read_overrides(workspace, denied_reads) else {
+        return;
+    };
+    append_subpath_block(sbpl, "(allow file-read*", [workspace]);
+    if ancestors.is_empty() {
+        return;
+    }
+    sbpl.push_str("(allow file-read-metadata\n");
+    for path in &ancestors {
+        let _ = writeln!(sbpl, "  (literal \"{path}\")");
+    }
+    sbpl.push_str(")\n");
+}
+
+fn workspace_read_overrides(
+    workspace: &str,
+    denied_reads: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let denied = denied_reads
+        .iter()
+        .filter(|denied| {
+            workspace != denied.as_str() && Path::new(workspace).starts_with(denied.as_str())
+        })
+        .max_by_key(|denied| Path::new(denied.as_str()).components().count())?;
+    let denied_path = Path::new(denied.as_str());
+    let mut ancestors = Vec::new();
+    let mut ancestor = Path::new(workspace).parent();
+    while let Some(path) = ancestor {
+        if !path.starts_with(denied_path) {
+            break;
+        }
+        if let Some(text) = path.to_str() {
+            ancestors.push(text.to_owned());
+        }
+        if path == denied_path {
+            break;
+        }
+        ancestor = path.parent();
+    }
+    ancestors.sort();
+    ancestors.dedup();
+    Some(ancestors)
 }
 
 fn append_subpath_block<'a>(
@@ -562,12 +623,67 @@ mod tests {
         assert_eq!(profile.matches(&denied_rule).count(), 1);
         assert!(!profile.contains("(allow file-read-data\n"));
         assert!(!profile.contains("network-outbound"));
+        assert!(!profile.contains("(deny network*)"));
+
+        let network_denied =
+            render_seatbelt_profile(&policy.clone().with_deny_network(true)).unwrap();
+        assert!(network_denied.contains("(allow default)\n(deny file-write* (subpath \"/\"))\n(deny file-link (subpath \"/\"))\n(deny file-clone (subpath \"/\"))\n(deny network*)\n"));
+        let round_trip: SandboxPolicy =
+            serde_json::from_str(&serde_json::to_string(&SandboxPolicy::new(&ws, &td)).unwrap())
+                .unwrap();
+        assert!(!round_trip.deny_network);
 
         let ext_policy = SandboxPolicy::new("/Volumes/WorkSSD/ws", "/Volumes/WorkSSD/tmp");
         let ext_profile = render_seatbelt_profile(&ext_policy).unwrap();
         assert!(ext_profile.contains(
             "(allow file-read-data\n  (subpath \"/Volumes/WorkSSD/tmp\")\n  (subpath \"/Volumes/WorkSSD/ws\")\n)\n"
         ));
+    }
+
+    #[test]
+    fn workspace_inside_denied_read_path_keeps_narrow_read_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("reviewer-home");
+        let workspace = home.join(".local/state/workspaces/job");
+        let tmpdir = tmp.path().join("tmp");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&tmpdir).unwrap();
+        let policy = SandboxPolicy::new(&workspace, &tmpdir).with_deny_read_path(&home);
+        let profile = render_seatbelt_profile(&policy).unwrap();
+        let canon_home = fs::canonicalize(&home).unwrap();
+        let canon_workspace = fs::canonicalize(&workspace).unwrap();
+        let deny_at = profile.find("(deny file-read* (with no-report)\n").unwrap();
+        let deny_end = profile[deny_at..].find("\n)\n").unwrap() + deny_at + 3;
+        assert!(
+            profile[deny_at..deny_end]
+                .contains(&format!("  (subpath \"{}\")\n", canon_home.display()))
+        );
+        let allow_rule = format!(
+            "(allow file-read*\n  (subpath \"{}\")\n)\n",
+            canon_workspace.display()
+        );
+        let allow_at = profile.find(&allow_rule).unwrap();
+        assert!(allow_at >= deny_end);
+        assert_eq!(profile.matches("(allow file-read*\n").count(), 1);
+        assert_eq!(
+            profile
+                .matches(&format!("(subpath \"{}\")", canon_home.display()))
+                .count(),
+            1
+        );
+        for ancestor in [
+            &home,
+            &home.join(".local"),
+            &home.join(".local/state"),
+            &home.join(".local/state/workspaces"),
+        ] {
+            let canon = fs::canonicalize(ancestor).unwrap();
+            assert!(
+                profile.contains(&format!("  (literal \"{}\")\n", canon.display())),
+                "missing metadata literal for {}",
+                canon.display()
+            );
+        }
     }
 
     #[test]

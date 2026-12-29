@@ -14,22 +14,40 @@ const MAX_FIELD_BYTES: usize = 20_000;
 /// GitHub lists edits newest first, so the last one holds the body as filed. Its neighbour proves
 /// the order.
 const CONTEXT_QUERY: &str = "query($owner: String!, $name: String!, $pr: Int!) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-    title body
-    closingIssuesReferences(first: 20) { totalCount nodes {
-      number title body repository { nameWithOwner }
-      parent { number title body }
-      userContentEdits(last: 2) { nodes { diff editedAt } }
-    } }
-  } }
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $pr) {
+      title body
+      closingIssuesReferences(first: 20) { totalCount pageInfo { hasNextPage endCursor } nodes {
+        number title body repository { nameWithOwner }
+        parent { number title body }
+        userContentEdits(last: 2) { nodes { diff editedAt } }
+      } }
+    }
+  }
+}";
+
+const CLOSING_ISSUES_QUERY: &str =
+    "query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      closingIssuesReferences(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number body repository { nameWithOwner } }
+      }
+    }
+  }
 }";
 
 /// Asked when GitHub withholds the PR because it refuses a linked issue.
 const PR_ONLY_QUERY: &str = "query($owner: String!, $name: String!, $pr: Int!) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-    title body
-    closingIssuesReferences { totalCount }
-  } }
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequest(number: $pr) {
+      title body
+      closingIssuesReferences { totalCount }
+    }
+  }
 }";
 
 /// Serialized as JSON for the reviewer model, so no text can pass for another field.
@@ -39,6 +57,12 @@ pub struct ReviewContext {
     description: String,
     linked_issues: Vec<LinkedIssue>,
     unreadable_linked_issues: usize,
+    #[serde(skip)]
+    default_branch: Option<String>,
+    #[serde(skip)]
+    performance_issue_bodies: Vec<(u64, String)>,
+    #[serde(skip)]
+    performance_page: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -75,7 +99,13 @@ struct ContextData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RepositoryNode {
+    #[serde(default)]
+    default_branch_ref: Option<DefaultBranchRefNode>,
     pull_request: PullNode,
+}
+#[derive(Deserialize)]
+struct DefaultBranchRefNode {
+    name: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,7 +118,46 @@ struct PullNode {
 #[serde(rename_all = "camelCase")]
 struct IssueConnection {
     total_count: usize,
+    #[serde(default)]
+    page_info: Option<PageInfo>,
     nodes: Option<Vec<Option<IssueNode>>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+    #[serde(default)]
+    end_cursor: Option<String>,
+}
+#[derive(Deserialize)]
+struct ClosingIssuesPageData {
+    repository: ClosingIssuesRepository,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssuesRepository {
+    pull_request: ClosingIssuesPull,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssuesPull {
+    closing_issues_references: Option<ClosingIssuesConnection>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssuesConnection {
+    #[serde(default)]
+    page_info: Option<PageInfo>,
+    #[serde(default)]
+    nodes: Option<Vec<Option<ClosingIssueNode>>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingIssueNode {
+    number: u64,
+    body: String,
+    repository: RepoName,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,26 +220,74 @@ impl ReviewContext {
                 .await?;
             context = Self::from_data(repo, data);
         }
-        context.ok_or(GitHubError::GraphQlEmptyData)
+        let mut context = context.ok_or(GitHubError::GraphQlEmptyData)?;
+        while let Some(after) = context.performance_page.take() {
+            let page_variables = json!({ "owner": owner, "name": name, "pr": pr, "after": after });
+            let (page, errors) = github
+                .graphql_partial::<_, ClosingIssuesPageData>(
+                    token,
+                    CLOSING_ISSUES_QUERY,
+                    &page_variables,
+                    RequestOptions::default(),
+                )
+                .await?;
+            if !errors.iter().all(is_refused_linked_issue) {
+                return Err(GitHubError::GraphQl { errors });
+            }
+            let Some(page) = page else {
+                break;
+            };
+            context.append_performance_page(repo, page);
+        }
+        Ok(context)
     }
 
     /// Returns nothing when GitHub withheld the list of linked issues.
     fn from_data(repo: &str, data: ContextData) -> Option<Self> {
-        let pull = data.repository.pull_request;
-        let linked = pull.closing_issues_references?;
-        let linked_issues: Vec<_> = linked
-            .nodes
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|node| LinkedIssue::from_node(repo, node))
-            .collect();
+        let RepositoryNode {
+            default_branch_ref,
+            pull_request: pull,
+        } = data.repository;
+        let IssueConnection {
+            total_count,
+            page_info,
+            nodes,
+        } = pull.closing_issues_references?;
+        let performance_page = page_info
+            .filter(|page| page.has_next_page)
+            .and_then(|page| page.end_cursor);
+        let mut linked_issues = Vec::new();
+        let mut performance_issue_bodies = Vec::new();
+        for node in nodes.into_iter().flatten().flatten() {
+            if node.repository.name_with_owner.eq_ignore_ascii_case(repo) {
+                performance_issue_bodies.push((node.number, node.body.clone()));
+            }
+            linked_issues.push(LinkedIssue::from_node(repo, node));
+        }
         Some(Self {
             title: pull.title,
             description: pull.body,
-            unreadable_linked_issues: linked.total_count.saturating_sub(linked_issues.len()),
+            unreadable_linked_issues: total_count.saturating_sub(linked_issues.len()),
             linked_issues,
+            default_branch: default_branch_ref.map(|branch| branch.name),
+            performance_issue_bodies,
+            performance_page,
         })
+    }
+
+    fn append_performance_page(&mut self, repo: &str, page: ClosingIssuesPageData) {
+        let Some(linked) = page.repository.pull_request.closing_issues_references else {
+            return;
+        };
+        for node in linked.nodes.into_iter().flatten().flatten() {
+            if node.repository.name_with_owner.eq_ignore_ascii_case(repo) {
+                self.performance_issue_bodies.push((node.number, node.body));
+            }
+        }
+        self.performance_page = linked
+            .page_info
+            .filter(|page| page.has_next_page)
+            .and_then(|page| page.end_cursor);
     }
 
     #[cfg(test)]
@@ -185,14 +302,26 @@ impl ReviewContext {
         &self.description
     }
 
+    pub(crate) fn default_branch_name(&self) -> Option<&str> {
+        self.default_branch.as_deref()
+    }
+
+    pub(crate) fn performance_issue_bodies(&self) -> &[(u64, String)] {
+        &self.performance_issue_bodies
+    }
+
     /// The JSON the reviewer model reads, with long fields shortened until it fits
     /// [`MAX_CONTEXT_BYTES`].
     pub fn render(&self) -> String {
-        let mut limit = MAX_FIELD_BYTES;
+        self.render_with_limit(MAX_CONTEXT_BYTES)
+    }
+
+    pub(crate) fn render_with_limit(&self, max_bytes: usize) -> String {
+        let mut limit = MAX_FIELD_BYTES.min(max_bytes);
         loop {
             let text = serde_json::to_string_pretty(&self.clipped(limit))
                 .unwrap_or_else(|_| "{}".to_owned());
-            if text.len() <= MAX_CONTEXT_BYTES || limit == 0 {
+            if text.len() <= max_bytes || limit == 0 {
                 return text;
             }
             limit = limit * 3 / 4;
@@ -226,6 +355,9 @@ impl ReviewContext {
                 })
                 .collect(),
             unreadable_linked_issues: self.unreadable_linked_issues,
+            default_branch: None,
+            performance_issue_bodies: Vec::new(),
+            performance_page: None,
         }
     }
 
@@ -472,5 +604,69 @@ mod tests {
         assert_eq!(summary.matches("#7").count(), 1, "{summary}");
         assert_eq!(summary.matches("other/repo#8").count(), 2, "{summary}");
         assert!(summary.contains('3'), "{summary}");
+    }
+
+    #[test]
+    fn exposes_default_branch_and_uncapped_same_repository_issue_bodies() {
+        let raw = format!("{}\nTAIL", "λ".repeat(20_000));
+        let data = json!({"repository": {
+            "defaultBranchRef": {"name": "main"},
+            "pullRequest": {
+                "title": "t", "body": "b",
+                "closingIssuesReferences": {"totalCount": 2, "nodes": [
+                    issue(7, "acme/app", &raw, json!([])),
+                    issue(8, "other/repo", "foreign", json!([]))
+                ]}
+            }
+        }});
+        let ctx =
+            ReviewContext::from_data("Acme/App", serde_json::from_value(data).unwrap()).unwrap();
+        assert_eq!(ctx.default_branch_name(), Some("main"));
+        assert_eq!(ctx.performance_issue_bodies(), [(7, raw.clone())]);
+        let rendered = ctx.render();
+        assert!(rendered.len() <= MAX_CONTEXT_BYTES);
+        assert_eq!(context("b", 0, json!([])).default_branch_name(), None);
+        assert!(
+            context("b", 0, json!([]))
+                .performance_issue_bodies()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn performance_extraction_follows_closing_issue_pagination() {
+        let first: Vec<Value> = (1..=20)
+            .map(|n| issue(n, "acme/app", "body", json!([])))
+            .collect();
+        let data = json!({"repository": {
+            "defaultBranchRef": {"name": "main"},
+            "pullRequest": {
+                "title": "t", "body": "b",
+                "closingIssuesReferences": {
+                    "totalCount": 22,
+                    "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
+                    "nodes": first
+                }
+            }
+        }});
+        let mut ctx =
+            ReviewContext::from_data("Acme/App", serde_json::from_value(data).unwrap()).unwrap();
+        assert_eq!(ctx.performance_issue_bodies.len(), 20);
+        assert_eq!(ctx.performance_page.as_deref(), Some("cursor-1"));
+        let page = json!({"repository": {"pullRequest": {"closingIssuesReferences": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [
+                {"number": 21, "body": "twenty-one", "repository": {"nameWithOwner": "acme/app"}},
+                {"number": 9, "body": "foreign", "repository": {"nameWithOwner": "other/repo"}}
+            ]
+        }}}});
+        ctx.append_performance_page("Acme/App", serde_json::from_value(page).unwrap());
+        assert_eq!(ctx.performance_issue_bodies.len(), 21);
+        assert_eq!(
+            ctx.performance_issue_bodies.last(),
+            Some(&(21, "twenty-one".to_owned()))
+        );
+        assert_eq!(ctx.performance_page, None);
+        assert_eq!(ctx.linked_issues.len(), 20);
     }
 }

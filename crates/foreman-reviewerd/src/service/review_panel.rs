@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -22,7 +22,8 @@ use crate::config::ReviewerProfile;
 use crate::context::{ReviewContext, clip_middle};
 use crate::decision::{DiffGrowth, LoopStopCause, after_review};
 use crate::history::{OpenFinding, SettledReview, argued_before, open_findings, settle_review};
-use crate::prompt::{ReviewTask, build_verification_prompt};
+use crate::performance::{self, CaptureEnvironment, CaptureInterrupted, PerformanceCapture};
+use crate::prompt::{PromptContext, ReviewTask, build_verification_prompt};
 use crate::rpc::{
     ERR_BACKEND_ERROR, ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_ROLES_FILE, ReviewPanelSummary, ReviewTrackSummary, parse_review_params,
@@ -216,8 +217,7 @@ impl ReviewRun<'_> {
                 .await
                 .map_err(store_failed)?;
         }
-        let (context, credentials) = self.fetch_inputs(&prepared, &mut cancel).await?;
-        self.telemetry.enter(ReviewPhase::WorkspacePrep).await;
+        let (context, credentials, performance) = self.fetch_inputs(&prepared, &mut cancel).await?;
         let inputs = ReviewMaterials {
             prepared: &prepared,
             context: &context,
@@ -226,6 +226,7 @@ impl ReviewRun<'_> {
                 .review_tracked_files(self.track, &prepared.workspace, &mut cancel)
                 .await?,
             credentials,
+            performance: performance.as_ref(),
         };
         self.telemetry.enter(ReviewPhase::Backend).await;
         let (out, verification) = match &task {
@@ -265,6 +266,61 @@ impl ReviewRun<'_> {
         );
     }
 
+    async fn capture_performance(
+        &self,
+        prepared: &PreparedReview,
+        context: &ReviewContext,
+        cancel: &mut watch::Receiver<Option<String>>,
+    ) -> Result<Option<PerformanceCapture>, JobFailure> {
+        if !self.track.is_primary() {
+            return Ok(None);
+        }
+        let mut record = performance::extract(context.performance_issue_bodies());
+        if record.obligations.is_empty() {
+            return Ok(None);
+        }
+        let default_branch = context.default_branch_name();
+        let mut captures = BTreeMap::new();
+        if default_branch != Some(self.params.base_ref_name.as_str()) {
+            performance::mark_open(&mut record, "base-not-default");
+        } else if performance::has_open(&record) {
+            let branch = default_branch.unwrap_or_default();
+            let fetch = async {
+                Ok::<_, std::convert::Infallible>(
+                    self.svc
+                        .fetch_default_branch_declaration(
+                            &prepared.token,
+                            &self.params.repo,
+                            branch,
+                        )
+                        .await
+                        .ok()
+                        .flatten(),
+                )
+            };
+            let declaration = run_cancellable(cancel, fetch, |never| match never {}).await?;
+            let jobs = performance::plan_captures(&mut record, declaration.as_deref());
+            let environment = CaptureEnvironment {
+                workspaces: &self.svc.workspaces,
+                reviewer_home: &self.svc.config.reviewer_home,
+                slug: self.slug,
+                pr: self.params.pr,
+                job_id: &self.job.job_id,
+                head_sha: &prepared.anchor.head_sha,
+                base_sha: &prepared.anchor.base_sha,
+                token: Some(&prepared.token),
+            };
+            match performance::run_captures(&mut record, jobs, &environment, cancel).await {
+                Ok(captured) => captures = captured,
+                Err(CaptureInterrupted::Cancelled(reason)) => {
+                    return Err(JobFailure::cancelled(reason));
+                }
+            }
+        }
+        let prompt = performance::render_prompt(&record, &captures);
+        Ok(Some(PerformanceCapture { record, prompt }))
+    }
+
     fn record_diff_growth(&self, payload: &JobPayload) {
         let Some(DiffGrowth {
             initial_lines,
@@ -293,7 +349,14 @@ impl ReviewRun<'_> {
         &self,
         prepared: &PreparedReview,
         cancel: &mut watch::Receiver<Option<String>>,
-    ) -> Result<(ReviewContext, HashMap<String, SecretString>), JobFailure> {
+    ) -> Result<
+        (
+            ReviewContext,
+            HashMap<String, SecretString>,
+            Option<PerformanceCapture>,
+        ),
+        JobFailure,
+    > {
         let (svc, params) = (self.svc, self.params);
         self.telemetry.enter(ReviewPhase::ContextFetch).await;
         let context = run_cancellable(
@@ -309,7 +372,9 @@ impl ReviewRun<'_> {
             .map_err(|error| JobFailure::failed(ERR_BROKER_ERROR, error.to_string()))?
             .env;
         self.telemetry.protect_all(&credentials);
-        Ok((context, credentials))
+        self.telemetry.enter(ReviewPhase::WorkspacePrep).await;
+        let performance = self.capture_performance(prepared, &context, cancel).await?;
+        Ok((context, credentials, performance))
     }
 
     fn settle(
@@ -362,6 +427,7 @@ impl ReviewRun<'_> {
             review_mode: inputs.task.mode().cloned(),
             changed_lines: inputs.task.changed_lines(),
             verification,
+            performance: inputs.performance.map(PerformanceCapture::record).cloned(),
         };
         if svc.ensure_readable(&summary, &payload).is_err()
             && let Some(decision) = payload.decision.as_mut()
@@ -434,9 +500,17 @@ impl ReviewRun<'_> {
             svc, job, params, ..
         } = *self;
         let setup = inputs.prepared;
-        let prompt =
-            build_verification_prompt(params, &setup.anchor, inputs.context, diff, candidates)
-                .with_tracked_files(inputs.tracked_files.as_ref());
+        let prompt = build_verification_prompt(
+            params,
+            &setup.anchor,
+            PromptContext {
+                context: inputs.context,
+                performance: inputs.performance.map(PerformanceCapture::prompt),
+            },
+            diff,
+            candidates,
+        )
+        .with_tracked_files(inputs.tracked_files.as_ref());
         let id = format!("{}-verifier", job.job_id);
         let request = svc.backend_request(
             (self.track, id, Question::Verification),

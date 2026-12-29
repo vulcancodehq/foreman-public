@@ -24,6 +24,7 @@ use crate::store::{
 };
 
 const PAIR_REVIEW_CHECK: &str = "Pair review";
+const FILE_AT_REF_QUERY: &str = "query($owner: String!, $repo: String!, $expr: String!) { repository(owner: $owner, name: $repo) { object(expression: $expr) { ... on Blob { text isTruncated } } } }";
 pub(super) const CHECK_FINALIZE_WAIT: Duration = Duration::from_secs(2);
 const MAX_CHECK_RUN_PAGES: usize = 5;
 const MAX_FINAL_PR_READS: usize = 4;
@@ -36,15 +37,21 @@ pub(super) struct PullHead {
     pub(super) is_cross_repository: bool,
 }
 
+pub(super) struct CheckOutput<'a> {
+    pub(super) title: &'a str,
+    pub(super) summary: &'a str,
+    pub(super) text: &'a str,
+}
+
 pub(super) struct CheckWrite<'a> {
     /// `None` keeps the check open.
     pub(super) conclusion: Option<&'static str>,
-    pub(super) output: (&'a str, &'a str),
+    pub(super) output: CheckOutput<'a>,
 }
 
 impl CheckWrite<'_> {
     fn body(&self) -> Value {
-        let mut body = json!({ "status": "in_progress", "output": check_output(self.output) });
+        let mut body = json!({ "status": "in_progress", "output": check_output(&self.output) });
         if let Some(conclusion) = self.conclusion {
             body["status"] = json!("completed");
             body["conclusion"] = json!(conclusion);
@@ -54,6 +61,41 @@ impl CheckWrite<'_> {
 }
 
 impl ReviewerService {
+    pub(super) async fn fetch_default_branch_declaration(
+        &self,
+        token: &SecretString,
+        repo: &str,
+        default_branch: &str,
+    ) -> Result<Option<String>, GitHubError> {
+        let Some((owner, name)) = repo.split_once('/') else {
+            return Ok(None);
+        };
+        let data: Value = self
+            .github
+            .graphql(
+                token,
+                FILE_AT_REF_QUERY,
+                &json!({
+                    "owner": owner,
+                    "repo": name,
+                    "expr": format!("{default_branch}:.github/foreman.yml"),
+                }),
+                RequestOptions::default(),
+            )
+            .await?;
+        if data
+            .pointer("/repository/object/isTruncated")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        Ok(data
+            .pointer("/repository/object/text")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned))
+    }
+
     pub(super) async fn fetch_pull_head(
         &self,
         token: &SecretString,
@@ -394,7 +436,11 @@ impl ReviewerService {
                 .map_err(|e| e.to_string())?;
             let check = CheckWrite {
                 conclusion: Some("failure"),
-                output: (&title, &summary),
+                output: CheckOutput {
+                    title: title.as_str(),
+                    summary: summary.as_str(),
+                    text: "",
+                },
             };
             self.update_check(&token.token, (&job.repo, check_run_id), &check)
                 .await
@@ -431,11 +477,15 @@ fn failed_check_details(code: &str) -> &'static str {
     }
 }
 
-fn check_output((title, summary): (&str, &str)) -> Value {
-    json!({
-        "title": clip(title, MAX_TITLE_BYTES),
-        "summary": clip(summary, MAX_GITHUB_TEXT_BYTES),
-    })
+fn check_output(output: &CheckOutput<'_>) -> Value {
+    let mut body = json!({
+        "title": clip(output.title, MAX_TITLE_BYTES),
+        "summary": clip(output.summary, MAX_GITHUB_TEXT_BYTES),
+    });
+    if !output.text.is_empty() {
+        body["text"] = json!(clip(output.text, MAX_GITHUB_TEXT_BYTES));
+    }
+    body
 }
 
 fn is_unprocessable(error: &GitHubError) -> bool {

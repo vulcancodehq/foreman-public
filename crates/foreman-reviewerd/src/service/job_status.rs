@@ -324,6 +324,7 @@ fn job_to_result(j: ReviewJobRecord) -> JobResultResponse {
         pending_replies: shown_replies(payload.pending_replies),
         review_mode: payload.review_mode,
         verification: payload.verification,
+        performance: payload.performance,
         review_url: j.review_url,
         check_run_id: j.check_run_id,
         error_code: j.error_code,

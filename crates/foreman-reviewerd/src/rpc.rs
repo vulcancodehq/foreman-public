@@ -23,8 +23,8 @@ use crate::comparison::{PerformanceGateOutcome, PerformanceIssueDeclaration};
 use crate::decision::LoopDecision;
 use crate::split::ModeSelection;
 use crate::store::{
-    FindingDisposition, FindingResolution, JobKind, JobState, ReviewFinding, ReviewScope,
-    ReviewVerdict, VerifiedCandidate,
+    FindingDisposition, FindingResolution, JobKind, JobState, PerformanceRecord, ReviewFinding,
+    ReviewScope, ReviewVerdict, VerifiedCandidate,
 };
 
 pub const ERR_FORBIDDEN_OVERRIDE: &str = "forbidden_override";
@@ -302,6 +302,8 @@ pub struct JobResultResponse {
     /// The verifier's decision on each candidate finding of a split review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification: Vec<VerifiedCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<PerformanceRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

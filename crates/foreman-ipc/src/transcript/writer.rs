@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use foreman_protocol::OutputStream;
 use foreman_protocol::observability::CaptureStatus;
 use foreman_protocol::redact::{
-    FragmentReason, MAX_ENCODED_RECORD_BYTES, MAX_RAW_LINE_BYTES, RecordSink, SecretScrubber,
-    StreamingLineScrubber, SuppressedReason, WithheldOutput, WithheldReason,
+    FragmentReason, MAX_ENCODED_RECORD_BYTES, MAX_RAW_LINE_BYTES, Omission, RecordSink,
+    SecretScrubber, StreamingLineScrubber, SuppressedReason, WithheldOutput, WithheldReason,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -32,6 +32,8 @@ struct State {
     size: u64,
     captured_bytes: u64,
     dropped_bytes: u64,
+    /// Inspected and left out on purpose, which is not a loss.
+    omitted_bytes: u64,
     /// Output of unknown size is missing.
     lost: bool,
     halted: Option<Halt>,
@@ -121,6 +123,7 @@ impl Transcript {
             size: 0,
             captured_bytes: 0,
             dropped_bytes: 0,
+            omitted_bytes: 0,
             lost: false,
             halted: None,
             closed: false,
@@ -149,10 +152,22 @@ impl Transcript {
         (self.now_ms)()
     }
 
+    /// Changes the totals, which are final once the transcript is closed.
+    fn account(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state();
+        if !state.closed {
+            change(&mut state);
+        }
+    }
+
     fn encode(&self, tags: &Map<String, Value>, body: Body<'_>) -> Vec<u8> {
+        Self::encode_at(self.now_ms(), tags, body)
+    }
+
+    fn encode_at(ts_ms: i64, tags: &Map<String, Value>, body: Body<'_>) -> Vec<u8> {
         let record = Record {
             v: 1,
-            ts_ms: self.now_ms(),
+            ts_ms,
             tags,
             body,
         };
@@ -161,26 +176,39 @@ impl Transcript {
         line
     }
 
-    fn write_meta(&self, tags: &Map<String, Value>, event: &str, fields: Map<String, Value>) {
+    /// Calls `account` with whether the record was written, unless the transcript is closed.
+    fn write_meta(
+        &self,
+        tags: &Map<String, Value>,
+        event: &str,
+        fields: Map<String, Value>,
+        account: impl FnOnce(&mut State, bool),
+    ) {
         let record = self.encode(tags, Body::Meta { event, fields });
-        let fits = record.len() <= MAX_ENCODED_RECORD_BYTES;
-        if !fits || !self.state().append(&record, self.max_bytes) {
+        let mut written = false;
+        self.account(|state| {
+            written =
+                record.len() <= MAX_ENCODED_RECORD_BYTES && state.append(&record, self.max_bytes);
+            account(state, written);
+        });
+        if !written {
             self.reach_cap();
         }
     }
 
-    fn write_output(&self, record: &[u8], raw_bytes: u64) {
+    /// Writes a record that stands for `raw_bytes` of output, without the `omitted` part of them.
+    fn write_output(&self, record: &[u8], raw_bytes: u64, omitted: u64) {
         let limit = self.max_bytes.saturating_sub(META_RESERVE_BYTES);
-        let written = {
-            let mut state = self.state();
-            let written = state.halted.is_none() && state.append(record, limit);
+        let mut written = false;
+        self.account(|state| {
+            written = state.halted.is_none() && state.append(record, limit);
             if written {
-                state.captured_bytes += raw_bytes;
+                state.captured_bytes += raw_bytes - omitted;
+                state.omitted_bytes += omitted;
             } else {
                 state.dropped_bytes += raw_bytes;
             }
-            written
-        };
+        });
         if !written {
             self.reach_cap();
         }
@@ -201,16 +229,15 @@ impl Transcript {
 
     /// Ends the transcript. Producers that still run can no longer write to it.
     pub fn close(&self) -> TranscriptResult {
-        let status = self.state().status();
-        let fields = Map::from_iter([("capture_status".to_owned(), status.as_str().into())]);
-        let end = self.encode(
-            &Map::new(),
-            Body::Meta {
-                event: "transcript_end",
-                fields,
-            },
-        );
+        let ts_ms = self.now_ms();
         let mut state = self.state();
+        let status = state.status();
+        let fields = Map::from_iter([
+            ("capture_status".to_owned(), status.as_str().into()),
+            ("bytes_omitted".to_owned(), state.omitted_bytes.into()),
+        ]);
+        let event = "transcript_end";
+        let end = Self::encode_at(ts_ms, &Map::new(), Body::Meta { event, fields });
         state.append(&end, self.max_bytes);
         state.closed = true;
         let opened = state.file.take().is_some() || state.size > 0;
@@ -309,14 +336,16 @@ impl TranscriptScope {
     pub fn event(&self, event: &'static str, values: Value) {
         if let Some(scope) = &self.0 {
             let values = fields(&scope.secrets, values);
-            scope.transcript.write_meta(&scope.tags, event, values);
+            scope
+                .transcript
+                .write_meta(&scope.tags, event, values, |_, _| {});
         }
     }
 
     /// Records that output of unknown size is missing.
     pub fn lose_output(&self) {
         if let Some(scope) = &self.0 {
-            scope.transcript.state().lost = true;
+            scope.transcript.account(|state| state.lost = true);
         }
     }
 
@@ -350,7 +379,9 @@ impl Scope {
         let mut rest = captured.bytes;
         while !rest.is_empty() {
             if self.transcript.state().halted.is_some() {
-                self.transcript.state().dropped_bytes += rest.len() as u64;
+                let bytes = rest.len() as u64;
+                self.transcript
+                    .account(|state| state.dropped_bytes += bytes);
                 return lines.finish(true, &mut sink);
             }
             let (chunk, later) = rest.split_at(rest.len().min(MAX_RAW_LINE_BYTES));
@@ -359,7 +390,7 @@ impl Scope {
         }
         let whole = end == OutputEnd::Exited && !captured.truncated;
         if whole && ends_with_json_document(captured.bytes) {
-            lines.push(b"\n", &mut sink);
+            lines.complete_last_line(&mut sink);
         }
         lines.finish(!whole, &mut sink);
     }
@@ -400,23 +431,54 @@ impl RecordSink for &Scope {
     }
 
     fn append(&mut self, record: Vec<u8>, raw_bytes: u64) {
-        self.transcript.write_output(&record, raw_bytes);
+        self.transcript.write_output(&record, raw_bytes, 0);
+    }
+
+    fn append_compacted(&mut self, record: Vec<u8>, raw_bytes: u64, omitted: u64) {
+        self.transcript.write_output(&record, raw_bytes, omitted);
     }
 
     fn withheld(&mut self, source: OutputStream, output: WithheldOutput, raw_bytes: u64) {
-        self.transcript.state().dropped_bytes += raw_bytes;
         let (event, reason) = describe(output);
-        let source = match source {
-            OutputStream::Stdout => "stdout",
-            OutputStream::Stderr => "stderr",
-        };
-        let fields = Map::from_iter([
-            ("source".to_owned(), source.into()),
-            ("reason".to_owned(), reason.into()),
-            ("dropped_bytes".to_owned(), raw_bytes.into()),
-        ]);
-        self.transcript.write_meta(&self.tags, event, fields);
+        let fields = missing(source, reason, "dropped_bytes", raw_bytes);
+        self.transcript
+            .write_meta(&self.tags, event, fields, |state, _| {
+                state.dropped_bytes += raw_bytes;
+            });
     }
+
+    fn omit(&mut self, source: OutputStream, omission: Omission, raw_bytes: u64) -> bool {
+        let transcript = &self.transcript;
+        match omission {
+            Omission::ThinkingTokens => {
+                transcript.account(|state| state.omitted_bytes += raw_bytes);
+            }
+            Omission::OversizedRecord => {
+                let fields = missing(source, "oversized_record", "omitted_bytes", raw_bytes);
+                transcript.write_meta(&self.tags, "record_omitted", fields, |state, written| {
+                    if written {
+                        state.omitted_bytes += raw_bytes;
+                    } else {
+                        state.dropped_bytes += raw_bytes;
+                    }
+                });
+            }
+        }
+        true
+    }
+}
+
+/// Tells which output a metadata record stands for.
+fn missing(source: OutputStream, reason: &str, counter: &str, bytes: u64) -> Map<String, Value> {
+    let source = match source {
+        OutputStream::Stdout => "stdout",
+        OutputStream::Stderr => "stderr",
+    };
+    Map::from_iter([
+        ("source".to_owned(), source.into()),
+        ("reason".to_owned(), reason.into()),
+        (counter.to_owned(), bytes.into()),
+    ])
 }
 
 fn describe(output: WithheldOutput) -> (&'static str, &'static str) {
@@ -452,6 +514,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
+    use foreman_protocol::redact::sink_cases::sink_cases;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -673,6 +736,116 @@ mod tests {
         });
         for stream in ["stdout", "stderr"] {
             assert_eq!(fixture.texts("p", stream), ["ok"]);
+        }
+    }
+
+    #[test]
+    fn missing_output_is_accounted_as_omitted_or_dropped() {
+        for case in sink_cases(SECRET) {
+            let name = case.name;
+            let fixture = Fixture::new(1 << 22);
+            let stream = |bytes| CapturedStream {
+                bytes,
+                truncated: false,
+            };
+            fixture.scope("p").output(CapturedOutput {
+                stdout: stream(&case.output),
+                stderr: stream(b"{\"n\":1}"),
+                end: OutputEnd::Exited,
+            });
+            let result = fixture.transcript.close();
+            assert_eq!(fixture.texts("p", "stdout"), case.texts, "{name}");
+            assert_eq!(fixture.texts("p", "stderr"), [r#"{"n":1}"#], "{name}");
+            let mut events = fixture.events();
+            assert_eq!(events.pop().unwrap(), "transcript_end");
+            assert_eq!(events, case.events, "{name}");
+            assert_eq!(result.bytes_dropped, Some(case.bytes_dropped), "{name}");
+            let status = if case.bytes_dropped > 0 {
+                CaptureStatus::Partial
+            } else {
+                CaptureStatus::Complete
+            };
+            assert_eq!(result.status, status, "{name}");
+            let records = fixture.records();
+            let end = records.last().unwrap();
+            assert_eq!(end["bytes_omitted"], case.bytes_omitted, "{name}");
+            let marked = records.iter().filter(|r| r["event"] == "record_omitted");
+            assert!(marked.clone().all(|r| r["reason"] == "oversized_record"
+                && r["source"] == "stdout"
+                && r["omitted_bytes"].as_u64() > Some(0)));
+            let captured = fixture.transcript.state().captured_bytes;
+            let total = captured + case.bytes_dropped + case.bytes_omitted;
+            assert_eq!(total, case.output.len() as u64 + 7, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_last_line_without_a_newline_is_accounted_without_one() {
+        let tick = r#"{"type":"system","subtype":"thinking_tokens"}"#;
+        let long = json!({"text": "x".repeat(MAX_RAW_LINE_BYTES)}).to_string();
+        let result = json!({"tool_result": "x".repeat(MAX_RAW_LINE_BYTES)}).to_string();
+        for (line, omitted) in [
+            (tick, tick.len()),
+            (&long, long.len()),
+            (&result, MAX_RAW_LINE_BYTES - 1024),
+            (r#"{"n":1}"#, 0),
+        ] {
+            for newline in ["", "\n"] {
+                let fixture = Fixture::new(1 << 22);
+                let output = format!("{line}{newline}");
+                fixture.scope("p").output(exited(&output, ""));
+                let captured = fixture.transcript.state().captured_bytes;
+                let result = fixture.transcript.close();
+                let whole_record = omitted == line.len();
+                let omitted = omitted + if whole_record { newline.len() } else { 0 };
+                let records = fixture.records();
+                assert_eq!(records.last().unwrap()["bytes_omitted"], omitted);
+                assert_eq!(captured + omitted as u64, output.len() as u64);
+                assert_eq!(result.bytes_dropped, Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_record_counts_every_omission_before_it_and_none_after_it() {
+        let tick = "{\"type\":\"system\",\"subtype\":\"thinking_tokens\"}\n";
+        let long = "x".repeat(MAX_RAW_LINE_BYTES);
+        let marked = format!("{long}\n");
+        let compacted = format!("{}\n", json!({"tool_result": long}));
+        for (output, omitted) in [
+            (tick, tick.len()),
+            (&marked, marked.len()),
+            (&compacted, MAX_RAW_LINE_BYTES - 1024),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("transcripts");
+            let late: Arc<Mutex<Option<TranscriptScope>>> = Arc::default();
+            let producer = Arc::clone(&late);
+            let last_output = output.to_owned();
+            let clock = move || {
+                let scope = producer.lock().unwrap().take();
+                if let Some(scope) = scope {
+                    scope.output(exited(&last_output, ""));
+                }
+                7
+            };
+            let transcript =
+                Transcript::open(&TranscriptDir::new(root.clone()), ID, 1 << 22, clock);
+            let secrets = Arc::new(SecretScrubber::new([]));
+            let scope = TranscriptScope::new(transcript.clone(), json!({}), secrets);
+            *late.lock().unwrap() = Some(scope.clone());
+            let result = transcript.close();
+            let path = root.join(format!("{ID}.jsonl"));
+            let stored = fs::read_to_string(&path).unwrap();
+            let end: Value = serde_json::from_str(stored.lines().last().unwrap()).unwrap();
+            assert_eq!(end["event"], "transcript_end");
+            assert_eq!(end["bytes_omitted"], omitted);
+            assert_eq!(result.bytes_dropped, Some(0));
+            scope.output(exited(output, "late"));
+            scope.lose_output();
+            assert_eq!(fs::read_to_string(&path).unwrap(), stored);
+            assert_eq!(transcript.close().status, result.status);
+            assert_eq!(transcript.state().omitted_bytes, omitted as u64);
         }
     }
 

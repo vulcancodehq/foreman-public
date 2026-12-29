@@ -13,7 +13,7 @@ use foreman_protocol::observability::{
     CaptureStatus, MAX_LANE_LOG_BYTES, StartFailureStage, lane_log_file_name,
 };
 use foreman_protocol::redact::{
-    FragmentReason, RecordSink, SecretScrubber, StreamingLineScrubber, SuppressedReason,
+    FragmentReason, Omission, RecordSink, SecretScrubber, StreamingLineScrubber, SuppressedReason,
     WithheldOutput, WithheldReason,
 };
 use foreman_runtime::{OutputChunk, OutputStream};
@@ -268,6 +268,8 @@ pub(super) struct CaptureEnd {
 #[derive(Default)]
 struct Progress {
     captured_bytes: u64,
+    /// Inspected and left out on purpose, which is not a loss.
+    omitted_bytes: u64,
     write_failed: bool,
     /// Set when the generation's result was reported without its writer, which must stop writing.
     abandoned: bool,
@@ -340,7 +342,8 @@ impl GenerationCapture {
             bytes_captured,
             bytes_dropped: offered
                 .saturating_add(end.pipe_dropped_bytes)
-                .saturating_sub(bytes_captured),
+                .saturating_sub(bytes_captured)
+                .saturating_sub(progress.omitted_bytes),
         }
     }
 }
@@ -397,17 +400,24 @@ enum MetaEvent<'a> {
         source: OutputStream,
         dropped_bytes: u64,
     },
+    RecordOmitted {
+        reason: SuppressedReason,
+        source: OutputStream,
+        omitted_bytes: u64,
+    },
     CapReached {
         max_bytes: u64,
     },
     CaptureInterrupted {
         bytes_captured: u64,
         bytes_dropped: u64,
+        bytes_omitted: u64,
     },
     GenerationEnd {
         capture_status: CaptureStatus,
         bytes_captured: u64,
         bytes_dropped: u64,
+        bytes_omitted: u64,
     },
 }
 
@@ -527,18 +537,23 @@ impl Recorder {
         for line in &mut lines {
             line.finish(lossy, &mut self);
         }
-        let bytes_captured = lock(&self.progress).captured_bytes;
+        let (bytes_captured, bytes_omitted) = {
+            let progress = lock(&self.progress);
+            (progress.captured_bytes, progress.omitted_bytes)
+        };
         let bytes_dropped = self.dropped;
         if end.reason == EndReason::Interrupted {
             self.write_meta(MetaEvent::CaptureInterrupted {
                 bytes_captured,
                 bytes_dropped,
+                bytes_omitted,
             });
         } else {
             self.write_meta(MetaEvent::GenerationEnd {
                 capture_status: self.status(end),
                 bytes_captured,
                 bytes_dropped,
+                bytes_omitted,
             });
         }
         CaptureResult {
@@ -575,9 +590,9 @@ impl Recorder {
         lock(&self.progress).abandoned
     }
 
-    /// Returns whether the record, which stands for `raw_bytes` of output, was written. A failed
-    /// write ends the generation's log.
-    fn write(&mut self, record: &[u8], limit: u64, raw_bytes: u64) -> bool {
+    /// Returns whether the record, which stands for `captured` and `omitted` bytes of output, was
+    /// written. A failed write ends the generation's log.
+    fn write(&mut self, record: &[u8], limit: u64, captured: u64, omitted: u64) -> bool {
         if self.halted == Some(Halt::WriteFailed) {
             return false;
         }
@@ -589,7 +604,8 @@ impl Recorder {
             log.append(record, limit, || {
                 let mut progress = lock(&self.progress);
                 if !progress.abandoned {
-                    progress.captured_bytes += raw_bytes;
+                    progress.captured_bytes += captured;
+                    progress.omitted_bytes += omitted;
                 }
                 !progress.abandoned
             })
@@ -608,7 +624,7 @@ impl Recorder {
 
     fn write_meta(&mut self, event: MetaEvent<'_>) {
         let record = self.encode_body(RecordBody::Meta(event));
-        if !self.write(&record, MAX_LANE_LOG_BYTES, 0) {
+        if !self.write(&record, MAX_LANE_LOG_BYTES, 0, 0) {
             self.reach_cap();
         }
     }
@@ -622,7 +638,7 @@ impl Recorder {
         let record = self.encode_body(RecordBody::Meta(MetaEvent::CapReached {
             max_bytes: MAX_LANE_LOG_BYTES,
         }));
-        self.write(&record, MAX_LANE_LOG_BYTES, 0);
+        self.write(&record, MAX_LANE_LOG_BYTES, 0, 0);
     }
 
     fn fail(&mut self, error: &io::Error) {
@@ -646,7 +662,12 @@ impl RecordSink for Recorder {
     }
 
     fn append(&mut self, record: Vec<u8>, raw_bytes: u64) {
-        if self.halted.is_some() || !self.write(&record, MAX_BODY_BYTES, raw_bytes) {
+        self.append_compacted(record, raw_bytes, 0);
+    }
+
+    fn append_compacted(&mut self, record: Vec<u8>, raw_bytes: u64, omitted: u64) {
+        let captured = raw_bytes - omitted;
+        if self.halted.is_some() || !self.write(&record, MAX_BODY_BYTES, captured, omitted) {
             self.dropped += raw_bytes;
             self.reach_cap();
         }
@@ -673,6 +694,29 @@ impl RecordSink for Recorder {
             },
         });
     }
+
+    fn omit(&mut self, source: OutputStream, omission: Omission, raw_bytes: u64) -> bool {
+        match omission {
+            Omission::ThinkingTokens => {
+                let mut progress = lock(&self.progress);
+                if !progress.abandoned {
+                    progress.omitted_bytes += raw_bytes;
+                }
+            }
+            Omission::OversizedRecord => {
+                let record = self.encode_body(RecordBody::Meta(MetaEvent::RecordOmitted {
+                    reason: SuppressedReason::OversizedRecord,
+                    source,
+                    omitted_bytes: raw_bytes,
+                }));
+                if !self.write(&record, MAX_LANE_LOG_BYTES, 0, raw_bytes) {
+                    self.dropped += raw_bytes;
+                    self.reach_cap();
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -685,6 +729,7 @@ mod tests {
     use foreman_protocol::LaneAccount;
     use foreman_protocol::observability::{GenerationRole, GenerationRoute};
     use foreman_protocol::redact::MAX_ENCODED_RECORD_BYTES;
+    use foreman_protocol::redact::sink_cases::sink_cases;
     use foreman_test_support::{HANG_GUARD, wait_until_async};
     use futures_util::FutureExt;
     use serde_json::Value;
@@ -935,12 +980,53 @@ mod tests {
         assert!(!logs.is_open(Uuid::nil()));
 
         let capture = start(&logs, 2, None);
-        offer(&capture, Stdout, "done\n", false);
+        let tick = r#"{"type":"system","subtype":"thinking_tokens"}"#;
+        offer(&capture, Stdout, &format!("{tick}\ndone\n"), false);
         let result = end(&capture, 0).await;
         assert_eq!(
             (result.status, result.bytes_dropped),
             (CaptureStatus::Complete, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn missing_output_is_accounted_as_omitted_or_dropped() {
+        for case in sink_cases(SECRET) {
+            let name = case.name;
+            let (log, logs) = logs(FakeLog::default());
+            let capture = start(&logs, 1, None);
+            let unfinished = [case.output.as_slice(), b"{\"n\":1}"].concat();
+            for chunk in unfinished.chunks(8191) {
+                let chunk = OutputChunk {
+                    stream: Stdout,
+                    bytes: chunk.to_vec(),
+                    seq: 0,
+                    truncated: false,
+                };
+                capture.offer(chunk, TS_MS);
+            }
+            let result = end(&capture, 0).await;
+            assert_eq!(log.texts("stdout"), case.texts, "{name}");
+            let mut events = log.events();
+            assert_eq!(events.remove(0), "generation_start");
+            assert_eq!(events.pop().unwrap(), "generation_end");
+            let fragment = events.iter().position(|e| e == "fragment_discarded");
+            events.remove(fragment.unwrap());
+            assert_eq!(events, case.events, "{name}");
+            assert_eq!(result.bytes_dropped, case.bytes_dropped + 7, "{name}");
+            let records = log.records();
+            let ended = records.last().unwrap();
+            assert_eq!(ended["bytes_omitted"], case.bytes_omitted, "{name}");
+            let marked = records.iter().filter(|r| r["event"] == "record_omitted");
+            assert!(marked.clone().all(|r| r["reason"] == "oversized_record"
+                && r["source"] == "stdout"
+                && r["omitted_bytes"].as_u64() > Some(0)));
+            let total = result.bytes_captured + result.bytes_dropped + case.bytes_omitted;
+            assert_eq!(total, unfinished.len() as u64, "{name}");
+            let written = lock(&log.written).clone();
+            let longest = written.split_inclusive(|&b| b == b'\n').map(<[u8]>::len);
+            assert!(longest.max().unwrap() <= MAX_ENCODED_RECORD_BYTES, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1095,6 +1181,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_abandoned_writer_omits_only_what_it_committed() {
+        let long = "x".repeat(MAX_ENCODED_RECORD_BYTES);
+        let tick = r#"{"type":"system","subtype":"thinking_tokens"}"#;
+        for line in [long.clone(), format!(r#"{{"tool_result":"{long}"}}"#)] {
+            let (log, logs) = logs(FakeLog::default());
+            let capture = start(&logs, 1, None);
+            until(|| log.events().len() == 1).await;
+            let stalled_disk = log.appends.shut();
+            offer(&capture, Stdout, &format!("{tick}\n{line}\n"), false);
+            until(|| log.appends.reached() > 1).await;
+            let result = give_up(&capture, EndReason::Exited).await;
+            let dropped = line.len() as u64 + 1;
+            assert_eq!((result.bytes_captured, result.bytes_dropped), (0, dropped));
+            drop(stalled_disk);
+            closed(&logs).await;
+            let omitted = lock(&capture.progress).omitted_bytes;
+            assert_eq!(omitted, tick.len() as u64 + 1);
+        }
+    }
+
     /// Leaves a record of the abandoned generation 1 that could not be cut off.
     async fn log_with_failed_cut(cuts_to_refuse: usize) -> (Arc<FakeLog>, LaneLogs) {
         let (log, logs) = logs(FakeLog {
@@ -1215,10 +1322,10 @@ mod tests {
         let queue = lock(&capture.feed).tx.clone().unwrap();
         until(|| queue.capacity() == QUEUE_CHUNKS).await;
         drop(queue);
-        offer(&capture, Stderr, "hidden\n", false);
+        offer(&capture, Stderr, "-----END KEY-----\nhidden\n", false);
         offer(&capture, Stdout, "shown\n", false);
         offer(&capture, Stderr, "x\n", true);
-        offer(&capture, Stdout, "hidden\n", false);
+        offer(&capture, Stdout, "-----END KEY-----\nhidden\n", false);
         let result = end(&capture, 11).await;
         assert_eq!(result.status, CaptureStatus::Partial);
         assert_eq!(log.texts("stdout"), ["shown"]);

@@ -18,8 +18,11 @@ use crate::types::OutputStream;
 pub const REDACTED: &str = "[REDACTED]";
 pub const REDACTED_PEM_BLOCK: &str = "[REDACTED_PEM_BLOCK]";
 
-/// Longest raw line that [`StreamingLineScrubber`] assembles.
+/// Longest raw line that is persisted when it holds a PEM block, redacted or not.
 pub const MAX_RAW_LINE_BYTES: usize = 64 * 1024;
+
+/// Longest raw line that [`StreamingLineScrubber`] assembles and inspects.
+pub const MAX_INSPECTED_LINE_BYTES: usize = 1024 * 1024;
 
 /// Longest persisted record: envelope, JSON escaping and final newline included.
 pub const MAX_ENCODED_RECORD_BYTES: usize = 65_536;
@@ -28,8 +31,13 @@ const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_DASHES: &str = "-----";
 const MAX_ESCAPE_LAYERS: usize = 4;
+/// Layers that [`SecretScrubber`] can look through: a JSON line, containers nested in its strings,
+/// and escapes in the innermost string.
+const MAX_INSPECTED_LAYERS: usize = 1 + 2 * MAX_ESCAPE_LAYERS;
 /// A shorter line of a secret is part of many ordinary words and numbers.
 const MIN_EMBEDDED_LINE_BYTES: usize = 4;
+/// Longest string that compaction leaves in a tool result.
+const MAX_COMPACTED_STRING_BYTES: usize = 1024;
 
 /// Identifies credential fields after normalizing ASCII case and hyphens.
 pub fn is_sensitive_key(key: &str) -> bool {
@@ -39,6 +47,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "secret",
         "secret_b64",
         "capability",
+        "foreman_lane_cap",
         "private_key",
         "pem",
         "authorization",
@@ -62,6 +71,7 @@ pub fn is_sensitive_key(key: &str) -> bool {
         "_private_key",
         "_password",
         "_capability",
+        "_cap",
         "_credential",
         "_credentials",
         "_authorization",
@@ -559,6 +569,49 @@ fn parse_container(text: &str) -> Option<Value> {
         .then(|| serde_json::from_str(text).ok())?
 }
 
+fn is_thinking_tick(record: &str) -> bool {
+    record.contains("\"thinking_tokens\"")
+        && parse_container(record).is_some_and(|record| {
+            record["type"] == "system" && record["subtype"] == "thinking_tokens"
+        })
+}
+
+/// Shortens the long strings of the tool results in the scrubbed JSON `record`. Returns it with
+/// the number of bytes cut, or `None` when nothing can be cut.
+fn compact_record(record: &str) -> Option<(String, u64)> {
+    let mut value = parse_container(record)?;
+    let cut = compact_tool_results(&mut value, false);
+    (cut > 0).then(|| (value.to_string(), cut))
+}
+
+fn compact_tool_results(value: &mut Value, in_result: bool) -> u64 {
+    match value {
+        Value::String(text) if in_result && text.len() > MAX_COMPACTED_STRING_BYTES => {
+            let kept = text.floor_char_boundary(MAX_COMPACTED_STRING_BYTES);
+            let cut = text.len() - kept;
+            text.truncate(kept);
+            text.push_str(&format!("… [{cut} bytes omitted]"));
+            cut as u64
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| compact_tool_results(item, in_result))
+            .sum(),
+        Value::Object(fields) => {
+            let is_result = fields.get("type").is_some_and(|kind| kind == "tool_result");
+            fields
+                .iter_mut()
+                .map(|(key, field)| {
+                    let holds_result = matches!(key.as_str(), "tool_use_result" | "tool_result")
+                        || is_result && key == "content";
+                    compact_tool_results(field, in_result || holds_result)
+                })
+                .sum()
+        }
+        _ => 0,
+    }
+}
+
 /// Lowercases only the two hex digits of `%XX` escapes while keeping literal characters intact.
 fn lowercase_percent_escapes(encoded: &str) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(encoded.as_bytes().to_vec());
@@ -692,7 +745,7 @@ fn decode_unicode_escape(escaped: &str) -> Option<(char, usize)> {
 
 fn decode_all_escapes(text: &str) -> Cow<'_, str> {
     let mut decoded = decode_escapes(text);
-    for _ in 1..MAX_ESCAPE_LAYERS {
+    for _ in 1..MAX_INSPECTED_LAYERS {
         let next = decode_escapes(&decoded).into_owned();
         if *decoded == next {
             break;
@@ -706,7 +759,7 @@ fn decode_all_escapes(text: &str) -> Cow<'_, str> {
 enum PemState {
     Clear,
     InsideBlock,
-    /// Lost output could have opened a block.
+    /// Lost output could have opened or closed a block. Lasts until the stream ends.
     UnknownAfterLoss,
 }
 
@@ -760,8 +813,17 @@ pub enum WithheldOutput {
     RecordSuppressed(SuppressedReason),
     /// An unfinished last line.
     FragmentDiscarded(FragmentReason),
-    /// Lines between an opening or a loss and the next PEM end marker.
+    /// Lines from a PEM opening to its end marker, lines after a loss, or a line too long to
+    /// persist that holds a PEM block.
     TextWithheld(WithheldReason),
+}
+
+/// Output left out on purpose after all of it was inspected and no PEM block was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Omission {
+    ThinkingTokens,
+    /// A record that does not fit [`MAX_ENCODED_RECORD_BYTES`] even after compaction.
+    OversizedRecord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -791,7 +853,17 @@ pub trait RecordSink {
     fn encode(&mut self, stream: OutputStream, text: &str) -> Vec<u8>;
     /// Persists a record from [`Self::encode`] that stands for `raw_bytes` of output.
     fn append(&mut self, record: Vec<u8>, raw_bytes: u64);
+    /// Persists a record whose tool results were cut by `omitted` of its `raw_bytes`. The cut is
+    /// not a loss.
+    fn append_compacted(&mut self, record: Vec<u8>, raw_bytes: u64, omitted: u64) {
+        self.append(record, raw_bytes - omitted);
+    }
     fn withheld(&mut self, stream: OutputStream, output: WithheldOutput, raw_bytes: u64);
+    /// Accounts for an omission, which is not a loss. A sink that returns `false` does not tell
+    /// them apart: it gets thinking ticks as records and oversized records as withheld output.
+    fn omit(&mut self, _stream: OutputStream, _omission: Omission, _raw_bytes: u64) -> bool {
+        false
+    }
 }
 
 /// Assembles and scrubs the lines of one stream of one producer in constant memory.
@@ -801,7 +873,7 @@ pub struct StreamingLineScrubber {
     scrubber: Arc<SecretScrubber>,
     stream: OutputStream,
     line: Zeroizing<Vec<u8>>,
-    /// Exceeds `line.len()` once the line outgrew [`MAX_RAW_LINE_BYTES`].
+    /// Exceeds `line.len()` once the line outgrew [`MAX_INSPECTED_LINE_BYTES`].
     line_bytes: usize,
     pem: PemState,
     withheld_bytes: u64,
@@ -823,26 +895,33 @@ impl StreamingLineScrubber {
         for piece in bytes.split_inclusive(|&b| b == b'\n') {
             let body = piece.strip_suffix(b"\n").unwrap_or(piece);
             self.line_bytes = self.line_bytes.saturating_add(body.len());
-            if self.line_bytes <= MAX_RAW_LINE_BYTES {
+            if self.line_bytes <= MAX_INSPECTED_LINE_BYTES {
                 self.line.extend_from_slice(body);
             } else {
                 self.line.clear();
             }
             if body.len() < piece.len() {
-                self.complete_line(sink);
+                self.complete_line(1, sink);
             }
         }
     }
 
-    /// Whether complete lines are withheld until a PEM end marker.
+    /// Completes a last line without a newline, which the caller has proven to be whole.
+    pub fn complete_last_line(&mut self, sink: &mut impl RecordSink) {
+        if self.line_bytes > 0 {
+            self.complete_line(0, sink);
+        }
+    }
+
+    /// Whether complete lines are withheld, because of an open PEM block or a loss.
     pub fn is_withholding(&self) -> bool {
         self.pem != PemState::Clear
     }
 
     /// Records that output was lost at this point, possibly on this stream.
     pub fn interrupt(&mut self, sink: &mut impl RecordSink) {
+        self.lose_track(sink);
         self.discard_fragment(FragmentReason::StreamLoss, sink);
-        self.lose_track();
     }
 
     /// Ends the stream. An unfinished last line is discarded, because nothing proves it complete.
@@ -869,9 +948,9 @@ impl StreamingLineScrubber {
         }
     }
 
-    fn complete_line(&mut self, sink: &mut impl RecordSink) {
-        let raw_bytes = self.line_bytes as u64 + 1;
-        let oversized = self.line_bytes > MAX_RAW_LINE_BYTES;
+    fn complete_line(&mut self, delimiter_bytes: u64, sink: &mut impl RecordSink) {
+        let raw_bytes = self.line_bytes as u64 + delimiter_bytes;
+        let oversized = self.line_bytes > MAX_INSPECTED_LINE_BYTES;
         self.line_bytes = 0;
         let line = std::mem::take(&mut self.line);
         if oversized {
@@ -884,42 +963,76 @@ impl StreamingLineScrubber {
     }
 
     fn accept(&mut self, text: &str, raw_bytes: u64, sink: &mut impl RecordSink) {
-        let decoded = decode_all_escapes(text);
-        if self.pem != PemState::Clear {
+        if self.pem == PemState::UnknownAfterLoss {
             self.withheld_bytes = self.withheld_bytes.saturating_add(raw_bytes);
-            if let Some(next) = PemState::released_by(&decoded) {
-                self.report_withheld(sink);
-                self.pem = next;
-            }
+            return;
+        }
+        let decoded = decode_all_escapes(text);
+        let released = PemState::released_by(&decoded);
+        if self.pem == PemState::InsideBlock && released.is_none() {
+            self.withheld_bytes = self.withheld_bytes.saturating_add(raw_bytes);
             return;
         }
         let (scrubbed, opened) = self.scrubber.scrub_line_with_pem(text);
-        self.pem = if decoded.contains(PEM_BEGIN) {
+        let shows_begin = decoded.contains(PEM_BEGIN);
+        if self.pem == PemState::InsideBlock {
+            self.withheld_bytes = self.withheld_bytes.saturating_add(raw_bytes);
+            self.report_withheld(sink);
+            self.pem = released.filter(|_| shows_begin).unwrap_or(opened);
+            return;
+        }
+        self.pem = if shows_begin {
             PemState::after(&decoded)
         } else {
             opened
         };
+        let has_pem = shows_begin || scrubbed.contains(REDACTED_PEM_BLOCK);
+        if !has_pem
+            && is_thinking_tick(&scrubbed)
+            && sink.omit(self.stream, Omission::ThinkingTokens, raw_bytes)
+        {
+            return;
+        }
         let record = sink.encode(self.stream, &scrubbed);
-        if record.len() > MAX_ENCODED_RECORD_BYTES {
-            self.suppress(SuppressedReason::OversizedRecord, raw_bytes, sink);
-        } else {
+        let fits = record.len() <= MAX_ENCODED_RECORD_BYTES;
+        if has_pem && (!fits || text.len() > MAX_RAW_LINE_BYTES) {
+            let withheld = WithheldOutput::TextWithheld(WithheldReason::PemBlock);
+            sink.withheld(self.stream, withheld, raw_bytes);
+        } else if fits {
             sink.append(record, raw_bytes);
+        } else {
+            self.shorten(&scrubbed, raw_bytes, sink);
+        }
+    }
+
+    /// Persists what fits of a scrubbed record that is too long and holds no PEM block.
+    fn shorten(&self, scrubbed: &str, raw_bytes: u64, sink: &mut impl RecordSink) {
+        if let Some((compacted, cut)) = compact_record(scrubbed) {
+            let record = sink.encode(self.stream, &compacted);
+            if record.len() <= MAX_ENCODED_RECORD_BYTES {
+                return sink.append_compacted(record, raw_bytes, cut.min(raw_bytes));
+            }
+        }
+        if !sink.omit(self.stream, Omission::OversizedRecord, raw_bytes) {
+            let suppressed = WithheldOutput::RecordSuppressed(SuppressedReason::OversizedRecord);
+            sink.withheld(self.stream, suppressed, raw_bytes);
         }
     }
 
     fn suppress(&mut self, reason: SuppressedReason, raw_bytes: u64, sink: &mut impl RecordSink) {
+        self.lose_track(sink);
         sink.withheld(
             self.stream,
             WithheldOutput::RecordSuppressed(reason),
             raw_bytes,
         );
-        self.lose_track();
     }
 
-    fn lose_track(&mut self) {
-        if self.pem == PemState::Clear {
-            self.pem = PemState::UnknownAfterLoss;
+    fn lose_track(&mut self, sink: &mut impl RecordSink) {
+        if self.pem == PemState::InsideBlock {
+            self.report_withheld(sink);
         }
+        self.pem = PemState::UnknownAfterLoss;
     }
 
     fn report_withheld(&mut self, sink: &mut impl RecordSink) {
@@ -932,6 +1045,219 @@ impl StreamingLineScrubber {
         if bytes > 0 {
             sink.withheld(self.stream, WithheldOutput::TextWithheld(reason), bytes);
         }
+    }
+}
+
+/// Streams that every persistent [`RecordSink`] must store alike.
+#[cfg(any(test, feature = "test-support"))]
+pub mod sink_cases {
+    use serde_json::json;
+
+    use super::*;
+
+    pub struct SinkCase {
+        pub name: &'static str,
+        pub output: Vec<u8>,
+        pub texts: Vec<String>,
+        /// Names of the metadata events that tell what is missing.
+        pub events: Vec<&'static str>,
+        pub bytes_omitted: u64,
+        pub bytes_dropped: u64,
+    }
+
+    /// A PEM opener whose dash is escaped `escapes` times, inside `containers` nested JSON texts.
+    pub(super) fn deep_pem_opener(containers: usize, escapes: usize, padding: &str) -> String {
+        let dash = (0..escapes).fold("-".to_owned(), |dash, _| match dash.as_str() {
+            "-" => r"\u002d".to_owned(),
+            _ => dash.replace('\\', r"\\"),
+        });
+        let opener = format!("{padding}{dash}----BEGIN PRIVATE KEY-----");
+        (0..containers).fold(opener, |inner, _| json!({ "k": inner }).to_string())
+    }
+
+    /// `secret` is known to the scrubber of the sink, and needs no escape in JSON.
+    pub fn sink_cases(secret: &str) -> Vec<SinkCase> {
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const END: &str = "-----END PRIVATE KEY-----";
+        const TICK: &str = r#"{"type":"system","subtype":"thinking_tokens","tokens":3}"#;
+        let pem = REDACTED_PEM_BLOCK;
+        let text = |text: &str| json!({ "text": text }).to_string();
+        let result = |text: &str| json!({ "tool_use_result": text }).to_string();
+        let blocks = |text: &str| {
+            let content =
+                json!([{"type": "tool_result", "content": [{"type": "text", "text": text}]}]);
+            json!({"message": {"content": content}}).to_string()
+        };
+        let escaped = |line: String| {
+            let first = format!(r"\u{:04x}", u32::from(secret.as_bytes()[0]));
+            line.replace("-----BEGIN", r"\u002d----BEGIN")
+                .replace("-----END", r"\u002d----END")
+                .replace(secret, &format!("{first}{}", &secret[1..]))
+        };
+        let long = "x".repeat(MAX_RAW_LINE_BYTES);
+        let cut = |kept: &str, bytes: usize| format!("{kept}… [{bytes} bytes omitted]");
+        let filler = "x".repeat(MAX_COMPACTED_STRING_BYTES);
+        let long_cut = cut(&filler, MAX_RAW_LINE_BYTES - MAX_COMPACTED_STRING_BYTES);
+        let hidden = REDACTED.len() + 1;
+        let secret_cut = cut(
+            &format!("{REDACTED} {}", &filler[hidden..]),
+            MAX_RAW_LINE_BYTES + hidden - MAX_COMPACTED_STRING_BYTES,
+        );
+        let quotes = "\"".repeat(MAX_RAW_LINE_BYTES * 3 / 8);
+        let quotes_cut = cut(
+            &quotes[..MAX_COMPACTED_STRING_BYTES],
+            quotes.len() - MAX_COMPACTED_STRING_BYTES,
+        );
+        let nested_key = json!({"key": format!("{BEGIN}\n{long}\n{END}")}).to_string();
+        let too_long = text(&"x".repeat(MAX_INSPECTED_LINE_BYTES));
+
+        let case = |name, lines: &[&str], texts: &[&str], events: &[&'static str], missing| {
+            let (bytes_omitted, bytes_dropped): (usize, usize) = missing;
+            SinkCase {
+                name,
+                output: format!("{}\n", lines.join("\n")).into_bytes(),
+                texts: texts.iter().map(|&text| text.to_owned()).collect(),
+                events: events.to_vec(),
+                bytes_omitted: bytes_omitted as u64,
+                bytes_dropped: bytes_dropped as u64,
+            }
+        };
+        let bytes = |lines: &[&str]| lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        let after = text("after");
+        let after = after.as_str();
+        let opener = text(&format!("{BEGIN}\nMIIE"));
+        let body = text("MIIEbody");
+        let closer = text(&format!("MIIE\n{END} trailing"));
+        let reopener = text(&format!("{END} {BEGIN} MIIE"));
+        let closed_tick = TICK.replace("}", &format!(r#","x":"{END}"}}"#));
+        let deep = deep_pem_opener(MAX_ESCAPE_LAYERS, MAX_ESCAPE_LAYERS, "");
+        let closed_then_deep = json!([format!("{BEGIN} MIIE {END}"), deep]).to_string();
+        let end_then_deep = json!([END, deep]).to_string();
+        let nested = deep_pem_opener(MAX_ESCAPE_LAYERS, 0, &long);
+        let closed_then_nested = json!([format!("{BEGIN} MIIE {END}"), nested]).to_string();
+        let end_then_nested = json!([END, nested]).to_string();
+        let closed = json!([deep, END]).to_string();
+        let oversized_key = escaped(result(&nested_key));
+        let oversized_opener = escaped(result(&format!("{long}{BEGIN}")));
+        let mut cases = vec![
+            case(
+                "a PEM block over several records",
+                &[&opener, &body, &closer, after],
+                &[pem, after],
+                &["text_withheld"],
+                (0, bytes(&[&body, &closer])),
+            ),
+            case(
+                "a block that opens in the record after a closing one",
+                &[&opener, &closer, &opener, &body, &closer, after],
+                &[pem, pem, after],
+                &["text_withheld", "text_withheld"],
+                (0, bytes(&[&closer, &body, &closer])),
+            ),
+            case(
+                "a closed PEM block and a deeply escaped opener",
+                &[&closed_then_deep, &body, &closer, after, &closed, after],
+                &[pem, after, pem, after],
+                &["text_withheld"],
+                (0, bytes(&[&body, &closer])),
+            ),
+            case(
+                "a closed PEM block and a nested opener in an oversized record",
+                &[&closed_then_nested, &body, &closer, after],
+                &[after],
+                &["text_withheld", "text_withheld"],
+                (0, bytes(&[&closed_then_nested, &body, &closer])),
+            ),
+            case(
+                "an oversized record with a nested, escaped PEM block",
+                &[&oversized_key, after],
+                &[after],
+                &["text_withheld"],
+                (0, bytes(&[&oversized_key])),
+            ),
+            case(
+                "an oversized record that opens an escaped PEM block",
+                &[&oversized_opener, &body, &closer, after],
+                &[after],
+                &["text_withheld", "text_withheld"],
+                (0, bytes(&[&oversized_opener, &body, &closer])),
+            ),
+            case(
+                "oversized tool results",
+                &[&result(&long), after, &blocks(&long), after],
+                &[&result(&long_cut), after, &blocks(&long_cut), after],
+                &[],
+                (2 * (MAX_RAW_LINE_BYTES - MAX_COMPACTED_STRING_BYTES), 0),
+            ),
+            case(
+                "an escaped secret in an oversized tool result",
+                &[&escaped(result(&format!("{secret} {long}"))), after],
+                &[&result(&secret_cut), after],
+                &[],
+                (MAX_RAW_LINE_BYTES + hidden - MAX_COMPACTED_STRING_BYTES, 0),
+            ),
+            case(
+                "a tool result that only its encoding makes oversized",
+                &[&result(&quotes), after],
+                &[&result(&quotes_cut), after],
+                &[],
+                (quotes.len() - MAX_COMPACTED_STRING_BYTES, 0),
+            ),
+            case(
+                "oversized records without a tool result",
+                &[&text(&long), after, &text(&quotes), after],
+                &[after, after],
+                &["record_omitted", "record_omitted"],
+                (bytes(&[&text(&long), &text(&quotes)]), 0),
+            ),
+            case(
+                "thinking ticks",
+                &[TICK, after, TICK],
+                &[after],
+                &[],
+                (bytes(&[TICK, TICK]), 0),
+            ),
+            case(
+                "a thinking tick that closes a PEM block",
+                &[&opener, TICK, &closed_tick, TICK, after],
+                &[pem, after],
+                &["text_withheld"],
+                (bytes(&[TICK]), bytes(&[TICK, &closed_tick])),
+            ),
+            case(
+                "a record too long to inspect",
+                &[after, &too_long, &closer, after],
+                &[after],
+                &["record_suppressed", "text_withheld"],
+                (0, bytes(&[&too_long, &closer, after])),
+            ),
+        ];
+        for (name, line) in [
+            ("an opener in a closing record", &reopener),
+            (
+                "a deeply escaped opener in a closing record",
+                &end_then_deep,
+            ),
+            ("a nested opener in a closing record", &end_then_nested),
+        ] {
+            cases.push(case(
+                name,
+                &[&opener, line, &body, &closer, after],
+                &[pem, after],
+                &["text_withheld", "text_withheld"],
+                (0, bytes(&[line, &body, &closer])),
+            ));
+        }
+        let mut undecodable = case(
+            "a record that is not UTF-8",
+            &[after, "?", &closer, after],
+            &[after],
+            &["record_suppressed", "text_withheld"],
+            (0, bytes(&["?", &closer, after])),
+        );
+        undecodable.output[after.len() + 1] = 0xff;
+        cases.push(undecodable);
+        cases
     }
 }
 
@@ -1012,6 +1338,25 @@ mod tests {
             ] {
                 assert_eq!(scrubber().scrub_line(&line), expected, "{form}");
             }
+        }
+    }
+
+    #[test]
+    fn capability_keys_are_sensitive_and_similar_words_are_not() {
+        for key in "FOREMAN_LANE_CAP foreman-lane-cap lane_cap QA-CAP".split(' ') {
+            assert!(is_sensitive_key(key), "{key}");
+            let line = format!("{key}=abc123 ok");
+            let shown = scrubber().scrub_line(&line);
+            assert_eq!(shown, format!("{key}=[REDACTED] ok"));
+            let shown = scrubber().scrub_line(&json!({key: "abc123"}).to_string());
+            assert_eq!(shown, json!({key: REDACTED}).to_string());
+        }
+        for key in "cap capacity capabilities max_capacity capture lane_capture recap cap_reached"
+            .split(' ')
+        {
+            assert!(!is_sensitive_key(key), "{key}");
+            let line = format!("{key}=abc123 ok");
+            assert_eq!(scrubber().scrub_line(&line), line);
         }
     }
 
@@ -1271,20 +1616,18 @@ mod tests {
     }
 
     #[test]
-    fn unpersistable_lines_are_suppressed_and_hide_what_follows_until_a_pem_end() {
+    fn uninspected_lines_are_suppressed_and_hide_the_rest_of_the_stream() {
         use SuppressedReason::{OversizedRecord, UndecodableUtf8};
-        let tabs = "\t".repeat(MAX_RAW_LINE_BYTES / 2 + 1);
-        let long = "x".repeat(MAX_RAW_LINE_BYTES + 1);
+        let long = "x".repeat(MAX_INSPECTED_LINE_BYTES + 1);
         for (line, reason) in [
             (long.as_bytes(), OversizedRecord),
-            (tabs.as_bytes(), OversizedRecord),
             (b"bad \xff utf8", UndecodableUtf8),
         ] {
             let mut output = b"before\n".to_vec();
             output.extend_from_slice(line);
             output.extend_from_slice(b"\nhidden\n-----END KEY-----\nafter\n");
             let sink = scrub_all(&output);
-            assert_eq!(sink.records, ["before", "after"]);
+            assert_eq!(sink.records, ["before"]);
             assert_eq!(
                 sink.withheld,
                 [
@@ -1294,13 +1637,28 @@ mod tests {
                     ),
                     (
                         WithheldOutput::TextWithheld(WithheldReason::UnknownAfterLoss),
-                        25
+                        31
                     ),
                 ]
             );
         }
+    }
+
+    #[test]
+    fn inspected_lines_that_do_not_fit_are_suppressed_alone() {
+        let suppressed = WithheldOutput::RecordSuppressed(SuppressedReason::OversizedRecord);
+        for line in [
+            "\t".repeat(MAX_RAW_LINE_BYTES / 2 + 1),
+            "x".repeat(MAX_INSPECTED_LINE_BYTES),
+        ] {
+            let sink = scrub_all(format!("before\n{line}\nafter\n").as_bytes());
+            assert_eq!(sink.records, ["before", "after"]);
+            assert_eq!(sink.withheld, [(suppressed, line.len() as u64 + 1)]);
+        }
         let fits = "x".repeat(MAX_RAW_LINE_BYTES - 64);
         assert_eq!(scrub_all(format!("{fits}\n").as_bytes()).records, [fits]);
+        let tick = r#"{"subtype":"thinking_tokens","type":"system"}"#;
+        assert_eq!(scrub_all(format!("{tick}\n").as_bytes()).records, [tick]);
     }
 
     #[test]
@@ -1395,33 +1753,68 @@ mod tests {
     }
 
     #[test]
-    fn a_suppressed_line_inside_a_pem_block_does_not_end_the_block() {
-        let (mut lines, mut sink) = (stream(), Recorded::default());
-        lines.push(b"-----BEGIN KEY-----\n\xff\n", &mut sink);
-        lines.interrupt(&mut sink);
-        assert_eq!(lines.pem, PemState::InsideBlock);
-        lines.push(b"MIIE\n-----END KEY-----\nafter\n", &mut sink);
-        assert_eq!(sink.records, [REDACTED_PEM_BLOCK, "after"]);
+    fn an_opener_after_a_closed_block_is_tracked_at_every_inspected_depth() {
+        const BEGIN: &str = "-----BEGIN KEY-----";
+        const END: &str = "-----END KEY-----";
+        for containers in 0..=MAX_ESCAPE_LAYERS {
+            for escapes in 0..=MAX_ESCAPE_LAYERS {
+                let deep = sink_cases::deep_pem_opener(containers, escapes, "");
+                for (before, first) in [("", format!("{BEGIN}{END}")), (BEGIN, END.to_owned())] {
+                    let line = json!([first, deep]);
+                    let output = format!("{before}\n{line}\nBODY\n{END}\nafter\n");
+                    let sink = scrub_all(output.as_bytes());
+                    let shown: Vec<_> = sink.records.iter().filter(|r| !r.is_empty()).collect();
+                    assert_eq!(shown, [REDACTED_PEM_BLOCK, "after"], "{line}");
+                }
+                let closed = json!([deep, END]);
+                let sink = scrub_all(format!("{closed}\nafter\n").as_bytes());
+                assert_eq!(sink.records, [REDACTED_PEM_BLOCK, "after"], "{closed}");
+            }
+        }
     }
 
     #[test]
-    fn lost_output_discards_the_partial_line_and_hides_text_until_a_pem_end() {
+    fn a_loss_inside_a_pem_block_hides_the_rest_of_the_stream() {
+        let (mut lines, mut sink) = (stream(), Recorded::default());
+        lines.push(b"-----BEGIN KEY-----\nMIIE\n\xff\n", &mut sink);
+        lines.interrupt(&mut sink);
+        lines.push(b"MIIE\n-----END KEY-----\nafter\n", &mut sink);
+        lines.finish(true, &mut sink);
+        assert_eq!(sink.records, [REDACTED_PEM_BLOCK]);
+        assert_eq!(
+            sink.withheld,
+            [
+                (WithheldOutput::TextWithheld(WithheldReason::PemBlock), 5),
+                (
+                    WithheldOutput::RecordSuppressed(SuppressedReason::UndecodableUtf8),
+                    2
+                ),
+                (
+                    WithheldOutput::TextWithheld(WithheldReason::UnknownAfterLoss),
+                    29
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn lost_output_discards_the_partial_line_and_hides_the_rest_of_the_stream() {
         let (mut lines, mut sink) = (stream(), Recorded::default());
         lines.push(b"kept\npart", &mut sink);
         lines.interrupt(&mut sink);
         lines.push(b"ial\nMIIE\n-----END KEY-----\nafter\nlast", &mut sink);
         lines.finish(true, &mut sink);
         let lost = WithheldOutput::FragmentDiscarded(FragmentReason::StreamLoss);
-        assert_eq!(sink.records, ["kept", "after"]);
+        assert_eq!(sink.records, ["kept"]);
         assert_eq!(
             sink.withheld,
             [
                 (lost, 4),
+                (lost, 4),
                 (
                     WithheldOutput::TextWithheld(WithheldReason::UnknownAfterLoss),
-                    27
+                    33
                 ),
-                (lost, 4),
             ]
         );
     }

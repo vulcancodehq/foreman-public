@@ -17,9 +17,9 @@ use foreman_protocol::{
     MeasureAction, MeasureClaimParams, MeasureConfirmationNext, MeasureImportParams,
     MeasureOpenVerificationAction, MeasureOpenVerificationParams, MeasureRefreshAction,
     MeasureRefreshParams, MeasureStage, MeasureTicketParams, MeasureVerdictKind, MergeableLocal,
-    RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefParams, RefineDecisionCounts,
-    RefineDisposition, RefineGapSection, RefineNextParams, RefineRefreshParams, StagingReason,
-    TrackerIssueState,
+    OpenPrRefinement, RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefParams,
+    RefineDecisionCounts, RefineDisposition, RefineGapSection, RefineNextParams,
+    RefineRefreshParams, StagingReason, TrackerIssueState,
 };
 use foreman_store::test_support::{make_pull, starting_lane};
 use foreman_store::{
@@ -282,6 +282,7 @@ lane:
         basis: None,
         goal: None,
         today: None,
+        open_pr: None,
     }
 }
 
@@ -974,6 +975,7 @@ async fn refine_brief_scaffolds_a_draft_from_the_issue() {
                 goal: None,
                 force: false,
                 today: None,
+                open_pr: None,
             },
         )
         .await
@@ -1778,6 +1780,297 @@ async fn refine_apply_warns_about_work_a_lane_cannot_finish() {
     }
 }
 
+const OPEN_PR_HEAD: &str = "1111111111111111111111111111111111111111";
+const MOVED_PR_HEAD: &str = "2222222222222222222222222222222222222222";
+
+fn closing_pull(number: u64) -> PullRecord {
+    PullRecord {
+        closing_issues: vec![60],
+        ..make_pull("acme/app", number, OPEN_PR_HEAD, VISUAL_BASE)
+    }
+}
+
+fn running_lane() -> foreman_store::LaneRecord {
+    foreman_store::LaneRecord {
+        state: LaneState::Running,
+        ..starting_lane("attempt-60", "acme/app", 60, 1)
+    }
+}
+
+async fn open_pr_fixture(
+    pulls: Vec<PullRecord>,
+) -> (TempDir, Arc<DaemonCore>, Arc<MockTrackerClient>) {
+    let (dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    for pull in pulls {
+        let mut live = MockPull::open(&pull.branch, &pull.head_sha, pull.closing_issues.clone());
+        if pull.auto_merge {
+            live.node["autoMergeRequest"] = json!({ "mergeMethod": "SQUASH" });
+        }
+        writer.seed_pull("acme/app", pull.number, live);
+        core.store.upsert_pull(pull).await.unwrap();
+    }
+    (dir, core, writer)
+}
+
+fn open_pr_apply(dry_run: bool, open_pr: Option<OpenPrRefinement>) -> RefineApplyParams {
+    RefineApplyParams {
+        open_pr,
+        ..visual_apply_request(dry_run, "src/core/engine.rs", &[])
+    }
+}
+
+fn open_pr_brief(open_pr: Option<OpenPrRefinement>) -> RefineBriefParams {
+    RefineBriefParams {
+        repo: "acme/app".into(),
+        issue: 60,
+        goal: None,
+        force: false,
+        today: None,
+        open_pr,
+    }
+}
+
+fn open_pr_target() -> OpenPrRefinement {
+    OpenPrRefinement {
+        pr_number: 70,
+        head_sha: OPEN_PR_HEAD.into(),
+    }
+}
+
+#[tokio::test]
+async fn refinement_of_an_in_flight_issue_needs_its_one_unarmed_pull_at_the_named_head() {
+    let target = open_pr_target();
+    let armed = PullRecord {
+        auto_merge: true,
+        ..closing_pull(70)
+    };
+    let closed = PullRecord {
+        state: "closed".into(),
+        ..closing_pull(70)
+    };
+    let moved = PullRecord {
+        head_sha: MOVED_PR_HEAD.into(),
+        ..closing_pull(70)
+    };
+    let two = vec![closing_pull(70), closing_pull(71)];
+    for (pulls, running, open_pr, refusal) in [
+        (vec![closing_pull(70)], false, Some(&target), None),
+        (
+            vec![closing_pull(70)],
+            false,
+            None,
+            Some("open PR closes issue"),
+        ),
+        (
+            vec![closing_pull(70)],
+            true,
+            Some(&target),
+            Some("running lane"),
+        ),
+        (
+            two,
+            false,
+            Some(&target),
+            Some("multiple open PRs close issue"),
+        ),
+        (
+            vec![],
+            false,
+            Some(&target),
+            Some("open PR target not found"),
+        ),
+        (
+            vec![closed],
+            false,
+            Some(&target),
+            Some("open PR target not found"),
+        ),
+        (
+            vec![closing_pull(71)],
+            false,
+            Some(&target),
+            Some("another open PR closes issue"),
+        ),
+        (
+            vec![armed],
+            false,
+            Some(&target),
+            Some("open PR is armed for auto-merge"),
+        ),
+        (
+            vec![moved],
+            false,
+            Some(&target),
+            Some("open PR head moved"),
+        ),
+    ] {
+        let (_dir, core, writer) = open_pr_fixture(pulls).await;
+        if running {
+            core.store.insert_lane(running_lane()).await.unwrap();
+        }
+        let reasons: Vec<_> = refusal.into_iter().collect();
+        let brief = handle_refine_brief(&core, open_pr_brief(open_pr.cloned()))
+            .await
+            .unwrap();
+        assert_eq!(brief.reasons, reasons);
+        assert_eq!(brief.brief.is_some(), refusal.is_none(), "{refusal:?}");
+        let forced = RefineBriefParams {
+            force: true,
+            ..open_pr_brief(open_pr.cloned())
+        };
+        let forced = handle_refine_brief(&core, forced).await.unwrap();
+        let expected = if open_pr.is_some() { &reasons[..] } else { &[] };
+        assert_eq!(forced.reasons, expected, "forced");
+        assert_eq!(
+            forced.brief.is_some(),
+            expected.is_empty(),
+            "forced: {refusal:?}"
+        );
+        for dry_run in [true, false] {
+            let request = open_pr_apply(dry_run, open_pr.cloned());
+            let result = apply_verified(&core, request).await.unwrap();
+            assert_eq!(result.reasons, reasons, "dry_run={dry_run}: {result:?}");
+            let applied = result.action == RefineAction::Applied;
+            assert_eq!(applied, refusal.is_none(), "dry_run={dry_run}: {result:?}");
+            assert_eq!(writer.write_count() > 0, applied && !dry_run, "{refusal:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refinement_rejects_a_malformed_open_pull_target() {
+    let (_dir, core, writer) = open_pr_fixture(vec![closing_pull(70)]).await;
+    let uppercase = "A".repeat(40);
+    for (pr_number, head_sha) in [
+        (0, OPEN_PR_HEAD),
+        (70, ""),
+        (70, "1111111"),
+        (70, uppercase.as_str()),
+        (70, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+    ] {
+        let open_pr = Some(OpenPrRefinement {
+            pr_number,
+            head_sha: head_sha.into(),
+        });
+        let mut brief = open_pr_brief(open_pr.clone());
+        brief.force = true;
+        let brief = handle_refine_brief(&core, brief).await.unwrap_err();
+        let preview = apply_verified(&core, open_pr_apply(true, open_pr.clone())).await;
+        let live = apply_verified(&core, open_pr_apply(false, open_pr)).await;
+        for error in [brief, preview.unwrap_err(), live.unwrap_err()] {
+            let code = error.to_rpc_error().code;
+            assert_eq!(
+                code,
+                foreman_protocol::ERR_INVALID_PARAMS,
+                "{pr_number} {head_sha:?}"
+            );
+        }
+    }
+    assert_eq!(writer.write_count(), 0);
+}
+
+#[tokio::test]
+async fn live_apply_rechecks_the_open_pull_and_lanes_right_before_it_writes() {
+    #[derive(Clone, Copy, Debug)]
+    enum Race {
+        None,
+        Armed,
+        Pushed,
+        HeadMissing,
+        Closed,
+        Unlinked,
+        IncompleteLinks,
+        LaneStarted,
+        SecondPullStored,
+        StoredArmed,
+        StoredPushed,
+        StoredClosed,
+        StoredUnlinked,
+    }
+    let armed = Some("open PR is armed for auto-merge");
+    let moved = Some("open PR head moved");
+    let missing = Some("open PR target not found");
+    let incomplete = Some("open PR closing issues are incomplete");
+    let cases = [
+        (Race::None, None),
+        (Race::Armed, armed),
+        (Race::Pushed, moved),
+        (Race::HeadMissing, moved),
+        (Race::Closed, missing),
+        (Race::Unlinked, missing),
+        (Race::IncompleteLinks, incomplete),
+        (Race::LaneStarted, Some("running lane")),
+        (
+            Race::SecondPullStored,
+            Some("multiple open PRs close issue"),
+        ),
+        (Race::StoredArmed, armed),
+        (Race::StoredPushed, moved),
+        (Race::StoredClosed, missing),
+        (Race::StoredUnlinked, missing),
+    ];
+    for ((race, refusal), stored_later) in cases.into_iter().flat_map(|case| [(case, 0), (case, 1)])
+    {
+        let label = format!("{race:?}, stored {stored_later}s after GitHub's version");
+        let (_dir, core, writer) = open_pr_fixture(vec![closing_pull(70)]).await;
+        if matches!(race, Race::Unlinked) {
+            let unlinked = MockPull::open("feat/70", OPEN_PR_HEAD, vec![]);
+            writer.seed_pull("acme/app", 70, unlinked);
+        }
+        writer.update_pull("acme/app", 70, |pull| {
+            pull["updatedAt"] = json!(format_rfc3339_utc(closing_pull(70).updated_at));
+            match race {
+                Race::Armed => pull["autoMergeRequest"] = json!({ "mergeMethod": "SQUASH" }),
+                Race::Pushed => pull["headRefOid"] = json!(MOVED_PR_HEAD),
+                Race::HeadMissing => pull["headRefOid"] = Value::Null,
+                Race::Closed => pull["state"] = json!("CLOSED"),
+                Race::IncompleteLinks => {
+                    pull["closingIssuesReferences"]["pageInfo"]["hasNextPage"] = json!(true);
+                }
+                _ => {}
+            }
+        });
+        let store = core.store.clone();
+        writer.delay_answers(move |call| {
+            let reads_pull = matches!(call, RecordedCall::GraphqlQuery(query, vars)
+                if query.contains("pullRequest(number:") && vars["number"] == 70);
+            let store = store.clone();
+            reads_pull.then(|| {
+                Box::pin(async move {
+                    let mut pull = closing_pull(70);
+                    pull.updated_at += stored_later;
+                    match race {
+                        Race::LaneStarted => store.insert_lane(running_lane()).await.unwrap(),
+                        Race::SecondPullStored => {
+                            store.upsert_pull(closing_pull(71)).await.unwrap();
+                        }
+                        Race::StoredArmed => pull.auto_merge = true,
+                        Race::StoredPushed => pull.head_sha = MOVED_PR_HEAD.into(),
+                        Race::StoredClosed => pull.state = "closed".into(),
+                        Race::StoredUnlinked => pull.closing_issues.clear(),
+                        _ => {}
+                    }
+                    store.upsert_pull(pull).await.unwrap();
+                }) as _
+            })
+        });
+        let request = |dry_run| open_pr_apply(dry_run, Some(open_pr_target()));
+        let preview = apply_verified(&core, request(true)).await.unwrap();
+        assert_eq!(
+            preview.action,
+            RefineAction::Applied,
+            "{label}: {preview:?}"
+        );
+        let live = apply_verified(&core, request(false)).await.unwrap();
+        assert_eq!(live.reasons, Vec::from_iter(refusal), "{label}");
+        let applied = live.action == RefineAction::Applied;
+        assert_eq!(applied, refusal.is_none(), "{label}: {live:?}");
+        assert_eq!(live.revision_after.is_some(), applied, "{label}");
+        assert_eq!(writer.write_count() > 0, applied, "{label}");
+    }
+}
+
 #[tokio::test]
 async fn refine_refresh_declares_missing_design_scenarios_on_in_flight_products() {
     let (_dir, core, clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
@@ -2056,6 +2349,7 @@ async fn refine_brief_lists_pinned_visual_scenarios_and_designs() {
         goal: None,
         force: false,
         today: None,
+        open_pr: None,
     };
     let result = handle_refine_brief(&core, params.clone()).await.unwrap();
     assert_eq!(result.action, RefineBriefAction::Brief);
@@ -2899,6 +3193,7 @@ design:
             goal: Some(json!({ "version": 1, "select": { "under": 1 } })),
             force: false,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -2935,6 +3230,7 @@ design:
             goal: None,
             force: false,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -2974,6 +3270,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -3017,6 +3314,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -3067,6 +3365,7 @@ None.
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -3098,6 +3397,7 @@ None.
                 basis: None,
                 goal: None,
                 today: Some("2025-10-10".into()),
+                open_pr: None,
             },
         )
         .await
@@ -3139,6 +3439,7 @@ None.
                 basis: None,
                 goal: None,
                 today: None,
+                open_pr: None,
             },
         )
         .await
@@ -3160,6 +3461,7 @@ None.
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -3333,6 +3635,7 @@ lane:
                 basis: None,
                 goal: None,
                 today: Some("2025-10-10".into()),
+                open_pr: None,
             },
         )
         .await
@@ -4733,6 +5036,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -4782,6 +5086,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -4828,6 +5133,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -4873,6 +5179,7 @@ lane:
         basis: None,
         goal: None,
         today: Some("2025-10-10".into()),
+        open_pr: None,
     };
     writer.state().compare_responses.insert(
         format!("{release_base}...{main_sha}"),
@@ -5009,6 +5316,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -5062,6 +5370,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -5099,6 +5408,7 @@ lane:
             basis: None,
             goal: None,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -5255,6 +5565,7 @@ lane:
             goal: None,
             force: false,
             today: Some("2025-10-10".into()),
+            open_pr: None,
         },
     )
     .await
@@ -5956,6 +6267,7 @@ Design needed: query panel
             basis: None,
             goal: None,
             today: None,
+            open_pr: None,
         },
     )
     .await

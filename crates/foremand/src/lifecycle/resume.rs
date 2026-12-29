@@ -83,6 +83,22 @@ pub struct ResumeLaneRequest {
     pub env: BTreeMap<String, String>,
     pub dry_run: bool,
     pub goal: Option<GoalInput>,
+    pub resume_note: Option<String>,
+}
+
+const MAX_RESUME_NOTE_BYTES: usize = 512;
+
+fn single_line_note(note: &str) -> ForemandResult<Option<String>> {
+    if note.len() > MAX_RESUME_NOTE_BYTES {
+        return Err(ForemandError::InvalidParams(format!(
+            "resume_note must be at most {MAX_RESUME_NOTE_BYTES} bytes"
+        )));
+    }
+    let words: Vec<_> = note
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect();
+    Ok((!words.is_empty()).then(|| words.join(" ")))
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +284,7 @@ struct ResumePlan {
 struct ResumeSession {
     reason: LaneResumeReason,
     conflicting_files: Vec<String>,
+    resume_note: Option<String>,
     privilege: PrivilegeStrategy,
     clean_checkpoint: bool,
 }
@@ -425,6 +442,7 @@ impl LaneLifecycle {
                     env: BTreeMap::new(),
                     dry_run: false,
                     goal: None,
+                    resume_note: None,
                 };
                 Box::pin(self.dispatch_resume(request, ResumeScope::Wake(*wake))).await?;
                 Ok(true)
@@ -825,8 +843,11 @@ impl LaneLifecycle {
 
     pub async fn resume_lane(
         self: &Arc<Self>,
-        request: ResumeLaneRequest,
+        mut request: ResumeLaneRequest,
     ) -> ForemandResult<ResumeResult> {
+        if let Some(note) = request.resume_note.take() {
+            request.resume_note = single_line_note(&note)?;
+        }
         Box::pin(self.dispatch_resume(request, ResumeScope::Manual)).await
     }
 
@@ -1377,6 +1398,7 @@ impl LaneLifecycle {
                     ResumeSession {
                         reason: request.reason,
                         conflicting_files,
+                        resume_note: request.resume_note.clone(),
                         privilege,
                         clean_checkpoint,
                     },
@@ -1430,6 +1452,7 @@ impl LaneLifecycle {
             thread_id: thread_id.clone(),
             pr_number: lane.pr_number,
             conflicting_files: session.conflicting_files.clone(),
+            resume_note: session.resume_note,
         };
         let allocations = context
             .allocate_lane_resources(&[lane.issue], source.tree_paths.as_deref())?
@@ -1875,6 +1898,23 @@ mod tests {
     use foreman_test_support::git;
 
     use super::*;
+
+    #[test]
+    fn a_resume_note_is_bounded_and_becomes_one_plain_line() {
+        let longest = "x".repeat(512);
+        for (note, line) in [
+            (longest.as_str(), Some(longest.as_str())),
+            (" a\r\nb\t\0c\u{1b}\u{85}d\u{2028}e ", Some("a b c d e")),
+            (" \n\0", None),
+            ("", None),
+        ] {
+            assert_eq!(single_line_note(note).unwrap().as_deref(), line, "{note:?}");
+        }
+        for note in ["x".repeat(513), " ".repeat(513), "é".repeat(257)] {
+            let refused = single_line_note(&note);
+            assert!(matches!(refused, Err(ForemandError::InvalidParams(_))));
+        }
+    }
 
     #[test]
     fn checkpoint_inspection_finds_every_kind_of_unfinished_work() {

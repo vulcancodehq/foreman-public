@@ -14,9 +14,10 @@ use super::live_checks::{
     lane_path_gaps, screen_warnings,
 };
 use super::snapshot::{
-    apply_live_record_to_snapshot_issue, check_goal_scope, ensure_comparison, has_comparison,
-    hydrate_visual_evidence, issue_refusal, load_snapshot_and_running, missing_design_scenarios,
-    replace_issue_in_snapshot, resolve_today, short_sha,
+    InFlight, apply_live_record_to_snapshot_issue, check_goal_scope, ensure_comparison,
+    has_comparison, hydrate_visual_evidence, issue_refusal, live_open_pr_refusal,
+    load_snapshot_and_running, missing_design_scenarios, replace_issue_in_snapshot, resolve_today,
+    short_sha, validate_open_pr,
 };
 use super::visual::{
     acceptance_scope_gaps, allowlist_warning, visual_acceptance_inputs, visual_draft_gap,
@@ -40,11 +41,11 @@ use foreman_contract::sha256::sha256_hex;
 use foreman_contract::snapshot::{Issue, Snapshot};
 use foreman_protocol::observability::{RefineAttemptSummary, RefineFailureCode, RefineOutcome};
 use foreman_protocol::{
-    AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, RefineAction, RefineApplyParams,
-    RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult, StagingReason,
+    AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, OpenPrRefinement, RefineAction,
+    RefineApplyParams, RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult,
+    StagingReason,
 };
 use foreman_store::{IssueRecord, StoreError, format_rfc3339_utc};
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -57,6 +58,7 @@ pub async fn handle_refine_apply(
 ) -> ForemandResult<RefineResult> {
     let repo = norm_repo(&p.repo)?;
     require_pos(p.issue, "issue")?;
+    validate_open_pr(p.open_pr.as_ref())?;
     let started_at_ms = core.clock.now_utc().timestamp_millis();
     let started = Instant::now();
     let mut published = None;
@@ -175,7 +177,7 @@ async fn apply_draft(
     let base = short_sha(snapshot.default_branch_sha.as_deref());
     let result = empty_refine_result(p.issue, base, p.dry_run);
     let reading = parse_draft(&p.draft_body, cfg.design.is_some());
-    let loaded = (&cfg, snapshot, &running);
+    let loaded = (&cfg, snapshot, (&running, p.open_pr.as_ref()));
     let request = (p, repo, expect_rev);
     let reviewed =
         review_request(core, request, loaded, &reading, (result.clone(), published)).await;
@@ -187,7 +189,7 @@ async fn apply_draft(
 async fn review_request(
     core: &DaemonCore,
     (p, repo, expect_rev): (&RefineApplyParams, &str, Option<&str>),
-    (cfg, mut snapshot, running): (&ForemanConfig, Snapshot, &HashSet<u64>),
+    (cfg, mut snapshot, in_flight): (&ForemanConfig, Snapshot, InFlight<'_>),
     reading: &DraftReading,
     (mut result, published): (RefineResult, &mut Option<Instant>),
 ) -> ForemandResult<RefineResult> {
@@ -223,7 +225,7 @@ async fn review_request(
             return Ok(result);
         }
     };
-    result.reasons = issue_refusal(prior, running, &snapshot, Some(cfg), true);
+    result.reasons = issue_refusal(prior, in_flight, &snapshot, Some(cfg), true);
     let Some(prior) = prior.filter(|_| result.reasons.is_empty()) else {
         return Ok(result);
     };
@@ -243,7 +245,7 @@ async fn review_request(
         .state
         .eq_ignore_ascii_case("open")
         .then(|| apply_live_record_to_snapshot_issue(prior, &live_rec));
-    result.reasons = issue_refusal(live_issue.as_ref(), running, &snapshot, Some(cfg), true);
+    result.reasons = issue_refusal(live_issue.as_ref(), in_flight, &snapshot, Some(cfg), true);
     let Some(live_issue) = live_issue.filter(|_| result.reasons.is_empty()) else {
         return Ok(result);
     };
@@ -254,6 +256,7 @@ async fn review_request(
         cfg,
         draft,
         goal: goal.as_ref(),
+        open_pr: p.open_pr.as_ref(),
         validate_visual: p.validate_visual,
         published,
     };
@@ -319,6 +322,7 @@ struct ApplyReview<'a> {
     cfg: &'a ForemanConfig,
     draft: &'a ParsedDraft,
     goal: Option<&'a foreman_contract::goal::GoalInput>,
+    open_pr: Option<&'a OpenPrRefinement>,
     validate_visual: bool,
     /// Set when the attempt starts to write to GitHub.
     published: &'a mut Option<Instant>,
@@ -393,12 +397,25 @@ impl ApplyReview<'_> {
         let Some(edit) = edit else {
             return Ok(result);
         };
+        if !result.dry_run {
+            let reasons = self.open_pr_refusal(&live_rec).await?;
+            if !reasons.is_empty() {
+                return Ok(refused_recheck(result, reasons));
+            }
+        }
         result.action = RefineAction::Applied;
         if !result.dry_run {
             *self.published = Some(Instant::now());
             publish_apply(self.core, live_rec, edit, self.goal, &mut result).await?;
         }
         Ok(result)
+    }
+
+    async fn open_pr_refusal(&self, issue: &IssueRecord) -> ForemandResult<Vec<String>> {
+        let Some(target) = self.open_pr else {
+            return Ok(Vec::new());
+        };
+        live_open_pr_refusal(self.core, issue, self.cfg, target).await
     }
 
     async fn visual_gaps(
@@ -563,6 +580,15 @@ impl ApplyReview<'_> {
             amendments,
             promote,
         }))
+    }
+}
+
+fn refused_recheck(planned: RefineResult, reasons: Vec<String>) -> RefineResult {
+    RefineResult {
+        reasons,
+        revision_before: planned.revision_before,
+        warnings: planned.warnings,
+        ..empty_refine_result(planned.issue, planned.base, planned.dry_run)
     }
 }
 

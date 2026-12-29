@@ -77,13 +77,14 @@ pub async fn handle_refine_refresh(
         .iter()
         .find(|i| i.number == p.issue && record.state.eq_ignore_ascii_case("open"))
         .map(|orig| apply_live_record_to_snapshot_issue(orig, &record));
-    result.reasons = issue_refusal(live_issue.as_ref(), &running, &snapshot, Some(&cfg), false);
+    let in_flight = (&running, None);
+    result.reasons = issue_refusal(live_issue.as_ref(), in_flight, &snapshot, Some(&cfg), false);
     let Some(issue) = live_issue else {
         return Ok(result);
     };
     if !result.reasons.is_empty() {
         if design_for(&issue.body).is_none()
-            && let Some(reason) = in_flight_refusal(issue.number, &running, &snapshot)
+            && let Some(reason) = in_flight_refusal(issue.number, in_flight, &snapshot)
             && result.reasons == [reason]
             && let Some(visual) = &cfg.visual_qa
         {

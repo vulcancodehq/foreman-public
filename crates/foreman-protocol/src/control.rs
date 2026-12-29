@@ -333,6 +333,9 @@ pub struct ResumeParams {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<serde_json::Value>,
+    /// Single-line context for the resumed lane's prompt, at most 512 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,4 +368,26 @@ pub struct VerifyParams {
     pub repo: String,
     #[serde(default)]
     pub dry_run: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resume_note_is_optional_on_the_wire() {
+        for note in [None, Some("cut the query count")] {
+            let mut request = json!({ "attempt_id": "a1" });
+            if let Some(note) = note {
+                request["resume_note"] = json!(note);
+            }
+            let params: ResumeParams = serde_json::from_value(request).unwrap();
+            assert_eq!(params.resume_note.as_deref(), note);
+            assert_eq!(
+                json!(params).get("resume_note"),
+                note.map(|n| json!(n)).as_ref()
+            );
+        }
+    }
 }

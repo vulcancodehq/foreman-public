@@ -529,6 +529,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             thread_id: Some("conv-uuid-123".into()),
             pr_number: Some(9),
             conflicting_files: vec!["src/main.rs".into()],
+            resume_note: None,
         },
     )
     .unwrap();
@@ -549,6 +550,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
                     thread_id: Some(bad_tid.into()),
                     pr_number: None,
                     conflicting_files: Vec::new(),
+                    resume_note: None,
                 },
             )
             .is_err(),
@@ -569,6 +571,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             thread_id: Some("sess-42".into()),
             pr_number: Some(3),
             conflicting_files: Vec::new(),
+            resume_note: None,
         },
     )
     .unwrap();
@@ -600,6 +603,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
             thread_id: Some("thr-99".into()),
             pr_number: Some(4),
             conflicting_files: Vec::new(),
+            resume_note: None,
         },
     )
     .unwrap();
@@ -637,6 +641,7 @@ fn harness_argv_stdin_resume_and_openrouter_separation_table() {
                 thread_id: Some("thr-100".into()),
                 pr_number: None,
                 conflicting_files: Vec::new(),
+                resume_note: None,
             },
             &["exec", "resume"],
             Some("thr-100"),

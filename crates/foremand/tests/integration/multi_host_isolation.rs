@@ -223,6 +223,7 @@ fn apply_params(issue: u64, draft: &str, live_body: &str) -> RefineApplyParams {
         validate_visual: false,
         dry_run: false,
         today: None,
+        open_pr: None,
     }
 }
 
@@ -620,6 +621,7 @@ async fn default_exclude_labels_partitions_all_entry_points_and_allows_explicit_
         goal,
         force: true,
         today: None,
+        open_pr: None,
     };
     assert_eq!(
         handle_refine_brief(core, brief_req(None))

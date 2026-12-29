@@ -572,6 +572,7 @@ async fn handle_resume(lifecycle: &Arc<LaneLifecycle>, p: ResumeParams) -> Resul
             env: p.env,
             dry_run: p.dry_run,
             goal,
+            resume_note: p.resume_note,
         })
         .await
         .map_err(map_err)?;

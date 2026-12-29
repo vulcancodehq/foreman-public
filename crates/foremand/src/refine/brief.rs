@@ -8,7 +8,7 @@ use super::evidence::is_bug;
 use super::lane::{is_lane_base, render_yaml_scalar_quoted};
 use super::snapshot::{
     VisualTree, check_goal_scope, draft_path_for, issue_refusal, load_snapshot_and_running,
-    resolve_today, short_sha,
+    resolve_today, short_sha, validate_open_pr,
 };
 use super::visual::{MAX_SCENARIO_BYTES, is_design_directory, scenario_owned_by};
 use crate::core::DaemonCore;
@@ -181,6 +181,7 @@ pub async fn handle_refine_brief(
     require_pos(p.issue, "issue")?;
     let today = resolve_today(core, p.today.as_deref())?;
     let (record, config, snapshot, running) = load_snapshot_and_running(core, &repo).await?;
+    let in_flight = (&running, validate_open_pr(p.open_pr.as_ref())?);
     let cfg = config.ok_or_else(no_config)?;
     let refuse = |reasons| RefineBriefResult {
         issue: p.issue,
@@ -204,8 +205,8 @@ pub async fn handle_refine_brief(
     {
         return Ok(refuse(vec![excluded]));
     }
-    if !p.force {
-        let reasons = issue_refusal(Some(issue), &running, &snapshot, Some(&cfg), true);
+    if !p.force || p.open_pr.is_some() {
+        let reasons = issue_refusal(Some(issue), in_flight, &snapshot, Some(&cfg), true);
         if !reasons.is_empty() {
             return Ok(refuse(reasons));
         }

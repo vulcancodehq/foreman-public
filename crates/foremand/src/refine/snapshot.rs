@@ -4,9 +4,11 @@ use super::visual::{
 };
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
+use crate::github_gateway::{GitHubGateway, LivePull};
 use crate::snapshot_builder::parse_goal_param;
-use crate::tracker_ops::{invalid, load_repo, parse_repo_cfg, today_utc};
+use crate::tracker_ops::{
+    invalid, load_pull_for_write_detailed, load_repo, parse_repo_cfg, require_pos, today_utc,
+};
 use foreman_contract::body::{
     ForemanBlockProblem, ForemanBlockRead, ForemanLane, read_foreman_block,
 };
@@ -21,7 +23,7 @@ use foreman_git::path_guard::{child_stat_nofollow, open_child_dir};
 use foreman_git::{BaseTreeManager, RepoSlug, validate_commit_sha, validate_repo_path};
 use foreman_github::GitHubError;
 use foreman_ipc::{TrustedFileError, open_subdir_nofollow, read_regular_file_at_nofollow};
-use foreman_protocol::is_zero_sha;
+use foreman_protocol::{OpenPrRefinement, is_zero_sha};
 use foreman_store::{IssueRecord, is_active_lane_state};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use nix::dir::{Dir, Type as EntryKind};
@@ -102,9 +104,16 @@ fn running_issues_set(lanes: &[foreman_store::LaneRecord], snapshot: &Snapshot) 
         .collect()
 }
 
+const OPEN_PR_NOT_FOUND: &str = "open PR target not found";
+const OPEN_PR_ARMED: &str = "open PR is armed for auto-merge";
+const OPEN_PR_MOVED: &str = "open PR head moved";
+
+/// The issues with a running lane, and the open PR that a refinement may target.
+pub(super) type InFlight<'a> = (&'a HashSet<u64>, Option<&'a OpenPrRefinement>);
+
 pub(super) fn issue_refusal(
     issue: Option<&Issue>,
-    running: &HashSet<u64>,
+    in_flight: InFlight<'_>,
     snapshot: &Snapshot,
     config: Option<&ForemanConfig>,
     reject_design: bool,
@@ -140,7 +149,7 @@ pub(super) fn issue_refusal(
     {
         return vec!["needs: decision".to_owned()];
     }
-    in_flight_refusal(issue.number, running, snapshot)
+    in_flight_refusal(issue.number, in_flight, snapshot)
         .map(str::to_owned)
         .into_iter()
         .collect()
@@ -148,17 +157,92 @@ pub(super) fn issue_refusal(
 
 pub(super) fn in_flight_refusal(
     issue: u64,
-    running: &HashSet<u64>,
+    (running, open_pr): InFlight<'_>,
     snapshot: &Snapshot,
 ) -> Option<&'static str> {
     if running.contains(&issue) {
-        Some("running lane")
+        return Some("running lane");
+    }
+    let mut closing = snapshot
+        .pull_requests
+        .iter()
+        .filter(|pr| pr.closing_issues.contains(&issue));
+    let first = closing.next();
+    let Some(target) = open_pr else {
+        return first.map(|_| "open PR closes issue");
+    };
+    let Some(pr) = first else {
+        return Some(OPEN_PR_NOT_FOUND);
+    };
+    if closing.next().is_some() {
+        Some("multiple open PRs close issue")
+    } else if pr.number != target.pr_number {
+        Some("another open PR closes issue")
+    } else if pr.auto_merge {
+        Some(OPEN_PR_ARMED)
+    } else if pr.head_sha.as_deref() != Some(target.head_sha.as_str()) {
+        Some(OPEN_PR_MOVED)
     } else {
-        snapshot
-            .pull_requests
-            .iter()
-            .any(|pr| pr.closing_issues.contains(&issue))
-            .then_some("open PR closes issue")
+        None
+    }
+}
+
+pub(super) fn validate_open_pr(
+    open_pr: Option<&OpenPrRefinement>,
+) -> ForemandResult<Option<&OpenPrRefinement>> {
+    if let Some(target) = open_pr {
+        require_pos(target.pr_number, "open_pr.pr_number")?;
+        if validate_commit_sha(&target.head_sha)? != target.head_sha {
+            return Err(invalid("open_pr.head_sha must be lowercase"));
+        }
+    }
+    Ok(open_pr)
+}
+
+/// Rechecks an open-PR refinement against GitHub's copy of the PR, then against the lanes and PRs
+/// that foremand holds after that read. Either source alone can refuse.
+pub(super) async fn live_open_pr_refusal(
+    core: &DaemonCore,
+    issue: &IssueRecord,
+    cfg: &ForemanConfig,
+    target: &OpenPrRefinement,
+) -> ForemandResult<Vec<String>> {
+    let repo = issue.repo.as_str();
+    let live = load_pull_for_write_detailed(core, repo, target.pr_number, false).await?;
+    let live = live.and_then(|(_, live)| live);
+    if let Some(reason) = live_target_refusal(live.as_ref(), issue.number, target) {
+        return Ok(vec![reason.to_owned()]);
+    }
+    let record = load_repo(core, repo).await?;
+    let loaded = core.load_repo_state(&record, false).await?;
+    let snapshot = loaded.build_snapshot(&record);
+    let running = running_issues_set(&loaded.lanes, &snapshot);
+    let issue = snapshot
+        .issues
+        .iter()
+        .find(|held| held.number == issue.number);
+    let in_flight = (&running, Some(target));
+    Ok(issue_refusal(issue, in_flight, &snapshot, Some(cfg), true))
+}
+
+fn live_target_refusal(
+    live: Option<&LivePull>,
+    issue: u64,
+    target: &OpenPrRefinement,
+) -> Option<&'static str> {
+    let Some(live) = live.filter(|live| live.state.eq_ignore_ascii_case("open")) else {
+        return Some(OPEN_PR_NOT_FOUND);
+    };
+    if !live.closing_issues_complete {
+        Some("open PR closing issues are incomplete")
+    } else if !live.closing_issues.contains(&issue) {
+        Some(OPEN_PR_NOT_FOUND)
+    } else if live.auto_merge {
+        Some(OPEN_PR_ARMED)
+    } else if live.head_sha != target.head_sha {
+        Some(OPEN_PR_MOVED)
+    } else {
+        None
     }
 }
 

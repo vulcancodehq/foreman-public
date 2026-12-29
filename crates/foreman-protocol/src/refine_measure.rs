@@ -157,6 +157,14 @@ pub struct RefineNextResult {
     pub excluded_labels: Vec<String>,
 }
 
+/// The one open, unarmed closing PR that an in-flight issue may be refined against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPrRefinement {
+    pub pr_number: u64,
+    pub head_sha: String,
+}
+
 /// Request parameters for `refine.brief`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +177,8 @@ pub struct RefineBriefParams {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_pr: Option<OpenPrRefinement>,
 }
 
 wire_enum!(
@@ -393,6 +403,8 @@ pub struct RefineApplyParams {
     pub goal: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_pr: Option<OpenPrRefinement>,
 }
 
 /// Request parameters for `refine.refresh`.
@@ -963,6 +975,28 @@ mod tests {
             .is_err(),
         ];
         assert!(bad_cases.into_iter().all(|rejected| rejected));
+    }
+
+    #[test]
+    fn open_pr_is_optional_on_the_wire_and_closed_to_refresh() {
+        let open_pr = json!({ "pr_number": 7, "head_sha": "a".repeat(40) });
+        let round_trip = |mut request: serde_json::Value| {
+            let brief = request.get("draft_body").is_none();
+            let encode = |request: &serde_json::Value| {
+                if brief {
+                    json!(serde_json::from_value::<RefineBriefParams>(request.clone()).unwrap())
+                } else {
+                    json!(serde_json::from_value::<RefineApplyParams>(request.clone()).unwrap())
+                }
+            };
+            assert_eq!(encode(&request).get("open_pr"), None);
+            request["open_pr"] = open_pr.clone();
+            assert_eq!(encode(&request)["open_pr"], open_pr);
+        };
+        round_trip(json!({ "repo": "a/b", "issue": 1 }));
+        round_trip(json!({ "repo": "a/b", "issue": 1, "draft_body": "x" }));
+        let refresh = json!({ "repo": "a/b", "issue": 1, "open_pr": open_pr });
+        assert!(serde_json::from_value::<RefineRefreshParams>(refresh).is_err());
     }
 
     #[test]

@@ -302,6 +302,7 @@ pub enum LaneInvocationMode {
         thread_id: Option<String>,
         pr_number: Option<u64>,
         conflicting_files: Vec<String>,
+        resume_note: Option<String>,
     },
 }
 
@@ -1512,6 +1513,7 @@ pub fn compose_lane_prompt(
             thread_id,
             pr_number,
             conflicting_files,
+            resume_note,
         } => {
             let mut prompt = format!(
                 "Foreman resumed {repo}#{issue} (reason: {}).",
@@ -1553,6 +1555,9 @@ pub fn compose_lane_prompt(
             prompt.push_str(&format!(
                 " Continue {skill}, resolve the issue, and write the Contract §7 JSON result to $FOREMAN_RESULT."
             ));
+            if let Some(note) = resume_note {
+                let _ = write!(prompt, " Cycle note: {note}");
+            }
             prompt
         }
     };
@@ -2068,6 +2073,7 @@ mod tests {
             thread_id: thread_id.map(str::to_owned),
             pr_number: Some(9),
             conflicting_files: Vec::new(),
+            resume_note: None,
         };
         for mode in [LaneInvocationMode::Launch, resume(None), resume(Some("t"))] {
             let prompt = compose_lane_prompt("acme/app", 7, "skill", &mode, &BTreeMap::new());
@@ -2090,6 +2096,26 @@ mod tests {
             ] {
                 assert!(result.get(field).is_some(), "{field}");
             }
+        }
+    }
+
+    #[test]
+    fn a_resume_note_is_the_only_change_to_a_resume_prompt() {
+        for thread_id in [None, Some("t".to_owned())] {
+            let compose = |resume_note: Option<&str>| {
+                let mode = LaneInvocationMode::Resume {
+                    reason: LaneResumeReason::Manual,
+                    thread_id: thread_id.clone(),
+                    pr_number: Some(9),
+                    conflicting_files: Vec::new(),
+                    resume_note: resume_note.map(str::to_owned),
+                };
+                compose_lane_prompt("acme/app", 7, "skill", &mode, &BTreeMap::new())
+            };
+            let noted = compose(Some("cut the query count"));
+            let note = " Cycle note: cut the query count";
+            assert_eq!(noted.matches(note).count(), 1);
+            assert_eq!(noted.replace(note, ""), compose(None));
         }
     }
 

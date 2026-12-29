@@ -104,7 +104,7 @@ fn adoption_issue_available(
         .count()
         <= 1
         && verification_marker(&issue.body).is_none()
-        && issue_refusal(Some(issue), running, snapshot, config, false).is_empty()
+        && issue_refusal(Some(issue), (running, None), snapshot, config, false).is_empty()
         && !has_spec_label(&issue.labels, "foreman: hold")
         && open_blocker_names(&issue.blocked_by, &snapshot.repo).is_empty()
         && declared_not_before(&issue.body).is_none_or(|date| date <= plan.today)

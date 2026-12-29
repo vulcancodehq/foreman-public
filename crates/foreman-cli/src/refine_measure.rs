@@ -1137,6 +1137,7 @@ fn run_refine_brief(
         goal,
         force: args.mode.force,
         today: args.today,
+        open_pr: None,
     };
     let res: RefineBriefResult = call_tracker(rpc, "refine.brief", &params)?;
     match res.action {
@@ -1575,6 +1576,7 @@ fn run_refine_apply(
         basis,
         goal,
         today: args.today,
+        open_pr: None,
     };
     let res: RefineResult = call_tracker(rpc, "refine.apply", &params)?;
     emit_apply_result(rpc.json, res, args.output.diff)

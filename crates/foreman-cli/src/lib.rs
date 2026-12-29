@@ -1446,6 +1446,7 @@ fn run_resume(rpc: RpcOptions<'_>, args: ResumeArgs) -> Result<i32, CliError> {
         env: exec.env,
         dry_run: args.dry_run,
         goal: args.goal.into_wire()?,
+        resume_note: None,
     };
     let result = match goal_checked(rpc.call_unary_raw("resume", &params))? {
         Ok(result) => result,

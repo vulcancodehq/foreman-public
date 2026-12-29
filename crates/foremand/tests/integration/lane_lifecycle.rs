@@ -4336,6 +4336,7 @@ async fn cancelled_resume_keeps_the_survivor_through_shutdown_and_restart() {
         env: Default::default(),
         dry_run: false,
         goal: None,
+        resume_note: None,
     };
     tokio::select! {
         _ = broker.revoke_entered.notified() => {}
@@ -6536,6 +6537,10 @@ async fn native_launch_and_resume_allocate_migrations_from_the_base_tree() {
                     .unwrap();
             }
             if resumed {
+                let long = json!({"attempt_id": id, "resume_note": "x".repeat(513)});
+                let refused = rpc(sock, "resume", long).await;
+                let code = refused.error().map(|err| err.code.as_str());
+                assert_eq!(code, Some(foreman_protocol::ERR_INVALID_PARAMS));
                 rpc_ok(sock, "resume", json!({"attempt_id": id})).await;
             }
             wait_for_event(&mut events, |e| {
@@ -8332,7 +8337,10 @@ impl CheckpointLane {
 
     async fn resume(&self, reason: &str) -> Value {
         let mut events = self.h.core().subscribe_events();
-        let params = json!({"attempt_id": self.row.attempt_id, "reason": reason});
+        let params = json!({
+            "attempt_id": self.row.attempt_id, "reason": reason,
+            "resume_note": "\tcut the\r\n\0 query\u{85}count "
+        });
         let resumed = rpc_ok(self.h.socket_path(), "resume", params).await;
         wait_for_event(&mut events, |e| matches!(e, WatchEvent::LaneExited { .. })).await;
         resumed
@@ -8470,6 +8478,10 @@ async fn native_resume_starts_a_fresh_conversation_only_on_a_clean_published_che
         );
         let prompt = args.iter().find(|arg| arg.contains("acme/app#7")).unwrap();
         assert!(prompt.contains("custom:skill"), "{label}: {prompt}");
+        assert!(
+            prompt.contains(" Cycle note: cut the query count\n"),
+            "{label}: {prompt}"
+        );
         for command in [
             "`gh pr view 54 --repo acme/app --json headRefOid,baseRefOid,reviewDecision,reviews,comments`",
             "`gh pr checks 54 --repo acme/app`",

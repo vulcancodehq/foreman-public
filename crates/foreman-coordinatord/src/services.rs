@@ -279,6 +279,7 @@ impl Services {
             goal: Some(self.goal.clone()),
             force: false,
             today: None,
+            open_pr: None,
         };
         self.read("refine.brief", json!(params)).await
     }
@@ -321,6 +322,7 @@ impl Services {
             basis: None,
             goal: Some(self.goal.clone()),
             today: None,
+            open_pr: None,
         };
         self.act("refine.apply", json!(params)).await
     }

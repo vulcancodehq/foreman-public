@@ -42,6 +42,7 @@ use foreman_reviewerd::rpc::{
     ERR_STALE_PR, ERR_TIMEOUT, MergePlanResponse,
 };
 use foreman_reviewerd::service::{ReviewerServer, ReviewerServerLimits, ReviewerService};
+use foreman_reviewerd::split::ReviewStrategy;
 use foreman_reviewerd::store::{
     CandidateDecision, FindingCategory, FindingDisposition, FindingResolution, FindingSeverity,
     JobCompletionUpdate, JobPayload, JobState, PendingReply, PerformanceVerdict, ReviewFinding,
@@ -302,6 +303,7 @@ pub(super) fn test_config(
         backend_command: None,
         review_mode: ReviewMode::Single,
         split_min_lines: None,
+        auto_split_risk_floors: true,
     }
 }
 
@@ -1617,6 +1619,7 @@ fi
         backend_command: Some(fake_agy),
         review_mode: ReviewMode::Single,
         split_min_lines: None,
+        auto_split_risk_floors: true,
     }
     .validate()
     .unwrap();
@@ -3056,7 +3059,7 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
 
         h.pull.lock().unwrap().0 =
             h.repo
-                .commit_on_branch("feat/review", "more.txt", b"a\nb\n", "more");
+                .commit_on_branch("feat/review", "contract/more.txt", b"a\nb\n", "more");
         let retry = h.review(scope, Some(approve())).await;
         let same_loop = retry["loop_id"] == stale["loop_id"];
         assert_eq!(same_loop, scope == "full", "{scope}");
@@ -3082,7 +3085,7 @@ async fn a_review_that_went_stale_is_retried_in_the_mode_it_had() {
         assert_ne!(fresh["loop_id"], retry["loop_id"]);
         assert_eq!(
             fresh["review_mode"],
-            json!({ "mode": "split", "by": "lines", "threshold": 4, "lines": 4 }),
+            json!({ "mode": "split", "by": "risk_floor", "risk_floors": ["contract"], "lines": 4 }),
             "{scope}"
         );
         h.svc.store().shutdown().await.unwrap();
@@ -3271,7 +3274,7 @@ async fn a_docs_only_pr_too_large_to_show_stays_single() {
 }
 
 #[tokio::test]
-async fn shadow_triage_records_each_head_locally_and_changes_no_review() {
+async fn shadow_triage_records_each_head_locally_and_yields_to_a_label() {
     let repo = TestGitRepo::with_pr_branch(
         "acme",
         "loop",
@@ -3297,13 +3300,14 @@ async fn shadow_triage_records_each_head_locally_and_changes_no_review() {
     assert_eq!((&row.head_sha, &row.merge_base_sha), (&head, &base));
     assert_eq!(row.scope, ReviewScope::Full);
     assert_eq!(first["job_id"], row.job_id);
+    assert_eq!(row.live_strategy, ReviewStrategy::Single);
     assert_eq!(
         serde_json::to_value(&row.assessment).unwrap(),
         json!({
             "policy_version": 1, "tier": "medium", "recommended_arm": "two_singles_or_second_read",
             "risk_floors": ["contract"], "changed_files_count": 1, "changed_lines": 2,
             "changed_crates_count": 1, "docs_only": true, "paths_truncated": false,
-            "human_complexity_label": "complexity: low", "live_strategy": "single"
+            "human_complexity_label": "complexity: low"
         })
     );
 
@@ -3354,6 +3358,82 @@ async fn shadow_triage_records_each_head_locally_and_changes_no_review() {
         assert!(!body.contains("shadow") && !body.contains("second_read"));
     }
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_risk_floor_splits_only_the_first_review_of_a_loop_and_can_be_turned_off() {
+    let approve = || reviewed(ReviewVerdict::Approve, "s", vec![]);
+    for enabled in [true, false] {
+        let repo = TestGitRepo::with_pr_branch(
+            "acme",
+            "loop",
+            "feat/review",
+            &[("contract/CONTRACT.md", b"start\n")],
+            &[
+                ("contract/CONTRACT.md", b"changed\n"),
+                ("packaging/README.md", b"new\n"),
+            ],
+        );
+        let h = LoopHarness::configured(repo, |cfg| {
+            cfg.review_mode = ReviewMode::Auto;
+            cfg.auto_split_risk_floors = enabled;
+        })
+        .await;
+        let first = if enabled {
+            let changes = reviewed(
+                ReviewVerdict::RequestChanges,
+                "s",
+                vec![blocking("Lost write")],
+            );
+            let verified = ReviewBackendOutput {
+                answer: ReviewerAnswer::Verification {
+                    summary: "verified".into(),
+                    findings: vec![blocking("Lost write")],
+                    verification: vec![decided("correctness.1", CandidateDecision::Kept, Some(1))],
+                },
+                session_id: None,
+            };
+            h.roles.lock().unwrap().extend([
+                ("correctness", Ok(changes)),
+                ("security", Ok(approve())),
+                ("compatibility", Ok(approve())),
+                ("verifier", Ok(verified)),
+            ]);
+            h.review("full", None).await
+        } else {
+            let findings = vec![blocking("Lost write")];
+            let changes = reviewed(ReviewVerdict::RequestChanges, "s", findings);
+            h.review("full", Some(changes)).await
+        };
+        let (mode, expected) = if enabled {
+            let floors = json!(["contract", "ci_release_infra"]);
+            let expected =
+                json!({ "mode": "split", "by": "risk_floor", "risk_floors": floors, "lines": 3 });
+            let body = h.last_review_body(&h.gh_mock.received_requests().await.unwrap());
+            assert!(body.contains(
+                "Review mode: split (risk floor: contract, ci_release_infra; 3 changed lines)."
+            ));
+            ("split", expected)
+        } else {
+            let expected = json!({ "mode": "single", "by": "docs", "lines": 3 });
+            ("single", expected)
+        };
+        assert_eq!(first["review_mode"], expected);
+        let rows = h.svc.store().list_shadow_triage("acme/loop", 5).await;
+        assert_eq!(rows.unwrap()[0].live_strategy.as_str(), mode);
+
+        h.pull.lock().unwrap().0 =
+            h.repo
+                .commit_on_branch("feat/review", "contract/fix.md", b"fix\n", "fix");
+        let later = h
+            .review("follow_up", Some(closing(ReviewVerdict::Approve, &["1.1"])))
+            .await;
+        assert_eq!(
+            later["review_mode"],
+            json!({ "mode": "single", "by": "later_review", "lines": 4 })
+        );
+        h.svc.store().shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -308,6 +308,7 @@ async fn reviewerd_cancel_by_pr_can_target_one_track_or_all_tracks() {
         backend_command: None,
         review_mode: ReviewMode::Split,
         split_min_lines: None,
+        auto_split_risk_floors: true,
     };
 
     std::fs::write(

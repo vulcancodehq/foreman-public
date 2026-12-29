@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ReviewMode;
 use crate::store::{CandidateDecision, ReviewFinding, VerifiedCandidate};
+use crate::triage::RiskFloor;
 
 wire_enum!(
     "snake_case",
@@ -30,8 +31,9 @@ pub struct ModeSelection {
     pub lines: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(tag = "by", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum SelectedBy {
     /// Only the first review of a loop selects a mode, because a split one starts four sessions.
     LaterReview,
@@ -39,6 +41,9 @@ pub enum SelectedBy {
     Config,
     Label {
         label: String,
+    },
+    RiskFloor {
+        risk_floors: Vec<RiskFloor>,
     },
     Docs,
     Lines {
@@ -69,12 +74,13 @@ impl ModeSelection {
         }
     }
 
-    /// The mode of the first review of a loop. Under `auto`, a human complexity label decides, then a
-    /// docs-only PR stays single, then the changed lines are compared with `split_min_lines`.
+    /// The mode of the first review of a loop. Under `auto`, a human complexity label decides, then
+    /// any of `risk_floors` splits, then a docs-only PR stays single, then the changed lines are
+    /// compared with `split_min_lines`.
     pub fn select(
-        review_mode: ReviewMode,
-        split_min_lines: Option<NonZeroU64>,
+        (review_mode, split_min_lines): (ReviewMode, Option<NonZeroU64>),
         labels: &[String],
+        risk_floors: &[RiskFloor],
         docs_only: bool,
         lines: u64,
     ) -> Self {
@@ -88,6 +94,12 @@ impl ModeSelection {
                         mode,
                         SelectedBy::Label {
                             label: label.to_owned(),
+                        },
+                    ),
+                    None if !risk_floors.is_empty() => (
+                        ReviewStrategy::Split,
+                        SelectedBy::RiskFloor {
+                            risk_floors: risk_floors.to_vec(),
                         },
                     ),
                     None if docs_only => (ReviewStrategy::Single, SelectedBy::Docs),
@@ -118,6 +130,10 @@ impl fmt::Display for ModeSelection {
             SelectedBy::LaterReview => write!(f, "later review, {lines} changed lines"),
             SelectedBy::Config => write!(f, "configured, {lines} changed lines"),
             SelectedBy::Label { label } => write!(f, "human {label} label"),
+            SelectedBy::RiskFloor { risk_floors } => {
+                let names: Vec<_> = risk_floors.iter().map(|floor| floor.as_str()).collect();
+                write!(f, "risk floor: {}; {lines} changed lines", names.join(", "))
+            }
             SelectedBy::Docs => write!(f, "docs-only PR, {lines} changed lines"),
             SelectedBy::Lines {
                 threshold: Some(min),
@@ -259,7 +275,7 @@ mod tests {
     use ReviewMode::{Auto, Single, Split};
 
     #[test]
-    fn only_a_complex_or_large_change_is_split_unless_the_mode_is_forced() {
+    fn only_a_complex_risky_or_large_change_is_split_unless_the_mode_is_forced() {
         let min = NonZeroU64::new(600);
         let label = |name: &str| SelectedBy::Label {
             label: name.to_owned(),
@@ -267,20 +283,26 @@ mod tests {
         let lines = SelectedBy::Lines { threshold: min };
         let (one, split) = (ReviewStrategy::Single, ReviewStrategy::Split);
         let expect = |mode, by, lines| ModeSelection { mode, by, lines };
+        const FLOORS: &[RiskFloor] = &[RiskFloor::Contract, RiskFloor::SecurityIsolation];
+        let floors = SelectedBy::RiskFloor {
+            risk_floors: FLOORS.to_vec(),
+        };
         type Row<'a> = (
             &'a str,
             ReviewMode,
             Option<NonZeroU64>,
             &'a [&'a str],
+            &'a [RiskFloor],
             bool,
             ModeSelection,
         );
-        let rows: [Row<'_>; 12] = [
+        let rows: [Row<'_>; 18] = [
             (
                 "high label",
                 Auto,
                 min,
                 &["complexity: high"],
+                &[],
                 false,
                 expect(split, label("complexity: high"), 1),
             ),
@@ -289,6 +311,7 @@ mod tests {
                 Auto,
                 min,
                 &["complexity: low", "complexity: xhigh"],
+                &[],
                 false,
                 expect(split, label("complexity: xhigh"), 1),
             ),
@@ -297,6 +320,7 @@ mod tests {
                 Auto,
                 min,
                 &["complexity: low"],
+                &[],
                 false,
                 expect(one, label("complexity: low"), 900),
             ),
@@ -305,6 +329,7 @@ mod tests {
                 Auto,
                 min,
                 &["complexity: medium"],
+                &[],
                 false,
                 expect(one, label("complexity: medium"), 900),
             ),
@@ -313,6 +338,7 @@ mod tests {
                 Auto,
                 None,
                 &["complexity: high"],
+                &[],
                 false,
                 expect(split, label("complexity: high"), 1),
             ),
@@ -321,6 +347,7 @@ mod tests {
                 Auto,
                 min,
                 &["complexity: high"],
+                &[],
                 true,
                 expect(split, label("complexity: high"), 1),
             ),
@@ -328,6 +355,7 @@ mod tests {
                 "docs only",
                 Auto,
                 min,
+                &[],
                 &[],
                 true,
                 expect(one, SelectedBy::Docs, 900),
@@ -337,6 +365,7 @@ mod tests {
                 Auto,
                 min,
                 &[],
+                &[],
                 false,
                 expect(split, lines.clone(), 600),
             ),
@@ -344,6 +373,7 @@ mod tests {
                 "below the threshold",
                 Auto,
                 min,
+                &[],
                 &[],
                 false,
                 expect(one, lines, 599),
@@ -353,6 +383,7 @@ mod tests {
                 Auto,
                 None,
                 &[],
+                &[],
                 false,
                 expect(one, SelectedBy::Lines { threshold: None }, 9_000),
             ),
@@ -361,6 +392,7 @@ mod tests {
                 Single,
                 min,
                 &["complexity: high"],
+                &[],
                 false,
                 expect(one, SelectedBy::Config, 900),
             ),
@@ -369,13 +401,69 @@ mod tests {
                 Split,
                 None,
                 &["complexity: low"],
+                &[],
                 true,
                 expect(split, SelectedBy::Config, 1),
             ),
+            (
+                "risk floors on a small change",
+                Auto,
+                min,
+                &[],
+                FLOORS,
+                false,
+                expect(split, floors.clone(), 73),
+            ),
+            (
+                "risk floors on docs",
+                Auto,
+                None,
+                &[],
+                FLOORS,
+                true,
+                expect(split, floors.clone(), 20),
+            ),
+            (
+                "risk floors above the threshold",
+                Auto,
+                min,
+                &[],
+                FLOORS,
+                false,
+                expect(split, floors, 900),
+            ),
+            (
+                "low label over risk floors",
+                Auto,
+                min,
+                &["complexity: low"],
+                FLOORS,
+                false,
+                expect(one, label("complexity: low"), 900),
+            ),
+            (
+                "forced single over risk floors",
+                Single,
+                min,
+                &[],
+                FLOORS,
+                false,
+                expect(one, SelectedBy::Config, 900),
+            ),
+            (
+                "forced split over risk floors",
+                Split,
+                min,
+                &[],
+                FLOORS,
+                false,
+                expect(split, SelectedBy::Config, 1),
+            ),
         ];
-        for (name, review_mode, min, labels, docs, expected) in rows {
+        for (name, review_mode, min, labels, floors, docs, expected) in rows {
             let labels: Vec<_> = labels.iter().map(|label| (*label).to_owned()).collect();
-            let selected = ModeSelection::select(review_mode, min, &labels, docs, expected.lines);
+            let selected =
+                ModeSelection::select((review_mode, min), &labels, floors, docs, expected.lines);
             assert_eq!(selected, expected, "{name}");
         }
     }

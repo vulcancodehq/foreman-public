@@ -3,6 +3,7 @@ use foreman_store::{StoreResult, u64_to_sql};
 use rusqlite::params;
 
 use super::{ReviewScope, ReviewerStore};
+use crate::split::ReviewStrategy;
 use crate::triage::ShadowTriageAssessment;
 
 const COLUMNS: &str =
@@ -20,6 +21,7 @@ pub struct ShadowTriageRecord {
     pub merge_base_sha: String,
     pub job_id: String,
     pub scope: ReviewScope,
+    pub live_strategy: ReviewStrategy,
     pub assessment: ShadowTriageAssessment,
     pub recorded_at: i64,
 }
@@ -54,7 +56,7 @@ impl ReviewerStore {
                         a.policy_version,
                         r.job_id,
                         r.scope.as_str(),
-                        a.live_strategy.as_str(),
+                        r.live_strategy.as_str(),
                         a.tier.as_str(),
                         a.recommended_arm.as_str(),
                         floors,
@@ -96,9 +98,9 @@ impl ReviewerStore {
                             merge_base_sha: row.get(3)?,
                             job_id: row.get(5)?,
                             scope: row.get_enum(6)?,
+                            live_strategy: row.get_enum(7)?,
                             assessment: ShadowTriageAssessment {
                                 policy_version: row.get_u32(4, "policy_version")?,
-                                live_strategy: row.get_enum(7)?,
                                 tier: row.get_enum(8)?,
                                 recommended_arm: row.get_enum(9)?,
                                 risk_floors: row.get_json(10)?,

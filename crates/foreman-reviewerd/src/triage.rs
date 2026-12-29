@@ -1,11 +1,12 @@
-//! Shadow triage: which review a PR's risk would call for. It is only recorded, never acted on.
+//! Triage of a PR's risk. Its risk floors can split the first review of a loop under `auto`; its tier
+//! and recommended arm are only recorded, never acted on.
 
 use std::collections::{BTreeSet, HashSet};
 
 use foreman_protocol::wire_enum;
 use serde::{Deserialize, Serialize};
 
-use crate::split::{ReviewStrategy, complexity_label};
+use crate::split::complexity_label;
 
 /// Raise this whenever the same input can give another assessment.
 pub const SHADOW_TRIAGE_POLICY_VERSION: u32 = 1;
@@ -70,7 +71,6 @@ pub struct ShadowTriageInput<'a> {
     pub docs_only: bool,
     pub changed_lines: u64,
     pub labels: &'a [String],
-    pub live_strategy: ReviewStrategy,
 }
 
 /// Holds counts and fixed names only, never a path or text from the PR.
@@ -87,7 +87,6 @@ pub struct ShadowTriageAssessment {
     pub docs_only: bool,
     pub paths_truncated: bool,
     pub human_complexity_label: Option<String>,
-    pub live_strategy: ReviewStrategy,
 }
 
 impl ShadowTriageAssessment {
@@ -123,7 +122,15 @@ impl ShadowTriageAssessment {
             docs_only: input.docs_only,
             paths_truncated: input.paths_truncated,
             human_complexity_label: label.map(str::to_owned),
-            live_strategy: input.live_strategy,
+        }
+    }
+
+    /// The floors that can split a live review: none when the path list is incomplete.
+    pub fn split_floors(&self) -> &[RiskFloor] {
+        if self.paths_truncated {
+            &[]
+        } else {
+            &self.risk_floors
         }
     }
 }
@@ -229,7 +236,6 @@ mod tests {
             docs_only: case.docs_only,
             changed_lines: case.lines,
             labels: &owned(case.labels),
-            live_strategy: ReviewStrategy::Single,
         })
     }
 

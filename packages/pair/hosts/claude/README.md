@@ -120,17 +120,22 @@ On QA outstanding, the implementer reads `pair status-qa --json` and repairs onl
 
 ### Review mode
 
-`foreman-reviewerd` reads its own `review_mode` and `split_min_lines` only from
-root-owned `/etc/pair/reviewerd.json`, with defaults `single` and null. The
-reviewer account's configuration, the global file and a PR's `.pair.json` cannot
-change them.
+`foreman-reviewerd` reads its own `review_mode`, `split_min_lines` and
+`auto_split_risk_floors` only from root-owned `/etc/pair/reviewerd.json`, with
+defaults `single`, null and `true`. The reviewer account's configuration, the
+global file and a PR's `.pair.json` cannot change them.
 
 Only the first review of the whole PR in a loop, `--scope full` without an
 earlier round or `--scope new-loop`, selects a mode. `single` and `split` force
 it. Under `auto`, a human `complexity: xhigh` or `complexity: high` label splits
 the review and `complexity: medium` or `complexity: low` keeps it single.
-Without one of those labels, a PR that changes only docs (`.md`, `.mdx`, `.rst`,
-`LICENSE`, `COPYING` and `NOTICE` files) stays single. Agent instructions and
+Without one of those labels, a PR that changes a path with a risk floor splits,
+even when it changes only docs. The floors are `contract`, `migration`,
+`security_isolation`, `state_machine_lifecycle` and `ci_release_infra`. Set
+`auto_split_risk_floors` to `false` to turn this rule off. It is also skipped
+when the list of changed paths is incomplete or cannot be read. Next, a PR that
+changes only docs (`.md`, `.mdx`, `.rst`, `LICENSE`, `COPYING` and `NOTICE`
+files) stays single. Agent instructions and
 skills are not docs: `AGENTS.md`, `CLAUDE.md`, `SKILL.md` and files under
 `skills/`, `commands/`, `agents/` or `prompts/`. This rule reads every changed
 file, also when the diff is too large to show the reviewer in full. Otherwise
@@ -156,6 +161,7 @@ resumes the verifier's session.
 
 The posted review states the mode and why, for example
 `Review mode: split (human complexity: high label).`,
+`Review mode: split (risk floor: contract, migration; 20 changed lines).`,
 `Review mode: split (900 changed lines, threshold 600).`,
 `Review mode: single (900 changed lines, no threshold).`,
 `Review mode: single (docs-only PR, 12 changed lines).`,
@@ -164,7 +170,7 @@ of the loop, `Review mode: single (later review, 12 changed lines).`
 
 `pair result --json` gives the same in `review_mode`, for example
 `{"mode":"split","by":"lines","threshold":600,"lines":900}`. `by` is `label`
-(with `label`), `docs`, `lines` (with `threshold`, null without one), `config`
+(with `label`), `risk_floor` (with `risk_floors`), `docs`, `lines` (with `threshold`, null without one), `config`
 or `later_review`. A split review's result also lists `verification`, one entry
 per candidate: its `id` (`<concern>.<n>`), `decision` (`kept`, `duplicate` or
 `rejected`), `reason`, and `merged_into`, the position in `findings` from 1 of

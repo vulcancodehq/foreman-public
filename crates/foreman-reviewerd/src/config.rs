@@ -125,6 +125,9 @@ pub struct PairConfigLayer {
     pub review_mode: Option<ReviewMode>,
     #[serde(default)]
     pub split_min_lines: Option<NonZeroU64>,
+    /// Lets an `auto` review split because of the paths it changes. Unset: true.
+    #[serde(default)]
+    pub auto_split_risk_floors: Option<bool>,
 }
 
 /// Restricted user configuration layer loaded from `~/.config/pair/config.json`.
@@ -214,6 +217,7 @@ pub struct ReviewerConfig {
     pub review_mode: ReviewMode,
     /// The changed lines from which an `auto` review splits.
     pub split_min_lines: Option<NonZeroU64>,
+    pub auto_split_risk_floors: bool,
 }
 
 #[derive(Debug)]
@@ -365,6 +369,7 @@ impl ReviewerConfig {
             backend_command: sys.backend_command,
             review_mode: sys.review_mode.unwrap_or_default(),
             split_min_lines: sys.split_min_lines,
+            auto_split_risk_floors: sys.auto_split_risk_floors.unwrap_or(true),
         })
     }
 
@@ -667,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn loop_hand_backs_are_system_only_limits() {
+    fn loop_hand_backs_and_the_risk_floor_split_are_system_only() {
         let home = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -714,7 +719,19 @@ mod tests {
             let config = load(system, "{}").unwrap();
             assert_eq!(config.bloat_hand_back_lines, lines, "{system}");
         }
-        for user in [&limit(3), r#"{"bloat_hand_back_lines":50}"#] {
+        for (system, splits) in [
+            (r#"{"review_mode":"auto"}"#, true),
+            (r#"{"auto_split_risk_floors":true}"#, true),
+            (r#"{"auto_split_risk_floors":false}"#, false),
+        ] {
+            let config = load(system, "{}").unwrap();
+            assert_eq!(config.auto_split_risk_floors, splits, "{system}");
+        }
+        for user in [
+            &limit(3),
+            r#"{"bloat_hand_back_lines":50}"#,
+            r#"{"auto_split_risk_floors":false}"#,
+        ] {
             let refused = load("{}", user);
             assert!(matches!(refused, Err(ReviewerConfigError::Json { .. })));
         }

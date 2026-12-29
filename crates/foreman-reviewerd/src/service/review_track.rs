@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::error::Error;
+use std::fmt::Display;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use super::panel_owner::CheckCause;
 use super::telemetry::JobTelemetry;
 use crate::backend::{Question, ReviewBackendOutput, ReviewBackendRequest};
 use crate::comparison::JobComparisonAnchor;
-use crate::config::ReviewerProfile;
+use crate::config::{ReviewerConfig, ReviewerProfile};
 use crate::context::ReviewContext;
 use crate::history::{BoundaryAuditContext, render_history};
 use crate::performance::PerformanceCapture;
@@ -37,8 +37,8 @@ use crate::store::{
 };
 use crate::triage::{ShadowTriageAssessment, ShadowTriageInput};
 use crate::workspace::{
-    DEFAULT_GIT_DIFF_TIMEOUT, DEFAULT_MAX_DIFF_BYTES, DiffSummary, ProvisionedJobWorkspace,
-    TrackedFiles, WorkspaceError,
+    ChangedPaths, DEFAULT_GIT_DIFF_TIMEOUT, DEFAULT_MAX_DIFF_BYTES, DiffSummary,
+    ProvisionedJobWorkspace, TrackedFiles, WorkspaceError,
 };
 
 #[derive(Clone, Copy)]
@@ -104,6 +104,41 @@ pub(super) struct ReviewMaterials<'a> {
     pub tracked_files: Option<TrackedFiles>,
     pub credentials: HashMap<String, SecretString>,
     pub performance: Option<&'a PerformanceCapture>,
+}
+
+fn assess(
+    changed: &ChangedPaths,
+    docs_only: bool,
+    changed_lines: u64,
+    labels: &[String],
+) -> ShadowTriageAssessment {
+    ShadowTriageAssessment::assess(&ShadowTriageInput {
+        paths: &changed.paths,
+        paths_truncated: changed.truncated,
+        docs_only,
+        changed_lines,
+        labels,
+    })
+}
+
+/// Without an assessment, `auto` selects as if the PR had no risk floors.
+fn first_mode(
+    config: &ReviewerConfig,
+    assessment: Option<&ShadowTriageAssessment>,
+    labels: &[String],
+    docs_only: bool,
+    lines: u64,
+) -> ModeSelection {
+    let risk_floors = assessment
+        .filter(|_| config.auto_split_risk_floors)
+        .map_or(&[][..], ShadowTriageAssessment::split_floors);
+    ModeSelection::select(
+        (config.review_mode, config.split_min_lines),
+        labels,
+        risk_floors,
+        docs_only,
+        lines,
+    )
 }
 
 impl ReviewRun<'_> {
@@ -206,7 +241,6 @@ impl ReviewRun<'_> {
             history,
             anchor,
             workspace,
-            labels,
             ..
         } = setup;
         let (base, head) = (&anchor.merge_base_sha, &anchor.head_sha);
@@ -219,36 +253,26 @@ impl ReviewRun<'_> {
         let earlier = self.earlier_rounds(setup, open_findings, lines).await?;
         let scope = self.params.scope;
         let first = matches!(scope, ReviewScope::Full | ReviewScope::NewLoop);
-        let mut docs_only = None;
-        let mode = if !first || earlier.is_some() {
-            ModeSelection::later_review(lines)
-        } else if let Some((_, mode)) = history
-            .stale_review
-            .as_ref()
-            .filter(|(prior, _)| *prior == scope)
-        {
-            mode.clone()
+        let reused = if !first || earlier.is_some() {
+            Some(ModeSelection::later_review(lines))
         } else {
-            let docs = self
-                .svc
-                .workspaces
-                .docs_only(&workspace.mirror_path, base, head)
-                .await
-                .map_err(workspace_failed)?;
-            docs_only = Some(docs);
-            let config = &self.svc.config;
-            ModeSelection::select(
-                config.review_mode,
-                config.split_min_lines,
-                labels,
-                docs,
-                lines,
-            )
+            let stale = history.stale_review.as_ref();
+            stale
+                .filter(|(prior, _)| *prior == scope)
+                .map(|(_, mode)| mode.clone())
         };
+        let docs_only = self
+            .svc
+            .workspaces
+            .docs_only(&workspace.mirror_path, base, head)
+            .await;
+        let (mode, assessment) = self.select_mode(setup, lines, reused, docs_only).await?;
         let diff = self
             .diff(setup, (base, head), DEFAULT_MAX_DIFF_BYTES)
             .await?;
-        self.shadow_triage(setup, docs_only, lines, mode.mode).await;
+        if let Some(assessment) = assessment {
+            self.record_triage(setup, mode.mode, assessment).await;
+        }
         Ok(ReviewTask::Whole {
             diff,
             earlier,
@@ -257,68 +281,114 @@ impl ReviewRun<'_> {
         })
     }
 
-    async fn shadow_triage(
+    /// `reused` is the mode that a later review or a stale retry already has. Only a first review needs
+    /// `docs_only`; any other lookup failure leaves the PR without an assessment.
+    async fn select_mode(
         &self,
         setup: &PreparedReview,
-        docs_only: Option<bool>,
         lines: u64,
-        live: ReviewStrategy,
-    ) {
-        let recorded = self.record_shadow_triage(setup, docs_only, lines, live);
-        if let Err(error) = recorded.await {
-            tracing::warn!(job_id = %self.job.job_id, %error, "could not record shadow triage");
-        }
+        reused: Option<ModeSelection>,
+        docs_only: Result<bool, WorkspaceError>,
+    ) -> Result<(ModeSelection, Option<ShadowTriageAssessment>), JobFailure> {
+        let (mode, assessment) = match (reused, docs_only) {
+            (Some(mode), Err(error)) => {
+                self.warn_unassessed(&error);
+                (mode, None)
+            }
+            (reused, docs_only) => {
+                let docs_only = docs_only.map_err(workspace_failed)?;
+                let labels = &setup.labels;
+                let (base, head) = (&setup.anchor.merge_base_sha, &setup.anchor.head_sha);
+                let changed = self
+                    .svc
+                    .workspaces
+                    .changed_paths(&setup.workspace.mirror_path, base, head)
+                    .await;
+                let assessment = match changed {
+                    Ok(changed) => Some(assess(&changed, docs_only, lines, labels)),
+                    Err(error) => {
+                        self.warn_unassessed(&error);
+                        None
+                    }
+                };
+                let mode = reused.unwrap_or_else(|| {
+                    let config = &self.svc.config;
+                    first_mode(config, assessment.as_ref(), labels, docs_only, lines)
+                });
+                (mode, assessment)
+            }
+        };
+        self.log_selection(setup, lines, &mode, assessment.as_ref());
+        Ok((mode, assessment))
     }
 
-    async fn record_shadow_triage(
+    fn warn_unassessed(&self, reason: &dyn Display) {
+        tracing::warn!(
+            job_id = %self.job.job_id,
+            loop_id = %self.job.loop_id,
+            %reason,
+            "risk floors cannot select the review mode"
+        );
+    }
+
+    async fn record_triage(
         &self,
         setup: &PreparedReview,
-        docs_only: Option<bool>,
-        changed_lines: u64,
         live_strategy: ReviewStrategy,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let (workspaces, mirror) = (&self.svc.workspaces, &setup.workspace.mirror_path);
-        let (base, head) = (&setup.anchor.merge_base_sha, &setup.anchor.head_sha);
-        let changed = workspaces.changed_paths(mirror, base, head).await?;
-        let docs_only = match docs_only {
-            Some(docs_only) => docs_only,
-            None => workspaces.docs_only(mirror, base, head).await?,
-        };
+        assessment: ShadowTriageAssessment,
+    ) {
         let record = ShadowTriageRecord {
             repo: self.params.repo.clone(),
             pr_number: self.params.pr,
-            head_sha: head.clone(),
-            merge_base_sha: base.clone(),
+            head_sha: setup.anchor.head_sha.clone(),
+            merge_base_sha: setup.anchor.merge_base_sha.clone(),
             job_id: self.job.job_id.clone(),
             scope: self.params.scope,
-            assessment: ShadowTriageAssessment::assess(&ShadowTriageInput {
-                paths: &changed.paths,
-                paths_truncated: changed.truncated,
-                docs_only,
-                changed_lines,
-                labels: &setup.labels,
-                live_strategy,
-            }),
+            live_strategy,
+            assessment,
             recorded_at: self.svc.clock.now_unix(),
         };
-        self.svc.store.record_shadow_triage(&record).await?;
-        let assessment = &record.assessment;
+        if let Err(error) = self.svc.store.record_shadow_triage(&record).await {
+            tracing::warn!(job_id = %record.job_id, %error, "could not record shadow triage");
+        }
+    }
+
+    fn log_selection(
+        &self,
+        setup: &PreparedReview,
+        changed_lines: u64,
+        mode: &ModeSelection,
+        assessment: Option<&ShadowTriageAssessment>,
+    ) {
+        if assessment.is_some_and(|a| a.paths_truncated) {
+            self.warn_unassessed(&"the list of changed paths is incomplete");
+        }
+        let selected_by: &str = (&mode.by).into();
+        let risk_floors: Vec<_> = assessment
+            .iter()
+            .flat_map(|a| &a.risk_floors)
+            .map(|floor| floor.as_str())
+            .collect();
         tracing::info!(
             target: "foreman_reviewerd::triage",
-            repo = %record.repo,
-            pr = record.pr_number,
-            head_sha = %record.head_sha,
-            scope = record.scope.as_str(),
-            live_strategy = live_strategy.as_str(),
-            shadow_tier = assessment.tier.as_str(),
-            recommended_arm = assessment.recommended_arm.as_str(),
-            risk_floors_count = assessment.risk_floors.len(),
-            changed_files_count = assessment.changed_files_count,
+            repo = %self.params.repo,
+            pr = self.params.pr,
+            loop_id = %self.job.loop_id,
+            job_id = %self.job.job_id,
+            head_sha = %setup.anchor.head_sha,
+            scope = self.params.scope.as_str(),
+            live_strategy = mode.mode.as_str(),
+            selected_by,
+            assessment_unavailable = assessment.is_none().then_some(true),
+            shadow_tier = assessment.map(|a| a.tier.as_str()),
+            recommended_arm = assessment.map(|a| a.recommended_arm.as_str()),
+            ?risk_floors,
+            risk_floors_count = risk_floors.len(),
+            changed_files_count = assessment.map(|a| a.changed_files_count),
             changed_lines,
-            paths_truncated = assessment.paths_truncated,
+            paths_truncated = assessment.map(|a| a.paths_truncated),
             "shadow triage"
         );
-        Ok(())
     }
 
     async fn earlier_rounds<'a>(
@@ -620,4 +690,239 @@ fn mismatch(reason: &str) -> JobFailure {
 
 pub(super) fn workspace_failed(error: WorkspaceError) -> JobFailure {
     JobFailure::failed(ERR_WORKSPACE_ERROR, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use foreman_test_support::TestGitRepo;
+
+    use super::*;
+    use crate::backend::OsReviewBackend;
+    use crate::broker::UnixReviewerBrokerClient;
+    use crate::config::{PairConfigLayer, ReviewMode, ReviewerEffort};
+
+    #[test]
+    fn unknown_changed_paths_leave_auto_to_its_other_rules() {
+        let system = serde_json::json!({ "review_mode": "auto", "split_min_lines": 600 });
+        let layer: PairConfigLayer = serde_json::from_value(system).unwrap();
+        let config = ReviewerConfig::from_layers(layer, None, Path::new("/reviewer")).unwrap();
+        let listed = |truncated| {
+            let paths = vec!["contract/CONTRACT.md".to_owned()];
+            Some(ChangedPaths { paths, truncated })
+        };
+        for (changed, docs_only, lines, by, split) in [
+            (listed(false), true, 20, "risk_floor", true),
+            (listed(true), true, 20, "docs", false),
+            (listed(true), false, 599, "lines", false),
+            (listed(true), false, 600, "lines", true),
+            (None, true, 20, "docs", false),
+            (None, false, 599, "lines", false),
+            (None, false, 600, "lines", true),
+        ] {
+            let assessment = changed.map(|changed| assess(&changed, docs_only, lines, &[]));
+            let mode = first_mode(&config, assessment.as_ref(), &[], docs_only, lines);
+            let selected: &str = (&mode.by).into();
+            assert_eq!(selected, by, "{lines} lines");
+            assert_eq!(mode.mode.as_str() == "split", split, "{lines} lines");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TriageLog(Arc<Mutex<Vec<HashMap<String, String>>>>);
+
+    struct EventFields(HashMap<String, String>);
+
+    impl tracing::field::Visit for EventFields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl TriageLog {
+        fn take(&self) -> Vec<[Option<String>; 6]> {
+            let events = std::mem::take(&mut *self.0.lock().unwrap());
+            let fields = [
+                "job_id",
+                "loop_id",
+                "live_strategy",
+                "selected_by",
+                "risk_floors",
+                "assessment_unavailable",
+            ];
+            events
+                .iter()
+                .map(|event| fields.map(|name| event.get(name).cloned()))
+                .collect()
+        }
+    }
+
+    impl tracing::Subscriber for TriageLog {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "foreman_reviewerd::triage"
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if self.enabled(event.metadata()) {
+                let mut fields = EventFields(HashMap::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn service(home: &Path, git_base_url: &url::Url) -> ReviewerService {
+        let system = serde_json::json!({
+            "review_mode": "auto", "split_min_lines": 600,
+            "api_base_url": "https://api.invalid", "git_base_url": git_base_url.as_str(),
+        });
+        let layer = serde_json::from_value(system).unwrap();
+        let config = ReviewerConfig::from_layers(layer, None, home).unwrap();
+        let broker = UnixReviewerBrokerClient::new(home.join("broker.sock"));
+        let backend = OsReviewBackend::new(Duration::ZERO);
+        ReviewerService::with_system_defaults(config, Arc::new(broker), Arc::new(backend)).unwrap()
+    }
+
+    async fn prepared(
+        svc: &ReviewerService,
+        slug: &RepoSlug,
+        head: &str,
+        base: &str,
+    ) -> PreparedReview {
+        let workspace = svc
+            .workspaces
+            .prepare_job_workspace((slug, 5), (head, base), None, "job")
+            .await
+            .unwrap();
+        PreparedReview {
+            anchor: JobComparisonAnchor {
+                head_sha: workspace.head_sha.clone(),
+                base_sha: workspace.base_sha.clone(),
+                base_ref_name: "main".to_owned(),
+                merge_base_sha: workspace.merge_base_sha.clone(),
+            },
+            workspace,
+            history: LoopHistory::default(),
+            token: SecretString::from(""),
+            labels: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_selection_is_logged_but_only_an_assessment_is_stored() {
+        let log = TriageLog::default();
+        // With one dispatcher, tracing caches a callsite's interest from whichever thread reaches it first.
+        let _second = tracing::Dispatch::new(TriageLog::default());
+        let _logging = tracing::subscriber::set_default(log.clone());
+        for (file, by, strategy, floors) in [
+            ("feature.txt", "lines", "single", "[]"),
+            ("contract/a.md", "risk_floor", "split", r#"["contract"]"#),
+        ] {
+            let (repo, base, head) = TestGitRepo::with_pr_branch(
+                "acme",
+                "loop",
+                "next",
+                &[("a", b"a")],
+                &[(file, b"b\n")],
+            );
+            let home = tempfile::tempdir().unwrap();
+            let svc = service(home.path(), &repo.git_base_url);
+            let slug = RepoSlug::parse("acme/loop").unwrap();
+            let mut setup = prepared(&svc, &slug, &head, &base).await;
+            let params = serde_json::json!({
+                "repo": "acme/loop", "pr": 5, "head_sha": head, "base_sha": base, "base_ref_name": "main"
+            });
+            let params: ReviewParams = serde_json::from_value(params).unwrap();
+            let profile = ReviewerProfile {
+                reviewer_id: PRIMARY_REVIEWER.to_owned(),
+                backend: HarnessKind::Codex,
+                model: "gpt-6.2-sol".to_owned(),
+                effort: ReviewerEffort::High,
+            };
+            let job = AdmittedReviewJob {
+                job_id: "job".to_owned(),
+                loop_id: "loop".to_owned(),
+                round: 1,
+                origin: None,
+            };
+            let run = ReviewRun {
+                svc: &svc,
+                job: &job,
+                params: &params,
+                slug: &slug,
+                track: ReviewTrack::new(&profile, "acme/loop", 5),
+                telemetry: &svc.job_telemetry("job"),
+            };
+            let select = async |setup: &PreparedReview, reused, docs_only| {
+                let selected = run.select_mode(setup, 1, reused, docs_only).await;
+                if let Ok((mode, Some(assessment))) = selected {
+                    run.record_triage(setup, mode.mode, assessment).await;
+                    return true;
+                }
+                selected.is_ok()
+            };
+            let stored = async || {
+                let rows = svc.store.list_shadow_triage("acme/loop", 5).await;
+                rows.unwrap().len()
+            };
+            let event = |by: &str, strategy: &str, floors: &str, unavailable: Option<&str>| {
+                let [by, strategy, floors] = [by, strategy, floors].map(|v| Some(v.to_owned()));
+                let unavailable = unavailable.map(str::to_owned);
+                [
+                    Some("job".to_owned()),
+                    Some("loop".to_owned()),
+                    strategy,
+                    by,
+                    floors,
+                    unavailable,
+                ]
+            };
+
+            let mirror =
+                std::mem::replace(&mut setup.workspace.mirror_path, home.path().join("gone"));
+            let docs_only = async || {
+                let gone = &setup.workspace.mirror_path;
+                svc.workspaces.docs_only(gone, &base, &head).await
+            };
+            let stale = ModeSelection::select((ReviewMode::Split, None), &[], &[], false, 1);
+            let later = ModeSelection::later_review(1);
+            assert!(select(&setup, None, Ok(false)).await);
+            assert!(select(&setup, Some(later.clone()), Ok(false)).await);
+            assert!(select(&setup, Some(later), docs_only().await).await);
+            assert!(select(&setup, Some(stale), docs_only().await).await);
+            assert!(!select(&setup, None, docs_only().await).await);
+            assert_eq!(
+                log.take(),
+                [
+                    event("lines", "single", "[]", Some("true")),
+                    event("later_review", "single", "[]", Some("true")),
+                    event("later_review", "single", "[]", Some("true")),
+                    event("config", "split", "[]", Some("true")),
+                ]
+            );
+            assert_eq!(stored().await, 0);
+
+            setup.workspace.mirror_path = mirror;
+            assert!(select(&setup, None, Ok(false)).await);
+            assert_eq!(log.take(), [event(by, strategy, floors, None)]);
+            assert_eq!(stored().await, 1);
+        }
+    }
 }

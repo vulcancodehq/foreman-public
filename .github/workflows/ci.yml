@@ -47,6 +47,7 @@ jobs:
       workflow: ${{ steps.paths.outputs.workflow }}
       rust: ${{ steps.paths.outputs.rust }}
       formal: ${{ steps.paths.outputs.formal }}
+      routed: ${{ steps.paths.outputs.routed }}
     steps:
       # Keeps the read-only token so the private base commit can be fetched.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +62,7 @@ jobs:
           workflow=true
           rust=true
           formal=true
+          routed=true
           if [ "$EVENT" != push ]; then
             echo "Manual run; running every suite."
           elif base=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --status success --limit 1 --json headSha --jq '.[0].headSha // ""') &&
@@ -73,11 +75,12 @@ jobs:
             workflow=$(match '^(packages/workflow|contract)/')
             rust=$(grep -qE '^(Cargo\.toml|Cargo\.lock|\.cargo/config\.toml|clippy\.toml|rust-toolchain\.toml|\.node-version|\.github/workflows/ci\.yml|verification/impact-map\.yaml|scripts/(check-rust-invariants|rust-source-ratchets|triage-impact|impact-map)\.ts|scripts/rust-lint-budget\.json)$|^(crates|contract|packaging|scripts/(launchd|packaging|qa)|test/fixtures/state)/' <<<"$files" && echo true || echo false)
             formal=$(match '^(verification/|\.agents/skills/verify-|scripts/verify-formal\.ts$)')
+            routed=$(match '^(crates/foremand/|scripts/macos-e2e/|test/macos-e2e-[^/]*\.test\.ts$|test/support/(fake-github|macos-e2e)\.ts$)')
           else
             echo "No reachable passing base; running every suite."
           fi
-          echo "Selected: workflow=$workflow rust=$rust formal=$formal"
-          printf 'workflow=%s\nrust=%s\nformal=%s\n' "$workflow" "$rust" "$formal" >> "$GITHUB_OUTPUT"
+          echo "Selected: workflow=$workflow rust=$rust formal=$formal routed=$routed"
+          printf 'workflow=%s\nrust=%s\nformal=%s\nrouted=%s\n' "$workflow" "$rust" "$formal" "$routed" >> "$GITHUB_OUTPUT"
 
   repo-checks:
     needs: changes
@@ -146,6 +149,42 @@ jobs:
       - name: Run live macOS Seatbelt tests
         if: runner.os == 'macOS'
         run: cargo test --locked --workspace --tests -- --ignored
+
+  routed-parity:
+    needs: [changes, repo-checks]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.routed == 'true' }}
+    runs-on: ${{ github.repository == 'vulcancodehq/foreman-public' && 'macos-15' || fromJSON(vars.CI_MACOS_RUNS_ON || vars.CI_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    env:
+      RUST_TEST_THREADS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Add rustup to PATH
+        shell: bash
+        run: |
+          for dir in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run path-sensitive tests in a routed directory
+        shell: bash
+        run: |
+          routed_base=$(mktemp -d /tmp/fr-XXXXXX)
+          trap 'rm -rf "$routed_base"' EXIT
+          export TMPDIR="$routed_base/routed/.test"
+          mkdir -p "$TMPDIR"
+          node --test --test-concurrency=1 --import ./test/support/hermetic.ts \
+            test/macos-e2e-loopback.test.ts test/macos-e2e-fake-github-rest.test.ts
+          cargo test --locked -p foremand --test integration -- \
+            webhooks_sync:: github_delta_reads:: atomic_events:: workspace_access:: lane_lifecycle::pr_only::
 
   macos-e2e:
     needs: [changes, repo-checks]
@@ -289,6 +328,7 @@ jobs:
       - repo-checks
       - workflow
       - rust
+      - routed-parity
       - rust-linux
       - formal
       - macos-e2e

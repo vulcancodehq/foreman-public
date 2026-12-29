@@ -2,15 +2,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use foreman_contract::config::{ForemanConfig, parse_config};
+use foreman_contract::schema::{validate_watch_event, validate_watch_event_envelope};
+use foreman_github::GitHubClient;
 use foreman_harness::ended_not_logged_in;
 use foreman_host_config::providers::{ProviderRegistry, read_providers};
 use foreman_host_config::roles::{
     ProviderRoleEntry, ProviderRoute, ProviderRouteSource, ROLES_FILE_PATH, Role, RoleChoice,
     RolesError,
 };
-use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason};
+use foreman_protocol::{HarnessKind, LaneAccount, LaneResumeReason, WatchEvent};
 use foreman_runtime::{
     BoxFuture, OutputStream, PrivilegeStrategy, SandboxPolicy, render_seatbelt_profile,
 };
@@ -25,9 +28,17 @@ use foremand::harness::{
 };
 use foremand::scheduler::ResolvedRoute;
 use foremand::{
-    ForemandError, ForemandResult, MergePlanDecision, MergePlanEvaluator, MergePlanRequest,
+    ForemandDaemon, ForemandError, ForemandResult, GitHubDeltaClient, MergePlanDecision,
+    MergePlanEvaluator, MergePlanRequest,
 };
+use secrecy::SecretString;
 use serde_json::{Value, json};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+pub(crate) const TEST_CFG_YAML: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nlanes:\n  max_parallel: 8\n  max_running: 8\n";
+
+pub(crate) const BOOT_NOW: i64 = 1_700_000_000;
 
 pub(crate) struct ApproveMergePlan;
 
@@ -54,6 +65,148 @@ pub(crate) fn names_account_path(workspaces_root: &Path, account_dir: &str, text
             .strip_prefix(workspaces_root)
             .is_ok_and(|relative| relative.starts_with(account_dir))
     })
+}
+
+pub(crate) struct MockGh(pub(crate) MockServer);
+impl MockGh {
+    pub(crate) async fn start() -> Self {
+        Self(MockServer::start().await)
+    }
+    pub(crate) async fn get(&self, p: &str, body: Value) {
+        let r = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(r)
+            .mount(&self.0)
+            .await;
+    }
+    /// Answers one read of the workflows at `commit` with this Git tree.
+    pub(crate) async fn workflows_once(&self, commit: &str, tree: Value) {
+        let dir = json!({ "variables": { "dir": format!("{commit}:.github/workflows") } });
+        let body = json!({ "data": { "repository": { "object": tree } } });
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_partial_json(dir))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .up_to_n_times(1)
+            .mount(&self.0)
+            .await;
+    }
+    pub(crate) fn delta_client(&self) -> GitHubDeltaClient {
+        let http = GitHubClient::builder()
+            .api_base_url(self.0.uri())
+            .graphql_url(format!("{}/graphql", self.0.uri()))
+            .build()
+            .unwrap();
+        GitHubDeltaClient::new(Arc::new(http), SecretString::from("fixture"))
+    }
+    pub(crate) async fn get_once(&self, p: &str, body: Value) {
+        let r = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(r)
+            .up_to_n_times(1)
+            .mount(&self.0)
+            .await;
+    }
+    pub(crate) async fn paged(&self, p: &str, page: &str, body: Value) {
+        let r = ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(method("GET"))
+            .and(path(p))
+            .and(query_param("page", page))
+            .respond_with(r)
+            .mount(&self.0)
+            .await;
+    }
+    pub(crate) async fn etag_once(
+        &self,
+        p: &str,
+        params: &[(&str, &str)],
+        (etag, inm): (&str, Option<&str>),
+        body: Value,
+    ) {
+        let mut m = Mock::given(method("GET"))
+            .and(path(p))
+            .and(query_param("page", "1"));
+        for (k, v) in params {
+            m = m.and(query_param(*k, *v));
+        }
+        if let Some(v) = inm {
+            m = m.and(header("if-none-match", v));
+        }
+        let r = ResponseTemplate::new(200)
+            .insert_header("etag", etag)
+            .set_body_json(body);
+        m.respond_with(r).up_to_n_times(1).mount(&self.0).await;
+    }
+    pub(crate) async fn not_modified(&self, p: &str, params: &[(&str, &str)], inm: &str) {
+        let mut m = Mock::given(method("GET"))
+            .and(path(p))
+            .and(query_param("page", "1"))
+            .and(header("if-none-match", inm));
+        for (k, v) in params {
+            m = m.and(query_param(*k, *v));
+        }
+        m.respond_with(ResponseTemplate::new(304))
+            .mount(&self.0)
+            .await;
+    }
+}
+
+pub(crate) fn pr_ev(
+    action: &str,
+    num: u64,
+    (head, base): (&str, &str),
+    br: &str,
+    merged: bool,
+) -> Value {
+    json!({
+        "action": action, "repository": { "full_name": "acme/app" },
+        "pull_request": {
+            "number": num, "state": if merged { "closed" } else { "open" }, "merged": merged,
+            "draft": false, "merge_commit_sha": merged.then_some(base),
+            "auto_merge": { "merge_method": "squash" }, "body": format!("Closes #{num}"),
+            "head": { "sha": head, "ref": br }, "base": { "sha": base, "ref": "main" }
+        }
+    })
+}
+
+pub(crate) fn dated(mut event: Value, updated_at: i64) -> Value {
+    event["pull_request"]["updated_at"] = json!(foreman_store::format_rfc3339_utc(updated_at));
+    event
+}
+
+pub(crate) fn workflow_entry(name: &str, kind: &str, object: Value) -> Value {
+    json!({ "name": name, "type": kind, "object": object })
+}
+
+pub(crate) async fn ingress_events(daemon: &ForemandDaemon) -> Vec<WatchEvent> {
+    daemon
+        .core()
+        .store
+        .query_events_since(Some("acme/app"), 0, 200)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            let payload = serde_json::from_str(&record.payload_json).unwrap();
+            validate_watch_event(&payload).unwrap_or_else(|e| panic!("{}: {e}", record.event_type));
+            validate_watch_event_envelope(
+                &json!({"seq": record.seq, "repo": record.repo, "event": payload}),
+            )
+            .unwrap();
+            serde_json::from_value(payload).unwrap()
+        })
+        .collect()
+}
+
+pub(crate) async fn sync_watch_repo(daemon: &ForemandDaemon) {
+    daemon
+        .delta_syncer()
+        .unwrap()
+        .sync_repo(daemon.sync_context().unwrap(), "acme/app")
+        .await
+        .unwrap();
 }
 
 fn sample_foreman_cfg(extra_yaml: &str) -> ForemanConfig {

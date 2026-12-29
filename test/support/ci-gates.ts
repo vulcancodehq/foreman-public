@@ -48,13 +48,20 @@ const GATES: Readonly<Record<string, Gate>> = {
       "macos-e2e": "success",
       "macos-e2e-summary": "success",
     },
-    accepted: [{}, RUST, { ...RUST, workflow: "success", formal: "success" }],
+    accepted: [
+      {},
+      RUST,
+      { "routed-parity": "success" },
+      { ...RUST, workflow: "success", formal: "success" },
+    ],
     refused: [
       ...withoutSuccess("macos-e2e", "macos-e2e-summary"),
       { "macos-e2e": "skipped", "macos-e2e-summary": "skipped" },
       { "repo-checks": "skipped" },
       { changes: "skipped" },
       { rust: "failure" },
+      { "routed-parity": "failure" },
+      { "routed-parity": "cancelled" },
       { "mirror-ci": "success" },
     ],
   },
@@ -76,12 +83,13 @@ const GATES: Readonly<Record<string, Gate>> = {
     job: "check",
     repository: PRIVATE,
     results: VALIDATED,
-    accepted: [{}, RUST],
+    accepted: [{}, RUST, { "routed-parity": "success" }],
     refused: [
       { changes: "skipped" },
       { "repo-checks": "skipped" },
       { "repo-checks": "failure" },
       { "mirror-ci": "failure" },
+      { "routed-parity": "failure" },
       { "mirror-ci": "success" },
       { formal: "cancelled" },
       { "macos-e2e": "success", "macos-e2e-summary": "success" },
@@ -132,9 +140,28 @@ function gatePasses(
   return status === 0;
 }
 
+function assertRoutedPaths(yaml: string): void {
+  const select = rows(ciJob(yaml, "changes"), "steps")[1]?.run;
+  assert.ok(typeof select === "string");
+  const routed = /routed=\$\(match '([^']+)'/.exec(select)?.[1];
+  const shared = /shared='([^']+)'/.exec(select)?.[1];
+  assert.ok(routed && shared);
+  for (const [path, selected] of [
+    ["crates/foremand/tests/integration/webhooks_sync.rs", true],
+    ["scripts/macos-e2e/run.ts", true],
+    ["test/macos-e2e-loopback.test.ts", true],
+    ["test/support/fake-github.ts", true],
+    [".github/workflows/ci.yml", true],
+    ["crates/foreman-cli/src/main.rs", false],
+    ["test/release.test.ts", false],
+  ] as const)
+    assert.equal(new RegExp(`${routed}|${shared}`).test(path), selected, path);
+}
+
 /** Proves that `check` and `macos-e2e-summary` pass only for a complete validation path. */
 export function assertCompletePaths(yaml: string): void {
   assert.equal(ciJob(yaml, "check").if, "${{ !cancelled() }}");
+  assertRoutedPaths(yaml);
   for (const [name, gate] of Object.entries(GATES))
     for (const [passes, results] of [
       [true, gate.accepted],
@@ -154,6 +181,7 @@ const VALIDATION_JOBS = [
   "repo-checks",
   "workflow",
   "rust",
+  "routed-parity",
   "macos-e2e",
   "macos-e2e-summary",
   "rust-linux",

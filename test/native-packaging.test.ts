@@ -347,11 +347,14 @@ test("main CI uses hosted public runners and an opt-in private fallback", () => 
     "repo-checks",
     "workflow",
     "rust",
+    "routed-parity",
     "rust-linux",
     "formal",
     "check",
   ]) {
-    const runner = job === "rust" ? "macos-15" : "ubuntu-24.04";
+    const runner = ["rust", "routed-parity"].includes(job)
+      ? "macos-15"
+      : "ubuntu-24.04";
     const expression = ci.getIn(["jobs", job, "runs-on"]);
     assert.ok(typeof expression === "string");
     assert.ok(

@@ -38,3 +38,27 @@ For `qa_outstanding` (exit 11), or a `qa` entry in `pair status-qa --json`'s `ou
 For another required check failure (exit 5), follow the CI-fix branch only when this worktree has a recorded approval at the head. Otherwise start a full review to establish this worktree's loop and approval, then follow [the review loop](../implement/references/review-loop.md#wait-for-review).
 
 Finish with [Report](../implement/references/review-loop.md#report): review URLs and resolutions, changes and commits pushed, CI results, landing outcome, auto-merge state, and any blocker. An external disarm never authorizes re-arming. Only re-arm after your own update under [Landing](../implement/references/review-loop.md#landing). After a confirmed merge in a standalone session, follow the consumer repository's cleanup instructions and return to the original checkout.
+
+With `$FOREMAN_RESULT` set, also write one JSON object to that path before exiting. Only `outcome` is required, and no other outcome or cause is valid:
+
+```json
+{
+  "outcome": "merged|hand_back|ask_user|not_actionable|failed",
+  "cause": "base_failure|lane_load|missing_environment|spec_gap|review_finding|founder_step|host_failure|other",
+  "pr": 123,
+  "rounds": 2,
+  "followups": [456],
+  "notes": "text",
+  "questions": [
+    {
+      "owner": "coordinator|founder|investigation",
+      "question": "text",
+      "options": ["first", "second"],
+      "recommendation": "text"
+    }
+  ],
+  "findings": ["text"]
+}
+```
+
+Omit fields that do not apply, and `cause` when merged. See [the field limits](../implement/references/findings.md#lane-result).

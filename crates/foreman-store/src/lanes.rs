@@ -890,7 +890,7 @@ impl Store {
                 return write_lane_process(tx, attempt_id, target, (pid, start_time_ns), thread_id);
             }
             LaneTransition::WithTelemetry { telemetry, then } => {
-                record_telemetry_on(tx, attempt_id, &telemetry)?;
+                record_telemetry_on(tx, attempt_id, &telemetry, target)?;
                 return Self::persist_lane_transition(tx, current, *then, parked_at);
             }
             LaneTransition::ParkedArmed { pr_number } => {
@@ -1373,7 +1373,7 @@ fn apply_transition_on(
     parked_at: Option<i64>,
 ) -> StoreResult<LaneRecord> {
     if let LaneTransition::WithTelemetry { telemetry, then } = transition {
-        record_telemetry_on(tx, &attempt_id, &telemetry)?;
+        record_telemetry_on(tx, &attempt_id, &telemetry, then.target_state())?;
         return apply_transition_on(tx, attempt_id, *then, parked_at);
     }
     let current = require_lane_tx(tx, &attempt_id)?;

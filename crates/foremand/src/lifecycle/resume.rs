@@ -8,7 +8,7 @@ use std::time::Duration;
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::goal::GoalInput;
 use foreman_git::RepoSlug;
-use foreman_protocol::observability::StartFailureStage;
+use foreman_protocol::observability::{ParkDisposition, StartFailureStage};
 use foreman_protocol::{
     LaneAccount, LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind,
     WatchEvent,
@@ -17,8 +17,8 @@ use foreman_runtime::{PrivilegeStrategy, ProcessIdentity, SANDBOX_EXEC_BIN_PATH,
 use foreman_store::lanes::{FieldUpdate, RoutePersistUpdate};
 use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{
-    DepartingProcess, LaneRecord, LaneTransition, NoticeRecord, PullRecord, RepoRecord,
-    can_transition_lane_state,
+    DepartingProcess, LaneRecord, LaneTelemetry, LaneTransition, NoticeRecord, PullRecord,
+    RepoRecord, can_transition_lane_state,
 };
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -678,6 +678,11 @@ impl LaneLifecycle {
         phase: GenerationPhase,
     ) -> ForemandResult<(LaneRecord, Option<(ProcessIdentity, Option<Uuid>)>)> {
         let armed = matches!(phase, GenerationPhase::DepartingAutoParked);
+        let disposition = if armed {
+            ParkDisposition::AutoParked
+        } else {
+            ParkDisposition::ManualParked
+        };
         let phase = if self.stop_process_without_port(&lane.attempt_id).await? {
             GenerationPhase::DepartingAutoParked
         } else {
@@ -691,7 +696,8 @@ impl LaneLifecycle {
         }
         let transition = self
             .park_transition(&lane.attempt_id, Some(pr_number), now, [])
-            .await;
+            .await
+            .with_telemetry(LaneTelemetry::Parked(disposition));
         let updated = if armed {
             let store = &self.core.store;
             let (updated, _) = self

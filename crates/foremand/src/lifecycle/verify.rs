@@ -766,6 +766,7 @@ impl LaneLifecycle {
                 rounds_reported: None,
                 followups_count: None,
                 found_pr: lane.pr_number.is_none() && pull.is_some(),
+                lane_reported: false,
             }));
             let event = pull
                 .zip(emitted)

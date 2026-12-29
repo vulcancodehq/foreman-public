@@ -31,6 +31,30 @@ For every evidence-plan run, record unfenced `Evidence result: <pass|fail> <40-h
 
 For high-risk stateful, concurrency, parser or external-I/O changes, you may record one unfenced `Self-probe: <invariant> -> <test and interruption point> -> <observed result>` line per high-risk invariant (at most 3) in `## Checks`, using existing or table-driven tests; `merge-plan` refuses malformed or excess lines.
 
+With `$FOREMAN_RESULT` set, write one JSON object to that path before exiting. Only `outcome` is required, and no other outcome or cause is valid:
+
+```json
+{
+  "outcome": "merged|hand_back|ask_user|not_actionable|failed",
+  "cause": "base_failure|lane_load|missing_environment|spec_gap|review_finding|founder_step|host_failure|other",
+  "pr": 123,
+  "rounds": 2,
+  "followups": [456],
+  "notes": "text",
+  "questions": [
+    {
+      "owner": "coordinator|founder|investigation",
+      "question": "text",
+      "options": ["first", "second"],
+      "recommendation": "text"
+    }
+  ],
+  "findings": ["text"]
+}
+```
+
+Omit fields that do not apply, and `cause` when merged. See [the field limits](references/findings.md#lane-result).
+
 For a question with `$FOREMAN_RESULT` set, use [the structured result handoff](references/findings.md#non-blocking-findings). Otherwise, before handing it to coordinator or founder, edit the issue body, never a comment: append `### Decision needed, YYYY-MM-DD (Q<n>; <owner>)` under `## Choices made`. Use the next free Q identifier, owner `coordinator` or `founder` (`investigation` for an experiment), and include question, options and recommendation. Apply `needs: decision` under the tracker rules (CONTRACT.md §6.3).
 Title the PR with a Conventional Commit header `<type>(<scope>): <summary>`. Use `feat` for new behavior, a suitable type such as `fix`, `docs`, or `ci` for other changes, and `!` before the colon for a plugin breaking change (for example, `feat(pair)!: change the review API`). For squash-headline releases, verify `squash_merge_commit_title=PR_TITLE`, including one-commit PRs: the title controls the release bump.
 

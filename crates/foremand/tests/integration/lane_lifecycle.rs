@@ -5025,6 +5025,11 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
             assert!(!lane_tmp.exists());
             assert_eq!(rt.port_allocator().allocated_count(), 0);
             assert_eq!(departing(&h, &id).await, 0);
+            let detail = rpc_ok(sock, "observability.lane_detail", json!({"attempt_id": id})).await;
+            let generation = &detail["generations"][0];
+            assert_eq!(generation["park_disposition"], "auto_parked");
+            assert_eq!(generation["exit_code"], "nonzero");
+            assert_eq!(generation["outcome"], Value::Null);
             clock.advance(2 * 86_400);
             let expired = rpc(lane_sock, "lane.park_armed", exact).await;
             assert_eq!(expired.error().map(|e| e.code.as_str()), Some(ERR_FORBIDDEN));

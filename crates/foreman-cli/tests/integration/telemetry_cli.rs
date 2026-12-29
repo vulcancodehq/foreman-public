@@ -210,7 +210,10 @@ fn records_have_the_documented_fields_only() {
                 "compaction_count": 0, "uncached_input_tokens": 5, "cached_input_tokens": 6,
                 "cache_creation_input_tokens": 7, "output_tokens": 8,
             })),
-            generation(json!({"provision_ms": 118, "rounds_reported": 0, "skill": null})),
+            generation(
+                json!({"provision_ms": 118, "rounds_reported": 0, "skill": null,
+                "park_disposition": "auto_parked"}),
+            ),
         ],
         vec![job(
             json!({"completed_at_ms": 2_000, "phases_ms": {"backend_ms": 5}}),
@@ -228,6 +231,7 @@ fn records_have_the_documented_fields_only() {
         "duration_ms": null,
         "phases_ms": {"provision_ms": 118, "spawn_ms": null, "first_observed_pr_ms": null},
         "current_lane_state": "exited", "outcome": "completed", "exit_code": "zero",
+        "park_disposition": "auto_parked",
         "rounds_reported": 0, "followups_count": null, "peak_input_tokens": null,
         "context_window_tokens": null, "auto_compact_tokens": null, "compaction_count": null,
         "uncached_input_tokens": null, "cached_input_tokens": null,

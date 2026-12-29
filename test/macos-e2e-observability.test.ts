@@ -74,7 +74,7 @@ const telemetryRecords = () => ({
   },
   lane: {
     ...metadata(
-      `kind=lane_generation started_at_ms=2000 issue=6 attempt_id=${ID} attempt_num=1 generation=1 role=implementer skill=pair:implement route=primary account=primary provider= current_lane_state=parked_armed outcome= exit_code= rounds_reported= followups_count= peak_input_tokens=90 context_window_tokens=200 auto_compact_tokens= compaction_count=0 uncached_input_tokens=10 cached_input_tokens=80 cache_creation_input_tokens= output_tokens=5 bytes_captured=10`,
+      `kind=lane_generation started_at_ms=2000 issue=6 attempt_id=${ID} attempt_num=1 generation=1 role=implementer skill=pair:implement route=primary account=primary provider= current_lane_state=parked_armed outcome= exit_code= park_disposition=manual_parked rounds_reported= followups_count= peak_input_tokens=90 context_window_tokens=200 auto_compact_tokens= compaction_count=0 uncached_input_tokens=10 cached_input_tokens=80 cache_creation_input_tokens= output_tokens=5 bytes_captured=10`,
     ),
     phases_ms: fields("provision_ms=1 spawn_ms= first_observed_pr_ms="),
   },
@@ -184,6 +184,7 @@ test("a telemetry export breaks the rule that its defect concerns", () => {
     [{ issue: "abc" }, [DOCUMENTED]],
     [{ attempt_id: null }, [DOCUMENTED]],
     [{ outcome: "arbitrary" }, [DOCUMENTED]],
+    [{ park_disposition: "parked_armed" }, [DOCUMENTED]],
     [{ outcome: "It failed badly" }, [DOCUMENTED]],
     [{ outcome: "https://example.test/x" }, [DOCUMENTED]],
     [{ phases_ms: { note: 1 } }, [DOCUMENTED]],

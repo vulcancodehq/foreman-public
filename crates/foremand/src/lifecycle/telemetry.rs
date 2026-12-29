@@ -157,6 +157,8 @@ pub(super) struct GenerationResult {
     pub(super) followups_count: Option<u64>,
     /// The exit is the first time that a pull request was found for the attempt.
     pub(super) found_pr: bool,
+    /// Whether the lane left a valid result.
+    pub(super) lane_reported: bool,
 }
 
 /// Processes that ended, and the port blocks they no longer use.
@@ -164,6 +166,7 @@ pub(super) struct GenerationResult {
 pub(super) struct EndedGenerations {
     pub(super) leases: Vec<PortLease>,
     pub(super) live: Option<GenerationExit>,
+    pub(super) live_was_parked: bool,
     /// Superseded and parked generations, whose results nobody resolves.
     pub(super) departed: Vec<GenerationExit>,
 }
@@ -173,7 +176,10 @@ impl EndedGenerations {
         mut self,
         result: Option<GenerationResult>,
     ) -> (Vec<GenerationExit>, Vec<PortLease>) {
-        if let (Some(exit), Some(result)) = (&mut self.live, result) {
+        if let (Some(exit), Some(mut result)) = (&mut self.live, result) {
+            if self.live_was_parked && !result.lane_reported {
+                result.outcome = None;
+            }
             describe_exit(exit, result);
         }
         let exits = self.live.into_iter().chain(self.departed).collect();

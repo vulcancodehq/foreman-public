@@ -961,6 +961,7 @@ impl LaneLifecycle {
         let ended = EndedGenerations {
             leases: removed.port_lease.into_iter().collect(),
             live: exit,
+            live_was_parked: removed.phase.is_parked(),
             departed: Vec::new(),
         };
         if !settle_exit {

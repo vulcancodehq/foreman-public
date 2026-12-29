@@ -11,14 +11,14 @@ use crate::core::pr_only::FOUNDER_HAND_BACK;
 use crate::harness::NOT_LOGGED_IN_CAUSE;
 use crate::workspace_access::LaneResultFile;
 
-const OUTCOMES: &[&str] = &[
+pub(crate) const OUTCOMES: &[&str] = &[
     "merged",
     "hand_back",
     "ask_user",
     "not_actionable",
     "failed",
 ];
-const CAUSES: &[&str] = &[
+pub(crate) const CAUSES: &[&str] = &[
     "base_failure",
     "lane_load",
     "missing_environment",
@@ -347,6 +347,7 @@ impl ResolvedExit {
             rounds_reported: report.and_then(|r| r.rounds),
             followups_count: report.and_then(|r| r.followups),
             found_pr: lane.pr.is_none() && self.pr.is_some(),
+            lane_reported: report.is_some(),
         }
     }
 
@@ -509,6 +510,8 @@ mod tests {
             "[]",
             "{}",
             r#"{"outcome":"completed"}"#,
+            r#"{"outcome":"parked_armed","pr":12}"#,
+            r#"{"outcome":"auto_parked"}"#,
             r#"{"outcome":"ask_user","notes":1}"#,
             r#"{"outcome":"ask_user","pr":0}"#,
             r#"{"outcome":"ask_user","rounds":-1}"#,

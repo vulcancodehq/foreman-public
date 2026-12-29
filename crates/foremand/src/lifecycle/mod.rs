@@ -34,7 +34,7 @@ use telemetry::{BoundGeneration, MetricsFeed, OccupancyReading};
 
 mod admission;
 mod lane_monitor;
-mod lane_result;
+pub(crate) mod lane_result;
 mod launch;
 mod linked_pulls;
 mod log_dir;

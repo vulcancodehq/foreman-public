@@ -1473,6 +1473,23 @@ pub fn encode_agy_stream_json_prompt(prompt: &str) -> ForemandResult<Vec<u8>> {
     foreman_harness::encode_agy_stream_json_prompt(prompt).map_err(cfg_err)
 }
 
+/// The Contract §7 lane result, inlined because lanes cannot rely on the contract in other
+/// repositories.
+const LANE_RESULT_CONTRACT: &str = r#"
+
+$FOREMAN_RESULT must hold one JSON object. Only `outcome` is required, and any other outcome or cause is invalid:
+{
+  "outcome": "merged|hand_back|ask_user|not_actionable|failed",
+  "cause": "base_failure|lane_load|missing_environment|spec_gap|review_finding|founder_step|host_failure|other",
+  "pr": 123,
+  "rounds": 2,
+  "followups": [456],
+  "notes": "text",
+  "questions": [{"owner": "coordinator|founder|investigation", "question": "text", "options": ["first", "second"], "recommendation": "text"}],
+  "findings": ["text"]
+}
+Omit fields that do not apply, and `cause` when merged. `followups` holds issue numbers. Use at most 3 questions with 2 to 6 options each, and at most 20 findings."#;
+
 /// Composes the deterministic launch or resume prompt delivered to the implementer/designer harness.
 pub fn compose_lane_prompt(
     repo: &str,
@@ -1535,6 +1552,7 @@ pub fn compose_lane_prompt(
             prompt
         }
     };
+    prompt.push_str(LANE_RESULT_CONTRACT);
     if !allocations.is_empty() {
         prompt.push_str("\n\nAllocated resources:");
         for (name, number) in allocations {
@@ -1921,6 +1939,7 @@ pub(crate) fn had_no_login(exit_cause: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use crate::config::UidGidIdentity;
+    use crate::lifecycle::lane_result;
 
     #[test]
     fn lane_cache_selection_follows_configured_accounts() {
@@ -2035,6 +2054,38 @@ mod tests {
                 allowed,
                 "uid={uid}, home={home}, cache={cache}, peer={peer:?}"
             );
+        }
+    }
+
+    #[test]
+    fn launch_and_resume_prompts_inline_the_lane_result_contract() {
+        let resume = |thread_id: Option<&str>| LaneInvocationMode::Resume {
+            reason: LaneResumeReason::Manual,
+            thread_id: thread_id.map(str::to_owned),
+            pr_number: Some(9),
+            conflicting_files: Vec::new(),
+        };
+        for mode in [LaneInvocationMode::Launch, resume(None), resume(Some("t"))] {
+            let prompt = compose_lane_prompt("acme/app", 7, "skill", &mode, &BTreeMap::new());
+            let start = prompt.find('{').unwrap();
+            let end = prompt.rfind('}').unwrap();
+            let result: serde_json::Value = serde_json::from_str(&prompt[start..=end]).unwrap();
+            let choices = |field: &str| -> Vec<_> {
+                let text = result[field].as_str().unwrap();
+                text.split('|').map(str::to_owned).collect()
+            };
+            assert_eq!(choices("outcome"), lane_result::OUTCOMES);
+            assert_eq!(choices("cause"), lane_result::CAUSES);
+            for field in [
+                "pr",
+                "rounds",
+                "followups",
+                "notes",
+                "questions",
+                "findings",
+            ] {
+                assert!(result.get(field).is_some(), "{field}");
+            }
         }
     }
 

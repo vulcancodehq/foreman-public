@@ -1,6 +1,6 @@
 use foreman_protocol::observability::{
     CaptureStatus, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationSummary,
-    StartFailureStage, StreamMetrics,
+    ParkDisposition, StartFailureStage, StreamMetrics,
 };
 use foreman_protocol::{LaneState, NoticeKind};
 use foreman_store::lanes::{LaneCapability, SpawnedLaneActivation};
@@ -8,7 +8,7 @@ use foreman_store::test_support::{TempStore, make_repo, new_generation, starting
 use foreman_store::{
     ActivatedLane, CaptureResult, DepartingProcess, GenerationExit, GenerationFilter,
     GenerationPosition, LaneDetailItem, LaneLogUse, LaneTelemetry, LaneTransition, NewFinding,
-    NewLaneGeneration, NoticeRecord, PortLeaseRecord,
+    NewLaneGeneration, NoticeRecord, PortLeaseRecord, StoreError,
 };
 
 const REPO: &str = "acme/app";
@@ -171,6 +171,160 @@ async fn a_late_departing_exit_settles_only_its_own_generation_once() {
             (1, Some(T0_MS + 20), Some(GenerationExitCode::Zero))
         ]
     );
+}
+
+#[tokio::test]
+async fn only_a_committed_park_gives_its_own_generation_a_disposition() {
+    use ParkDisposition::{AutoParked, ManualParked};
+
+    let store = store_with_lanes(&["a1"]).await;
+    let seen = async || {
+        let rows = generations(&store, "a1").await.into_iter();
+        rows.map(|row| (row.park_disposition, row.exit_cause, row.outcome))
+            .collect::<Vec<_>>()
+    };
+    let parked = |disposition| {
+        LaneTransition::ParkedArmed { pr_number: Some(5) }
+            .with_telemetry(LaneTelemetry::Parked(disposition))
+    };
+    let killed = |generation, cause: Option<&str>| GenerationExit {
+        exit_code: GenerationExitCode::Nonzero,
+        outcome: None,
+        exit_cause: cause.map(str::to_owned),
+        ..exit(generation, T0_MS)
+    };
+    let settle = async |exit| {
+        store
+            .release_departed_generations("a1", Vec::new(), vec![exit])
+            .await
+            .unwrap();
+    };
+
+    activate(&store, "a1", 1, T0_MS).await;
+    assert_eq!(seen().await, [(None, None, None)]);
+    store
+        .transition_lane("a1", parked(AutoParked))
+        .await
+        .unwrap();
+    assert_eq!(seen().await, [(Some(AutoParked), None, None)]);
+    let refused = store.transition_lane("a1", parked(ManualParked)).await;
+    assert!(refused.is_err());
+
+    store.begin_lane_resume("a1", None).await.unwrap();
+    activate(&store, "a1", 2, T0_MS).await;
+    settle(killed(1, Some("exited(143)"))).await;
+    let first = (Some(AutoParked), Some("exited(143)".to_owned()), None);
+    assert_eq!(seen().await, [(None, None, None), first.clone()]);
+
+    store
+        .transition_lane("a1", parked(ManualParked))
+        .await
+        .unwrap();
+    settle(exit(2, T0_MS)).await;
+    let cause = Some("exited(0)".to_owned());
+    let second = (
+        Some(ManualParked),
+        cause,
+        Some(GenerationOutcome::Completed),
+    );
+    assert_eq!(seen().await, [second.clone(), first.clone()]);
+
+    store.begin_lane_resume("a1", None).await.unwrap();
+    activate(&store, "a1", 3, T0_MS).await;
+    let replaced = LaneTransition::Exited {
+        exit_cause: None,
+        ended_at: T0_MS / 1000,
+        pr_number: None,
+    };
+    store.transition_lane("a1", replaced).await.unwrap();
+    store.begin_lane_resume("a1", None).await.unwrap();
+    activate(&store, "a1", 4, T0_MS).await;
+    let forged = Some("auto_parked;manual_parked;exited(143)");
+    settle(killed(3, forged)).await;
+    let third = (None, Some("exited(143)".to_owned()), None);
+    assert_eq!(seen().await, [(None, None, None), third, second, first]);
+}
+
+#[tokio::test]
+async fn a_park_marks_only_the_newest_generation_of_a_reused_process_id() {
+    for start_time_ns in [None, Some(7)] {
+        let store = store_with_lanes(&["a1"]).await;
+        let launched = || SpawnedLaneActivation {
+            start_time_ns,
+            ..activation("a1", 1, new_generation(T0_MS))
+        };
+        store.activate_spawned_lane(launched()).await.unwrap();
+        let exited = LaneTransition::Exited {
+            exit_cause: None,
+            ended_at: T0_MS / 1000,
+            pr_number: None,
+        };
+        store.transition_lane("a1", exited).await.unwrap();
+        store.begin_lane_resume("a1", None).await.unwrap();
+        store.activate_spawned_lane(launched()).await.unwrap();
+        let parked = LaneTransition::ParkedArmed { pr_number: Some(5) }
+            .with_telemetry(LaneTelemetry::Parked(ParkDisposition::ManualParked));
+        store.transition_lane("a1", parked).await.unwrap();
+        let rows = generations(&store, "a1").await;
+        let seen = [&rows[0], &rows[1]].map(|row| (row.generation, row.park_disposition));
+        let expected = [(2, Some(ParkDisposition::ManualParked)), (1, None)];
+        assert_eq!(seen, expected, "{start_time_ns:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_transition_that_parks_the_lane_records_a_disposition() {
+    let ended_at = T0_MS / 1000;
+    let exited = || LaneTransition::Exited {
+        exit_cause: Some("exited(143)".into()),
+        ended_at,
+        pr_number: None,
+    };
+    let auto = LaneTelemetry::Parked(ParkDisposition::AutoParked);
+    let failed = LaneTelemetry::StartFailed(StartFailureStage::Spawn);
+    let store = store_with_lanes(&["a1"]).await;
+    activate(&store, "a1", 1, T0_MS).await;
+    let running = store.get_lane("a1").await.unwrap();
+    let merged = LaneTransition::Merged {
+        pr_number: Some(5),
+        ended_at,
+    };
+    for transition in [
+        exited().with_telemetry(auto.clone()),
+        exited()
+            .with_telemetry(failed.clone())
+            .with_telemetry(auto.clone()),
+        exited()
+            .with_telemetry(auto.clone())
+            .with_telemetry(failed.clone()),
+        exited()
+            .with_telemetry(auto.clone())
+            .ending(vec![exit(1, T0_MS)]),
+        merged.with_telemetry(auto.clone()),
+        LaneTransition::Retired { ended_at }.with_telemetry(auto.clone()),
+    ] {
+        let refused = store.transition_lane("a1", transition.clone()).await;
+        assert!(
+            matches!(refused, Err(StoreError::InvalidValue { .. })),
+            "{transition:?}: {refused:?}"
+        );
+        assert_eq!(store.get_lane("a1").await.unwrap(), running);
+        let row = &generations(&store, "a1").await[0];
+        assert_eq!((row.park_disposition, row.exit_code), (None, None));
+    }
+
+    let parked = || LaneTransition::ParkedArmed { pr_number: Some(5) };
+    let real = parked().with_telemetry(failed.clone()).with_telemetry(auto);
+    store.transition_lane("a1", real).await.unwrap();
+    store.begin_lane_resume("a1", None).await.unwrap();
+    activate(&store, "a1", 2, T0_MS).await;
+    store.transition_lane("a1", exited()).await.unwrap();
+    store.begin_lane_resume("a1", None).await.unwrap();
+    let rollback = parked().with_telemetry(failed);
+    store.transition_lane("a1", rollback).await.unwrap();
+    let rows = generations(&store, "a1").await;
+    assert_eq!(rows[0].park_disposition, None);
+    assert_eq!(rows[1].park_disposition, Some(ParkDisposition::AutoParked));
 }
 
 #[tokio::test]

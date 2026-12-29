@@ -232,6 +232,27 @@ test("single-word fields used by skill handoffs exist in their command result", 
   }
 });
 
+test("the lane prompt and the Pair skills state the same lane result", () => {
+  const [, prompt = ""] =
+    /const LANE_RESULT_CONTRACT: &str = r#"([\s\S]*?)"#;/.exec(
+      read("crates/foremand/src/harness.rs"),
+    ) ?? [];
+  const [object = ""] = /^\{$[\s\S]*?^\}$/m.exec(prompt) ?? [];
+  const contract: unknown = JSON.parse(object);
+  for (const file of [
+    "implement/SKILL.md",
+    "implement/references/findings.md",
+    "land/SKILL.md",
+  ]) {
+    const text = read(`packages/pair/skills/${file}`);
+    const stated = [...text.matchAll(/^```json\n([\s\S]*?)^```$/gm)]
+      .map(([, json = ""]) => json)
+      .filter((json) => /"outcome":\s*"[^"]*\|/.test(json))
+      .map((json): unknown => JSON.parse(json));
+    assert.deepEqual(stated, [contract], file);
+  }
+});
+
 test("refine prompt retains Rust parser markers without pinning surrounding prose", () => {
   const prompt = read("crates/foremand/src/refine_prompt.md");
   for (const marker of [

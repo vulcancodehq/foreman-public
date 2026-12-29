@@ -1,3 +1,29 @@
+# Lane result
+
+When `$FOREMAN_RESULT` is set, write one JSON object to that path before exiting. Only `outcome` is required, and only these values are valid:
+
+```json
+{
+  "outcome": "merged|hand_back|ask_user|not_actionable|failed",
+  "cause": "base_failure|lane_load|missing_environment|spec_gap|review_finding|founder_step|host_failure|other",
+  "pr": 123,
+  "rounds": 2,
+  "followups": [456],
+  "notes": "text",
+  "questions": [
+    {
+      "owner": "coordinator|founder|investigation",
+      "question": "text",
+      "options": ["first", "second"],
+      "recommendation": "text"
+    }
+  ],
+  "findings": ["text"]
+}
+```
+
+Omit fields that do not apply, and `cause` when merged. `followups` holds issue numbers. The limits for `questions` and `findings` are below. Never report a park as an outcome: Foreman records it.
+
 # Non-blocking findings
 
 When `$FOREMAN_RESULT` is set, report non-blocking out-of-scope observations in that file's `findings` array instead of filing issues. The optional array holds at most 20 trimmed, non-empty strings of at most 500 characters each. The result field is the reporting channel; Pair review checks the lane's filing decision. Foreman stores these findings in its local ledger and handover for founder selection. Only blocking regressions or founder-requested issues are filed under Foreman's rule; existing result `followups` remains available for permitted blocking issues the lane filed.

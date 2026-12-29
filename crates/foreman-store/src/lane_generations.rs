@@ -4,14 +4,14 @@ use std::collections::HashMap;
 
 use foreman_protocol::observability::{
     CaptureStatus, GenerationExitCode, GenerationOutcome, GenerationRole, GenerationRoute,
-    GenerationSummary, LaneAttemptSummary, LaneFinding, LaneNotice, StartFailureStage,
-    StreamMetrics, lane_log_file_name,
+    GenerationSummary, LaneAttemptSummary, LaneFinding, LaneNotice, ParkDisposition,
+    StartFailureStage, StreamMetrics, lane_log_file_name,
 };
 use foreman_protocol::{HarnessKind, LaneAccount, LaneState};
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{StoreResult, sql_to_u32, u64_to_sql};
+use crate::error::{StoreError, StoreResult, sql_to_u32, u64_to_sql};
 use crate::sql::{RowExt as _, opt_u64_to_sql, query_opt, query_vec};
 use crate::store::Store;
 
@@ -65,6 +65,9 @@ pub struct GenerationExit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneTelemetry {
     GenerationsEnded(Vec<GenerationExit>),
+    /// Marks the newest generation if it is the lane's recorded process and unsettled. Refused on
+    /// any transition that does not park the lane.
+    Parked(ParkDisposition),
     StartFailed(StartFailureStage),
 }
 
@@ -131,6 +134,21 @@ pub enum LaneLogUse {
     Completed { at_ms: i64, next_generation: u32 },
 }
 
+/// Splits a stored `exit_cause` into the park that it is prefixed with and the cause itself.
+fn split_park(stored: &str) -> (Option<ParkDisposition>, &str) {
+    stored
+        .split_once(';')
+        .and_then(|(park, cause)| Some((Some(park.parse().ok()?), cause)))
+        .unwrap_or((None, stored))
+}
+
+fn unmarked_cause(mut cause: &str) -> &str {
+    while let (Some(_), rest) = split_park(cause) {
+        cause = rest;
+    }
+    cause
+}
+
 fn summary_from_row(row: &Row<'_>) -> StoreResult<GenerationSummary> {
     let attempt_id: String = row.get(0)?;
     let capture_status = row.get_enum(25)?;
@@ -143,6 +161,8 @@ fn summary_from_row(row: &Row<'_>) -> StoreResult<GenerationSummary> {
         .ok()
         .filter(|_| has_file)
         .map(lane_log_file_name);
+    let stored_cause: Option<String> = row.get(22)?;
+    let (park_disposition, exit_cause) = stored_cause.as_deref().map_or((None, ""), split_park);
     Ok(GenerationSummary {
         attempt_id,
         generation: row.get_u32(1, "lane_generations.generation")?,
@@ -167,7 +187,8 @@ fn summary_from_row(row: &Row<'_>) -> StoreResult<GenerationSummary> {
         first_observed_pr_ms: row.get_opt_u64(19, "lane_generations.first_observed_pr_ms")?,
         outcome: row.get_opt_enum(20)?,
         exit_code: row.get_opt_enum(21)?,
-        exit_cause: row.get(22)?,
+        exit_cause: (!exit_cause.is_empty()).then(|| exit_cause.to_owned()),
+        park_disposition,
         rounds_reported: row.get_opt_u64(23, "lane_generations.rounds_reported")?,
         followups_count: row.get_opt_u64(24, "lane_generations.followups_count")?,
         auto_compact_tokens: row.get_opt_u64(28, "lane_generations.auto_compact_tokens")?,
@@ -257,9 +278,28 @@ pub(crate) fn record_telemetry_on(
     tx: &Transaction<'_>,
     attempt_id: &str,
     telemetry: &LaneTelemetry,
+    target: LaneState,
 ) -> StoreResult<()> {
     match telemetry {
         LaneTelemetry::GenerationsEnded(exits) => settle_generations_on(tx, attempt_id, exits),
+        LaneTelemetry::Parked(disposition) if target != LaneState::ParkedArmed => {
+            Err(StoreError::InvalidValue {
+                field: "lane_generations.park_disposition",
+                detail: format!("{disposition} on a transition to {target}"),
+            })
+        }
+        LaneTelemetry::Parked(disposition) => {
+            tx.execute(
+                "UPDATE lane_generations SET exit_cause = ?2 || ';'
+                 WHERE attempt_id = ?1 AND exit_code IS NULL AND exit_cause IS NULL
+                   AND generation = (
+                       SELECT MAX(generation) FROM lane_generations WHERE attempt_id = ?1)
+                   AND (pid, start_time_ns) IS (
+                       SELECT pid, start_time_ns FROM lanes WHERE attempt_id = ?1)",
+                params![attempt_id, disposition.as_str()],
+            )?;
+            Ok(())
+        }
         LaneTelemetry::StartFailed(stage) => {
             tx.execute(
                 "UPDATE lanes SET last_start_failure_stage = ?2 WHERE attempt_id = ?1",
@@ -270,7 +310,8 @@ pub(crate) fn record_telemetry_on(
     }
 }
 
-/// Settles each generation once. A generation that already ended keeps its first result.
+/// Settles each generation once. A generation that already ended keeps its first result, and a
+/// parked one keeps its disposition in front of its cause.
 pub(crate) fn settle_generations_on<'a>(
     tx: &Transaction<'_>,
     attempt_id: &str,
@@ -281,7 +322,7 @@ pub(crate) fn settle_generations_on<'a>(
         tx.execute(
             "UPDATE lane_generations
              SET exit_code = ?3, ended_at_ms = ?4, duration_ms = ?5, first_observed_pr_ms = ?6,
-                 outcome = ?7, exit_cause = ?8, rounds_reported = ?9, followups_count = ?10,
+                 outcome = ?7, exit_cause = COALESCE(exit_cause || ?8, ?8, exit_cause), rounds_reported = ?9, followups_count = ?10,
                  peak_input_tokens = ?11,
                  context_window_tokens = COALESCE(context_window_tokens, ?12),
                  compaction_count = ?13, uncached_input_tokens = ?14,
@@ -299,7 +340,7 @@ pub(crate) fn settle_generations_on<'a>(
                     "lane_generations.first_observed_pr_ms"
                 )?,
                 exit.outcome.map(GenerationOutcome::as_str),
-                exit.exit_cause,
+                exit.exit_cause.as_deref().map(unmarked_cause),
                 opt_u64_to_sql(exit.rounds_reported, "lane_generations.rounds_reported")?,
                 opt_u64_to_sql(exit.followups_count, "lane_generations.followups_count")?,
                 opt_u64_to_sql(

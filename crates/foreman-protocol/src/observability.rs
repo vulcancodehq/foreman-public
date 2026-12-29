@@ -111,6 +111,17 @@ telemetry_enum! {
 }
 
 telemetry_enum! {
+    /// How the daemon parked a generation. Absent unless that park was committed, whatever the
+    /// process exit or the lane's own result says.
+    ParkDisposition {
+        /// Parked once the daemon had armed its pull request.
+        AutoParked,
+        /// Parked on request, by the founder or by the lane.
+        ManualParked,
+    }
+}
+
+telemetry_enum! {
     /// State of a generation's persisted output.
     CaptureStatus {
         Active,
@@ -306,6 +317,9 @@ pub struct GenerationSummary {
     pub outcome: Option<GenerationOutcome>,
     pub exit_code: Option<GenerationExitCode>,
     pub exit_cause: Option<String>,
+    /// Set from the commit of the park, so also while the process is still exiting.
+    #[serde(default)]
+    pub park_disposition: Option<ParkDisposition>,
     pub rounds_reported: Option<u64>,
     pub followups_count: Option<u64>,
     /// Configured input size at which the harness compacts its context.

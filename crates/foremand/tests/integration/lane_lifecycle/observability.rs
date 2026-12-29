@@ -11,7 +11,7 @@ use foreman_contract::schema::validate_command_result;
 use foreman_protocol::observability::{
     CaptureStatus, ERR_PAGE_TOO_SMALL, GenerationExitCode, GenerationOutcome, GenerationRole,
     GenerationRoute, GenerationSummary, LANE_LOG_DIR, LaneDetailResult, ListGenerationsResult,
-    MIN_OBSERVABILITY_RESPONSE_BYTES, StartFailureStage, StreamMetrics,
+    MIN_OBSERVABILITY_RESPONSE_BYTES, ParkDisposition, StartFailureStage, StreamMetrics,
 };
 use foreman_protocol::{
     CapabilitySecret, ERR_INTERNAL, HarnessKind, LaneAccount, LaneExitOutcome, LaneState,
@@ -73,6 +73,30 @@ async fn resume_script(sock: &Path, id: &str, script: &str) {
         "attempt_id": id, "reason": "manual", "command": "/bin/sh", "args": ["-c", script],
     });
     rpc_ok(sock, "resume", request).await;
+}
+
+/// Runs `script` as every native harness.
+fn harness_cfg(tmp: &TempDir, script: &str) -> DaemonConfig {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = tmp.path().join("fake-harness");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = logged_cfg(tmp.path());
+    cfg.default_lane_program = None;
+    for harness in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {
+        cfg.harness_commands.insert(harness, path.clone());
+    }
+    cfg
+}
+
+async fn launch_or_resume(sock: &Path, attempt: Option<String>) -> String {
+    let Some(id) = attempt else {
+        return jstr(&launch_one(sock, 1).await, "attempt_id");
+    };
+    let resume = json!({"attempt_id": id, "reason": "manual"});
+    rpc_ok(sock, "resume", resume).await;
+    id
 }
 
 fn log_records(root: &Path, id: &str) -> Vec<Value> {
@@ -1089,6 +1113,121 @@ async fn a_departing_exit_after_its_replacement_settles_only_its_own_generation(
     h.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_park_and_a_lane_result_are_reported_apart() {
+    use GenerationExitCode::{Nonzero, Signaled, Zero};
+    const FAILED: Option<GenerationOutcome> = Some(GenerationOutcome::Failed);
+    let killed = Some(GenerationOutcome::Signaled);
+    let hand_back = Some(GenerationOutcome::HandBack);
+    let forged = r#"{"outcome":"parked_armed","pr":12}"#;
+
+    let tmp = TempDir::new().unwrap();
+    let step = tmp.path().join("step");
+    let cfg = harness_cfg(&tmp, &format!(". '{}'", step.display()));
+    let (h, _, _) = ready_env_with(cfg, &tmp, 64_700).await;
+    let sock = h.socket_path();
+    let mut attempt = None;
+    for (index, (result, ending, parks, code, outcome)) in [
+        ("", "exit 143", false, Nonzero, FAILED),
+        ("", "kill -TERM $$", false, Signaled, killed),
+        (forged, "exit 0", false, Zero, FAILED),
+        (
+            r#"{"outcome":"hand_back"}"#,
+            "exit 0",
+            true,
+            Zero,
+            hand_back,
+        ),
+        (r#"{"outcome":"failed"}"#, "exit 143", true, Nonzero, FAILED),
+        (forged, "exit 143", true, Nonzero, None),
+        ("", "exit 143", true, Nonzero, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut gate = FifoRendezvous::open(tmp.path().join(format!("{index}.gate"))).unwrap();
+        let script = format!(
+            "read -r _ < '{}'\n[ -z '{result}' ] || echo '{result}' > \"$FOREMAN_RESULT\"\n{ending}\n",
+            gate.path().display()
+        );
+        fs::write(&step, script).unwrap();
+        let id = launch_or_resume(sock, attempt.take()).await;
+        if parks {
+            park_ok(sock, &id, 52).await;
+        }
+        let park = parks.then_some(ParkDisposition::ManualParked);
+        let running = detail(sock, &id).await.generations.remove(0);
+        assert_eq!((running.park_disposition, running.exit_code), (park, None));
+        gate.signal().unwrap();
+        let row = settled(sock, &id).await.remove(0);
+        assert_eq!(
+            (row.park_disposition, row.exit_code, row.outcome),
+            (park, Some(code), outcome),
+            "{index}: {result} {ending}"
+        );
+        attempt = Some(id);
+    }
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_manual_park_keeps_its_disposition_through_a_restart_and_without_a_port() {
+    let manual = Some(ParkDisposition::ManualParked);
+    for (without_port, dies_unwatched) in [(false, false), (false, true), (true, false)] {
+        let tmp = TempDir::new().unwrap();
+        let (mut h, _, rt) = ready_env(&tmp, 64_900).await;
+        let exit = rt.gate_next_exit();
+        let id = jstr(&launch_one(h.socket_path(), 1).await, "attempt_id");
+        let identity = *rt.exit_gates.lock().unwrap().keys().next().unwrap();
+        let restart = |at| {
+            builder(
+                tmp.path(),
+                logged_cfg(tmp.path()),
+                RecordingBroker::new(),
+                rt.clone(),
+                at,
+            )
+        };
+        if without_port {
+            let row = id.clone();
+            h.core()
+                .store
+                .write_tx(move |tx| {
+                    tx.execute("DELETE FROM port_leases WHERE attempt_id = ?1", [&row])?;
+                    let forget = "UPDATE lanes SET port_base = NULL WHERE attempt_id = ?1";
+                    Ok(tx.execute(forget, [&row])?)
+                })
+                .await
+                .unwrap();
+            h.shutdown().await.unwrap();
+            h = restart(T0 + 1).start().await.unwrap();
+        }
+        if without_port {
+            rt.exit_gates.lock().unwrap().remove(&identity);
+        }
+        park_ok(h.socket_path(), &id, 52).await;
+        if !without_port {
+            h.shutdown().await.unwrap();
+            if dies_unwatched {
+                let exited = rt.inner.watch_existing(identity).await.unwrap();
+                exit.send(true).unwrap();
+                exited.await.unwrap();
+            }
+            h = restart(T0 + 1).start().await.unwrap();
+            exit.send_replace(true);
+        }
+        let row = settled(h.socket_path(), &id).await.remove(0);
+        assert_eq!(
+            row.park_disposition, manual,
+            "{without_port} {dies_unwatched}"
+        );
+        assert_eq!(row.outcome, None);
+        let during_restart = row.exit_code == Some(GenerationExitCode::ExitedDuringRestart);
+        assert_eq!(during_restart, dies_unwatched);
+        h.shutdown().await.unwrap();
+    }
+}
+
 /// Leaves the captures open, as a daemon does that is killed.
 async fn reopen_captures(db_path: &Path) {
     let profile = foreman_store::SchemaProfile::Foremand;
@@ -1419,21 +1558,12 @@ async fn a_sweep_keeps_the_log_of_an_attempt_that_ran_again_since_it_was_listed(
 
 #[tokio::test]
 async fn counts_that_cannot_be_stored_do_not_keep_a_lane_from_settling() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new().unwrap();
-    let (script, report) = (tmp.path().join("fake-harness"), tmp.path().join("report"));
-    let copy = format!(
-        "#!/bin/sh\ncat '{}' > \"$FOREMAN_RESULT\"\n",
-        report.display()
+    let report = tmp.path().join("report");
+    let cfg = harness_cfg(
+        &tmp,
+        &format!("cat '{}' > \"$FOREMAN_RESULT\"", report.display()),
     );
-    fs::write(&script, copy).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cfg = logged_cfg(tmp.path());
-    cfg.default_lane_program = None;
-    for harness in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {
-        cfg.harness_commands.insert(harness, script.clone());
-    }
     let (h, _, _) = ready_env_with(cfg, &tmp, 64_100).await;
     let sock = h.socket_path();
     let too_large = "9223372036854775808";
@@ -1447,14 +1577,7 @@ async fn counts_that_cannot_be_stored_do_not_keep_a_lane_from_settling() {
     ] {
         let content = format!(r#"{{"outcome":"hand_back","{field}":{value}}}"#);
         fs::write(&report, &content).unwrap();
-        let id = match attempt.take() {
-            None => jstr(&launch_one(sock, 1).await, "attempt_id"),
-            Some(id) => {
-                let resume = json!({"attempt_id": id, "reason": "manual"});
-                rpc_ok(sock, "resume", resume).await;
-                id
-            }
-        };
+        let id = launch_or_resume(sock, attempt.take()).await;
         let row = settled(sock, &id).await.remove(0);
         assert_eq!(row.exit_code, Some(GenerationExitCode::Zero), "{content}");
         assert_eq!(row.rounds_reported, stored, "{content}");

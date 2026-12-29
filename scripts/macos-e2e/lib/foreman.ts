@@ -287,6 +287,7 @@ const RECORDS: Readonly<Record<string, Field>> = {
         "zero nonzero signaled not_logged_in exited_during_restart unknown",
       ),
     ),
+    park_disposition: optional(oneOf("auto_parked manual_parked")),
     phases_ms: shaped(
       each("provision_ms spawn_ms first_observed_pr_ms", optionalCount),
     ),

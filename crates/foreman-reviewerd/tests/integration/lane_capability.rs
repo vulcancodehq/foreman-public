@@ -4,7 +4,6 @@ use foreman_protocol::{
     CapClaims, ERR_CAPABILITY_REVOKED, ERR_UNAUTHORIZED_CAPABILITY, LaneAccount, PeerRole,
     RpcRequest, RpcResponse,
 };
-use foreman_reviewerd::AdmitOutcome;
 use foreman_reviewerd::backend::BackendError;
 use foreman_reviewerd::rpc::{
     ERR_BROKER_ERROR, ERR_FORBIDDEN, ERR_GITHUB_ERROR, ERR_INVALID_PARAMS, ERR_STALE_PR,
@@ -14,13 +13,14 @@ use foreman_reviewerd::store::{
     FindingCategory, FindingSeverity, JobCompletionUpdate, JobOrigin, JobState, ReviewAdmission,
     ReviewFinding, ReviewRoundRecord, ReviewScope, ReviewTrackKey, ReviewVerdict,
 };
+use foreman_reviewerd::{AdmitOutcome, PERFORMANCE_DECISION_MARKER};
 use foreman_test_support::{AtomicClock, FakeCapabilityBroker, TestGitRepo, lane_claims};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::reviewerd_e2e::{ScriptedBackend, StubBroker, build_service_with_config, test_config};
@@ -220,6 +220,38 @@ impl Lanes {
             "repo": repo, "pr": pr, "head_sha": head, "base_sha": self.base,
             "base_ref_name": "main"
         })
+    }
+
+    async fn performance(&self, issues: Value, hint: Option<&String>) -> Value {
+        let mut params = json!({
+            "repo": REPO, "pr": OWN_PR, "head_sha": self.head, "base_sha": self.base,
+            "base_ref_name": "main", "default_branch": "main", "issues": issues
+        });
+        if let Some(hint) = hint {
+            params["declaration_identity"] = json!(hint);
+        }
+        let plan = self
+            .call(PeerRole::Founder, "reviewer.merge_plan", params)
+            .await;
+        plan.result().unwrap()["performance"].clone()
+    }
+
+    fn performance_check(&self, declaration: &str, verdict: &str, issues: Value) -> Mock {
+        let decision = json!({
+            "version": 1, "repo": REPO, "pr": OWN_PR, "head": self.head,
+            "decided_at": "2023-11-14T22:13:20Z", "declaration_identity": declaration,
+            "verdict": verdict, "issues": issues
+        });
+        Mock::given(method("GET"))
+            .and(path_regex("/commits/[0-9a-f]+/check-runs$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "total_count": 1, "check_runs": [{
+                    "id": 1, "name": "Performance evidence", "head_sha": self.head,
+                    "status": "completed", "conclusion": "success", "app": { "id": 999 },
+                    "output": { "summary": format!("{PERFORMANCE_DECISION_MARKER}{decision}") }
+                }]
+            })))
+            .with_priority(1)
     }
 
     fn stored_rows(&self) -> Vec<String> {
@@ -710,5 +742,127 @@ async fn a_founder_capability_must_still_be_a_string() {
         .call(PeerRole::Founder, "reviewer.status", status)
         .await;
     assert_eq!(refused.error().unwrap().code, ERR_INVALID_PARAMS);
+    lanes.stop().await;
+}
+
+#[tokio::test]
+async fn merge_plan_judges_performance_by_the_trusted_declaration_and_never_by_the_hint() {
+    let yaml = "contract: 2\r\nareas: [core]\r\n";
+    let trusted = foreman_contract::sha256::sha256_hex(b"contract: 2\nareas: [core]\n");
+    let (stale, digest) = ("c".repeat(64), "d".repeat(64));
+    let differs = json!({ "status": "blocked", "reasons": ["declaration-differs"] });
+    for (case, file, decided, hint, allowed) in [
+        ("omitted", Some(yaml), &trusted, None, true),
+        ("current", Some(yaml), &trusted, Some(&trusted), true),
+        ("stale hint", Some(yaml), &trusted, Some(&stale), false),
+        ("stale decision", Some(yaml), &stale, None, false),
+        ("stale pair", Some(yaml), &stale, Some(&stale), false),
+        ("unreadable", None, &trusted, Some(&trusted), false),
+    ] {
+        let lanes = Lanes::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                "repository": { "object": file.map(|text| json!({ "text": text })) }
+            } })))
+            .with_priority(1)
+            .mount(&lanes.github)
+            .await;
+        let decided_issues = json!([{
+            "number": ISSUE, "block_digest": digest, "obligations": [{ "verdict": "passed" }]
+        }]);
+        lanes
+            .performance_check(decided, "passed", decided_issues)
+            .mount(&lanes.github)
+            .await;
+        let issues = json!([{ "number": ISSUE, "block_digest": digest, "has_bullet": true }]);
+        let performance = lanes.performance(issues, hint).await;
+        if allowed {
+            assert_eq!(performance["status"], "allowed", "{case}: {performance}");
+        } else {
+            assert_eq!(performance, differs, "{case}");
+        }
+        lanes.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn merge_plan_finds_a_stored_performance_decision_without_a_declaration_hint() {
+    let yaml = "contract: 2\nareas: [core]\n";
+    let trusted = foreman_contract::sha256::sha256_hex(yaml.as_bytes());
+    let stale = "c".repeat(64);
+    let lanes = Lanes::start().await;
+    let served = Arc::new(Mutex::new(Some(yaml)));
+    let shown = Arc::clone(&served);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains(".github/foreman.yml"))
+        .respond_with(move |_: &Request| {
+            let object = shown.lock().unwrap().map(|text| json!({ "text": text }));
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "repository": { "object": object } } }))
+        })
+        .with_priority(1)
+        .mount(&lanes.github)
+        .await;
+    let plan = async |hint| lanes.performance(json!([]), hint).await;
+    let allowed =
+        |source: &str| json!({ "status": "allowed", "verdict": "none", "source": source });
+    let blocked = |reason: &str| json!({ "status": "blocked", "reasons": [reason] });
+
+    for hint in [None, Some(&trusted), Some(&stale)] {
+        assert_eq!(plan(hint).await, allowed("not_required"), "{hint:?}");
+    }
+    let requests = lanes.github.received_requests().await.unwrap();
+    assert!(
+        !requests.iter().any(|request| {
+            String::from_utf8_lossy(&request.body).contains(".github/foreman.yml")
+        })
+    );
+
+    lanes
+        .performance_check(&trusted, "none", json!([]))
+        .up_to_n_times(1)
+        .mount(&lanes.github)
+        .await;
+    for (hint, source) in [
+        (None, "check_run"),
+        (Some(&trusted), "local_store"),
+        (None, "local_store"),
+    ] {
+        assert_eq!(plan(hint).await, allowed(source), "{hint:?}");
+    }
+    assert_eq!(plan(Some(&stale)).await, blocked("declaration-differs"));
+
+    let moved = "contract: 2\nareas: [core, web]\n";
+    let current = foreman_contract::sha256::sha256_hex(moved.as_bytes());
+    for (file, hint) in [
+        (Some(moved), None),
+        (Some(moved), Some(&trusted)),
+        (Some(moved), Some(&current)),
+        (None, None),
+    ] {
+        *served.lock().unwrap() = file;
+        let performance = plan(hint).await;
+        assert_eq!(
+            performance,
+            blocked("declaration-differs"),
+            "{file:?} {hint:?}"
+        );
+    }
+
+    *served.lock().unwrap() = Some(yaml);
+    let db = rusqlite::Connection::open(lanes.svc.config().db_path()).unwrap();
+    db.execute(
+        "INSERT INTO performance_decisions
+         SELECT repo, pr_number, head_sha, ?1, block_digest, 'failed', issues_json,
+                decided_at + 1, recorded_at + 1 FROM performance_decisions",
+        [&stale],
+    )
+    .unwrap();
+    assert_eq!(plan(None).await, allowed("local_store"));
+    db.execute("UPDATE performance_decisions SET verdict = 'failed'", [])
+        .unwrap();
+    assert_eq!(plan(None).await, blocked("decision-not-success"));
     lanes.stop().await;
 }

@@ -1,5 +1,5 @@
-use foreman_protocol::RepoSlug;
 use foreman_protocol::relay::{gh_value_flag, split_gh_flag};
+use foreman_protocol::{RepoSlug, is_issue_branch};
 
 const MAX_ARGS: usize = 64;
 const MAX_ARG_BYTES: usize = 256 * 1024;
@@ -55,6 +55,7 @@ pub(crate) struct GhCommand {
 pub(crate) fn validate(
     argv: &[String],
     repo: &RepoSlug,
+    issue: u64,
     pr_only: bool,
 ) -> Result<GhCommand, &'static str> {
     if pr_only
@@ -64,10 +65,10 @@ pub(crate) fn validate(
     {
         return Err("the relay is PR-only and allows only `gh pr merge <pr> --disable-auto`");
     }
-    scope_command(argv, repo)
+    scope_command(argv, repo, issue)
 }
 
-fn scope_command(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'static str> {
+fn scope_command(argv: &[String], repo: &RepoSlug, issue: u64) -> Result<GhCommand, &'static str> {
     if !(1..=MAX_ARGS).contains(&argv.len())
         || argv.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES
         || argv.iter().any(|arg| arg.contains('\0'))
@@ -138,6 +139,8 @@ fn scope_command(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'static
         validate_api_method(endpoint, &mut command)?;
     } else if ready && selector.is_none() {
         return Err("gh pr ready requires one selector");
+    } else if subcommand == Some(("pr", "create")) {
+        require_issue_head(&command, issue)?;
     }
     if repo_view && selector.is_none() {
         command.push(repo.as_str().to_owned());
@@ -150,6 +153,16 @@ fn scope_command(argv: &[String], repo: &RepoSlug) -> Result<GhCommand, &'static
         argv: command,
         ready_selector: selector.filter(|_| ready).map(str::to_owned),
     })
+}
+
+fn require_issue_head(command: &[String], issue: u64) -> Result<(), &'static str> {
+    let mut heads = command.iter().filter_map(|arg| arg.strip_prefix("--head="));
+    match (heads.next(), heads.next()) {
+        (Some(head), None) if is_issue_branch(head, issue) => Ok(()),
+        _ => Err(
+            "gh pr create requires exactly one --head naming this lane's branch as <type>/<issue>-<slug>, without an owner prefix",
+        ),
+    }
 }
 
 /// Whether the arguments of `gh pr merge` are one PR number, one bare `--disable-auto` and at most
@@ -423,6 +436,7 @@ mod tests {
         validate(
             &args.iter().copied().map(str::to_owned).collect::<Vec<_>>(),
             &RepoSlug::parse("acme/app").unwrap(),
+            1,
             false,
         )
     }
@@ -431,7 +445,8 @@ mod tests {
     fn pr_only_allows_no_merge_command_except_the_plain_disarm() {
         let check = |args: &[&str]| {
             let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
-            validate(&args, &RepoSlug::parse("acme/app").unwrap(), true).map(|command| command.argv)
+            validate(&args, &RepoSlug::parse("acme/app").unwrap(), 1, true)
+                .map(|command| command.argv)
         };
         let disarm = ["pr", "merge", "5", "--disable-auto", "--repo", "acme/app"];
         for args in [
@@ -480,6 +495,40 @@ mod tests {
         }
         assert!(check(&["pr", "view", "5"]).is_ok());
         assert!(check(&["api", "repos/acme/app/pulls/5/merge", "-XPUT"]).is_err());
+    }
+
+    #[test]
+    fn pr_create_requires_one_head_owned_by_the_lane_issue() {
+        for head in [
+            &["--head", "feat/1-update"][..],
+            &["--head=feat/1-update"],
+            &["-H", "feat/1-update"],
+            &["-Hfeat/1-update"],
+        ] {
+            let args: Vec<_> = ["pr", "create"].iter().chain(head).copied().collect();
+            assert!(check(&args).is_ok(), "{head:?}");
+        }
+        for head in [
+            &[][..],
+            &["--head", "issue-1-update"],
+            &["--head=issue-1-update"],
+            &["--head", "feat/99-wrong-issue"],
+            &["--head=feat/99-wrong-issue"],
+            &["-Hfeat/99-wrong-issue"],
+            &["--head", "feat/1"],
+            &["--head", "main"],
+            &["--head", "pr-pictures"],
+            &["--head", "acme:feat/1-update"],
+            &["--head", "fork:feat/1-update"],
+            &["--head", "feat/1-update", "--head=feat/1-other"],
+            &["--title", "--head=feat/1-update"],
+        ] {
+            let args: Vec<_> = ["pr", "create"].iter().chain(head).copied().collect();
+            let error = check(&args)
+                .err()
+                .unwrap_or_else(|| panic!("allowed {head:?}"));
+            assert!(error.contains("<type>/<issue>-<slug>"), "{head:?}: {error}");
+        }
     }
 
     #[test]
@@ -562,14 +611,14 @@ mod tests {
                     "create",
                     "--body-file",
                     "-",
-                    "-Hfeat/5-work",
+                    "-Hfeat/1-work",
                     "-tTitle",
                 ],
                 &[
                     "pr",
                     "create",
                     "--body-file=-",
-                    "--head=feat/5-work",
+                    "--head=feat/1-work",
                     "--title=Title",
                     "--repo",
                     "acme/app",

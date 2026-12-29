@@ -21,7 +21,7 @@ use foreman_test_support::{
     FifoRendezvous, FixedClock, SwitchPeerAuth, TestGitRepo, UID_FOUNDER, UID_RELAY, rpc_call,
     test_uid_role_map, wait_until_async,
 };
-use foremand::test_support::WhClient;
+use foremand::test_support::{MockTrackerClient, WhClient};
 use foremand::{
     DaemonConfig, ForemandBuilder, InMemoryBrokerClient, LaneIdentityPolicy, RegisterRepoInput,
     SidecarEndpoints, UidGidIdentity,
@@ -234,6 +234,7 @@ async fn full_foremand_brokerd_relayd_capability_chain_lane_socket_and_conflict_
             PressureLevel::Normal,
         )))
         .with_webhook_enabled(true)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();

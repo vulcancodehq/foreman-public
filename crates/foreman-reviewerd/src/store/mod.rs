@@ -450,29 +450,29 @@ impl ReviewerStore {
             .await
     }
 
-    pub async fn get_performance_decision(
+    /// Every stored decision for the head and issue blocks, whatever declaration it was made under.
+    pub async fn performance_decisions(
         &self,
         (repo, pr_number): (&str, u64),
         head_sha: &str,
-        (declaration_identity, block_digest): (&str, &str),
-    ) -> StoreResult<Option<StoredPerformanceDecision>> {
-        let (repo_key, pr, head, decl, digest) = (
+        block_digest: &str,
+    ) -> StoreResult<Vec<StoredPerformanceDecision>> {
+        let (repo_key, pr, head, digest) = (
             repo.to_ascii_lowercase(),
             u64_to_sql(pr_number, "pr_number")?,
             head_sha.to_ascii_lowercase(),
-            declaration_identity.to_owned(),
             block_digest.to_owned(),
         );
         self.store
             .read(move |conn| {
-                query_opt(
+                query_vec(
                     conn,
                     "SELECT repo, pr_number, head_sha, declaration_identity, block_digest,
                             verdict, issues_json, decided_at, recorded_at
                      FROM performance_decisions
                      WHERE repo = ?1 AND pr_number = ?2 AND head_sha = ?3
-                       AND declaration_identity = ?4 AND block_digest = ?5",
-                    (&repo_key, pr, &head, &decl, &digest),
+                       AND block_digest = ?4",
+                    (&repo_key, pr, &head, &digest),
                     |row| {
                         Ok(StoredPerformanceDecision {
                             repo: row.get(0)?,

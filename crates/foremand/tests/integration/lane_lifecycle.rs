@@ -513,6 +513,7 @@ fn builder(
         .with_broker(broker as Arc<dyn BrokerClient>)
         .with_clock(Arc::new(FixedClock::new(ts)))
         .with_sidecar_endpoints(ep)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .with_runtime(rt as Arc<dyn LaneRuntime>)
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
             PressureLevel::Normal,
@@ -1366,7 +1367,21 @@ async fn queued_launch_can_be_replaced_and_cancelled_during_an_open_blocker_prob
 async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
     let tmp = TempDir::new().unwrap();
     let (base, stale) = ("a".repeat(40), "b".repeat(40));
-    let (h, _, _) = start_env(tmp.path(), false, 50_200).await;
+    let github = MockTrackerClient::with_armed_pulls();
+    for old in [&stale, &stale[..7]] {
+        let diverged = json!({ "status": "diverged", "files": [], "total_commits": 1 });
+        github
+            .state()
+            .compare_responses
+            .insert(format!("{old}...{base}"), diverged);
+    }
+    let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+    let rt = GatedPosixRuntime::new(50_200, 8, None);
+    let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, T0)
+        .with_tracker_write(github)
+        .start()
+        .await
+        .unwrap();
     let sock = h.socket_path();
     h.core()
         .set_relation_completeness("acme/app", RelationCompleteness::complete());
@@ -5041,6 +5056,101 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
 }
 
 #[tokio::test]
+async fn a_manual_park_needs_an_armed_pull_request_only_on_entry() {
+    use LaneState::{Merged, ParkedArmed, Running};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
+    let rt = GatedPosixRuntime::new(52_700, 4, None);
+    let github = Arc::new(MockTrackerClient::new(1));
+    let h = builder(tmp.path(), cfg, RecordingBroker::new(), rt, T0)
+        .with_tracker_write(github.clone())
+        .start()
+        .await
+        .unwrap();
+    let (name, sock) = ("acme/app", h.socket_path());
+    let (head, base) = ("b".repeat(40), "a".repeat(40));
+    register_repo(sock, None, &base, CFG_YAML).await;
+    for issue in [42, 43] {
+        put_issue(&h, ready_issue(issue, &base, &[&format!("src/{issue}.rs")])).await;
+    }
+    let id = jstr(&launch_one(sock, 42).await, "attempt_id");
+    let sibling = jstr(&launch_one(sock, 43).await, "attempt_id");
+    let park = async |id: &str, pr: u64| {
+        let params = json!({ "attempt_id": id, "pr_number": pr });
+        rpc(sock, "lane.park_armed", params).await
+    };
+
+    let mut stale = store_pull(name, 52, &base, &base);
+    stale.closing_issues = vec![42];
+    stale.auto_merge = true;
+    put_pull(&h, stale).await;
+    github.seed_pull(name, 52, MockPull::open("feat/42-example", &head, vec![42]));
+    for (pr, branch, closes, change) in [
+        (53, "feat/43-other", vec![43], json!({})),
+        (54, "issue-42-example", vec![], json!({})),
+        (
+            55,
+            "feat/42-example",
+            vec![42],
+            json!({ "baseRepository": { "nameWithOwner": "acme/other" } }),
+        ),
+        (
+            56,
+            "feat/42-example",
+            vec![42],
+            json!({ "state": "CLOSED" }),
+        ),
+        (57, "feat/42-example", vec![42], json!({ "headRefOid": "" })),
+    ] {
+        github.seed_pull(name, pr, MockPull::open(branch, &head, closes));
+        github.arm_pull(name, pr);
+        github.update_pull(name, pr, |pull| {
+            pull.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+        });
+    }
+    let running = get_lane(&h, &id).await;
+    for pr in 52..=58 {
+        assert!(park(&id, pr).await.error().is_some(), "parked for PR #{pr}");
+        assert_eq!(get_lane(&h, &id).await, running, "PR #{pr}");
+    }
+    assert_eq!(running.state, Running);
+
+    github.arm_pull(name, 52);
+    let parked = park(&id, 52).await;
+    assert_eq!(parked.result().unwrap()["state"], json!("parked_armed"));
+    let row = get_lane(&h, &id).await;
+    let founder = json!({ "__typename": "User", "login": "founder" });
+    github.disarm_pull(name, 52, founder, &format_rfc3339_utc(T0 + 1));
+    assert_eq!(park(&id, 52).await.result(), parked.result());
+    assert_eq!(get_lane(&h, &id).await, row);
+    let missing = tmp.path().join("missing");
+    let resume = json!({ "attempt_id": id, "reason": "manual", "command": missing });
+    assert!(rpc(sock, "resume", resume).await.error().is_some());
+    assert_eq!(get_lane(&h, &id).await.state, ParkedArmed);
+
+    let merged = MockPull::merged(
+        "feat/43-other",
+        &head,
+        &base,
+        "2026-12-10T00:00:00Z",
+        vec![43],
+    );
+    github.seed_pull(name, 60, merged);
+    let id = sibling;
+    let settled = park(&id, 60).await;
+    assert_eq!(settled.result().unwrap()["state"], json!("merged"));
+    let lane = get_lane(&h, &id).await;
+    assert_eq!((lane.state, lane.pr_number), (Merged, Some(60)));
+    assert!(!tracked(&h).await.contains(&id));
+    let parks = |event: &WatchEvent| matches!(event, WatchEvent::LaneParkedArmed { attempt_id, .. } if attempt_id.to_string() == id);
+    assert!(!lane_watch_events(&h).await.iter().any(parks));
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
     use LaneState::{ParkedArmed, Running};
 
@@ -7627,6 +7737,11 @@ async fn native_implementer_launcher_pair_config_thread_id_resume_openrouter() {
     );
     assert_eq!(agy_launcher1["implementer"]["model"], "gemini-4-neon");
     assert_eq!(agy_launcher1["implementer"]["effort"], "xhigh");
+    let declaration = h.core().store.get_repo("acme/app").await.unwrap().unwrap();
+    assert_eq!(
+        agy_launcher1["declaration_identity"],
+        foreman_contract::sha256::sha256_hex(declaration.config_yaml.unwrap().as_bytes())
+    );
     assert!(
         agy_launcher1["config"].get("evidence_repeat").is_none(),
         "Contract §2: .pair.json evidence_repeat must not be promoted into PAIR_LAUNCHER_FILE"

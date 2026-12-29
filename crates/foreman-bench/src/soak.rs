@@ -22,6 +22,7 @@ use foreman_runtime::{
 };
 use foreman_store::IssueRecord;
 use foreman_test_support::TestGitRepo;
+use foremand::test_support::MockTrackerClient;
 use foremand::{
     ConflictCanceller, DaemonConfig, ForemandBuilder, ForemandDaemon, ForemandResult,
     InMemoryBrokerClient, LaneIdentityPolicy, MirrorAuthProvider, PersistedWatchEvent,
@@ -174,6 +175,7 @@ pub async fn run_soak(config: SoakConfig) -> Result<BenchReport, BenchError> {
     let daemon = ForemandBuilder::new(daemon_cfg)
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_runtime(runtime)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .with_mirror_auth(Arc::new(NoopMirrorAuth))
         .with_conflict_canceller(Arc::new(NoopConflictCanceller))
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(

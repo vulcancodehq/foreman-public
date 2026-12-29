@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::call_operation;
-use crate::local::{effective_evidence_repeat, launcher_limits};
+use crate::local::{effective_evidence_repeat, launcher_declaration_identity, launcher_limits};
 use crate::{
     GlobalRpcConfig, validate_git_ref, validate_repo_pr, validate_sha40, validate_sha256_hex,
 };
@@ -28,8 +28,10 @@ pub struct MergePlanArgs {
     pub base_ref: String,
     #[arg(long, value_name = "REF")]
     pub default_branch: String,
+    /// Expected identity of the default-branch `.github/foreman.yml`. Defaults to the launcher's
+    /// hint. The reviewer computes the trusted value and blocks a different one.
     #[arg(long, value_name = "SHA256")]
-    pub declaration_identity: String,
+    pub declaration_identity: Option<String>,
     #[arg(long = "issue", value_name = "NUM[:SHA256[:no-bullet]|unreadable]")]
     pub issues: Vec<String>,
     /// Refuse to arm unless `## Checks` names a test-only red commit before every non-test commit.
@@ -58,7 +60,13 @@ pub fn run_merge_plan(cfg: &GlobalRpcConfig<'_>, args: &MergePlanArgs) -> Result
     let base_sha = validate_sha40("--base", &args.base)?;
     validate_git_ref("--base-ref", &args.base_ref)?;
     validate_git_ref("--default-branch", &args.default_branch)?;
-    validate_sha256_hex("--declaration-identity", &args.declaration_identity)?;
+    let declaration_identity = match &args.declaration_identity {
+        Some(identity) => Some(identity.clone()),
+        None => launcher_declaration_identity()?,
+    };
+    if let Some(identity) = &declaration_identity {
+        validate_sha256_hex("--declaration-identity", identity)?;
+    }
     let issues = parse_merge_plan_issues(&args.issues)?;
 
     let mut params = Map::from_iter([
@@ -68,12 +76,11 @@ pub fn run_merge_plan(cfg: &GlobalRpcConfig<'_>, args: &MergePlanArgs) -> Result
         ("base_sha".into(), json!(base_sha)),
         ("base_ref_name".into(), json!(args.base_ref)),
         ("default_branch".into(), json!(args.default_branch)),
-        (
-            "declaration_identity".into(),
-            json!(args.declaration_identity),
-        ),
         ("issues".into(), json!(issues)),
     ]);
+    if let Some(identity) = declaration_identity {
+        params.insert("declaration_identity".into(), json!(identity));
+    }
     if let Some(repeat) = effective_evidence_repeat()? {
         params.insert("evidence_repeat".into(), json!(repeat));
     }
@@ -346,6 +353,50 @@ mod tests {
             for (field, value) in expected.as_object().unwrap() {
                 assert_eq!(&answer[field], value, "{command}: {field}");
             }
+        }
+    }
+
+    #[test]
+    fn merge_plan_sends_the_launcher_hint_unless_the_flag_overrides_it() {
+        const CHILD: &str = "PAIR_TEST_DECLARATION_HINT";
+        if let Ok(command) = std::env::var(CHILD) {
+            std::process::exit(crate::run_from(command.split_whitespace()));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockUnixRpcServer::start("reviewer.sock", |_, _| {
+            Ok(json!({ "arm": true, "reasons": [] }))
+        });
+        let (sha, hint, flag) = ("a".repeat(40), "b".repeat(64), "c".repeat(64));
+        for (launcher, given, sent) in [
+            (json!({ "declaration_identity": hint }), None, Some(&hint)),
+            (
+                json!({ "declaration_identity": hint }),
+                Some(&flag),
+                Some(&flag),
+            ),
+            (json!({}), Some(&flag), Some(&flag)),
+            (json!({}), None, None),
+        ] {
+            let path = dir.path().join("launcher.json");
+            fs::write(&path, launcher.to_string()).unwrap();
+            let given = given.map_or(String::new(), |id| format!("--declaration-identity {id}"));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "reviewer_ops::merge_plan::tests::merge_plan_sends_the_launcher_hint_unless_the_flag_overrides_it"])
+                .env_clear()
+                .env(CHILD, format!("pair merge-plan --repo acme/app --pr 7 --head {sha} --base {sha} --base-ref main --default-branch main {given}"))
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("PAIR_TEST_SYSTEM_CONFIG", dir.path().join("system.json"))
+                .env("PAIR_LAUNCHER_FILE", &path)
+                .env("PAIR_REVIEWER_SOCKET", &server.socket_path)
+                .env(PAIR_REVIEWER_UID_ENV, current_euid().to_string())
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(EXIT_OK), "{stderr}");
+            let calls = std::mem::take(&mut *server.captured.lock().unwrap());
+            let identity = calls[0].1.get("declaration_identity");
+            assert_eq!(identity.and_then(Value::as_str), sent.map(String::as_str));
         }
     }
 

@@ -241,7 +241,7 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
             "--repo",
             TEST_REPO,
             "--branch",
-            "feat/e2e-push",
+            "feat/55-e2e-push",
             "--expected-head",
             HEAD_SHA,
             "--message",
@@ -268,7 +268,7 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
     );
     let parsed: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(parsed["oid"], json!(COMMIT_OID));
-    assert_eq!(parsed["branch"], json!("feat/e2e-push"));
+    assert_eq!(parsed["branch"], json!("feat/55-e2e-push"));
 
     {
         let cap_guard = capture.lock().unwrap();
@@ -288,7 +288,7 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
                 "--repo",
                 TEST_REPO,
                 "--branch",
-                "feat/e2e-push",
+                "feat/55-e2e-push",
                 "--expected-head",
                 HEAD_SHA,
                 "--message",
@@ -329,7 +329,7 @@ fn pair_push_executes_e2e_through_real_relayd_and_brokerd_and_blocks_workflows_g
             "--repo",
             TEST_REPO,
             "--branch",
-            "feat/e2e-push",
+            "feat/55-e2e-push",
             "--expected-head",
             HEAD_SHA,
             "--message",

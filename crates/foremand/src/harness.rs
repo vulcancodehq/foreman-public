@@ -452,6 +452,9 @@ pub struct PairLauncherFile {
     pub implementer: Option<PairLauncherImplementer>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visual_qa_disabled: bool,
+    /// Hint for `pair merge-plan`; the reviewer recomputes the trusted value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration_identity: Option<String>,
 }
 
 /// Complete spawn parameters produced for a native AI harness invocation.
@@ -1228,6 +1231,7 @@ pub fn build_launcher_file(
         config,
         implementer: Some(implementer),
         visual_qa_disabled: daemon_cfg.visual_qa.is_disabled(),
+        declaration_identity: None,
     }
 }
 

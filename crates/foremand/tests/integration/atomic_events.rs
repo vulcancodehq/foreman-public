@@ -516,6 +516,7 @@ impl Rig {
     }
 
     async fn park(&self, attempt_id: &str, pr: u64) {
+        self.host.github.arm_pull(REPO, pr);
         rpc_ok(
             self.daemon.socket_path(),
             "lane.park_armed",
@@ -835,6 +836,9 @@ async fn a_lane_that_parks_itself_leaves_its_arm_owed_until_it_runs_again() {
     fault.set(&rig.host);
     assert!(rig.report(ChecksPassed, 1).await);
     rig.park(&lane, 1).await;
+    rig.host
+        .github
+        .update_pull(REPO, 1, |pull| pull["autoMergeRequest"] = Value::Null);
     fault.clear(&rig.host, 1);
     rig.resume_by_hand(&lane).await;
     rig = rig.recover(Recovery::CatchUp).await;

@@ -19,11 +19,11 @@ Confirm the PR is open and auto-merge is armed. If already merged in a standalon
 pair land --park-armed --repo <owner/repo> --pr <number> --issue <issue>
 ```
 
-(or pass `--attempt-id <uuid>` instead of `--issue <issue>`). This parks the lane over `foremand-lane.sock` and exits `0`. It also succeeds if the daemon parked the same attempt for the same PR first. Finish at [Report](../implement/references/review-loop.md#report) and exit cleanly. `foremand` supervises CI, QA, merge, O(1) workspace reclamation, and thread resumption when code edits are needed.
+(or pass `--attempt-id <uuid>` instead of `--issue <issue>`). This parks the lane over `foremand-lane.sock` and exits `0`. `foremand` refuses unless GitHub shows an open PR of the lane’s issue with auto-merge armed on its current head; if the PR has merged, it settles the lane and returns `merged`. It also succeeds if the daemon parked the same attempt for the same PR first. Finish at [Report](../implement/references/review-loop.md#report) and exit cleanly. `foremand` supervises CI, QA, merge, O(1) workspace reclamation, and thread resumption when code edits are needed.
 
 ### Standalone and interactive sessions
 
-Outside a Foreman lane (when `--park-armed` is not set), run `pair merge-plan --repo <owner/repo> --pr <number> --head <sha> --base <sha> --base-ref <ref> --default-branch <ref> --declaration-identity <sha256> --json` to inspect `{arm, reasons, review_verdict, performance}` (and `pair status-qa --repo <owner/repo> --pr <number> --head <sha> --base <sha> --json` for QA/code role status) under [Implementation and publication](../implement/SKILL.md#implementation-and-publication), then watch the armed PR through `foremand`'s event stream:
+Outside a Foreman lane (when `--park-armed` is not set), run `pair merge-plan --repo <owner/repo> --pr <number> --head <sha> --base <sha> --base-ref <ref> --default-branch <ref> --json` to inspect `{arm, reasons, review_verdict, performance}` (and `pair status-qa --repo <owner/repo> --pr <number> --head <sha> --base <sha> --json` for QA/code role status) under [Implementation and publication](../implement/SKILL.md#implementation-and-publication), then watch the armed PR through `foremand`'s event stream:
 
 ```sh
 pair land --repo <owner/repo> --pr <number> --head <sha> --base-ref <ref> --timeout-secs <secs> --json

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use apollo_parser::{Parser, cst};
-use foreman_protocol::{is_safe_git_ref, is_sha40};
+use foreman_protocol::{is_issue_branch, is_safe_git_ref, is_sha40};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -46,6 +46,9 @@ const ALLOWED_GRAPHQL_MUTATIONS: &[&str] = &[
 
 const ENABLE_AUTO_MERGE: &str = "enablePullRequestAutoMerge";
 
+/// The shared branch of author screenshots that contract §7 makes every lane push to.
+const SCREENSHOT_BRANCH: &str = "pr-pictures";
+
 /// Maximum allowed GraphQL document byte length checked before parsing (256 KiB).
 pub const MAX_GRAPHQL_QUERY_BYTES: usize = 256 * 1024;
 
@@ -71,11 +74,13 @@ pub struct ValidatedGraphqlRequest {
     pub create_ref_repo_id: Option<String>,
 }
 
-/// Validates a GraphQL query/mutation strictly against the bound repository and protected branches
+/// Validates a GraphQL query/mutation strictly against the bound repository, the lane's `issue` and
+/// protected branches
 /// using `apollo-parser` (fail-closed on any diagnostic, with bounded recursion & token limits and
 /// full GraphQL spec string unescaping including `\uXXXX` and `\u{...}`).
 pub fn validate_graphql_request(
     bound_repo: &str,
+    issue: u64,
     query: &str,
     variables: Option<&Value>,
     protected_branches: &[String],
@@ -109,12 +114,13 @@ pub fn validate_graphql_request(
                     validate_create_commit_on_branch(
                         &args,
                         bound_repo,
+                        issue,
                         variables,
                         protected_branches,
                     )?;
                 }
                 "createRef" => {
-                    let repo_id = validate_create_ref(&args, variables, protected_branches)?;
+                    let repo_id = validate_create_ref(&args, issue, variables, protected_branches)?;
                     if create_ref_repo_id.replace(repo_id).is_some() {
                         return Err(AllowlistError::DisallowedGraphql(
                             "only one createRef field is permitted".to_owned(),
@@ -448,8 +454,18 @@ fn is_protected_branch(branch: &str, protected_branches: &[String]) -> bool {
             .any(|p| p.eq_ignore_ascii_case(branch))
 }
 
+fn require_lane_branch(branch: &str, issue: u64) -> Result<(), AllowlistError> {
+    if branch == SCREENSHOT_BRANCH || is_issue_branch(branch, issue) {
+        return Ok(());
+    }
+    Err(AllowlistError::DisallowedGraphql(format!(
+        "branch {branch:?} does not belong to issue #{issue}; name it <type>/<issue>-<slug>, for example feat/{issue}-short-name"
+    )))
+}
+
 fn validate_create_ref(
     args: &BTreeMap<String, GqlArgValue>,
+    issue: u64,
     variables: Option<&Value>,
     protected_branches: &[String],
 ) -> Result<String, AllowlistError> {
@@ -477,6 +493,7 @@ fn validate_create_ref(
             "createRef cannot target a protected branch".to_owned(),
         ));
     }
+    require_lane_branch(branch, issue)?;
     if !input
         .get("oid")
         .and_then(Value::as_str)
@@ -499,6 +516,7 @@ fn validate_create_ref(
 fn validate_create_commit_on_branch(
     args: &BTreeMap<String, GqlArgValue>,
     bound_repo: &str,
+    issue: u64,
     variables: Option<&Value>,
     protected_branches: &[String],
 ) -> Result<(), AllowlistError> {
@@ -559,6 +577,7 @@ fn validate_create_commit_on_branch(
             "createCommitOnBranch cannot target protected branch {bare_branch:?}"
         )));
     }
+    require_lane_branch(&branch_name[branch_name.len() - bare_branch.len()..], issue)?;
 
     validate_commit_changes(input)
 }
@@ -720,12 +739,21 @@ mod tests {
         let valid =
             json!({"name": "refs/heads/feat/123-update", "oid": oid, "repositoryId": "R_acme_app"});
         let allow = |input: &Value| {
-            validate_graphql_request("acme/app", query, Some(&json!({"input": input})), &branches)
+            validate_graphql_request(
+                "acme/app",
+                123,
+                query,
+                Some(&json!({"input": input})),
+                &branches,
+            )
         };
         assert_eq!(
             allow(&valid).unwrap().create_ref_repo_id.as_deref(),
             Some("R_acme_app")
         );
+        let mut screenshots = valid.clone();
+        screenshots["name"] = json!("refs/heads/pr-pictures");
+        assert!(allow(&screenshots).is_ok());
 
         for (field, invalid_values) in [
             (
@@ -748,6 +776,9 @@ mod tests {
                     json!("refs/heads/feat/a\u{00a0}b"),
                     json!("refs/heads/.feature"),
                     json!("refs/heads/feature.lock"),
+                    json!("refs/heads/issue-123-update"),
+                    json!("refs/heads/feat/99-wrong-issue"),
+                    json!("refs/heads/feat/123"),
                 ],
             ),
             (

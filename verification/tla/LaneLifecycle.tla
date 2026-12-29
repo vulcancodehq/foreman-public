@@ -16,6 +16,7 @@ Reviews == {"None", "ChangesRequested", "Approved"}
 ArmOutcomes == {"Armed", "CleanDirectMerged"}
 Disarms == {"None", "Deliberate", "Lane", "HandedBack"}
 EnforceDisarm == TRUE
+RequireArmToPark == TRUE
 QueueRevocationOnPark == TRUE
 StoreOwedArm == TRUE
 StoreTokenDigest == TRUE
@@ -288,10 +289,17 @@ Park(automatic) ==
     /\ auth' = [RevokeOnPark(lane.capabilityId) EXCEPT !.remembered = @ \cup
         (auth.registered \cap {lane.capabilityId})]
 
+\* The guard reads GitHub on entry only. Disarm stays enabled for a parked lane, and a resume rollback
+\* restores ParkedArmed through SettleStart without reading the arm again. A merged pull request
+\* settles the lane, and the request that names it is the merge evidence.
 ManualPark(founder) ==
-    /\ Serving /\ pr.prState = "Open" /\ Eligible /\ ~StartInFlight
+    /\ Serving /\ Eligible /\ ~StartInFlight
     /\ (founder \/ (\E p \in Pids, signed \in BOOLEAN : ParkRpc(p, 1, signed)))
-    /\ Park(FALSE) /\ UNCHANGED pr
+    /\ \/ /\ pr.prState = "Open" /\ (pr.autoMergeState = "Armed" \/ ~RequireArmToPark)
+          /\ Park(FALSE) /\ UNCHANGED pr
+       \/ /\ pr.prState = "Merged" \/ pr.autoMergeState = "CleanDirectMerged"
+          /\ FinishLane("Merged", "None", processes.alivePids, FALSE)
+          /\ pr' = [pr EXCEPT !.mergeEvidence = TRUE]
 
 RetryPark ==
     /\ daemonUp /\ lane.state = "ParkedArmed"
@@ -381,6 +389,10 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(StartStep) /\ WF_vars(Recover) /\ WF_va
 
 ValidTransition == lane.state' = lane.state \/ lane.state' \in LaneTargets[lane.state]
 ValidStateTransition == [][ValidTransition]_vars
+
+\* Constrains the entry step, not the parked state, which a later disarm leaves in place.
+ParkEntersArmed ==
+    [][lane.state = "Running" /\ lane'.state = "ParkedArmed" => pr'.autoMergeState # "None"]_vars
 
 \* Evidence is recorded with the observations, independently of what an exit binds.
 MergeNeedsEvidence ==

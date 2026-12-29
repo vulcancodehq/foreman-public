@@ -656,9 +656,21 @@ impl LaneLifecycle {
         let Some(pr) = self.core.store.get_pull(&lane.repo, number).await? else {
             return Ok(lane.state);
         };
-        let Some(pull @ TerminalPull::Merged { .. }) = TerminalPull::from_record(&pr) else {
+        let Some(TerminalPull::Merged { number, head_sha }) = TerminalPull::from_record(&pr) else {
             return Ok(lane.state);
         };
+        let settled = self.settle_merged_pull(lane, number, head_sha).await?;
+        Ok(settled.new_state)
+    }
+
+    /// Settles `lane` as merged by the pull request `number`. The caller holds the attempt lock.
+    pub(super) async fn settle_merged_pull(
+        &self,
+        lane: LaneRecord,
+        number: u64,
+        head_sha: &str,
+    ) -> ForemandResult<VerifiedLane> {
+        let pull = TerminalPull::Merged { number, head_sha };
         let now = self.core.clock.now_unix();
         let check = LaneVerification {
             transition: pull.transition(&lane, now),
@@ -666,8 +678,7 @@ impl LaneLifecycle {
             pull: Some(pull),
             lane,
         };
-        let settled = self.apply_verification(check, false, now, None).await?;
-        Ok(settled.new_state)
+        self.apply_verification(check, false, now, None).await
     }
 
     /// Retires lanes bound to a closed, unmerged pull request observed by ingress.

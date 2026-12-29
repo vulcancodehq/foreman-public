@@ -11,7 +11,7 @@ use foreman_git::RepoSlug;
 use foreman_protocol::observability::{ParkDisposition, StartFailureStage};
 use foreman_protocol::{
     LaneAccount, LaneExitOutcome, LaneResumeReason, LaneState, MAX_CAPABILITY_TTL_SECS, NoticeKind,
-    WatchEvent,
+    WatchEvent, is_issue_branch,
 };
 use foreman_runtime::{PrivilegeStrategy, ProcessIdentity, SANDBOX_EXEC_BIN_PATH, SUDO_BIN_PATH};
 use foreman_store::lanes::{FieldUpdate, RoutePersistUpdate};
@@ -31,6 +31,7 @@ use crate::config::{
 use crate::core::wakes::WakeCause;
 use crate::core::{ParkArmedAuthorization, lane_matches_capability, notice_event};
 use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::GitHubGateway;
 use crate::harness::{
     LaneInvocationMode, LaneRoleChoices, LaneRouteTarget, NOT_LOGGED_IN_CAUSE,
     NativeInvocationRequest, NativeRouteRequest, had_no_login, infer_route_harness,
@@ -289,6 +290,11 @@ fn verify_parked_wake_still_valid(
         reason: wake.reason,
     }
     .check(pull, lane)
+}
+
+enum ManualParkEvidence {
+    Armed,
+    Merged { head_sha: String },
 }
 
 fn parked_result(lane: LaneRecord, pr_number: u64, capability_revoked: bool) -> ParkArmedResult {
@@ -566,10 +572,77 @@ impl LaneLifecycle {
             return Ok(parked_result(lane, pr_number, true));
         }
         self.require_parkable(&lane)?;
+        if let ManualParkEvidence::Merged { head_sha } =
+            self.manual_park_evidence(&lane, pr_number).await?
+        {
+            return self
+                .settle_merged_park(guard, lane, pr_number, head_sha)
+                .await;
+        }
         let (result, _) = self
             .park_lane_generation(guard, lane, pr_number, GenerationPhase::DepartingParked)
             .await?;
         Ok(result)
+    }
+
+    /// Settlement stops the lane that may be waiting for this answer, so a closed connection must
+    /// not cancel it halfway.
+    async fn settle_merged_park(
+        self: &Arc<Self>,
+        attempt: OwnedMutexGuard<()>,
+        lane: LaneRecord,
+        pr_number: u64,
+        head_sha: String,
+    ) -> ForemandResult<ParkArmedResult> {
+        let lifecycle = Arc::clone(self);
+        Self::run_start(self.start_permit()?, async move {
+            let _attempt = attempt;
+            let settled = lifecycle
+                .settle_merged_pull(lane.clone(), pr_number, &head_sha)
+                .await?;
+            Ok(ParkArmedResult {
+                state: settled.new_state,
+                ..parked_result(lane, pr_number, settled.capability_revoked)
+            })
+        })
+        .await
+    }
+
+    /// Reads the pull request from GitHub, because the stored row can miss a recent disarm. Only an
+    /// entry to a manual park needs this: a later disarm leaves the lane parked.
+    async fn manual_park_evidence(
+        &self,
+        lane: &LaneRecord,
+        pr_number: u64,
+    ) -> ForemandResult<ManualParkEvidence> {
+        let live = GitHubGateway::for_repo(&self.core, &lane.repo)?
+            .live_pull(pr_number)
+            .await?;
+        let refuse = |reason: &str| {
+            Err(conflict(format!(
+                "lane {} stays {}: PR #{pr_number} {reason}",
+                lane.attempt_id, lane.state
+            )))
+        };
+        if !live
+            .base_repo
+            .as_deref()
+            .is_some_and(|repo| repo.eq_ignore_ascii_case(&lane.repo))
+        {
+            return refuse("does not target the lane's repository");
+        }
+        if !live.closing_issues.contains(&lane.issue) && !is_issue_branch(&live.branch, lane.issue)
+        {
+            return refuse("does not belong to the lane's issue");
+        }
+        match live.state.as_str() {
+            "merged" => Ok(ManualParkEvidence::Merged {
+                head_sha: live.head_sha,
+            }),
+            "open" if live.auto_merge && !live.head_sha.is_empty() => Ok(ManualParkEvidence::Armed),
+            "open" => refuse("has no auto-merge armed on its current head"),
+            _ => refuse("is not open"),
+        }
     }
 
     pub(crate) async fn park_lane_armed_auto(
@@ -1612,7 +1685,8 @@ impl LaneLifecycle {
             workspace: workspace.to_path_buf(),
             mode: self.core.config.workspace_provisioning,
             files: self
-                .lane_files_request(&launch.execution, lane.account, attempt_id)
+                .lane_files_request(&lane.repo, &launch.execution, lane.account, attempt_id)
+                .await
                 .map_err(|error| PrepareFailure {
                     stage: PrepareStage::LaneFiles,
                     may_leave_files: false,

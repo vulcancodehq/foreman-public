@@ -1912,7 +1912,7 @@ async fn blocks_create_commit_on_branch_path_normalization_case_and_dot_git_bypa
                 .graphql(
                     &cap,
                     mutation,
-                    mk_vars("feat/test-branch", json!({ field: [entry] })),
+                    mk_vars("feat/190-test-branch", json!({ field: [entry] })),
                 )
                 .await;
             assert_eq!(resp.error().expect(bad).code, ERR_DISALLOWED_OPERATION);
@@ -1920,7 +1920,7 @@ async fn blocks_create_commit_on_branch_path_normalization_case_and_dot_git_bypa
     }
     for bad_fc in [json!("string"), json!([]), json!(42)] {
         let resp = harness
-            .graphql(&cap, mutation, mk_vars("feat/test-branch", bad_fc))
+            .graphql(&cap, mutation, mk_vars("feat/190-test-branch", bad_fc))
             .await;
         assert_eq!(resp.error().unwrap().code, ERR_DISALLOWED_OPERATION);
     }
@@ -1934,6 +1934,10 @@ async fn blocks_create_commit_on_branch_path_normalization_case_and_dot_git_bypa
         "main/",
         " main",
         "refs/tags/v1",
+        "issue-190-foo",
+        "feat/99-wrong-issue",
+        "refs/heads/feat/99-wrong-issue",
+        "Feat/190-upper",
     ] {
         let resp = harness
             .graphql(
@@ -1953,8 +1957,9 @@ async fn blocks_create_commit_on_branch_path_normalization_case_and_dot_git_bypa
 
     let validated_mut = foreman_relayd::allowlist::validate_graphql_request(
         BOUND_REPO,
+        190,
         "fragment CommitFields on Commit { oid } mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { ...CommitFields } } }",
-        Some(&mk_vars("feat/ok", json!({ "additions": [{ "path": "src/ok.rs", "contents": "YWJj" }] }))),
+        Some(&mk_vars("feat/190-ok", json!({ "additions": [{ "path": "src/ok.rs", "contents": "YWJj" }] }))),
         &default_protected_branches(),
     )
     .expect("leading fragment + valid mutation must validate");
@@ -2023,7 +2028,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
         r#"query { repository(owner: """other""", name: "foreman") { id } }"#,
     ] {
         assert_eq!(
-            validate_graphql_request(BOUND_REPO, smuggled, None, &protected),
+            validate_graphql_request(BOUND_REPO, 190, smuggled, None, &protected),
             Err(AllowlistError::CrossRepoTarget),
             "escaped cross-repo GraphQL target must fail closed: {smuggled}"
         );
@@ -2032,6 +2037,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
     assert_eq!(
         validate_graphql_request(
             BOUND_REPO,
+            190,
             r#"query { repository(owner: "\u0076ulcancodehq", name: "\u0066oreman") { id } }"#,
             None,
             &protected,
@@ -2048,6 +2054,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
         matches!(
             validate_graphql_request(
                 BOUND_REPO,
+                190,
                 r#"query { repository(owner: "\uD800", name: "foreman") { id } }"#,
                 None,
                 &protected,
@@ -2061,6 +2068,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
     assert_eq!(
         validate_graphql_request(
             BOUND_REPO,
+            190,
             "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequest(number: 1) { commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 10) { nodes { __typename ... on CheckRun { name } } } } } } } } } }",
             Some(&pair_poll_vars),
             &protected,
@@ -2075,33 +2083,39 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
 
     let commit_mut = "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }";
     for raw_vars in [
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":"\u002e\u0067\u0069\u0074/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":"\u002e\u0067\u0069\u0074hub/workflows/ci.yml","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":"git~1/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".git~1/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":"GI7EBA~1/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".git::$DATA/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".github::$DATA/workflows/ci.yml","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".\u00ADgit/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".g\u2060it/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".\u034Fgit/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[{"path":".g\uFE0Fit/config","contents":"eA=="}]}}}"#,
-        r#"{"input":{"branch":{"id":"REF_victim","repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"}}}"#,
-        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/u"},"fileChanges":{"additions":[],"extra":[]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":"\u002e\u0067\u0069\u0074/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":"\u002e\u0067\u0069\u0074hub/workflows/ci.yml","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":"git~1/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".git~1/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":"GI7EBA~1/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".git::$DATA/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".github::$DATA/workflows/ci.yml","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".\u00ADgit/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".g\u2060it/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".\u034Fgit/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[{"path":".g\uFE0Fit/config","contents":"eA=="}]}}}"#,
+        r#"{"input":{"branch":{"id":"REF_victim","repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"}}}"#,
+        r#"{"input":{"branch":{"repositoryNameWithOwner":"vulcancodehq/foreman","branchName":"feat/190-u"},"fileChanges":{"additions":[],"extra":[]}}}"#,
     ] {
         let parsed_vars: Value = serde_json::from_str(raw_vars).unwrap();
         assert!(
             matches!(
-                validate_graphql_request(BOUND_REPO, commit_mut, Some(&parsed_vars), &protected),
+                validate_graphql_request(
+                    BOUND_REPO,
+                    190,
+                    commit_mut,
+                    Some(&parsed_vars),
+                    &protected
+                ),
                 Err(AllowlistError::DisallowedGraphql(_))
             ),
             "disallowed createCommitOnBranch input must be rejected: {raw_vars}"
         );
     }
-    let inline_commit_mut = r#"mutation { createCommitOnBranch(input: { branch: { repositoryNameWithOwner: "vulcancodehq/foreman", branchName: "feat/u" }, fileChanges: { additions: [{ path: "\u002e\u0067\u0069\u0074/config", contents: "eA==" }] } }) { commit { oid } } }"#;
+    let inline_commit_mut = r#"mutation { createCommitOnBranch(input: { branch: { repositoryNameWithOwner: "vulcancodehq/foreman", branchName: "feat/190-u" }, fileChanges: { additions: [{ path: "\u002e\u0067\u0069\u0074/config", contents: "eA==" }] } }) { commit { oid } } }"#;
     assert!(
         matches!(
-            validate_graphql_request(BOUND_REPO, inline_commit_mut, None, &protected),
+            validate_graphql_request(BOUND_REPO, 190, inline_commit_mut, None, &protected),
             Err(AllowlistError::DisallowedGraphql(_))
         ),
         "inline GraphQL object literal for createCommitOnBranch must be rejected"
@@ -2127,7 +2141,7 @@ async fn rejects_graphql_unicode_escape_parser_differentials_and_complexity_bomb
     for query in structural_bypasses {
         assert!(
             matches!(
-                validate_graphql_request(BOUND_REPO, query, Some(&pair_poll_vars), &protected),
+                validate_graphql_request(BOUND_REPO, 190, query, Some(&pair_poll_vars), &protected),
                 Err(AllowlistError::DisallowedGraphql(_))
             ),
             "structural GraphQL bypass must be rejected fail-closed: {query}"

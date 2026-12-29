@@ -103,12 +103,19 @@ pub(crate) fn launcher_limits() -> Result<LauncherLimits, CliError> {
     )
 }
 
+/// The declaration identity that Foreman wrote at launch. It is only a hint, because the default
+/// branch can have moved since; the reviewer recomputes the trusted value.
+pub(crate) fn launcher_declaration_identity() -> Result<Option<String>, CliError> {
+    Ok(read_launcher_file_optional()?.and_then(|launcher| launcher.declaration_identity))
+}
+
 struct LauncherFileData {
     source: String,
     config: Map<String, Value>,
     pr_only: bool,
     visual_qa_disabled: bool,
     implementer: Option<LauncherImplementer>,
+    declaration_identity: Option<String>,
 }
 
 fn read_launcher_file_optional() -> Result<Option<LauncherFileData>, CliError> {
@@ -162,6 +169,10 @@ fn read_launcher_file_optional() -> Result<Option<LauncherFileData>, CliError> {
         pr_only,
         visual_qa_disabled: obj.get("visual_qa_disabled") == Some(&Value::Bool(true)),
         implementer,
+        declaration_identity: obj
+            .get("declaration_identity")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
     }))
 }
 

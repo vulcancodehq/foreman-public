@@ -420,8 +420,9 @@ impl RelayService {
                 "invalid lane repository binding",
             )
         })?;
-        let command = gh_allowlist::validate(&parsed.argv, &repo, self.policy.pr_only)
-            .map_err(|error| RpcError::new(ERR_DISALLOWED_OPERATION, error))?;
+        let command =
+            gh_allowlist::validate(&parsed.argv, &repo, claims.issue, self.policy.pr_only)
+                .map_err(|error| RpcError::new(ERR_DISALLOWED_OPERATION, error))?;
         let stdin = decode_gh_stdin(parsed.stdin_b64.as_deref())?;
         let lane_token = self.fetch_lane_token(repo.as_str()).await?;
         let deadline = Instant::now() + Duration::from_secs(GH_EXEC_TIMEOUT_SECS);
@@ -553,6 +554,7 @@ impl RelayService {
             .await?;
         let validated_gql = validate_graphql_request(
             &claims.repo,
+            claims.issue,
             &parsed.query,
             parsed.variables.as_ref(),
             &self.config.protected_branches,

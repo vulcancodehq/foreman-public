@@ -40,12 +40,13 @@ use crate::core::notice_event;
 use crate::error::{ForemandError, ForemandResult};
 use crate::harness::{
     FOREMAN_RESULT_FILENAME, HOMEBREW_RUSTUP_BIN, LaneRole, LaneRoleChoices, LaneRouteTarget,
-    NativeHarnessInvocation, NativeLaneEnvPaths, PAIR_LAUNCHER_FILENAME, apply_lane_toolchain_env,
-    build_native_lane_env, model_credentials, prepend_lane_bin, resolve_lane_cache_directory,
-    resolve_lane_home,
+    NativeHarnessInvocation, NativeLaneEnvPaths, PAIR_LAUNCHER_FILENAME, PairLauncherFile,
+    apply_lane_toolchain_env, build_native_lane_env, model_credentials, prepend_lane_bin,
+    resolve_lane_cache_directory, resolve_lane_home,
 };
 #[cfg(target_os = "macos")]
 use crate::harness::{append_harness_sandbox_write_paths, append_lane_sandbox_read_denials};
+use crate::measure::declaration_identity;
 use crate::scheduler::ResolvedRoute;
 use crate::snapshot_builder::parse_goal_param;
 use crate::workspace_access::{
@@ -957,7 +958,7 @@ impl LaneLifecycle {
         let (workspace, files) = match queue {
             Some(queue) => {
                 let files = self
-                    .prepare_restricted_lane(planned, lane.account, queue, rollback)
+                    .prepare_restricted_lane(planned, lane, queue, rollback)
                     .await?;
                 (planned.workspace.clone(), Some(files))
             }
@@ -985,12 +986,14 @@ impl LaneLifecycle {
     async fn prepare_restricted_lane(
         &self,
         planned: &PlannedLane,
-        account: LaneAccount,
+        lane: &LaneRecord,
         queue: PrepareQueue,
         rollback: &mut StartRollback,
     ) -> Result<LaneFiles, LaunchFailure> {
+        let account = lane.account;
         let files = self
-            .lane_files_request(&planned.plan.execution, account, planned.id)
+            .lane_files_request(&lane.repo, &planned.plan.execution, account, planned.id)
+            .await
             .map_err(|err| LaunchFailure::Spawn(SpawnFailure::NotSpawned(err)))?;
         let (reply, prepared) = oneshot::channel();
         let launch = RestrictedLaunch {
@@ -1197,7 +1200,7 @@ impl LaneLifecycle {
         let files = match files {
             Some(files) => files,
             None => self
-                .create_local_lane_files(&planned, lane.account, attempt_id)
+                .create_local_lane_files(&lane.repo, &planned, lane.account, attempt_id)
                 .await
                 .map_err(SpawnFailure::NotSpawned)?,
         };
@@ -1678,14 +1681,23 @@ impl LaneLifecycle {
         .map_err(|e| ForemandError::TaskJoin(e.to_string()))?
     }
 
-    pub(super) fn lane_files_request(
+    pub(super) async fn lane_files_request(
         &self,
+        repo: &str,
         execution: &PreparedLaneExecution,
         account: LaneAccount,
         attempt_id: Uuid,
     ) -> ForemandResult<LaneFilesRequest> {
         let launcher = match execution {
-            PreparedLaneExecution::NativeHarness(inv) => Some(launcher_request(inv)?),
+            PreparedLaneExecution::NativeHarness(inv) => {
+                let declaration = self
+                    .core
+                    .store
+                    .get_repo(repo)
+                    .await?
+                    .and_then(|repo| repo.config_yaml);
+                Some(launcher_request(inv, declaration.as_deref())?)
+            }
             PreparedLaneExecution::ExplicitCommand { .. } => None,
         };
         let tmpdirs = if launcher.is_some() || self.core.config.seatbelt_write_fence {
@@ -1703,11 +1715,14 @@ impl LaneLifecycle {
 
     async fn create_local_lane_files(
         &self,
+        repo: &str,
         planned: &PlannedIssueLaunch,
         account: LaneAccount,
         attempt_id: Uuid,
     ) -> ForemandResult<LaneFiles> {
-        let request = self.lane_files_request(&planned.execution, account, attempt_id)?;
+        let request = self
+            .lane_files_request(repo, &planned.execution, account, attempt_id)
+            .await?;
         let privilege = &planned.privilege;
         let tmpdir = {
             let lock = self
@@ -1803,8 +1818,15 @@ impl LaneLifecycle {
     }
 }
 
-fn launcher_request(inv: &NativeHarnessInvocation) -> ForemandResult<LauncherRequest> {
-    let mut contents = serde_json::to_string_pretty(&inv.launcher_file)?;
+fn launcher_request(
+    inv: &NativeHarnessInvocation,
+    declaration: Option<&str>,
+) -> ForemandResult<LauncherRequest> {
+    let launcher = PairLauncherFile {
+        declaration_identity: declaration.map(declaration_identity),
+        ..inv.launcher_file.clone()
+    };
+    let mut contents = serde_json::to_string_pretty(&launcher)?;
     contents.push('\n');
     Ok(LauncherRequest {
         filename: PAIR_LAUNCHER_FILENAME.to_owned(),

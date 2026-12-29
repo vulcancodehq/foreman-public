@@ -154,6 +154,15 @@ fn not_owned(what: &str) -> RpcError {
     )
 }
 
+fn foreign_pull(issue: u64) -> RpcError {
+    RpcError::new(
+        ERR_FORBIDDEN,
+        format!(
+            "the pull request does not belong to the issue of this lane; its head must be a branch of this repository named <type>/<issue>-<slug>, for example feat/{issue}-short-name"
+        ),
+    )
+}
+
 impl ReviewerService {
     /// Refuses a lane that does not own `target`. Returns the lane as the origin of a job that the
     /// call admits, or `None` for the founder.
@@ -267,7 +276,7 @@ impl ReviewerService {
             })?;
         if pull.is_cross_repository || !is_issue_branch(&pull.branch, claims.issue) {
             self.observe_pull_head(target.repo, target.pr, &pull.sha);
-            return Err(not_owned("pull request"));
+            return Err(foreign_pull(claims.issue));
         }
         let is_stale = target
             .head

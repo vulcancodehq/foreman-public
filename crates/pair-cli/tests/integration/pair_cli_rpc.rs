@@ -294,7 +294,7 @@ fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
 
     let dry = Command::new(pair_bin())
         .env_remove(FOREMAN_LANE_CAP_ENV)
-        .args(format!("--relay-socket /nonexistent/relay.sock --json push --repo acme/app --branch feat/123 --expected-head {head} --delete old.txt --dry-run").split_whitespace())
+        .args(format!("--relay-socket /nonexistent/relay.sock --json push --repo acme/app --branch feat/123-relay --expected-head {head} --delete old.txt --dry-run").split_whitespace())
         .args(["--message", "feat: demo\n\nBody", "--add", &add_spec])
         .output()
         .unwrap();
@@ -313,7 +313,7 @@ fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
     std::os::unix::fs::symlink(&local_file, &link_file).unwrap();
 
     let wf_cmd = format!(
-        "push --repo acme/app --branch feat/123 --expected-head {head} --message bad --dry-run"
+        "push --repo acme/app --branch feat/123-relay --expected-head {head} --message bad --dry-run"
     );
     for bad_repo_path in [
         ".github/workflows/ci.yml",
@@ -370,7 +370,7 @@ fn push_dry_run_live_create_commit_on_branch_and_capability_redaction() {
     let add_empty = format!("src/empty.bin={}", empty_file.display());
     let add_bin = format!("src/bin.dat={}", bin_file.display());
     let live_cmd = format!(
-        "--json push --repo acme/app --branch feat/123 --expected-head {head} --delete obsolete.txt"
+        "--json push --repo acme/app --branch feat/123-relay --expected-head {head} --delete obsolete.txt"
     );
     let (c, live, err) = run_pair_json(
         &live_cmd,
@@ -507,6 +507,41 @@ fn push_lane_flags_are_optional_and_a_wrong_attempt_names_the_token_binding() {
         assert!(!requested.contains("token"), "{message}");
         assert!(label(bound, wrong).contains("token"), "{message}");
     }
+
+    relay.captured.lock().unwrap().clear();
+    for (branch, allowed) in [
+        ("issue-123-foo", false),
+        ("feat/99-wrong-issue", false),
+        ("refs/heads/issue-123-foo", false),
+        ("main", false),
+        ("refs/heads/fix/123-x", true),
+        ("pr-pictures", true),
+    ] {
+        let head = "a".repeat(40);
+        let push = format!(
+            "--json push --repo acme/app --branch {branch} --expected-head {head} --message fix --delete old.txt"
+        );
+        let output = run_pair(&push, &[], &envs);
+        let (exit, stderr) = (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let calls = std::mem::take(&mut *relay.captured.lock().unwrap());
+        if allowed {
+            assert_eq!(
+                (exit, calls.len()),
+                (Some(EXIT_OK), 1),
+                "{branch}: {stderr}"
+            );
+        } else {
+            assert_eq!(
+                (exit, calls.len()),
+                (Some(EXIT_USAGE_OR_ERROR), 0),
+                "{branch}"
+            );
+            assert!(stderr.contains("<type>/<issue>-<slug>"), "{stderr}");
+        }
+    }
 }
 
 #[test]
@@ -522,7 +557,7 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
     );
     let created = (
         "CreateBranch",
-        Ok(json!({"data": {"createRef": {"ref": {"name": "refs/heads/feat/123"}}}})),
+        Ok(json!({"data": {"createRef": {"ref": {"name": "refs/heads/feat/123-relay"}}}})),
     );
     let retry = (
         "CreateCommit",
@@ -548,19 +583,19 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
     };
     for (error, branch_operations, expected) in [
         (
-            json!({"message": "No ref found for 'refs/heads/feat/123'"}),
+            json!({"message": "No ref found for 'refs/heads/feat/123-relay'"}),
             vec![created.clone(), retry.clone()],
             EXIT_OK,
         ),
         (
-            json!({"message": "Could not resolve to a Ref with the name feat/123"}),
+            json!({"message": "Could not resolve to a Ref with the name feat/123-relay"}),
             vec![race("Reference already exists"), retry.clone()],
             EXIT_OK,
         ),
         (
             missing.clone(),
             vec![
-                race("A ref named refs/heads/feat/123 ALREADY EXISTS."),
+                race("A ref named refs/heads/feat/123-relay ALREADY EXISTS."),
                 retry.clone(),
             ],
             EXIT_OK,
@@ -667,7 +702,7 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
         ];
         let (exit, result, stderr) = run_pair_json(
             &format!(
-                "--json push --repo acme/app --branch feat/123 --expected-head {head} --issue 123 --attempt-id {attempt} --delete old.txt"
+                "--json push --repo acme/app --branch feat/123-relay --expected-head {head} --issue 123 --attempt-id {attempt} --delete old.txt"
             ),
             &["--message", "feature commit"],
             &envs,
@@ -679,7 +714,7 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
             assert_eq!(result["code"], "stale_workflow_base");
             let message = result["error"].as_str().unwrap();
             for detail in [
-                "feat/123",
+                "feat/123-relay",
                 "--expected-head",
                 &head[..7],
                 "main",
@@ -725,7 +760,7 @@ fn push_creates_missing_ref_and_retries_once_at_the_same_head() {
         assert_eq!(
             calls[2].1["variables"]["input"],
             json!({
-                "repositoryId": "R_acme_app", "name": "refs/heads/feat/123", "oid": head,
+                "repositoryId": "R_acme_app", "name": "refs/heads/feat/123-relay", "oid": head,
             })
         );
     }

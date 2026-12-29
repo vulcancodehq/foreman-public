@@ -3,7 +3,10 @@ use std::path::Path;
 
 use clap::Args;
 use foreman_ipc::{TrustedFileError, read_regular_file_bounded_nofollow};
-use foreman_protocol::{FOREMAN_LANE_CAP_ENV, RepoSlug, is_safe_git_ref, validate_commit_sha};
+use foreman_protocol::{
+    CapClaims, FOREMAN_LANE_CAP_ENV, RepoSlug, is_issue_branch, is_safe_git_ref,
+    validate_commit_sha,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -18,6 +21,8 @@ const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_PUSH_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PUSH_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const EXIT_STALE_WORKFLOW_BASE: i32 = 3;
+/// The shared branch of author screenshots that contract §7 makes every lane push to.
+const SCREENSHOT_BRANCH: &str = "pr-pictures";
 
 const CREATE_COMMIT_MUTATION: &str = "\
 mutation CreateCommit($input: CreateCommitOnBranchInput!) { \
@@ -190,6 +195,9 @@ pub fn run_push(cfg: &GlobalRpcConfig<'_>, args: &PushArgs) -> Result<i32, CliEr
     let (headline, body) = split_commit_message(&args.message)?;
 
     let lane = push_lane(args)?;
+    if let Some(issue) = lane.map(|(issue, _)| issue).or_else(capability_issue) {
+        check_lane_branch(&args.branch, issue)?;
+    }
 
     let (additions, deletions) = stage_push_changes(&args.add, &args.delete)?;
     if args.dry_run {
@@ -384,6 +392,25 @@ fn push_lane(args: &PushArgs) -> Result<Option<(u64, Uuid)>, CliError> {
     }
 }
 
+/// The issue that the lane's capability names. The relay verifies the signature; this unverified read
+/// only lets a push that the relay would refuse fail before any network call.
+fn capability_issue() -> Option<u64> {
+    let token = trim_secret(std::env::var(FOREMAN_LANE_CAP_ENV).ok()?)?;
+    let payload = decode_base64_url(token.expose_secret().split('.').nth(1)?)?;
+    let claims: CapClaims = serde_json::from_slice(&payload).ok()?;
+    Some(claims.issue)
+}
+
+fn check_lane_branch(branch: &str, issue: u64) -> Result<(), CliError> {
+    let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    if name == SCREENSHOT_BRANCH || is_issue_branch(name, issue) {
+        return Ok(());
+    }
+    Err(CliError::usage(format!(
+        "--branch {branch:?} does not belong to issue #{issue}; name it <type>/<issue>-<slug>, for example feat/{issue}-short-name"
+    )))
+}
+
 fn commit_message(headline: String, body: Option<String>) -> Value {
     let mut message = Map::from_iter([("headline".into(), json!(headline))]);
     if let Some(body) = body {
@@ -512,6 +539,28 @@ fn emit_push_result(
         Some(u) => format!("pushed {oid} ({u})"),
         None => format!("pushed {oid}"),
     })
+}
+
+fn decode_base64_url(text: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut width) = (0u32, 0);
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6 | u32::from(value)) & 0xffff;
+        width += 6;
+        if width >= 8 {
+            width -= 8;
+            decoded.push((bits >> width & 0xff) as u8);
+        }
+    }
+    Some(decoded)
 }
 
 fn encode_base64(bytes: &[u8]) -> String {

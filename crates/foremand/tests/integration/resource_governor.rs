@@ -11,7 +11,7 @@ use foreman_store::IssueRecord;
 use foreman_test_support::{
     AtomicClock, FifoRendezvous, rpc_err, rpc_ok, rpc_ok_typed, wait_until_async,
 };
-use foremand::test_support::test_daemon_config;
+use foremand::test_support::{MockTrackerClient, test_daemon_config};
 use foremand::{Clock, ForemandBuilder, ForemandDaemon, InMemoryBrokerClient, PersistedWatchEvent};
 use serde_json::json;
 use tempfile::TempDir;
@@ -102,6 +102,7 @@ async fn global_lane_caps_parked_armed_accounting_and_repo_quotas() {
         .with_clock(clock)
         .with_pressure_probe(probe)
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -219,6 +220,7 @@ async fn pressure_transitions_gate_launch_and_resume_and_emit_events() {
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .with_pressure_probe(Arc::clone(&probe) as Arc<dyn HostPressureProbe>)
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -363,6 +365,7 @@ async fn cpu_pressure_confirms_entry_and_recovery_at_each_boundary() {
         .with_clock(clock.clone())
         .with_pressure_probe(probe.clone())
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -485,6 +488,7 @@ async fn missing_pressure_readings_keep_confirmed_cpu_pressure_and_apply_kernel_
         .with_clock(clock.clone())
         .with_pressure_probe(probe.clone())
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -556,6 +560,7 @@ async fn cross_repo_route_exhaustion_and_automatic_failover() {
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .with_pressure_probe(probe)
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -671,6 +676,7 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
         .with_pressure_probe(Arc::clone(&probe) as Arc<dyn HostPressureProbe>)
         .with_capability_secret(secret.clone())
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -923,6 +929,7 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
         .with_pressure_probe(probe)
         .with_capability_secret(secret)
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();
@@ -977,6 +984,7 @@ async fn slot_acquire_wait_aborts_on_revocation_disconnect_and_shutdown() {
         .with_clock(clock)
         .with_pressure_probe(probe)
         .with_webhook_enabled(false)
+        .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
         .await
         .unwrap();

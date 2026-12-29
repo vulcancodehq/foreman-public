@@ -37,7 +37,7 @@ use foreman_test_support::{
     FifoRendezvous, MockUnixRpcServer as MockRpcServer, TestGitRepo, wait_for_condition,
 };
 use foremand::RegisterRepoInput;
-use foremand::test_support::InProcessForemand;
+use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -496,7 +496,7 @@ fn reviewer_ops_end_to_end_against_real_reviewerd() {
 
 #[test]
 fn land_event_driven_exit_codes_wait_checks_and_park_armed_against_real_foremand() {
-    let f = InProcessForemand::start();
+    let f = InProcessForemand::start_with_tracker_write(MockTrackerClient::with_armed_pulls());
     let d = f.daemon();
     let env = [("FOREMAN_SOCKET", f.socket_path.to_str().unwrap())];
     let now = f.now_unix();
@@ -995,7 +995,7 @@ fn assert_wait_checks_cursor_anchored(
 
 #[test]
 fn land_cursor_anchoring_typed_events_and_lane_socket_against_real_foremand() {
-    let f = InProcessForemand::start();
+    let f = InProcessForemand::start_with_tracker_write(MockTrackerClient::with_armed_pulls());
     let head = "a".repeat(40);
     let new_head = "b".repeat(40);
     let (aid, lane_cap) = launch_pair_lane(&f, &head);

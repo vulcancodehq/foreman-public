@@ -380,7 +380,8 @@ async fn merge_performance_zero_commit_scan_sha_anchored_and_base_comparison_gat
     let gh_mock = MockServer::start().await;
     let tmp = TempDir::new().unwrap();
     let new_head = "cccccccccccccccccccccccccccccccccccccccc";
-    let decl_id = "1111111111111111111111111111111111111111111111111111111111111111";
+    let declaration = "contract: 2\nareas: [core]\n";
+    let decl_id = foreman_contract::sha256::sha256_hex(declaration.as_bytes());
     let digest_a = "2222222222222222222222222222222222222222222222222222222222222222";
 
     let live_head = Arc::new(Mutex::new(head_sha.clone()));
@@ -390,6 +391,11 @@ async fn merge_performance_zero_commit_scan_sha_anchored_and_base_comparison_gat
         .respond_with(move |_: &wiremock::Request| pull_evidence(&shown_head.lock().unwrap(), ""))
         .mount(&gh_mock)
         .await;
+    mount_pull_context(
+        &gh_mock,
+        json!({ "data": { "repository": { "object": { "text": declaration } } } }),
+    )
+    .await;
 
     let summary = format!(
         "{PERFORMANCE_DECISION_MARKER}{}",
@@ -450,7 +456,7 @@ async fn merge_performance_zero_commit_scan_sha_anchored_and_base_comparison_gat
 
     clock.advance(7_200);
     let call_plan = |sha: String, bsha: String, bref: &'static str, digest: &'static str| {
-        let svc = Arc::clone(&svc);
+        let (svc, decl_id) = (Arc::clone(&svc), decl_id.clone());
         async move {
             let req = RpcRequest::new(
                 "reviewer.merge_plan",

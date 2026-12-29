@@ -245,7 +245,7 @@ async fn real_relayd_and_brokerd_e2e_lifecycle_and_restart_rollover() {
                 "input": {
                     "branch": {
                         "repositoryNameWithOwner": TEST_REPO,
-                        "branchName": "feat/e2e",
+                        "branchName": "feat/42-e2e",
                     },
                     "expectedHeadOid": "1111111111111111111111111111111111111111",
                     "message": { "headline": "e2e commit" },

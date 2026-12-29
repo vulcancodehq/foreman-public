@@ -255,3 +255,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-17 (#1670): `foreman-reviewerd` selects single or split reviews again, as `bin/selection.mjs`, `bin/worker-split.mjs` and `bin/backend.mjs` did, from its own `review_mode` and `split_min_lines` in `/etc/pair/reviewerd.json`. `hosts/claude/README.md` describes the selection, the split review, the review-mode line and the `review_mode` and `verification` result fields.
 
 - 2026-12-25 (#2053): `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `hosts/claude/README.md` tell Foreman lanes to wait up to 10 minutes for a build slot.
+
+- 2026-12-29 (sl-4a): `launcher.schema.json` accepts the optional `declaration_identity` hint. `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `skills/land/SKILL.md` omit `--declaration-identity`, name the required lane branch format and describe the evidence that parking needs. `hosts/claude/README.md` omits the flag and describes the hint.

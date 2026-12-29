@@ -232,7 +232,9 @@ pub struct MergePlanParams {
     pub base_sha: String,
     pub base_ref_name: String,
     pub default_branch: String,
-    pub declaration_identity: String,
+    /// The caller's expectation. The performance gate judges only the identity of the trusted file.
+    #[serde(default)]
+    pub declaration_identity: Option<String>,
     #[serde(default)]
     pub issues: Vec<PerformanceIssueDeclaration>,
     #[serde(default)]
@@ -494,7 +496,10 @@ pub fn parse_merge_plan_params(params: Value) -> Result<(MergePlanParams, RepoSl
     p.base_sha = parse_sha("base_sha", &p.base_sha)?;
     parse_ref("base_ref_name", &p.base_ref_name)?;
     parse_ref("default_branch", &p.default_branch)?;
-    if !is_sha256_hex(&p.declaration_identity) {
+    if p.declaration_identity
+        .as_deref()
+        .is_some_and(|identity| !is_sha256_hex(identity))
+    {
         return Err(RpcError::new(
             ERR_INVALID_PARAMS,
             "`declaration_identity` must be 64-char lowercase hex SHA-256",

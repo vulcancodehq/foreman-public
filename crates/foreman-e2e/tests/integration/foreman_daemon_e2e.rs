@@ -9,7 +9,7 @@ use foreman_contract::schema::{validate_command_error, validate_command_result};
 use foreman_protocol::observability::LANE_LOG_DIR;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
 use foreman_test_support::{ChildGuard, FifoRendezvous, MockUnixRpcServer};
-use foremand::test_support::InProcessForemand;
+use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -104,7 +104,8 @@ fn founder_notice_ack_supports_preview_json_and_human_output() {
 
 #[test]
 fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_human() {
-    let mut daemon = InProcessForemand::start();
+    let mut daemon =
+        InProcessForemand::start_with_tracker_write(MockTrackerClient::with_armed_pulls());
     let sock = daemon.socket_path.clone();
 
     let (code, ping_val) = run_cli_json(&sock, &["ping", "--json"]);

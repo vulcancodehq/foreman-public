@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: 3d96ad547d8b9f59f225b9ff223e41f78c6a780e
+sync_commit: 0c6023d32cad972dfbbddf76c767e4bbe0997fe9
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -36,6 +36,9 @@ mutations:
   - name: LaneLifecycleMut2010
     config: verification/tla/LaneLifecycleMut2010.cfg
     expected_violation: SurvivingLaneAuthenticates
+  - name: LaneLifecycleMutParkEntry
+    config: verification/tla/LaneLifecycleMutParkEntry.cfg
+    expected_violation: ParkEntersArmed
 covered_files:
   crates/foreman-store/src/lanes.rs: "2fef7316b542be95b6b0532795fddb9605d19b8b"
   crates/foreman-store/src/scheduler.rs: "988f1cefcaf5a3a13679c37065fc551a107fd144"
@@ -43,10 +46,10 @@ covered_files:
   crates/foremand/src/config/mod.rs: "ef3b9305357ad0eeb93a8ea39d415a78ef6f9203"
   crates/foremand/src/daemon/catchup.rs: "4cbd25d8ebecadc1539ea7372dedfa2c4501ae29"
   crates/foremand/src/lifecycle/mod.rs: "1809b39062608b4ab12aa09579be4a0b56cb788d"
-  crates/foremand/src/lifecycle/launch.rs: "313dff27c77ee612478b50b61fe8d50b6d902e36"
-  crates/foremand/src/lifecycle/resume.rs: "f2e6ebf99a77e7f48e792d40ee677eacb0632a28"
+  crates/foremand/src/lifecycle/launch.rs: "dfec58cb81aff38ca22049a64ab09b66daa0ef20"
+  crates/foremand/src/lifecycle/resume.rs: "f96d121dd19d546e937208f2f6cfae8d7feddfa5"
   crates/foremand/src/lifecycle/supervisor.rs: "ddd2b82c1159b6ef3a24f5fe18a6cfb904785047"
-  crates/foremand/src/lifecycle/verify.rs: "5b79ee7b0c7dbe627cf1b8cea9a005330ee6dfc9"
+  crates/foremand/src/lifecycle/verify.rs: "0301710fde54eced5323755130afec0e9eadeef8"
   crates/foremand/src/github_gateway/pulls.rs: "d2c0bb87e6dc911cf856dc3ae38e9d6d63820d9d"
   crates/foremand/src/ingress/engine.rs: "4ea1d8f38966013c2712a23ebaf13383d8135fa4"
   crates/foremand/src/ingress/engine/decided_arms.rs: "da23dab3ee8611903ecdabd0c1c0ef15d5a76a29"

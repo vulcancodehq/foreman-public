@@ -198,7 +198,13 @@ impl QadService {
             .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&base.repo.full_name));
         if !is_same_repository || !is_issue_branch(&head.branch, claims.issue) {
             self.observe_head(repo, pr, &head.sha);
-            return Err(not_owned());
+            return Err(rpc_err(
+                ERR_FORBIDDEN,
+                format!(
+                    "the pull request does not belong to the issue of this lane; its head must be a branch of this repository named <type>/<issue>-<slug>, for example feat/{}-short-name",
+                    claims.issue
+                ),
+            ));
         }
         let is_current = head.sha.eq_ignore_ascii_case(target.named_head);
         let verified = VerifiedPull {

@@ -15,10 +15,12 @@ use super::lane_auth::{Caller, PullTarget};
 use super::panel_owner::{approved_comparisons, comparison};
 use super::{ReviewerService, job_status::serialize_result};
 use crate::comparison::{
-    ComparisonOutcome, JobComparisonAnchor, PerformanceGateInput, PerformanceGateOutcome,
-    PrComparisonSnapshot, combined_issues_block_digest, evaluate_performance_gate_with_decision,
+    ComparisonOutcome, JobComparisonAnchor, PerformanceBlockReason, PerformanceGateInput,
+    PerformanceGateOutcome, PrComparisonSnapshot, combined_issues_block_digest,
+    evaluate_performance_gate_with_decision,
 };
 use crate::panel_authority::{AggregatePanelState, evaluate_panel};
+use crate::performance::declaration_identity;
 use crate::rpc::{
     ERR_BROKER_ERROR, ERR_GITHUB_ERROR, ERR_INTERNAL, ERR_STALE_PR, MergePlanParams,
     MergePlanResponse, parse_merge_plan_params,
@@ -222,26 +224,65 @@ impl ReviewerService {
         Ok(history)
     }
 
+    /// Identity of the default branch's `.github/foreman.yml` now, or `None` without a readable file.
+    async fn trusted_declaration_identity(
+        &self,
+        parsed: &MergePlanParams,
+    ) -> Result<Option<String>, RpcError> {
+        let token = self
+            .broker
+            .reviewer_token(&parsed.repo)
+            .await
+            .map_err(|error| RpcError::new(ERR_BROKER_ERROR, error.to_string()))?;
+        let yaml = self
+            .fetch_default_branch_declaration(&token.token, &parsed.repo, &parsed.default_branch)
+            .await
+            .map_err(|error| RpcError::new(ERR_GITHUB_ERROR, error.to_string()))?;
+        Ok(yaml.as_deref().map(declaration_identity))
+    }
+
     async fn performance_for_merge(
         &self,
         parsed: &MergePlanParams,
     ) -> Result<PerformanceGateOutcome, RpcError> {
         let combined_digest = combined_issues_block_digest(&parsed.issues);
-        let stored_decision = self
-            .store
-            .get_performance_decision(
-                (&parsed.repo, parsed.pr),
-                &parsed.head_sha,
-                (&parsed.declaration_identity, &combined_digest),
-            )
-            .await
-            .map_err(|error| RpcError::new(ERR_INTERNAL, error.to_string()))?;
         let head_check_runs = if self.config.performance_app_id.is_some() {
             self.fetch_head_performance_check_runs(&parsed.repo, &parsed.head_sha)
                 .await?
         } else {
             Vec::new()
         };
+        let stored_decisions = self
+            .store
+            .performance_decisions(
+                (&parsed.repo, parsed.pr),
+                &parsed.head_sha,
+                &combined_digest,
+            )
+            .await
+            .map_err(|error| RpcError::new(ERR_INTERNAL, error.to_string()))?;
+        let judged = !parsed.issues.is_empty()
+            || head_check_runs
+                .iter()
+                .any(|run| run.app_id == self.config.performance_app_id)
+            || !stored_decisions.is_empty();
+        let declaration_identity = if judged {
+            let expected = parsed.declaration_identity.as_ref();
+            match self.trusted_declaration_identity(parsed).await? {
+                Some(trusted) if expected.is_none_or(|identity| *identity == trusted) => trusted,
+                _ => {
+                    return Ok(PerformanceGateOutcome::Blocked {
+                        reasons: vec![PerformanceBlockReason::DeclarationDiffers],
+                    });
+                }
+            }
+        } else {
+            String::new()
+        };
+        let stored_decision = stored_decisions
+            .iter()
+            .find(|decision| decision.declaration_identity == declaration_identity)
+            .or(stored_decisions.first());
 
         let (perf, matched_decision) =
             evaluate_performance_gate_with_decision(&PerformanceGateInput {
@@ -250,11 +291,11 @@ impl ReviewerService {
                 head_sha: &parsed.head_sha,
                 base_ref_name: &parsed.base_ref_name,
                 default_branch: &parsed.default_branch,
-                declaration_identity: &parsed.declaration_identity,
+                declaration_identity: &declaration_identity,
                 performance_app_id: self.config.performance_app_id,
                 issues: &parsed.issues,
                 head_check_runs: &head_check_runs,
-                stored_decision: stored_decision.as_ref(),
+                stored_decision,
             });
 
         if let Some(dec) = matched_decision {

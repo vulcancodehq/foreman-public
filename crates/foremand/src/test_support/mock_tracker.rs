@@ -163,6 +163,7 @@ impl MockProjectBoard {
 pub struct MockTrackerState {
     pub issues: HashMap<String, MockIssue>,
     pulls: HashMap<String, Value>,
+    armed_closing: Option<Vec<u64>>,
     /// GitHub's `updatedAt` for every later pull request write.
     pub pull_write_time: Option<String>,
     /// GitHub's `updatedAt` for every later issue write. Without it, each write gets a later time
@@ -429,6 +430,19 @@ impl MockTrackerState {
         Ok(response)
     }
 
+    fn insert_pull(&mut self, repo: &str, n: u64, mut pull: MockPull) {
+        let nodes: Vec<_> = pull
+            .closes
+            .iter()
+            .map(|n| json!({ "number": n, "repository": { "nameWithOwner": repo } }))
+            .collect();
+        let id = format!("PR_{repo}#{n}");
+        pull.node["id"] = json!(id);
+        pull.node["baseRepository"] = json!({ "nameWithOwner": repo });
+        pull.node["closingIssuesReferences"]["nodes"] = json!(nodes);
+        self.pulls.insert(id, pull.node);
+    }
+
     fn query(&mut self, slug: &str, query: &str, vars: &Value) -> Reply {
         let offset = text(&vars["after"]).parse().unwrap_or(0);
         if query.contains("projectV2(") {
@@ -477,8 +491,13 @@ impl MockTrackerState {
                 ("issue", json!(self.issue_node(&format!("I_{slug}#{n}"))))
             }
             q if q.contains("pullRequest(number:") => {
-                let pull = self.pulls.get(&format!("PR_{slug}#{n}"));
-                ("pullRequest", json!(pull))
+                let id = format!("PR_{slug}#{n}");
+                if let (false, Some(closes)) = (self.pulls.contains_key(&id), &self.armed_closing) {
+                    let mut pull = MockPull::open("feat/armed", &"a".repeat(40), closes.clone());
+                    pull.node["autoMergeRequest"] = json!({ "mergeMethod": "SQUASH" });
+                    self.insert_pull(&slug, n, pull);
+                }
+                ("pullRequest", json!(self.pulls.get(&id)))
             }
             q if q.contains("issues(first:") => {
                 let nodes = self.issues.values().map(|issue| &issue.node);
@@ -627,6 +646,14 @@ impl MockTrackerClient {
         }))
     }
 
+    /// A GitHub on which every pull request that was not seeded is open, armed and closes issues 1
+    /// to 100, for tests that park lanes but are not about the evidence for it.
+    pub fn with_armed_pulls() -> Arc<Self> {
+        let client = Self::new(1);
+        client.state().armed_closing = Some((1..=100).collect());
+        Arc::new(client)
+    }
+
     pub fn state(&self) -> MutexGuard<'_, MockTrackerState> {
         self.0.lock().unwrap()
     }
@@ -636,18 +663,16 @@ impl MockTrackerClient {
             .insert_issue(&repo.to_ascii_lowercase(), n, issue);
     }
 
-    pub fn seed_pull(&self, repo: &str, n: u64, mut pull: MockPull) {
-        let repo = repo.to_ascii_lowercase();
-        let nodes: Vec<_> = pull
-            .closes
-            .iter()
-            .map(|n| json!({ "number": n, "repository": { "nameWithOwner": repo } }))
-            .collect();
-        let id = format!("PR_{repo}#{n}");
-        pull.node["id"] = json!(id);
-        pull.node["baseRepository"] = json!({ "nameWithOwner": repo });
-        pull.node["closingIssuesReferences"]["nodes"] = json!(nodes);
-        self.state().pulls.insert(id, pull.node);
+    pub fn seed_pull(&self, repo: &str, n: u64, pull: MockPull) {
+        self.state()
+            .insert_pull(&repo.to_ascii_lowercase(), n, pull);
+    }
+
+    /// Switches auto-merge on without telling foremand.
+    pub fn arm_pull(&self, repo: &str, n: u64) {
+        self.update_pull(repo, n, |pull| {
+            pull["autoMergeRequest"] = json!({ "mergeMethod": "SQUASH" });
+        });
     }
 
     /// Panics unless `store` holds the issue as GitHub has it, with GitHub's time.

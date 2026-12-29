@@ -12,6 +12,11 @@
       "type": "boolean",
       "description": "Whether the Foreman host runs without foreman-qad. The Visual QA commands then report disabled instead of calling it. Omitted: false."
     },
+    "declaration_identity": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Identity of the default-branch .github/foreman.yml at launch, used by pair merge-plan when --declaration-identity is omitted. A hint only: foreman-reviewerd recomputes the trusted value."
+    },
     "implementer": {
       "type": "object",
       "additionalProperties": false,

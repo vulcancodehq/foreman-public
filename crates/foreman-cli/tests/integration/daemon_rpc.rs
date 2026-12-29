@@ -1241,6 +1241,47 @@ fn patch_draft_keeps_a_change_made_under_the_directory_lock() -> TestResult {
 }
 
 #[test]
+fn refine_next_forwards_an_omitted_count_and_refuses_unfinished_writes() {
+    let server = MockUnixRpcServer::start("refine-next.sock", |op, _| match op {
+        "refine.next" => Ok(json!({
+            "repo": "acme/app", "count": 2, "candidates": [], "next": [], "complete": false,
+        })),
+        _ => Err(RpcError::new("unknown_op", op)),
+    });
+    let wake = |tried: &str, written: &str, in_progress: &str| {
+        let output = Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["refine", "acme/app", "--next", "--json"])
+            .args(["--tried", tried, "--written", written])
+            .args(["--in-progress", in_progress])
+            .output()
+            .unwrap();
+        let sent = std::mem::take(&mut *server.captured.lock().unwrap());
+        (output, sent)
+    };
+
+    let (output, sent) = wake("20", "20", "21");
+    assert_eq!(output.status.code(), Some(EXIT_OK), "{output:?}");
+    assert_eq!(sent.len(), 1);
+    let params = &sent[0].1;
+    assert_eq!(params["count"], Value::Null);
+    assert_eq!(params["tried"], json!([20]));
+    assert_eq!(params["written"], json!([20]));
+    assert_eq!(params["in_progress"], json!([21]));
+
+    for (tried, written, in_progress) in [("20", "22", "21"), ("20,21", "21", "21")] {
+        let (output, sent) = wake(tried, written, in_progress);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "{output:?}"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+}
+
+#[test]
 fn refine_apply_refuses_a_draft_from_another_attempt() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let draft = dir.path().join("1.md");

@@ -165,8 +165,7 @@ pub async fn handle_refine_next(
         written: &wake.written,
         in_progress: &wake.in_progress,
     };
-    let (selected, reason) =
-        wake.select(&selection, (&repairs, &planned), &issues, (count, p.limit));
+    let (selected, reason) = wake.select(&selection, (&repairs, &planned), &issues, &p);
     let mut candidates = [repairs, planned].concat();
     candidates.retain(|number| !wake.exhausted.contains(number));
     let unlisted = |number: &u64| !candidates.contains(number);
@@ -227,15 +226,12 @@ impl WakeState {
             in_progress: p.in_progress.iter().copied().collect(),
             exhausted: HashSet::new(),
         };
-        if (p.count.is_none() && (!wake.tried.is_empty() || !wake.in_progress.is_empty()))
-            || wake
-                .written
-                .iter()
-                .any(|n| !wake.tried.contains(n) || wake.in_progress.contains(n))
+        if wake
+            .written
+            .iter()
+            .any(|n| !wake.tried.contains(n) || wake.in_progress.contains(n))
         {
-            return Err(invalid(
-                "count is required after a wake starts; written must be tried and finished",
-            ));
+            return Err(invalid("written issues must be tried and not in progress"));
         }
         Ok(wake)
     }
@@ -256,13 +252,13 @@ impl WakeState {
         selection: &RefinementSelection<'_>,
         (repairs, planned): (&[u64], &[u64]),
         issues: &HashMap<u64, &Issue>,
-        (count, limit): (i64, Option<usize>),
+        p: &RefineNextParams,
     ) -> (Vec<u64>, Option<&'static str>) {
-        if let Some(reason) = self.stop_reason(selection.plan, count, selection.running, issues) {
-            return (Vec::new(), Some(reason));
+        if selection.plan.paused {
+            return (Vec::new(), Some("paused"));
         }
-        let limit = limit.unwrap_or(usize::MAX);
-        let budget = self.remaining_budget(count, selection.free_capacity());
+        let limit = p.limit.unwrap_or(usize::MAX);
+        let budget = self.remaining_budget(p.count, selection.free_capacity());
         let idle_floor = usize::from(self.in_progress.is_empty());
         let mut selected = self.untried(repairs, issues);
         selected.truncate(budget.max(idle_floor).min(limit));
@@ -284,12 +280,15 @@ impl WakeState {
         (selected, reason)
     }
 
-    /// Returns what is left of both the wake's budget and the live capacity.
-    fn remaining_budget(&self, count: i64, free_capacity: usize) -> usize {
-        usize::try_from(count)
-            .unwrap_or(0)
-            .saturating_sub(self.in_progress.len() + self.written.len())
-            .min(free_capacity)
+    /// Returns the live capacity, which already excludes this wake's reservations, capped by what
+    /// is left of an explicit wake budget.
+    fn remaining_budget(&self, count: Option<i64>, free_capacity: usize) -> usize {
+        count.map_or(free_capacity, |count| {
+            usize::try_from(count)
+                .unwrap_or(0)
+                .saturating_sub(self.in_progress.len() + self.written.len())
+                .min(free_capacity)
+        })
     }
 
     fn untried(&self, candidates: &[u64], issues: &HashMap<u64, &Issue>) -> Vec<u64> {
@@ -307,32 +306,6 @@ impl WakeState {
                 })
             })
             .collect()
-    }
-
-    fn stop_reason(
-        &self,
-        plan: &Plan,
-        count: i64,
-        running: &HashSet<u64>,
-        issues: &HashMap<u64, &Issue>,
-    ) -> Option<&'static str> {
-        if plan.paused {
-            Some("paused")
-        } else if !self.written.is_empty() && (count <= 0 || self.in_progress.is_empty()) {
-            Some("a tracker write ended the wake")
-        } else if !running.is_empty()
-            && self.tried.iter().any(|n| {
-                self.written.contains(n)
-                    || issues.get(n).is_none_or(|issue| {
-                        design_for(&issue.body).is_none()
-                            || (trusted_design(issue) && lane_spec(issue).is_some())
-                    })
-            })
-        {
-            Some("a lane running")
-        } else {
-            None
-        }
     }
 }
 

@@ -19,7 +19,8 @@ pub struct RefinementSelection<'a> {
 
 impl RefinementSelection<'_> {
     /// Returns the live refinement capacity left after this wake's reservations. An issue that is
-    /// already ready or running is not reserved again, because the plan counts it.
+    /// already ready or running is not reserved again, because the plan counts it. A written issue
+    /// that is no longer open in the snapshot reserves nothing.
     pub fn free_capacity(&self) -> usize {
         let counted = |number: &u64| {
             self.plan.ready.iter().any(|item| item.number == *number)
@@ -39,7 +40,11 @@ impl RefinementSelection<'_> {
     }
 
     fn reserved(&self) -> impl Iterator<Item = &u64> {
-        self.written.union(self.in_progress)
+        let open: HashSet<u64> = self.snapshot.issues.iter().map(|i| i.number).collect();
+        self.written
+            .iter()
+            .filter(move |number| open.contains(number) && !self.in_progress.contains(number))
+            .chain(self.in_progress)
     }
 
     /// Picks up to `limit` issues whose lanes conflict neither with each other nor with running,

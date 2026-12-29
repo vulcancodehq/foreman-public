@@ -2859,7 +2859,7 @@ design:
         && e.disposition == RefineDisposition::Redraft
         && e.draft_path.is_some()));
 
-    let next_done = handle_refine_next(
+    let next_after_write = handle_refine_next(
         &core,
         RefineNextParams {
             repo: "acme/app".into(),
@@ -2874,11 +2874,10 @@ design:
     )
     .await
     .unwrap();
-    assert!(next_done.complete);
-    assert_eq!(
-        next_done.reason.as_deref(),
-        Some("a tracker write ended the wake")
-    );
+    assert!(!next_after_write.complete);
+    assert_eq!(next_after_write.reason, None);
+    let selected: Vec<u64> = next_after_write.next.iter().map(|e| e.issue).collect();
+    assert_eq!(selected, [4]);
 
     for (path, text) in [
         ("lane-note", "Prefer the existing widget harness.\n"),

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use foreman_protocol::{IssueRelationKind, RefineNextResult};
-use foreman_store::test_support::{make_issue, make_pull, make_repo};
+use foreman_protocol::{IssueRelationKind, LaneState, RefineNextResult};
+use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
 use foreman_store::{
-    IssueRecord, IssueRelation, PullRecord, RepoRecord, SchemaProfile, Store, StoreConfig,
+    IssueRecord, IssueRelation, LaneRecord, PullRecord, RepoRecord, SchemaProfile, Store,
+    StoreConfig,
 };
 use foreman_test_support::AtomicClock;
 use foremand::refine::handle_refine_next;
@@ -28,7 +29,7 @@ fn record(number: u64, rank: usize, kind: &str, path: &str) -> IssueRecord {
         _ if kind == "mentions" => (format!("Change `{path}`."), String::new()),
         _ => ("Ship it.".into(), lane),
     };
-    let ready = matches!(kind, "running" | "ready");
+    let ready = matches!(kind, "running" | "coding" | "parked" | "ready");
     let spec = if ready { "spec: ready" } else { "spec: draft" };
     IssueRecord {
         body: format!(
@@ -46,8 +47,18 @@ fn record(number: u64, rank: usize, kind: &str, path: &str) -> IssueRecord {
     }
 }
 
-/// Seeds `work`, in priority order, as `<issue> <running|ready|draft|mentions|ahead:N> <path>` or
-/// `<issue> design:<product>`. `lanes` is `max_parallel` and `refine_ahead`.
+async fn insert_lane(core: &DaemonCore, number: u64, state: LaneState) {
+    let lane = LaneRecord {
+        state,
+        ..starting_lane(&format!("attempt-{number}"), REPO, number, 1)
+    };
+    core.store.insert_lane(lane).await.unwrap();
+}
+
+/// Seeds `work`, in priority order, as
+/// `<issue> <running|coding|parked|ready|draft|mentions|ahead:N> <path>` or
+/// `<issue> design:<product>`. A `running` issue has an open pull request; `coding` and `parked`
+/// issues have a lane. `lanes` is `max_parallel` and `refine_ahead`.
 async fn seeded_core(
     dir: &TempDir,
     (max_parallel, refine_ahead): (usize, usize),
@@ -98,6 +109,10 @@ async fn seeded_core(
                 ..make_pull(REPO, number + 100, "b", "a")
             };
             core.store.upsert_pull(pull).await.unwrap();
+        } else if kind == "coding" {
+            insert_lane(&core, number, LaneState::Running).await;
+        } else if kind == "parked" {
+            insert_lane(&core, number, LaneState::ParkedArmed).await;
         } else if let Some(blocker) = kind.strip_prefix("ahead:") {
             let relation = IssueRelation {
                 parent_or_blocked: number,
@@ -130,10 +145,23 @@ type Case = (
     Result<&'static [u64], &'static str>,
 );
 
+const NO_CAPACITY: &str = "no refinement capacity";
+
+async fn assert_selections(cases: &[Case]) {
+    for (name, lanes, work, wake, expected) in cases {
+        let dir = TempDir::new().unwrap();
+        let core = seeded_core(&dir, *lanes, work).await;
+        let result = refine_next(&core, wake).await;
+        let next: Vec<u64> = result.next.iter().map(|entry| entry.issue).collect();
+        let actual = result.reason.as_deref().map_or(Ok(next.as_slice()), Err);
+        assert_eq!(actual, *expected, "{name}: {result:?}");
+        assert!(next.iter().all(|n| result.candidates.contains(n)), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn next_respects_live_capacity_and_active_footprints() {
-    const NO_CAPACITY: &str = "no refinement capacity";
-    let cases: &[Case] = &[
+    assert_selections(&[
         (
             "full capacity still returns an adoption repair, and only that",
             (1, 0),
@@ -295,15 +323,119 @@ async fn next_respects_live_capacity_and_active_footprints() {
             json!({"count": 2, "tried": [20], "written": [20], "in_progress": [21]}),
             Err("drafts in progress"),
         ),
-    ];
-    for (name, lanes, work, wake, expected) in cases {
-        let dir = TempDir::new().unwrap();
-        let core = seeded_core(&dir, *lanes, work).await;
-        let result = refine_next(&core, wake).await;
-        let next: Vec<u64> = result.next.iter().map(|entry| entry.issue).collect();
-        let actual = result.reason.as_deref().map_or(Ok(next.as_slice()), Err);
-        assert_eq!(actual, *expected, "{name}: {result:?}");
-        assert!(next.iter().all(|n| result.candidates.contains(n)), "{name}");
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_started_wake_without_a_count_refills_live_capacity() {
+    assert_selections(&[
+        (
+            "without a count, an in-progress draft beside coding lanes is reserved once",
+            (4, 0),
+            "10 coding src/a.rs, 11 coding src/b.rs, 20 draft src/c.rs, 21 draft src/d.rs, 22 draft src/e.rs",
+            json!({"in_progress": [20]}),
+            Ok(&[21]),
+        ),
+        (
+            "without a count, a parked lane and an open pull request occupy slots",
+            (4, 0),
+            "10 parked src/a.rs, 11 running src/b.rs, 20 draft src/c.rs, 21 draft src/d.rs, 22 draft src/e.rs",
+            json!({"in_progress": [20]}),
+            Ok(&[21]),
+        ),
+        (
+            "parked lanes and open pull requests alone can use all the capacity",
+            (4, 0),
+            "10 parked src/a.rs, 11 parked src/b.rs, 12 running src/c.rs, 13 running src/d.rs, 20 draft src/e.rs",
+            json!({"tried": [10], "written": [10]}),
+            Err(NO_CAPACITY),
+        ),
+        (
+            "an in-progress draft waits while parked work uses all the capacity",
+            (2, 0),
+            "10 parked src/a.rs, 11 running src/b.rs, 20 draft src/c.rs, 21 draft src/d.rs",
+            json!({"in_progress": [20]}),
+            Err("drafts in progress"),
+        ),
+        (
+            "a written issue that launched does not end the wake",
+            (4, 0),
+            "20 coding src/a.rs, 21 draft src/b.rs, 22 draft src/c.rs, 23 draft src/d.rs, 24 draft src/e.rs",
+            json!({"tried": [20], "written": [20], "in_progress": [21]}),
+            Ok(&[22, 23]),
+        ),
+        (
+            "a write with nothing in progress does not end the wake",
+            (3, 0),
+            "20 coding src/a.rs, 21 draft src/b.rs, 22 draft src/c.rs, 23 draft src/d.rs",
+            json!({"tried": [20], "written": [20]}),
+            Ok(&[21, 22]),
+        ),
+        (
+            "an explicit count still caps a wake with a launched write",
+            (5, 0),
+            "20 coding src/a.rs, 21 draft src/b.rs, 22 draft src/c.rs, 23 draft src/d.rs",
+            json!({"count": 3, "tried": [20], "written": [20], "in_progress": [21]}),
+            Ok(&[22]),
+        ),
+        (
+            "a written issue absent from the tracker reserves nothing",
+            (2, 0),
+            "21 draft src/b.rs, 22 draft src/c.rs, 23 draft src/d.rs",
+            json!({"tried": [20], "written": [20], "in_progress": [21]}),
+            Ok(&[22]),
+        ),
+        (
+            "an open written issue that is not ready reserves its slot",
+            (2, 0),
+            "20 draft src/a.rs, 21 draft src/b.rs, 22 draft src/c.rs",
+            json!({"tried": [20], "written": [20], "in_progress": [21]}),
+            Err("drafts in progress"),
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn each_merged_write_admits_one_replacement_while_a_sibling_is_drafted() {
+    let dir = TempDir::new().unwrap();
+    let work = "20 draft src/a.rs, 21 draft src/b.rs, 22 draft src/c.rs, 23 draft src/d.rs, 24 draft src/e.rs";
+    let core = seeded_core(&dir, (2, 0), work).await;
+    let mut done: Vec<u64> = Vec::new();
+    for (number, path, replacement) in [(20, "src/a.rs", 22), (22, "src/c.rs", 23)] {
+        done.push(number);
+        let wake = json!({"tried": done, "written": done, "in_progress": [21]});
+        let written = record(number, 0, "ready", path);
+        let pull = PullRecord {
+            closing_issues: vec![number],
+            auto_merge: true,
+            ..make_pull(REPO, number + 100, "b", "a")
+        };
+
+        core.store.upsert_issue(written.clone()).await.unwrap();
+        let after_write = refine_next(&core, &wake).await;
+        insert_lane(&core, number, LaneState::Running).await;
+        core.store.upsert_pull(pull.clone()).await.unwrap();
+        let after_launch = refine_next(&core, &wake).await;
+        for waiting in [after_write, after_launch] {
+            assert!(waiting.next.is_empty(), "#{number}: {waiting:?}");
+            assert_eq!(waiting.reason.as_deref(), Some("drafts in progress"));
+        }
+
+        let merged = PullRecord {
+            state: "merged".into(),
+            ..pull
+        };
+        let closed = IssueRecord {
+            state: "closed".into(),
+            ..written
+        };
+        core.store.upsert_pull(merged).await.unwrap();
+        core.store.upsert_issue(closed).await.unwrap();
+        let after_merge = refine_next(&core, &wake).await;
+        let next: Vec<u64> = after_merge.next.iter().map(|entry| entry.issue).collect();
+        assert_eq!(next, [replacement], "#{number}: {after_merge:?}");
     }
 }
 
@@ -311,7 +443,7 @@ async fn next_respects_live_capacity_and_active_footprints() {
 async fn pausing_the_repository_stops_a_wake_between_selections() {
     let dir = TempDir::new().unwrap();
     let core = seeded_core(&dir, (3, 0), "20 draft src/a.rs, 21 draft src/b.rs").await;
-    let wake = json!({"count": 3, "in_progress": [20]});
+    let wake = json!({"in_progress": [20]});
     assert_eq!(refine_next(&core, &wake).await.next[0].issue, 21);
 
     let mut control = make_issue(REPO, 1, "open");

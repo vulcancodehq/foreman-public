@@ -240,7 +240,7 @@ pub(crate) struct RefineArgs {
     #[arg(long, value_name = "ISSUES")]
     in_progress: Option<String>,
 
-    /// Initial refinement slot count for this wake (`--next`).
+    /// Cap this wake's total refinements; omit to use the live free capacity (`--next`).
     #[arg(long, allow_hyphen_values = true, value_name = "N")]
     count: Option<i64>,
 
@@ -1478,13 +1478,12 @@ fn run_refine_next(
     let tried = parse_csv_positive_issues(args.tried.as_deref(), "--tried")?;
     let written = parse_csv_positive_issues(args.written.as_deref(), "--written")?;
     let in_progress = parse_csv_positive_issues(args.in_progress.as_deref(), "--in-progress")?;
-    if (args.count.is_none() && (!tried.is_empty() || !in_progress.is_empty()))
-        || written
-            .iter()
-            .any(|n| !tried.contains(n) || in_progress.contains(n))
+    if written
+        .iter()
+        .any(|n| !tried.contains(n) || in_progress.contains(n))
     {
         return Err(CliError::usage(
-            "count is required after a wake starts; written must be tried and finished",
+            "written issues must be tried and not in progress",
         ));
     }
     let params = RefineNextParams {

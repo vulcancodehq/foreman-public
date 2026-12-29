@@ -8,6 +8,7 @@ mod startup;
 mod stop;
 mod wake;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use std::time::Duration;
 use foreman_contract::config::ForemanConfig;
 use foreman_ipc::Clock;
 use foreman_protocol::{ConfigExplainStatus, RepoLaneRow};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
 use crate::config::CoordinatorConfig;
@@ -23,11 +24,12 @@ use crate::error::{CoordError, CoordResult};
 use crate::gates::ChangeGate;
 use crate::github::{GitHubReader, LiveIssue};
 use crate::health::{ActiveJudge, HealthReport, write_health};
+use crate::inspect::MAX_OPEN;
 use crate::judge::{JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
-use crate::notify::{Alert, AlertStatus, Delivery, TelegramSender};
+use crate::notify::{Alert, AlertReason, AlertStatus, Delivery, TelegramSender};
 use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
-use crate::state::{Cap, CoordinatorState, Reservation, Work};
+use crate::state::{Cap, CoordinatorState, HandoffState, Reservation, Work};
 
 pub use stop::{StopReport, stop_offline};
 
@@ -36,7 +38,8 @@ const LANE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const DAY_SECS: i64 = 86_400;
 
 /// What the engine may still start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Mode {
     Running,
     /// Nothing new starts. The active pull request may finish.
@@ -82,6 +85,42 @@ pub struct Engine {
     admission: Mutex<()>,
     sync_at: watch::Sender<Option<i64>>,
     active_judge: watch::Sender<Option<ActiveJudge>>,
+    observed: watch::Sender<Observed>,
+    /// Locked from before a handoff is stored until its reason is, and while both are read.
+    holds: Mutex<Holds>,
+}
+
+/// What the last pass found that `inspect` cannot read from the stored records.
+#[derive(Default)]
+struct Observed {
+    has_lost_pr_only: bool,
+    is_planner_paused: bool,
+    /// The protected armed pull requests.
+    armed: BTreeSet<u64>,
+}
+
+impl Observed {
+    fn pause(&self, mode: Mode) -> &'static str {
+        match mode {
+            Mode::Stopped => "emergency_stopped",
+            Mode::Draining => "draining",
+            Mode::Running if self.has_lost_pr_only => "pr_only_policy",
+            Mode::Running if !self.armed.is_empty() => "pre_armed_pr_halted",
+            Mode::Running if self.is_planner_paused => "planner_paused",
+            Mode::Running => "none",
+        }
+    }
+}
+
+/// The latest reason of each held head. Its alert is sent once, so the ledger has only the first.
+type Holds = BTreeMap<(u64, String), AlertReason>;
+
+/// Adds `hold_reason` to a row of `recent_handoffs`. It is `null` if it is not known.
+fn explain_hold(holds: &Holds, handoff: &mut Value) {
+    let head = handoff["head_sha"].as_str().unwrap_or_default().to_owned();
+    let key = (handoff["pr"].as_u64().unwrap_or_default(), head);
+    let is_held = handoff["state"] == <&str>::from(HandoffState::Held);
+    handoff["hold_reason"] = json!(holds.get(&key).filter(|_| is_held));
 }
 
 /// Names the open judge job in the health until it is dropped, unless the job stays open.
@@ -203,6 +242,8 @@ impl Engine {
             admission: Mutex::new(()),
             sync_at: watch::Sender::new(None),
             active_judge: watch::Sender::new(None),
+            observed: watch::Sender::default(),
+            holds: Mutex::default(),
         })
     }
 
@@ -313,12 +354,16 @@ impl Engine {
 
     async fn guarded_status(&self) -> CoordResult<DaemonStatus> {
         let status = self.services.status().await?;
-        let Err(reason) = status.require_pr_only() else {
+        let policy = status.require_pr_only();
+        self.observed
+            .send_modify(|observed| observed.has_lost_pr_only = policy.is_err());
+        let Err(reason) = policy else {
             return Ok(status);
         };
         tracing::error!(%reason, "PR-only mode is not confirmed, so nothing starts");
         let day = self.now().div_euclid(DAY_SECS).to_string();
-        let alert = Alert::new(AlertStatus::CircuitBreaker, "pr-only-policy", day);
+        let alert = Alert::new(AlertStatus::CircuitBreaker, "pr-only-policy", day)
+            .reason(AlertReason::PrOnlyPolicy);
         self.state.raise(alert, self.now()).await?;
         Err(CoordError::answer("foremand", reason))
     }
@@ -326,6 +371,8 @@ impl Engine {
     async fn load(&self, status: &DaemonStatus) -> CoordResult<Pass> {
         let snapshot = self.services.snapshot().await?;
         self.sync_at.send_replace(snapshot.repo.last_sync_at);
+        self.observed
+            .send_modify(|observed| observed.is_planner_paused = snapshot.plan.paused);
         let lanes = self.services.lanes().await?;
         let explained = self.services.repo_config(&self.config.route).await?;
         if explained.status != ConfigExplainStatus::Ok {
@@ -357,7 +404,8 @@ impl Engine {
             Err(reason) => {
                 tracing::info!(issue, ?reason, "the goal does not admit the issue");
                 let source = format!("scope:{issue}");
-                let alert = Alert::new(AlertStatus::NeedsDecision, source, "outside-goal");
+                let alert = Alert::new(AlertStatus::NeedsDecision, source, "outside-goal")
+                    .reason(AlertReason::OutsideGoal);
                 self.state.raise(alert.issue(issue), self.now()).await?;
                 Ok(None)
             }
@@ -488,7 +536,8 @@ impl Engine {
         let answer = self.judge.run(request, source.clone()).await;
         if matches!(answer, Err(JudgeError::StillRunning(_))) {
             let source = "judge-still-running";
-            let alert = Alert::new(AlertStatus::CircuitBreaker, source, job.to_string());
+            let alert = Alert::new(AlertStatus::CircuitBreaker, source, job.to_string())
+                .reason(AlertReason::JudgeStillRunning);
             mark.keep();
             let raised = self.state.raise(alert, self.now()).await;
             self.try_report_health().await;
@@ -505,6 +554,11 @@ impl Engine {
     }
 
     fn exhausted_alert(&self, issue: &Admitted, cap: Cap) -> Alert {
+        let reason = match cap {
+            Cap::DailyWakes => AlertReason::DailyWakesExhausted,
+            Cap::IssueWakes => AlertReason::WakesExhausted,
+            Cap::LaneAttempts => AlertReason::LaneAttemptsExhausted,
+        };
         let (source, occurrence) = match cap {
             Cap::DailyWakes => (
                 "budget:daily-wakes".to_owned(),
@@ -515,7 +569,9 @@ impl Engine {
                 <&str>::from(cap).to_owned(),
             ),
         };
-        issue.alert(AlertStatus::BudgetExhausted, source, &occurrence)
+        issue
+            .alert(AlertStatus::BudgetExhausted, source, &occurrence)
+            .reason(reason)
     }
 
     async fn report_exhausted(&self, issue: &Admitted, cap: Cap) -> CoordResult<()> {
@@ -570,6 +626,53 @@ impl Engine {
             active_judge: active_judge.filter(|_| counters.open_judges > 0),
             counters,
         })
+    }
+
+    /// What the daemon may start now, what it spent and why work ended or waits.
+    pub async fn inspect(&self, issue: Option<u64>) -> CoordResult<Value> {
+        let records = {
+            let holds = self.holds.lock().await;
+            let mut records = self.state.records(issue, self.now()).await?;
+            for handoff in &mut records.recent_handoffs {
+                explain_hold(&holds, handoff);
+            }
+            records
+        };
+        let mode = self.mode();
+        let active_judge = *self.active_judge.borrow();
+        let admission_pause = {
+            let observed = self.observed.borrow();
+            let newest = observed.armed.iter().rev().take(MAX_OPEN as usize);
+            json!({
+                "reason": observed.pause(mode),
+                "armed_pull_requests": newest.collect::<Vec<_>>(),
+                "armed_pull_requests_total": observed.armed.len(),
+            })
+        };
+        let budgets = self.config.budgets;
+        let mut report = json!({
+            "mode": <&str>::from(mode),
+            "draining": mode == Mode::Draining,
+            "emergency_stopped": mode == Mode::Stopped,
+            "active_judge": active_judge.filter(|judge| records.judged_issue == Some(judge.issue)),
+            "admission_pause": admission_pause,
+            "budgets": {
+                "daily_wakes": {
+                    "used": records.wakes_today,
+                    "limit": budgets.max_daily_wakes,
+                },
+                "max_wakes_per_issue": budgets.max_wakes_per_issue,
+                "max_lane_attempts_per_issue": budgets.max_lane_attempts_per_issue,
+                "max_refine_rounds": budgets.max_refine_rounds,
+                "max_lint_repairs": budgets.max_lint_repairs,
+                "max_review_rounds": budgets.max_review_rounds,
+                "issues": records.issue_budgets,
+            },
+        });
+        if let (Value::Object(report), Value::Object(records)) = (&mut report, json!(records)) {
+            report.extend(records);
+        }
+        Ok(report)
     }
 
     async fn report_health(&self) -> CoordResult<()> {

@@ -41,7 +41,7 @@ telegram:
   chat_id: 1000
 ```
 
-Optional keys are `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `fallback_judge`, `budgets.max_lint_repairs` (`2`, from `0` to `4`), `budgets.max_refine_rounds` (`2`, from `1` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
+Optional keys are `extra_required_checks`, `reviewer_socket`, `broker_socket`, `route` (`default`), `github_api_url`, `migration_paths`, `pr_only_protect_labels`, `heartbeat_secs` (`60`), `judge.command`, `fallback_judge`, `budgets.max_lint_repairs` (`2`, from `0` to `4`), `budgets.max_refine_rounds` (`2`, from `1` to `4`) and `telegram.api_url`. The token file needs mode `0600`.
 
 `fallback_judge` names a second model for refinements. It takes `harness` (`claude` or `codex`), `model`, and optionally `effort` and an absolute `command`. It runs as `judge.user` with the same home, checkout and time limit, so it needs no other `sudo` rule, but that account needs a login for it.
 
@@ -50,6 +50,15 @@ fallback_judge:
   harness: codex
   model: gpt-6.3-astra
   effort: high
+```
+
+`extra_required_checks` lists check runs that must also pass before a handoff, each with a unique `name`, the `app_id` of the GitHub App that must report it and a `pending_timeout_secs` from `1` to `86400`. `Pair review` is not allowed here, because `reviewer_app_id` already names its App.
+
+```yaml
+extra_required_checks:
+  - name: Load test
+    app_id: 654321
+    pending_timeout_secs: 3600
 ```
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
@@ -104,6 +113,7 @@ The daemon follows the events of `foremand` and derives the due work again after
 - **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
 - **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
 - **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.
+- **Extra required checks.** They are read after `Pair review` and the required checks pass. A run of the same name from another App does not count. A check that fails or is skipped goes to the founder at once. One that is missing or still runs goes there after its `pending_timeout_secs`, counted from the first time the daemon saw it pending, also across restarts. A later run that passes ends the hold. If only extra required checks failed, the daemon does not wake the lane.
 - **Armed pull request.** By default, any open pull request of the repository with auto-merge armed raises an alert and stops new work, and its lane is stopped. When `pr_only_protect_labels` is set, the daemon fails closed and protects every armed pull request matching a local or plausibly unbound lane, any same-repo linked issue carrying a protected label or admitted by the goal, and any armed pull request whose live closing-issue links are missing, stale, truncated or unreadable; unrelated armed pull requests with complete non-goal links are ignored. `emergency-stop` continues to inventory all armed open pull requests in the repository.
 
 Planned files and the whole diff are compared with the `visual_qa` policy, `migration_paths` and added schema statements. A match, or a diff that cannot be read in full, goes to the founder. A patch with fewer lines than its file changed counts as not read in full.
@@ -118,7 +128,17 @@ If a judge survives the attempt to end it, the daemon raises `circuit_breaker` a
 
 ## Alerts
 
-Telegram messages hold only a status, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop` or `ui_qa_required`.
+Telegram messages hold only a status, an optional reason, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop` or `ui_qa_required`.
+
+The line `reason <word>` tells what raised the alert, with one word of a fixed list. It never holds text from a model, an issue, a log or a URL:
+
+- **Refinement:** `founder_questions`, `investigation_questions`, `gated_touches`, `preview_refused`, `lint_repairs_exhausted`, `revisions_exhausted`, `judge_retries_exhausted`, `corrupt_work` and `apply_refused`.
+- **Admission:** `outside_goal`, `episode_inactive`, `lane_block_missing`, `route_conflict`, `pr_only_policy` and `armed_pr`.
+- **Budgets:** `wakes_exhausted`, `daily_wakes_exhausted`, `lane_attempts_exhausted`, `lane_wall_exceeded` and `review_rounds_exhausted`.
+- **Lanes and judges:** `lane_no_pull_request`, `lane_stalled`, `resume_refused`, `judge_escalate`, `judge_fault` and `judge_still_running`.
+- **Handoff:** `extra_check_failed`, `extra_check_pending_timeout`, `handoff_broken`, `handoff_held` and `gated_touches`.
+
+The questions and refusals behind a reason stay on the host. Read them with `inspect`.
 
 Each alert is sent at most once. If a crash or a timeout leaves it unknown whether a message arrived, the daemon does not repeat it and counts it in `uncertain_alerts`.
 
@@ -129,10 +149,21 @@ Each command needs `--config <file>`.
 | Command                             | Effect                                                                                       |
 | ----------------------------------- | -------------------------------------------------------------------------------------------- |
 | `status`                            | Prints the health of the running daemon.                                                     |
+| `inspect [--issue <N>]`             | Prints why work of the running daemon ended or waits, for one issue or for all.              |
 | `drain`                             | Starts nothing new. The active pull request can finish. The choice survives a restart.       |
 | `undrain`                           | Starts new work again.                                                                       |
 | `emergency-stop`                    | Stops everything and blocks the next start. It also works while the daemon does not run.     |
 | `reset-emergency-stop --reconciled` | Allows the next start, after you resolved the failures in `<state_dir>/emergency-stop.lock`. |
+
+`inspect` asks the running daemon over its control socket, which only the founder can use, and changes nothing. Its JSON has these parts:
+
+- `mode`, `active_judge` and `admission_pause`. Its `reason` is `none`, `emergency_stopped`, `draining`, `pr_only_policy` (PR-only mode is not confirmed), `pre_armed_pr_halted` or `planner_paused` (`foremand` paused the plan). If several apply, it is the first in this order. The last three and `armed_pull_requests` tell what the last pass found. `armed_pull_requests_total` also counts armed pull requests that the list leaves out.
+- `budgets`: the caps, the daily wakes, and the wakes and lane attempts that each issue used.
+- `active_work` and `pending_extra_checks`: open refinements with their next retry, and extra required checks that are pending.
+- `terminal_work`: refinements that the daemon gave up on and wakes that ended. `details` has the reason and at most 5 founder questions and 5 refusals of at most 300 bytes each; `truncated` tells if more was cut. Records of earlier releases have `details_available: false`.
+- `recent_job_reservations`, `recent_handoffs`, `recent_alerts` and `no_pr_exits`, which are lanes that ended without a pull request. The `hold_reason` of a held handoff is the latest one, also if its only alert named another. It is `null` after a restart until the next pass.
+
+Lists of open work, issues and armed pull requests hold at most 100 rows, all others the newest 20.
 
 An emergency stop cancels queued launches and reviews, stops lanes and the judge, and confirms that the lanes' capabilities are revoked. It then lists the pull requests that are armed. Open pull requests stay as they are.
 

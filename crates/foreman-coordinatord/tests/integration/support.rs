@@ -65,6 +65,7 @@ pub struct Facts {
     pub repo_config: String,
     pub implementer_model: String,
     pub reviewer: Value,
+    pub paused: bool,
     pub batch: Vec<u64>,
     pub candidates: Vec<u64>,
     pub prerequisites: Vec<u64>,
@@ -142,6 +143,7 @@ impl Facts {
             repo_config: REPO_CONFIG.into(),
             implementer_model: "opus".into(),
             reviewer: json!({"status": "ok", "model": "gpt-6.3-astra", "pr_job_allowance": 4}),
+            paused: false,
             batch: vec![],
             candidates: vec![],
             prerequisites: vec![],
@@ -240,7 +242,7 @@ impl Facts {
             "bootstrap" => json!({
                 "repo": {"repo": REPO, "default_branch": "main", "default_sha": self.main, "last_sync_at": NOW - 5},
                 "plan": {
-                    "paused": false, "batch": self.batch,
+                    "paused": self.paused, "batch": self.batch,
                     "refinement": {"count": self.candidates.len(), "candidates": self.candidates},
                     "scope": {"prerequisites": self.prerequisites.iter().map(|n| json!({"issue": n})).collect::<Vec<_>>()},
                 },
@@ -428,6 +430,22 @@ impl Facts {
 #[derive(Clone)]
 struct Web(Arc<Mutex<Facts>>);
 
+/// The requested page of a list, or `value` itself.
+fn page_of(request: &Request, value: Value) -> Value {
+    let number = |name: &str| {
+        let mut pairs = request.url.query_pairs();
+        pairs.find_map(|(key, value)| (key == name).then(|| value.parse::<usize>().ok())?)
+    };
+    match (value, number("page"), number("per_page")) {
+        (Value::Array(rows), Some(page), Some(size)) => rows
+            .into_iter()
+            .skip((page - 1) * size)
+            .take(size)
+            .collect(),
+        (value, _, _) => value,
+    }
+}
+
 impl Respond for Web {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut facts = self.0.lock().unwrap();
@@ -477,7 +495,7 @@ impl Respond for Web {
             facts.calls.push(("github-write".into(), json!(path)));
         }
         match facts.github(path) {
-            Some(value) => ResponseTemplate::new(200).set_body_json(value),
+            Some(value) => ResponseTemplate::new(200).set_body_json(page_of(request, value)),
             None => ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
         }
     }

@@ -29,6 +29,44 @@ pub enum AlertStatus {
     UiQaRequired,
 }
 
+/// Why an alert was raised. Only these words can follow `reason` in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[cfg_attr(test, derive(strum::VariantArray))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AlertReason {
+    FounderQuestions,
+    InvestigationQuestions,
+    GatedTouches,
+    PreviewRefused,
+    LintRepairsExhausted,
+    RevisionsExhausted,
+    WakesExhausted,
+    DailyWakesExhausted,
+    CorruptWork,
+    JudgeRetriesExhausted,
+    ApplyRefused,
+    EpisodeInactive,
+    OutsideGoal,
+    LaneBlockMissing,
+    RouteConflict,
+    ExtraCheckFailed,
+    ExtraCheckPendingTimeout,
+    ReviewRoundsExhausted,
+    LaneNoPullRequest,
+    LaneStalled,
+    LaneWallExceeded,
+    LaneAttemptsExhausted,
+    JudgeEscalate,
+    JudgeFault,
+    JudgeStillRunning,
+    ResumeRefused,
+    HandoffBroken,
+    HandoffHeld,
+    PrOnlyPolicy,
+    ArmedPr,
+}
+
 /// One alert. `source_id` and `occurrence` identify it, so it is sent at most once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
@@ -37,6 +75,8 @@ pub struct Alert {
     #[serde(skip)]
     pub occurrence: String,
     pub status: AlertStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AlertReason>,
     #[serde(default)]
     pub case_id: Option<String>,
     #[serde(default)]
@@ -57,11 +97,18 @@ impl Alert {
             source_id: source_id.into(),
             occurrence: occurrence.into(),
             status,
+            reason: None,
             case_id: None,
             issue: None,
             pr: None,
             head_sha: None,
         }
+    }
+
+    #[must_use]
+    pub fn reason(mut self, reason: AlertReason) -> Self {
+        self.reason = Some(reason);
+        self
     }
 
     #[must_use]
@@ -86,6 +133,8 @@ impl Alert {
     /// Formats the message. A field that does not have its fixed shape is left out.
     pub fn render(&self) -> CoordResult<String> {
         let mut parts = vec![format!("foreman {}", <&str>::from(self.status))];
+        let reason = self.reason.map(<&str>::from);
+        parts.extend(reason.map(|reason| format!("reason {reason}")));
         let case = self.case_id.as_deref().and_then(CaseId::parse);
         parts.extend(case.map(|case| format!("case {}", case.as_str())));
         parts.extend(self.issue.map(|issue| format!("issue {issue}")));
@@ -116,18 +165,24 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Accepts only the exact grammar of a message, so nothing else can leave the host.
+/// Accepts only the exact grammar of a message, with each field at most once and in order, so nothing else can leave the host.
 pub fn is_scrubbed(text: &str) -> bool {
+    const FIELDS: [&str; 5] = ["reason", "case", "issue", "pr", "commit"];
     let mut lines = text.split('\n');
+    let mut left = FIELDS.iter();
     let status = lines.next().and_then(|line| line.strip_prefix("foreman "));
     let known =
         status.is_some_and(|status| serde_json::from_value::<AlertStatus>(json!(status)).is_ok());
     known
-        && lines.all(|line| match line.split_once(' ') {
-            Some(("case", id)) => CaseId::parse(id).is_some(),
-            Some(("issue" | "pr", number)) => is_number(number),
-            Some(("commit", sha)) => (7..=SHORT_SHA).contains(&sha.len()) && is_lower_hex(sha),
-            _ => false,
+        && lines.all(|line| {
+            let (field, value) = line.split_once(' ').unwrap_or_default();
+            left.any(|next| *next == field)
+                && match field {
+                    "reason" => serde_json::from_value::<AlertReason>(json!(value)).is_ok(),
+                    "case" => CaseId::parse(value).is_some(),
+                    "commit" => (7..=SHORT_SHA).contains(&value.len()) && is_lower_hex(value),
+                    _ => is_number(value),
+                }
         })
 }
 
@@ -217,6 +272,23 @@ mod tests {
     }
 
     #[test]
+    fn every_reason_passes_the_scrubber_and_an_alert_without_one_is_readable() {
+        use strum::VariantArray as _;
+        for reason in AlertReason::VARIANTS {
+            let alert = Alert::new(AlertStatus::NeedsDecision, "s", "o").reason(*reason);
+            let word = <&str>::from(reason);
+            let text = alert.render().unwrap();
+            assert_eq!(text, format!("foreman needs_decision\nreason {word}"));
+            assert_eq!(json!(alert)["reason"], word);
+        }
+        let legacy =
+            r#"{"status":"needs_decision","case_id":null,"issue":1,"pr":null,"head_sha":null}"#;
+        let alert: Alert = serde_json::from_str(legacy).unwrap();
+        assert_eq!((alert.reason, alert.issue), (None, Some(1)));
+        assert!(!json!(alert).to_string().contains("reason"));
+    }
+
+    #[test]
     fn the_scrubber_refuses_everything_outside_the_grammar() {
         for text in [
             "foreman ready_for_founder\nsee https://example.com",
@@ -225,6 +297,21 @@ mod tests {
             "foreman needs_decision\nissue 12 because it failed",
             "foreman needs_decision\ncommit 0123",
             "foreman needs_decision\n",
+            "foreman needs_decision\nreason because_it_failed",
+            "foreman needs_decision\nreason founder_questions\nreason gated_touches",
+            "foreman needs_decision\nreason gated_touches\nreason gated_touches",
+            "foreman needs_decision\nissue 1\nreason gated_touches",
+            "foreman needs_decision\ncase a_b\ncase c_d",
+            "foreman needs_decision\nissue 1\nissue 2",
+            "foreman needs_decision\npr 1\npr 2",
+            "foreman needs_decision\ncommit 0123456\ncommit 0123456",
+            "foreman needs_decision\nreason Founder_Questions",
+            "foreman needs_decision\nreason founder questions",
+            "foreman needs_decision\nreason founder_questions.",
+            "foreman needs_decision\nreason founder_questions which limit?",
+            "foreman needs_decision\nreason  founder_questions",
+            "foreman needs_decision\nreason ",
+            "foreman needs_decision\nreason",
             "hello",
         ] {
             assert!(!is_scrubbed(text), "{text:?}");

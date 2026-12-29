@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use foreman_coordinatord::config::CoordinatorConfig;
-use foreman_coordinatord::control::{self, ControlOp};
+use foreman_coordinatord::control::{self, ControlOp, InspectParams};
 use foreman_coordinatord::engine::{Dependencies, Engine, stop_offline};
 use foreman_coordinatord::judge::SudoJudge;
 use foreman_coordinatord::notify::TelegramSender;
@@ -36,6 +36,12 @@ enum Command {
     Run,
     /// Print the health of the running supervisor as JSON.
     Status,
+    /// Print why work of the running supervisor ended or waits, as JSON.
+    Inspect {
+        /// Report only on this issue.
+        #[arg(long)]
+        issue: Option<u64>,
+    },
     /// Start nothing new, and let the active pull request finish.
     Drain,
     /// Start new work again after a drain.
@@ -99,6 +105,11 @@ async fn execute(cli: Cli) -> CoordResult<Option<Value>> {
             return reset_emergency_stop(&config, reconciled).await.map(Some);
         }
         Command::EmergencyStop => return Box::pin(emergency_stop(config)).await.map(Some),
+        Command::Inspect { issue } => {
+            let params = json!(InspectParams { issue });
+            let report = control::call_with_params(&socket, ControlOp::Inspect, params);
+            return report.await.map(Some);
+        }
         Command::Status => ControlOp::Status,
         Command::Drain => ControlOp::Drain,
         Command::Undrain => ControlOp::Undrain,

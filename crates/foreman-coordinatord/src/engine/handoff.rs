@@ -12,7 +12,7 @@ use crate::config::{ExtraRequiredCheck, PAIR_REVIEW};
 use crate::error::CoordResult;
 use crate::gates::changes_ddl;
 use crate::github::{Check, CheckOutcome, Pull, PullFile};
-use crate::notify::{Alert, AlertStatus};
+use crate::notify::{Alert, AlertReason, AlertStatus};
 use crate::state::HandoffState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +23,10 @@ enum Finding {
     /// A review, a check or a conflict needs a fix.
     Broken,
     Armed,
-    Founder(AlertStatus),
+    Founder(AlertStatus, AlertReason),
 }
+
+const UNPROVEN: Finding = Finding::Founder(AlertStatus::NeedsDecision, AlertReason::HandoffHeld);
 
 fn lane_of(lanes: &[RepoLaneRow], pr: u64) -> Option<&RepoLaneRow> {
     lanes
@@ -55,11 +57,14 @@ impl Engine {
             .into_iter()
             .filter_map(|pull| Some((pull, resting_lane(&pass.lanes, pull.number)?)))
             .collect();
-        let heads = resting
+        let heads: Vec<_> = resting
             .iter()
             .map(|(pull, _)| (pull.number, pull.head.sha.clone()))
             .collect();
-        self.state.retire_handoffs(heads, self.now()).await?;
+        self.observed.send_modify(|observed| {
+            observed.armed = armed.iter().map(|pull| pull.number).collect();
+        });
+        self.retire_handoffs(heads).await?;
         for pull in &armed {
             self.report_armed(pass, pull).await?;
         }
@@ -74,8 +79,7 @@ impl Engine {
                 halted |= self.hand_off(pass, &issue, listed.number).await?;
             } else {
                 let key = (listed.number, lane.issue, listed.head.sha.as_str());
-                self.state
-                    .record_handoff(key, HandoffState::Invalidated, None, self.now())
+                self.record_handoff(key, HandoffState::Invalidated, None)
                     .await?;
             }
         }
@@ -154,9 +158,34 @@ impl Engine {
         };
         let key = (pull.number, lane.issue, pull.head.sha.as_str());
         let alert = Some(alert.issue(lane.issue));
-        self.state
-            .record_handoff(key, HandoffState::Invalidated, alert, self.now())
-            .await?;
+        self.record_handoff(key, HandoffState::Invalidated, alert)
+            .await
+    }
+
+    async fn retire_handoffs(&self, resting: Vec<(u64, String)>) -> CoordResult<()> {
+        let mut holds = self.holds.lock().await;
+        let stored = self.state.retire_handoffs(resting.clone(), self.now());
+        stored.await?;
+        holds.retain(|head, _| resting.contains(head));
+        Ok(())
+    }
+
+    async fn record_handoff(
+        &self,
+        (pr, issue, head): (u64, u64, &str),
+        state: HandoffState,
+        alert: Option<Alert>,
+    ) -> CoordResult<()> {
+        let reason = alert.as_ref().and_then(|alert| alert.reason);
+        let mut holds = self.holds.lock().await;
+        let stored = self
+            .state
+            .record_handoff((pr, issue, head), state, alert, self.now());
+        stored.await?;
+        holds.retain(|(held, _), _| *held != pr);
+        if let Some(reason) = reason.filter(|_| state == HandoffState::Held) {
+            holds.insert((pr, head.to_owned()), reason);
+        }
         Ok(())
     }
 
@@ -185,24 +214,28 @@ impl Engine {
                 HandoffState::ReadyForFounder,
                 Some(alert(AlertStatus::ReadyForFounder, head)),
             ),
-            Finding::Founder(status) => (
+            Finding::Founder(status, reason) => (
                 HandoffState::Held,
-                Some(alert(status, &format!("{head}:held"))),
+                Some(alert(status, &format!("{head}:held")).reason(reason)),
             ),
             Finding::Armed => {
+                self.observed.send_modify(|observed| {
+                    observed.armed.insert(pull.number);
+                });
                 self.report_armed(pass, pull).await?;
                 return Ok(true);
             }
             Finding::Broken if was_ready => (
                 HandoffState::Invalidated,
-                Some(alert(AlertStatus::NeedsDecision, &format!("{head}:broken"))),
+                Some(
+                    alert(AlertStatus::NeedsDecision, &format!("{head}:broken"))
+                        .reason(AlertReason::HandoffBroken),
+                ),
             ),
             Finding::Broken | Finding::Pending => (HandoffState::Invalidated, None),
         };
         let key = (pull.number, issue.number(), head);
-        self.state
-            .record_handoff(key, state, alert, self.now())
-            .await?;
+        self.record_handoff(key, state, alert).await?;
         Ok(false)
     }
 
@@ -260,16 +293,19 @@ impl Engine {
                 self.state.end_pending_check(key, now).await?;
                 false
             };
-            match status {
-                CheckOutcome::Passed => {}
+            let reason = match status {
+                CheckOutcome::Passed => continue,
                 CheckOutcome::Pending if !is_overdue => {
                     if outcome == Finding::Ready {
                         outcome = Finding::Pending;
                     }
+                    continue;
                 }
-                CheckOutcome::Pending | CheckOutcome::Skipped | CheckOutcome::Failed => {
-                    outcome = Finding::Founder(AlertStatus::NeedsDecision);
-                }
+                CheckOutcome::Pending => AlertReason::ExtraCheckPendingTimeout,
+                CheckOutcome::Skipped | CheckOutcome::Failed => AlertReason::ExtraCheckFailed,
+            };
+            if !matches!(outcome, Finding::Founder(..)) {
+                outcome = Finding::Founder(AlertStatus::NeedsDecision, reason);
             }
         }
         Ok(outcome)
@@ -300,6 +336,7 @@ pub(super) fn armed_alert(pull: &Pull) -> Alert {
         format!("armed:{}", pull.number),
         head,
     )
+    .reason(AlertReason::ArmedPr)
     .pull(pull.number, head)
 }
 
@@ -315,10 +352,10 @@ fn verdict(pass: &Pass, first: &Pull, last: &Pull, files: Option<&[PullFile]>) -
         unfit => return unfit,
     }
     let complete = files.filter(|files| last.changed_files == Some(files.len()));
-    match complete.map(|files| diff_status(pass, files)) {
+    match complete.map(|files| diff_finding(pass, files)) {
         Some(None) if has_receipts(pass, last) => Finding::Ready,
-        Some(Some(status)) => Finding::Founder(status),
-        _ => Finding::Founder(AlertStatus::NeedsDecision),
+        Some(Some(unfit)) => unfit,
+        _ => UNPROVEN,
     }
 }
 
@@ -330,9 +367,7 @@ fn standing(pass: &Pass, pull: &Pull) -> Finding {
         None => Finding::Pending,
         Some(_) if pull.draft => Finding::Pending,
         Some(false) => Finding::Broken,
-        Some(true) if pull.base.name != pass.snapshot.repo.default_branch => {
-            Finding::Founder(AlertStatus::NeedsDecision)
-        }
+        Some(true) if pull.base.name != pass.snapshot.repo.default_branch => UNPROVEN,
         Some(true) => Finding::Ready,
     }
 }
@@ -371,17 +406,14 @@ fn has_receipts(pass: &Pass, pull: &Pull) -> bool {
         && is_clear(body, EvidenceRepeat::from_config(&pass.repo_config))
 }
 
-fn diff_status(pass: &Pass, files: &[PullFile]) -> Option<AlertStatus> {
+fn diff_finding(pass: &Pass, files: &[PullFile]) -> Option<Finding> {
     let names = files.iter().flat_map(|file| {
         std::iter::once(file.filename.as_str()).chain(file.previous_filename.as_deref())
     });
     if let Some(status) = gate_status(pass.gate.check_files(names)) {
-        return Some(status);
+        return Some(Finding::Founder(status, AlertReason::GatedTouches));
     }
     let is_unsafe =
         |file: &PullFile| !file.is_complete() || file.patch.as_deref().is_some_and(changes_ddl);
-    files
-        .iter()
-        .any(is_unsafe)
-        .then_some(AlertStatus::NeedsDecision)
+    files.iter().any(is_unsafe).then_some(UNPROVEN)
 }

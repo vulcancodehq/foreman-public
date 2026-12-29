@@ -167,8 +167,8 @@ fn nothing_actionable_in_scope_asks_no_judge() {
     assert_eq!(
         told,
         [
-            "foreman needs_decision\nissue 8",
-            "foreman needs_decision\nissue 9"
+            "foreman needs_decision\nreason outside_goal\nissue 8",
+            "foreman needs_decision\nreason outside_goal\nissue 9"
         ]
     );
 }
@@ -3896,7 +3896,10 @@ fn every_sent_alert_is_scrubbed() {
     let engine = world.started();
     world.pass(&engine).unwrap();
     let facts = world.facts();
-    assert_eq!(facts.telegram, ["foreman needs_decision\nissue 3576"]);
+    assert_eq!(
+        facts.telegram,
+        ["foreman needs_decision\nreason outside_goal\nissue 3576"]
+    );
     assert!(facts.telegram.iter().all(|text| is_scrubbed(text)));
 }
 
@@ -4096,6 +4099,646 @@ fn a_pre_upgrade_hand_back_holds_observed_revision_without_overwriting_on_edit()
     }
 }
 
+fn inspected(world: &World, engine: &Engine) -> Value {
+    world.rt.block_on(engine.inspect(Some(ISSUE))).unwrap()
+}
+
+/// The word after `reason` in each alert sent so far.
+fn alert_reasons(world: &World) -> Vec<String> {
+    let facts = world.facts();
+    let reason = |text: &String| {
+        let mut lines = text.lines();
+        lines.find_map(|line| Some(line.strip_prefix("reason ")?.to_owned()))
+    };
+    facts.telegram.iter().filter_map(reason).collect()
+}
+
+#[test]
+fn a_refinement_that_was_given_up_stores_why_and_names_it_in_its_alert() {
+    type Arrange = fn(&mut World);
+    let finding = |evidence: &str| json!({"quote": "q", "evidence": evidence, "correction": "c"});
+    let asks = |questions: &str| format!("{DRAFT}\n## Open questions\n\n{questions}\n");
+    let plain = || DRAFT.to_owned();
+    let none = || json!([]);
+    let refuse: Arrange = |world| {
+        let refusal = json!({"reasons": ["#3576 is outside the goal"]});
+        world.facts().preview_refusals = [refusal].into();
+    };
+    let lint: Arrange = |world| {
+        world.budgets["max_lint_repairs"] = json!(1);
+        world.facts().preview_refusals = vec![gaps(&["evidence-plan"]); 2].into();
+    };
+    let one_round: Arrange = |world| world.budgets["max_refine_rounds"] = json!(1);
+    let few_wakes: Arrange = |world| {
+        world.budgets["max_wakes_per_issue"] = json!(3);
+        world.facts().preview_refusals = [gaps(&["evidence-plan"])].into();
+    };
+    let edited: Arrange = |world| {
+        let facts = Arc::clone(&world.facts);
+        world.answer(move |request| {
+            if request.role == JudgeRole::Drafter {
+                return Ok(json!({"draft_markdown": DRAFT}));
+            }
+            facts.lock().unwrap().issues.get_mut(&ISSUE).unwrap()["body"] = json!("edited");
+            Ok(pass_verdict())
+        });
+    };
+    let same: Arrange = |_| {};
+    let revise = verdict(json!({"verdict": "revise", "findings": [finding("wrong caller")]}));
+    let blocked = verdict(json!({
+        "verdict": "revise", "findings": [finding("no limit is set")], "founder_questions": true,
+        "questions": ["Who calls it?", "Founder call: which limit?"],
+    }));
+    for (reason, arrange, draft, answer, questions, reasons, spent) in [
+        (
+            "founder_questions",
+            same,
+            asks("- Investigation: who calls it?\n- Founder call: which limit?\n- Which page?"),
+            pass_verdict(),
+            json!(["- Founder call: which limit?", "- Which page?"]),
+            none(),
+            (1, 0),
+        ),
+        (
+            "founder_questions",
+            same,
+            plain(),
+            blocked,
+            json!(["Founder call: which limit?", "Who calls it?"]),
+            json!(["no limit is set"]),
+            (1, 0),
+        ),
+        (
+            "gated_touches",
+            same,
+            plain(),
+            verdict(json!({"touches": ["web/server/a.ts", "db/migrations/2.sql"]})),
+            none(),
+            json!(["db/migrations/2.sql"]),
+            (1, 0),
+        ),
+        (
+            "preview_refused",
+            refuse,
+            plain(),
+            pass_verdict(),
+            none(),
+            json!(["#3576 is outside the goal"]),
+            (1, 0),
+        ),
+        (
+            "lint_repairs_exhausted",
+            lint,
+            plain(),
+            pass_verdict(),
+            none(),
+            json!(["evidence-plan fixture"]),
+            (1, 1),
+        ),
+        (
+            "investigation_questions",
+            one_round,
+            asks("- Investigation: who calls it?"),
+            pass_verdict(),
+            none(),
+            json!(["who calls it?"]),
+            (1, 0),
+        ),
+        (
+            "revisions_exhausted",
+            one_round,
+            plain(),
+            revise,
+            none(),
+            json!(["wrong caller"]),
+            (1, 0),
+        ),
+        (
+            "wakes_exhausted",
+            few_wakes,
+            plain(),
+            pass_verdict(),
+            none(),
+            json!(["evidence-plan fixture"]),
+            (1, 0),
+        ),
+        (
+            "apply_refused",
+            edited,
+            plain(),
+            pass_verdict(),
+            none(),
+            json!(["the draft or the issue changed"]),
+            (1, 0),
+        ),
+    ] {
+        let mut world = World::new();
+        world.facts().candidates = vec![ISSUE];
+        scripted(&world, vec![draft], vec![answer]);
+        arrange(&mut world);
+        let engine = world.started();
+        world.pass(&engine).unwrap();
+        assert_eq!(alert_reasons(&world), [reason]);
+        let engine = world.restart(engine);
+        let report = inspected(&world, &engine);
+        let ended = &report["terminal_work"][0];
+        assert_eq!(ended["details_available"], true, "{reason}");
+        let expected = json!({
+            "v": 1, "hold_reason": reason, "draft_round": spent.0, "lint_repairs_used": spent.1,
+            "base_sha": MAIN, "updated_at": NOW, "founder_questions": questions,
+            "refusal_reasons": reasons, "truncated": false,
+        });
+        assert_eq!(ended["details"], expected, "{reason}");
+    }
+}
+
+#[test]
+fn work_that_ran_out_of_retries_or_cannot_be_read_stores_its_cause() {
+    let exhausted =
+        json!({"v": 1, "lint_repairs": 1, "retry_count": 3, "last_error_code": "timed_out"});
+    for (budget, active, reason, causes) in [
+        (
+            9,
+            exhausted.to_string(),
+            "judge_retries_exhausted",
+            json!(["last_error_code: timed_out", "retry_count: 3"]),
+        ),
+        (
+            3,
+            String::new(),
+            "wakes_exhausted",
+            json!(["last_error_code: timed_out", "retry_count: 0"]),
+        ),
+        (
+            9,
+            "{".to_owned(),
+            "corrupt_work",
+            json!(["the stored active work cannot be read"]),
+        ),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_wakes_per_issue"] = json!(budget);
+        world.facts().candidates = vec![ISSUE];
+        failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1);
+        let engine = world.started();
+        store_work(&world, &engine, WorkState::Active, active);
+        world.pass(&engine).unwrap();
+        let report = inspected(&world, &engine);
+        let details = &report["terminal_work"][0]["details"];
+        assert_eq!(details["hold_reason"], reason);
+        assert_eq!(details["refusal_reasons"], causes, "{reason}");
+        assert_eq!(alert_reasons(&world), [reason]);
+    }
+}
+
+#[test]
+fn an_ended_wake_stores_its_decision() {
+    type Arrange = fn(&mut World);
+    let same: Arrange = |_| {};
+    let refused: Arrange = |world| {
+        let mut facts = world.facts();
+        facts.refusals = 1;
+        facts.refusal_code = "forbidden";
+    };
+    let reviewed: Arrange = |world| {
+        for round in 0..4 {
+            world.facts().review(&format!("r{round}"), "completed");
+        }
+    };
+    let judge = |action: &str, reason: &str| json!({"action": action, "reason_code": reason});
+    let resume = || judge("resume", "fixable_in_scope");
+    for (decision, attempts, arrange, answer, state, alerts) in [
+        ("resumed", 2, same, resume(), "done", &[][..]),
+        (
+            "wait",
+            2,
+            same,
+            judge("wait", "already_handled"),
+            "done",
+            &[],
+        ),
+        (
+            "escalated",
+            2,
+            same,
+            judge("escalate", "unclear"),
+            "done",
+            &["judge_escalate"],
+        ),
+        (
+            "judge_fault",
+            2,
+            same,
+            judge("merge", "unclear"),
+            "failed",
+            &["judge_fault"],
+        ),
+        (
+            "review_rounds_exhausted",
+            2,
+            reviewed,
+            resume(),
+            "failed",
+            &["review_rounds_exhausted"],
+        ),
+        (
+            "resume_refused",
+            2,
+            refused,
+            resume(),
+            "failed",
+            &["resume_refused"],
+        ),
+        (
+            "lane_exhausted",
+            1,
+            same,
+            resume(),
+            "done",
+            &["lane_attempts_exhausted"],
+        ),
+    ] {
+        let mut world = World::new();
+        world.budgets["max_lane_attempts_per_issue"] = json!(attempts);
+        let engine = handed_back(&world);
+        world.facts().checks[1] = check("check", 5, "failure");
+        report_failed_check(&world);
+        arrange(&mut world);
+        world.answer(move |_| Ok(answer.clone()));
+        let attempt = world.facts().lanes[0]["attempt_id"].clone();
+        world.pass(&engine).unwrap();
+        let report = inspected(&world, &engine);
+        let ended = &report["terminal_work"][0];
+        assert_eq!(ended["state"], state, "{decision}");
+        let expected =
+            json!({"v": 1, "decision": decision, "attempt_id": attempt, "updated_at": NOW});
+        assert_eq!(ended["details"], expected, "{decision}");
+        assert_eq!(alert_reasons(&world), alerts, "{decision}");
+    }
+
+    let (world, engine) = proof_world();
+    world.facts().checks.push(proof(2, "failure"));
+    report_failed_check(&world);
+    world.pass(&engine).unwrap();
+    let report = inspected(&world, &engine);
+    let decision = &report["terminal_work"][0]["details"]["decision"];
+    assert_eq!(decision, "extra_required_check_failed");
+    assert_eq!(alert_reasons(&world), ["extra_check_failed"; 2]);
+}
+
+#[test]
+fn a_judged_resume_keeps_its_bare_attempt_across_a_restart_until_the_lane_starts() {
+    let world = World::new();
+    let engine = handed_back(&world);
+    world.facts().checks[1] = check("check", 5, "failure");
+    report_failed_check(&world);
+    world.facts().refusals = 1;
+    let attempt = world.facts().lanes[0]["attempt_id"].clone();
+    world.pass(&engine).unwrap();
+    let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+    let stored = || {
+        conn.query_row(
+            "SELECT state, payload_json FROM pending_work WHERE work_key GLOB 'wake:*'",
+            (),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    };
+    let judged = ("verified".to_owned(), attempt.as_str().unwrap().to_owned());
+    assert_eq!(stored(), judged);
+
+    let engine = world.restart(engine);
+    world.pass(&engine).unwrap();
+    assert_eq!((world.wakes(), world.facts().count("resume")), (1, 2));
+    let (state, payload) = stored();
+    let ended: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        (state.as_str(), &ended["decision"]),
+        ("done", &json!("resumed"))
+    );
+    assert_eq!(ended["attempt_id"], attempt);
+}
+
+#[test]
+fn the_records_of_an_earlier_release_are_reported_without_details() {
+    let world = World::new();
+    world.facts().refined("web/server/listing.ts#readPage");
+    let engine = world.started();
+    world.pass(&engine).unwrap();
+    exit_latest_lane(&world, Some("exited(0): hand_back (spec_gap)"));
+    world.pass(&engine).unwrap();
+    let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+    for (key, state, payload) in [
+        ("refine:3576:a", "failed", ""),
+        ("refine:3576:b", "failed", r#"{"v":2}"#),
+        ("wake:3576:40:a", "done", "attempt-1"),
+        ("wake:3576:40:b", "failed", ""),
+        ("refine:3576:c", "active", "{"),
+        ("extra_check_pending:40:a:b", "active", "not json"),
+    ] {
+        conn.execute(
+            "INSERT INTO pending_work VALUES (?1, ?2, ?3, ?4, ?5)",
+            (key, ISSUE as i64, state, payload, NOW),
+        )
+        .unwrap();
+    }
+    let legacy = json!({"status": "needs_decision", "case_id": null, "issue": ISSUE, "pr": null, "head_sha": null});
+    conn.execute(
+        "INSERT INTO delivery_ledger VALUES ('old', 'o', 'telegram', ?1, 'pending', ?2, ?2)",
+        (legacy.to_string(), NOW + 1),
+    )
+    .unwrap();
+    let revisions = || {
+        let mut rows = conn
+            .prepare("SELECT work_key, payload_json FROM pending_work WHERE work_key GLOB 'lane_revision:*'")
+            .unwrap();
+        let rows = rows.query_map((), |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<(String, String)>>()
+    };
+    let recorded = revisions();
+    assert_eq!(recorded[0].1, issue_revision(&world));
+
+    let engine = world.restart(engine);
+    let report = inspected(&world, &engine);
+    let ended = report["terminal_work"].as_array().unwrap();
+    assert_eq!(ended.len(), 4);
+    for row in ended {
+        assert_eq!(row["details_available"], false, "{row}");
+        assert!(row["details"].is_null(), "{row}");
+    }
+    assert_eq!(report["active_work"][0]["retry_count"], 0);
+    assert!(report["pending_extra_checks"][0]["first_seen_at"].is_null());
+    assert_eq!(report["recent_alerts"][0]["source_id"], "old");
+    assert!(report["recent_alerts"][0]["reason"].is_null());
+    assert_eq!(report["recent_alerts"][1]["reason"], "lane_no_pull_request");
+    let attempt = &world.facts().lanes[0]["attempt_id"].clone();
+    assert_eq!(&report["no_pr_exits"][0]["attempt_id"], attempt);
+
+    world.pass(&engine).unwrap();
+    assert_eq!(world.facts().launches(), 1, "the revision is still held");
+    assert_eq!(revisions(), recorded);
+    assert_eq!(world.alerts(), ["needs_decision", "needs_decision"]);
+}
+
+#[test]
+fn an_inspection_reports_budgets_waits_and_the_pause_of_one_issue_or_all() {
+    let mut world = World::new();
+    world.budgets["max_daily_wakes"] = json!(9);
+    world.facts().candidates = vec![ISSUE];
+    failing(&world, JudgeRole::Drafter, FAULTS[0].1, 1);
+    let engine = world.started();
+    let inspect = |issue| world.rt.block_on(engine.inspect(issue)).unwrap();
+    let unknown = inspect(Some(7));
+    assert_eq!(
+        unknown["budgets"]["issues"],
+        json!([{"issue": 7, "wakes_used": 0, "lane_attempts_used": 0}])
+    );
+    assert_eq!(unknown["admission_pause"]["reason"], "none");
+    world.pass(&engine).unwrap();
+    for issue in [None, Some(ISSUE)] {
+        let report = inspect(issue);
+        assert_eq!(report["mode"], "running");
+        assert_eq!(
+            report["budgets"]["daily_wakes"],
+            json!({"used": 1, "limit": 9})
+        );
+        assert_eq!(
+            report["budgets"]["issues"],
+            json!([{"issue": ISSUE, "wakes_used": 1, "lane_attempts_used": 0}])
+        );
+        assert_eq!(
+            report["active_work"],
+            json!([{
+                "issue": ISSUE, "revision": issue_revision(&world), "phase": "drafter",
+                "retry_count": 1, "retry_after": NOW + 300, "last_error_code": "timed_out",
+                "has_pending_draft": false, "updated_at": NOW,
+            }])
+        );
+        assert_eq!(report["recent_job_reservations"][0]["kind"], "judge");
+    }
+    assert_eq!(inspect(Some(7))["active_work"], json!([]));
+    assert_eq!(inspect(Some(7))["recent_job_reservations"], json!([]));
+
+    world.facts().open_pull();
+    world.facts().pulls.get_mut(&PR).unwrap()["auto_merge"] = json!({"merge_method": "squash"});
+    world.pass(&engine).unwrap();
+    assert_eq!(alert_reasons(&world), ["armed_pr"]);
+    let armed = json!({"reason": "pre_armed_pr_halted", "armed_pull_requests": [PR], "armed_pull_requests_total": 1});
+    assert_eq!(inspect(None)["admission_pause"], armed);
+    let pause = || inspect(None)["admission_pause"]["reason"].clone();
+    world.facts().paused = true;
+    world.pass(&engine).unwrap();
+    assert_eq!(pause(), "pre_armed_pr_halted");
+    world.facts().pulls.clear();
+    world.pass(&engine).unwrap();
+    assert_eq!(pause(), "planner_paused");
+    let confirmed = world.facts().pr_only.clone();
+    world.facts().pr_only["relay_policy_error"] = json!("gone");
+    assert!(world.pass(&engine).is_err());
+    assert_eq!(pause(), "pr_only_policy");
+    world.facts().pr_only = confirmed;
+    world.pass(&engine).unwrap();
+    assert_eq!(pause(), "planner_paused");
+    world.facts().paused = false;
+    world.pass(&engine).unwrap();
+    assert_eq!(pause(), "none");
+    world.rt.block_on(engine.set_draining(true)).unwrap();
+    assert_eq!(inspect(None)["admission_pause"]["reason"], "draining");
+    world.rt.block_on(engine.emergency_stop());
+    assert_eq!(
+        inspect(None)["admission_pause"]["reason"],
+        "emergency_stopped"
+    );
+}
+
+#[test]
+fn a_held_head_reports_its_latest_reason_and_alerts_once() {
+    let (world, engine) = proof_world();
+    let handoff = |engine: &Engine| {
+        let handoff = &inspected(&world, engine)["recent_handoffs"][0];
+        (handoff["state"].clone(), handoff["hold_reason"].clone())
+    };
+    let held = |reason: Value| (json!("held"), reason);
+    world.pass(&engine).unwrap();
+    world.clock.advance(600);
+    world.pass(&engine).unwrap();
+    assert_eq!(handoff(&engine), held(json!("extra_check_pending_timeout")));
+    world.facts().checks.push(proof(2, "failure"));
+    world.pass(&engine).unwrap();
+    assert_eq!(handoff(&engine), held(json!("extra_check_failed")));
+
+    let engine = world.restart(engine);
+    assert_eq!(handoff(&engine), held(Value::Null));
+    world.pass(&engine).unwrap();
+    assert_eq!(handoff(&engine), held(json!("extra_check_failed")));
+    assert_eq!(alert_reasons(&world), ["extra_check_pending_timeout"]);
+
+    world.facts().checks.pop();
+    world.facts().checks.push(proof(3, "success"));
+    world.pass(&engine).unwrap();
+    assert_eq!(handoff(&engine), (json!("ready_for_founder"), Value::Null));
+    world.facts().checks.pop();
+    world.facts().checks.push(proof(4, "failure"));
+    world.pass(&engine).unwrap();
+    assert_eq!(handoff(&engine), held(json!("extra_check_failed")));
+    let revision = issue_revision(&world);
+    let reserved = engine
+        .state()
+        .reserve_lane((ISSUE, &revision), (1, 4), 9, NOW);
+    world.rt.block_on(reserved).unwrap();
+    assert_eq!(handoff(&engine), (json!("invalidated"), Value::Null));
+}
+
+#[test]
+fn an_inspection_names_a_judge_until_its_stored_job_ends() {
+    let world = World::new();
+    world.facts().candidates = vec![ISSUE];
+    world.judge.hang.store(true, Ordering::SeqCst);
+    let engine = world.started();
+    world.rt.block_on(async {
+        let mut pass = Box::pin(engine.pass());
+        tokio::select! {
+            _ = &mut pass => panic!("the judge hangs"),
+            () = world.judge.hanging.notified() => {}
+        }
+        for (today, spent) in [("the same day", 1), ("the next day", 0)] {
+            let report = engine.inspect(None).await.unwrap();
+            assert_eq!(report["active_judge"], drafting(), "{today}");
+            let budgets = &report["budgets"];
+            assert_eq!(budgets["daily_wakes"]["used"], spent, "{today}");
+            assert_eq!(budgets["issues"][0]["wakes_used"], 1, "{today}");
+            let job = &report["recent_job_reservations"][0];
+            assert_eq!(job["state"], "running", "{today}");
+            world.clock.advance(86_400);
+        }
+        let (job, _) = engine.state().open_judges().await.unwrap()[0];
+        engine.state().release_job(job, NOW).await.unwrap();
+        let report = engine.inspect(None).await.unwrap();
+        assert!(report["active_judge"].is_null(), "the stored job has ended");
+    });
+}
+
+#[test]
+fn a_handoff_that_is_not_stored_keeps_the_reason_of_its_stored_state() {
+    type Change = fn(&mut Facts);
+    let failure: Change = |facts| facts.checks.push(proof(2, "failure"));
+    let success: Change = |facts| facts.checks.push(proof(2, "success"));
+    let closed: Change = |facts| facts.pulls.clear();
+    for (aborted, change, after) in [
+        ("held", failure, ("held", json!("extra_check_failed"))),
+        (
+            "ready_for_founder",
+            success,
+            ("ready_for_founder", Value::Null),
+        ),
+        ("invalidated", closed, ("invalidated", Value::Null)),
+    ] {
+        let (world, engine) = proof_world();
+        let handoff = || {
+            let handoff = &inspected(&world, &engine)["recent_handoffs"][0];
+            (handoff["state"].clone(), handoff["hold_reason"].clone())
+        };
+        world.pass(&engine).unwrap();
+        world.clock.advance(600);
+        world.pass(&engine).unwrap();
+        let before = (json!("held"), json!("extra_check_pending_timeout"));
+        assert_eq!(handoff(), before, "{aborted}");
+
+        let conn = rusqlite::Connection::open(world.config().database()).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state = '{aborted}'
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+        ))
+        .unwrap();
+        change(&mut world.facts());
+        assert!(world.pass(&engine).is_err(), "{aborted}");
+        assert_eq!(handoff(), before, "{aborted}: nothing was stored");
+
+        conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        world.pass(&engine).unwrap();
+        assert_eq!(handoff(), (json!(after.0), after.1), "{aborted}");
+    }
+}
+
+#[test]
+fn an_inspection_reads_one_snapshot_around_a_concurrent_wake() {
+    let world = World::new();
+    let engine = world.engine();
+    let database = world.config().database();
+    let commit = move || {
+        let day = NOW / 86_400;
+        let conn = rusqlite::Connection::open(database).unwrap();
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             INSERT INTO budgets VALUES ('day:{day}', 'wake', 1), ('issue:{ISSUE}', 'wake', 1);
+             INSERT INTO job_reservations
+                 (kind, issue, state, baseline_attempt, review_allowance, created_at, updated_at)
+             VALUES ('judge', {ISSUE}, 'reserved', 0, 0, {NOW}, {NOW});
+             COMMIT;"
+        ))
+        .unwrap();
+    };
+    let spent = |report: &Value| {
+        [
+            report["budgets"]["daily_wakes"]["used"].as_u64().unwrap(),
+            report["budgets"]["issues"][0]["wakes_used"]
+                .as_u64()
+                .unwrap(),
+            report["recent_job_reservations"].as_array().unwrap().len() as u64,
+        ]
+    };
+    let one_reader = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    one_reader.block_on(async {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = tokio::task::spawn_blocking(move || gate.recv().unwrap());
+        let mut inspection = Box::pin(engine.inspect(Some(ISSUE)));
+        std::future::poll_fn(|cx| {
+            assert!(inspection.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let committed = tokio::task::spawn_blocking(commit);
+        open.send(()).unwrap();
+        let report = inspection.await.unwrap();
+        gate.await.unwrap();
+        committed.await.unwrap();
+        assert_eq!(
+            spent(&report),
+            [0; 3],
+            "the first read came before the wake"
+        );
+        let later = engine.inspect(Some(ISSUE)).await.unwrap();
+        assert_eq!(spent(&later), [1; 3], "the wake was committed");
+    });
+}
+
+#[test]
+fn an_inspection_lists_at_most_a_hundred_armed_pull_requests() {
+    let world = World::new();
+    world.facts().refined("web/server/listing.ts#readPage");
+    world.facts().open_pull();
+    let mut pull = world.facts().pulls.remove(&PR).unwrap();
+    pull["auto_merge"] = json!({"merge_method": "squash"});
+    for number in 1..=101 {
+        pull["number"] = json!(number);
+        world.facts().pulls.insert(number, pull.clone());
+    }
+    let engine = world.started();
+    world.rt.block_on(engine.pass()).unwrap();
+    let pause = &inspected(&world, &engine)["admission_pause"];
+    let listed = pause["armed_pull_requests"].as_array().unwrap();
+    assert_eq!((listed.len(), &listed[0]), (100, &json!(101)));
+    assert_eq!(pause["armed_pull_requests_total"], 101);
+    assert_eq!(pause["reason"], "pre_armed_pr_halted");
+    assert_eq!(world.facts().launches(), 0);
+}
+
 fn two_candidate_world() -> (World, u64) {
     let second = ISSUE + 1;
     let mut world = World::new();
@@ -4153,7 +4796,7 @@ fn pending_alerts_flush_before_refinement_judges_and_update_health() {
         *observed.lock().unwrap(),
         [(
             vec![format!(
-                "foreman needs_decision\ncase store_listing_page\nissue {ISSUE}"
+                "foreman needs_decision\nreason episode_inactive\ncase store_listing_page\nissue {ISSUE}"
             )],
             json!(0),
         )]
@@ -4220,7 +4863,7 @@ fn a_hand_back_alert_flushes_before_another_issue_runs_a_refinement_judge() {
         [(
             1,
             vec![format!(
-                "foreman needs_decision\ncase store_listing_page\nissue {ISSUE}"
+                "foreman needs_decision\nreason lane_no_pull_request\ncase store_listing_page\nissue {ISSUE}"
             )],
             json!(0),
         )]

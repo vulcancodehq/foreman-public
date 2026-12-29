@@ -17,11 +17,12 @@ use super::{Admitted, Engine, Pass, Question, Start, log_declined};
 use crate::config::MAX_REFINE_ROUNDS;
 use crate::error::{CoordError, CoordResult};
 use crate::gates::{ChangeGate, GateHits, touched_file};
+use crate::inspect::{FailedRefine, Progress};
 use crate::judge::{
     Finding, JudgeFault, JudgeProfile, JudgeRole, Verdict, Verification, is_unchanged, parse_draft,
     parse_verification,
 };
-use crate::notify::AlertStatus;
+use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{Cap, VerifiedDraft, Work, WorkState};
 
 /// Rules of `foremand` that the drafter can satisfy without a decision.
@@ -211,6 +212,17 @@ impl ActiveWork {
             ..self.clone()
         }
     }
+
+    /// The faults of the judge that the retries count.
+    fn faults(&self) -> Vec<String> {
+        let Some(code) = self.last_error_code else {
+            return Vec::new();
+        };
+        vec![
+            format!("last_error_code: {}", <&str>::from(code)),
+            format!("retry_count: {}", self.retry_count),
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -220,22 +232,51 @@ struct Round {
     profile: JudgeProfile,
 }
 
-#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-enum HoldReason {
-    FounderQuestions,
-    InvestigationQuestions,
-    GatedTouches,
-    PreviewRefused,
-    LintRepairsExhausted,
-    RevisionsExhausted,
-    WakesExhausted,
-    CorruptWork,
+impl Round {
+    fn record(self, progress: &mut Progress) {
+        progress.draft_round = self.draft_round;
+        progress.lint_repairs_used = self.lint_repairs_used;
+    }
+}
+
+/// Why the daemon gives up on an issue revision, with what the founder needs to settle it.
+struct Hold {
+    status: AlertStatus,
+    reason: AlertReason,
+    founder_questions: Vec<String>,
+    refusal_reasons: Vec<String>,
+}
+
+impl Hold {
+    const fn new(status: AlertStatus, reason: AlertReason) -> Self {
+        Self {
+            status,
+            reason,
+            founder_questions: Vec::new(),
+            refusal_reasons: Vec::new(),
+        }
+    }
+
+    const fn decide(reason: AlertReason) -> Self {
+        Self::new(AlertStatus::NeedsDecision, reason)
+    }
+
+    /// Puts marked founder calls first, so that a cut drops them last.
+    fn asking(mut self, mut questions: Vec<String>) -> Self {
+        questions.sort_by_key(|question| !names_founder(question));
+        self.founder_questions = questions;
+        self
+    }
+
+    fn because(mut self, reasons: Vec<String>) -> Self {
+        self.refusal_reasons = reasons;
+        self
+    }
 }
 
 enum Outcome {
     Verified(VerifiedDraft),
-    Held(AlertStatus),
+    Held(Hold),
     /// A budget refused the next wake or the facts moved. The work stays open.
     Open,
 }
@@ -243,7 +284,7 @@ enum Outcome {
 enum Review {
     Next(NextJob),
     Accepted(VerifiedDraft),
-    Held(AlertStatus, HoldReason),
+    Held(Hold),
     Open,
 }
 
@@ -312,8 +353,8 @@ fn own_findings(result: &RefineResult) -> impl Iterator<Item = &String> {
 enum DraftQuestions {
     None,
     Investigation(Vec<String>),
-    /// A founder call, or text that is not known to be anything else.
-    Founder,
+    /// The items that hold a founder call, or that are not known to be anything else.
+    Founder(Vec<String>),
 }
 
 impl DraftQuestions {
@@ -321,7 +362,7 @@ impl DraftQuestions {
         let lines = normalize_lines(markdown);
         let mut sections = headings(markdown);
         sections.retain(|heading| heading.level <= 2);
-        let mut questions = Vec::new();
+        let (mut questions, mut founder) = (Vec::new(), Vec::new());
         for (index, heading) in sections.iter().enumerate() {
             if heading.level != 2 || !heading_matches(&heading.text, "Open questions") {
                 continue;
@@ -334,19 +375,58 @@ impl DraftQuestions {
             if ["none", "none."].contains(&content.to_ascii_lowercase().as_str()) {
                 continue;
             }
-            for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let Some(question) = investigation(line) else {
-                    return Self::Founder;
-                };
-                questions.push(question);
+            for item in logical_items(&lines[heading.line + 1..end]) {
+                let asked: Option<Vec<_>> = item.iter().map(|line| investigation(line)).collect();
+                match asked {
+                    Some(asked) => questions.extend(asked),
+                    None => founder.push(item.join(" ")),
+                }
             }
         }
-        if questions.is_empty() {
+        if !founder.is_empty() {
+            Self::Founder(founder)
+        } else if questions.is_empty() {
             Self::None
         } else {
             Self::Investigation(questions)
         }
     }
+}
+
+fn is_list_item(line: &str) -> bool {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let markers: &[&str] = if rest.len() == line.len() {
+        &["- ", "* ", "+ "]
+    } else {
+        &[". ", ") "]
+    };
+    starts_with_any(rest, markers)
+}
+
+/// The trimmed lines of each question. A wrapped line and a nested item belong to the item above
+/// them. A line with a founder call starts its own item, so that no cut of a longer one drops it.
+fn logical_items<T: AsRef<str>>(lines: &[T]) -> Vec<Vec<&str>> {
+    let mut items: Vec<Vec<&str>> = Vec::new();
+    let (mut item_indent, mut after_blank) = (0, false);
+    for raw in lines.iter().map(AsRef::as_ref) {
+        let line = raw.trim();
+        if line.is_empty() {
+            after_blank = true;
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let is_nested = indent > item_indent;
+        let starts = names_founder(line) || (!is_nested && (is_list_item(line) || after_blank));
+        match items.last_mut() {
+            Some(item) if !starts => item.push(line),
+            _ => {
+                items.push(vec![line]);
+                item_indent = indent;
+            }
+        }
+        after_blank = false;
+    }
+    items
 }
 
 /// Whether the text holds a `Founder call:` marker, also with emphasis.
@@ -474,6 +554,26 @@ fn finding(evidence: impl Into<String>, correction: &str) -> Finding {
     }
 }
 
+/// What each finding reports, for a founder who does not see the draft.
+fn evidence(findings: &[Finding]) -> Vec<String> {
+    let text = |finding: &Finding| {
+        let texts = [&finding.evidence, &finding.correction, &finding.quote];
+        texts.into_iter().find(|text| !text.is_empty()).cloned()
+    };
+    findings.iter().filter_map(text).collect()
+}
+
+fn gated_touches<'a>(
+    gate: &ChangeGate,
+    touches: impl Iterator<Item = &'a String> + Clone,
+) -> Option<Hold> {
+    let status = gate_status(gate.check(touches.clone().map(String::as_str)))?;
+    let is_gated = |touch: &&String| gate.check([touch.as_str()]).is_some();
+    let paths: BTreeSet<_> = touches.filter(is_gated).cloned().collect();
+    let hold = Hold::new(status, AlertReason::GatedTouches);
+    Some(hold.because(paths.into_iter().collect()))
+}
+
 fn draft_lane(markdown: &str) -> Result<ForemanLane, String> {
     match read_draft_foreman_block(&unwrap_lane_paths(markdown)) {
         ForemanBlockRead::Absent {
@@ -505,21 +605,16 @@ fn refusals(result: &RefineResult) -> Vec<Finding> {
         .collect()
 }
 
-fn hold_draft(
-    subject: &Subject<'_>,
-    status: AlertStatus,
-    reason: HoldReason,
-    round: Round,
-) -> Outcome {
+fn hold_draft(subject: &Subject<'_>, hold: Hold, progress: &Progress) -> Outcome {
     tracing::info!(
         target: "foreman_coordinatord::refine",
         issue = subject.issue.number(),
-        draft_round = round.draft_round,
-        lint_repairs_used = round.lint_repairs_used,
-        hold_reason = <&str>::from(reason),
+        draft_round = progress.draft_round,
+        lint_repairs_used = progress.lint_repairs_used,
+        hold_reason = <&str>::from(hold.reason),
         "held a draft"
     );
-    Outcome::Held(status)
+    Outcome::Held(hold)
 }
 
 fn active_work(issue: &Admitted, key: &str, active: &ActiveWork) -> Work {
@@ -577,16 +672,18 @@ fn verified(
     };
     log_verification(subject, round, &lane.touches, &verification);
     let touches = lane.touches.iter().chain(&verification.touches);
-    let hit = subject.pass.gate.check(touches.map(String::as_str));
-    if let Some(status) = gate_status(hit) {
-        return Ok(Review::Held(status, HoldReason::GatedTouches));
+    if let Some(hold) = gated_touches(&subject.pass.gate, touches) {
+        return Ok(Review::Held(hold));
     }
     let asks_founder = verification.questions.iter().any(|q| names_founder(q));
-    if verification.founder_questions || asks_founder {
-        let reason = HoldReason::FounderQuestions;
-        return Ok(Review::Held(AlertStatus::NeedsDecision, reason));
-    }
     let mut findings = verification.findings;
+    if verification.founder_questions || asks_founder {
+        let hold = Hold::decide(AlertReason::FounderQuestions);
+        let hold = hold
+            .asking(verification.questions)
+            .because(evidence(&findings));
+        return Ok(Review::Held(hold));
+    }
     if verification.investigation_questions {
         findings.extend(investigate(verification.questions));
         return Ok(Review::Next(NextJob::Investigate { findings }));
@@ -626,12 +723,11 @@ impl Engine {
         let lane = valid_foreman_block(&issue.live.issue.body).and_then(|block| block.lane);
         let touches = lane.iter().flat_map(|lane| &lane.touches);
         if let Some(status) = gate_status(pass.gate.check(touches.map(String::as_str))) {
-            return self.hold(issue, "refine", status).await;
+            let gated = (status, AlertReason::GatedTouches);
+            return self.hold(issue, "refine", gated).await;
         }
         if !self.episode_is_active(issue).await? {
-            return self
-                .hold(issue, "episode", AlertStatus::NeedsDecision)
-                .await;
+            return self.hold_inactive_episode(issue).await;
         }
         let refresh = self
             .services
@@ -644,40 +740,62 @@ impl Engine {
     async fn refine(&self, pass: &Pass, issue: &Admitted) -> CoordResult<()> {
         let key = format!("refine:{}:{}", issue.number(), issue.live.revision);
         let known = self.state.work(&key).await?;
-        let draft = match known.as_ref().map(|work| work.state) {
+        let (draft, progress) = match known.as_ref().map(|work| work.state) {
             Some(WorkState::Done | WorkState::Failed) => return Ok(()),
             Some(WorkState::Verified) => {
                 let Some(draft) = known.as_ref().and_then(stored_draft) else {
-                    return self.settle_corrupt(issue, &key).await;
+                    return self.settle_corrupt(issue, &key, "verified draft").await;
                 };
-                draft
+                (draft, Progress::default())
             }
             Some(WorkState::Active) | None => {
                 let Some(active) = ActiveWork::read(known.as_ref()) else {
-                    return self.settle_corrupt(issue, &key).await;
+                    return self.settle_corrupt(issue, &key, "active work").await;
                 };
                 if active.retry_after.is_some_and(|at| self.now() < at) {
                     return Ok(());
                 }
                 match Box::pin(self.prepare(pass, issue, (&key, active))).await? {
-                    Some(draft) => draft,
+                    Some(verified) => verified,
                     None => return Ok(()),
                 }
             }
         };
-        self.apply(issue, &key, &draft).await
+        self.apply(issue, (&key, progress), &draft).await
     }
 
-    async fn settle_corrupt(&self, issue: &Admitted, key: &str) -> CoordResult<()> {
+    async fn settle_corrupt(&self, issue: &Admitted, key: &str, what: &str) -> CoordResult<()> {
         tracing::warn!(
             target: "foreman_coordinatord::refine",
             issue = issue.number(),
-            hold_reason = <&str>::from(HoldReason::CorruptWork),
+            hold_reason = <&str>::from(AlertReason::CorruptWork),
             "held a draft"
         );
-        let failed = (WorkState::Failed, String::new());
-        self.settle(issue, key, failed, Some(AlertStatus::NeedsDecision))
-            .await
+        let hold = Hold::decide(AlertReason::CorruptWork);
+        let hold = hold.because(vec![format!("the stored {what} cannot be read")]);
+        self.give_up(issue, (key, Progress::default()), hold).await
+    }
+
+    /// Ends the work on an issue revision, together with the alert that says why.
+    async fn give_up(
+        &self,
+        issue: &Admitted,
+        (key, progress): (&str, Progress),
+        hold: Hold,
+    ) -> CoordResult<()> {
+        let now = self.now();
+        let details = (&hold.founder_questions[..], &hold.refusal_reasons[..]);
+        let failed = FailedRefine::new(hold.reason, details, progress, now);
+        let work = Work {
+            key: key.to_owned(),
+            issue: issue.number(),
+            state: WorkState::Failed,
+            payload: json!(failed).to_string(),
+        };
+        let source = format!("refine:{}", issue.number());
+        let alert = issue.alert(hold.status, source, &issue.live.revision);
+        let alert = alert.reason(hold.reason);
+        Ok(self.state.settle_work(work, Some(alert), now).await?)
     }
 
     async fn settle(
@@ -685,7 +803,6 @@ impl Engine {
         issue: &Admitted,
         key: &str,
         (state, payload): (WorkState, String),
-        status: Option<AlertStatus>,
     ) -> CoordResult<()> {
         let work = Work {
             key: key.to_owned(),
@@ -693,10 +810,7 @@ impl Engine {
             state,
             payload,
         };
-        let source = format!("refine:{}", issue.number());
-        let alert = status.map(|status| issue.alert(status, source, &issue.live.revision));
-        self.state.settle_work(work, alert, self.now()).await?;
-        Ok(())
+        Ok(self.state.settle_work(work, None, self.now()).await?)
     }
 
     async fn prepare(
@@ -704,10 +818,9 @@ impl Engine {
         pass: &Pass,
         issue: &Admitted,
         (key, mut active): (&str, ActiveWork),
-    ) -> CoordResult<Option<VerifiedDraft>> {
+    ) -> CoordResult<Option<(VerifiedDraft, Progress)>> {
         if !self.episode_is_active(issue).await? {
-            self.hold(issue, "episode", AlertStatus::NeedsDecision)
-                .await?;
+            self.hold_inactive_episode(issue).await?;
             return Ok(None);
         }
         let answer = self.services.refine_brief(issue.number()).await?;
@@ -728,17 +841,21 @@ impl Engine {
                 "retries a refinement"
             );
         }
-        match Box::pin(self.draft_and_verify(&subject, (key, &mut active))).await {
+        let mut progress = Progress {
+            base_sha: Some(subject.commit.clone()),
+            ..Progress::default()
+        };
+        let work = (key, &mut active, &mut progress);
+        match Box::pin(self.draft_and_verify(&subject, work)).await {
             Ok(Outcome::Verified(draft)) => {
                 let payload = serde_json::to_string(&draft)
                     .map_err(|error| CoordError::answer("judge", error))?;
-                self.settle(issue, key, (WorkState::Verified, payload), None)
+                self.settle(issue, key, (WorkState::Verified, payload))
                     .await?;
-                Ok(Some(draft))
+                Ok(Some((draft, progress)))
             }
-            Ok(Outcome::Held(status)) => {
-                let failed = (WorkState::Failed, String::new());
-                self.settle(issue, key, failed, Some(status)).await?;
+            Ok(Outcome::Held(hold)) => {
+                self.give_up(issue, (key, progress), hold).await?;
                 Ok(None)
             }
             Ok(Outcome::Open) => Ok(None),
@@ -749,7 +866,7 @@ impl Engine {
                 log_declined(issue.number(), "refinement", &error);
                 active.last_error_code = Some(fault);
                 active.base_sha = Some(subject.commit);
-                self.retry_later(issue, key, active).await?;
+                self.retry_later(issue, (key, progress), active).await?;
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -760,15 +877,18 @@ impl Engine {
     async fn retry_later(
         &self,
         issue: &Admitted,
-        key: &str,
+        (key, progress): (&str, Progress),
         mut active: ActiveWork,
     ) -> CoordResult<()> {
         let used = self.state.issue_wakes(issue.number()).await?;
         let left = self.config.budgets.max_wakes_per_issue.saturating_sub(used);
         let delay = RETRY_DELAYS_SECS.get(active.retry_count as usize);
-        let status = match delay {
-            None => Some(AlertStatus::NeedsDecision),
-            Some(_) if left <= DRAFT_HEADROOM => Some(AlertStatus::BudgetExhausted),
+        let hold = match delay {
+            None => Some(Hold::decide(AlertReason::JudgeRetriesExhausted)),
+            Some(_) if left <= DRAFT_HEADROOM => Some(Hold::new(
+                AlertStatus::BudgetExhausted,
+                AlertReason::WakesExhausted,
+            )),
             Some(delay) => {
                 active.retry_count += 1;
                 active.retry_after = Some(self.now() + delay);
@@ -781,15 +901,15 @@ impl Engine {
             retry_count = active.retry_count,
             retry_after = active.retry_after,
             last_error_code = active.last_error_code.map(<&str>::from),
-            is_settled = status.is_some(),
+            is_settled = hold.is_some(),
             "a judge failed"
         );
-        let outcome = if status.is_some() {
-            (WorkState::Failed, String::new())
-        } else {
-            (WorkState::Active, json!(active).to_string())
-        };
-        self.settle(issue, key, outcome, status).await
+        if let Some(hold) = hold {
+            let hold = hold.because(active.faults());
+            return self.give_up(issue, (key, progress), hold).await;
+        }
+        let waiting = (WorkState::Active, json!(active).to_string());
+        self.settle(issue, key, waiting).await
     }
 
     fn profile(&self, active: &ActiveWork, draft_round: u32) -> JudgeProfile {
@@ -812,7 +932,7 @@ impl Engine {
         spent: Round,
         active: &ActiveWork,
         pending: Option<&PendingDraft>,
-    ) -> Result<Round, HoldReason> {
+    ) -> Result<Round, AlertReason> {
         let Some(draft) = pending else {
             return Ok(spent);
         };
@@ -827,13 +947,13 @@ impl Engine {
         let is_over_rounds = draft_round > budgets.max_refine_rounds;
         match draft.next {
             NextJob::Investigate { .. } if is_over_rounds => {
-                Err(HoldReason::InvestigationQuestions)
+                Err(AlertReason::InvestigationQuestions)
             }
-            NextJob::Revise { .. } if is_over_rounds => Err(HoldReason::RevisionsExhausted),
+            NextJob::Revise { .. } if is_over_rounds => Err(AlertReason::RevisionsExhausted),
             _ if lint_repairs_used > budgets.max_lint_repairs => {
-                Err(HoldReason::LintRepairsExhausted)
+                Err(AlertReason::LintRepairsExhausted)
             }
-            _ if is_over_rounds => Err(HoldReason::RevisionsExhausted),
+            _ if is_over_rounds => Err(AlertReason::RevisionsExhausted),
             _ => Ok(Round {
                 draft_round,
                 lint_repairs_used,
@@ -845,7 +965,7 @@ impl Engine {
     async fn draft_and_verify(
         &self,
         subject: &Subject<'_>,
-        (key, active): (&str, &mut ActiveWork),
+        (key, active, progress): (&str, &mut ActiveWork, &mut Progress),
     ) -> CoordResult<Outcome> {
         let stored = active.pending.take();
         let mut pending = stored.filter(|draft| draft.is_current(&subject.commit));
@@ -856,13 +976,19 @@ impl Engine {
                 lint_repairs_used: active.lint_repairs,
                 profile: self.profile(active, draft_round),
             };
-            let held = |status, reason| Ok(hold_draft(subject, status, reason, spent));
+            spent.record(progress);
+            let findings = pending.as_ref().and_then(|draft| draft.next.findings());
+            let causes = evidence(findings.unwrap_or_default());
             let round = match self.charge(spent, active, pending.as_ref()) {
                 Ok(round) => round,
-                Err(reason) => return held(AlertStatus::NeedsDecision, reason),
+                Err(reason) => {
+                    let hold = Hold::decide(reason).because(causes);
+                    return Ok(hold_draft(subject, hold, progress));
+                }
             };
             let before = active.clone();
             active.lint_repairs = round.lint_repairs_used;
+            round.record(progress);
             let question = question(subject, (key, active), pending.as_ref(), round);
             let role = question.role;
             active.phase = Some(role);
@@ -874,7 +1000,11 @@ impl Engine {
                     return Ok(Outcome::Open);
                 }
                 Err(Cap::IssueWakes | Cap::LaneAttempts) => {
-                    return held(AlertStatus::BudgetExhausted, HoldReason::WakesExhausted);
+                    spent.record(progress);
+                    let status = AlertStatus::BudgetExhausted;
+                    let hold = Hold::new(status, AlertReason::WakesExhausted)
+                        .because([before.faults(), causes].concat());
+                    return Ok(hold_draft(subject, hold, progress));
                 }
             };
             let (markdown, review) = match pending {
@@ -898,9 +1028,7 @@ impl Engine {
                 }),
                 Review::Accepted(draft) => return Ok(Outcome::Verified(draft)),
                 Review::Open => return Ok(Outcome::Open),
-                Review::Held(status, reason) => {
-                    return Ok(hold_draft(subject, status, reason, round));
-                }
+                Review::Held(hold) => return Ok(hold_draft(subject, hold, progress)),
             };
         }
     }
@@ -930,22 +1058,16 @@ impl Engine {
 
     async fn review(&self, subject: &Subject<'_>, markdown: &str) -> CoordResult<Review> {
         let lane = draft_lane(markdown);
-        if let Ok(lane) = &lane {
-            let hit = subject
-                .pass
-                .gate
-                .check(lane.touches.iter().map(String::as_str));
-            if let Some(status) = gate_status(hit) {
-                return Ok(Review::Held(status, HoldReason::GatedTouches));
-            }
+        if let Ok(lane) = &lane
+            && let Some(hold) = gated_touches(&subject.pass.gate, lane.touches.iter())
+        {
+            return Ok(Review::Held(hold));
         }
         match DraftQuestions::read(markdown) {
             DraftQuestions::None => {}
-            DraftQuestions::Founder => {
-                return Ok(Review::Held(
-                    AlertStatus::NeedsDecision,
-                    HoldReason::FounderQuestions,
-                ));
+            DraftQuestions::Founder(questions) => {
+                let hold = Hold::decide(AlertReason::FounderQuestions);
+                return Ok(Review::Held(hold.asking(questions)));
             }
             DraftQuestions::Investigation(questions) => {
                 let findings = investigate(questions).collect();
@@ -969,9 +1091,10 @@ impl Engine {
             return Ok(Review::Next(NextJob::Verify {}));
         }
         let findings = refusals(&result);
-        let messages: Vec<_> = findings.iter().map(|f| f.evidence.as_str()).collect();
+        let messages = evidence(&findings);
         log_declined(number, "preview", &messages.join("; "));
-        let held = |status| Review::Held(status, HoldReason::PreviewRefused);
+        let held =
+            |status| Review::Held(Hold::new(status, AlertReason::PreviewRefused).because(messages));
         Ok(match Refusal::of(&result) {
             Refusal::Repair => Review::Next(NextJob::Repair { findings }),
             Refusal::Defer => Review::Open,
@@ -980,35 +1103,37 @@ impl Engine {
         })
     }
 
-    async fn apply(&self, issue: &Admitted, key: &str, draft: &VerifiedDraft) -> CoordResult<()> {
+    async fn apply(
+        &self,
+        issue: &Admitted,
+        (key, progress): (&str, Progress),
+        draft: &VerifiedDraft,
+    ) -> CoordResult<()> {
         let current = self.github.issue(issue.number()).await?;
         let intact = is_unchanged(&draft.markdown, &draft.sha256)
             && current.open
             && current.revision == draft.revision
             && self.goal.admit(&current.issue).is_ok();
         let refusal = if !intact {
-            "the draft or the issue changed".to_owned()
+            vec!["the draft or the issue changed".to_owned()]
         } else if !self.episode_is_active(issue).await? {
             log_declined(issue.number(), "apply", &"the episode is not active");
-            return self
-                .hold(issue, "episode", AlertStatus::NeedsDecision)
-                .await;
+            return self.hold_inactive_episode(issue).await;
         } else {
             let action = self.services.refine_apply(issue.number(), draft);
             match self.admit_action(Start::New, action).await {
                 Ok(result) if result.action == RefineAction::Applied => {
                     let done = (WorkState::Done, String::new());
-                    return self.settle(issue, key, done, None).await;
+                    return self.settle(issue, key, done).await;
                 }
-                Ok(result) => result.reasons.join("; "),
-                Err(error) if error.is_refusal() => error.to_string(),
+                Ok(result) => evidence(&refusals(&result)),
+                Err(error) if error.is_refusal() => vec![error.to_string()],
                 Err(error) => return Err(error),
             }
         };
-        log_declined(issue.number(), "apply", &refusal);
-        let failed = (WorkState::Failed, String::new());
-        self.settle(issue, key, failed, Some(AlertStatus::NeedsDecision))
-            .await
+        log_declined(issue.number(), "apply", &refusal.join("; "));
+        let hold = Hold::decide(AlertReason::ApplyRefused).because(refusal);
+        self.give_up(issue, (key, progress), hold).await
     }
 }
 
@@ -1067,9 +1192,80 @@ mod tests {
                 DraftQuestions::Investigation(asked) if is_investigation => {
                     assert_eq!(asked, ["who calls it?"], "{line}");
                 }
-                DraftQuestions::Founder if !is_investigation => {}
+                DraftQuestions::Founder(asked) if !is_investigation => assert_eq!(asked, [line]),
                 _ => panic!("{line}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_question_is_one_item_and_stays_conservative() {
+        for (section, items) in [
+            (
+                "- Founder call: Should\n  the first\n  trial\n  include\n  checks?\n- Founder call: Which region?",
+                &[
+                    "- Founder call: Should the first trial include checks?",
+                    "- Founder call: Which region?",
+                ][..],
+            ),
+            (
+                "- Investigation: who calls it?\n  Founder call: which limit?",
+                &["Founder call: which limit?"],
+            ),
+            (
+                "- Investigation: who calls it?\n\n  Founder call: which\n  limit?\n  - ten",
+                &["Founder call: which limit?", "- ten"],
+            ),
+            (
+                "- Investigation: who\n  calls it?\n- Investigation: where?",
+                &["- Investigation: who calls it?"],
+            ),
+            (
+                "- Founder call: which\nlimit?\n\n  Per user?\n* Which page?",
+                &["- Founder call: which limit? Per user?", "* Which page?"],
+            ),
+            (
+                "- Which limit?\n  - ten\n  - twenty\n  - Founder call: or none?",
+                &["- Which limit? - ten - twenty", "- Founder call: or none?"],
+            ),
+            (
+                "  - Founder call: a?\n  - Founder call: b?",
+                &["- Founder call: a?", "- Founder call: b?"],
+            ),
+            (
+                "1. Which limit?\n2) Which\n   page?",
+                &["1. Which limit?", "2) Which page?"],
+            ),
+            (
+                "Which limit?\n\nWhich page?\nFounder call: c?",
+                &["Which limit?", "Which page?", "Founder call: c?"],
+            ),
+        ] {
+            match DraftQuestions::read(&format!("## Open questions\n\n{section}\n")) {
+                DraftQuestions::Founder(asked) => assert_eq!(asked, items, "{section}"),
+                _ => panic!("{section}"),
+            }
+        }
+        for marker in ["", "- "] {
+            let long = "é".repeat(200);
+            let section = format!("- Investigation: {long}\n  {marker}Founder call: which limit?");
+            let DraftQuestions::Founder(asked) =
+                DraftQuestions::read(&format!("## Open questions\n\n{section}\n"))
+            else {
+                panic!("{section}");
+            };
+            let reason = AlertReason::FounderQuestions;
+            let failed = FailedRefine::new(reason, (&asked, &[]), Progress::default(), 1);
+            let kept = [format!("{marker}Founder call: which limit?")];
+            assert_eq!(
+                (&failed.founder_questions[..], failed.truncated),
+                (&kept[..], false)
+            );
+        }
+        let wrapped = "## Open questions\n\n- Investigation: a?\n\n- Investigation: b?\n";
+        match DraftQuestions::read(wrapped) {
+            DraftQuestions::Investigation(asked) => assert_eq!(asked, ["a?", "b?"]),
+            _ => panic!("{wrapped}"),
         }
     }
 

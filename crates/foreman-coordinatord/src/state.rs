@@ -4,13 +4,14 @@
 use std::path::Path;
 
 use foreman_runtime::ProcessIdentity;
-use foreman_store::sql::{RowExt, query_opt, query_vec};
+use foreman_store::sql::{RowExt, opt_u64_to_sql, query_opt, query_vec};
 use foreman_store::{
     Migration, SchemaProfile, Store, StoreConfig, StoreError, StoreResult, u64_to_sql,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
+use crate::inspect::Records;
 use crate::notify::{Alert, TELEGRAM};
 
 const SCHEMA: Migration = Migration::from_static(
@@ -173,7 +174,7 @@ fn put_work(conn: &Connection, work: &Work, now: i64) -> StoreResult<()> {
     Ok(())
 }
 
-fn used(conn: &Connection, scope: &str, kind: &str) -> StoreResult<u32> {
+pub(crate) fn used(conn: &Connection, scope: &str, kind: &str) -> StoreResult<u32> {
     let found = query_opt(
         conn,
         "SELECT used FROM budgets WHERE scope = ?1 AND kind = ?2",
@@ -192,7 +193,7 @@ fn spend(conn: &Connection, scope: &str, kind: &str) -> StoreResult<()> {
     Ok(())
 }
 
-fn day_scope(now: i64) -> String {
+pub(crate) fn day_scope(now: i64) -> String {
     format!("day:{}", now.div_euclid(DAY_SECS))
 }
 
@@ -768,6 +769,14 @@ impl CoordinatorState {
                     (now,),
                 )?)
             })
+            .await
+    }
+
+    /// The stored records that explain what the daemon did, all from one moment.
+    pub async fn records(&self, issue: Option<u64>, now: i64) -> StoreResult<Records> {
+        let issue = opt_u64_to_sql(issue, "issue")?;
+        self.store
+            .read_tx(move |tx| Records::read(tx, issue, now))
             .await
     }
 

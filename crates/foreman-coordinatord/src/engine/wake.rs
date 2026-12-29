@@ -7,8 +7,9 @@ use super::lanes::{LaneStart, is_intentional_hand_back, latest_lane};
 use super::{Admitted, Engine, Pass, Question, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
 use crate::github::{Check, CheckOutcome, Pull, bounded};
+use crate::inspect::{TerminalWake, WakeOutcome};
 use crate::judge::{JudgeProfile, JudgeRole, WakeAction, parse_wake};
-use crate::notify::{Alert, AlertStatus};
+use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{Reservation, Work, WorkState};
 
 const MAX_FAILED_CHECKS: usize = 5;
@@ -104,7 +105,7 @@ impl Engine {
                 attempt_id, issue, ..
             } = &entry.action
             {
-                self.report_lane(*issue, attempt_id, "stalled").await?;
+                self.report_stalled(*issue, attempt_id).await?;
             }
         }
         self.report_lost_lanes(pass).await?;
@@ -122,12 +123,14 @@ impl Engine {
         Ok(())
     }
 
-    async fn report_lane(&self, issue: u64, attempt: &str, state: &str) -> CoordResult<()> {
+    async fn report_stalled(&self, issue: u64, attempt: &str) -> CoordResult<()> {
         let Some(issue) = self.admitted(issue).await? else {
             return Ok(());
         };
         let source = format!("lane:{attempt}");
-        let alert: Alert = issue.alert(AlertStatus::NeedsDecision, source, state);
+        let alert = issue
+            .alert(AlertStatus::NeedsDecision, source, "stalled")
+            .reason(AlertReason::LaneStalled);
         self.state.raise(alert, self.now()).await?;
         Ok(())
     }
@@ -147,7 +150,9 @@ impl Engine {
             let hand_back_revision = is_intentional_hand_back(lane.exit_cause.as_deref())
                 .then_some(issue.live.revision.as_str());
             let source = format!("lane:{}", lane.attempt_id);
-            let alert = issue.alert(AlertStatus::NeedsDecision, source, "no-pull-request");
+            let alert = issue
+                .alert(AlertStatus::NeedsDecision, source, "no-pull-request")
+                .reason(AlertReason::LaneNoPullRequest);
             self.state
                 .record_lost_lane(
                     (lane.issue, &lane.attempt_id),
@@ -211,22 +216,34 @@ impl Engine {
         &self,
         issue: &Admitted,
         stopped: &StoppedPull<'_>,
-        state: WorkState,
-        status: Option<AlertStatus>,
+        outcome: WakeOutcome,
     ) -> CoordResult<()> {
-        let (key, pull) = (&stopped.key, &stopped.pull);
+        let (key, pull, now) = (&stopped.key, &stopped.pull, self.now());
+        let ended = TerminalWake::new(outcome, &stopped.lane.attempt_id, now);
         let work = Work {
             key: key.clone(),
             issue: issue.number(),
-            state,
-            payload: stopped.lane.attempt_id.clone(),
+            state: outcome.state(),
+            payload: json!(ended).to_string(),
         };
-        let alert = status.map(|status| {
+        let alert = outcome.alert().map(|(status, reason)| {
             issue
                 .alert(status, format!("wake:{}", pull.number), key)
+                .reason(reason)
                 .pull(pull.number, &pull.head.sha)
         });
-        Ok(self.state.settle_work(work, alert, self.now()).await?)
+        Ok(self.state.settle_work(work, alert, now).await?)
+    }
+
+    /// Keeps the judged resume of exactly this attempt until the lane starts.
+    async fn approve_resume(&self, issue: &Admitted, stopped: &StoppedPull<'_>) -> CoordResult<()> {
+        let work = Work {
+            key: stopped.key.clone(),
+            issue: issue.number(),
+            state: WorkState::Verified,
+            payload: stopped.lane.attempt_id.clone(),
+        };
+        Ok(self.state.settle_work(work, None, self.now()).await?)
     }
 
     /// Whether a lane may fix the failed checks. If not, the founder is told.
@@ -236,14 +253,13 @@ impl Engine {
         stopped: &StoppedPull<'_>,
         failed: &[Check],
     ) -> CoordResult<bool> {
-        let needs_decision = AlertStatus::NeedsDecision;
         if failed.iter().all(|check| self.is_extra_required(check)) {
-            self.settle_wake(issue, stopped, WorkState::Done, Some(needs_decision))
+            self.settle_wake(issue, stopped, WakeOutcome::ExtraRequiredCheckFailed)
                 .await?;
             return Ok(false);
         }
         if !self.episode_is_active(issue).await? {
-            self.hold(issue, "episode", needs_decision).await?;
+            self.hold_inactive_episode(issue).await?;
             return Ok(false);
         }
         Ok(true)
@@ -258,19 +274,22 @@ impl Engine {
         stopped: &StoppedPull<'_>,
     ) -> CoordResult<bool> {
         let context = wake_context(issue, cause, stopped);
-        let (state, status) = match self.judge_wake(pass, issue, context).await {
-            Ok(Some(WakeAction::Resume)) => (WorkState::Verified, None),
-            Ok(Some(WakeAction::Wait)) => (WorkState::Done, None),
-            Ok(Some(WakeAction::Escalate)) => (WorkState::Done, Some(AlertStatus::NeedsDecision)),
+        let outcome = match self.judge_wake(pass, issue, context).await {
+            Ok(Some(WakeAction::Resume)) => {
+                self.approve_resume(issue, stopped).await?;
+                return Ok(true);
+            }
+            Ok(Some(WakeAction::Wait)) => WakeOutcome::Wait,
+            Ok(Some(WakeAction::Escalate)) => WakeOutcome::Escalated,
             Ok(None) => return Ok(false),
             Err(CoordError::Judge(error)) if error.fault().is_some() => {
                 log_declined(cause.issue, "wake", &error);
-                (WorkState::Failed, Some(AlertStatus::NeedsDecision))
+                WakeOutcome::JudgeFault
             }
             Err(error) => return Err(error),
         };
-        self.settle_wake(issue, stopped, state, status).await?;
-        Ok(state == WorkState::Verified)
+        self.settle_wake(issue, stopped, outcome).await?;
+        Ok(false)
     }
 
     async fn wake(&self, pass: &Pass, issue: &Admitted, cause: &Cause) -> CoordResult<bool> {
@@ -294,10 +313,10 @@ impl Engine {
         if !is_judged && !self.judged_resume(pass, issue, cause, &stopped).await? {
             return Ok(false);
         }
-        let settle = |state, status| self.settle_wake(issue, &stopped, state, status);
+        let settle = |outcome| self.settle_wake(issue, &stopped, outcome);
         let spent = self.services.review_jobs(Some(cause.pr)).await?.len();
         if spent >= self.config.budgets.max_review_rounds as usize {
-            settle(WorkState::Failed, Some(AlertStatus::BudgetExhausted)).await?;
+            settle(WakeOutcome::ReviewRoundsExhausted).await?;
             return Ok(false);
         }
         if !self.is_current(&stopped, cause).await? {
@@ -306,9 +325,10 @@ impl Engine {
         let attempt = (stopped.lane.attempt_id.as_str(), stopped.lane.attempt_num);
         let started = self.resume(issue, attempt, cause.reason).await?;
         match started {
-            LaneStart::Started | LaneStart::Exhausted => settle(WorkState::Done, None).await?,
+            LaneStart::Started => settle(WakeOutcome::Resumed).await?,
+            LaneStart::Exhausted => settle(WakeOutcome::LaneExhausted).await?,
             LaneStart::Refused { permanent: true } => {
-                settle(WorkState::Failed, Some(AlertStatus::NeedsDecision)).await?;
+                settle(WakeOutcome::ResumeRefused).await?;
             }
             LaneStart::Refused { permanent: false } | LaneStart::Unknown | LaneStart::Busy => {}
         }

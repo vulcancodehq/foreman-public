@@ -10,6 +10,7 @@ pub mod error;
 pub mod gates;
 pub mod github;
 pub mod health;
+pub mod inspect;
 pub mod judge;
 pub mod notify;
 pub mod scope;

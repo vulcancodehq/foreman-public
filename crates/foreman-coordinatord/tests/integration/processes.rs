@@ -6,16 +6,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use foreman_coordinatord::CoordError;
 use foreman_coordinatord::config::{CoordinatorConfig, JudgeConfig, JudgeOverride};
 use foreman_coordinatord::control::{self, ControlOp};
+use foreman_coordinatord::engine::Mode;
 use foreman_coordinatord::judge::{
     JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge,
 };
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_coordinatord::services::{Events, Services};
 use foreman_coordinatord::state::Reservation;
+use foreman_ipc::IpcError;
 use foreman_protocol::{
-    FrameReader, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse, write_json_frame,
+    ERR_INVALID_PARAMS, FrameReader, HarnessKind, MAX_CONTROL_FRAME_BYTES, RpcRequest, RpcResponse,
+    write_json_frame,
 };
 use foreman_runtime::{ProcessIdentity, list_live_pgid_members, process_start_time_ns};
 use foreman_test_support::{HANG_GUARD, TestGitRepo, create_fifo};
@@ -313,6 +317,34 @@ fn the_control_socket_drains_and_stops_the_running_engine() {
     world.rt.block_on(async {
         let serving = tokio::spawn(control::serve(server, Arc::clone(&engine), shutdown));
         let call = async |op| control::call(&socket, op).await.unwrap();
+        for (params, issues) in [(json!(null), 0), (json!({}), 0), (json!({"issue": 42}), 1)] {
+            let report = control::call_with_params(&socket, ControlOp::Inspect, params).await;
+            let budgets = &report.unwrap()["budgets"];
+            assert_eq!(budgets["issues"].as_array().unwrap().len(), issues);
+        }
+        let issue = json!({"issue": 42});
+        for (op, params) in [
+            (ControlOp::Inspect, json!({"issue": "bad"})),
+            (ControlOp::Inspect, json!({"issue": -1})),
+            (ControlOp::Inspect, json!({"unknown": 1})),
+            (ControlOp::Inspect, json!("bad")),
+            (ControlOp::Inspect, json!([42])),
+            (ControlOp::Inspect, json!([])),
+            (ControlOp::Status, issue.clone()),
+            (ControlOp::Drain, issue.clone()),
+            (ControlOp::Undrain, issue.clone()),
+            (ControlOp::EmergencyStop, issue),
+        ] {
+            let refused = control::call_with_params(&socket, op, params).await;
+            let Err(CoordError::Ipc(error)) = refused else {
+                panic!("{op:?} accepted its parameters");
+            };
+            assert!(
+                matches!(&*error, IpcError::Remote { code, .. } if code == ERR_INVALID_PARAMS),
+                "{op:?}: {error}"
+            );
+        }
+        assert_eq!(engine.mode(), Mode::Running);
         assert_eq!(call(ControlOp::Drain).await["draining"], true);
         assert_eq!(call(ControlOp::Undrain).await["draining"], false);
         assert_eq!(call(ControlOp::EmergencyStop).await["stopped_at"], NOW);
@@ -362,9 +394,31 @@ fn a_command_prints_only_its_result_to_stdout() {
             .stderr(Stdio::piped());
         command
     };
-    let status = command("status").output().unwrap();
-    assert_eq!(status.status.code(), Some(2));
-    assert!(status.stdout.is_empty() && !status.stderr.is_empty());
+    let engine = Arc::new(world.started());
+    let socket = world.config().control_socket();
+    let server = world.rt.block_on(async { control::bind(&socket) }).unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    let serving = control::serve(server, Arc::clone(&engine), shutdown);
+    let serving = world.rt.spawn(serving);
+    for issue in [None, Some("42")] {
+        let mut inspect = command("inspect");
+        inspect.args(issue.iter().flat_map(|issue| ["--issue", issue]));
+        let output = inspect.output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["mode"], "running");
+        let issues = report["budgets"]["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), usize::from(issue.is_some()));
+    }
+    stop.send_replace(true);
+    world.rt.block_on(serving).unwrap().unwrap();
+    world.rt.block_on(engine.state().shutdown()).unwrap();
+    drop(engine);
+    for name in ["status", "inspect"] {
+        let offline = command(name).output().unwrap();
+        assert_eq!(offline.status.code(), Some(2), "{name}");
+        assert!(offline.stdout.is_empty() && !offline.stderr.is_empty());
+    }
 
     let mut judge = Command::new("/bin/cat")
         .stdin(Stdio::piped())

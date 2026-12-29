@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::{Admitted, Engine, Pass, Start, log_declined};
 use crate::error::{CoordError, CoordResult};
 use crate::gates::GateHit;
-use crate::notify::{Alert, AlertStatus};
+use crate::notify::{Alert, AlertReason, AlertStatus};
 use crate::state::{LaneJob, LaneJobState, Reservation};
 
 const LAUNCH_SETTLE_SECS: i64 = 600;
@@ -106,7 +106,8 @@ impl Engine {
             return Ok(());
         }
         let lanes = self.services.lanes().await?;
-        self.end_lane(&job, &lanes, "lane-wall").await
+        let cause = ("lane-wall", AlertReason::LaneWallExceeded);
+        self.end_lane(&job, &lanes, cause).await
     }
 
     pub(super) async fn enforce_review_allowance(&self, pass: &Pass) -> CoordResult<()> {
@@ -120,15 +121,23 @@ impl Engine {
         if spent <= job.review_allowance as usize {
             return Ok(());
         }
-        self.end_lane(&job, &pass.lanes, "reviews").await
+        let cause = ("reviews", AlertReason::ReviewRoundsExhausted);
+        self.end_lane(&job, &pass.lanes, cause).await
     }
 
-    async fn end_lane(&self, job: &LaneJob, lanes: &[RepoLaneRow], cause: &str) -> CoordResult<()> {
+    async fn end_lane(
+        &self,
+        job: &LaneJob,
+        lanes: &[RepoLaneRow],
+        (cause, reason): (&str, AlertReason),
+    ) -> CoordResult<()> {
         let Some(lane) = lane_of_job(job, lanes).filter(|lane| occupies_slot(lane.state)) else {
             return Ok(());
         };
         let source = format!("lane:{}", lane.attempt_id);
-        let alert = Alert::new(AlertStatus::BudgetExhausted, source, cause).issue(job.issue);
+        let alert = Alert::new(AlertStatus::BudgetExhausted, source, cause)
+            .reason(reason)
+            .issue(job.issue);
         self.state.raise(alert, self.now()).await?;
         self.services.stop(&lane.attempt_id).await
     }
@@ -193,17 +202,17 @@ impl Engine {
             return Ok(false);
         }
         let lane = valid_foreman_block(&issue.live.issue.body).and_then(|block| block.lane);
-        let status = match lane {
-            None => Some(AlertStatus::NeedsDecision),
-            Some(lane) => gate_status(pass.gate.check(lane.touches.iter().map(String::as_str))),
+        let refusal = match lane {
+            None => Some((AlertStatus::NeedsDecision, AlertReason::LaneBlockMissing)),
+            Some(lane) => gate_status(pass.gate.check(lane.touches.iter().map(String::as_str)))
+                .map(|status| (status, AlertReason::GatedTouches)),
         };
-        if let Some(status) = status {
-            self.hold(issue, "launch", status).await?;
+        if let Some(refusal) = refusal {
+            self.hold(issue, "launch", refusal).await?;
             return Ok(false);
         }
         if !self.episode_is_active(issue).await? {
-            self.hold(issue, "episode", AlertStatus::NeedsDecision)
-                .await?;
+            self.hold_inactive_episode(issue).await?;
             return Ok(false);
         }
         let reviewer = self.reviewer_family().await?;
@@ -214,8 +223,8 @@ impl Engine {
         {
             Ok(Some(preview)) if implements_apart_from(reviewer, &preview.route) => Ok(true),
             Ok(Some(_)) => {
-                self.hold(issue, "route", AlertStatus::NeedsDecision)
-                    .await?;
+                let conflict = (AlertStatus::NeedsDecision, AlertReason::RouteConflict);
+                self.hold(issue, "route", conflict).await?;
                 Ok(false)
             }
             Ok(None) => Ok(false),
@@ -231,12 +240,17 @@ impl Engine {
         &self,
         issue: &Admitted,
         step: &str,
-        status: AlertStatus,
+        (status, reason): (AlertStatus, AlertReason),
     ) -> CoordResult<()> {
         let source = format!("{step}:{}", issue.number());
         let alert = issue.alert(status, source, &issue.live.revision);
-        self.state.raise(alert, self.now()).await?;
+        self.state.raise(alert.reason(reason), self.now()).await?;
         Ok(())
+    }
+
+    pub(super) async fn hold_inactive_episode(&self, issue: &Admitted) -> CoordResult<()> {
+        let inactive = (AlertStatus::NeedsDecision, AlertReason::EpisodeInactive);
+        self.hold(issue, "episode", inactive).await
     }
 
     async fn launch(&self, pass: &Pass, issue: &Admitted) -> CoordResult<bool> {

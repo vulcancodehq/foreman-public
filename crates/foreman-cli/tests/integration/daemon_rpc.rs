@@ -1,16 +1,17 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use foreman_contract::schema::{validate_command_error, validate_command_result};
+use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{
     EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, FrameReader, MAX_CONTROL_FRAME_BYTES, RpcError,
     RpcRequest, RpcResponse, write_json_frame,
 };
-use foreman_test_support::{ChildGuard, MockUnixRpcServer};
+use foreman_test_support::{ChildGuard, MockUnixRpcServer, TestGitRepo};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -661,14 +662,19 @@ fn host_routes_list_summaries_and_confirm_full_entries() -> Result<(), Box<dyn s
 
 #[test]
 fn refine_brief_outputs_match_the_command_schema() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockUnixRpcServer::start("refine.sock", |op, params| match op {
+    let dir = TempDir::new()?;
+    let draft_path = dir.path().join("state/drafts/1.md");
+    let context_path = draft_path.with_extension("ctx.json");
+    let context = brief_context(&"a".repeat(40));
+    let brief_draft_path = draft_path.clone();
+    let server = MockUnixRpcServer::start("refine.sock", move |op, params| match op {
         "refine.brief" if params["issue"] == 2 => Ok(json!({
             "action": "refused", "issue": 2, "reasons": ["not refinable"]
         })),
         "refine.brief" => {
             let issue = &params["issue"];
             let mut brief = json!({
-                "version": 1, "repo": "acme/app", "draft_path": "draft.md",
+                "version": 1, "repo": "acme/app", "draft_path": brief_draft_path,
                 "issue": {"number": issue, "title": "Work", "state": "open"},
                 "main": "a".repeat(40), "truncated": false,
                 "lane": {"base": "b".repeat(40)},
@@ -688,6 +694,7 @@ fn refine_brief_outputs_match_the_command_schema() -> Result<(), Box<dyn std::er
             });
             if issue != 4 {
                 response["checkout_path"] = json!("/checkout");
+                response["context"] = context.clone();
                 response["assignments"] = json!({
                     "drafter": "Draft {{brief_path}}",
                     "verifier": "Verify {{brief_path}}",
@@ -698,7 +705,6 @@ fn refine_brief_outputs_match_the_command_schema() -> Result<(), Box<dyn std::er
         }
         _ => Err(RpcError::new("unknown_op", op)),
     });
-    let dir = TempDir::new()?;
     for (issue, to_file, exit) in [
         ("4", false, EXIT_OK),
         ("4", true, EXIT_USAGE_OR_ERROR),
@@ -735,6 +741,15 @@ fn refine_brief_outputs_match_the_command_schema() -> Result<(), Box<dyn std::er
             assert_eq!(result["validate_visual"], issue == "3", "validate_visual");
             let receipt = result.as_object_mut().unwrap();
             receipt.remove("validate_visual");
+            assert_eq!(receipt.remove("context_path"), Some(json!(context_path)));
+            let mode = fs::metadata(&context_path)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let mut expected = brief_context(&"a".repeat(40));
+            let leftover = fs::read(&draft_path).ok();
+            expected["initial_draft_sha256"] = json!(leftover.map(|bytes| sha256_hex(&bytes)));
+            let written: Value = serde_json::from_slice(&fs::read(&context_path)?)?;
+            assert_eq!(written, expected);
+            fs::write(&draft_path, "earlier attempt")?;
             for role in ["drafter", "verifier", "correction"] {
                 let expected = dir.path().join(format!("{issue}.{role}.md"));
                 assert_eq!(
@@ -746,6 +761,247 @@ fn refine_brief_outputs_match_the_command_schema() -> Result<(), Box<dyn std::er
             validate_command_result("refine", &result)?;
         }
     }
+    Ok(())
+}
+
+const OFFLINE_ISSUE_BODY: &str =
+    "## Goal\nLoad.\n\n## Done when\n- [ ] It loads.\n\n## Choices made\n- Keep the format.\n";
+
+fn brief_context(main: &str) -> Value {
+    json!({
+        "repo": "acme/app", "issue": 1, "issue_type": "Bug", "body": OFFLINE_ISSUE_BODY,
+        "body_revision": sha256_hex(OFFLINE_ISSUE_BODY.as_bytes()), "main": main,
+        "design": false, "visual_qa": null, "unsupported_commands": ["docker *"],
+        "initial_draft_sha256": null
+    })
+}
+
+fn offline_draft(base: &str, extra_choices: &str, touches: &str) -> String {
+    format!(
+        "## Choices made\n- Keep the format.\n- Refinement path: bug\n{extra_choices}- Done-when coverage:\n  - Item 1: the loader\n\n## Foreman\n```yaml\nlane:\n  base: \"{base}\"\n  touches: [{touches}]\n  reads: []\n  resources: []\n  run_surface: none\n```\n"
+    )
+}
+
+#[test]
+fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let repo = TestGitRepo::empty();
+    for path in [
+        "docs/a.md",
+        "docs/deep/b.md",
+        ".github/workflows/ci.yml",
+        ":notes",
+    ] {
+        repo.write_file(path, b"text");
+    }
+    let main = repo.commit_all("initial");
+    fs::remove_file(repo.work_dir.join("docs/a.md"))?;
+    repo.write_file("only-in-working-copy.md", b"text");
+    let absent = format!("abcdef1{}", "0".repeat(33));
+    for name in ["abcdef1", &absent] {
+        repo.git(&["update-ref", &format!("refs/{name}"), &main]);
+    }
+    let checkout = repo.work_dir.to_str().ok_or("UTF-8 checkout")?;
+
+    let dir = TempDir::new()?;
+    let [context, unknown, short, broken, draft] = [
+        "c.json",
+        "unknown.json",
+        "short.json",
+        "broken.json",
+        "d.md",
+    ]
+    .map(|name| dir.path().join(name));
+    fs::write(&context, brief_context(&main).to_string())?;
+    fs::write(&unknown, brief_context(&absent).to_string())?;
+    fs::write(&short, brief_context("abcdef1").to_string())?;
+    fs::write(&broken, "{\"repo\": 1}")?;
+    let run = |context: &Path, draft: &Path, checkout: &str| {
+        Command::new(foreman_bin())
+            .env("FOREMAN_SOCKET", dir.path().join("absent.sock"))
+            .args(["--json", "refine", "validate-draft", "--checkout", checkout])
+            .arg("--brief")
+            .arg(context)
+            .arg("--draft")
+            .arg(draft)
+            .output()
+    };
+    let plan = "- Evidence plan (bug): the loader test fails first\n- New file: `new.md`\n";
+    let valid = offline_draft(
+        &main,
+        plan,
+        "docs, docs/a.md, docs/deep/b.md, new.md, ':notes'",
+    );
+    let flawed = offline_draft(
+        &main,
+        "- Run docker build.\n",
+        "only-in-working-copy.md, .github/workflows/ci.yml",
+    );
+    for (name, context, text, findings, warnings) in [
+        ("valid", &context, valid.clone(), &[][..], &[][..]),
+        (
+            "independent defects",
+            &context,
+            format!("{flawed}\n## Goal\nLoad faster.\n"),
+            &["Evidence plan (bug)", "Goal", "lane-path-missing"],
+            &["workflow-founder-push", "unsupported-command"],
+        ),
+        (
+            "unparsed",
+            &context,
+            "## Choices made\n".to_owned(),
+            &["Choices made", "Foreman", "yaml"],
+            &[],
+        ),
+        ("no commit", &unknown, valid, &[], &["lane-path-unverified"]),
+    ] {
+        fs::write(&draft, text)?;
+        let output = run(context, &draft, checkout)?;
+        let exit = [EXIT_FINDINGS, EXIT_OK][usize::from(findings.is_empty())];
+        assert_eq!(output.status.code(), Some(exit), "{name}: {output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout)?;
+        validate_command_result("refine", &result)?;
+        assert_eq!(result["valid"], findings.is_empty(), "{name}");
+        for (field, expected) in [("findings", findings), ("warnings", warnings)] {
+            let actual = result[field].as_array().ok_or(field)?;
+            assert_eq!(actual.len(), expected.len(), "{name}: {actual:?}");
+            for text in expected {
+                let mut found = actual.iter().filter_map(Value::as_str);
+                assert!(found.any(|entry| entry.contains(text)), "{name}: {text}");
+            }
+        }
+        assert_ne!(result["deferred_checks"], json!([]), "{name}");
+    }
+
+    let missing = dir.path().join("missing");
+    let missing_dir = missing.to_str().ok_or("UTF-8 path")?;
+    let plain_dir = dir.path().to_str().ok_or("UTF-8 path")?;
+    let git_dir = repo.work_dir.join(".git");
+    let git_dir = git_dir.to_str().ok_or("UTF-8 path")?;
+    let [fake, nested] = [dir.path().join("fake"), repo.work_dir.join("nested")];
+    for path in [&fake, &nested] {
+        fs::create_dir_all(path.join(".git"))?;
+    }
+    let [fake, nested] = [&fake, &nested].map(|path| path.to_string_lossy());
+    for (name, context, draft, checkout) in [
+        ("malformed brief", &broken, &draft, checkout),
+        ("abbreviated commit", &short, &draft, checkout),
+        ("missing brief", &missing, &draft, checkout),
+        ("missing draft", &context, &missing, checkout),
+        ("relative checkout", &context, &draft, "work"),
+        ("missing checkout", &context, &draft, missing_dir),
+        ("not a checkout", &context, &draft, plain_dir),
+        ("Git directory", &context, &draft, git_dir),
+        ("fake .git", &context, &draft, &fake),
+        ("fake .git in a repository", &context, &draft, &nested),
+    ] {
+        let output = run(context, draft, checkout)?;
+        assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn refine_apply_refuses_a_draft_from_another_attempt() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let draft = dir.path().join("1.md");
+    let context_path = draft.with_extension("ctx.json");
+    let mut valid = brief_context(&"a".repeat(40));
+    let unbound = valid.to_string();
+    let digest = sha256_hex(b"first attempt");
+    valid["initial_draft_sha256"] = json!(digest);
+    let context = valid.to_string();
+    let with = |field: &str, value: Value| {
+        let mut context = valid.clone();
+        context[field] = value;
+        context.to_string()
+    };
+    let corrupt = [
+        "{".to_owned(),
+        with("initial_draft_sha256", json!("bad")),
+        with("initial_draft_sha256", json!(digest.to_uppercase())),
+        context.replace(&format!("\"initial_draft_sha256\":\"{digest}\","), ""),
+        context.replace("\"visual_qa\":null", "\"visual_qa\":{}"),
+        with("issue", json!(0)),
+        with("main", json!("abcdef1")),
+        with("body", json!("Another body")),
+    ];
+    for text in &corrupt {
+        assert_ne!(*text, context);
+    }
+    let non_utf8 = context.replace("Load.", "Lo?d.").into_bytes();
+    let non_utf8 = non_utf8
+        .into_iter()
+        .map(|byte| if byte == b'?' { 0xff } else { byte });
+    let mut corrupt: Vec<_> = corrupt.map(String::into_bytes).into();
+    corrupt.push(non_utf8.collect());
+    let server = MockUnixRpcServer::start("attempt.sock", |op, _| {
+        Err(RpcError::new("refine.apply", op))
+    });
+    let apply = |target: &str, flag: &str, draft: &Path| {
+        Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .arg("refine")
+            .args(target.split(' '))
+            .args([flag, "--apply"])
+            .arg(draft)
+            .output()
+    };
+    let reached_daemon = || !std::mem::take(&mut *server.captured.lock().unwrap()).is_empty();
+    let rows = [
+        ("", "first attempt", "acme/app 1", "refine.apply"),
+        (&unbound, "first attempt", "acme/app 1", "refine.apply"),
+        (&context, "first attempt", "acme/app 1", "draft-leftover"),
+        (&context, "revised", "Acme/App 1", "refine.apply"),
+        (&context, "revised", "acme/app 2", "draft-mismatch"),
+        (&context, "revised", "acme/other 1", "draft-mismatch"),
+    ]
+    .map(|(context, text, target, rule)| (context.as_bytes(), text, target, Some(rule)));
+    let corrupt = corrupt
+        .iter()
+        .map(|context| (context.as_slice(), "first attempt", "acme/app 1", None));
+    for (context, text, target, rule) in rows.into_iter().chain(corrupt) {
+        let refused = rule.is_some_and(|rule| rule.starts_with("draft-"));
+        let exit = if refused {
+            EXIT_FINDINGS
+        } else {
+            EXIT_USAGE_OR_ERROR
+        };
+        fs::write(&draft, text)?;
+        if !context.is_empty() {
+            fs::write(&context_path, context)?;
+        }
+        for flag in ["--dry-run", "--diff"] {
+            let output = apply(target, flag, &draft)?;
+            let case = format!("{target} {text} {flag}: {output:?}");
+            assert_eq!(output.status.code(), Some(exit), "{case}");
+            assert!(rule.is_none_or(|rule| case.contains(rule)), "{case}");
+            assert_eq!(reached_daemon(), rule == Some("refine.apply"), "{case}");
+            assert_eq!(fs::read_to_string(&draft)?, text, "{case}");
+        }
+    }
+
+    let target = dir.path().join("target.json");
+    fs::write(&target, &context)?;
+    for linked in [target, dir.path().join("absent.json")] {
+        fs::remove_file(&context_path)?;
+        symlink(&linked, &context_path)?;
+        let output = apply("acme/app 1", "--dry-run", &draft)?;
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "{linked:?}"
+        );
+        assert!(!reached_daemon(), "{linked:?}");
+    }
+    fs::remove_file(&context_path)?;
+    fs::write(&context_path, &context)?;
+    let alias = dir.path().join("alias.md");
+    symlink(&draft, &alias)?;
+    let output = apply("acme/app 1", "--dry-run", &alias)?;
+    assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
+    assert!(!reached_daemon());
     Ok(())
 }
 

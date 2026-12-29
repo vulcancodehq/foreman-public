@@ -1,21 +1,21 @@
 use crate::core::DaemonCore;
 use crate::rpc_dispatch::call;
+use foreman_contract::refine::{choices, coverage, draft, evidence};
 use foreman_protocol::RpcError;
 use serde_json::Value;
 use std::sync::Arc;
 
+pub(crate) use foreman_contract::refine::visual::{
+    visual_acceptance_matcher, visual_recipes_for_paths,
+};
 pub(crate) use lane::{render_yaml_scalar_quoted, section_bytes, update_current_spec_hash};
-pub(crate) use visual::{visual_acceptance_matcher, visual_recipes_for_paths};
 mod apply;
 mod body_merge;
 mod brief;
 mod brief_context;
-mod choices;
-mod coverage;
-mod draft;
 mod edit;
-mod evidence;
 mod lane;
+mod live_checks;
 mod next;
 mod refresh;
 mod snapshot;

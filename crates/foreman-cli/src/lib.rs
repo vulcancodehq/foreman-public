@@ -192,7 +192,7 @@ enum Command {
     /// File or link a cross-repository dependency issue under an organization intake grant.
     IssueIntake(IssueIntakeArgs),
     /// Select refinement candidates, build drafting briefs, validate/apply drafts, or refresh bases.
-    Refine(RefineArgs),
+    Refine(Box<RefineArgs>),
     /// Issue/claim/import performance tickets, open post-merge verifications, or refresh PR decisions.
     Measure(MeasureArgs),
     /// Detect git checkout/origin/branch context and optional skill arguments locally.
@@ -1692,7 +1692,7 @@ fn dispatch(
         Command::Retire(args) => run_retire(rpc, args),
         Command::Design(args) => run_design(rpc, args),
         Command::IssueIntake(args) => run_issue_intake(rpc, args),
-        Command::Refine(args) => run_refine(rpc, args),
+        Command::Refine(args) => run_refine(rpc, *args),
         Command::Measure(args) => run_measure(rpc, args),
         Command::Context(args) => run_context(rpc.json, args),
         Command::Skills { action } => skills::run(rpc.json, action),

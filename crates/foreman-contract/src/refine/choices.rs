@@ -1,6 +1,6 @@
 use super::draft::CHOICES_AFTER_DECISION_PREFIXES;
-use crate::tracker_body::outside_fences;
-use foreman_contract::body::{
+use crate::body::outside_fences;
+use crate::body::{
     FenceIndent, FenceLine, FenceScanner, heading_matches, headings, normalize_lines,
 };
 use foreman_protocol::refine_measure::unwrap_label;
@@ -31,7 +31,7 @@ const DETAIL_LABELS: [&str; 4] = [
     "post-merge:",
 ];
 
-pub(super) fn is_decision_heading(text: &str) -> bool {
+pub fn is_decision_heading(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.starts_with("decision needed,")
         || lower.starts_with("decision,")
@@ -39,13 +39,13 @@ pub(super) fn is_decision_heading(text: &str) -> bool {
 }
 
 /// Drops blank lines at both ends and trailing space, but keeps the indent of the first line.
-pub(super) fn trim_blank_lines(text: &str) -> &str {
+pub fn trim_blank_lines(text: &str) -> &str {
     let text = text.trim_end();
     let blank = &text[..text.len() - text.trim_start().len()];
     &text[blank.rfind(['\n', '\r']).map_or(0, |end| end + 1)..]
 }
 
-pub(super) fn own_section_text(body: &str, name: &str) -> Option<String> {
+pub fn own_section_text(body: &str, name: &str) -> Option<String> {
     let hs = headings(body);
     let heading = hs
         .iter()
@@ -68,7 +68,7 @@ pub(super) fn own_section_text(body: &str, name: &str) -> Option<String> {
     Some(trim_blank_lines(&own).to_owned())
 }
 
-pub(super) fn outside_code_spans(text: &str) -> String {
+pub fn outside_code_spans(text: &str) -> String {
     let mut fenced = FenceScanner::new(FenceIndent::CommonMark);
     let without_fences = normalize_lines(text)
         .into_iter()
@@ -124,7 +124,7 @@ pub(super) fn outside_code_spans(text: &str) -> String {
     visible
 }
 
-pub(super) fn choice_bullets_raw(text: &str) -> Vec<String> {
+pub fn choice_bullets_raw(text: &str) -> Vec<String> {
     let mut bullets: Vec<String> = Vec::new();
     let mut indent: Option<usize> = None;
     let mut fenced = FenceScanner::new(FenceIndent::Any);
@@ -163,7 +163,7 @@ pub(super) fn choice_bullets_raw(text: &str) -> Vec<String> {
     bullets
 }
 
-pub(super) fn parse_unordered_bullet(line: &str) -> Option<(usize, &str)> {
+pub fn parse_unordered_bullet(line: &str) -> Option<(usize, &str)> {
     let ind = line
         .bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
@@ -205,7 +205,7 @@ fn canonical_label(text: &str) -> Option<String> {
 }
 
 /// Removes emphasis and code marks around the labels that apply and later readers of the body match.
-pub(super) fn canonicalize_labels(lines: &mut [String]) {
+pub fn canonicalize_labels(lines: &mut [String]) {
     let mut fenced = FenceScanner::new(FenceIndent::Any);
     for line in lines {
         if fenced.is_fenced(line) {
@@ -223,7 +223,7 @@ fn is_provenance_line(line: &str) -> bool {
     line.starts_with("Source:") || line.starts_with("Filed on ")
 }
 
-pub(super) fn provenance_lines(text: &str) -> impl Iterator<Item = String> {
+pub fn provenance_lines(text: &str) -> impl Iterator<Item = String> {
     let mut fenced = FenceScanner::new(FenceIndent::Any);
     normalize_lines(text)
         .into_iter()
@@ -303,7 +303,7 @@ fn collapsed_bullets(text: &str) -> Vec<String> {
 }
 
 /// The recorded choices, without the coverage map that each draft replaces.
-pub(super) fn existing_choices(section: &str) -> Vec<String> {
+pub fn existing_choices(section: &str) -> Vec<String> {
     let mut lines = normalize_lines(section);
     canonicalize_labels(&mut lines);
     let mut bullets = collapsed_bullets(&lines.join("\n"));
@@ -311,7 +311,7 @@ pub(super) fn existing_choices(section: &str) -> Vec<String> {
     bullets
 }
 
-pub(super) fn classify_choices(existing: &str, draft: &str) -> (RefineChoiceChanges, Vec<String>) {
+pub fn classify_choices(existing: &str, draft: &str) -> (RefineChoiceChanges, Vec<String>) {
     let before = existing_choices(existing);
     let after = collapsed_bullets(draft);
     let after_set: HashSet<&str> = after.iter().map(String::as_str).collect();
@@ -430,7 +430,7 @@ fn opposed_bigrams(kept: &str, added: &str) -> bool {
     false
 }
 
-pub(super) fn contradiction_gaps(choices: &RefineChoiceChanges) -> Vec<RefineDraftGap> {
+pub fn contradiction_gaps(choices: &RefineChoiceChanges) -> Vec<RefineDraftGap> {
     let mut out = Vec::new();
     for kept in &choices.kept {
         for added in &choices.added {

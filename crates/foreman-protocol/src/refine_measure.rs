@@ -332,6 +332,42 @@ pub struct RefineBriefResult {
     pub assignments: Option<RefineAssignmentTemplates>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<RefineBriefContext>,
+}
+
+/// Private facts of one drafting attempt, kept beside its draft for offline checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefineBriefContext {
+    pub repo: String,
+    pub issue: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub issue_type: Option<String>,
+    pub body: String,
+    pub body_revision: String,
+    /// Full SHA of the default-branch commit that the brief pins.
+    pub main: String,
+    pub design: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub visual_qa: Option<Value>,
+    pub unsupported_commands: Vec<String>,
+    /// SHA-256 of the draft that an earlier attempt left. Only the CLI sets it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub initial_draft_sha256: Option<String>,
+}
+
+/// Result of `foreman refine validate-draft`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefineDraftValidation {
+    pub issue: u64,
+    pub valid: bool,
+    pub findings: Vec<String>,
+    pub gaps: Vec<RefineDraftGap>,
+    pub warnings: Vec<String>,
+    /// Checks that only the daemon's preview and apply can decide.
+    pub deferred_checks: Vec<String>,
 }
 
 /// Request parameters for `refine.apply`.

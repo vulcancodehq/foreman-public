@@ -5,11 +5,13 @@ mod hold;
 mod markers;
 mod sections;
 
-pub(crate) use foreman_contract::body::{done_when_items, has_matching_quote, outside_fences};
+pub(crate) use foreman_contract::body::{done_when_items, outside_fences};
+
+#[cfg(test)]
+use foreman_contract::refine::coverage::has_live_decision_amendment;
 
 pub(crate) use amendments::{
     DetectedAmendment, added_amendments, amendment_notices, amendment_refusals,
-    has_live_decision_amendment,
 };
 pub(crate) use append::{
     AppendInput, plan_append_decision, plan_append_question, plan_migrate_question,

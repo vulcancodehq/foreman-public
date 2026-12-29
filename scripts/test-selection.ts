@@ -148,6 +148,10 @@ const inventoryTests = [
     ],
   },
   {
+    prefix: "crates/foreman-contract/src/refine/",
+    tests: ["test/prose-consistency.test.ts"],
+  },
+  {
     prefix: "crates/foreman-contract/src/lint/",
     tests: ["test/coordinator-enforcers.test.ts"],
   },

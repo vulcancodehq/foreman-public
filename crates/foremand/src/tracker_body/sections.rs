@@ -1,28 +1,7 @@
 use foreman_contract::body::{Heading, heading_matches, headings};
+pub(crate) use foreman_contract::refine::lane::line_starts;
 
 use crate::refine::render_yaml_scalar_quoted;
-
-pub(crate) fn line_starts(body: &str) -> Vec<usize> {
-    let b = body.as_bytes();
-    let mut starts = vec![0usize];
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\r' {
-            i += if i + 1 < b.len() && b[i + 1] == b'\n' {
-                2
-            } else {
-                1
-            };
-            starts.push(i);
-        } else if b[i] == b'\n' {
-            i += 1;
-            starts.push(i);
-        } else {
-            i += 1;
-        }
-    }
-    starts
-}
 
 pub(crate) fn newline_of(body: &str) -> &'static str {
     let b = body.as_bytes();

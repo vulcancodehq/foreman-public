@@ -1,16 +1,17 @@
 use super::body_merge::{MergedDraft, merge_draft_into_body};
-use super::choices::{classify_choices, contradiction_gaps, own_section_text};
 use super::coverage::coverage_gaps;
-use super::draft::{DraftReading, ParsedDraft, is_valid_dated_decision_heading, parse_draft};
+use super::draft::{DraftReading, ParsedDraft, parse_draft};
 use super::edit::{
     check_live_record_exclusion, check_live_revision, empty_refine_result, extend_unique,
     has_spec_label, no_config, promote_labels, publish_body, record_gap_findings,
 };
 use super::evidence::{
-    design_extension_gaps, design_issue_exists, design_needed_gaps, draft_structural_gaps, is_bug,
-    lane_path_gaps, preflight_warnings, refinement_path, touch_scope,
+    draft_structural_gaps, is_bug, preflight_warnings, refinement_path, touch_scope,
 };
 use super::lane::is_lane_base;
+use super::live_checks::{
+    design_extension_gaps, design_issue_exists, design_needed_gaps, is_owned_design, lane_path_gaps,
+};
 use super::snapshot::{
     apply_live_record_to_snapshot_issue, check_goal_scope, ensure_comparison, has_comparison,
     hydrate_visual_evidence, issue_refusal, load_snapshot_and_running, missing_design_scenarios,
@@ -28,16 +29,16 @@ use crate::tracker_body::{added_amendments, amendment_notices, amendment_refusal
 use crate::tracker_ops::{
     check_rev_format, eval_authority, load_issue_for_write, norm_repo, require_pos,
 };
-use foreman_contract::body::{PerformanceObligation, heading_matches, headings};
+use foreman_contract::body::PerformanceObligation;
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::lint::{Severity, lint_snapshot};
 use foreman_contract::planner::state::stale_base_reasons;
+use foreman_contract::refine::check_body_choices;
 use foreman_contract::sha256::sha256_hex;
 use foreman_contract::snapshot::{Issue, Snapshot};
 use foreman_protocol::{
     AuthorityAction, AuthorityCheckParams, AuthorityDecisionKind, RefineAction, RefineApplyParams,
-    RefineChoiceChanges, RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult,
-    StagingReason,
+    RefineDraftGap, RefineGapSection, RefineLabelChanges, RefineResult, StagingReason,
 };
 use foreman_store::{IssueRecord, format_rfc3339_utc};
 use std::collections::HashSet;
@@ -215,12 +216,15 @@ impl ApplyReview<'_> {
             .visual_gaps(&live_issue, design_gaps.is_empty())
             .await?;
         result.gaps = design_gaps;
-        result.gaps.extend(draft_structural_gaps(
-            self.draft,
-            &live_issue,
-            self.cfg,
-            self.snapshot.visual_evidence.as_ref(),
-        ));
+        let policy = self.cfg.visual_qa.as_ref();
+        let evidence = self.snapshot.visual_evidence.as_ref();
+        let owns = |path: &str| {
+            let dir = policy.map(|policy| policy.scenario_dir.as_str());
+            dir.is_some_and(|dir| is_owned_design(path, dir, live_issue.number, evidence))
+        };
+        let bug = is_bug(live_issue.issue_type.as_deref());
+        let structural = draft_structural_gaps(self.draft, bug, policy, &owns);
+        result.gaps.extend(structural);
         result.gaps.extend(visual_gaps);
         if let Some(gap) = self.stale_draft(&result.base).await {
             result.gaps.push(gap);
@@ -235,9 +239,11 @@ impl ApplyReview<'_> {
                 result.base
             )),
         }
-        result
-            .warnings
-            .extend(preflight_warnings(self.draft, &live_issue.body, self.cfg));
+        result.warnings.extend(preflight_warnings(
+            self.draft,
+            &live_issue.body,
+            &self.cfg.lanes,
+        ));
         validate_staging(
             self.core,
             repo,
@@ -304,7 +310,7 @@ impl ApplyReview<'_> {
         let repo = &self.snapshot.repo;
         if check_design
             && self.cfg.design.is_some()
-            && !is_bug(live_issue)
+            && !is_bug(live_issue.issue_type.as_deref())
             && let Some(evidence) = &self.snapshot.visual_evidence
             && !design_issue_exists(self.core, repo, issue).await?
         {
@@ -342,7 +348,12 @@ impl ApplyReview<'_> {
         result: &mut RefineResult,
     ) -> ForemandResult<Option<ApplyEdit>> {
         let draft = self.draft;
-        let Some(choices) = check_body_choices(&live_issue.body, draft, result) else {
+        let Some(choices) = check_body_choices(
+            &live_issue.body,
+            draft,
+            &mut result.findings,
+            &mut result.gaps,
+        ) else {
             return Ok(None);
         };
         let refreshed_at = format_rfc3339_utc(self.core.clock.now_unix());
@@ -425,67 +436,6 @@ fn stale_gap(message: String) -> RefineDraftGap {
         rule: "draft-stale".to_owned(),
         message,
     }
-}
-
-fn check_body_choices(
-    body: &str,
-    draft: &ParsedDraft,
-    result: &mut RefineResult,
-) -> Option<RefineChoiceChanges> {
-    let live_headings = headings(body);
-    let mut ambiguous = false;
-    for name in ["Choices made", "Foreman"] {
-        if live_headings
-            .iter()
-            .filter(|h| h.level == 2 && heading_matches(&h.text, name))
-            .count()
-            > 1
-        {
-            result.findings.push(format!("ambiguous {name} sections"));
-            ambiguous = true;
-        }
-    }
-    if ambiguous {
-        return None;
-    }
-
-    if let Some(dw) = draft.done_when.as_ref()
-        && !draft
-            .decisions
-            .iter()
-            .any(|decision| is_valid_dated_decision_heading(&decision.heading))
-        && own_section_text(body, "Done when").unwrap_or_default() != *dw
-    {
-        result.gaps.push(RefineDraftGap {
-            section: RefineGapSection::DoneWhen,
-            rule: "done-when-decision".to_owned(),
-            message: "changed Done when needs a dated Decision".to_owned(),
-        });
-    }
-
-    let existing = own_section_text(body, "Choices made").unwrap_or_default();
-    let (choices, missing) = classify_choices(&existing, &draft.own_choices);
-    result.findings.extend(missing.into_iter().map(|t| {
-        format!(
-            r#"missing existing choice: "{t}"; keep it or declare a Dropped choice with a reason"#
-        )
-    }));
-
-    let dw_source = draft.done_when.as_ref().map(|dw| {
-        format!(
-            "## Done when
-{dw}"
-        )
-    });
-    let gaps = coverage_gaps(
-        dw_source.as_deref().unwrap_or(body),
-        &draft.own_choices,
-        &draft.lane,
-        body,
-    );
-    extend_unique(&mut result.gaps, gaps);
-    result.gaps.extend(contradiction_gaps(&choices));
-    Some(choices)
 }
 
 fn is_refused(result: &RefineResult) -> bool {

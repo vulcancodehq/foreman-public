@@ -2,7 +2,7 @@
 
 If the draft file is missing, run apply with the expected path to report the unusable draft.
 
-If the verdict calls for structural re-drafting, end the candidate for this wake, keep it in `--tried`, remove it from `--in-progress`, and return to `--next`.
+If the verdict calls for structural re-drafting, end the candidate for this wake, leave its draft file for the next attempt, keep it in `--tried`, remove it from `--in-progress`, and return to `--next`.
 
 If a corrected draft gets a `revise` verdict, end the candidate the same way.
 

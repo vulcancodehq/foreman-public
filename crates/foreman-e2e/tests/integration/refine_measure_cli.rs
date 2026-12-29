@@ -120,6 +120,7 @@ fn check_brief_files(
                 json!(assignment)
             );
             let contents = fs::read_to_string(&assignment)?;
+            assert!(!contents.contains("{{"), "{host} {role}: unfilled");
             for input in [
                 output_path.as_ref(),
                 checkout.to_str().unwrap(),

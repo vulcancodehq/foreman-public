@@ -4,11 +4,11 @@ use super::choices::{
 };
 use super::lane::parse_draft_lane;
 use super::visual::{declared_scenarios, scenario_elements};
-use foreman_contract::body::{
+use crate::body::{
     FenceIndent, FenceLine, FenceScanner, ForemanLane, headings, normalize_lines, parse_decisions,
     section,
 };
-use foreman_contract::schema::is_valid_calendar_date;
+use crate::schema::is_valid_calendar_date;
 use std::collections::HashMap;
 
 const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
@@ -19,7 +19,7 @@ const ALLOWED_DRAFT_SECTIONS: [&str; 5] = [
     "Open questions",
 ];
 
-pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 18] = [
+pub const CHOICES_AFTER_DECISION_PREFIXES: [&str; 18] = [
     "Refinement path:",
     "Evidence plan (",
     "Callers:",
@@ -42,15 +42,15 @@ pub(super) const CHOICES_AFTER_DECISION_PREFIXES: [&str; 18] = [
 
 const READ_ONLY_SECTIONS: [&str; 4] = ["Goal", "Why", "Out of scope", "Production effects"];
 
-pub(super) struct DraftReading {
-    pub(super) draft: Result<ParsedDraft, Vec<String>>,
-    pub(super) design_needed: Vec<String>,
+pub struct DraftReading {
+    pub draft: Result<ParsedDraft, Vec<String>>,
+    pub design_needed: Vec<String>,
     read_only: Vec<(String, String)>,
 }
 
 impl DraftReading {
     /// Names each read-only section whose text differs from the issue's own section.
-    pub(super) fn changed_read_only(&self, body: &str) -> Vec<String> {
+    pub fn changed_read_only(&self, body: &str) -> Vec<String> {
         let settled = |text: &str| {
             let lines = normalize_lines(text);
             let lines: Vec<_> = lines.iter().map(|line| line.trim_end()).collect();
@@ -91,26 +91,26 @@ fn split_read_only(text: &str) -> (String, Vec<(String, String)>) {
     (lines.join("\n"), read_only)
 }
 
-pub(super) struct ParsedDraft {
-    pub(super) choices: String,
-    pub(super) lane: ForemanLane,
-    pub(super) done_when: Option<String>,
-    pub(super) decisions: Vec<DraftDecision>,
-    pub(super) bullets: Vec<String>,
-    pub(super) decision_bullets: Vec<String>,
-    pub(super) scenarios: Vec<(String, Vec<String>)>,
-    pub(super) declared: Vec<String>,
-    pub(super) own_choices: String,
-    pub(super) has_decisions: bool,
-    pub(super) has_open_questions: bool,
+pub struct ParsedDraft {
+    pub choices: String,
+    pub lane: ForemanLane,
+    pub done_when: Option<String>,
+    pub decisions: Vec<DraftDecision>,
+    pub bullets: Vec<String>,
+    pub decision_bullets: Vec<String>,
+    pub scenarios: Vec<(String, Vec<String>)>,
+    pub declared: Vec<String>,
+    pub own_choices: String,
+    pub has_decisions: bool,
+    pub has_open_questions: bool,
 }
 
-pub(super) struct DraftDecision {
-    pub(super) heading: String,
-    pub(super) text: String,
+pub struct DraftDecision {
+    pub heading: String,
+    pub text: String,
 }
 
-pub(super) fn is_valid_dated_decision_heading(text: &str) -> bool {
+pub fn is_valid_dated_decision_heading(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("Decision, ") else {
         return false;
     };
@@ -146,7 +146,7 @@ fn is_valid_draft_decision_heading(text: &str) -> bool {
     is_decision_heading(text)
 }
 
-pub(super) fn parse_draft(text: &str, design_enabled: bool) -> DraftReading {
+pub fn parse_draft(text: &str, design_enabled: bool) -> DraftReading {
     let mut findings: Vec<_> = unclosed_section_fence(text).into_iter().collect();
     let (text, read_only) = split_read_only(text);
     let (draft, design_needed) = parse_editable(&text, design_enabled, &mut findings);
@@ -278,8 +278,7 @@ fn validate_sections(text: &str) -> Vec<String> {
         }
     }
 
-    let level2: Vec<&foreman_contract::body::Heading> =
-        hs.iter().filter(|h| h.level == 2).collect();
+    let level2: Vec<&crate::body::Heading> = hs.iter().filter(|h| h.level == 2).collect();
     let mut sec_counts: HashMap<&str, usize> = HashMap::new();
     for h in &level2 {
         *sec_counts.entry(h.text.as_str()).or_insert(0) += 1;
@@ -335,7 +334,7 @@ fn draft_decisions(
     if parsed_decs
         .questions
         .iter()
-        .any(|q| q.state != foreman_contract::body::QuestionState::Resolved)
+        .any(|q| q.state != crate::body::QuestionState::Resolved)
     {
         findings.push(open_question_finding());
     }

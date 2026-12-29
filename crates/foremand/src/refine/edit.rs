@@ -3,9 +3,9 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{GitHubGateway, LiveIssue, body_conflict, github_step};
 use crate::tracker_body::body_revision;
 use crate::tracker_ops::{LabelWrite, verify_live_body_checked, write_label_checked};
-use foreman_protocol::{
-    RefineAction, RefineChoiceChanges, RefineDraftGap, RefineLabelChanges, RefineResult,
-};
+pub(super) use foreman_contract::refine::extend_unique;
+use foreman_contract::refine::gap_finding;
+use foreman_protocol::{RefineAction, RefineChoiceChanges, RefineLabelChanges, RefineResult};
 use foreman_store::IssueRecord;
 use serde_json::json;
 
@@ -86,16 +86,7 @@ pub(super) fn check_live_revision(
     reason
 }
 
-pub(super) fn extend_unique<T: PartialEq>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
-    for item in items {
-        if !list.contains(&item) {
-            list.push(item);
-        }
-    }
-}
-
 pub(super) fn record_gap_findings(result: &mut RefineResult) {
-    let gap_finding = |gap: &RefineDraftGap| format!("{}: {}", gap.section.as_str(), gap.message);
     extend_unique(&mut result.findings, result.gaps.iter().map(gap_finding));
 }
 

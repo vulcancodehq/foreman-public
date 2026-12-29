@@ -1,5 +1,7 @@
 use super::lane::is_lane_base;
-use super::visual::{MAX_SCENARIO_BYTES, MAX_SCENARIOS, load_visual_evidence, scenario_owned_by};
+use super::visual::{
+    MAX_SCENARIO_BYTES, MAX_SCENARIOS, is_design_directory, load_visual_evidence, scenario_owned_by,
+};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
@@ -241,13 +243,6 @@ impl DaemonCore {
         };
         missing_design_scenarios(self, snapshot, &policy.scenario_dir, issue, &[]).await
     }
-}
-
-pub(super) fn is_design_directory(path: &str, scenario_dir: &str, issue: u64) -> bool {
-    path.strip_prefix(&format!("{scenario_dir}/designs/{issue}-"))
-        .is_some_and(|slug| {
-            !slug.is_empty() && !slug.contains('/') && !slug.contains(char::is_whitespace)
-        })
 }
 
 const MAX_TREE_ENTRIES: usize = 2_000;

@@ -2,11 +2,11 @@ use std::collections::HashSet;
 
 use foreman_contract::body::{
     Amendment, AmendmentUnit, AmendmentUnitKind, amendment_units, find_scope_receipt,
-    has_amendment_language, is_live_decision, matching_amendments, normalized_ws_lower,
+    matching_amendments, normalized_ws_lower,
 };
 use foreman_protocol::{AuthorityCheckResult, AuthorityDecisionKind, TrackerFounderNotice};
 
-use super::{done_when_items, format_authority_receipt, has_matching_quote};
+use super::{done_when_items, format_authority_receipt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DetectedAmendment {
@@ -41,16 +41,6 @@ impl From<Amendment> for DetectedAmendment {
     fn from(amendment: Amendment) -> Self {
         Self::new(amendment.item, Some(&amendment.unit), amendment.receipt)
     }
-}
-
-pub(crate) fn has_live_decision_amendment(body: &str, decision_id: &str, item: &str) -> bool {
-    is_live_decision(body, decision_id)
-        && amendment_units(body).into_iter().any(|unit| {
-            unit.id.as_deref() == Some(decision_id)
-                && has_amendment_language(&unit.text)
-                && has_matching_quote(item, &unit.text)
-                && find_scope_receipt(&unit).is_some()
-        })
 }
 
 pub(crate) fn added_amendments(before: &str, after: &str) -> Vec<DetectedAmendment> {

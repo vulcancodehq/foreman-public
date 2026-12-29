@@ -701,7 +701,14 @@ async fn refine_brief_scaffolds_a_draft_from_the_issue() {
         )
         .await
         .unwrap();
+        let context = result.context.unwrap();
+        assert_eq!(context.body, *body);
+        assert_eq!(context.body_revision, sha256_hex(body.as_bytes()));
+        assert_eq!(context.issue_type.as_deref(), Some(issue_type));
+        assert!(context.visual_qa.is_some());
         let brief = result.brief.unwrap();
+        assert_eq!(context.main, VISUAL_BASE);
+        assert_eq!(brief.main, VISUAL_BASE[..7]);
         assert_eq!(brief.issue.issue_type.as_deref(), Some(issue_type));
         assert_eq!(brief.issue.done_when_count, Some(2));
         assert_eq!(brief.issue.existing_choices, choices);

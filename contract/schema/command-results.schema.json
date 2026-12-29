@@ -5116,7 +5116,8 @@
         },
         { "$ref": "#/$defs/refine-brief-payload" },
         { "$ref": "#/$defs/refine-brief-file" },
-        { "$ref": "#/$defs/refine-brief-refused" }
+        { "$ref": "#/$defs/refine-brief-refused" },
+        { "$ref": "#/$defs/refine-draft-validation" }
       ]
     },
     "refine-brief-issue": {
@@ -5353,6 +5354,7 @@
         "action": { "const": "brief" },
         "draft_path": { "type": "string" },
         "brief_path": { "type": "string" },
+        "context_path": { "type": "string" },
         "drafter_assignment_path": { "type": "string" },
         "verifier_assignment_path": { "type": "string" },
         "correction_assignment_path": { "type": "string" },
@@ -5373,6 +5375,30 @@
         "main",
         "reasons",
         "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "refine-draft-validation": {
+      "type": "object",
+      "properties": {
+        "issue": { "type": "integer", "minimum": 1 },
+        "valid": { "type": "boolean" },
+        "findings": { "$ref": "#/$defs/reasons" },
+        "gaps": { "type": "array", "items": { "$ref": "#/$defs/DraftGap" } },
+        "warnings": { "$ref": "#/$defs/reasons" },
+        "deferred_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        }
+      },
+      "required": [
+        "issue",
+        "valid",
+        "findings",
+        "gaps",
+        "warnings",
+        "deferred_checks"
       ],
       "additionalProperties": false
     },

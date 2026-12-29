@@ -7,15 +7,15 @@ use super::edit::no_config;
 use super::evidence::is_bug;
 use super::lane::{is_lane_base, render_yaml_scalar_quoted};
 use super::snapshot::{
-    VisualTree, check_goal_scope, draft_path_for, is_design_directory, issue_refusal,
-    load_snapshot_and_running, resolve_today, short_sha,
+    VisualTree, check_goal_scope, draft_path_for, issue_refusal, load_snapshot_and_running,
+    resolve_today, short_sha,
 };
-use super::visual::{MAX_SCENARIO_BYTES, scenario_owned_by};
+use super::visual::{MAX_SCENARIO_BYTES, is_design_directory, scenario_owned_by};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::snapshot_builder::parse_goal_param;
-use crate::tracker_body::done_when_items;
+use crate::tracker_body::{body_revision, done_when_items};
 use crate::tracker_ops::{norm_repo, require_pos};
 use foreman_contract::body::{FenceIndent, FenceScanner, normalize_lines};
 use foreman_contract::config::{ForemanConfig, VisualQaPolicy};
@@ -23,8 +23,8 @@ use foreman_contract::planner::state::{derive_states, lane_spec, stale_reasons};
 use foreman_contract::planner::{PlanInputs, plan_with_states};
 use foreman_contract::snapshot::{Issue, Snapshot};
 use foreman_protocol::{
-    RefineAssignmentTemplates, RefineBriefAction, RefineBriefIssue, RefineBriefParams,
-    RefineBriefPayload, RefineBriefResult, RefineRunningRow, RefineUnlinkedPr,
+    RefineAssignmentTemplates, RefineBriefAction, RefineBriefContext, RefineBriefIssue,
+    RefineBriefParams, RefineBriefPayload, RefineBriefResult, RefineRunningRow, RefineUnlinkedPr,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -67,7 +67,7 @@ fn recorded_choices(section: &str) -> (String, String, String) {
 
 /// Renders a draft whose blank rows and empty touches stay refused until the drafter fills them.
 fn render_draft_scaffold(issue: &Issue, base: &str, recorded: &str) -> String {
-    let bug = is_bug(issue);
+    let bug = is_bug(issue.issue_type.as_deref());
     let (intro, rest, indent) = recorded_choices(recorded);
     let bullets = choice_bullets_raw(&rest);
     let has = |label: &str| bullets.iter().any(|bullet| bullet.starts_with(label));
@@ -190,6 +190,7 @@ pub async fn handle_refine_brief(
         rendered: None,
         assignments: None,
         checkout_path: None,
+        context: None,
     };
     if let Some(outside) = check_goal_scope(&snapshot, p.goal.as_ref(), p.issue)? {
         return Ok(refuse(vec![outside]));
@@ -228,10 +229,25 @@ pub async fn handle_refine_brief(
         verifier: fill_assignment(VERIFIER_ASSIGNMENT),
         correction: fill_assignment(CORRECTION_ASSIGNMENT),
     };
+    let visual_qa = cfg.visual_qa.as_ref().map(serde_json::to_value);
+    let visual_qa = visual_qa.transpose()?;
+    let context = RefineBriefContext {
+        issue: p.issue,
+        issue_type: issue.issue_type.clone(),
+        body: issue.body.clone(),
+        body_revision: body_revision(&issue.body),
+        main: snapshot.default_branch_sha.clone().unwrap_or_default(),
+        design: cfg.design.is_some(),
+        visual_qa,
+        unsupported_commands: cfg.lanes.unsupported_commands.clone(),
+        initial_draft_sha256: None,
+        repo,
+    };
     Ok(RefineBriefResult {
         issue: p.issue,
         action: RefineBriefAction::Brief,
         reasons: Vec::new(),
+        context: Some(context),
         brief: Some(brief),
         rendered: Some(rendered),
         assignments: Some(assignments),

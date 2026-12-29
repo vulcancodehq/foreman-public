@@ -241,7 +241,7 @@ test("refine prompt retains Rust parser markers without pinning surrounding pros
     ...Object.values(REFINEMENT_MARKERS.labels).map((label) => `${label}:`),
   ])
     assert.ok(prompt.includes(marker), marker);
-  const parserDir = "crates/foremand/src/refine";
+  const parserDir = "crates/foreman-contract/src/refine";
   const parser = readdirSync(parserDir)
     .filter((name) => name.endsWith(".rs"))
     .map((name) => read(`${parserDir}/${name}`))

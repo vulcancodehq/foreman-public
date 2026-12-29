@@ -135,7 +135,7 @@ const cases: {
   },
   {
     name: "Rust refine parser edit",
-    paths: ["crates/foremand/src/refine/draft.rs"],
+    paths: ["crates/foreman-contract/src/refine/draft.rs"],
     expected: [
       "test/prose-consistency.test.ts",
       "test/coordinator-enforcers.test.ts",

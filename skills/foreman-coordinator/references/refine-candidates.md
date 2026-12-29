@@ -20,11 +20,11 @@ Use `--host agy`. `invoke_subagent` takes `TypeName` `self` for drafts and corre
 
 Decide from receipts and subagent replies: each dispute carries evidence and a proposed ruling. Fill quoted prompts with receipt paths.
 
-1. For a re-draft, take `draft_path` from your own refine output, never from the drafter's reply. `rm -f -- <draft_path>` first in plain shell. Start parallel drafters, one per named re-draft, with `Follow "<drafter_assignment_path>".` Do not send a follow-up to the drafter or start a second drafter for the candidate in the same wake.
-2. On return start the verifier with `Follow "<verifier_assignment_path>".`
-3. Preview on pass or small disputes with `--apply <draft_path> --dry-run`. Use `--validate-visual` iff JSON `validate_visual`. Check compact sections/line counts.
-4. Correct once if needed, parallel across drafts. Send `Follow "<correction_assignment_path>". Disputes, findings and rulings follow.` Include those points. Then start a fresh verifier and preview again.
-5. After clean preview apply serially, same scope/validation, with `--verified-sha256 <digest>` from the last `pass`. File [redesigns](refine-exits.md#redesign).
+1. For a re-draft, take `draft_path` from your own refine output, never from the drafter's reply. Leave any draft there for the drafter to revise: `--apply` refuses it unrevised as `draft-leftover`. Start parallel drafters, one per named re-draft, with `Follow "<drafter_assignment_path>".` Do not send a follow-up to the drafter or start a second drafter for the candidate in the same wake.
+2. On return preview with `--apply <draft_path> --dry-run`. Use `--validate-visual` iff JSON `validate_visual`. Check compact sections/line counts.
+3. When the preview is clean or needs only your rulings, start the verifier with `Follow "<verifier_assignment_path>".`
+4. Correct once if needed, parallel across drafts. Send `Follow "<correction_assignment_path>". Disputes, findings and rulings follow.` Include those points. Then preview again and start a fresh verifier.
+5. After a `pass` and a clean preview of the same draft apply serially, same scope/validation, with `--verified-sha256 <digest>` from the last `pass`. File [redesigns](refine-exits.md#redesign).
 
 After a pass with live apply/refresh success, [launch](launch-and-refine.md#launch-once) again. End the wake after that launch pass; do not run a second refinement pass.
 

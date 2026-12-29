@@ -24,6 +24,7 @@ pub mod lint;
 pub mod performance;
 pub mod planner;
 pub mod pr_attention;
+pub mod refine;
 pub mod report;
 pub mod schema;
 pub mod sha256;

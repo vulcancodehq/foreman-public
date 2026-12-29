@@ -4,27 +4,32 @@
 //! Reads draft, parameter, and observation files locally with bounded regular-file/stdin
 //! guards (`<= 1 MiB`) and NEVER passes host file paths to `foremand`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{File, Permissions};
+use std::fs::{DirBuilder, File, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use clap::{ArgGroup, Args, Subcommand};
+use foreman_contract::refine::{leftover_draft, parse_brief_context, validate_draft};
+use foreman_contract::sha256::sha256_hex;
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_ipc::{
     TrustedFileError, current_euid, open_trusted_dir_chain, read_regular_file_bounded,
+    read_regular_file_bounded_nofollow,
 };
 use foreman_protocol::{
     EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, HarnessKind as Host, MeasureAction,
     MeasureClaimParams, MeasureImportParams, MeasureOpenVerificationAction,
     MeasureOpenVerificationParams, MeasureOpenVerificationResult, MeasureRefreshAction,
     MeasureRefreshParams, MeasureRefreshResult, MeasureStage, MeasureTicketParams,
-    MeasureTicketResult, RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefIssue,
-    RefineBriefParams, RefineBriefPayload, RefineBriefResult, RefineChoiceChanges,
-    RefineDisposition, RefineLabelChanges, RefineNextParams, RefineNextResult, RefineRefreshParams,
-    RefineResult, RefineSectionChange,
+    MeasureTicketResult, RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefContext,
+    RefineBriefIssue, RefineBriefParams, RefineBriefPayload, RefineBriefResult,
+    RefineChoiceChanges, RefineDisposition, RefineLabelChanges, RefineNextParams, RefineNextResult,
+    RefineRefreshParams, RefineResult, RefineSectionChange,
 };
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, openat};
@@ -43,11 +48,36 @@ use crate::upgrade::validate_absolute_path;
 
 const MAX_LOCAL_FILE_BYTES: usize = 1024 * 1024;
 
+#[derive(Debug, Subcommand)]
+enum RefineOffline {
+    /// Check a draft against its brief context without contacting the daemon.
+    ValidateDraft(ValidateDraftArgs),
+}
+
 #[derive(Debug, Args)]
+struct ValidateDraftArgs {
+    /// Context file that `--brief-file` reported as `context_path`.
+    #[arg(long, value_name = "CONTEXT_JSON")]
+    brief: String,
+
+    /// Draft file to check (`-` reads stdin).
+    #[arg(long, value_name = "FILE_OR_DASH")]
+    draft: String,
+
+    /// Absolute Git checkout that holds the brief's commit.
+    #[arg(long, value_name = "PATH")]
+    checkout: PathBuf,
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(crate) struct RefineArgs {
+    #[command(subcommand)]
+    offline: Option<RefineOffline>,
+
     /// Repository slug (`owner/repo`).
-    #[arg(value_name = "REPO")]
-    repo: String,
+    #[arg(value_name = "REPO", required = true)]
+    repo: Option<String>,
 
     /// Target issue number (omit when using `--next`).
     #[arg(value_name = "ISSUE")]
@@ -391,13 +421,16 @@ fn refine_exit_code(action: RefineAction) -> i32 {
     }
 }
 
-pub(crate) fn run_refine(rpc: RpcOptions<'_>, args: RefineArgs) -> Result<i32, CliError> {
+pub(crate) fn run_refine(rpc: RpcOptions<'_>, mut args: RefineArgs) -> Result<i32, CliError> {
+    if let Some(RefineOffline::ValidateDraft(args)) = args.offline {
+        return run_validate_draft(rpc.json, &args);
+    }
+    let repo = args.repo.take().unwrap_or_default();
     validate_refine_flags(&args)?;
-    let mut args = args;
     let goal = std::mem::take(&mut args.goal).into_wire()?;
 
     if args.mode.next {
-        return run_refine_next(rpc, args, goal);
+        return run_refine_next(rpc, repo, args, goal);
     }
 
     let issue = args
@@ -406,12 +439,12 @@ pub(crate) fn run_refine(rpc: RpcOptions<'_>, args: RefineArgs) -> Result<i32, C
         .ok_or_else(|| CliError::usage("refine requires --next or a positive <ISSUE> number"))?;
 
     if let Some(spec) = args.mode.apply.take() {
-        return run_refine_apply(rpc, args, issue, spec, goal);
+        return run_refine_apply(rpc, (repo, issue), args, spec, goal);
     }
 
     if args.mode.refresh {
         let params = RefineRefreshParams {
-            repo: args.repo,
+            repo,
             issue,
             expect_revision: args.expect_revision,
             dry_run: args.dry_run,
@@ -423,17 +456,178 @@ pub(crate) fn run_refine(rpc: RpcOptions<'_>, args: RefineArgs) -> Result<i32, C
         return Ok(refine_exit_code(res.action));
     }
 
-    run_refine_brief(rpc, args, issue, goal)
+    run_refine_brief(rpc, (repo, issue), args, goal)
+}
+
+fn run_validate_draft(json_mode: bool, args: &ValidateDraftArgs) -> Result<i32, CliError> {
+    validate_absolute_path("--checkout", &args.checkout)?;
+    require_git_checkout(&args.checkout)?;
+    let context = read_context(Path::new(&args.brief))?
+        .ok_or_else(|| CliError::usage(format!("--brief {} is missing", args.brief)))?;
+    let draft = read_body_file(&args.draft, "--draft")?;
+    let result = validate_draft(&context, &draft, |paths| {
+        pinned_tree(&args.checkout, &context.main, paths)
+    })
+    .map_err(|err| CliError::usage(format!("--brief {}: {err}", args.brief)))?;
+    emit_result(json_mode, &result, || {
+        let verdict = if result.valid { "valid" } else { "invalid" };
+        write_stdout_line(&format!("#{}: {verdict}", result.issue))?;
+        for (mark, lines) in [
+            ("- ", &result.findings),
+            ("warning: ", &result.warnings),
+            ("deferred: ", &result.deferred_checks),
+        ] {
+            for line in lines {
+                write_stdout_line(&format!("{mark}{line}"))?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(if result.valid { EXIT_OK } else { EXIT_FINDINGS })
+}
+
+/// Reads the context at `path` without following a symlink. Only an absent entry gives `None`.
+fn read_context(path: &Path) -> Result<Option<RefineBriefContext>, CliError> {
+    let Some(bytes) = read_if_present(path)? else {
+        return Ok(None);
+    };
+    parse_brief_context(&bytes).map(Some).map_err(|err| {
+        let path = path.display();
+        CliError::usage(format!("{path} is not a brief context: {err}"))
+    })
+}
+
+fn run_git(checkout: &Path, args: &[&str], paths: &BTreeSet<String>) -> io::Result<Output> {
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(key);
+        }
+    }
+    git.env("GIT_NO_LAZY_FETCH", "1")
+        .current_dir(checkout)
+        .args(["--literal-pathspecs", "--no-replace-objects"])
+        .args(args)
+        .args(paths)
+        .output()
+}
+
+/// Refuses a directory that is not the top of a Git work tree, even inside another one.
+fn require_git_checkout(checkout: &Path) -> Result<(), CliError> {
+    if !checkout.is_dir() {
+        return Err(CliError::usage("--checkout is not a directory"));
+    }
+    let args = ["rev-parse", "--is-inside-work-tree", "--show-cdup"];
+    let output = run_git(checkout, &args, &BTreeSet::new())
+        .map_err(|err| CliError::runtime(format!("cannot run git: {err}")))?;
+    if output.status.success() && output.stdout.trim_ascii() == b"true" {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    Err(CliError::usage(format!(
+        "--checkout is not the top of a Git work tree {detail}"
+    )))
+}
+
+/// Maps each of `paths` that Git records at `commit` to whether it is a directory or submodule.
+fn pinned_tree(
+    checkout: &Path,
+    commit: &str,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, bool>, String> {
+    let args = ["ls-tree", "-t", "-z", "--full-tree", commit, "--"];
+    let output = run_git(checkout, &args, paths).map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let entries = listing.split('\0').filter_map(|row| row.split_once('\t'));
+    Ok(entries
+        .filter(|(_, path)| paths.contains(*path))
+        .map(|(meta, path)| {
+            let is_dir = meta.starts_with("040000 ") || meta.starts_with("160000 ");
+            (path.to_owned(), is_dir)
+        })
+        .collect())
+}
+
+/// The context sits beside the draft, so `--apply` finds it without a flag.
+fn context_path_for(draft: &Path) -> PathBuf {
+    draft.with_extension("ctx.json")
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
+    match read_regular_file_bounded_nofollow(path, MAX_LOCAL_FILE_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(TrustedFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(err) => Err(CliError::runtime(err.to_string())),
+    }
+}
+
+/// Records the attempt beside its draft, with the digest of any draft an earlier attempt left.
+fn write_brief_context(
+    result: &RefineBriefResult,
+    brief: &RefineBriefPayload,
+) -> Result<PathBuf, CliError> {
+    let mut context = result
+        .context
+        .clone()
+        .ok_or_else(|| CliError::runtime("daemon refine.brief response missing `context`"))?;
+    let write_error = |err: io::Error| {
+        let draft = &brief.draft_path;
+        CliError::runtime(format!("cannot write the context of {draft}: {err}"))
+    };
+    let draft = std::path::absolute(&brief.draft_path).map_err(write_error)?;
+    context.initial_draft_sha256 = read_if_present(&draft)?.map(|bytes| sha256_hex(&bytes));
+    let text = serde_json::to_string(&context).map_err(|err| write_error(err.into()))?;
+    parse_brief_context(text.as_bytes()).map_err(|err| write_error(io::Error::other(err)))?;
+    let path = context_path_for(&draft);
+    let parent = path.parent().unwrap_or(&path);
+    let leaf = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut private_dir = DirBuilder::new();
+    let created = private_dir.recursive(true).mode(0o700).create(parent);
+    created
+        .and_then(|()| write_brief_file(parent, [(&leaf, &text)]))
+        .map_err(write_error)?;
+    Ok(path)
+}
+
+/// Says why the draft at `path` does not belong to this apply, from the context beside it.
+fn misplaced_draft(
+    path: &Path,
+    draft: &str,
+    repo: &str,
+    issue: u64,
+) -> Result<Option<String>, CliError> {
+    let real = path.canonicalize();
+    for path in real.iter().map(PathBuf::as_path).chain([path]) {
+        let Some(context) = read_context(&context_path_for(path))? else {
+            continue;
+        };
+        if context.issue != issue || !context.repo.eq_ignore_ascii_case(repo) {
+            return Ok(Some(format!(
+                "draft-mismatch: the draft belongs to {}#{}, not {repo}#{issue}",
+                context.repo, context.issue
+            )));
+        }
+        if let Some(leftover) = leftover_draft(&context, draft) {
+            return Ok(Some(leftover));
+        }
+    }
+    Ok(None)
 }
 
 fn run_refine_brief(
     rpc: RpcOptions<'_>,
+    (repo, issue): (String, u64),
     args: RefineArgs,
-    issue: u64,
     goal: Option<Value>,
 ) -> Result<i32, CliError> {
     let params = RefineBriefParams {
-        repo: args.repo,
+        repo,
         issue,
         goal,
         force: args.mode.force,
@@ -480,6 +674,7 @@ struct BriefFileResult<'a> {
     action: RefineBriefAction,
     draft_path: &'a str,
     brief_path: &'a str,
+    context_path: &'a Path,
     drafter_assignment_path: PathBuf,
     verifier_assignment_path: PathBuf,
     correction_assignment_path: PathBuf,
@@ -502,10 +697,11 @@ fn emit_brief_file(
 ) -> Result<(), CliError> {
     let text = result.rendered.as_deref().unwrap_or(&brief.instructions);
     let [
+        context_path,
         drafter_assignment_path,
         verifier_assignment_path,
         correction_assignment_path,
-    ] = write_brief_with_assignments(path, args, result, text)?;
+    ] = write_brief_with_assignments(path, args, result, (brief, text))?;
     let base = brief.lane.as_ref().and_then(|lane| lane["base"].as_str());
     let output = BriefFileResult {
         version: brief.version,
@@ -514,6 +710,7 @@ fn emit_brief_file(
         action: result.action,
         draft_path: &brief.draft_path,
         brief_path: path,
+        context_path: &context_path,
         drafter_assignment_path,
         verifier_assignment_path,
         correction_assignment_path,
@@ -528,6 +725,7 @@ fn emit_brief_file(
         write_stdout_line(&format!("brief_path: {path}"))?;
         write_stdout_line(&format!("draft_path: {}", output.draft_path))?;
         for (field, path) in [
+            ("context_path", &context_path),
             ("drafter_assignment_path", &output.drafter_assignment_path),
             ("verifier_assignment_path", &output.verifier_assignment_path),
             (
@@ -549,8 +747,8 @@ fn write_brief_with_assignments(
     path: &str,
     args: &RefineOutputArgs,
     result: &RefineBriefResult,
-    text: &str,
-) -> Result<[PathBuf; 3], CliError> {
+    (brief, text): (&RefineBriefPayload, &str),
+) -> Result<[PathBuf; 4], CliError> {
     let templates = result
         .assignments
         .as_ref()
@@ -566,12 +764,14 @@ fn write_brief_with_assignments(
     let brief_path = Path::new(path);
     let write_error = |e| CliError::runtime(format!("cannot write --brief-file {path}: {e}"));
     let absolute_brief = std::path::absolute(brief_path).map_err(write_error)?;
+    let context_path = write_brief_context(result, brief)?;
     let render = |template: &str| {
         let rendered = skills::markdown(template, args.host).map_err(CliError::runtime)?;
         Ok::<_, CliError>(
             rendered
                 .replace("{{checklist_path}}", &checklist)
                 .replace("{{checkout}}", checkout)
+                .replace("{{context_path}}", &context_path.to_string_lossy())
                 .replace("{{brief_path}}", &absolute_brief.to_string_lossy()),
         )
     };
@@ -598,7 +798,9 @@ fn write_brief_with_assignments(
         ],
     )
     .map_err(write_error)?;
-    Ok([drafter_file, verifier_file, correction_file].map(|leaf| brief_path.with_file_name(leaf)))
+    let [drafter, verifier, correction] =
+        [drafter_file, verifier_file, correction_file].map(|leaf| brief_path.with_file_name(leaf));
+    Ok([context_path, drafter, verifier, correction])
 }
 
 fn verifier_checklist(host: Option<Host>) -> Result<String, CliError> {
@@ -625,7 +827,7 @@ fn verifier_checklist(host: Option<Host>) -> Result<String, CliError> {
     ))
 }
 
-fn write_brief_file(parent: &Path, files: [(&str, &str); 4]) -> io::Result<()> {
+fn write_brief_file<const N: usize>(parent: &Path, files: [(&str, &str); N]) -> io::Result<()> {
     let dir = open_trusted_dir_chain(parent, Some(current_euid())).map_err(io::Error::other)?;
     let locked = Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, err)| err)?;
     let dir = locked.as_fd();
@@ -749,6 +951,7 @@ fn validate_refine_flags(args: &RefineArgs) -> Result<(), CliError> {
 
 fn run_refine_next(
     rpc: RpcOptions<'_>,
+    repo: String,
     args: RefineArgs,
     goal: Option<Value>,
 ) -> Result<i32, CliError> {
@@ -765,7 +968,7 @@ fn run_refine_next(
         ));
     }
     let params = RefineNextParams {
-        repo: args.repo,
+        repo,
         tried,
         written,
         in_progress,
@@ -803,15 +1006,22 @@ fn run_refine_next(
 
 fn run_refine_apply(
     rpc: RpcOptions<'_>,
+    (repo, issue): (String, u64),
     args: RefineArgs,
-    issue: u64,
     apply_spec: String,
     goal: Option<Value>,
 ) -> Result<i32, CliError> {
     let basis = resolve_optional_basis(args.founder, args.action.as_deref())?;
-    let draft_body = match read_draft_input(&apply_spec)? {
-        Ok(body) => body,
-        Err(missing_finding) => {
+    let input = read_draft_input(&apply_spec)?;
+    let refusal = match &input {
+        Ok(draft) if apply_spec != "-" => {
+            misplaced_draft(Path::new(&apply_spec), draft, &repo, issue)?
+        }
+        _ => None,
+    };
+    let draft_body = match (input, refusal) {
+        (Ok(body), None) => body,
+        (Ok(_), Some(finding)) | (Err(finding), _) => {
             let refused = RefineResult {
                 dry_run: args.dry_run,
                 issue,
@@ -827,7 +1037,7 @@ fn run_refine_apply(
                 changes: Vec::new(),
                 choices: RefineChoiceChanges::default(),
                 decisions: None,
-                findings: vec![missing_finding],
+                findings: vec![finding],
                 gaps: Vec::new(),
                 warnings: Vec::new(),
                 founder_notices: Vec::new(),
@@ -836,7 +1046,7 @@ fn run_refine_apply(
         }
     };
     let params = RefineApplyParams {
-        repo: args.repo,
+        repo,
         issue,
         draft_body,
         verified_sha256: args.verified_sha256,

@@ -1,6 +1,8 @@
 use super::choices::parse_unordered_bullet;
-use crate::tracker_body::{done_when_items, has_live_decision_amendment, outside_fences};
-use foreman_contract::body::ForemanLane;
+use crate::body::{
+    ForemanLane, amendment_units, done_when_items, find_scope_receipt, has_amendment_language,
+    has_matching_quote, is_live_decision, outside_fences,
+};
 use foreman_protocol::{RefineDraftGap, RefineGapSection};
 use std::collections::BTreeMap;
 
@@ -51,7 +53,7 @@ fn valid_narrowing(item: &str, value: &str) -> bool {
     tail.chars().next().is_some_and(char::is_whitespace) && !tail.trim().is_empty()
 }
 
-pub(super) fn coverage_gaps(
+pub fn coverage_gaps(
     done_source_body: &str,
     choices: &str,
     lane: &ForemanLane,
@@ -234,4 +236,14 @@ fn coordinator_decision(text: &str) -> Option<&str> {
         && !digits.starts_with('0')
         && digits.bytes().all(|b| b.is_ascii_digit()))
     .then_some(decision)
+}
+
+pub fn has_live_decision_amendment(body: &str, decision_id: &str, item: &str) -> bool {
+    is_live_decision(body, decision_id)
+        && amendment_units(body).into_iter().any(|unit| {
+            unit.id.as_deref() == Some(decision_id)
+                && has_amendment_language(&unit.text)
+                && has_matching_quote(item, &unit.text)
+                && find_scope_receipt(&unit).is_some()
+        })
 }

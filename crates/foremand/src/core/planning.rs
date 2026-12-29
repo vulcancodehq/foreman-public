@@ -634,45 +634,35 @@ impl DaemonCore {
     {
         let slug = RepoSlug::parse(repo)?.canonical();
         let name = slug.as_str();
+        let roots = goal
+            .and_then(|goal| under_only_roots(&goal.goal))
+            .unwrap_or_default();
+        let RepoSnapshot {
+            repo,
+            mut plan,
+            pr_timestamps,
+            open_notices,
+            scoped_descendants,
+            ..
+        } = self.store.load_repo_snapshot_tx(name, roots).await?;
         if let Some(goal) = goal {
-            let roots = under_only_roots(&goal.goal).unwrap_or_default();
-            let RepoSnapshot {
-                repo,
-                plan,
-                pr_timestamps,
-                open_notices,
-                scoped_descendants,
-                ..
-            } = self.store.load_repo_snapshot_tx(name, roots).await?;
             let state = self.prepare_repo_state(&repo, plan, pr_timestamps);
             let excluded = self.excluded_issue_numbers(name, &state.issues, Some(goal));
             let rows = state.reconcile_rows(&repo, Some(goal), &scoped_descendants, excluded)?;
             let tracked = snapshot_tracked().await;
             return Ok(rows.result(name, &open_notices, &tracked));
         }
-        if self.store.get_repo(name).await?.is_none() {
-            return Err(ForemandError::NotFound {
-                entity: "repo",
-                key: name.to_owned(),
-            });
-        }
-        let excluded = if self.effective_exclude_labels(name, None).is_empty() {
-            HashSet::new()
-        } else {
-            let open_issues = self.store.list_issues(name, Some("open")).await?;
-            self.excluded_issue_numbers(name, &open_issues, None)
-        };
-        let pulls = self.store.list_pulls(name, None).await?;
-        let lanes = self.list_all_lanes_for_repo(name).await?;
+        plan.issues
+            .retain(|issue| issue.state.eq_ignore_ascii_case("open"));
+        let excluded = self.excluded_issue_numbers(name, &plan.issues, None);
         let tracked = snapshot_tracked().await;
-        let notices = self.store.list_notices(Some(name), false).await?;
         Ok(ReconcileRows {
             issues: None,
             excluded,
-            pulls: &pulls,
-            lanes: &lanes,
+            pulls: &plan.pulls,
+            lanes: &plan.lanes,
         }
-        .result(name, &notices, &tracked))
+        .result(name, &open_notices, &tracked))
     }
 
     pub async fn list_all_lanes_for_repo(&self, repo: &str) -> ForemandResult<Vec<LaneRecord>> {

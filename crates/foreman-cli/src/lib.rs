@@ -1258,7 +1258,10 @@ fn run_reconcile(rpc: RpcOptions<'_>, args: ReconcileArgs) -> Result<i32, CliErr
     let actions = v.arr("actions");
     let action_count = actions
         .iter()
-        .filter(|action| action["action"] != "review_notice" || action["kind"] != "info")
+        .filter(|action| {
+            action["action"] != "review_notice"
+                || !matches!(action["kind"].as_str(), Some("info" | "health"))
+        })
         .count();
     emit_result(rpc.json, &result, || {
         write_stdout_line(&format!(

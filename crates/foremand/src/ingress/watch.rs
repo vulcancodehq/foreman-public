@@ -5,6 +5,7 @@ pub(super) mod rate_limit;
 mod sidecars;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::mem;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -13,8 +14,9 @@ use foreman_contract::planner::{Plan, RefinementPlan};
 use foreman_contract::pr_attention::is_gate_label;
 use foreman_contract::snapshot::{MainCommit, Snapshot};
 use foreman_protocol::WatchEvent;
+use foreman_store::sidecar::MergedPull;
 use foreman_store::tracker::PullEffects;
-use foreman_store::{PullRecord, RepoRecord};
+use foreman_store::{PullRecord, RepoRecord, WatchCommit};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -35,7 +37,22 @@ use super::{DeltaPullMergeState, SyncContext};
 
 const COMPARISON_BUDGET: Duration = Duration::from_secs(60);
 
-pub(super) type MergeCommits = BTreeMap<u64, String>;
+/// Merges that a watch pass has not saved yet, by pull request.
+#[derive(Default)]
+pub(super) struct MergeCommits(BTreeMap<u64, ObservedMerge>);
+
+#[derive(Clone, PartialEq)]
+struct ObservedMerge {
+    sha: Option<String>,
+    /// Only for the first observation of the merge.
+    base: Option<MergedPull>,
+}
+
+impl MergeCommits {
+    fn get(&self, pr: &u64) -> Option<&String> {
+        self.0.get(pr)?.sha.as_ref()
+    }
+}
 
 pub(super) enum WatchSource {
     Webhook,
@@ -63,6 +80,8 @@ struct RepoWatchState {
     attention: Option<AttentionState>,
     #[serde(default)]
     sidecars: SidecarWatchState,
+    #[serde(default)]
+    closing: ClosingMerges,
 }
 
 /// Announces each hold that the current head of its pull request does not have yet. With `owed`, the
@@ -108,6 +127,9 @@ pub(super) async fn hold_pulls(
     Ok(true)
 }
 
+/// When the default branch last merged a pull request that closes the issue, by issue.
+type ClosingMerges = BTreeMap<u64, i64>;
+
 type IssueGates = BTreeMap<u64, BTreeSet<String>>;
 
 struct Observation {
@@ -124,6 +146,14 @@ struct Observation {
     sidecars: SidecarObservations,
     open_pulls: OpenPulls,
     default_qa: Option<Vec<MainCommit>>,
+    closing: ClosingEvidence,
+}
+
+#[derive(Default)]
+struct ClosingEvidence {
+    merges: ClosingMerges,
+    /// When GitHub last changed each open issue.
+    open_issues: BTreeMap<u64, i64>,
 }
 
 impl SyncContext {
@@ -181,10 +211,15 @@ impl SyncContext {
         let name = repo.to_owned();
         let complete = move |saved: Option<Option<RepoWatchState>>| {
             let mut state = saved.flatten();
-            if let Some(health) = state.as_mut().and_then(|state| state.health.as_mut()) {
-                observed.complete_saved_failures(&name, health);
+            let health = state.as_mut().and_then(|state| state.health.as_mut());
+            let acknowledged_notices = health.map_or_else(Vec::new, |health| {
+                observed.complete_saved_failures(&name, health)
+            });
+            WatchCommit {
+                state,
+                events: Vec::new(),
+                acknowledged_notices,
             }
-            (state, Vec::new())
         };
         self.core.commit_watch_state(repo, now, complete).await
     }
@@ -255,35 +290,62 @@ impl SyncContext {
         Ok(true)
     }
 
-    /// Stages the merge SHA before its terminal pull row can be observed by a watch pass.
+    /// Stages the merge before its terminal pull row can be observed by a watch pass. The caller
+    /// holds the pull request's lock.
     pub(super) async fn persist_observed_pull(
         &self,
         pull: PullRecord,
         merge_sha: Option<String>,
         effects: PullEffects,
     ) -> ForemandResult<()> {
-        let Some(sha) = merge_sha else {
+        if !pull.state.eq_ignore_ascii_case("merged") {
             return self.core.commit_pull(pull, effects).await.map(drop);
-        };
+        }
         let repo = pull.repo.clone();
         let pr = pull.number;
+        let store = &self.core.store;
+        let previous = store.get_pull(&repo, pr).await?;
+        let base = if previous.is_some_and(|old| old.state.eq_ignore_ascii_case("merged")) {
+            None
+        } else {
+            match effects.base_ref.clone() {
+                Some(named) => Some(named),
+                None => store.pull_base_ref(&repo, pr).await?,
+            }
+        }
+        .map(|base_ref| MergedPull {
+            base_ref,
+            merged_at: pull.updated_at,
+        });
+        if merge_sha.is_none() && base.is_none() {
+            return self.core.commit_pull(pull, effects).await.map(drop);
+        }
+        let merge = ObservedMerge {
+            sha: merge_sha,
+            base,
+        };
         let inserted = match self
             .pending_merges
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(repo.clone())
             .or_default()
+            .0
             .entry(pr)
         {
             Entry::Vacant(slot) => {
-                slot.insert(sha.clone());
+                slot.insert(merge.clone());
                 true
             }
-            Entry::Occupied(_) => false,
+            Entry::Occupied(mut slot) => {
+                let staged = slot.get_mut();
+                staged.sha = staged.sha.take().or_else(|| merge.sha.clone());
+                false
+            }
         };
         let result = self.core.commit_pull(pull, effects).await;
         if inserted && result.is_err() {
-            self.clear_saved_merges(&repo, &[(pr, sha)].into());
+            self.clear_saved_merges(&repo, &MergeCommits([(pr, merge)].into()));
         }
         result.map(drop)
     }
@@ -314,6 +376,7 @@ impl SyncContext {
         let core = &self.core;
         let repo = record.repo.as_str();
         let notices = core.pr_only_notices(repo).await?;
+        let stored_merges = core.store.merged_pulls(repo).await?;
         let (rows, compared) = self.load_watch_rows(record, readiness).await?;
         let now = rows.now_utc.timestamp();
         let config = record
@@ -371,12 +434,13 @@ impl SyncContext {
             sidecars,
             open_pulls: OpenPulls::new(&rows.pulls, self.visual_qa_jobs.owed_pulls(repo)),
             default_qa,
+            closing: ClosingEvidence::new(record, &rows, &stored_merges, &merge_commits),
         };
         let (report, kinds) = oneshot::channel();
         core.commit_watch_state(repo, now, |previous| {
-            let (state, events) = observed.reconcile(previous);
-            let _ = report.send(events.iter().map(WatchEvent::kind_str).collect());
-            (state, events)
+            let commit = observed.reconcile(previous);
+            let _ = report.send(commit.events.iter().map(WatchEvent::kind_str).collect());
+            commit
         })
         .await?;
         self.clear_saved_merges(repo, &merge_commits);
@@ -408,17 +472,17 @@ impl SyncContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let Some(merges) = pending.get(repo) else {
-            return MergeCommits::new();
+            return MergeCommits::default();
         };
-        pulls
+        let visible = pulls
             .iter()
             .filter(|pr| pr.state.eq_ignore_ascii_case("merged"))
-            .filter_map(|pr| Some((pr.number, merges.get(&pr.number)?.clone())))
-            .collect()
+            .filter_map(|pr| Some((pr.number, merges.0.get(&pr.number)?.clone())));
+        MergeCommits(visible.collect())
     }
 
     fn clear_saved_merges(&self, repo: &str, saved: &MergeCommits) {
-        if saved.is_empty() {
+        if saved.0.is_empty() {
             return;
         }
         let mut pending = self
@@ -426,8 +490,8 @@ impl SyncContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(merges) = pending.get_mut(repo) {
-            merges.retain(|pr, sha| saved.get(pr) != Some(sha));
-            if merges.is_empty() {
+            merges.0.retain(|pr, merge| saved.0.get(pr) != Some(merge));
+            if merges.0.is_empty() {
                 pending.remove(repo);
             }
         }
@@ -435,9 +499,13 @@ impl SyncContext {
 }
 
 impl Observation {
-    fn reconcile(mut self, previous: Option<RepoWatchState>) -> (RepoWatchState, Vec<WatchEvent>) {
+    fn reconcile(mut self, previous: Option<RepoWatchState>) -> WatchCommit<RepoWatchState> {
         let seeded = previous.is_some();
-        let previous = previous.unwrap_or_default();
+        let mut previous = previous.unwrap_or_default();
+        let closing = self.closing.unclosed(mem::take(&mut previous.closing));
+        if let Some(work) = &mut self.work {
+            work.ready.retain(|issue| !closing.contains_key(issue));
+        }
         let mut events = Vec::new();
         let mut signal = Signals {
             repo: &self.repo,
@@ -467,9 +535,13 @@ impl Observation {
             )),
             None => previous.attention,
         };
-        let health = match self.health {
-            Some(current) => Some(current.reconcile(previous.health, &self.pulls, &mut signal)),
-            None => previous.health,
+        let (health, acknowledged_notices) = match self.health {
+            Some(current) => {
+                let (health, notices) =
+                    current.reconcile(previous.health, &self.pulls, &mut signal);
+                (Some(health), notices)
+            }
+            None => (previous.health, Vec::new()),
         };
         let sidecars = previous.sidecars.reconcile(
             self.sidecars,
@@ -481,18 +553,66 @@ impl Observation {
         if !seeded {
             events.clear();
         }
-        (
-            RepoWatchState {
+        WatchCommit {
+            state: RepoWatchState {
                 pulls: self.pulls,
                 gates: self.gates,
                 work: self.work.or(previous.work),
                 health,
                 attention,
                 sidecars,
+                closing,
             },
             events,
-        )
+            acknowledged_notices,
+        }
     }
+}
+
+impl ClosingEvidence {
+    /// The stored merges cover a restart. The staged ones cover a merge that the store dropped
+    /// because no lane needs it, or that it received after `stored` was read.
+    fn new(
+        record: &RepoRecord,
+        rows: &LoadedRepoState,
+        stored: &BTreeMap<u64, MergedPull>,
+        staged: &MergeCommits,
+    ) -> Self {
+        let mut evidence = Self::default();
+        for pr in &rows.pulls {
+            let staged = staged.0.get(&pr.number).and_then(|m| m.base.as_ref());
+            let Some(merge) = stored.get(&pr.number).or(staged).filter(|merge| {
+                pr.state.eq_ignore_ascii_case("merged") && merge.base_ref == record.default_branch
+            }) else {
+                continue;
+            };
+            for &issue in &pr.closing_issues {
+                keep_latest(&mut evidence.merges, issue, merge.merged_at);
+            }
+        }
+        let open = rows.issues.iter();
+        let open = open.filter(|issue| issue.state.eq_ignore_ascii_case("open"));
+        evidence.open_issues = open.map(|issue| (issue.number, issue.updated_at)).collect();
+        evidence
+    }
+
+    /// Merges whose issue GitHub has yet to close. A time that equals the merge's proves no reopen,
+    /// because GitHub's times have a resolution of one second.
+    fn unclosed(&self, mut closing: ClosingMerges) -> ClosingMerges {
+        for (&issue, &merged_at) in &self.merges {
+            keep_latest(&mut closing, issue, merged_at);
+        }
+        closing.retain(|issue, merged_at| {
+            let changed_at = self.open_issues.get(issue);
+            changed_at.is_some_and(|changed_at| changed_at <= merged_at)
+        });
+        closing
+    }
+}
+
+fn keep_latest(closing: &mut ClosingMerges, issue: u64, merged_at: i64) {
+    let latest = closing.entry(issue).or_insert(merged_at);
+    *latest = merged_at.max(*latest);
 }
 
 struct Signals<'a> {

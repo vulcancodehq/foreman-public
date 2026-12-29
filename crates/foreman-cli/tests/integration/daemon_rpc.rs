@@ -997,7 +997,8 @@ fn online_plan_emits_excluded_labels_inside_plan_payload() -> Result<(), Box<dyn
 }
 
 #[test]
-fn reconcile_prints_info_without_reporting_findings() -> Result<(), Box<dyn std::error::Error>> {
+fn reconcile_prints_info_and_health_without_reporting_findings()
+-> Result<(), Box<dyn std::error::Error>> {
     let server = MockUnixRpcServer::start("reconcile.sock", |op, params| {
         if op != "reconcile" {
             return Err(RpcError::new("unknown_op", op));
@@ -1008,6 +1009,8 @@ fn reconcile_prints_info_without_reporting_findings() -> Result<(), Box<dyn std:
             Some("acme/warning") => actions.push(
                 json!({"action": "review_notice", "kind": "warning", "notice_id": "notice-2"}),
             ),
+            Some("acme/health") => actions
+                .push(json!({"action": "review_notice", "kind": "health", "notice_id": "n-3"})),
             Some("acme/stalled") => {
                 actions.push(json!({"action": "inspect_stalled_lane", "issue": 2}))
             }
@@ -1017,6 +1020,7 @@ fn reconcile_prints_info_without_reporting_findings() -> Result<(), Box<dyn std:
     });
     for (repo, count, exit) in [
         ("acme/info", 1, EXIT_OK),
+        ("acme/health", 2, EXIT_OK),
         ("acme/warning", 2, EXIT_FINDINGS),
         ("acme/stalled", 2, EXIT_FINDINGS),
     ] {

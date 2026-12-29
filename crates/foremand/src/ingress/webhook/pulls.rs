@@ -88,18 +88,25 @@ pub(super) async fn handle_pull_request(
         }
     };
     let targets_default = transition.targets(&repo_rec.default_branch);
+    let settled = if merged && action == "closed" {
+        Some(ctx.lifecycle.verify_ingested_pulls(repo).await)
+    } else {
+        None
+    };
     let conflict_checked = refresh_open_pull(ctx, repo_rec, pr_number, action, &transition).await?;
     let head_sha = transition.head_sha;
     let state = transition.state;
 
     let detail = if action == "closed" {
-        if merged {
+        if let Some(settled) = settled {
             let merge_sha = pull
                 .merge_commit_sha
                 .0
                 .as_deref()
                 .and_then(valid_nonzero_sha);
-            verify_merged_pull(ctx, repo, pr_number, merge_sha, targets_default).await?
+            follow_merge(ctx, repo, merge_sha, targets_default).await?;
+            let verified = settled?.verified.len();
+            json!({"pr_number": pr_number, "merged": true, "verified_lanes": verified})
         } else {
             let retired = ctx
                 .lifecycle
@@ -460,23 +467,16 @@ async fn check_pull_conflicts(
     Ok(!checked.is_empty())
 }
 
-async fn verify_merged_pull(
+async fn follow_merge(
     ctx: &SyncContext,
     repo: &str,
-    pr_number: u64,
     merge_sha: Option<String>,
     targets_default: bool,
-) -> ForemandResult<Value> {
+) -> ForemandResult<()> {
     let store = &ctx.core.store;
     if let Some(sha) = merge_sha.as_deref().filter(|_| targets_default) {
         observe_merge_commit(ctx, repo, sha).await?;
     }
-    let count = ctx
-        .lifecycle
-        .verify_ingested_pulls(repo)
-        .await?
-        .verified
-        .len();
     let check_base = store
         .get_repo(repo)
         .await?
@@ -489,7 +489,7 @@ async fn verify_merged_pull(
         let checked = ctx.run_conflict_check_for_repo(repo, base).await;
         ctx.or_recover_later(repo, "checking conflicts after a merge", checked);
     }
-    Ok(json!({"pr_number": pr_number, "merged": true, "verified_lanes": count}))
+    Ok(())
 }
 
 async fn observe_merge_commit(

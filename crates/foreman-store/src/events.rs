@@ -19,6 +19,23 @@ pub const GLOBAL_EVENT_REPO: &str = "_global";
 const EVENT_SELECT: &str =
     "SELECT seq, repo, event_type, issue, pr, payload_json, created_at FROM events";
 
+/// What one watch pass stores together, so a failure stores none of it.
+pub struct WatchCommit<S> {
+    pub state: S,
+    pub events: Vec<WatchEvent>,
+    pub acknowledged_notices: Vec<String>,
+}
+
+impl<S> From<(S, Vec<WatchEvent>)> for WatchCommit<S> {
+    fn from((state, events): (S, Vec<WatchEvent>)) -> Self {
+        Self {
+            state,
+            events,
+            acknowledged_notices: Vec::new(),
+        }
+    }
+}
+
 /// Input payload for appending a row to the `events` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewEvent {
@@ -224,7 +241,7 @@ impl Store {
     }
 
     /// Commits the projection and its events together, presenting unreadable projections as absent.
-    pub async fn reconcile_watch_state_with_events<S, F>(
+    pub async fn reconcile_watch_state_with_events<S, C, F>(
         &self,
         repo: &str,
         now: i64,
@@ -232,15 +249,23 @@ impl Store {
     ) -> StoreResult<Vec<(i64, WatchEvent)>>
     where
         S: DeserializeOwned + Serialize,
-        F: FnOnce(Option<S>) -> (S, Vec<WatchEvent>) + Send + 'static,
+        C: Into<WatchCommit<S>>,
+        F: FnOnce(Option<S>) -> C + Send + 'static,
     {
         let repo = repo.to_ascii_lowercase();
         let retention_secs = self.config().event_retention_secs;
         let max_rows = self.config().event_max_rows;
         self.write_tx(move |tx| {
             let (stored, previous) = read_watch_row(tx, &repo)?;
-            let (next, events) = compute(previous);
-            write_watch_row(tx, &repo, stored.as_deref(), &next, now)?;
+            let WatchCommit {
+                state,
+                events,
+                acknowledged_notices,
+            } = compute(previous).into();
+            write_watch_row(tx, &repo, stored.as_deref(), &state, now)?;
+            for notice_id in &acknowledged_notices {
+                Self::acknowledge_notice_on(tx, notice_id, now)?;
+            }
             let committed = insert_watch_events(tx, &repo, events)?;
             if !committed.is_empty() {
                 prune_events_in_tx(tx, now, retention_secs, max_rows)?;

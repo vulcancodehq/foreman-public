@@ -128,10 +128,11 @@ fn persisted_watch_state_keeps_recent_health_and_retained_pull_history() {
         sidecars: SidecarObservations::default(),
         open_pulls: OpenPulls::default(),
         default_qa: None,
+        closing: ClosingEvidence::default(),
     };
-    let (next, events) = observed.reconcile(Some(old));
-    assert!(events.is_empty());
-    let saved = serde_json::to_value(next).unwrap();
+    let next = observed.reconcile(Some(old));
+    assert!(next.events.is_empty());
+    let saved = serde_json::to_value(next.state).unwrap();
     for series in ["source", "release"] {
         let known = saved["health"][series].as_object().unwrap();
         assert_eq!(
@@ -210,7 +211,8 @@ fn announced_after_upgrade(
             events: &mut events,
         };
         let observed = upgraded_health(rows, config);
-        state = restarted(&observed.reconcile(Some(state), &PullState::default(), &mut signal));
+        let (next, _) = observed.reconcile(Some(state), &PullState::default(), &mut signal);
+        state = restarted(&next);
     }
     let describe = |event: &WatchEvent| {
         let (series, commit, passed, recovered) = match event {
@@ -696,6 +698,7 @@ async fn malformed_repo_watch_state_reseeds_without_historical_events() {
             sidecars: SidecarObservations::default(),
             open_pulls: OpenPulls::default(),
             default_qa: None,
+            closing: ClosingEvidence::default(),
         };
         let events = store
             .reconcile_watch_state_with_events(repo, now, |previous| {

@@ -1,6 +1,7 @@
 use std::future::{Future, pending, poll_fn};
+use std::mem;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use foreman_git::RepoSlug;
 use foreman_protocol::{LaneState, MergeableLocal, PressureLevel, WatchEvent};
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::test_support::{make_issue, make_pull, make_repo, starting_lane};
-use foreman_store::{IssueRecord, LaneRecord, PullRecord, Store};
+use foreman_store::{IssueRecord, IssueRelation, LaneRecord, PullRecord, Store};
 use foreman_test_support::{AtomicClock, HANG_GUARD};
 use foremand::test_support::{MockTrackerClient, RecordedCall, WhClient, test_daemon_config};
 use foremand::{
@@ -22,18 +23,31 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::{task, time};
 use uuid::Uuid;
 
-const NOW: i64 = 1_700_000_000;
+pub(super) const NOW: i64 = 1_700_000_000;
 const NEXT_UTC_DATE: &str = "2023-11-15";
 const NEXT_UTC_DATE_STARTS: i64 = 6_400;
-const REPO: &str = "acme/app";
-const WEBHOOK_SECRET: &str = "timed-alerts";
+pub(super) const REPO: &str = "acme/app";
+pub(super) const WEBHOOK_SECRET: &str = "timed-alerts";
 const HALF_THE_RUN_LIMIT: Duration = Duration::from_secs(150);
 const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\nlanes:\n  disarmed_alert_minutes: 10\n  review_stalled_minutes: 7\n";
 
-type Seen = (i64, u64, &'static str);
+pub(super) type Seen = (i64, u64, &'static str);
 
-struct QuietGitHub {
-    reachable: bool,
+/// Returns each change to one sync only.
+#[derive(Default)]
+pub(super) struct QuietGitHub {
+    pub(super) reachable: bool,
+    pub(super) issues: Mutex<Vec<DeltaIssue>>,
+    pub(super) pulls: Mutex<Vec<DeltaPull>>,
+    pub(super) relations: Vec<IssueRelation>,
+}
+
+fn take_delta<T>(changes: &Mutex<Vec<T>>) -> DeltaFetchOutcome<Vec<T>> {
+    let items = mem::take(&mut *changes.lock().unwrap());
+    if items.is_empty() {
+        return DeltaFetchOutcome::NotModified;
+    }
+    DeltaFetchOutcome::Modified { items, etag: None }
 }
 
 impl TrackerDeltaClient for QuietGitHub {
@@ -45,7 +59,7 @@ impl TrackerDeltaClient for QuietGitHub {
     ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaIssue>>>> {
         Box::pin(async {
             if self.reachable {
-                Ok(DeltaFetchOutcome::NotModified)
+                Ok(take_delta(&self.issues))
             } else {
                 Err(ForemandError::Plan("GitHub is unreachable".into()))
             }
@@ -59,7 +73,7 @@ impl TrackerDeltaClient for QuietGitHub {
         _: Option<i64>,
         _: Option<&'a str>,
     ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
-        Box::pin(async { Ok(DeltaFetchOutcome::NotModified) })
+        Box::pin(async { Ok(take_delta(&self.pulls)) })
     }
 
     fn fetch_default_branch_sha<'a>(
@@ -75,7 +89,7 @@ impl TrackerDeltaClient for QuietGitHub {
         _: &'a RepoSlug,
         _: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
-        Box::pin(async { Ok(HydratedRelations::complete(Vec::new())) })
+        Box::pin(async { Ok(HydratedRelations::complete(self.relations.clone())) })
     }
 }
 
@@ -149,14 +163,14 @@ impl TrackerWriteClient for SlowComparisons {
     }
 }
 
-struct Rig {
-    tmp: TempDir,
-    clock: Arc<AtomicClock>,
-    tracker: Arc<MockTrackerClient>,
+pub(super) struct Rig {
+    pub(super) tmp: TempDir,
+    pub(super) clock: Arc<AtomicClock>,
+    pub(super) tracker: Arc<MockTrackerClient>,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             tmp: TempDir::new().unwrap(),
             clock: AtomicClock::arc(NOW),
@@ -164,7 +178,7 @@ impl Rig {
         }
     }
 
-    fn without_github(&self) -> ForemandBuilder {
+    pub(super) fn without_github(&self) -> ForemandBuilder {
         let absent = self.tmp.path().join("absent.sock");
         ForemandBuilder::new(test_daemon_config(self.tmp.path(), Some(WEBHOOK_SECRET)))
             .with_broker(Arc::new(InMemoryBrokerClient::new()))
@@ -184,16 +198,22 @@ impl Rig {
 
     async fn start_with_tracker(&self, tracker: Arc<dyn TrackerWriteClient>) -> ForemandDaemon {
         self.without_github()
-            .with_delta_client(Arc::new(QuietGitHub { reachable: true }))
+            .with_delta_client(Arc::new(QuietGitHub {
+                reachable: true,
+                ..QuietGitHub::default()
+            }))
             .with_tracker_write(tracker)
             .start()
             .await
             .unwrap()
     }
 
-    async fn start(&self, reachable: bool) -> ForemandDaemon {
+    pub(super) async fn start(&self, reachable: bool) -> ForemandDaemon {
         self.without_github()
-            .with_delta_client(Arc::new(QuietGitHub { reachable }))
+            .with_delta_client(Arc::new(QuietGitHub {
+                reachable,
+                ..QuietGitHub::default()
+            }))
             .with_tracker_write(self.tracker.clone())
             .start()
             .await
@@ -207,7 +227,7 @@ impl Rig {
     }
 }
 
-async fn seen(daemon: &ForemandDaemon) -> Vec<Seen> {
+pub(super) async fn seen(daemon: &ForemandDaemon) -> Vec<Seen> {
     let rows = daemon.core().store.query_events_since(None, 0, 100);
     rows.await
         .unwrap()
@@ -233,11 +253,11 @@ async fn seen(daemon: &ForemandDaemon) -> Vec<Seen> {
         .collect()
 }
 
-fn sha(digit: char) -> String {
+pub(super) fn sha(digit: char) -> String {
     digit.to_string().repeat(40)
 }
 
-fn ready_issue(number: u64, base: &str, block: &str) -> IssueRecord {
+pub(super) fn ready_issue(number: u64, base: &str, block: &str) -> IssueRecord {
     IssueRecord {
         body: format!(
             "## Goal\nShip\n\n## Done when\n- [ ] Passes\n\n## Out of scope\nNone\n\n## Choices made\nDirect\n\n## Foreman\n```yaml\n{block}lane:\n  base: {base}\n  refreshed_at: 2023-11-14T00:00:00Z\n  touches: [src/{number}.rs]\n```\n"
@@ -250,7 +270,7 @@ fn ready_issue(number: u64, base: &str, block: &str) -> IssueRecord {
     }
 }
 
-fn pull(number: u64) -> PullRecord {
+pub(super) fn pull(number: u64) -> PullRecord {
     PullRecord {
         closing_issues: vec![number + 100],
         auto_merge: true,
@@ -266,7 +286,7 @@ fn disarmed(number: u64, opened: i64) -> PullRecord {
     }
 }
 
-fn lane(pr: u64, state: LaneState, ended_at: Option<i64>) -> LaneRecord {
+pub(super) fn lane(pr: u64, state: LaneState, ended_at: Option<i64>) -> LaneRecord {
     LaneRecord {
         state,
         ended_at,
@@ -277,14 +297,14 @@ fn lane(pr: u64, state: LaneState, ended_at: Option<i64>) -> LaneRecord {
     }
 }
 
-async fn register(daemon: &ForemandDaemon) {
+pub(super) async fn register(daemon: &ForemandDaemon) {
     let mut repo = make_repo(REPO);
     repo.config_yaml = Some(CONFIG.into());
     repo.default_sha = Some(sha('a'));
     daemon.core().store.upsert_repo(repo).await.unwrap();
 }
 
-async fn sync(daemon: &ForemandDaemon) {
+pub(super) async fn sync(daemon: &ForemandDaemon) {
     let ctx = daemon.sync_context().unwrap();
     let syncer = daemon.delta_syncer().unwrap();
     syncer.sync_repo(ctx, REPO).await.unwrap();

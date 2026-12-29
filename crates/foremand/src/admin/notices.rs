@@ -115,21 +115,29 @@ async fn notice_authority(
     .map(Some)
 }
 
-fn founder_notice_id(repo: &str, params: &FounderNoticeRecordParams) -> String {
-    let identity = format!(
-        "{repo}|{}|{:?}|{:?}|{:?}|{:?}",
-        params.cause.as_str(),
-        params.issue,
-        params.pr,
-        params.head,
-        params.subject
-    );
+fn founder_notice_id(
+    repo: &str,
+    cause: FounderNoticeCause,
+    (issue, pr): (Option<u64>, Option<u64>),
+    head: Option<&str>,
+    subject: Option<&str>,
+) -> String {
+    let cause = cause.as_str();
+    let identity = format!("{repo}|{cause}|{issue:?}|{pr:?}|{head:?}|{subject:?}");
     let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
-    format!(
-        "{FOUNDER_NOTICE_PREFIX}{}:{}",
-        params.cause.as_str(),
-        &digest[..24]
-    )
+    format!("{FOUNDER_NOTICE_PREFIX}{cause}:{}", &digest[..24])
+}
+
+impl DaemonCore {
+    /// The notice that `foreman founder-notice --cause main-ci-advisory` records for these keys.
+    pub(crate) fn main_ci_advisory_id(
+        repo: &str,
+        head: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> String {
+        let cause = FounderNoticeCause::MainCiAdvisory;
+        founder_notice_id(repo, cause, (None, None), head, fingerprint)
+    }
 }
 
 pub async fn handle_founder_notice_record(
@@ -151,7 +159,13 @@ pub async fn handle_founder_notice_record(
             authority,
         });
     }
-    let notice_id = founder_notice_id(&repo, &params);
+    let notice_id = founder_notice_id(
+        &repo,
+        params.cause,
+        (params.issue, params.pr),
+        params.head.as_deref(),
+        params.subject.as_deref(),
+    );
     if let Some(existing) = core.store.get_notice(&notice_id).await?
         && !existing.acknowledged
     {

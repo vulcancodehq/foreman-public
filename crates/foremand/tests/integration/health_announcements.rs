@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use foreman_contract::config::CheckEntry;
 use foreman_contract::health::{
-    CheckPolicy, WatchCheck, WatchCommit, WorkflowFile, build_incident, classify_commit,
+    CheckIdentity, CheckPolicy, WatchCheck, WatchCommit, WorkflowFile, build_incident,
+    classify_commit, incident_fingerprint,
 };
 use foreman_contract::schema::validate_watch_event;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
@@ -13,7 +14,7 @@ use foreman_protocol::{HealthStatus, PressureLevel, ReleaseLifecycleState, Watch
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::RepoRecord;
 use foreman_store::test_support::make_repo;
-use foreman_test_support::AtomicClock;
+use foreman_test_support::{AtomicClock, rpc_ok};
 use foremand::test_support::{WhClient, test_daemon_config};
 use foremand::{
     DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandError,
@@ -734,6 +735,80 @@ async fn an_upgrade_reads_the_failed_checks_from_the_commits_it_replaces() {
         ] if ended == &incident.fingerprint),
         "{events:?}"
     );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_recovery_acknowledges_exactly_the_advisories_of_the_failures_it_ends() {
+    let fingerprint = |commit, name: &str| {
+        let (name, issuer) = (name.into(), ISSUER.into());
+        incident_fingerprint(REPO, &sha(commit), &[CheckIdentity { name, issuer }])
+    };
+    let ci = |commit| Some(fingerprint(commit, "CI"));
+    let publish = |commit| Some(fingerprint(commit, "publish"));
+    let main = "main-ci-advisory";
+    let notices = [
+        ("a's CI", main, None, ci('a')),
+        ("b's CI with its commit", main, Some(sha('b')), ci('b')),
+        ("c's commit", main, Some(sha('c')), None),
+        ("a's release", main, None, publish('a')),
+        ("d's release", main, None, publish('d')),
+        (
+            "d's release with its commit",
+            main,
+            Some(sha('d')),
+            publish('d'),
+        ),
+        ("d's commit", main, Some(sha('d')), None),
+        ("another failure", main, None, ci('z')),
+        ("another cause", "pr-clean-disarmed", None, ci('a')),
+    ];
+    let failing: Window = &[
+        ('d', "CI:SUCCESS publish:FAILURE"),
+        ('c', "CI:FAILURE"),
+        ('b', "CI:FAILURE"),
+        ('a', "CI:FAILURE"),
+    ];
+    let released: Window = &[
+        ('f', "CI:SUCCESS publish:SUCCESS"),
+        ('d', "CI:SUCCESS publish:FAILURE"),
+    ];
+    let dir = TempDir::new().unwrap();
+    let branch = Arc::new(MainBranch::default());
+    let daemon = start_with_repo(dir.path(), branch.clone(), PUBLISH).await;
+    sync(&daemon).await;
+    let store = &daemon.core().store;
+    let release = json!({"repo": REPO, "kind": "release", "message": "a release notice"});
+    rpc_ok(daemon.socket_path(), "notify", release).await;
+    for (message, cause, head, subject) in notices {
+        let notice = json!({
+            "repo": REPO, "cause": cause, "message": message, "head": head, "subject": subject,
+        });
+        rpc_ok(daemon.socket_path(), "founder_notice.record", notice).await;
+    }
+    let open = || async {
+        let rows = store.list_notices(Some(REPO), false).await.unwrap();
+        let mut open: Vec<_> = rows.into_iter().map(|notice| notice.message).collect();
+        open.sort_unstable();
+        open
+    };
+    let all = open().await;
+    assert_eq!(all.len(), 10);
+
+    branch.set(&failing[1..]);
+    sync(&daemon).await;
+    assert_eq!(open().await, all);
+    branch.set(failing);
+    sync(&daemon).await;
+    let mut left = all;
+    left.retain(|message| {
+        !["a's CI", "b's CI with its commit", "c's commit"].contains(&&**message)
+    });
+    assert_eq!(open().await, left);
+    branch.set(released);
+    sync(&daemon).await;
+    left.retain(|message| !message.starts_with("d's release"));
+    assert_eq!(open().await, left);
     daemon.shutdown().await.unwrap();
 }
 

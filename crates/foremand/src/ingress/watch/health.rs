@@ -13,6 +13,8 @@ use foreman_protocol::events::{HealthIncidentCheck, HealthIncidentSummary};
 use foreman_protocol::{HealthStatus, ReleaseLifecycleState, WatchEvent};
 use serde::{Deserialize, Serialize};
 
+use crate::core::DaemonCore;
+
 use super::Signals;
 use super::pulls::PullState;
 
@@ -42,6 +44,12 @@ struct TerminalHealth {
     failing: Vec<CheckIdentity>,
     #[serde(default)]
     evidence: Evidence,
+}
+
+/// A failure that a later result ended.
+struct EndedFailure {
+    fingerprint: String,
+    commit: String,
 }
 
 /// Where a result comes from, and whether `failing` includes the checks behind its fingerprint.
@@ -133,10 +141,10 @@ impl HealthObservation {
         previous: Option<HealthState>,
         pulls: &PullState,
         signal: &mut Signals<'_>,
-    ) -> HealthState {
+    ) -> (HealthState, Vec<String>) {
         let seeded = previous.is_some();
         let mut state = previous.unwrap_or_default();
-        self.complete_saved_failures(signal.repo, &mut state);
+        let mut notices = self.complete_saved_failures(signal.repo, &mut state);
         let (mut source, mut release) = self.series(&mut state);
         let associations = pulls.merge_lookup();
         for (index, commit) in self.commits.iter().enumerate().rev() {
@@ -161,18 +169,28 @@ impl HealthObservation {
                 signal.events.push(release_event(signal, completed, pr));
             }
         }
+        for series in iter::once(source).chain(release) {
+            notices.extend(series.advisory_notices(signal.repo));
+        }
         state.remember(self.commits.into_iter().map(|commit| commit.oid));
-        state
+        (state, notices)
     }
 
     /// Finds the failed checks of failures that an older release saved without them, and ends those
-    /// whose recovery it had announced.
-    pub(super) fn complete_saved_failures(&self, repo: &str, state: &mut HealthState) {
+    /// whose recovery it had announced. Returns the founder notices of the ended failures.
+    pub(super) fn complete_saved_failures(
+        &self,
+        repo: &str,
+        state: &mut HealthState,
+    ) -> Vec<String> {
         let (source, release) = self.series(state);
+        let mut notices = Vec::new();
         for mut series in iter::once(source).chain(release) {
             series.find_failed_checks(repo, &self.commits);
             series.end_failures_announced_as_recovered(&self.commits);
+            notices.extend(series.advisory_notices(repo));
         }
+        notices
     }
 
     fn series<'a>(&'a self, state: &'a mut HealthState) -> (Series<'a>, Option<Series<'a>>) {
@@ -180,6 +198,7 @@ impl HealthObservation {
             history: &mut state.source,
             policy: &self.source_policy,
             lifecycle: Lifecycle::Source,
+            ended: Vec::new(),
         };
         let release = self.policy.release.as_ref().map(|release| Series {
             history: &mut state.release,
@@ -188,6 +207,7 @@ impl HealthObservation {
                 policy: &self.policy,
                 deciding: deciding_release(&self.commits, &self.policy).map(|c| c.oid.as_str()),
             },
+            ended: Vec::new(),
         });
         (source, release)
     }
@@ -222,6 +242,7 @@ struct Series<'a> {
     history: &'a mut HealthHistory,
     policy: &'a CheckPolicy,
     lifecycle: Lifecycle<'a>,
+    ended: Vec<EndedFailure>,
 }
 
 impl Series<'_> {
@@ -251,7 +272,9 @@ impl Series<'_> {
             Lifecycle::Release { deciding, .. } if deciding != Some(&commit.oid) => &[],
             _ => window,
         };
-        completed.recovered = self.end_failures(commit, reach);
+        let ended = self.end_failures(commit, reach);
+        completed.recovered = ended.first().map(|newest| newest.fingerprint.clone());
+        self.ended.extend(ended);
         if !repeated && self.open_failure(&commit.oid).is_none() {
             self.record(commit, completed.status, None, Vec::new());
         }
@@ -339,7 +362,12 @@ impl Series<'_> {
             unjudged.retain(|oid| saved_passes.contains(oid));
             let mut judged = passes.iter().filter(|pass| unjudged.contains(&pass.oid));
             if judged.any(|pass| proves_recovery(pass, &open.failing)) {
-                open.end_failure();
+                let fingerprint = open.end_failure();
+                self.ended
+                    .extend(fingerprint.map(|fingerprint| EndedFailure {
+                        fingerprint,
+                        commit: commit.oid.clone(),
+                    }));
             } else {
                 unjudged.retain(|oid| passes.iter().all(|pass| &pass.oid != oid));
             }
@@ -367,15 +395,38 @@ impl Series<'_> {
         })
     }
 
-    /// Ends the failures in `reach` that `pass` proves recovered, and returns the newest.
-    fn end_failures(&mut self, pass: &WatchCommit, reach: &[WatchCommit]) -> Option<String> {
+    /// Ends the failures in `reach` that `pass` proves recovered, and returns them newest first.
+    fn end_failures(&mut self, pass: &WatchCommit, reach: &[WatchCommit]) -> Vec<EndedFailure> {
         reach
             .iter()
             .filter_map(|commit| {
                 let open = self.open_failure(&commit.oid)?;
-                open.is_recovered_by(pass).then(|| open.end_failure())?
+                let fingerprint = open.is_recovered_by(pass).then(|| open.end_failure())??;
+                Some(EndedFailure {
+                    fingerprint,
+                    commit: commit.oid.clone(),
+                })
             })
-            .reduce(|newest, _| newest)
+            .collect()
+    }
+
+    /// Only a main CI failure can lack a fingerprint in its event and be recorded by commit alone.
+    fn advisory_notices(self, repo: &str) -> Vec<String> {
+        let by_commit = matches!(self.lifecycle, Lifecycle::Source);
+        let mut notices = Vec::new();
+        for EndedFailure {
+            fingerprint,
+            commit,
+        } in &self.ended
+        {
+            let (subject, head) = (Some(fingerprint.as_str()), Some(commit.as_str()));
+            notices.push(DaemonCore::main_ci_advisory_id(repo, None, subject));
+            notices.push(DaemonCore::main_ci_advisory_id(repo, head, subject));
+            if by_commit {
+                notices.push(DaemonCore::main_ci_advisory_id(repo, head, None));
+            }
+        }
+        notices
     }
 }
 

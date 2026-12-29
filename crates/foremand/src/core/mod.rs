@@ -8,6 +8,7 @@ use foreman_github::GitHubError;
 use foreman_protocol::{NotifyParams, WatchEvent};
 use foreman_store::{
     EventPruneStats, GLOBAL_EVENT_REPO, NewEvent, NoticeRecord, PullRecord, Store, StoreResult,
+    WatchCommit,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as TokioMutex, Notify, broadcast};
@@ -525,7 +526,7 @@ impl DaemonCore {
             .raise(&WakeKey::Watch { repo }, Wake { at, cause });
     }
 
-    pub(crate) async fn commit_watch_state<S, F>(
+    pub(crate) async fn commit_watch_state<S, C, F>(
         &self,
         repo: &str,
         now: i64,
@@ -533,7 +534,8 @@ impl DaemonCore {
     ) -> ForemandResult<()>
     where
         S: serde::de::DeserializeOwned + serde::Serialize,
-        F: FnOnce(Option<S>) -> (S, Vec<WatchEvent>) + Send + 'static,
+        C: Into<WatchCommit<S>>,
+        F: FnOnce(Option<S>) -> C + Send + 'static,
     {
         let repo = canonical_repo_key(repo);
         let _guard = self.event_publish_lock.lock().await;

@@ -6,6 +6,7 @@ mod core_rpc;
 mod harness;
 mod health_announcements;
 mod lane_lifecycle;
+mod merge_settlement;
 mod multi_host_isolation;
 mod parity;
 mod refine_measure;

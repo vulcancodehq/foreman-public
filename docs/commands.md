@@ -573,7 +573,7 @@ Live verification emits `pr_merged` and `pr_closed` for lane transitions only be
 foreman reconcile <REPO> [goal selectors] [--json]
 ```
 
-Computes read-only owed reconciliation actions from SQLite state (`wake_conflict`, `wake_check_failed`, `wake_review_changes_requested`, `inspect_stalled_lane`, `verify_merged_pr`, `review_notice`). Open notices, including launch failures and informational notices, appear in the output. Exits `0` when the output is empty or contains only `info` notices. Every other finding causes exit `1`.
+Computes read-only owed reconciliation actions from SQLite state (`wake_conflict`, `wake_check_failed`, `wake_review_changes_requested`, `inspect_stalled_lane`, `verify_merged_pr`, `review_notice`). Open notices, including launch failures and informational notices, appear in the output. Exits `0` when the output is empty or contains only `info` and `health` notices. Every other finding causes exit `1`.
 
 Each action includes a `guide` with the reference path and heading anchor relative to the installed coordinator skill. `command` gives the Foreman command when one handles the action. For `verify_merged_pr`, it is `foreman verify <REPO> --json`. A `wake_*` action with a linked issue gives a `foreman resume` preview with its corresponding `--reason` and `--dry-run --json`. The unlinked wake, stalled-lane inspection and notice actions omit `command`. See the [reconcile result schema](../contract/schema/command-results.schema.json#/$defs/v2-reconcile).
 

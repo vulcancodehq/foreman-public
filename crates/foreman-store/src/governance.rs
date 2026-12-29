@@ -589,15 +589,21 @@ impl Store {
     /// Marks an unacknowledged notice as acknowledged. Returns `true` if updated.
     pub async fn acknowledge_notice(&self, notice_id: &str, updated_at: i64) -> StoreResult<bool> {
         let notice_id = notice_id.to_owned();
-        self.write_tx(move |tx| {
-            let changed = tx.execute(
-                "UPDATE notices SET acknowledged = 1, updated_at = ?2
-                 WHERE notice_id = ?1 AND acknowledged = 0",
-                params![notice_id, updated_at],
-            )?;
-            Ok(changed > 0)
-        })
-        .await
+        self.write_tx(move |tx| Self::acknowledge_notice_on(tx, &notice_id, updated_at))
+            .await
+    }
+
+    pub(crate) fn acknowledge_notice_on(
+        tx: &Transaction<'_>,
+        notice_id: &str,
+        updated_at: i64,
+    ) -> StoreResult<bool> {
+        let changed = tx.execute(
+            "UPDATE notices SET acknowledged = 1, updated_at = ?2
+             WHERE notice_id = ?1 AND acknowledged = 0",
+            params![notice_id, updated_at],
+        )?;
+        Ok(changed > 0)
     }
 
     pub(crate) fn acknowledge_notices_for_issue_on(

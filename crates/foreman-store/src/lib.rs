@@ -25,7 +25,7 @@ pub use foreman_protocol;
 pub use foreman_protocol::sha256_hex;
 
 pub use error::{StoreError, StoreResult, sql_to_u32, sql_to_u64, u64_to_sql};
-pub use events::{EventPruneStats, EventRecord, GLOBAL_EVENT_REPO, NewEvent};
+pub use events::{EventPruneStats, EventRecord, GLOBAL_EVENT_REPO, NewEvent, WatchCommit};
 pub use governance::{
     AdminAlertWriteOutcome, AlertLifecycle, AlertRecord, ApprovalRecord, ApprovalUpdate,
     AuthorityGrantRecord, AuthorityGrantRevokeRequest, AuthorityGrantUpdateRequest,

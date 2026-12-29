@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use foreman_contract::sha256::sha256_hex;
 use foreman_coordinatord::CoordResult;
-use foreman_coordinatord::config::CoordinatorConfig;
+use foreman_coordinatord::config::{CoordinatorConfig, JudgeOverride};
 use foreman_coordinatord::engine::{Dependencies, Engine};
 use foreman_coordinatord::judge::{
-    BoxFuture, JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner,
+    BoxFuture, JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner,
 };
 use foreman_coordinatord::notify::TelegramSender;
 use foreman_coordinatord::scope::GoalPolicy;
-use foreman_protocol::RpcError;
+use foreman_protocol::{HarnessKind, RpcError};
 use foreman_runtime::ProcessIdentity;
 use foreman_test_support::{AtomicClock, MockUnixRpcServer};
 use serde_json::{Value, json};
@@ -503,11 +503,24 @@ impl Respond for Web {
 
 pub type Answer = Box<dyn Fn(&JudgeRequest) -> Result<Value, JudgeError> + Send + Sync>;
 
+/// Names the session that answers a request.
+pub type Session = fn(&JudgeRequest) -> Option<String>;
+
+fn default_session(request: &JudgeRequest) -> Option<String> {
+    let started = || format!("{:?}-session", request.role);
+    Some(request.resume_session_id.clone().unwrap_or_else(started))
+}
+
 pub struct FakeJudge {
     pub asked: Mutex<Vec<(JudgeRole, Value)>>,
     /// The profile of each asked job.
     pub profiles: Mutex<Vec<JudgeProfile>>,
+    /// The session that each asked job continues.
+    pub resumed: Mutex<Vec<Option<String>>>,
     pub answer: Mutex<Answer>,
+    pub session: Mutex<Session>,
+    /// The model of both profiles.
+    pub model: Arc<Mutex<JudgeOverride>>,
     pub stops: Mutex<u32>,
     pub killed: Mutex<Vec<ProcessIdentity>>,
     /// Makes every attempt to end a leftover judge fail.
@@ -559,19 +572,31 @@ fn default_answer(request: &JudgeRequest) -> Result<Value, JudgeError> {
 }
 
 impl JudgeRunner for FakeJudge {
-    fn run(&self, request: JudgeRequest, _: PathBuf) -> BoxFuture<'_, Result<Value, JudgeError>> {
+    fn model_choice(&self, _: JudgeProfile) -> Option<JudgeOverride> {
+        Some(self.model.lock().unwrap().clone())
+    }
+
+    fn run(
+        &self,
+        request: JudgeRequest,
+        _: PathBuf,
+    ) -> BoxFuture<'_, Result<JudgeOutput, JudgeError>> {
         Box::pin(async move {
             self.asked
                 .lock()
                 .unwrap()
                 .push((request.role, request.context.clone()));
             self.profiles.lock().unwrap().push(request.profile);
+            let resumed = request.resume_session_id.clone();
+            self.resumed.lock().unwrap().push(resumed);
             (request.on_spawn)(JUDGE).await;
             if self.hang.load(Ordering::SeqCst) {
                 self.hanging.notify_one();
                 std::future::pending::<()>().await;
             }
-            (self.answer.lock().unwrap())(&request)
+            let value = (self.answer.lock().unwrap())(&request)?;
+            let session_id = (self.session.lock().unwrap())(&request);
+            Ok(JudgeOutput { value, session_id })
         })
     }
 
@@ -652,7 +677,15 @@ impl World {
             judge: Arc::new(FakeJudge {
                 asked: Mutex::default(),
                 profiles: Mutex::default(),
+                resumed: Mutex::default(),
                 answer: Mutex::new(Box::new(default_answer)),
+                session: Mutex::new(default_session),
+                model: Arc::new(Mutex::new(JudgeOverride {
+                    harness: HarnessKind::Claude,
+                    model: "opus".into(),
+                    effort: None,
+                    command: None,
+                })),
                 stops: Mutex::default(),
                 killed: Mutex::default(),
                 unkillable: AtomicBool::new(false),

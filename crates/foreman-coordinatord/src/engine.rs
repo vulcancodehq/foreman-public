@@ -25,7 +25,9 @@ use crate::gates::ChangeGate;
 use crate::github::{GitHubReader, LiveIssue};
 use crate::health::{ActiveJudge, HealthReport, write_health};
 use crate::inspect::MAX_OPEN;
-use crate::judge::{JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn};
+use crate::judge::{
+    JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, OnSpawn,
+};
 use crate::notify::{Alert, AlertReason, AlertStatus, Delivery, TelegramSender};
 use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
@@ -181,6 +183,7 @@ struct Question {
     role: JudgeRole,
     profile: JudgeProfile,
     context: Value,
+    resume_session_id: Option<String>,
     /// Recorded with the wake, if it is granted.
     work: Option<Work>,
     /// Wakes of the issue that have to be left after this one.
@@ -478,11 +481,12 @@ impl Engine {
         issue: &Admitted,
         question: Question,
         (commit, source): (&str, &PathBuf),
-    ) -> CoordResult<Result<Value, Cap>> {
+    ) -> CoordResult<Result<JudgeOutput, Cap>> {
         let Question {
             role,
             profile,
             context,
+            resume_session_id,
             work,
             headroom,
         } = question;
@@ -531,6 +535,7 @@ impl Engine {
             profile,
             context,
             commit: commit.to_owned(),
+            resume_session_id,
             on_spawn,
         };
         let answer = self.judge.run(request, source.clone()).await;

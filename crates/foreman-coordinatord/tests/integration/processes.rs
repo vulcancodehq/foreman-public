@@ -11,7 +11,7 @@ use foreman_coordinatord::config::{CoordinatorConfig, JudgeConfig, JudgeOverride
 use foreman_coordinatord::control::{self, ControlOp};
 use foreman_coordinatord::engine::Mode;
 use foreman_coordinatord::judge::{
-    JudgeError, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge,
+    JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRole, JudgeRunner, SudoJudge,
 };
 use foreman_coordinatord::scope::GoalPolicy;
 use foreman_coordinatord::services::{Events, Services};
@@ -108,7 +108,7 @@ impl Host {
         Arc::new(judge.with_fallback(fallback))
     }
 
-    async fn run(&self, judge: &SudoJudge, text: &str) -> Result<Value, JudgeError> {
+    async fn run(&self, judge: &SudoJudge, text: &str) -> Result<JudgeOutput, JudgeError> {
         self.run_as(judge, JudgeProfile::Primary, text).await
     }
 
@@ -117,13 +117,25 @@ impl Host {
         judge: &SudoJudge,
         profile: JudgeProfile,
         text: &str,
-    ) -> Result<Value, JudgeError> {
+    ) -> Result<JudgeOutput, JudgeError> {
+        self.resume_as(judge, profile, (JudgeRole::Drafter, None), text)
+            .await
+    }
+
+    async fn resume_as(
+        &self,
+        judge: &SudoJudge,
+        profile: JudgeProfile,
+        (role, session): (JudgeRole, Option<&str>),
+        text: &str,
+    ) -> Result<JudgeOutput, JudgeError> {
         let (spawned, ready) = (Arc::clone(&self.spawned), Arc::clone(&self.ready));
         let request = JudgeRequest {
-            role: JudgeRole::Drafter,
+            role,
             profile,
             context: json!({ "text": text }),
             commit: self.commit.clone(),
+            resume_session_id: session.map(str::to_owned),
             on_spawn: Arc::new(move |process| {
                 *spawned.lock().unwrap() = Some(process);
                 ready.notify_one();
@@ -151,7 +163,11 @@ async fn a_judge_reads_the_pinned_commit_whatever_its_path_holds() {
         let host = Host::new();
         let judge = host.judge(host.link("claude.sh", path));
         let answer = host.run(&judge, "answer").await.unwrap();
-        assert_eq!(answer["draft_markdown"], host.expected_answer(), "{path}");
+        assert_eq!(
+            answer.value["draft_markdown"],
+            host.expected_answer(),
+            "{path}"
+        );
         assert_eq!(host.live_processes(), 0);
     }
 }
@@ -189,6 +205,119 @@ async fn a_judge_dies_with_its_whole_group_on_a_stop_and_on_a_timeout() {
 }
 
 #[tokio::test]
+async fn only_a_rejected_or_unnamed_session_is_a_failed_resume() {
+    use HarnessKind::{Claude, Codex};
+    const CLAUDE: &str = r#"printf '{"subtype":"success","is_error":false,"session_id":"s9","structured_output":{}}'"#;
+    const CLAUDE_LOST: &str = "echo 'No conversation found with session ID: s1' >&2; exit 1";
+    const CLAUDE_CUT_OFF: &str =
+        r"printf '%65494s\nNo conversation found with session ID: s10\n' '' >&2; exit 1";
+    const CLAUDE_LOST_EVENT: &str = r#"echo '{"type":"result","is_error":true,"errors":["No conversation found with session ID: s1"]}'; exit 1"#;
+    const CLAUDE_QUOTE: &str = r#"echo '{"type":"result","is_error":true,"result":"No conversation found with session ID: s1"}'; exit 1"#;
+    const CODEX_LOST: &str = "echo 'Error: thread/resume failed: no rollout found for thread id s1 (code -32600)' >&2; exit 1";
+    const CODEX_LOST_EVENT: &str =
+        r#"echo '{"type":"error","message":"no rollout found for thread id s1"}'; exit 1"#;
+    const CODEX_QUOTE: &str = r#"echo '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"no rollout found for thread id s1"}}'; exit 1"#;
+    const CODEX_LOGIN: &str = "echo 'Error: Not logged in' >&2; exit 1";
+    const STARTED: &str = r#"echo '{"type":"thread.started","thread_id":"s9"}'"#;
+    const MESSAGE: &str =
+        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"{}"}}'"#;
+    const PROSE: &str =
+        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'"#;
+    const COMPLETED: &str = r#"echo '{"type":"turn.completed"}'"#;
+    let codex = |lines: &[&str]| lines.join("\n");
+    let host = Host::new();
+    let command = host.exchange.path().join("backend.sh");
+    let runs = host.exchange.path().join("runs");
+    let lost_with = |exit: &str| CLAUDE_LOST.replace("exit 1", exit);
+    let changed = [
+        (Claude, CLAUDE_LOST.to_owned(), "unavailable"),
+        (Codex, CODEX_LOST.to_owned(), "unavailable"),
+        (Codex, codex(&[MESSAGE, COMPLETED]), "invalid answer"),
+    ];
+    let same = [
+        (Claude, CLAUDE.to_owned(), "answered by s9"),
+        (
+            Codex,
+            codex(&[STARTED, MESSAGE, COMPLETED]),
+            "answered by s9",
+        ),
+        (Claude, CLAUDE_QUOTE.to_owned(), "unavailable"),
+        (Codex, CODEX_QUOTE.to_owned(), "unavailable"),
+        (Claude, "exit 1".to_owned(), "unavailable"),
+        (Codex, CODEX_LOGIN.to_owned(), "unavailable"),
+        (Claude, CLAUDE_LOST.replace("s1", "s10"), "unavailable"),
+        (Codex, CODEX_LOST.replace("s1", "s10"), "unavailable"),
+        (Claude, CLAUDE_CUT_OFF.to_owned(), "unavailable"),
+        (Claude, CLAUDE_LOST_EVENT.to_owned(), "unavailable"),
+        (Codex, CODEX_LOST_EVENT.to_owned(), "unavailable"),
+        (Codex, CODEX_LOST_EVENT.replace("s1", "s10"), "unavailable"),
+        (
+            Codex,
+            CODEX_LOST_EVENT.replace("error", "warning"),
+            "unavailable",
+        ),
+        (Claude, lost_with("exit 126"), "unavailable"),
+        (Claude, lost_with("exit 127"), "unavailable"),
+        (Claude, lost_with("kill -9 $$"), "unavailable"),
+        (Claude, "echo '{}'".to_owned(), "invalid answer"),
+        (Codex, codex(&[MESSAGE]), "invalid answer"),
+        (Codex, codex(&[PROSE, COMPLETED]), "invalid answer"),
+        (Codex, codex(&[]), "invalid answer"),
+        (Claude, "cat ../gate".to_owned(), "timed out"),
+        (Claude, "cat ../gate".to_owned(), "stopped"),
+    ];
+    let changed = changed.map(|(harness, ending, cold)| (harness, ending, "resume failed", cold));
+    let same = same.map(|(harness, ending, always)| (harness, ending, always, always));
+    for (harness, ending, resumed, cold) in changed.into_iter().chain(same) {
+        for (session, expected) in [(Some("s1"), resumed), (None, cold)] {
+            let script = format!("#!/bin/sh\ncat >../prompt\necho \"$*\" >>../runs\n{ending}\n");
+            std::fs::write(&command, script).unwrap();
+            std::fs::set_permissions(&command, Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(&runs, "").unwrap();
+            let judge = host.fallback_judge(harness, command.clone());
+            let interrupt = async {
+                host.ready.notified().await;
+                match expected {
+                    "timed out" => host.overdue.notify_one(),
+                    "stopped" => judge.stop().await.unwrap(),
+                    _ => {}
+                }
+            };
+            let job = (JudgeRole::Verifier, session);
+            let run = host.resume_as(&judge, JudgeProfile::Fallback, job, "check");
+            let (ended, ()) = tokio::join!(run, interrupt);
+            assert_eq!(ending_of(ended), expected, "{ending} {session:?}");
+            assert_eq!(host.live_processes(), 0, "{ending} {session:?}");
+            if ending == "cat ../gate" {
+                continue;
+            }
+            let runs = std::fs::read_to_string(&runs).unwrap();
+            assert_eq!(runs.lines().count(), 1, "{ending} {session:?}");
+            assert_eq!(runs.contains("resume s1"), session.is_some(), "{runs}");
+            let prompt = std::fs::read_to_string(host.exchange.path().join("prompt")).unwrap();
+            let followup = include_str!("../../src/prompts/verifier_followup.md");
+            assert_eq!(prompt.contains(followup), session.is_some(), "{ending}");
+        }
+    }
+    let judge = host.judge("/nonexistent/claude".into());
+    let job = (JudgeRole::Verifier, Some("s1"));
+    let missing = host.resume_as(&judge, JudgeProfile::Primary, job, "check");
+    assert_eq!(ending_of(missing.await), "unavailable");
+}
+
+fn ending_of(ended: Result<JudgeOutput, JudgeError>) -> String {
+    match ended {
+        Ok(output) => format!("answered by {}", output.session_id.unwrap()),
+        Err(JudgeError::ResumeFailed(_)) => "resume failed".into(),
+        Err(JudgeError::Unavailable(_)) => "unavailable".into(),
+        Err(JudgeError::InvalidAnswer(_)) => "invalid answer".into(),
+        Err(JudgeError::TimedOut) => "timed out".into(),
+        Err(JudgeError::Stopped) => "stopped".into(),
+        Err(error @ JudgeError::StillRunning(_)) => panic!("{error}"),
+    }
+}
+
+#[tokio::test]
 async fn a_fallback_runs_its_own_harness_and_command_on_the_same_checkout() {
     use JudgeProfile::{Fallback, Primary};
     let host = Host::new();
@@ -214,7 +343,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n
         let primary = host.run_as(&judge, Primary, "answer").await;
         assert!(matches!(primary, Err(JudgeError::Unavailable(_))));
         let answer = host.run_as(&judge, Fallback, "answer").await.unwrap();
-        assert_eq!(answer["draft_markdown"], expected, "{harness:?}");
+        assert_eq!(answer.value["draft_markdown"], expected, "{harness:?}");
         assert_eq!(host.live_processes(), 0);
     }
     let judge = host.judge(fixture("claude.sh"));

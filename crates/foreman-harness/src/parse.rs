@@ -19,6 +19,9 @@ pub struct StructuredOutput {
 }
 
 impl StructuredOutput {
+    /// The whole error of a Codex answer that is complete and valid but names no thread.
+    pub const MISSING_THREAD_ID: &'static str = "Codex ended without a thread ID";
+
     pub fn decode<T: DeserializeOwned>(self) -> Result<(T, Option<String>), serde_json::Error> {
         Ok((
             serde_json::from_value(Value::Object(self.value))?,
@@ -125,7 +128,7 @@ pub(crate) fn codex(output: CapturedOutput<'_>) -> Result<StructuredOutput, Stri
         (Some(file), turn) => (
             object(file).map_err(|e| format!("invalid Codex result file: {e}"))?,
             match turn {
-                Ok(CodexTurn::Answered { session_id, .. }) => Some(session_id),
+                Ok(CodexTurn::Answered { session_id, .. }) => session_id,
                 _ => None,
             },
         ),
@@ -137,7 +140,7 @@ pub(crate) fn codex(output: CapturedOutput<'_>) -> Result<StructuredOutput, Stri
             }),
         ) => (
             object(message.as_bytes()).map_err(|e| format!("invalid Codex answer: {e}"))?,
-            Some(session_id),
+            Some(session_id.ok_or(StructuredOutput::MISSING_THREAD_ID)?),
         ),
         (None, Err(error)) => return Err(error),
     };
@@ -151,7 +154,10 @@ fn event_lines(stdout: &[u8]) -> Result<impl Iterator<Item = &str>, String> {
 
 enum CodexTurn {
     Failed,
-    Answered { session_id: String, message: String },
+    Answered {
+        session_id: Option<String>,
+        message: String,
+    },
 }
 
 fn codex_turn(stdout: &[u8]) -> Result<CodexTurn, String> {
@@ -166,18 +172,19 @@ fn codex_turn(stdout: &[u8]) -> Result<CodexTurn, String> {
         r#type: String,
         text: Option<String>,
     }
-    let (mut session_id, mut message, mut completed, mut failed) = (None, None, false, false);
+    let (mut session_id, mut message) = (None, None);
+    let (mut started, mut completed, mut failed) = (false, false, false);
     for line in event_lines(stdout)? {
         let event: Event = object(line.as_bytes())
             .map_err(|e| format!("stdout is not a Codex event stream: {e}"))?;
         match event.r#type.as_str() {
-            "thread.started" if session_id.is_some() || message.is_some() => {
+            "thread.started" if started || message.is_some() => {
                 return Err(
                     "Codex reported more than one thread or started after an answer".into(),
                 );
             }
             "thread.started" => {
-                session_id = Some(event.thread_id.ok_or("missing Codex thread ID")?)
+                (session_id, started) = (event.thread_id, true);
             }
             "turn.started" => (message, completed) = (None, false),
             "turn.completed" => completed = true,
@@ -196,7 +203,7 @@ fn codex_turn(stdout: &[u8]) -> Result<CodexTurn, String> {
         return Ok(CodexTurn::Failed);
     }
     Ok(CodexTurn::Answered {
-        session_id: session_id.ok_or("Codex ended without a thread ID")?,
+        session_id,
         message: message
             .filter(|_| completed)
             .ok_or("Codex ended without a completed answer")?,

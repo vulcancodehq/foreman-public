@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use foreman_harness::{CapturedOutput, ReadonlyRequest, ReadonlyTools, driver_for};
+use foreman_harness::{
+    CapturedOutput, ReadonlyRequest, ReadonlyTools, StructuredOutput, driver_for,
+};
 use foreman_runtime::subprocess::{
     IsolatedSubprocessOptions, OutputDrainPolicy, SubprocessOutcome,
     run_isolated_subprocess_with_spawn,
@@ -23,7 +25,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use super::{BoxFuture, JudgeError, JudgeProfile, JudgeRequest, JudgeRunner, OnSpawn};
+use super::{BoxFuture, JudgeError, JudgeOutput, JudgeProfile, JudgeRequest, JudgeRunner, OnSpawn};
 use crate::config::{JudgeConfig, JudgeOverride};
 
 const ENV_BIN: &str = "/usr/bin/env";
@@ -44,6 +46,13 @@ const JUDGE_GIT_COMMANDS: &[&str] = &[
     "ls-files",
     "cat-file",
     "rev-parse",
+];
+
+/// What Claude Code 2.1.358 and Codex 0.178.0 print on stderr before the ID of a session that they
+/// cannot find.
+const RESUME_REFUSALS: [&str; 2] = [
+    "No conversation found with session ID: ",
+    "no rollout found for thread id ",
 ];
 
 /// Starts the time limit of one job and ends when the job is overdue.
@@ -93,16 +102,6 @@ impl SudoJudge {
         Self { fallback, ..self }
     }
 
-    fn model_choice(&self, profile: JudgeProfile) -> Result<JudgeOverride, JudgeError> {
-        match profile {
-            JudgeProfile::Primary => Ok(self.config.model_choice()),
-            JudgeProfile::Fallback => self
-                .fallback
-                .clone()
-                .ok_or_else(|| unavailable("no fallback judge is configured")),
-        }
-    }
-
     fn checkout(&self) -> PathBuf {
         self.config.exchange_dir.join("checkout")
     }
@@ -131,7 +130,7 @@ impl SudoJudge {
                 model,
                 effort: effort.as_deref(),
                 command: command.as_deref(),
-                resume_session_id: None,
+                resume_session_id: request.resume_session_id.as_deref(),
                 tools: ReadonlyTools::Review {
                     git_commands: JUDGE_GIT_COMMANDS,
                 },
@@ -212,8 +211,10 @@ impl SudoJudge {
             .map_err(unavailable)
     }
 
-    async fn execute(&self, request: JudgeRequest) -> Result<Value, JudgeError> {
-        let choice = self.model_choice(request.profile)?;
+    async fn execute(&self, request: JudgeRequest) -> Result<JudgeOutput, JudgeError> {
+        let choice = self
+            .model_choice(request.profile)
+            .ok_or_else(|| unavailable("no fallback judge is configured"))?;
         let mut schema_file = tempfile::Builder::new()
             .prefix("schema-")
             .suffix(".json")
@@ -230,24 +231,35 @@ impl SudoJudge {
         let driver = driver_for(choice.harness);
         let mut command = Command::new(&self.sudo);
         command.args(self.argv(&request, &choice, schema_file.path())?);
-        let prompt = request.role.prompt(&request.context);
-        let stdin = driver.encode_stdin(&prompt);
-        let stdout = self.supervise(command, stdin, request.on_spawn).await?;
+        let stdin = driver.encode_stdin(&request.prompt());
+        let resumed = request.resume_session_id.as_deref();
+        let stdout = self
+            .supervise(command, stdin, (request.on_spawn, resumed))
+            .await?;
         let output = CapturedOutput {
             stdout: &stdout,
             result_file: None,
         };
         driver
             .parse_structured_output(output)
-            .map(|answer| Value::Object(answer.value))
-            .map_err(JudgeError::InvalidAnswer)
+            .map(|answer| JudgeOutput {
+                value: Value::Object(answer.value),
+                session_id: answer.session_id,
+            })
+            .map_err(|error| {
+                if resumed.is_some() && error == StructuredOutput::MISSING_THREAD_ID {
+                    JudgeError::ResumeFailed(error)
+                } else {
+                    JudgeError::InvalidAnswer(error)
+                }
+            })
     }
 
     async fn supervise(
         &self,
         command: Command,
         stdin: Vec<u8>,
-        on_spawn: OnSpawn,
+        (on_spawn, resumed): (OnSpawn, Option<&str>),
     ) -> Result<Vec<u8>, JudgeError> {
         let options = IsolatedSubprocessOptions {
             stdin_bytes: Some(stdin),
@@ -291,7 +303,7 @@ impl SudoJudge {
                 outcome = &mut child => {
                     self.record_and_kill(&mut spawns, &on_spawn).await?;
                     self.forget();
-                    return finished(outcome.map_err(unavailable)?);
+                    return finished(outcome.map_err(unavailable)?, resumed);
                 }
             }
         };
@@ -372,7 +384,16 @@ fn is_gone(process: ProcessIdentity) -> Result<bool, JudgeError> {
         .map_err(|error| JudgeError::StillRunning(error.to_string()))
 }
 
-fn finished(outcome: SubprocessOutcome) -> Result<Vec<u8>, JudgeError> {
+fn refuses_resume(session: &str, stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        RESUME_REFUSALS
+            .iter()
+            .filter_map(|prefix| line.split_once(prefix))
+            .any(|(_, rest)| rest.split_whitespace().next() == Some(session))
+    })
+}
+
+fn finished(outcome: SubprocessOutcome, resumed: Option<&str>) -> Result<Vec<u8>, JudgeError> {
     match outcome {
         SubprocessOutcome::Exited {
             status,
@@ -380,8 +401,21 @@ fn finished(outcome: SubprocessOutcome) -> Result<Vec<u8>, JudgeError> {
             stdout_truncated: false,
             ..
         } if status.success() => Ok(stdout),
-        SubprocessOutcome::Exited { status, .. } if !status.success() => {
-            Err(unavailable(format!("the judge ended with {status}")))
+        SubprocessOutcome::Exited {
+            status,
+            stderr,
+            stderr_truncated,
+            ..
+        } if !status.success() => {
+            let reason = format!("the judge ended with {status}");
+            let has_run = status.code().is_some_and(|code| !matches!(code, 126 | 127));
+            let is_refused = !stderr_truncated
+                && resumed.is_some_and(|session| refuses_resume(session, &stderr));
+            Err(if has_run && is_refused {
+                JudgeError::ResumeFailed(reason)
+            } else {
+                JudgeError::Unavailable(reason)
+            })
         }
         SubprocessOutcome::Exited { .. } => {
             Err(JudgeError::InvalidAnswer("the output is oversized".into()))
@@ -415,11 +449,18 @@ fn share_read_only(dir: &Path) -> std::io::Result<()> {
 }
 
 impl JudgeRunner for SudoJudge {
+    fn model_choice(&self, profile: JudgeProfile) -> Option<JudgeOverride> {
+        match profile {
+            JudgeProfile::Primary => Some(self.config.model_choice()),
+            JudgeProfile::Fallback => self.fallback.clone(),
+        }
+    }
+
     fn run(
         &self,
         request: JudgeRequest,
         source: PathBuf,
-    ) -> BoxFuture<'_, Result<Value, JudgeError>> {
+    ) -> BoxFuture<'_, Result<JudgeOutput, JudgeError>> {
         Box::pin(async move {
             if self.stop.borrow().is_some() {
                 return Err(JudgeError::Stopped);
@@ -473,6 +514,7 @@ mod tests {
             profile: JudgeProfile::Primary,
             context: json!({}),
             commit: "a".repeat(40),
+            resume_session_id: None,
             on_spawn: Arc::new(|_| Box::pin(async {})),
         };
         let argv = |harness| -> Vec<String> {

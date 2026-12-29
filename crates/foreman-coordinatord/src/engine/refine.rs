@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use foreman_contract::body::{
     AbsentSection, ForemanBlockProblem, ForemanBlockRead, ForemanLane, heading_matches, headings,
@@ -8,19 +9,20 @@ use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::refine_measure::{unwrap_label, unwrap_lane_paths};
 use foreman_protocol::{
     RefineAction, RefineBriefAction, RefineBriefPayload, RefineDisposition, RefineResult,
+    is_valid_session_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::lanes::gate_status;
 use super::{Admitted, Engine, Pass, Question, Start, log_declined};
-use crate::config::MAX_REFINE_ROUNDS;
+use crate::config::{JudgeOverride, MAX_REFINE_ROUNDS};
 use crate::error::{CoordError, CoordResult};
 use crate::gates::{ChangeGate, GateHits, touched_file};
 use crate::inspect::{FailedRefine, Progress};
 use crate::judge::{
-    Finding, JudgeFault, JudgeProfile, JudgeRole, Verdict, Verification, is_unchanged, parse_draft,
-    parse_verification,
+    Finding, JudgeError, JudgeFault, JudgeOutput, JudgeProfile, JudgeRole, Verdict, Verification,
+    is_unchanged, parse_draft, parse_verification,
 };
 use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{Cap, VerifiedDraft, Work, WorkState};
@@ -236,6 +238,39 @@ impl Round {
     fn record(self, progress: &mut Progress) {
         progress.draft_round = self.draft_round;
         progress.lint_repairs_used = self.lint_repairs_used;
+    }
+}
+
+/// The facts that a verifier session holds for. Any other fact needs a full verification.
+#[derive(Clone, PartialEq, Eq)]
+struct VerifierBinding {
+    issue_revision: String,
+    base_sha: String,
+    profile: JudgeProfile,
+    judge: JudgeOverride,
+}
+
+/// The session of the latest verification. It is never stored, so a restart verifies in full.
+struct VerifierSession {
+    id: String,
+    binding: VerifierBinding,
+    prior_findings: Vec<Finding>,
+}
+
+impl VerifierSession {
+    fn after(
+        review: &Review,
+        id: Option<String>,
+        binding: Option<VerifierBinding>,
+    ) -> Option<Self> {
+        let Review::Next(next) = review else {
+            return None;
+        };
+        Some(Self {
+            id: id.filter(|id| is_valid_session_id(id))?,
+            binding: binding?,
+            prior_findings: next.findings().unwrap_or_default().to_vec(),
+        })
     }
 }
 
@@ -485,6 +520,16 @@ impl Subject<'_> {
             "brief": self.brief,
         })
     }
+
+    /// Leaves out what the resumed session already read.
+    fn followup_context(&self, prior_findings: &[Finding]) -> Value {
+        json!({
+            "repo": self.pass.snapshot.repo.repo,
+            "main": self.commit,
+            "issue": { "number": self.issue.number() },
+            "prior_findings": prior_findings,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -636,16 +681,21 @@ fn malformed_lane(problem: String) -> Review {
 fn question(
     subject: &Subject<'_>,
     (key, active): (&str, &ActiveWork),
-    pending: Option<&PendingDraft>,
+    (pending, session): (Option<&PendingDraft>, Option<&VerifierSession>),
     round: Round,
 ) -> Question {
     let mut context = subject.context();
     let (mut role, mut headroom) = (JudgeRole::Drafter, DRAFT_HEADROOM);
+    let mut resume_session_id = None;
     if let Some(draft) = pending {
         let markdown = &draft.markdown;
         if let Some(findings) = draft.next.findings() {
             context["correction"] = json!({ "draft_markdown": markdown, "findings": findings });
         } else {
+            if let Some(session) = session {
+                context = subject.followup_context(&session.prior_findings);
+                resume_session_id = Some(session.id.clone());
+            }
             context["draft_markdown"] = json!(markdown);
             (role, headroom) = (JudgeRole::Verifier, VERIFY_HEADROOM);
         }
@@ -654,6 +704,7 @@ fn question(
         role,
         profile: round.profile,
         context,
+        resume_session_id,
         work: Some(active_work(subject.issue, key, &active.started())),
         headroom,
     }
@@ -962,6 +1013,38 @@ impl Engine {
         }
     }
 
+    fn verifier_binding(
+        &self,
+        subject: &Subject<'_>,
+        profile: JudgeProfile,
+    ) -> Option<VerifierBinding> {
+        Some(VerifierBinding {
+            issue_revision: subject.issue.live.revision.clone(),
+            base_sha: subject.commit.clone(),
+            profile,
+            judge: self.judge.model_choice(profile)?,
+        })
+    }
+
+    /// Runs one job. Returns nothing if its session did not continue, whatever was answered.
+    async fn ask_or_reject_resume(
+        &self,
+        issue: &Admitted,
+        question: Question,
+        checkout: (&str, &PathBuf),
+    ) -> CoordResult<Option<Result<JudgeOutput, Cap>>> {
+        let resumed = question.resume_session_id.clone();
+        let reason = match self.ask(issue, question, checkout).await {
+            Ok(Ok(output)) if resumed.is_some() && output.session_id != resumed => {
+                "another session answered".to_owned()
+            }
+            Err(CoordError::Judge(JudgeError::ResumeFailed(reason))) if resumed.is_some() => reason,
+            answer => return answer.map(Some),
+        };
+        log_declined(issue.number(), "verifier follow-up", &reason);
+        Ok(None)
+    }
+
     async fn draft_and_verify(
         &self,
         subject: &Subject<'_>,
@@ -969,6 +1052,7 @@ impl Engine {
     ) -> CoordResult<Outcome> {
         let stored = active.pending.take();
         let mut pending = stored.filter(|draft| draft.is_current(&subject.commit));
+        let mut session: Option<VerifierSession> = None;
         loop {
             let draft_round = pending.as_ref().map_or(1, |draft| draft.draft_round);
             let spent = Round {
@@ -989,12 +1073,20 @@ impl Engine {
             let before = active.clone();
             active.lint_repairs = round.lint_repairs_used;
             round.record(progress);
-            let question = question(subject, (key, active), pending.as_ref(), round);
+            let binding = self.verifier_binding(subject, round.profile);
+            session = session.filter(|session| binding.as_ref() == Some(&session.binding));
+            let job = (pending.as_ref(), session.as_ref());
+            let question = question(subject, (key, active), job, round);
             let role = question.role;
             active.phase = Some(role);
             let checkout = (subject.commit.as_str(), &subject.pass.source);
-            let answer = match self.ask(subject.issue, question, checkout).await? {
-                Ok(answer) => answer,
+            let asked = self.ask_or_reject_resume(subject.issue, question, checkout);
+            let Some(answer) = asked.await? else {
+                session = None;
+                continue;
+            };
+            let output = match answer {
+                Ok(output) => output,
                 Err(Cap::DailyWakes) => {
                     self.defer(subject.issue, key, before, pending).await?;
                     return Ok(Outcome::Open);
@@ -1009,15 +1101,18 @@ impl Engine {
             };
             let (markdown, review) = match pending {
                 Some(draft) if role == JudgeRole::Verifier => {
-                    let review = verified(subject, &draft, answer, round)?;
+                    let review = verified(subject, &draft, output.value, round)?;
                     (draft.markdown, review)
                 }
                 _ => {
-                    let markdown = parse_draft(answer)?;
+                    let markdown = parse_draft(output.value)?;
                     let review = self.review(subject, &markdown).await?;
                     (markdown, review)
                 }
             };
+            if role == JudgeRole::Verifier {
+                session = VerifierSession::after(&review, output.session_id, binding);
+            }
             pending = match review {
                 Review::Next(next) => Some(PendingDraft {
                     sha256: sha256_hex(markdown.as_bytes()),

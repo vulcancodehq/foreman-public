@@ -822,6 +822,36 @@ fn agy_redacts_known_credentials_before_clipping_error_details() {
 }
 
 #[test]
+fn only_a_complete_codex_answer_is_reported_to_lack_a_thread() {
+    const ANSWER: &str =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"score\":1}"}}"#;
+    const PROSE: &str =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"score 1"}}"#;
+    const COMPLETED: &str = r#"{"type":"turn.completed"}"#;
+    for (lines, is_missing) in [
+        (&[ANSWER, COMPLETED][..], true),
+        (&[r#"{"type":"thread.started"}"#, ANSWER, COMPLETED], true),
+        (&[ANSWER], false),
+        (&[COMPLETED], false),
+        (&[PROSE, COMPLETED], false),
+        (&[ANSWER, r#"{"type":"turn.failed"}"#], false),
+        (&["not an event", ANSWER, COMPLETED], false),
+        (&[], false),
+    ] {
+        let stdout = lines.join("\n");
+        let output = CapturedOutput {
+            stdout: stdout.as_bytes(),
+            result_file: None,
+        };
+        let error = driver_for(Codex)
+            .parse_structured_output(output)
+            .unwrap_err();
+        let is_reported = error == StructuredOutput::MISSING_THREAD_ID;
+        assert_eq!(is_reported, is_missing, "{lines:?}: {error}");
+    }
+}
+
+#[test]
 fn codex_uses_private_result_bytes_even_when_stdout_is_noisy() -> Result<(), Box<dyn Error>> {
     let driver = driver_for(Codex);
     let file = br#"{"score":1}"#;

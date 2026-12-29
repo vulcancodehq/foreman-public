@@ -16,6 +16,8 @@ use thiserror::Error;
 
 pub use sudo::{Expiry, SudoJudge};
 
+use crate::config::JudgeOverride;
+
 /// Longest draft that is accepted. GitHub refuses an issue body above 65536 characters.
 pub const MAX_DRAFT_BYTES: usize = 48 * 1024;
 const MAX_FINDINGS: usize = 40;
@@ -24,6 +26,7 @@ const MAX_TOUCHES: usize = 400;
 
 const DRAFTER_PROMPT: &str = include_str!("prompts/drafter.md");
 const VERIFIER_PROMPT: &str = include_str!("prompts/verifier.md");
+const VERIFIER_FOLLOWUP_PROMPT: &str = include_str!("prompts/verifier_followup.md");
 const WAKE_PROMPT: &str = include_str!("prompts/wake.md");
 
 const DRAFTER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["draft_markdown"],"properties":{"draft_markdown":{"type":"string"}}}"#;
@@ -43,6 +46,9 @@ pub enum JudgeError {
     StillRunning(String),
     #[error("the judge could not run: {0}")]
     Unavailable(String),
+    /// The backend refused to continue the requested session.
+    #[error("the judge could not resume its session: {0}")]
+    ResumeFailed(String),
     #[error("the judge gave an unusable answer: {0}")]
     InvalidAnswer(String),
 }
@@ -52,7 +58,7 @@ impl JudgeError {
     pub(crate) const fn fault(&self) -> Option<JudgeFault> {
         match self {
             Self::TimedOut => Some(JudgeFault::TimedOut),
-            Self::Unavailable(_) => Some(JudgeFault::Unavailable),
+            Self::Unavailable(_) | Self::ResumeFailed(_) => Some(JudgeFault::Unavailable),
             Self::InvalidAnswer(_) => Some(JudgeFault::InvalidAnswer),
             Self::Stopped | Self::StillRunning(_) => None,
         }
@@ -100,10 +106,6 @@ impl JudgeRole {
             Self::Wake => WAKE_PROMPT,
         }
     }
-
-    pub fn prompt(self, context: &Value) -> String {
-        format!("{}\n# Context\n\n{context}\n", self.instructions())
-    }
 }
 
 /// Receives the process of a job before its model can answer.
@@ -115,17 +117,40 @@ pub struct JudgeRequest {
     pub context: Value,
     /// Commit that the read-only checkout must hold.
     pub commit: String,
+    /// The backend session to continue. A verifier then gets the instructions for a follow-up.
+    pub resume_session_id: Option<String>,
     pub on_spawn: OnSpawn,
 }
 
+impl JudgeRequest {
+    pub fn prompt(&self) -> String {
+        let instructions = match (self.role, &self.resume_session_id) {
+            (JudgeRole::Verifier, Some(_)) => VERIFIER_FOLLOWUP_PROMPT,
+            (role, _) => role.instructions(),
+        };
+        format!("{instructions}\n# Context\n\n{}\n", self.context)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeOutput {
+    pub value: Value,
+    /// The session that answered, as the backend reports it.
+    pub session_id: Option<String>,
+}
+
 pub trait JudgeRunner: Send + Sync {
-    /// Runs one job. `source` is a local repository that contains the commit. Any error except
-    /// [`JudgeError::StillRunning`] means that no process of the job is left.
+    /// The model that jobs of `profile` run, if one is configured.
+    fn model_choice(&self, profile: JudgeProfile) -> Option<JudgeOverride>;
+
+    /// Runs one job in at most one model process, also if its session cannot be resumed. `source` is
+    /// a local repository that contains the commit. Any error except [`JudgeError::StillRunning`]
+    /// means that no process of the job is left.
     fn run(
         &self,
         request: JudgeRequest,
         source: PathBuf,
-    ) -> BoxFuture<'_, Result<Value, JudgeError>>;
+    ) -> BoxFuture<'_, Result<JudgeOutput, JudgeError>>;
 
     /// Kills the running job and its process group, and refuses new jobs from then on.
     fn stop(&self) -> BoxFuture<'_, Result<(), JudgeError>>;

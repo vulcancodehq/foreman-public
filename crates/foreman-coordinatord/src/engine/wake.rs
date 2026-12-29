@@ -384,12 +384,13 @@ impl Engine {
             role: JudgeRole::Wake,
             profile: JudgeProfile::Primary,
             context,
+            resume_session_id: None,
             work: None,
             headroom: 0,
         };
         let checkout = (commit, &pass.source);
         let answer = match self.ask(issue, question, checkout).await? {
-            Ok(answer) => answer,
+            Ok(output) => output.value,
             Err(cap) => {
                 self.report_exhausted(issue, cap).await?;
                 return Ok(None);

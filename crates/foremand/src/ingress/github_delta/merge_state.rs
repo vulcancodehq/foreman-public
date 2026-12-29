@@ -1,5 +1,4 @@
 use foreman_git::RepoSlug;
-use foreman_github::RequestOptions;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -82,12 +81,7 @@ impl GitHubDeltaClient {
                     let variables = &variables;
                     async move {
                         self.client
-                            .graphql(
-                                &token,
-                                OPEN_PR_MERGE_STATES,
-                                variables,
-                                RequestOptions::default(),
-                            )
+                            .graphql(&token, OPEN_PR_MERGE_STATES, variables, self.options())
                             .await
                     }
                 })

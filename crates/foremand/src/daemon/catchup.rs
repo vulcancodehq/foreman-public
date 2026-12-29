@@ -157,7 +157,7 @@ impl RepoActivities {
     fn queue(&self) -> impl FnOnce(&mut CatchupState, bool) {
         |state, suppressed| {
             if suppressed {
-                debug!("catch-up syncs wait for critical host pressure to fall");
+                debug!("catch-up syncs wait for host pressure to fall or GitHub quota to reset");
             }
             state.queue_due(&self.repos, &self.webhooks, &self.retries, suppressed);
         }
@@ -188,7 +188,9 @@ impl<'a> RunningSyncs<'a> {
 
     /// Holds the state lock from `queue` until the starts, so no other caller starts what `queue`
     /// added while a slot was free. `queue` and the starts get the same answer to whether critical
-    /// host pressure suppresses syncs.
+    /// host pressure or an exhausted GitHub quota suppresses syncs. Under an exhausted quota even
+    /// startup syncs stay queued, and commands stop waiting for queued and running ones, which may
+    /// be sleeping until the reset.
     fn queue_and_start(
         &mut self,
         syncer: &Arc<DeltaSyncer>,
@@ -197,7 +199,12 @@ impl<'a> RunningSyncs<'a> {
         let boot_pending = &self.coordinator.boot_pending;
         let suppressed = self.ctx.core.governor.should_suppress_background_sync();
         let mut state = self.coordinator.state();
-        queue(&mut state, suppressed);
+        let quota_paused = self.ctx.quota_pause.covers(state.detector.wall_unix());
+        queue(&mut state, suppressed || quota_paused);
+        if quota_paused {
+            boot_pending.send_if_modified(|pending| !std::mem::take(pending).is_empty());
+            return;
+        }
         while let Some(repo) =
             state.next_start(|repo| !suppressed || boot_pending.borrow().contains(repo))
         {
@@ -251,8 +258,8 @@ impl Drop for RunningSyncs<'_> {
 }
 
 impl CatchupState {
-    /// Queues repositories that are due. Under critical host pressure it queues none and keeps the
-    /// sleep-wake baseline, so a clock jump stays pending.
+    /// Queues repositories that are due. While `suppressed` it queues none and keeps the sleep-wake
+    /// baseline, so a clock jump stays pending.
     fn queue_due(
         &mut self,
         repos: &[RepoRecord],
@@ -333,11 +340,21 @@ mod tests {
     use std::pin::pin;
     use std::task::Poll;
 
+    use chrono::DateTime;
+    use foreman_git::RepoSlug;
+    use foreman_github::{
+        GitHubError, Priority, RateLimitBucket, RateLimitGovernor, RateLimitReason,
+    };
     use foreman_protocol::PressureLevel;
-    use foreman_runtime::StaticPressureProbe;
+    use foreman_runtime::{BoxFuture, StaticPressureProbe};
+    use foreman_store::events::GLOBAL_EVENT_REPO;
     use foreman_test_support::AtomicClock;
+    use tokio::sync::{Notify, oneshot};
 
     use super::*;
+    use crate::ingress::{
+        DeltaFetchOutcome, DeltaIssue, DeltaPull, HydratedRelations, TrackerDeltaClient,
+    };
     use crate::test_support::{InertDeltaClient, test_daemon_config};
     use crate::{ForemandBuilder, InMemoryBrokerClient};
 
@@ -552,6 +569,161 @@ mod tests {
             );
         });
         assert!(state_was_locked && syncs.tasks.len() == 1);
+        drop(syncs);
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_holds_up_no_command_and_startup_syncs_still_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_delta_client(Arc::new(InertDeltaClient))
+            .start()
+            .await
+            .unwrap();
+        let (ctx, syncer) = (
+            daemon.sync_context().unwrap(),
+            daemon.delta_syncer().unwrap(),
+        );
+        let names = ["acme/running", "acme/waiting"];
+        for name in names {
+            ctx.core.store.upsert_repo(repo(name)).await.unwrap();
+        }
+        let time = HostTime::new();
+        let coordinator = CatchupCoordinator::new(time.clone(), 60);
+        let boot_pending = coordinator.queue_boot(names.map(str::to_owned).into());
+        let mut syncs = RunningSyncs::new(&coordinator, ctx);
+        let running = coordinator.state().next_start(|_| true).unwrap();
+        let (wake, asleep) = oneshot::channel::<()>();
+        let (sync_ctx, sync_syncer) = (Arc::clone(ctx), Arc::clone(syncer));
+        syncs.start(running, async move {
+            asleep.await.unwrap();
+            sync_syncer.sync_repo(&sync_ctx, "acme/running").await
+        });
+
+        ctx.quota_pause.extend(START + 100);
+        ctx.quota_pause.extend(START + 50);
+        time.wall.advance(99);
+        syncs.start_queued(syncer);
+        assert_eq!(syncs.tasks.len(), 1);
+        assert!(boot_pending.borrow().is_empty());
+
+        time.wall.advance(1);
+        wake.send(()).unwrap();
+        syncs.start_queued(syncer);
+        let mut completed = BTreeSet::new();
+        while let Some(ended) = syncs.tasks.join_next_with_id().await {
+            completed.insert(syncs.finish(ended).unwrap().unwrap().repo);
+        }
+        assert_eq!(completed, names.map(str::to_owned).into());
+        drop(syncs);
+        daemon.shutdown().await.unwrap();
+    }
+
+    /// Refuses its first read for quota, and signals when the ended pass reports its limits.
+    struct LimitedClient {
+        github: foreman_github::GitHubClient,
+        reporting: Notify,
+    }
+
+    impl TrackerDeltaClient for LimitedClient {
+        fn rate_limit_governor(&self) -> Option<&RateLimitGovernor> {
+            self.reporting.notify_one();
+            Some(self.github.governor())
+        }
+
+        fn fetch_default_branch_sha<'a>(
+            &'a self,
+            _: &'a RepoSlug,
+            _: &'a str,
+        ) -> BoxFuture<'a, ForemandResult<Option<String>>> {
+            Box::pin(async {
+                Err(GitHubError::RateLimited {
+                    bucket: RateLimitBucket::Core,
+                    priority: Priority::Background,
+                    retry_at: DateTime::from_timestamp(START + 100, 0).unwrap(),
+                    reason: RateLimitReason::PrimaryExhausted,
+                }
+                .into())
+            })
+        }
+
+        fn fetch_issues_delta<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            since: Option<i64>,
+            etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaIssue>>>> {
+            InertDeltaClient.fetch_issues_delta(slug, since, etag)
+        }
+
+        fn fetch_pulls_delta<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            state: &'a str,
+            since: Option<i64>,
+            etag: Option<&'a str>,
+        ) -> BoxFuture<'a, ForemandResult<DeltaFetchOutcome<Vec<DeltaPull>>>> {
+            InertDeltaClient.fetch_pulls_delta(slug, state, since, etag)
+        }
+
+        fn fetch_issue_relations<'a>(
+            &'a self,
+            slug: &'a RepoSlug,
+            issues: &'a [u64],
+        ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
+            InertDeltaClient.fetch_issue_relations(slug, issues)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_pauses_other_repositories_before_the_failed_sync_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(LimitedClient {
+            github: foreman_github::GitHubClient::builder().build().unwrap(),
+            reporting: Notify::new(),
+        });
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_delta_client(client.clone())
+            .start()
+            .await
+            .unwrap();
+        let (ctx, syncer) = (
+            daemon.sync_context().unwrap(),
+            daemon.delta_syncer().unwrap(),
+        );
+        ctx.core
+            .store
+            .upsert_repo(repo("acme/limited"))
+            .await
+            .unwrap();
+        let time = HostTime::new();
+        let coordinator = CatchupCoordinator::new(time.clone(), 60);
+        let mut syncs = RunningSyncs::new(&coordinator, ctx);
+        coordinator.queue_boot(BTreeSet::from(["acme/other".to_owned()]));
+
+        let alerts = ctx.core.watch_reconcile_lock(GLOBAL_EVENT_REPO);
+        let held = alerts.lock().await;
+        {
+            let mut limited = pin!(syncer.sync_repo(ctx, "acme/limited"));
+            tokio::select! {
+                _ = &mut limited => panic!("the sync ended while its alerts were held up"),
+                () = client.reporting.notified() => {}
+            }
+            syncs.start_queued(syncer);
+            assert!(syncs.tasks.is_empty());
+        }
+        syncs.start_queued(syncer);
+        assert!(
+            syncs.tasks.is_empty(),
+            "cancelling the sync keeps the pause"
+        );
+        drop(held);
+        time.wall.advance(100);
+        syncs.start_queued(syncer);
+        assert_eq!(syncs.tasks.len(), 1);
         drop(syncs);
         daemon.shutdown().await.unwrap();
     }

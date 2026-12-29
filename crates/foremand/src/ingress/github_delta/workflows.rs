@@ -1,6 +1,5 @@
 use foreman_contract::health::WorkflowFile;
 use foreman_git::RepoSlug;
-use foreman_github::RequestOptions;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -85,7 +84,7 @@ impl GitHubDeltaClient {
                 let variables = &variables;
                 async move {
                     self.client
-                        .graphql(&token, WORKFLOW_FILES, variables, RequestOptions::default())
+                        .graphql(&token, WORKFLOW_FILES, variables, self.options())
                         .await
                 }
             })

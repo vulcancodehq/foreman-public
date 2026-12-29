@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use foreman_contract::health::WorkflowFile;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
@@ -105,6 +107,11 @@ impl From<SnapshotCheck> for DeltaCheckRun {
 /// Injectable client trait for paginated conditional `ETag` delta catch-up syncs.
 pub trait TrackerDeltaClient: Send + Sync {
     fn rate_limit_governor(&self) -> Option<&RateLimitGovernor> {
+        None
+    }
+
+    /// This client reading at foreground priority, or `None` if it has no priorities.
+    fn foreground(&self) -> Option<Arc<dyn TrackerDeltaClient>> {
         None
     }
 

@@ -11,7 +11,7 @@ use chrono::DateTime;
 use foreman_contract::health::WorkflowFile;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
-use foreman_github::{GitHubClient, GitHubError, RateLimitGovernor, RequestOptions};
+use foreman_github::{GitHubClient, GitHubError, Priority, RateLimitGovernor, RequestOptions};
 use foreman_runtime::BoxFuture;
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
@@ -58,12 +58,14 @@ fn build_query_path(base: &str, pairs: &[(&str, &str)]) -> String {
     format!("{base}?{}", ser.finish())
 }
 
-/// Production [`TrackerDeltaClient`] backed by [`foreman_github::GitHubClient`].
+/// Production [`TrackerDeltaClient`] backed by [`foreman_github::GitHubClient`]. Reads at
+/// background priority unless it came from [`TrackerDeltaClient::foreground`].
 #[derive(Clone)]
 pub struct GitHubDeltaClient {
     client: Arc<GitHubClient>,
     tokens: Arc<ControlPlaneTokenProvider>,
     page_size: usize,
+    priority: Priority,
 }
 
 impl GitHubDeltaClient {
@@ -82,6 +84,7 @@ impl GitHubDeltaClient {
             client,
             tokens,
             page_size: DEFAULT_SYNC_PAGE_SIZE,
+            priority: Priority::Background,
         }
     }
 
@@ -90,12 +93,14 @@ impl GitHubDeltaClient {
         self
     }
 
+    fn options(&self) -> RequestOptions {
+        RequestOptions::with_priority(self.priority)
+    }
+
     async fn get<W: DeserializeOwned>(&self, slug: &RepoSlug, path: &str) -> ForemandResult<W> {
         self.tokens
             .request(slug, &self.client, |token| async move {
-                self.client
-                    .get(&token, path, RequestOptions::default())
-                    .await
+                self.client.get(&token, path, self.options()).await
             })
             .await
     }
@@ -159,6 +164,13 @@ impl GitHubDeltaClient {
 impl TrackerDeltaClient for GitHubDeltaClient {
     fn rate_limit_governor(&self) -> Option<&RateLimitGovernor> {
         Some(self.client.governor())
+    }
+
+    fn foreground(&self) -> Option<Arc<dyn TrackerDeltaClient>> {
+        Some(Arc::new(Self {
+            priority: Priority::Normal,
+            ..self.clone()
+        }))
     }
 
     fn fetch_issues_delta<'a>(

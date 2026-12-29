@@ -36,7 +36,7 @@ impl DeltaSyncer {
             Vec::new()
         } else {
             let states = self.client.fetch_pull_merge_states(pass.slug).await;
-            ctx.or_recover_later(repo, "reading PR merge states", states)
+            pass.or_recover_later("reading PR merge states", states)?
                 .unwrap_or_default()
         };
         let events = ctx
@@ -135,16 +135,11 @@ impl DeltaSyncer {
                     .get(&pr.number)
                     .is_none_or(|entry| !entry.head_sha.eq_ignore_ascii_case(&pr.head_sha))
             {
-                let files = self
-                    .refresh_pull_files(core, name, pr.number, &pr.head_sha)
-                    .await;
-                let files = ctx
-                    .or_recover_later(
-                        name,
-                        format_args!("reading the files of PR #{}", pr.number),
-                        files,
-                    )
-                    .flatten();
+                let files =
+                    Self::store_pull_files(&*self.client, core, name, pr.number, &pr.head_sha)
+                        .await;
+                let step = format_args!("reading the files of PR #{}", pr.number);
+                let files = pass.or_recover_later(step, files)?.flatten();
                 VisualQaTrigger::PullUpdated(files)
             } else {
                 VisualQaTrigger::Backfill
@@ -199,7 +194,7 @@ impl DeltaSyncer {
         head_sha: &str,
     ) -> ForemandResult<bool> {
         let slug = RepoSlug::parse(&repo.repo)?.canonical();
-        let Some(checks) = self.client.fetch_pull_checks(&slug, head_sha).await? else {
+        let Some(checks) = self.foreground.fetch_pull_checks(&slug, head_sha).await? else {
             return Ok(false);
         };
         let pair_review_passed = checks.iter().any(|check| {

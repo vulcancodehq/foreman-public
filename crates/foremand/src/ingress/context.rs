@@ -23,7 +23,7 @@ use super::pr_check::PrCheckJobs;
 use super::visual_qa::{
     AssessmentJobs, JobKey, VisualQaTrigger, wake_default_visual_qa, wake_pull_visual_qa,
 };
-use super::wake::RecoveryLedger;
+use super::wake::{QuotaPause, RecoveryLedger};
 use super::watch::{MergeCommits, WatchSource};
 use super::{DeltaSyncer, is_zero_sha, sync_sha, valid_candidate};
 
@@ -134,6 +134,7 @@ pub struct SyncContext {
     pub(super) visual_qa_jobs: Arc<AssessmentJobs>,
     pub(super) pr_check_jobs: Arc<PrCheckJobs>,
     pub(crate) recovery: RecoveryLedger,
+    pub(crate) quota_pause: QuotaPause,
 }
 
 pub(super) type PullBaseRefs = Mutex<HashMap<String, HashMap<u64, String>>>;
@@ -194,6 +195,7 @@ impl SyncContext {
             visual_qa_jobs,
             pr_check_jobs,
             recovery: RecoveryLedger::default(),
+            quota_pause: QuotaPause::default(),
         }
     }
 

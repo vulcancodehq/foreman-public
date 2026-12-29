@@ -1,5 +1,5 @@
 use foreman_git::RepoSlug;
-use foreman_github::{AuthScope, CacheOutcome, EtagCacheKey, RequestOptions};
+use foreman_github::{AuthScope, CacheOutcome, EtagCacheKey};
 use serde::de::DeserializeOwned;
 
 use crate::error::ForemandResult;
@@ -44,7 +44,7 @@ impl GitHubDeltaClient {
                 }
                 let result = self
                     .client
-                    .get_conditional::<Vec<W>>(&token, first_path, RequestOptions::default())
+                    .get_conditional::<Vec<W>>(&token, first_path, self.options())
                     .await;
                 if result.is_err() {
                     cache.remove(&key);

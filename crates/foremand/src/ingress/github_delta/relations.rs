@@ -1,11 +1,11 @@
 use foreman_git::RepoSlug;
-use foreman_github::GitHubError;
 use foreman_protocol::IssueRelationKind;
 use foreman_store::IssueRelation;
 use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::error::{ForemandError, ForemandResult};
+use crate::ingress::sync::stops_sync;
 
 use super::{GitHubDeltaClient, HydratedRelations, WireNumber, build_query_path};
 
@@ -89,11 +89,7 @@ where
                         kind,
                     }));
             }
-            Err(
-                err @ (ForemandError::Broker(_)
-                | ForemandError::BrokerUnavailable(_)
-                | ForemandError::GitHub(GitHubError::Unauthorized { .. })),
-            ) => {
+            Err(err) if stops_sync(&err) => {
                 fetch.shutdown().await;
                 return Err(err);
             }
@@ -118,6 +114,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use foreman_github::{GitHubError, Priority, RateLimitBucket, RateLimitReason};
     use foreman_store::test_support::make_relation;
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
@@ -222,22 +219,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn relation_hydration_cancels_outstanding_requests_on_unauthorized() {
-        let (task, mut requests) = gate_requests(&[1, 2, 3, 4, 5]);
-        let mut replies = receive_requests(&mut requests, RELATION_FETCH_CONCURRENCY).await;
-        replies
-            .remove(&(2, BlockedBy))
-            .unwrap()
-            .send(Err(GitHubError::Unauthorized {
+    async fn relation_hydration_cancels_outstanding_requests_when_no_request_can_succeed() {
+        let retry_at = chrono::DateTime::from_timestamp(1_000, 0).unwrap();
+        for error in [
+            GitHubError::Unauthorized {
                 message: "expired".into(),
-            }
-            .into()))
-            .unwrap();
-        assert!(matches!(
-            task.await.unwrap(),
-            Err(ForemandError::GitHub(GitHubError::Unauthorized { .. }))
-        ));
-        assert!(replies.values().all(Reply::is_closed));
-        assert!(requests.recv().await.is_none());
+            },
+            GitHubError::RateLimited {
+                bucket: RateLimitBucket::Core,
+                priority: Priority::Background,
+                retry_at,
+                reason: RateLimitReason::PrimaryExhausted,
+            },
+            GitHubError::SecondaryRateLimited {
+                bucket: RateLimitBucket::Core,
+                retry_after: Duration::from_secs(60),
+                retry_at,
+            },
+        ] {
+            let error = ForemandError::from(error);
+            let expected = error.to_string();
+            let (task, mut requests) = gate_requests(&[1, 2, 3, 4, 5]);
+            let mut replies = receive_requests(&mut requests, RELATION_FETCH_CONCURRENCY).await;
+            let reply = replies.remove(&(2, BlockedBy)).unwrap();
+            reply.send(Err(error)).unwrap();
+            let ended = timeout(Duration::from_secs(1), task).await.unwrap();
+            assert_eq!(ended.unwrap().unwrap_err().to_string(), expected);
+            assert!(replies.values().all(Reply::is_closed));
+            assert!(requests.recv().await.is_none());
+        }
     }
 }

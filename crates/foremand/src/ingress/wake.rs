@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -194,6 +195,27 @@ impl SleepWakeDetector {
                         .or(Some(started)),
                 )
             })
+    }
+}
+
+/// When background catch-up may next spend GitHub quota. Every repository shares it, because
+/// repositories of one installation or token share its quota.
+#[derive(Default)]
+pub(crate) struct QuotaPause(AtomicI64);
+
+impl QuotaPause {
+    /// An earlier deadline never shortens a pause.
+    pub(crate) fn extend(&self, until: i64) {
+        self.0.fetch_max(until, Ordering::AcqRel);
+    }
+
+    /// Retires a deadline that has passed, so that a clock set back cannot revive it.
+    pub(crate) fn covers(&self, now: i64) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |until| {
+                (until <= now).then_some(0)
+            })
+            .is_err()
     }
 }
 

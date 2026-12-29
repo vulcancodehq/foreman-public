@@ -1,6 +1,7 @@
 mod pulls;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use foreman_contract::config::parse_config;
@@ -10,7 +11,7 @@ use foreman_protocol::{IssueRelationKind, MergeableLocal};
 use foreman_store::{IssueRecord, IssueRelation, PrFilesUpdate, PullRecord, RepoRecord};
 use tracing::{info, warn};
 
-use crate::core::{DaemonCore, WeakLockMap};
+use crate::core::{DaemonCore, WeakLockMap, quota_reset};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{StoredIssue, store_issue_version};
 use crate::sidecar::{MAX_MAIN_HEALTH_COMMITS, StoredReleaseSource, main_commits_to_stored};
@@ -26,6 +27,7 @@ use super::{
 use self::pulls::SyncPullsOutcome;
 
 const RELATION_REFRESH_INTERVAL_SECS: i64 = 300;
+const MAIN_HEALTH_REFRESH_INTERVAL_SECS: i64 = 300;
 const MAX_MAIN_HEALTH_READS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +57,17 @@ pub struct SyncSweepReport {
 /// Executes conditional `ETag` delta catch-up syncs into SQLite WAL tables.
 pub struct DeltaSyncer {
     client: Arc<dyn TrackerDeltaClient>,
+    /// For reads that a webhook or gate waits for.
+    foreground: Arc<dyn TrackerDeltaClient>,
     last_relation_refresh: Mutex<HashMap<String, i64>>,
+    last_main_health: Mutex<HashMap<String, MainHealthRefresh>>,
     completed_health: Mutex<HashSet<String>>,
     config_locks: WeakLockMap<String>,
+}
+
+struct MainHealthRefresh {
+    head: String,
+    at: i64,
 }
 
 struct SyncPass<'a> {
@@ -66,6 +76,18 @@ struct SyncPass<'a> {
     /// Repeats lane settlement, conflict checks and reads even where GitHub shows no change.
     recovering: bool,
     found: SweepFindings,
+}
+
+impl SyncPass<'_> {
+    /// Like [`SyncContext::or_recover_later`], but an exhausted GitHub quota ends the pass.
+    fn or_recover_later<T>(
+        &self,
+        step: impl Display,
+        result: ForemandResult<T>,
+    ) -> ForemandResult<Option<T>> {
+        let result = end_on_exhausted_quota(result)?;
+        Ok(self.ctx.or_recover_later(self.slug.as_str(), step, result))
+    }
 }
 
 /// What a sync learned that no webhook had stored, and the events that followed, by kind.
@@ -91,8 +113,10 @@ pub(super) struct RefreshedPullFiles {
 impl DeltaSyncer {
     pub fn new(client: Arc<dyn TrackerDeltaClient>) -> Self {
         Self {
+            foreground: client.foreground().unwrap_or_else(|| client.clone()),
             client,
             last_relation_refresh: Mutex::default(),
+            last_main_health: Mutex::default(),
             completed_health: Mutex::default(),
             config_locks: WeakLockMap::new(128),
         }
@@ -117,6 +141,9 @@ impl DeltaSyncer {
             found: SweepFindings::default(),
         };
         let result = self.run_pass(&mut pass).await;
+        if let Some(reset) = result.as_ref().err().and_then(quota_reset) {
+            ctx.quota_pause.extend(reset);
+        }
         drop(guard);
         self.report_rate_limits(&ctx.core).await;
         if let Ok((_, open)) = &result {
@@ -166,7 +193,8 @@ impl DeltaSyncer {
             .client
             .fetch_default_branch_sha(pass.slug, &record.default_branch)
             .await;
-        self.sync_config(pass, &mut record, branch.is_ok()).await;
+        let branch = end_on_exhausted_quota(branch)?;
+        self.sync_config(pass, &mut record, branch.is_ok()).await?;
         refresh_sync_catalog(pass, &record).await?;
         let issues = self.sync_issues(pass, &record).await?;
 
@@ -229,7 +257,7 @@ impl DeltaSyncer {
         if let Some(head) = current.as_deref() {
             let refreshed = self.refresh_release_source(pass, record, head).await;
             let step = "reading the release workflows";
-            pass.ctx.or_recover_later(&record.repo, step, refreshed);
+            pass.or_recover_later(step, refreshed)?;
         }
         let head = current.as_deref().map(DefaultHead::Observed);
         reconcile_default_visual_qa(pass.ctx, record, head).await;
@@ -278,6 +306,7 @@ impl DeltaSyncer {
     /// Until a change is stored, `record` keeps the stored configuration.
     async fn refresh_config(
         &self,
+        client: &dyn TrackerDeltaClient,
         core: &DaemonCore,
         record: &mut RepoRecord,
         branch_exists: bool,
@@ -290,8 +319,7 @@ impl DeltaSyncer {
             record.config_yaml = stored.config_yaml;
             record.config_sha = stored.config_sha;
         }
-        let read = self
-            .client
+        let read = client
             .fetch_repo_config(&slug, &record.default_branch, record.config_sha.as_deref())
             .await?;
         let (config, change) = match read {
@@ -321,24 +349,23 @@ impl DeltaSyncer {
         pass: &mut SyncPass<'_>,
         record: &mut RepoRecord,
         branch_exists: bool,
-    ) {
+    ) -> ForemandResult<()> {
         let change = self
-            .refresh_config(&pass.ctx.core, record, branch_exists)
+            .refresh_config(&*self.client, &pass.ctx.core, record, branch_exists)
             .await;
         let step = "reading .github/foreman.yml";
-        let change = pass
-            .ctx
-            .or_recover_later(pass.slug.as_str(), step, change)
-            .flatten();
-        if let Some(kind) = change {
+        if let Some(kind) = pass.or_recover_later(step, change)?.flatten() {
             pass.found.add(kind, 1);
         }
+        Ok(())
     }
 
     /// Applies the configuration on the default branch after a push, which proves that the branch
     /// exists.
     pub(super) async fn refresh_pushed_config(&self, ctx: &SyncContext, record: &mut RepoRecord) {
-        let refreshed = self.refresh_config(&ctx.core, record, true).await;
+        let refreshed = self
+            .refresh_config(&*self.foreground, &ctx.core, record, true)
+            .await;
         let step = "reading a pushed .github/foreman.yml";
         ctx.or_recover_later(&record.repo, step, refreshed);
     }
@@ -351,12 +378,12 @@ impl DeltaSyncer {
         observed: Option<String>,
     ) -> ForemandResult<Option<String>> {
         let (core, slug) = (&pass.ctx.core, pass.slug);
-        self.refresh_main_health(pass.ctx, slug, &record.default_branch)
-            .await?;
         let (repo, known) = (slug.as_str(), record.default_sha.as_deref());
         let observed = observed
             .map(|raw| sync_sha(&raw, "default branch"))
             .transpose()?;
+        self.refresh_main_health(pass, &record.default_branch, observed.as_deref())
+            .await?;
         if let Some(head) = observed
             .as_deref()
             .or(known)
@@ -377,13 +404,28 @@ impl DeltaSyncer {
         Ok(stored.and_then(|repo| repo.default_sha))
     }
 
+    /// Skips a head read recently, unless the pass recovers. Webhooks report check changes sooner.
     async fn refresh_main_health(
         &self,
-        ctx: &SyncContext,
-        slug: &RepoSlug,
+        pass: &SyncPass<'_>,
         default_branch: &str,
+        head: Option<&str>,
     ) -> ForemandResult<()> {
+        let (ctx, slug) = (pass.ctx, pass.slug);
         let core = &ctx.core;
+        let now = core.clock.now_unix();
+        let refreshes = || {
+            self.last_main_health
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let recent = refreshes().get(slug.as_str()).is_some_and(|last| {
+            Some(last.head.as_str()) == head
+                && !interval_elapsed(last.at, now, MAIN_HEALTH_REFRESH_INTERVAL_SECS)
+        });
+        if recent && !pass.recovering {
+            return Ok(());
+        }
         for _ in 0..MAX_MAIN_HEALTH_READS {
             let read = core.store.begin_main_health_read(slug.as_str());
             let Some(commits) = self
@@ -395,6 +437,10 @@ impl DeltaSyncer {
             };
             let fetched = main_commits_to_stored(commits);
             if core.store.merge_main_health_read(read, fetched).await? {
+                if let Some(head) = head.map(ToOwned::to_owned) {
+                    let refresh = MainHealthRefresh { head, at: now };
+                    refreshes().insert(slug.as_str().to_owned(), refresh);
+                }
                 return Ok(());
             }
         }
@@ -465,9 +511,7 @@ impl DeltaSyncer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
-            .is_none_or(|&last| {
-                now < last || now.saturating_sub(last) >= RELATION_REFRESH_INTERVAL_SECS
-            });
+            .is_none_or(|&last| interval_elapsed(last, now, RELATION_REFRESH_INTERVAL_SECS));
         let complete = completeness.is_fully_complete();
         if issues_not_modified && complete && !refresh_due && !pass.recovering {
             return Ok((false, completeness));
@@ -524,6 +568,16 @@ impl DeltaSyncer {
         pr_number: u64,
         head_sha: &str,
     ) -> ForemandResult<Option<RefreshedPullFiles>> {
+        Self::store_pull_files(&*self.foreground, core, repo, pr_number, head_sha).await
+    }
+
+    async fn store_pull_files(
+        client: &dyn TrackerDeltaClient,
+        core: &DaemonCore,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+    ) -> ForemandResult<Option<RefreshedPullFiles>> {
         let slug = RepoSlug::parse(repo)?.canonical();
         let name = slug.as_str();
         let Some(pull) = core.store.get_pull(name, pr_number).await?.filter(|pr| {
@@ -531,7 +585,7 @@ impl DeltaSyncer {
         }) else {
             return Ok(None);
         };
-        let Some(files) = self.client.fetch_pull_files(&slug, pr_number).await? else {
+        let Some(files) = client.fetch_pull_files(&slug, pr_number).await? else {
             return Ok(None);
         };
         let lock = core.pr_lock(name, pr_number);
@@ -574,6 +628,23 @@ fn is_auth_or_broker(error: &ForemandError) -> bool {
     ) || matches!(error, ForemandError::GitHub(error) if error.is_unauthorized())
 }
 
+/// Whether a failed read dooms the rest of the sync: no credential, or no quota left.
+pub(super) fn stops_sync(error: &ForemandError) -> bool {
+    is_auth_or_broker(error) || quota_reset(error).is_some()
+}
+
+/// The outer error is an exhausted GitHub quota. The inner result is any other outcome.
+fn end_on_exhausted_quota<T>(result: ForemandResult<T>) -> ForemandResult<ForemandResult<T>> {
+    match result {
+        Err(error) if quota_reset(&error).is_some() => Err(error),
+        result => Ok(result),
+    }
+}
+
+fn interval_elapsed(last: i64, now: i64, interval: i64) -> bool {
+    now < last || now.saturating_sub(last) >= interval
+}
+
 async fn refresh_sync_catalog(pass: &SyncPass<'_>, record: &RepoRecord) -> ForemandResult<()> {
     let core = &pass.ctx.core;
     if core.tracker_write().is_none() {
@@ -583,7 +654,7 @@ async fn refresh_sync_catalog(pass: &SyncPass<'_>, record: &RepoRecord) -> Forem
     match core.refresh_repo_catalog(record).await {
         Ok(catalog) if catalog.usable_for(&record.default_branch) => {}
         Ok(_) => pass.ctx.owe_recovery(name),
-        Err(error) if is_auth_or_broker(&error) => return Err(error),
+        Err(error) if stops_sync(&error) => return Err(error),
         Err(error) => {
             pass.ctx
                 .or_recover_later(name, "refreshing repository catalog", Err::<(), _>(error));

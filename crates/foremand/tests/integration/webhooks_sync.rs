@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use foreman_contract::health::WorkflowFile;
 use foreman_contract::schema::{
     validate_command_result, validate_watch_event, validate_watch_event_envelope,
 };
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::{ConflictCandidate, GitHttpAuth, MirrorManager, RepoSlug};
-use foreman_github::{GitHubClient, GitHubError};
+use foreman_github::{
+    AuthScope, GitHubClient, GitHubError, Priority, RateLimitBucket, RateLimitReason,
+};
 use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::gates::{GateState, GateStatus, VerificationGate};
 use foreman_protocol::{
@@ -134,6 +137,9 @@ struct MockDeltaState {
     sync_calls: Vec<String>,
     on_sync: Option<Arc<dyn Fn() + Send + Sync>>,
     failing_read: Option<&'static str>,
+    /// Makes the failing read exhaust the quota instead.
+    quota_error: Option<fn() -> GitHubError>,
+    reads: Vec<String>,
     main_head: Option<String>,
     /// The file and its blob on GitHub, or `Some(None)` when GitHub has no such file.
     config: Option<Option<(&'static str, String)>>,
@@ -179,9 +185,16 @@ impl MockDeltaClient {
         self.0.lock().unwrap().failing_read = read;
     }
     fn check_read(&self, read: &str) -> ForemandResult<()> {
-        let failing = self.0.lock().unwrap().failing_read;
+        let (failing, quota_error) = {
+            let mut state = self.0.lock().unwrap();
+            state.reads.push(read.to_owned());
+            (state.failing_read, state.quota_error)
+        };
         assert_ne!((failing, read), (Some("files panic"), "files"));
         if failing == Some(read) {
+            if let Some(quota_error) = quota_error {
+                return Err(quota_error().into());
+            }
             return Err(ForemandError::BrokerUnavailable(format!("{read} refused")));
         }
         Ok(())
@@ -225,6 +238,7 @@ impl TrackerDeltaClient for MockDeltaClient {
                     etag: None,
                 });
             }
+            self.check_read("issues")?;
             Ok(DeltaFetchOutcome::NotModified)
         })
     }
@@ -241,6 +255,7 @@ impl TrackerDeltaClient for MockDeltaClient {
                 entered.send(()).unwrap();
                 release.await.unwrap();
             }
+            self.check_read("pulls")?;
             Ok(match self.0.lock().unwrap().pulls.take() {
                 Some(items) => DeltaFetchOutcome::Modified { items, etag: None },
                 None => DeltaFetchOutcome::NotModified,
@@ -263,6 +278,7 @@ impl TrackerDeltaClient for MockDeltaClient {
         commit: &'a str,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<WorkflowFile>>>> {
         Box::pin(async move {
+            self.check_read("workflows")?;
             let client = self.0.lock().unwrap().workflows.clone();
             match client {
                 Some(client) => client.fetch_workflow_files(slug, commit).await,
@@ -294,7 +310,10 @@ impl TrackerDeltaClient for MockDeltaClient {
         _: &'a RepoSlug,
         _: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
-        Box::pin(async { Ok(HydratedRelations::complete(Vec::new())) })
+        Box::pin(async {
+            self.check_read("relations")?;
+            Ok(HydratedRelations::complete(Vec::new()))
+        })
     }
     fn fetch_pull_files<'a>(
         &'a self,
@@ -325,7 +344,10 @@ impl TrackerDeltaClient for MockDeltaClient {
         _: &'a str,
         _: usize,
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<MainCommit>>>> {
-        Box::pin(async { Ok(self.0.lock().unwrap().main_commits.take()) })
+        Box::pin(async {
+            self.check_read("main health")?;
+            Ok(self.0.lock().unwrap().main_commits.take())
+        })
     }
 }
 
@@ -6807,6 +6829,267 @@ async fn webhooks_and_warn_pressure_delay_a_sync_by_at_most_ten_minutes_and_crit
     rig.set_pressure(PressureLevel::Warn).await;
     assert_eq!(rig.tick().await, ["acme/app"]);
     rig.daemon.shutdown().await.unwrap();
+}
+
+const QUOTA_RESET: i64 = BOOT_NOW + 1_000;
+
+fn primary_limit() -> GitHubError {
+    GitHubError::RateLimited {
+        bucket: RateLimitBucket::Core,
+        priority: Priority::Background,
+        retry_at: DateTime::from_timestamp(QUOTA_RESET, 0).unwrap(),
+        reason: RateLimitReason::PrimaryExhausted,
+    }
+}
+
+fn secondary_limit() -> GitHubError {
+    GitHubError::SecondaryRateLimited {
+        bucket: RateLimitBucket::Core,
+        retry_after: std::time::Duration::from_secs(940),
+        retry_at: DateTime::from_timestamp(QUOTA_RESET, 0).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn an_exhausted_quota_ends_the_sync_and_pauses_every_repository_until_it_resets() {
+    let remote = Arc::new(TestGitRemote::create());
+    let quota_errors: [fn() -> GitHubError; 2] = [primary_limit, secondary_limit];
+    for (case, (read, before)) in [
+        ("default branch", &[][..]),
+        ("config", &["default branch"][..]),
+        ("issues", &["config"]),
+        ("pulls", &["issues"]),
+        ("files", &["pulls"]),
+        ("checks", &["pulls"]),
+        ("relations", &["checks"]),
+        ("main health", &["relations"]),
+        ("workflows", &["main health"]),
+        ("merge states", &["main health"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rig = CatchupRig::start_on(&remote).await;
+        let store = &rig.daemon.core().store;
+        let (head, base) = (&rig.remote.conflict_head, &rig.remote.base_sha);
+        let cached = (read != "files").then_some("shared.txt");
+        seed_open_pull(&rig.daemon, 21, head, base, cached).await;
+        let clean = PullRecord {
+            mergeable_local: MergeableLocal::Clean,
+            ..get_pull(&rig.daemon, 21).await
+        };
+        store.upsert_pull(clean).await.unwrap();
+        let issue = make_issue("acme/app", 1, "open");
+        store.upsert_issue(issue).await.unwrap();
+        let relation = make_relation(1, 2, IssueRelationKind::BlockedBy);
+        store
+            .upsert_issue_relation("acme/app", relation)
+            .await
+            .unwrap();
+        let relations = async || {
+            let stored = store.list_issue_relations("acme/app", None).await;
+            stored.unwrap().len()
+        };
+        rig.advance(30);
+        store.upsert_repo(make_repo("acme/other")).await.unwrap();
+        assert_eq!(rig.tick().await, ["acme/other"], "{read}");
+
+        rig.advance(30);
+        {
+            let mut delta = rig.delta.0.lock().unwrap();
+            delta.failing_read = Some(read);
+            delta.quota_error = Some(quota_errors[case % 2]);
+            delta.reads.clear();
+        }
+        if matches!(read, "relations" | "main health") {
+            rig.daemon
+                .core()
+                .set_relation_completeness("acme/app", RelationCompleteness::default());
+        }
+        assert_eq!(rig.tick().await, ["acme/app"], "{read}");
+        let reads = std::mem::take(&mut rig.delta.0.lock().unwrap().reads);
+        assert_eq!(reads.last().map(String::as_str), Some(read), "{reads:?}");
+        assert!(before.iter().all(|step| reads.iter().any(|r| r == step)));
+        rig.delta.fail_read(None);
+        if read == "relations" {
+            assert_eq!(relations().await, 1);
+        }
+
+        rig.advance(600);
+        assert!(rig.tick().await.is_empty(), "{read}: stale");
+        rig.clock.advance(30);
+        rig.time.advance(0, 30);
+        assert!(rig.tick().await.is_empty(), "{read}: clock jump");
+        rig.advance(309);
+        assert!(rig.tick().await.is_empty(), "{read}: last second");
+        assert!(rig.delta.0.lock().unwrap().reads.is_empty(), "{read}");
+        let unchecked = get_pull(&rig.daemon, 21).await.mergeable_local;
+        assert_eq!(unchecked, MergeableLocal::Clean, "{read}");
+
+        rig.advance(1);
+        let mut synced = rig.tick().await;
+        synced.sort();
+        assert_eq!(synced, ["acme/app", "acme/other"], "{read}");
+        let recovered = get_pull(&rig.daemon, 21).await.mergeable_local;
+        assert_eq!(recovered, MergeableLocal::Conflicting, "{read}");
+        assert_eq!(relations().await, 0, "{read}");
+
+        rig.clock.advance(-600);
+        rig.time.advance(0, -600);
+        let mut synced = rig.tick().await;
+        synced.sort();
+        assert_eq!(synced, ["acme/app", "acme/other"], "{read}: clock set back");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_unchanged_default_head_is_read_again_only_after_an_interval_or_for_a_recovery() {
+    let rig = CatchupRig::start().await;
+    let refreshed = async || {
+        {
+            let mut delta = rig.delta.0.lock().unwrap();
+            delta.main_commits = Some(Vec::new());
+            delta.reads.clear();
+        }
+        rig.advance(60);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        let reads = &rig.delta.0.lock().unwrap().reads;
+        reads.iter().any(|read| read == "main health")
+    };
+    let set_head = |head: &str| rig.delta.0.lock().unwrap().main_head = Some(head.to_owned());
+    set_head(&rig.remote.base_sha);
+    for expected in [true, false, false, false, false, true, false] {
+        assert_eq!(refreshed().await, expected);
+    }
+    set_head(&rig.remote.new_main_sha);
+    assert!(refreshed().await, "the head moved");
+    assert!(!refreshed().await);
+    rig.delta.fail_read(Some("config"));
+    assert!(!refreshed().await);
+    rig.delta.fail_read(None);
+    assert!(refreshed().await, "a recovery");
+    rig.daemon.shutdown().await.unwrap();
+}
+
+struct FixedGitHubClock;
+impl foreman_github::Clock for FixedGitHubClock {
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp(BOOT_NOW, 0).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn catchup_reads_leave_the_quota_reserve_to_webhooks() {
+    let gh = MockGh::start().await;
+    let http = GitHubClient::builder()
+        .api_base_url(gh.0.uri())
+        .graphql_url(format!("{}/graphql", gh.0.uri()))
+        .clock(Arc::new(FixedGitHubClock))
+        .build()
+        .unwrap();
+    let token = SecretString::from("fixture");
+    let reset = QUOTA_RESET.to_string();
+    let headers = [
+        ("x-ratelimit-limit", "5000"),
+        ("x-ratelimit-remaining", "500"),
+        ("x-ratelimit-reset", &reset),
+    ];
+    let headers = headers
+        .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+        .into_iter()
+        .collect();
+    for bucket in [RateLimitBucket::Core, RateLimitBucket::Graphql] {
+        let scope = AuthScope::from_token(&token);
+        http.governor()
+            .record_response_headers(&scope, bucket, &headers);
+    }
+    let client = Arc::new(GitHubDeltaClient::new(Arc::new(http), token));
+
+    let slug = RepoSlug::parse("acme/app").unwrap();
+    let sha = "c".repeat(40);
+    let refusals = [
+        client.fetch_issues_delta(&slug, None, None).await.err(),
+        client
+            .fetch_pulls_delta(&slug, "all", None, None)
+            .await
+            .err(),
+        client.fetch_pull_merge_states(&slug).await.err(),
+        client.fetch_default_branch_sha(&slug, "main").await.err(),
+        client.fetch_issue_relations(&slug, &[1]).await.err(),
+        client.fetch_pull_files(&slug, 1).await.err(),
+        client
+            .fetch_default_branch_commits(&slug, "main", 5)
+            .await
+            .err(),
+        client.fetch_workflow_files(&slug, &sha).await.err(),
+        client.fetch_pull_checks(&slug, &sha).await.err(),
+        client.fetch_pull_reviews(&slug, 1).await.err(),
+        client.fetch_repo_config(&slug, "main", None).await.err(),
+    ];
+    for (read, refusal) in refusals.iter().enumerate() {
+        assert!(
+            matches!(
+                refusal,
+                Some(ForemandError::GitHub(GitHubError::RateLimited {
+                    priority: Priority::Background,
+                    ..
+                }))
+            ),
+            "read {read}: {refusal:?}"
+        );
+    }
+    assert!(gh.0.received_requests().await.unwrap().is_empty());
+
+    let tmp = TempDir::new().unwrap();
+    let remote = TestGitRemote::create();
+    let daemon = start_ingress_test(&tmp, client).await;
+    register_acme(&daemon, &remote, &remote.new_main_sha, None).await;
+    let (head, base) = (&remote.clean_head, &remote.base_sha);
+    seed_open_pull(&daemon, 20, head, base, None).await;
+    let commit = format!("/repos/acme/app/commits/{head}");
+    let run = json!({ "id": 7, "name": "CI", "status": "completed", "conclusion": "success" });
+    gh.get(
+        &format!("{commit}/check-runs"),
+        json!({ "check_runs": [run] }),
+    )
+    .await;
+    gh.get(&format!("{commit}/status"), json!({ "statuses": [] }))
+        .await;
+    gh.get(
+        "/repos/acme/app/contents/.github/foreman.yml",
+        json!({
+            "sha": "e".repeat(40), "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(TEST_CFG_YAML),
+        }),
+    )
+    .await;
+    gh.get(
+        "/repos/acme/app/pulls/21/files",
+        json!([{ "filename": "clean.txt", "status": "modified" }]),
+    )
+    .await;
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let suite = json!({
+        "action": "completed", "repository": {"full_name": "acme/app"},
+        "check_suite": {"head_sha": head, "pull_requests": [{"number": 20}]}
+    });
+    wh.ok("check_suite", "suite", suite).await;
+    let checks = get_pull(&daemon, 20).await.checks_json;
+    assert!(checks.contains("CI"), "{checks}");
+    let push = json!({
+        "repository": {"full_name": "acme/app"},
+        "ref": "refs/heads/main", "after": remote.new_main_sha,
+    });
+    wh.ok("push", "push", push).await;
+    let opened = pr_ev("opened", 21, (head, base), "pr-21", false);
+    wh.ok("pull_request", "pull", opened).await;
+    let store = &daemon.core().store;
+    let repo = store.get_repo("acme/app").await.unwrap().unwrap();
+    assert_eq!(repo.config_yaml.as_deref(), Some(TEST_CFG_YAML));
+    let files = store.list_pr_files_for_repo("acme/app").await.unwrap();
+    assert_eq!(files[&21].files, ["clean.txt"]);
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]

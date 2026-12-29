@@ -56,10 +56,11 @@ pub use status::{
     QaStatusInput, QaStatusProjection, RoleKind, RoleLack, RoleState, evaluate_qa_status,
 };
 pub use vision::{
-    AssessmentAccess, AssessmentAnswer, AssessmentFacts, BaseEvidenceAttachment, DiscrepancyKind,
-    FindingCheckStatus, FindingDeclaration, FindingLifecycle, FindingRoute, FindingRoutingFacts,
-    MAX_VISION_PAYLOAD_BYTES, MAX_VISION_PAYLOAD_FILES, PriorFindings, QaFinding, QaSeverity,
-    QaVerdict, VisionPayload, VisionPayloadImage, VisionScenarioInput, VisionShortCircuit,
-    build_vision_payload, compute_assessment_verdict, evaluate_vision_short_circuit, fold_verdicts,
+    AssessmentAccess, AssessmentAnswer, AssessmentFacts, BaseEvidenceAttachment,
+    DETERMINISTIC_ROUTING_VERSION, DiscrepancyKind, FindingCheckStatus, FindingDeclaration,
+    FindingLifecycle, FindingRoute, FindingRoutingFacts, MAX_VISION_PAYLOAD_BYTES,
+    MAX_VISION_PAYLOAD_FILES, PriorFindings, QaFinding, QaSeverity, QaVerdict, VisionPayload,
+    VisionPayloadImage, VisionScenarioInput, VisionShortCircuit, build_vision_payload,
+    compute_assessment_verdict, corroborate_finding, evaluate_vision_short_circuit, fold_verdicts,
     route_finding,
 };

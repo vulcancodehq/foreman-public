@@ -4,11 +4,11 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 use super::{ScreenRun, ScreenSpec};
 use crate::diff::{RgbaImage, decode_png_rgba, encode_png_rgba, mark_findings};
 use crate::error::{QaError, QaResult};
-use crate::pipeline::{AssessmentCompleteness, VisionAssessmentRequest};
+use crate::pipeline::{AssessmentCompleteness, RawVisionFinding, VisionAssessmentRequest};
 use crate::vision::{
     AssessmentAccess, AssessmentAnswer, AssessmentFacts, BaseEvidenceAttachment, FindingRoute,
-    FindingRoutingFacts, PriorFindings, QaFinding, QaVerdict, VisionPayload, VisionScenarioInput,
-    VisionShortCircuit, build_vision_payload_with_base, compute_assessment_verdict,
+    PriorFindings, QaFinding, QaVerdict, VisionPayload, VisionScenarioInput, VisionShortCircuit,
+    build_vision_payload_with_base, compute_assessment_verdict, corroborate_finding,
     evaluate_vision_short_circuit, route_finding,
 };
 
@@ -18,8 +18,14 @@ enum Prepared {
     Proven(QaVerdict),
     Review {
         payload: VisionPayload,
-        actual: RgbaImage,
+        pixels: ScreenPixels,
     },
+}
+
+struct ScreenPixels {
+    reference: RgbaImage,
+    actual: RgbaImage,
+    baseline: Option<RgbaImage>,
 }
 
 pub(super) struct Assessment {
@@ -119,7 +125,7 @@ impl ScreenRun {
                 marked: None,
                 diagnostics: None,
             },
-            Prepared::Review { payload, actual } => self.review(screen, payload, actual).await?,
+            Prepared::Review { payload, pixels } => self.review(screen, payload, pixels).await?,
         };
         Ok((images, assessment))
     }
@@ -128,7 +134,7 @@ impl ScreenRun {
         &self,
         screen: &ScreenSpec,
         payload: VisionPayload,
-        actual: RgbaImage,
+        pixels: ScreenPixels,
     ) -> QaResult<Assessment> {
         let output = self
             .assessor
@@ -140,41 +146,17 @@ impl ScreenRun {
                 transcript: self.recorder.invoke_vision(),
             })
             .await?;
-        let findings = output
-            .findings
-            .into_iter()
-            .map(|finding| {
-                let route = route_finding(&FindingRoutingFacts {
-                    superseded: finding.superseded,
-                    declared: finding.declared,
-                    check_status: finding.check_status,
-                    tolerated: finding.tolerated,
-                    missed_earlier: finding.missed_earlier,
-                    pre_existing: finding.pre_existing,
-                });
-                QaFinding {
-                    id: finding.id,
-                    detail_id: finding.detail_id,
-                    kind: finding.kind,
-                    severity: finding.severity,
-                    expected: finding.expected,
-                    actual: finding.actual,
-                    correction: finding.correction,
-                    reference_region: finding.reference_region,
-                    actual_region: finding.actual_region,
-                    route,
-                }
-            })
-            .collect::<Vec<_>>();
-        let boxes = findings
-            .iter()
-            .filter(|finding| finding.route == FindingRoute::Blocking)
-            .map(|finding| finding.actual_region)
-            .collect::<Vec<_>>();
+        let raw_findings = output.findings;
+        let (findings, blocking_discrepancies, marked) =
+            tokio::task::spawn_blocking(move || settle_findings(raw_findings, &pixels))
+                .await
+                .map_err(|error| {
+                    QaError::Vision(format!("finding routing task failed: {error}"))
+                })??;
         let facts = AssessmentFacts {
             blocked: output.blocked,
             unresolved_prior: output.unresolved_prior,
-            blocking_discrepancies: boxes.len(),
+            blocking_discrepancies,
             answered: output.answered.into(),
             incomplete: output.incomplete == AssessmentCompleteness::Incomplete,
             limitations: output.limitations,
@@ -187,17 +169,6 @@ impl ScreenRun {
         let verdict = compute_assessment_verdict(&facts);
         let diagnostics = AssessmentDiagnostics { facts };
         diagnostics.warn_if_non_passing(screen, verdict);
-        let marked = if boxes.is_empty() {
-            None
-        } else {
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    encode_png_rgba(&mark_findings(&actual, &boxes)?)
-                })
-                .await
-                .map_err(|error| QaError::Vision(format!("mark/encode task failed: {error}")))??,
-            )
-        };
         Ok(Assessment {
             verdict,
             findings,
@@ -205,6 +176,46 @@ impl ScreenRun {
             diagnostics: Some(diagnostics),
         })
     }
+}
+
+fn settle_findings(
+    raw: Vec<RawVisionFinding>,
+    pixels: &ScreenPixels,
+) -> QaResult<(Vec<QaFinding>, usize, Option<Vec<u8>>)> {
+    let findings = raw
+        .into_iter()
+        .map(|finding| {
+            let route = route_finding(&corroborate_finding(
+                &finding,
+                &pixels.reference,
+                &pixels.actual,
+                pixels.baseline.as_ref(),
+            ));
+            QaFinding {
+                id: finding.id,
+                detail_id: finding.detail_id,
+                kind: finding.kind,
+                severity: finding.severity,
+                expected: finding.expected,
+                actual: finding.actual,
+                correction: finding.correction,
+                reference_region: finding.reference_region,
+                actual_region: finding.actual_region,
+                route,
+            }
+        })
+        .collect::<Vec<_>>();
+    let boxes = findings
+        .iter()
+        .filter(|finding| finding.route == FindingRoute::Blocking)
+        .map(|finding| finding.actual_region)
+        .collect::<Vec<_>>();
+    let marked = if boxes.is_empty() {
+        None
+    } else {
+        Some(encode_png_rgba(&mark_findings(&pixels.actual, &boxes)?)?)
+    };
+    Ok((findings, boxes.len(), marked))
 }
 
 fn prepare(
@@ -218,13 +229,26 @@ fn prepare(
     match evaluate_vision_short_circuit(&reference, &actual, can_short_circuit)? {
         VisionShortCircuit::SkipVision { verdict, .. } => Ok(Prepared::Proven(verdict)),
         VisionShortCircuit::RunVision { diff } => {
-            let base = baseline.map(|png_bytes| BaseEvidenceAttachment {
-                label: "main".to_owned(),
-                png_bytes,
-            });
+            let decoded = baseline
+                .as_deref()
+                .and_then(|png_bytes| decode_png_rgba(png_bytes).ok());
+            let base =
+                baseline
+                    .filter(|_| decoded.is_some())
+                    .map(|png_bytes| BaseEvidenceAttachment {
+                        label: "main".to_owned(),
+                        png_bytes,
+                    });
             let payload =
                 build_vision_payload_with_base(scenario, &reference, &actual, &diff, base)?;
-            Ok(Prepared::Review { payload, actual })
+            Ok(Prepared::Review {
+                payload,
+                pixels: ScreenPixels {
+                    reference,
+                    actual,
+                    baseline: decoded,
+                },
+            })
         }
     }
 }

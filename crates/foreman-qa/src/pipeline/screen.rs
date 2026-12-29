@@ -14,6 +14,7 @@ use crate::error::QaResult;
 use crate::github_evidence::{blocking_findings_to_review_entries, map_verdict_to_store};
 use crate::pr_check::{CaptureExecutor, CaptureWorkKind};
 use crate::publish::{EvidenceImageInput, ReviewFindingEntry, ReviewRoundReceipt};
+use crate::vision::DETERMINISTIC_ROUTING_VERSION;
 use assessment::Assessment;
 use capture::BaselineCapture;
 
@@ -121,6 +122,7 @@ impl ScreenRun {
             "verdict": assessment.verdict.as_str(),
             "baseline_hit": baseline_hit,
             "vision_invoked": vision_invoked,
+            "deterministic_routing_version": DETERMINISTIC_ROUTING_VERSION,
         });
         if let Some(diagnostics) = assessment.diagnostics {
             result["diagnostics"] = serde_json::to_value(diagnostics)?;
@@ -336,6 +338,7 @@ mod tests {
             assert_eq!(result["verdict"], verdict.as_str());
             assert_eq!(result["baseline_hit"], false);
             assert_eq!(result["vision_invoked"], !passing_baseline);
+            assert_eq!(result["deterministic_routing_version"], 1);
             assert_eq!(result.get("diagnostics"), expected_diagnostics);
         }
     }

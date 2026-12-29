@@ -1,5 +1,10 @@
 use super::*;
-use foreman_store::QaBaselineQuery;
+use foreman_qa::{
+    BoxFuture, CaptureOutput, CaptureRequest, CaptureWorkKind, QaResult, VisionAssessmentOutput,
+    VisionAssessmentRequest, decode_png_rgba,
+};
+use foreman_store::{QaBaselineQuery, QaRunVerdict};
+use serde_json::json;
 
 #[tokio::test]
 async fn six_screen_pipeline_reuses_main_baselines_and_invokes_vision_only_on_two_changed() {
@@ -413,5 +418,256 @@ async fn pipeline_capture_permit_released_before_vision_per_screen_obligations_a
             .is_none()
     );
 
+    store.shutdown().await.unwrap();
+}
+
+const FINDING_REGION: PixelBox = PixelBox {
+    x: 8,
+    y: 8,
+    width: 16,
+    height: 16,
+};
+
+struct ClaimedRoute {
+    name: &'static str,
+    claim: serde_json::Value,
+    base_png: Option<Vec<u8>>,
+    expected: (&'static str, QaRunVerdict),
+}
+
+struct ClaimedRoutes(BTreeMap<String, ClaimedRoute>);
+
+impl CaptureExecutor for ClaimedRoutes {
+    fn execute_capture<'a>(
+        &'a self,
+        request: &'a CaptureRequest,
+    ) -> BoxFuture<'a, QaResult<CaptureOutput>> {
+        let screenshot_png = match request.work_kind {
+            CaptureWorkKind::ScreenBase => self.0[&request.scenario_id].base_png.clone(),
+            _ => Some(changed_screen()),
+        };
+        Box::pin(async move {
+            Ok(CaptureOutput {
+                exit_code: 0,
+                timed_out: false,
+                screenshot_png,
+                measurements_json: None,
+                stdout_summary: String::new(),
+                artifacts_dir: None,
+            })
+        })
+    }
+}
+
+impl VisionAssessor for ClaimedRoutes {
+    fn assess<'a>(
+        &'a self,
+        request: &'a VisionAssessmentRequest,
+    ) -> BoxFuture<'a, QaResult<VisionAssessmentOutput>> {
+        for image in &request.payload.images {
+            if let Err(error) = decode_png_rgba(&image.bytes) {
+                let error = QaError::Vision(format!("{}: {error}", image.name));
+                return Box::pin(async move { Err(error) });
+            }
+        }
+        let mut finding = json!({
+            "id": "f1", "detail_id": "detail-1", "kind": "content", "severity": "high",
+            "expected": "Original header", "actual": "Altered header",
+            "correction": "Restore header",
+            "reference_region": FINDING_REGION, "actual_region": FINDING_REGION
+        });
+        for (field, value) in self.0[&request.scenario_id].claim.as_object().unwrap() {
+            finding[field] = value.clone();
+        }
+        let output = json!({"answered": true, "findings": [finding]});
+        Box::pin(async move { Ok(serde_json::from_value(output).unwrap()) })
+    }
+}
+
+fn plain_screen() -> Vec<u8> {
+    make_png(64, 64, [240, 240, 240, 255], None)
+}
+
+fn changed_screen() -> Vec<u8> {
+    let patch = (FINDING_REGION, [15, 25, 220, 255]);
+    make_png(64, 64, [240, 240, 240, 255], Some(patch))
+}
+
+#[tokio::test]
+async fn non_blocking_routes_require_deterministic_evidence() {
+    let blocking = ("blocking", QaRunVerdict::Failed);
+    let unverified = ("unverified", QaRunVerdict::Inconclusive);
+    let pre_existing = ("pre_existing", QaRunVerdict::Passed);
+    let differs = || Some(plain_screen());
+    let matches = || Some(changed_screen());
+    let flat = PixelBox {
+        x: 40,
+        y: 40,
+        width: 8,
+        height: 8,
+    };
+    let ambiguous = make_png(64, 64, [240, 240, 240, 255], Some((flat, [0, 0, 0, 255])));
+    let resized = make_png(32, 32, [240, 240, 240, 255], None);
+    let corrupt = b"not a png".to_vec();
+    let outside = json!({"x": 60, "y": 8, "width": 16, "height": 16});
+    let empty = json!({"x": 8, "y": 8, "width": 0, "height": 16});
+    let unknown = json!({"status": "unknown_or_non_image_evidence"});
+    let failed = json!({"status": "failed_check", "reason": "unreadable"});
+    let claimed = || json!({"pre_existing": true});
+    let flat_claimed = json!({"pre_existing": true, "actual_region": flat});
+    let cases = [
+        (
+            "superseded",
+            json!({"superseded": true}),
+            differs(),
+            blocking,
+        ),
+        (
+            "undeclared",
+            json!({"declared": false}),
+            differs(),
+            blocking,
+        ),
+        ("tolerated", json!({"tolerated": true}), differs(), blocking),
+        (
+            "missed-earlier",
+            json!({"missed_earlier": true}),
+            differs(),
+            blocking,
+        ),
+        (
+            "unknown-evidence",
+            json!({"check_status": unknown}),
+            differs(),
+            unverified,
+        ),
+        (
+            "failed-check",
+            json!({"check_status": failed}),
+            matches(),
+            unverified,
+        ),
+        (
+            "actual-outside",
+            json!({"actual_region": outside}),
+            matches(),
+            unverified,
+        ),
+        (
+            "reference-empty",
+            json!({"reference_region": empty}),
+            matches(),
+            unverified,
+        ),
+        ("base-differs", claimed(), differs(), blocking),
+        ("base-ambiguous", flat_claimed, Some(ambiguous), blocking),
+        ("base-resized", claimed(), Some(resized), blocking),
+        ("base-corrupt", claimed(), Some(corrupt), blocking),
+        ("base-missing", claimed(), None, blocking),
+        ("cache-stale", claimed(), differs(), blocking),
+        (
+            "base-matches",
+            json!({"pre_existing": false}),
+            matches(),
+            pre_existing,
+        ),
+    ]
+    .map(|(name, claim, base_png, expected)| ClaimedRoute {
+        name,
+        claim,
+        base_png,
+        expected,
+    });
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("claims.sqlite")).unwrap();
+    let mock_server = MockServer::start().await;
+    let screens: Vec<_> = (1..)
+        .zip(&cases)
+        .map(|(n, case)| {
+            let id = format!("{n:064x}");
+            let mut spec = sample_screen_spec(case.name, id.clone(), id, plain_screen());
+            spec.reference_is_passing_baseline = case.base_png.is_none();
+            spec.cached_baseline_png = (case.name == "cache-stale").then(changed_screen);
+            spec
+        })
+        .collect();
+    let expected: BTreeMap<_, _> = screens
+        .iter()
+        .zip(&cases)
+        .map(|(screen, case)| {
+            let (route, verdict) = case.expected;
+            (screen.review_id.clone(), (case.name, json!(route), verdict))
+        })
+        .collect();
+    let claims = Arc::new(ClaimedRoutes(
+        cases
+            .into_iter()
+            .map(|case| (case.name.to_owned(), case))
+            .collect(),
+    ));
+    let pipeline = QaPipeline::new(
+        store.clone(),
+        Arc::new(test_github_client(&mock_server)),
+        Arc::clone(&claims) as Arc<dyn CaptureExecutor>,
+        claims,
+    );
+    let config = PipelineConfig {
+        repo: "acme/app".to_owned(),
+        pr: 7,
+        head_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+        dep_manifest_hash: "1".repeat(64),
+        recipe_revision: "v1".to_owned(),
+        policy_digest: "9".repeat(64),
+        evidence_repo: "acme/app-evidence".to_owned(),
+        app_identities: AppIdentities {
+            qa_app_id: 101,
+            reviewer_app_id: 202,
+            foreman_app_id: 303,
+        },
+        qa_app_slug: None,
+        capture_concurrency: 4,
+        vision_concurrency: 4,
+        upload_concurrency: 4,
+        now_unix: 1_700_000_000,
+        baselines_dir: None,
+    };
+    store
+        .upsert_qa_baseline(QaBaselineRecord {
+            repo: config.repo.clone(),
+            base_sha: config.base_sha.clone(),
+            scenario_id: "cache-stale".to_owned(),
+            viewport_key: "1280x800".to_owned(),
+            dep_manifest_hash: config.dep_manifest_hash.clone(),
+            recipe_revision: config.recipe_revision.clone(),
+            screenshot_sha256: sha256_hex(&plain_screen()),
+            artifacts_dir: String::new(),
+            measurements_json: "{}".to_owned(),
+            created_at: config.now_unix,
+        })
+        .await
+        .unwrap();
+    let token = SecretString::from("token");
+    for screen in &screens {
+        pipeline
+            .run(&config, &token, &token, std::slice::from_ref(screen))
+            .await
+            .expect_err("GitHub is not mounted");
+    }
+
+    let actual: BTreeMap<_, _> = store
+        .list_qa_runs_for_pr_head("acme/app", 7, &config.head_sha)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|run| {
+            let findings: serde_json::Value = serde_json::from_str(&run.findings_json).unwrap();
+            let name = expected[&run.review_id].0;
+            let route = findings[0]["route"].clone();
+            (run.review_id, (name, route, run.verdict.unwrap()))
+        })
+        .collect();
+    assert_eq!(actual, expected);
     store.shutdown().await.unwrap();
 }

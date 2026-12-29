@@ -231,7 +231,9 @@ impl ScreenRun {
         key: &BaselineKey,
         record: &QaBaselineRecord,
     ) -> Option<Vec<u8>> {
-        if let Some(png) = screen.cached_baseline_png.take() {
+        if let Some(png) = screen.cached_baseline_png.take()
+            && sha256_hex(&png) == record.screenshot_sha256
+        {
             return Some(png);
         }
         let file = BaselineFile::new(self.config.baselines_dir.as_deref()?, key)?;

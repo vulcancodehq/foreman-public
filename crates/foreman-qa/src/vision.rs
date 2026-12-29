@@ -14,6 +14,10 @@ use crate::diff::{
     BaselineMatchResult, DiffReport, PixelBox, RgbaImage, baseline_match, diff_images,
 };
 use crate::error::QaResult;
+use crate::pipeline::RawVisionFinding;
+
+/// Version of the corroboration rules recorded with each run. Runs without it trusted model claims.
+pub const DETERMINISTIC_ROUTING_VERSION: u32 = 1;
 
 /// Visual QA assessment verdict for a screen or consolidated PR head.
 #[derive(
@@ -165,6 +169,49 @@ pub struct FindingRoutingFacts {
     pub tolerated: bool,
     pub missed_earlier: bool,
     pub pre_existing: bool,
+}
+
+/// Settles a finding's routing claims against decoded pixels before [`route_finding`].
+///
+/// Claims that no available evidence can prove settle to the value that keeps the finding blocking
+/// or unverified. `pre_existing` comes only from the merge-base pixels, never from the model.
+pub fn corroborate_finding(
+    finding: &RawVisionFinding,
+    reference: &RgbaImage,
+    actual: &RgbaImage,
+    baseline: Option<&RgbaImage>,
+) -> FindingRoutingFacts {
+    let regions_valid = finding
+        .reference_region
+        .is_valid_in(reference.width, reference.height)
+        && finding
+            .actual_region
+            .is_valid_in(actual.width, actual.height);
+    let check_status = match &finding.check_status {
+        failed @ FindingCheckStatus::FailedCheck { .. } => failed.clone(),
+        _ if !regions_valid => FindingCheckStatus::FailedCheck {
+            reason: "finding region is empty or outside its image".to_owned(),
+        },
+        FindingCheckStatus::UnknownOrNonImageEvidence => FindingCheckStatus::FailedCheck {
+            reason: "finding cites no verifiable image evidence".to_owned(),
+        },
+        FindingCheckStatus::Verified => FindingCheckStatus::Verified,
+    };
+    let pre_existing = check_status == FindingCheckStatus::Verified
+        && baseline.is_some_and(|baseline| {
+            matches!(
+                baseline_match(baseline, actual, Some(finding.actual_region)),
+                Ok(BaselineMatchResult::Matched { .. })
+            )
+        });
+    FindingRoutingFacts {
+        superseded: FindingLifecycle::Current,
+        declared: FindingDeclaration::Declared,
+        check_status,
+        tolerated: false,
+        missed_earlier: false,
+        pre_existing,
+    }
 }
 
 /// Deterministically routes a discrepancy using the Pair QA precedence order:

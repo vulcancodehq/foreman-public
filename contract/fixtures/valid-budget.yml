@@ -1,4 +1,4 @@
-description: A conforming tracker with a custom GitHub budget threshold.
+description: A conforming tracker keeps the deprecated GitHub budget threshold, which Foreman ignores.
 config: |
   contract: 2
   areas: [api]

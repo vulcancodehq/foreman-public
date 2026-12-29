@@ -668,8 +668,7 @@
         {
           "route": "fallback",
           "state": "available",
-          "remaining_usd": 12,
-          "min_credits_usd": 5
+          "remaining_usd": 12
         }
       ],
       "selected": "fallback",

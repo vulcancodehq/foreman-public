@@ -128,6 +128,8 @@
           "default": []
         },
         "incremental_rounds": {
+          "deprecated": true,
+          "description": "Deprecated: this version 1 setting was never ported. It is still validated so conforming files stay conforming, and Foreman ignores it.",
           "type": "boolean"
         },
         "generated_acceptance": {
@@ -227,6 +229,8 @@
                 "type": "string"
               },
               "min_credits_usd": {
+                "deprecated": true,
+                "description": "Deprecated: this version 1 setting was never ported. It is still validated so conforming files stay conforming, and Foreman ignores it.",
                 "type": "number",
                 "minimum": 0
               },
@@ -539,6 +543,8 @@
           "minimum": 0
         },
         "github_defer_percent": {
+          "deprecated": true,
+          "description": "Deprecated: this version 1 setting was never ported. It is still validated so conforming files stay conforming, and Foreman ignores it.",
           "type": "integer",
           "minimum": 0,
           "maximum": 100,

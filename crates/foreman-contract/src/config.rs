@@ -627,11 +627,6 @@ pub fn explain_config_rows(
             "stalled_alert_minutes",
             json!(lanes.stalled_alert_minutes),
         ),
-        field(
-            "budget",
-            "github_defer_percent",
-            json!(cfg.budget.github_defer_percent),
-        ),
     ];
     if let Some(ctrl) = cfg.control_issue {
         rows.push(explicit("control_issue", json!(ctrl)));
@@ -985,8 +980,9 @@ mod tests {
         let dup_err = parse_yaml_to_json("true: 1\n\"true\": 2\n").unwrap_err();
         assert!(dup_err.to_string().contains("duplicate YAML mapping key"));
 
-        let yaml = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\n";
+        let yaml = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\nbudget:\n  github_defer_percent: 10\n";
         let cfg = parse_config(yaml).unwrap();
+        assert_eq!(cfg.budget.github_defer_percent, 10);
         let rows = explain_config_rows(&cfg, Some(yaml), ".github/foreman.yml");
         assert_eq!(
             rows.iter()
@@ -1006,5 +1002,6 @@ mod tests {
             rows.iter().find(|r| r.key == "areas").unwrap().source,
             ".github/foreman.yml"
         );
+        assert!(rows.iter().all(|r| r.key != "budget.github_defer_percent"));
     }
 }

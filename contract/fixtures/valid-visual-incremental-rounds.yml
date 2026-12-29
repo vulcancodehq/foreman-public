@@ -1,4 +1,4 @@
-description: Optional incremental visual rounds leave a conforming tracker valid.
+description: A conforming tracker keeps the deprecated incremental visual rounds setting, which Foreman ignores.
 config: |
   contract: 2
   areas: [app]

@@ -1,4 +1,4 @@
-description: Implementer fallback route declarations
+description: Implementer fallback route declarations, including the deprecated min_credits_usd, which Foreman ignores.
 config: |
   contract: 2
   areas: [app]

@@ -11,8 +11,8 @@ use foreman_contract::lint::{RuleId, lint_snapshot};
 use foreman_contract::schema::{
     SCHEMA_FILES, schema_document, validate_command_error, validate_command_result,
     validate_confirmation_result, validate_foreman_block, validate_measure_observation,
-    validate_measure_observation_paths, validate_performance_decision, validate_schema,
-    validate_snapshot, validate_watch_event, validate_watch_event_envelope,
+    validate_measure_observation_paths, validate_performance_decision, validate_snapshot,
+    validate_watch_event, validate_watch_event_envelope,
 };
 use foreman_contract::snapshot::{
     BlockerRef, Issue, IssueState, parse_fixture_yaml, parse_snapshot_json,
@@ -401,12 +401,9 @@ fn finding_rule_schema_matches_lint_rule_ids() {
 }
 
 #[test]
-fn all_9_schemas_compile_offline_and_validate_all_contract_examples() {
+fn contract_examples_validate_against_embedded_schemas() {
     assert_eq!(SCHEMA_FILES.len(), 9);
     jsonschema::meta::validate(&schema_document("command-results").unwrap()).unwrap();
-    for &(name, _) in SCHEMA_FILES {
-        let _ = validate_schema(name, &serde_json::json!({}));
-    }
 
     let examples_dir = contract_dir().join("examples");
     let read_json = |file: &str| -> Value {

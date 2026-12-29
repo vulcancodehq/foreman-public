@@ -12,7 +12,6 @@ implementer:
       harness: claude
       model: "@preset/deepseek-only"
       effort: medium
-      min_credits_usd: 2
       context_window_tokens: 1000000
       auto_compact_window_tokens: 400000
       max_output_tokens: 64000

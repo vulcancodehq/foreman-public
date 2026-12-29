@@ -370,7 +370,14 @@ mod tests {
     use foreman_protocol::WatchEvent;
     use serde_json::Value;
 
-    use super::validate_watch_event;
+    use super::{SCHEMA_FILES, compiled_named, validate_watch_event};
+
+    #[test]
+    fn every_contract_schema_compiles_offline() {
+        for &(name, _) in SCHEMA_FILES {
+            compiled_named(name).unwrap_or_else(|e| panic!("schema {name} failed to compile: {e}"));
+        }
+    }
 
     #[test]
     fn canonical_watch_event_samples_serialize_to_schema() {

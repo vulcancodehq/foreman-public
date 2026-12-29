@@ -32,7 +32,7 @@ fn refused(world: &World) -> bool {
 }
 
 /// A lane of the coordinator that left an open pull request behind.
-fn handed_back(world: &World) -> Engine {
+pub fn handed_back(world: &World) -> Engine {
     world.facts().refined("web/server/listing.ts#readPage");
     let engine = world.started();
     world.pass(&engine).unwrap();
@@ -517,7 +517,7 @@ fn scripted(world: &World, drafts: Vec<String>, verdicts: Vec<Value>) {
     });
 }
 
-fn roles(world: &World) -> Vec<JudgeRole> {
+pub fn roles(world: &World) -> Vec<JudgeRole> {
     let asked = world.judge.asked.lock().unwrap();
     asked.iter().map(|(role, _)| *role).collect()
 }
@@ -1175,7 +1175,7 @@ fn store_work(world: &World, engine: &Engine, state: WorkState, payload: String)
         state,
         payload,
     };
-    let stored = engine.state().settle_work(work, None, NOW);
+    let stored = engine.state().settle_work([work], None, NOW);
     world.rt.block_on(stored).unwrap();
 }
 
@@ -1509,7 +1509,7 @@ fn a_verified_draft_survives_a_crash_before_its_apply() {
             state: foreman_coordinatord::state::WorkState::Verified,
             payload: payload.to_string(),
         };
-        let stored = engine.state().settle_work(work, None, NOW);
+        let stored = engine.state().settle_work([work], None, NOW);
         world.rt.block_on(stored).unwrap();
         let engine = world.restart(engine);
         world.pass(&engine).unwrap();
@@ -2199,8 +2199,8 @@ fn a_full_verification_after_a_failed_resume_needs_its_own_wake() {
         assert_eq!(world.alerts(), alerts, "{name}");
         let is_done = state == WorkState::Done;
         assert_eq!(world.wakes(), 4 + usize::from(is_done), "{name}");
-        let spent = world.rt.block_on(engine.state().issue_wakes(ISSUE));
-        assert_eq!(spent.unwrap() as usize, world.wakes(), "{name}");
+        let spent = world.rt.block_on(engine.state().issue_spent(ISSUE));
+        assert_eq!(spent.unwrap().0 as usize, world.wakes(), "{name}");
         let open = world.rt.block_on(engine.state().open_judges()).unwrap();
         assert!(open.is_empty(), "{name}");
         if state == WorkState::Active {
@@ -2273,8 +2273,8 @@ fn a_stopped_lane_is_judged_once_for_each_head() {
     }
 }
 
-const PROOF: &str = "M4 Perf Proof";
-const PROOF_APP: u64 = 6_432_191;
+pub const PROOF: &str = "M4 Perf Proof";
+pub const PROOF_APP: u64 = 6_432_191;
 
 fn required_proof(timeout: u64) -> Value {
     json!({"name": PROOF, "app_id": PROOF_APP, "pending_timeout_secs": timeout})
@@ -2297,13 +2297,13 @@ fn proof_world() -> (World, Engine) {
     (world, engine)
 }
 
-fn report_failed_check(world: &World) {
+pub fn report_failed_check(world: &World) {
     world.facts().reconcile = vec![
         json!({"action": "wake_check_failed", "pr_number": PR, "issue": ISSUE, "failed_checks": ["stale hint"]}),
     ];
 }
 
-fn held(world: &World, engine: &Engine) -> bool {
+pub fn held(world: &World, engine: &Engine) -> bool {
     let state = world.rt.block_on(engine.state().handoff(PR, HEAD)).unwrap();
     state == Some(HandoffState::Held)
 }
@@ -2324,6 +2324,10 @@ fn extra_required_checks_are_pinned_bounded_and_optional() {
         required[key] = value;
         json!([required])
     };
+    let cycling = |name: &str| json!({"name": name, "app_id": 1, "pending_timeout_secs": 1, "perf_cycles": {}});
+    world.extra_checks = json!([cycling("a")]);
+    let defaulted = world.config().extra_required_checks[0].perf_cycles;
+    assert_eq!(defaulted.unwrap().max_cycles, 3);
     for (checks, valid) in [
         (json!([required_proof(1)]), true),
         (json!([required_proof(86_400)]), true),
@@ -2332,10 +2336,20 @@ fn extra_required_checks_are_pinned_bounded_and_optional() {
         (with("app_id", json!(0)), false),
         (with("name", json!("")), false),
         (with("name", json!(" padded")), false),
+        (with("name", json!("M4\nProof")), false),
+        (with("name", json!("M4\u{0}Proof")), false),
+        (with("name", json!("M4\u{85}Proof")), false),
         (with("name", json!("Pair review")), false),
         (with("name", json!("n".repeat(256))), true),
         (with("name", json!("n".repeat(257))), false),
         (json!([required_proof(1), required_proof(2)]), false),
+        (with("perf_cycles", json!({})), true),
+        (with("perf_cycles", json!({"max_cycles": 1})), true),
+        (with("perf_cycles", json!({"max_cycles": 4})), true),
+        (with("perf_cycles", json!({"max_cycles": 0})), false),
+        (with("perf_cycles", json!({"max_cycles": 5})), false),
+        (json!([cycling("a"), required_proof(1)]), true),
+        (json!([cycling("a"), cycling("b")]), false),
     ] {
         world.extra_checks = checks;
         let config = world.config();
@@ -2399,7 +2413,7 @@ fn an_unreadable_pending_time_starts_again() {
         };
         world
             .rt
-            .block_on(engine.state().settle_work(work, None, NOW))
+            .block_on(engine.state().settle_work([work], None, NOW))
             .unwrap();
         world.pass(&engine).unwrap();
         world.clock.advance(599);
@@ -2483,13 +2497,17 @@ fn a_failed_extra_check_never_wakes_its_lane() {
     assert_eq!((world.wakes(), world.facts().count("resume")), (0, 0));
     assert_eq!(
         world.alerts(),
-        ["needs_decision", "needs_decision"],
-        "the handoff and the failed check each alert once"
+        ["needs_decision"],
+        "only the handoff alerts"
     );
 
     world.facts().checks[1] = check("check", 5, "failure");
     world.pass(&engine).unwrap();
     assert_eq!(world.wakes(), 1, "the lane can fix the other check");
+    let asked = world.judge.asked.lock().unwrap();
+    let failed = asked[0].1["failed_checks"].as_array().unwrap();
+    let names: Vec<_> = failed.iter().map(|check| &check["name"]).collect();
+    assert_eq!(names, ["check"], "the judge sees no proof");
 }
 
 #[test]
@@ -3780,11 +3798,11 @@ fn a_refresh_needs_an_active_episode() {
     }
 }
 
-fn active_episode() -> Value {
+pub fn active_episode() -> Value {
     json!({"issue": ISSUE, "case_id": "store_listing_page", "active": true, "expires_at": NOW + 60})
 }
 
-fn issue_revision(world: &World) -> String {
+pub fn issue_revision(world: &World) -> String {
     let body = world.facts().issues[&ISSUE]["body"]
         .as_str()
         .unwrap()
@@ -3801,7 +3819,7 @@ fn work_state(world: &World, engine: &Engine, revision: &str) -> Option<WorkStat
         .map(|work| work.state)
 }
 
-fn live_applies(world: &World) -> usize {
+pub fn live_applies(world: &World) -> usize {
     world
         .facts()
         .calls
@@ -4006,7 +4024,7 @@ fn a_mutated_or_unadmitted_issue_before_apply_still_fails_terminally() {
         };
         world
             .rt
-            .block_on(engine.state().settle_work(work, None, NOW))
+            .block_on(engine.state().settle_work([work], None, NOW))
             .unwrap();
         world.pass(&engine).unwrap();
         assert_eq!(world.wakes(), 0, "{name}");
@@ -4334,12 +4352,12 @@ fn a_pre_upgrade_hand_back_holds_observed_revision_without_overwriting_on_edit()
     }
 }
 
-fn inspected(world: &World, engine: &Engine) -> Value {
+pub fn inspected(world: &World, engine: &Engine) -> Value {
     world.rt.block_on(engine.inspect(Some(ISSUE))).unwrap()
 }
 
 /// The word after `reason` in each alert sent so far.
-fn alert_reasons(world: &World) -> Vec<String> {
+pub fn alert_reasons(world: &World) -> Vec<String> {
     let facts = world.facts();
     let reason = |text: &String| {
         let mut lines = text.lines();
@@ -4618,7 +4636,7 @@ fn an_ended_wake_stores_its_decision() {
     let report = inspected(&world, &engine);
     let decision = &report["terminal_work"][0]["details"]["decision"];
     assert_eq!(decision, "extra_required_check_failed");
-    assert_eq!(alert_reasons(&world), ["extra_check_failed"; 2]);
+    assert_eq!(alert_reasons(&world), ["extra_check_failed"]);
 }
 
 #[test]

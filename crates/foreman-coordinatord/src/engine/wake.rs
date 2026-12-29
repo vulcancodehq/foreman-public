@@ -10,7 +10,7 @@ use crate::github::{Check, CheckOutcome, Pull, bounded};
 use crate::inspect::{TerminalWake, WakeOutcome};
 use crate::judge::{JudgeProfile, JudgeRole, WakeAction, parse_wake};
 use crate::notify::{AlertReason, AlertStatus};
-use crate::state::{Reservation, Work, WorkState};
+use crate::state::{Cap, Reservation, Work, WorkState};
 
 const MAX_FAILED_CHECKS: usize = 5;
 const MAX_CHECK_NAME_BYTES: usize = 128;
@@ -28,7 +28,8 @@ struct StoppedPull<'a> {
     key: String,
     lane: &'a RepoLaneRow,
     pull: Pull,
-    /// The failed checks of the head, if they are the reason.
+    /// The failed checks of the head, if they are the reason. Extra required checks are among them
+    /// only if no other check failed.
     failed: Option<Vec<Check>>,
 }
 
@@ -109,7 +110,7 @@ impl Engine {
             }
         }
         self.report_lost_lanes(pass).await?;
-        if !self.has_free_slot(pass).await? {
+        if !self.has_free_slot(&pass.lanes).await? {
             return Ok(());
         }
         for cause in actions.iter().filter_map(|entry| cause_of(&entry.action)) {
@@ -196,9 +197,12 @@ impl Engine {
         );
         let mut failed = None;
         if is_check_failure {
-            let checks = self.failed_checks(&pull.head.sha).await?;
+            let mut checks = self.failed_checks(&pull.head.sha).await?;
             if checks.is_empty() {
                 return Ok(None);
+            }
+            if !checks.iter().all(|check| self.is_extra_required(check)) {
+                checks.retain(|check| !self.is_extra_required(check));
             }
             let ids: Vec<_> = checks.iter().map(Check::identity).collect();
             key = format!("{key}:{}", ids.join(","));
@@ -232,7 +236,7 @@ impl Engine {
                 .reason(reason)
                 .pull(pull.number, &pull.head.sha)
         });
-        Ok(self.state.settle_work(work, alert, now).await?)
+        Ok(self.state.settle_work([work], alert, now).await?)
     }
 
     /// Keeps the judged resume of exactly this attempt until the lane starts.
@@ -243,10 +247,11 @@ impl Engine {
             state: WorkState::Verified,
             payload: stopped.lane.attempt_id.clone(),
         };
-        Ok(self.state.settle_work(work, None, self.now()).await?)
+        Ok(self.state.settle_work([work], None, self.now()).await?)
     }
 
-    /// Whether a lane may fix the failed checks. If not, the founder is told.
+    /// Whether the judge may send the lane to the failed checks. The handoff reports a failure of
+    /// extra required checks alone.
     async fn may_fix(
         &self,
         issue: &Admitted,
@@ -313,26 +318,39 @@ impl Engine {
         if !is_judged && !self.judged_resume(pass, issue, cause, &stopped).await? {
             return Ok(false);
         }
-        let settle = |outcome| self.settle_wake(issue, &stopped, outcome);
         let spent = self.services.review_jobs(Some(cause.pr)).await?.len();
         if spent >= self.config.budgets.max_review_rounds as usize {
-            settle(WakeOutcome::ReviewRoundsExhausted).await?;
+            self.settle_wake(issue, &stopped, WakeOutcome::ReviewRoundsExhausted)
+                .await?;
             return Ok(false);
         }
         if !self.is_current(&stopped, cause).await? {
             return Ok(false);
         }
         let attempt = (stopped.lane.attempt_id.as_str(), stopped.lane.attempt_num);
-        let started = self.resume(issue, attempt, cause.reason).await?;
-        match started {
-            LaneStart::Started => settle(WakeOutcome::Resumed).await?,
-            LaneStart::Exhausted => settle(WakeOutcome::LaneExhausted).await?,
-            LaneStart::Refused { permanent: true } => {
-                settle(WakeOutcome::ResumeRefused).await?;
-            }
-            LaneStart::Refused { permanent: false } | LaneStart::Unknown | LaneStart::Busy => {}
-        }
+        let started = self.resume(issue, attempt, (cause.reason, None)).await?;
+        self.settle_start(issue, &stopped, started).await?;
         Ok(started.takes_slot())
+    }
+
+    async fn settle_start(
+        &self,
+        issue: &Admitted,
+        stopped: &StoppedPull<'_>,
+        started: LaneStart,
+    ) -> CoordResult<()> {
+        let outcome = match started {
+            LaneStart::Started => WakeOutcome::Resumed,
+            LaneStart::Exhausted => {
+                self.report_exhausted(issue, Cap::LaneAttempts).await?;
+                WakeOutcome::LaneExhausted
+            }
+            LaneStart::Refused { permanent: true } => WakeOutcome::ResumeRefused,
+            LaneStart::Refused { permanent: false } | LaneStart::Unknown | LaneStart::Busy => {
+                return Ok(());
+            }
+        };
+        self.settle_wake(issue, stopped, outcome).await
     }
 
     async fn failed_checks(&self, sha: &str) -> CoordResult<Vec<Check>> {
@@ -382,6 +400,7 @@ impl Engine {
             .unwrap_or_default();
         let question = Question {
             role: JudgeRole::Wake,
+            start: Start::Continuation,
             profile: JudgeProfile::Primary,
             context,
             resume_session_id: None,
@@ -401,11 +420,12 @@ impl Engine {
         Ok(Some(decision.action))
     }
 
-    async fn resume(
+    /// Resumes an exited lane. The caller reports a refusal and an exhausted budget.
+    pub(super) async fn resume(
         &self,
         issue: &Admitted,
         (attempt, number): (&str, u32),
-        reason: LaneResumeReason,
+        (reason, note): (LaneResumeReason, Option<&str>),
     ) -> CoordResult<LaneStart> {
         let budgets = self.config.budgets;
         let limits = (number.saturating_sub(1), budgets.max_review_rounds);
@@ -421,7 +441,7 @@ impl Engine {
                 .await?;
             match reserved {
                 Reservation::Granted(job) => {
-                    let resumed = self.services.resume(attempt, reason).await;
+                    let resumed = self.services.resume(attempt, reason, note).await;
                     self.record_launch(
                         (issue.number(), job),
                         resumed.map(|()| Some(attempt.to_owned())),
@@ -429,10 +449,7 @@ impl Engine {
                     .await
                 }
                 Reservation::Busy => Ok(LaneStart::Busy),
-                Reservation::Exhausted(cap) => {
-                    self.report_exhausted(issue, cap).await?;
-                    Ok(LaneStart::Exhausted)
-                }
+                Reservation::Exhausted(_) => Ok(LaneStart::Exhausted),
             }
         };
         self.admit_action(Start::Continuation, action).await

@@ -6,9 +6,11 @@ use foreman_github::{GitHubClient, PaginatedGetRequest, Priority, RequestOptions
 use foreman_ipc::BrokerRpcClient;
 use serde::Deserialize;
 use serde_json::json;
+use url::form_urlencoded;
 
 use foreman_contract::sha256::sha256_hex;
 
+use crate::config::ExtraRequiredCheck;
 use crate::error::{CoordError, CoordResult};
 use crate::services::Sidecar;
 
@@ -18,6 +20,8 @@ const MAX_FILE_PAGES: usize = 30;
 const MAX_PAGES: usize = 10;
 const MAX_TITLE_BYTES: usize = 200;
 const MAX_SUMMARY_BYTES: usize = 1_000;
+/// A performance receipt fills at most 7,680 bytes and is unreadable if it is cut.
+const MAX_RECEIPT_SUMMARY_BYTES: usize = 8_192;
 
 #[derive(Deserialize)]
 struct Token {
@@ -209,14 +213,18 @@ struct WireCheck {
 pub struct CheckOutput {
     pub title: Option<String>,
     pub summary: Option<String>,
+    /// Whether GitHub has more of the summary than `summary` holds.
+    pub is_summary_cut: bool,
 }
 
 impl CheckOutput {
-    fn from_wire(output: &serde_json::Value) -> Option<Self> {
-        let text = |key: &str, max| Some(bounded(output.get(key)?.as_str()?, max));
+    fn from_wire(output: &serde_json::Value, max_summary: usize) -> Option<Self> {
+        let text = |key: &str| output.get(key)?.as_str();
+        let summary = text("summary");
         output.is_object().then(|| Self {
-            title: text("title", MAX_TITLE_BYTES),
-            summary: text("summary", MAX_SUMMARY_BYTES),
+            title: text("title").map(|title| bounded(title, MAX_TITLE_BYTES)),
+            summary: summary.map(|summary| bounded(summary, max_summary)),
+            is_summary_cut: summary.is_some_and(|summary| summary.len() > max_summary),
         })
     }
 }
@@ -245,6 +253,23 @@ pub struct Check {
 }
 
 impl Check {
+    fn from_run(run: WireCheck, max_summary: usize) -> Self {
+        Self {
+            source: CheckSource::Run,
+            id: run.id,
+            name: run.name,
+            app_id: run.app.map(|app| app.id),
+            outcome: match (run.status.as_str(), run.conclusion.as_deref()) {
+                ("completed", Some("success")) => CheckOutcome::Passed,
+                ("completed", Some("neutral" | "skipped")) => CheckOutcome::Skipped,
+                ("completed", _) => CheckOutcome::Failed,
+                _ => CheckOutcome::Pending,
+            },
+            output: CheckOutput::from_wire(&run.output, max_summary),
+            conclusion: run.conclusion,
+        }
+    }
+
     /// Names this run or status apart from every other one.
     pub fn identity(&self) -> String {
         match self.source {
@@ -429,11 +454,38 @@ impl GitHubReader {
 
     /// The latest run of each check of each app on a commit.
     pub async fn checks(&self, sha: &str) -> CoordResult<Vec<Check>> {
+        let endpoint = format!("commits/{sha}/check-runs");
+        let runs = self.check_runs(&endpoint, MAX_SUMMARY_BYTES).await?;
+        Ok(keep_latest(runs.into_iter()))
+    }
+
+    /// Every run of one check of one app on a commit, newest first, with summaries that are long
+    /// enough for a performance receipt.
+    pub async fn runs_of(
+        &self,
+        sha: &str,
+        required: &ExtraRequiredCheck,
+    ) -> CoordResult<Vec<Check>> {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("check_name", &required.name)
+            .append_pair("app_id", &required.app_id.to_string())
+            .append_pair("filter", "all")
+            .finish();
+        let endpoint = format!("commits/{sha}/check-runs?{query}");
+        let mut runs = self
+            .check_runs(&endpoint, MAX_RECEIPT_SUMMARY_BYTES)
+            .await?;
+        runs.retain(|run| required.matches(run));
+        runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+        Ok(runs)
+    }
+
+    async fn check_runs(&self, endpoint: &str, max_summary: usize) -> CoordResult<Vec<Check>> {
         #[derive(Deserialize)]
         struct Page {
             check_runs: Vec<WireCheck>,
         }
-        let path = self.path(&format!("commits/{sha}/check-runs"));
+        let path = self.path(endpoint);
         let request = PaginatedGetRequest {
             base_path: &path,
             per_page: PER_PAGE,
@@ -448,7 +500,8 @@ impl GitHubReader {
         if truncated {
             return Err(CoordError::answer("GitHub", "too many check runs"));
         }
-        Ok(latest_checks(runs))
+        let runs = runs.into_iter();
+        Ok(runs.map(|run| Check::from_run(run, max_summary)).collect())
     }
 
     /// The latest commit status of each context, for checks that are no check runs.
@@ -479,23 +532,6 @@ impl GitHubReader {
         });
         Ok(keep_latest(checks))
     }
-}
-
-fn latest_checks(runs: Vec<WireCheck>) -> Vec<Check> {
-    keep_latest(runs.into_iter().map(|run| Check {
-        source: CheckSource::Run,
-        id: run.id,
-        name: run.name,
-        app_id: run.app.map(|app| app.id),
-        outcome: match (run.status.as_str(), run.conclusion.as_deref()) {
-            ("completed", Some("success")) => CheckOutcome::Passed,
-            ("completed", Some("neutral" | "skipped")) => CheckOutcome::Skipped,
-            ("completed", _) => CheckOutcome::Failed,
-            _ => CheckOutcome::Pending,
-        },
-        output: CheckOutput::from_wire(&run.output),
-        conclusion: run.conclusion,
-    }))
 }
 
 fn keep_latest(checks: impl Iterator<Item = Check>) -> Vec<Check> {

@@ -373,11 +373,19 @@ impl CoordinatorState {
             .await
     }
 
-    /// Records the outcome of a piece of work together with the alert that it raises.
-    pub async fn settle_work(&self, work: Work, alert: Option<Alert>, now: i64) -> StoreResult<()> {
+    /// Records the outcome of related pieces of work together with the alert that they raise.
+    pub async fn settle_work(
+        &self,
+        works: impl IntoIterator<Item = Work>,
+        alert: Option<Alert>,
+        now: i64,
+    ) -> StoreResult<()> {
+        let works: Vec<_> = works.into_iter().collect();
         self.store
             .write_tx(move |tx| {
-                put_work(tx, &work, now)?;
+                for work in &works {
+                    put_work(tx, work, now)?;
+                }
                 if let Some(alert) = &alert {
                     enqueue(tx, alert, now)?;
                 }
@@ -392,9 +400,13 @@ impl CoordinatorState {
             .await
     }
 
-    pub async fn issue_wakes(&self, issue: u64) -> StoreResult<u32> {
+    /// The wakes and the lane attempts that an issue used.
+    pub async fn issue_spent(&self, issue: u64) -> StoreResult<(u32, u32)> {
         self.store
-            .read(move |conn| used(conn, &issue_scope(issue), "wake"))
+            .read(move |conn| {
+                let scope = issue_scope(issue);
+                Ok((used(conn, &scope, "wake")?, used(conn, &scope, "lane")?))
+            })
             .await
     }
 

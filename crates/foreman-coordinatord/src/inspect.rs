@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::CycleRecord;
 use crate::github::bounded;
 use crate::notify::{AlertReason, AlertStatus};
 use crate::state::{WorkState, day_scope, used};
@@ -97,16 +98,18 @@ impl WakeOutcome {
         }
     }
 
-    /// The alert of the outcome. An exhausted lane budget raises its own.
+    /// The alert of the outcome. An exhausted lane budget raises its own, and the handoff reports a
+    /// failed extra required check.
     pub(crate) const fn alert(self) -> Option<(AlertStatus, AlertReason)> {
         let reason = match self {
-            Self::Resumed | Self::Wait | Self::LaneExhausted => return None,
+            Self::Resumed | Self::Wait | Self::LaneExhausted | Self::ExtraRequiredCheckFailed => {
+                return None;
+            }
             Self::ReviewRoundsExhausted => {
                 let status = AlertStatus::BudgetExhausted;
                 return Some((status, AlertReason::ReviewRoundsExhausted));
             }
             Self::Escalated => AlertReason::JudgeEscalate,
-            Self::ExtraRequiredCheckFailed => AlertReason::ExtraCheckFailed,
             Self::JudgeFault => AlertReason::JudgeFault,
             Self::ResumeRefused => AlertReason::ResumeRefused,
         };
@@ -154,7 +157,7 @@ impl Row {
         let payload: Value = serde_json::from_str(&self.payload).unwrap_or_default();
         json!({
             "issue": self.issue,
-            "revision": self.key.rsplit(':').next(),
+            "revision": self.key.strip_prefix("refine:").and_then(|key| key.rsplit(':').next()),
             "phase": payload["phase"],
             "retry_count": payload["retry_count"].as_u64().unwrap_or(0),
             "retry_after": payload["retry_after"],
@@ -174,12 +177,20 @@ impl Row {
         })
     }
 
+    fn cycle(&self) -> Value {
+        self.with_details(&details::<CycleRecord>(&self.payload))
+    }
+
     fn terminal(&self) -> Value {
-        let details = if self.key.starts_with("refine:") {
+        let details = if self.key.starts_with("refine") {
             details::<FailedRefine>(&self.payload)
         } else {
             details::<TerminalWake>(&self.payload)
         };
+        self.with_details(&details)
+    }
+
+    fn with_details(&self, details: &Value) -> Value {
         json!({
             "key": self.key,
             "issue": self.issue,
@@ -203,6 +214,7 @@ pub struct Records {
     pub(crate) issue_budgets: Vec<Value>,
     active_work: Vec<Value>,
     pending_extra_checks: Vec<Value>,
+    extra_check_cycles: Vec<Value>,
     terminal_work: Vec<Value>,
     recent_job_reservations: Vec<Value>,
     pub(crate) recent_handoffs: Vec<Value>,
@@ -293,7 +305,7 @@ impl Records {
             )?,
             issue_budgets: list(ISSUE_BUDGETS, MAX_OPEN)?,
             active_work: work(
-                "work_key GLOB 'refine:*' AND state = 'active'",
+                "(work_key GLOB 'refine:*' OR work_key GLOB 'refine_cycle:*') AND state = 'active'",
                 MAX_OPEN,
                 Row::active_refine,
             )?,
@@ -302,8 +314,13 @@ impl Records {
                 MAX_OPEN,
                 Row::pending_check,
             )?,
+            extra_check_cycles: work(
+                "work_key GLOB 'extra_check_cycle:*'",
+                MAX_RECENT,
+                Row::cycle,
+            )?,
             terminal_work: work(
-                "(work_key GLOB 'refine:*' AND state = 'failed')
+                "((work_key GLOB 'refine:*' OR work_key GLOB 'refine_cycle:*') AND state = 'failed')
                  OR (work_key GLOB 'wake:*' AND state IN ('done', 'failed'))",
                 MAX_RECENT,
                 Row::terminal,

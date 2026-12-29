@@ -57,6 +57,12 @@ pub(crate) const PAIR_REVIEW: &str = "Pair review";
 
 const MAX_PENDING_TIMEOUT_SECS: u64 = 86_400;
 
+const fn default_max_cycles() -> u32 {
+    3
+}
+
+const MAX_CYCLES: u32 = 4;
+
 /// `coordinatord.yml`. Unknown keys are refused.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +110,18 @@ pub struct ExtraRequiredCheck {
     pub name: String,
     pub app_id: u64,
     pub pending_timeout_secs: u64,
+    /// Lets the lane answer a failed performance proof of this check instead of the founder. At
+    /// most one check may set it.
+    #[serde(default)]
+    pub perf_cycles: Option<PerfCycleConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerfCycleConfig {
+    /// Implementations of one pull request, with the first one.
+    #[serde(default = "default_max_cycles")]
+    pub max_cycles: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,6 +262,10 @@ impl CoordinatorConfig {
                 ));
             }
         }
+        let cycling = self.extra_required_checks.iter();
+        if cycling.filter(|check| check.perf_cycles.is_some()).count() > 1 {
+            return refuse("only one of extra_required_checks may set perf_cycles".into());
+        }
         for url in [&self.github_api_url, &self.telegram.api_url] {
             require_http(url)?;
         }
@@ -289,6 +311,9 @@ impl ExtraRequiredCheck {
         if self.name.is_empty() || self.name.len() > 256 || self.name != self.name.trim() {
             return refuse("names must be trimmed, non-empty and at most 256 bytes");
         }
+        if self.name.chars().any(char::is_control) {
+            return refuse("names must not contain control characters");
+        }
         if self.name == PAIR_REVIEW {
             return refuse("cannot name Pair review, which reviewer_app_id pins");
         }
@@ -297,6 +322,11 @@ impl ExtraRequiredCheck {
         }
         if !(1..=MAX_PENDING_TIMEOUT_SECS).contains(&self.pending_timeout_secs) {
             return refuse("pending_timeout_secs must be from 1 to 86400");
+        }
+        if let Some(cycles) = &self.perf_cycles
+            && !(1..=MAX_CYCLES).contains(&cycles.max_cycles)
+        {
+            return refuse("perf_cycles.max_cycles must be from 1 to 4");
         }
         Ok(())
     }

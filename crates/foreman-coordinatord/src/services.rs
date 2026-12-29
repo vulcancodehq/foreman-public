@@ -11,11 +11,11 @@ use foreman_protocol::observability::{ListJobsParams, ListJobsResult, ReviewJobS
 use foreman_protocol::{
     CancelParams, DEFAULT_BROKER_MAX_FRAME_BYTES, EventsSubscribeParams, FrameReader,
     LaneResumeReason, LaneState, LaunchBatchResult, LaunchEntry, LaunchQueueCancelParams,
-    LaunchQueueCancelResult, MAX_CONTROL_FRAME_BYTES, ReconcileActionEntry, ReconcileResult,
-    RefineApplyParams, RefineBriefParams, RefineBriefResult, RefineNextParams, RefineNextResult,
-    RefineRefreshParams, RefineResult, RepoConfigParams, RepoConfigResult, RepoLaneRow,
-    RepoLanesParams, RepoLanesResult, RepoStateResult, RpcPayload, RpcRequest, RpcResponse,
-    SocketEndpoint, write_json_frame,
+    LaunchQueueCancelResult, MAX_CONTROL_FRAME_BYTES, OpenPrRefinement, ReconcileActionEntry,
+    ReconcileResult, RefineApplyParams, RefineBriefParams, RefineBriefResult, RefineNextParams,
+    RefineNextResult, RefineRefreshParams, RefineResult, RepoConfigParams, RepoConfigResult,
+    RepoLaneRow, RepoLanesParams, RepoLanesResult, RepoStateResult, RpcPayload, RpcRequest,
+    RpcResponse, SocketEndpoint, write_json_frame,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -272,37 +272,42 @@ impl Services {
         self.read("refine.next", json!(params)).await
     }
 
-    pub async fn refine_brief(&self, issue: u64) -> CoordResult<RefineBriefResult> {
+    pub async fn refine_brief(
+        &self,
+        issue: u64,
+        open_pr: Option<&OpenPrRefinement>,
+    ) -> CoordResult<RefineBriefResult> {
         let params = RefineBriefParams {
             repo: self.repo.clone(),
             issue,
             goal: Some(self.goal.clone()),
             force: false,
             today: None,
-            open_pr: None,
+            open_pr: open_pr.cloned(),
         };
         self.read("refine.brief", json!(params)).await
     }
 
-    /// Asks whether `foremand` would accept an unverified draft. Writes nothing.
+    /// Asks whether `foremand` would accept an unverified draft for an issue revision. Writes
+    /// nothing.
     pub async fn refine_preview(
         &self,
         issue: u64,
-        draft_markdown: &str,
-        revision: &str,
+        draft: (&str, &str),
+        open_pr: Option<&OpenPrRefinement>,
     ) -> CoordResult<RefineResult> {
-        self.submit_draft(issue, (draft_markdown, revision), None)
-            .await
+        self.submit_draft(issue, draft, None, open_pr).await
     }
 
     pub async fn refine_apply(
         &self,
         issue: u64,
         draft: &crate::state::VerifiedDraft,
+        open_pr: Option<&OpenPrRefinement>,
     ) -> CoordResult<RefineResult> {
         let verified = Some(draft.sha256.clone());
-        self.submit_draft(issue, (&draft.markdown, &draft.revision), verified)
-            .await
+        let content = (draft.markdown.as_str(), draft.revision.as_str());
+        self.submit_draft(issue, content, verified, open_pr).await
     }
 
     async fn submit_draft(
@@ -310,6 +315,7 @@ impl Services {
         issue: u64,
         (markdown, revision): (&str, &str),
         verified_sha256: Option<String>,
+        open_pr: Option<&OpenPrRefinement>,
     ) -> CoordResult<RefineResult> {
         let params = RefineApplyParams {
             repo: self.repo.clone(),
@@ -322,7 +328,7 @@ impl Services {
             basis: None,
             goal: Some(self.goal.clone()),
             today: None,
-            open_pr: None,
+            open_pr: open_pr.cloned(),
         };
         self.act("refine.apply", json!(params)).await
     }
@@ -359,12 +365,20 @@ impl Services {
             .find(|entry| entry.issue == issue))
     }
 
-    pub async fn resume(&self, attempt_id: &str, reason: LaneResumeReason) -> CoordResult<()> {
-        let params = json!({
+    pub async fn resume(
+        &self,
+        attempt_id: &str,
+        reason: LaneResumeReason,
+        note: Option<&str>,
+    ) -> CoordResult<()> {
+        let mut params = json!({
             "attempt_id": attempt_id,
             "reason": reason,
             "goal": self.goal,
         });
+        if let Some(note) = note {
+            params["resume_note"] = json!(note);
+        }
         let _: Value = self.act("resume", params).await?;
         Ok(())
     }

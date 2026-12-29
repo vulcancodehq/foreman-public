@@ -52,7 +52,7 @@ fallback_judge:
   effort: high
 ```
 
-`extra_required_checks` lists check runs that must also pass before a handoff, each with a unique `name`, the `app_id` of the GitHub App that must report it and a `pending_timeout_secs` from `1` to `86400`. `Pair review` is not allowed here, because `reviewer_app_id` already names its App.
+`extra_required_checks` lists check runs that must also pass before a handoff, each with a unique `name` without control characters, the `app_id` of the GitHub App that must report it and a `pending_timeout_secs` from `1` to `86400`. `Pair review` is not allowed here, because `reviewer_app_id` already names its App.
 
 ```yaml
 extra_required_checks:
@@ -60,6 +60,19 @@ extra_required_checks:
     app_id: 654321
     pending_timeout_secs: 3600
 ```
+
+One entry can set `perf_cycles`. Its check must publish performance receipts of the `M4 Perf Proof` format. The lane then answers a measurement that falls short, before the founder has to.
+
+```yaml
+extra_required_checks:
+  - name: M4 Perf Proof
+    app_id: 6432191
+    pending_timeout_secs: 3600
+    perf_cycles:
+      max_cycles: 3
+```
+
+`max_cycles` is from `1` to `4`, with the first implementation. `perf_cycles: {}` sets `3`. Each further cycle resumes the lane once, so `max_lane_attempts_per_issue` must be at least `max_cycles`. Size `max_wakes_per_issue`, `max_daily_wakes` and `max_review_rounds` for all cycles too. `foremand` must be at least as new as the coordinator, because an older one refuses the fields that a cycle sends.
 
 The goal file has the same access rules. `select` is a [goal](../contract/CONTRACT.md) expression that starts with `all`. It may not use `under`.
 
@@ -113,7 +126,8 @@ The daemon follows the events of `foremand` and derives the due work again after
 - **Launch.** One lane and one review can run at the same time. A launch without an answer is looked up in `foremand` before another one. A launch or resume that `foremand` refuses, for example under host pressure, spends no attempt and is tried again. A lane that runs longer than `max_lane_wall_secs` is stopped, also while GitHub fails or a judge runs.
 - **Stopped lane.** A job decides whether a conflict, a failed check or requested changes justify a resume.
 - **Handoff.** A pull request is ready when the trusted App's `Pair review` and the required checks pass on its head, `## Checks` has an `Evidence result:` line for that head without an open failure, and it is open, unarmed, free of conflicts and based on the default branch. The daemon reads the pull request again after the diff. An unsent `ready_for_founder` alert is dropped when its head is no longer ready or a lane works on the issue again.
-- **Extra required checks.** They are read after `Pair review` and the required checks pass. A run of the same name from another App does not count. A check that fails or is skipped goes to the founder at once. One that is missing or still runs goes there after its `pending_timeout_secs`, counted from the first time the daemon saw it pending, also across restarts. A later run that passes ends the hold. If only extra required checks failed, the daemon does not wake the lane.
+- **Extra required checks.** They are read after `Pair review` and the required checks pass. A run of the same name from another App does not count. A check that fails or is skipped goes to the founder at once. One that is missing or still runs goes there after its `pending_timeout_secs`, counted from the first time the daemon saw it pending, also across restarts. A later run that passes ends the hold. If only extra required checks failed, the daemon does not wake the lane, and only the handoff raises an alert. If other checks failed too, the job for the stopped lane sees only those.
+- **Performance cycles.** With `perf_cycles`, the daemon acts on the receipt in the summary of the check run, never on its title. See [Performance cycles](#performance-cycles).
 - **Armed pull request.** By default, any open pull request of the repository with auto-merge armed raises an alert and stops new work, and its lane is stopped. When `pr_only_protect_labels` is set, the daemon fails closed and protects every armed pull request matching a local or plausibly unbound lane, any same-repo linked issue carrying a protected label or admitted by the goal, and any armed pull request whose live closing-issue links are missing, stale, truncated or unreadable; unrelated armed pull requests with complete non-goal links are ignored. `emergency-stop` continues to inventory all armed open pull requests in the repository.
 
 Planned files and the whole diff are compared with the `visual_qa` policy, `migration_paths` and added schema statements. A match, or a diff that cannot be read in full, goes to the founder. A patch with fewer lines than its file changed counts as not read in full.
@@ -126,6 +140,26 @@ Before you downgrade to a release without these retries, run `drain`, and wait u
 
 If a judge survives the attempt to end it, the daemon raises `circuit_breaker` and starts no other judge. A restart or an emergency stop tries to end it again.
 
+## Performance cycles
+
+A receipt counts only if it names this repository, pull request, issue and case, the current head and base commits, and the conclusion of its check run. The conclusion and `reasonCode` of the receipt decide what follows:
+
+| Conclusion | Reason                                                                  | Effect                                                      |
+| ---------- | ----------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `success`  | `verified_improvement`                                                  | The check passes. It also ends an earlier hold.             |
+| `failure`  | `no_improvement`                                                        | The specification is drafted again, then the lane resumes.  |
+| `neutral`  | `partial_improvement`                                                   | The same                                                    |
+| `failure`  | `regression`, `response_mismatch`, `arm_http_error`, `envelope_invalid` | The lane resumes with the present specification.            |
+| `neutral`  | `stale_base`                                                            | Held once with `extra_check_stale_base`. Update the branch. |
+| `neutral`  | `superseded`                                                            | Pending, until a replacement completes                      |
+| any other  | any other                                                               | Held once with `extra_check_failed`                         |
+
+- A run for another head, base, pull request, issue or case is pending too. `pending_timeout_secs` starts again for each head and base. A completed run without one readable receipt, with a summary over 8,192 bytes, or with a conclusion that its receipt contradicts is held with `extra_check_failed`. Such a run holds even if an older run of the head passed. Only a readable run for other facts gives way to an older run.
+- A cycle starts only while new work may start or the daemon drains, on an open, unarmed pull request without conflicts whose `Pair review` and required checks pass, and only for a stopped lane of this daemon with an active episode. No other lane may run, and reviews must leave a slot free, also before the specification is drafted again. Conflicts, requested changes and other failed checks come first. Cycles come before launches and refinements.
+- The drafter and the verifier see the measurements of all cycles and a bounded part of the diff. The draft is applied to the issue of the open pull request. If the head or the base moves meanwhile, nothing is applied, and no cycle is used. The refinement stays open until a newer proof of the pull request passes or calls for a cycle, or until the cycles end. A proof older than the last one never starts a cycle.
+- The first implementation is cycle 1. The count goes up with the first proof of a head that a resumed lane pushed, never for another run of the same head.
+- The cycles end with one alert if a proof falls short in the last cycle (`extra_check_cycles_exhausted`), if the lane stops without a new head or no lane can resume (`extra_check_failed`), if `foremand` refuses the resume, if a budget is used up, or for any reason that ends a refinement, such as a `Founder call:`. The daemon then waits for a new head or another run. Another run of a head whose refinement ended asks no judge again unless the issue body changed.
+
 ## Alerts
 
 Telegram messages hold only a status, an optional reason, a case ID, an issue number, a pull request number and a short commit SHA. The status is `ready_for_founder`, `needs_decision`, `budget_exhausted`, `circuit_breaker`, `pre_armed_pr_halted`, `emergency_stop` or `ui_qa_required`.
@@ -136,7 +170,7 @@ The line `reason <word>` tells what raised the alert, with one word of a fixed l
 - **Admission:** `outside_goal`, `episode_inactive`, `lane_block_missing`, `route_conflict`, `pr_only_policy` and `armed_pr`.
 - **Budgets:** `wakes_exhausted`, `daily_wakes_exhausted`, `lane_attempts_exhausted`, `lane_wall_exceeded` and `review_rounds_exhausted`.
 - **Lanes and judges:** `lane_no_pull_request`, `lane_stalled`, `resume_refused`, `judge_escalate`, `judge_fault` and `judge_still_running`.
-- **Handoff:** `extra_check_failed`, `extra_check_pending_timeout`, `handoff_broken`, `handoff_held` and `gated_touches`.
+- **Handoff:** `extra_check_failed`, `extra_check_pending_timeout`, `extra_check_stale_base`, `extra_check_cycles_exhausted`, `handoff_broken`, `handoff_held` and `gated_touches`.
 
 The questions and refusals behind a reason stay on the host. Read them with `inspect`.
 
@@ -160,6 +194,7 @@ Each command needs `--config <file>`.
 - `mode`, `active_judge` and `admission_pause`. Its `reason` is `none`, `emergency_stopped`, `draining`, `pr_only_policy` (PR-only mode is not confirmed), `pre_armed_pr_halted` or `planner_paused` (`foremand` paused the plan). If several apply, it is the first in this order. The last three and `armed_pull_requests` tell what the last pass found. `armed_pull_requests_total` also counts armed pull requests that the list leaves out.
 - `budgets`: the caps, the daily wakes, and the wakes and lane attempts that each issue used.
 - `active_work` and `pending_extra_checks`: open refinements with their next retry, and extra required checks that are pending.
+- `extra_check_cycles`: the [performance cycles](#performance-cycles) of each pull request, `active`, `done` after a passing proof or `failed` while held. `details` has the `cycle`, `max_cycles`, `phase`, `pending_proof`, `terminal_hold` and the `history` of measurements.
 - `terminal_work`: refinements that the daemon gave up on and wakes that ended. `details` has the reason and at most 5 founder questions and 5 refusals of at most 300 bytes each; `truncated` tells if more was cut. Records of earlier releases have `details_available: false`.
 - `recent_job_reservations`, `recent_handoffs`, `recent_alerts` and `no_pr_exits`, which are lanes that ended without a pull request. The `hold_reason` of a held handoff is the latest one, also if its only alert named another. It is `null` after a restart until the next pass.
 

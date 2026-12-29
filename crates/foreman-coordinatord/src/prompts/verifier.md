@@ -16,6 +16,13 @@ Check `draft_markdown` against the issue and the code at `main`:
 6. Every kept choice is verbatim, and every removed one is declared with a reason.
 7. No statement is invented. An unsettled point is an open question.
 
+If the context has `perf_cycle`, an open pull request already implements the issue, and a benchmark found its improvement missing or too small. Its `files` are a bounded part of the diff, which `main` does not contain. Check also:
+
+1. `## Choices made` says whether the scope is retained or revised, and the `measurements` support that choice.
+2. Each new target has a deterministic local bound on work that a test can check without timing, and no latency is promised.
+3. `touches` covers the present changes of the pull request and the new ones.
+4. If the measurements point to a migration, an index, a schema change or a limit that only production shows, the draft asks the founder. Otherwise set `founder_questions` and put the `Founder call:` in `questions`.
+
 The draft can leave internal implementation steps to the implementer. Their absence is not a finding if the interfaces, boundaries and coverage rows are clear. Apply each check above in full to a short draft.
 
 Answer with the JSON object that the schema requires:

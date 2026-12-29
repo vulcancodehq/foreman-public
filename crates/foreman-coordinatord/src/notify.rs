@@ -52,6 +52,8 @@ pub enum AlertReason {
     RouteConflict,
     ExtraCheckFailed,
     ExtraCheckPendingTimeout,
+    ExtraCheckStaleBase,
+    ExtraCheckCyclesExhausted,
     ReviewRoundsExhausted,
     LaneNoPullRequest,
     LaneStalled,

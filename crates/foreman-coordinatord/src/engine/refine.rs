@@ -3,13 +3,13 @@ use std::path::PathBuf;
 
 use foreman_contract::body::{
     AbsentSection, ForemanBlockProblem, ForemanBlockRead, ForemanLane, heading_matches, headings,
-    normalize_lines, read_draft_foreman_block, valid_foreman_block,
+    normalize_lines, read_draft_foreman_block, section, valid_foreman_block,
 };
 use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::refine_measure::{unwrap_label, unwrap_lane_paths};
 use foreman_protocol::{
-    RefineAction, RefineBriefAction, RefineBriefPayload, RefineDisposition, RefineResult,
-    is_valid_session_id,
+    OpenPrRefinement, RefineAction, RefineBriefAction, RefineBriefPayload, RefineDisposition,
+    RefineResult, is_valid_session_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,6 +93,19 @@ const DEFERRED_REASONS: Messages = Messages {
     exact: &["default branch SHA unavailable"],
     parameterized: &["stale issue body: expected revision "],
 };
+
+/// Refusals of a refinement of an open pull request that end when `foremand` or the pull request
+/// catches up.
+const MOVED_REASONS: [&str; 3] = [
+    "open PR head moved",
+    "open PR is armed for auto-merge",
+    "running lane",
+];
+
+fn has_moved(reasons: &[String]) -> bool {
+    let mut reasons = reasons.iter();
+    reasons.any(|reason| MOVED_REASONS.contains(&reason.as_str()))
+}
 
 const ACTIVE_VERSION: u32 = 1;
 
@@ -272,6 +285,49 @@ impl VerifierSession {
             prior_findings: next.findings().unwrap_or_default().to_vec(),
         })
     }
+}
+
+/// The open pull request that a performance cycle refines its issue for.
+pub(super) struct CycleScope {
+    pub(super) open_pr: OpenPrRefinement,
+    /// The base commit that the proof measured.
+    pub(super) base_sha: String,
+    /// The receipts of the cycles so far, for the judges.
+    pub(super) context: Value,
+}
+
+/// One refinement of an issue.
+pub(super) struct Job<'a> {
+    pub(super) key: String,
+    pub(super) cycle: Option<&'a CycleScope>,
+}
+
+impl Job<'_> {
+    fn open_pr(&self) -> Option<&OpenPrRefinement> {
+        self.cycle.map(|cycle| &cycle.open_pr)
+    }
+
+    const fn start(&self) -> Start {
+        if self.cycle.is_some() {
+            Start::Continuation
+        } else {
+            Start::New
+        }
+    }
+}
+
+/// How far a refinement came in this pass.
+pub(super) enum Refined {
+    /// It waits, or its end is recorded.
+    Settled,
+    /// The issue of a cycle has this revision now. The caller records it.
+    Applied { revision: String },
+    /// A cycle cannot go on. The caller records `work` and raises the alert.
+    Held {
+        status: AlertStatus,
+        reason: AlertReason,
+        work: Work,
+    },
 }
 
 /// Why the daemon gives up on an issue revision, with what the founder needs to settle it.
@@ -500,6 +556,8 @@ fn investigate(questions: Vec<String>) -> impl Iterator<Item = Finding> {
 struct Subject<'a> {
     pass: &'a Pass,
     issue: &'a Admitted,
+    job: &'a Job<'a>,
+    perf_cycle: Option<Value>,
     brief: Value,
     commit: String,
 }
@@ -507,7 +565,7 @@ struct Subject<'a> {
 impl Subject<'_> {
     fn context(&self) -> Value {
         let issue = &self.issue.live.issue;
-        json!({
+        let mut context = json!({
             "repo": self.pass.snapshot.repo.repo,
             "main": self.commit,
             "issue": {
@@ -518,7 +576,11 @@ impl Subject<'_> {
                 "body": issue.body,
             },
             "brief": self.brief,
-        })
+        });
+        if let Some(cycle) = &self.perf_cycle {
+            context["perf_cycle"] = cycle.clone();
+        }
+        context
     }
 
     /// Leaves out what the resumed session already read.
@@ -558,6 +620,18 @@ impl TouchAttribution {
                 migration: found.migration && !known.migration,
             },
         }
+    }
+}
+
+fn log_retry(subject: &Subject<'_>, active: &ActiveWork) {
+    if let Some(base) = &active.base_sha {
+        tracing::info!(
+            target: "foreman_coordinatord::refine",
+            issue = subject.issue.number(),
+            retry_count = active.retry_count,
+            base_moved = *base != subject.commit,
+            "retries a refinement"
+        );
     }
 }
 
@@ -680,7 +754,7 @@ fn malformed_lane(problem: String) -> Review {
 
 fn question(
     subject: &Subject<'_>,
-    (key, active): (&str, &ActiveWork),
+    active: &ActiveWork,
     (pending, session): (Option<&PendingDraft>, Option<&VerifierSession>),
     round: Round,
 ) -> Question {
@@ -702,10 +776,15 @@ fn question(
     }
     Question {
         role,
+        start: subject.job.start(),
         profile: round.profile,
         context,
         resume_session_id,
-        work: Some(active_work(subject.issue, key, &active.started())),
+        work: Some(active_work(
+            subject.issue,
+            &subject.job.key,
+            &active.started(),
+        )),
         headroom,
     }
 }
@@ -764,7 +843,11 @@ impl Engine {
             if entry.disposition == RefineDisposition::Refresh {
                 self.refresh(pass, &issue).await?;
             } else {
-                Box::pin(self.refine(pass, &issue)).await?;
+                let job = Job {
+                    key: format!("refine:{}:{}", issue.number(), issue.live.revision),
+                    cycle: None,
+                };
+                Box::pin(self.refine(pass, &issue, &job)).await?;
             }
         }
         Ok(())
@@ -788,34 +871,43 @@ impl Engine {
         Ok(())
     }
 
-    async fn refine(&self, pass: &Pass, issue: &Admitted) -> CoordResult<()> {
-        let key = format!("refine:{}:{}", issue.number(), issue.live.revision);
-        let known = self.state.work(&key).await?;
+    pub(super) async fn refine(
+        &self,
+        pass: &Pass,
+        issue: &Admitted,
+        job: &Job<'_>,
+    ) -> CoordResult<Refined> {
+        let known = self.state.work(&job.key).await?;
         let (draft, progress) = match known.as_ref().map(|work| work.state) {
-            Some(WorkState::Done | WorkState::Failed) => return Ok(()),
+            Some(WorkState::Done | WorkState::Failed) => return Ok(Refined::Settled),
             Some(WorkState::Verified) => {
                 let Some(draft) = known.as_ref().and_then(stored_draft) else {
-                    return self.settle_corrupt(issue, &key, "verified draft").await;
+                    return self.settle_corrupt(issue, job, "verified draft").await;
                 };
                 (draft, Progress::default())
             }
             Some(WorkState::Active) | None => {
                 let Some(active) = ActiveWork::read(known.as_ref()) else {
-                    return self.settle_corrupt(issue, &key, "active work").await;
+                    return self.settle_corrupt(issue, job, "active work").await;
                 };
                 if active.retry_after.is_some_and(|at| self.now() < at) {
-                    return Ok(());
+                    return Ok(Refined::Settled);
                 }
-                match Box::pin(self.prepare(pass, issue, (&key, active))).await? {
-                    Some(verified) => verified,
-                    None => return Ok(()),
+                match Box::pin(self.prepare(pass, issue, (job, active))).await? {
+                    Ok(verified) => verified,
+                    Err(ended) => return Ok(ended),
                 }
             }
         };
-        self.apply(issue, (&key, progress), &draft).await
+        Box::pin(self.apply(issue, (job, progress), &draft)).await
     }
 
-    async fn settle_corrupt(&self, issue: &Admitted, key: &str, what: &str) -> CoordResult<()> {
+    async fn settle_corrupt(
+        &self,
+        issue: &Admitted,
+        job: &Job<'_>,
+        what: &str,
+    ) -> CoordResult<Refined> {
         tracing::warn!(
             target: "foreman_coordinatord::refine",
             issue = issue.number(),
@@ -824,29 +916,38 @@ impl Engine {
         );
         let hold = Hold::decide(AlertReason::CorruptWork);
         let hold = hold.because(vec![format!("the stored {what} cannot be read")]);
-        self.give_up(issue, (key, Progress::default()), hold).await
+        self.give_up(issue, (job, Progress::default()), hold).await
     }
 
-    /// Ends the work on an issue revision, together with the alert that says why.
+    /// Ends the work on an issue revision, together with the alert that says why. The work of a
+    /// cycle ends with the cycle instead.
     async fn give_up(
         &self,
         issue: &Admitted,
-        (key, progress): (&str, Progress),
+        (job, progress): (&Job<'_>, Progress),
         hold: Hold,
-    ) -> CoordResult<()> {
+    ) -> CoordResult<Refined> {
         let now = self.now();
         let details = (&hold.founder_questions[..], &hold.refusal_reasons[..]);
         let failed = FailedRefine::new(hold.reason, details, progress, now);
         let work = Work {
-            key: key.to_owned(),
+            key: job.key.clone(),
             issue: issue.number(),
             state: WorkState::Failed,
             payload: json!(failed).to_string(),
         };
+        if job.cycle.is_some() {
+            return Ok(Refined::Held {
+                status: hold.status,
+                reason: hold.reason,
+                work,
+            });
+        }
         let source = format!("refine:{}", issue.number());
         let alert = issue.alert(hold.status, source, &issue.live.revision);
         let alert = alert.reason(hold.reason);
-        Ok(self.state.settle_work(work, Some(alert), now).await?)
+        self.state.settle_work([work], Some(alert), now).await?;
+        Ok(Refined::Settled)
     }
 
     async fn settle(
@@ -861,55 +962,39 @@ impl Engine {
             state,
             payload,
         };
-        Ok(self.state.settle_work(work, None, self.now()).await?)
+        Ok(self.state.settle_work([work], None, self.now()).await?)
     }
 
     async fn prepare(
         &self,
         pass: &Pass,
         issue: &Admitted,
-        (key, mut active): (&str, ActiveWork),
-    ) -> CoordResult<Option<(VerifiedDraft, Progress)>> {
+        (job, mut active): (&Job<'_>, ActiveWork),
+    ) -> CoordResult<Result<(VerifiedDraft, Progress), Refined>> {
         if !self.episode_is_active(issue).await? {
             self.hold_inactive_episode(issue).await?;
-            return Ok(None);
+            return Ok(Err(Refined::Settled));
         }
-        let answer = self.services.refine_brief(issue.number()).await?;
-        let Some(brief) = answer
-            .brief
-            .filter(|_| answer.action == RefineBriefAction::Brief)
-        else {
-            log_declined(issue.number(), "brief", &answer.reasons.join("; "));
-            return Ok(None);
+        let subject = match self.briefed(pass, issue, job).await? {
+            Ok(subject) => subject,
+            Err(ended) => return Ok(Err(ended)),
         };
-        let subject = subject(pass, issue, brief)?;
-        if let Some(base) = &active.base_sha {
-            tracing::info!(
-                target: "foreman_coordinatord::refine",
-                issue = issue.number(),
-                retry_count = active.retry_count,
-                base_moved = *base != subject.commit,
-                "retries a refinement"
-            );
-        }
+        log_retry(&subject, &active);
         let mut progress = Progress {
             base_sha: Some(subject.commit.clone()),
             ..Progress::default()
         };
-        let work = (key, &mut active, &mut progress);
+        let work = (&mut active, &mut progress);
         match Box::pin(self.draft_and_verify(&subject, work)).await {
             Ok(Outcome::Verified(draft)) => {
                 let payload = serde_json::to_string(&draft)
                     .map_err(|error| CoordError::answer("judge", error))?;
-                self.settle(issue, key, (WorkState::Verified, payload))
+                self.settle(issue, &job.key, (WorkState::Verified, payload))
                     .await?;
-                Ok(Some((draft, progress)))
+                Ok(Ok((draft, progress)))
             }
-            Ok(Outcome::Held(hold)) => {
-                self.give_up(issue, (key, progress), hold).await?;
-                Ok(None)
-            }
-            Ok(Outcome::Open) => Ok(None),
+            Ok(Outcome::Held(hold)) => Ok(Err(self.give_up(issue, (job, progress), hold).await?)),
+            Ok(Outcome::Open) => Ok(Err(Refined::Settled)),
             Err(CoordError::Judge(error)) => {
                 let Some(fault) = error.fault() else {
                     return Err(error.into());
@@ -917,21 +1002,51 @@ impl Engine {
                 log_declined(issue.number(), "refinement", &error);
                 active.last_error_code = Some(fault);
                 active.base_sha = Some(subject.commit);
-                self.retry_later(issue, (key, progress), active).await?;
-                Ok(None)
+                let waiting = self.retry_later(issue, (job, progress), active);
+                Ok(Err(waiting.await?))
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// What the judges read, or how a refused brief ends the work.
+    async fn briefed<'a>(
+        &self,
+        pass: &'a Pass,
+        issue: &'a Admitted,
+        job: &'a Job<'a>,
+    ) -> CoordResult<Result<Subject<'a>, Refined>> {
+        let answer = self
+            .services
+            .refine_brief(issue.number(), job.open_pr())
+            .await?;
+        let Some(brief) = answer
+            .brief
+            .filter(|_| answer.action == RefineBriefAction::Brief)
+        else {
+            log_declined(issue.number(), "brief", &answer.reasons.join("; "));
+            if job.cycle.is_none() || has_moved(&answer.reasons) {
+                return Ok(Err(Refined::Settled));
+            }
+            let hold = Hold::decide(AlertReason::PreviewRefused).because(answer.reasons);
+            let held = self.give_up(issue, (job, Progress::default()), hold);
+            return Ok(Err(held.await?));
+        };
+        let perf_cycle = match job.cycle {
+            Some(cycle) => Some(self.cycle_context(cycle).await?),
+            None => None,
+        };
+        Ok(Ok(subject((pass, issue, job), brief, perf_cycle)?))
     }
 
     /// Schedules the next retry, or settles the work if no retry or no wake for one is left.
     async fn retry_later(
         &self,
         issue: &Admitted,
-        (key, progress): (&str, Progress),
+        (job, progress): (&Job<'_>, Progress),
         mut active: ActiveWork,
-    ) -> CoordResult<()> {
-        let used = self.state.issue_wakes(issue.number()).await?;
+    ) -> CoordResult<Refined> {
+        let (used, _) = self.state.issue_spent(issue.number()).await?;
         let left = self.config.budgets.max_wakes_per_issue.saturating_sub(used);
         let delay = RETRY_DELAYS_SECS.get(active.retry_count as usize);
         let hold = match delay {
@@ -957,10 +1072,11 @@ impl Engine {
         );
         if let Some(hold) = hold {
             let hold = hold.because(active.faults());
-            return self.give_up(issue, (key, progress), hold).await;
+            return self.give_up(issue, (job, progress), hold).await;
         }
         let waiting = (WorkState::Active, json!(active).to_string());
-        self.settle(issue, key, waiting).await
+        self.settle(issue, &job.key, waiting).await?;
+        Ok(Refined::Settled)
     }
 
     fn profile(&self, active: &ActiveWork, draft_round: u32) -> JudgeProfile {
@@ -1048,7 +1164,7 @@ impl Engine {
     async fn draft_and_verify(
         &self,
         subject: &Subject<'_>,
-        (key, active, progress): (&str, &mut ActiveWork, &mut Progress),
+        (active, progress): (&mut ActiveWork, &mut Progress),
     ) -> CoordResult<Outcome> {
         let stored = active.pending.take();
         let mut pending = stored.filter(|draft| draft.is_current(&subject.commit));
@@ -1076,7 +1192,7 @@ impl Engine {
             let binding = self.verifier_binding(subject, round.profile);
             session = session.filter(|session| binding.as_ref() == Some(&session.binding));
             let job = (pending.as_ref(), session.as_ref());
-            let question = question(subject, (key, active), job, round);
+            let question = question(subject, active, job, round);
             let role = question.role;
             active.phase = Some(role);
             let checkout = (subject.commit.as_str(), &subject.pass.source);
@@ -1088,7 +1204,8 @@ impl Engine {
             let output = match answer {
                 Ok(output) => output,
                 Err(Cap::DailyWakes) => {
-                    self.defer(subject.issue, key, before, pending).await?;
+                    self.defer(subject.issue, &subject.job.key, before, pending)
+                        .await?;
                     return Ok(Outcome::Open);
                 }
                 Err(Cap::IssueWakes | Cap::LaneAttempts) => {
@@ -1146,7 +1263,7 @@ impl Engine {
         let work = active_work(issue, key, &deferred);
         let alert = self.exhausted_alert(issue, Cap::DailyWakes);
         self.state
-            .settle_work(work, Some(alert), self.now())
+            .settle_work([work], Some(alert), self.now())
             .await?;
         Ok(())
     }
@@ -1180,17 +1297,19 @@ impl Engine {
         let revision = &subject.issue.live.revision;
         let result = self
             .services
-            .refine_preview(number, markdown, revision)
+            .refine_preview(number, (markdown, revision), subject.job.open_pr())
             .await?;
         if result.action == RefineAction::Applied {
             return Ok(Review::Next(NextJob::Verify {}));
         }
         let findings = refusals(&result);
         let messages = evidence(&findings);
+        let has_moved = subject.job.cycle.is_some() && has_moved(&result.reasons);
         log_declined(number, "preview", &messages.join("; "));
         let held =
             |status| Review::Held(Hold::new(status, AlertReason::PreviewRefused).because(messages));
         Ok(match Refusal::of(&result) {
+            _ if has_moved => Review::Open,
             Refusal::Repair => Review::Next(NextJob::Repair { findings }),
             Refusal::Defer => Review::Open,
             Refusal::Hold => held(AlertStatus::NeedsDecision),
@@ -1201,10 +1320,21 @@ impl Engine {
     async fn apply(
         &self,
         issue: &Admitted,
-        (key, progress): (&str, Progress),
+        (job, progress): (&Job<'_>, Progress),
         draft: &VerifiedDraft,
-    ) -> CoordResult<()> {
+    ) -> CoordResult<Refined> {
         let current = self.github.issue(issue.number()).await?;
+        if let Some(cycle) = job.cycle {
+            if current.revision != draft.revision && holds_draft(&current.issue.body, draft) {
+                return Ok(Refined::Applied {
+                    revision: current.revision,
+                });
+            }
+            if !self.is_as_measured(cycle).await? {
+                log_declined(issue.number(), "apply", &"the pull request moved");
+                return Ok(Refined::Settled);
+            }
+        }
         let intact = is_unchanged(&draft.markdown, &draft.sha256)
             && current.open
             && current.revision == draft.revision
@@ -1213,13 +1343,18 @@ impl Engine {
             vec!["the draft or the issue changed".to_owned()]
         } else if !self.episode_is_active(issue).await? {
             log_declined(issue.number(), "apply", &"the episode is not active");
-            return self.hold_inactive_episode(issue).await;
+            self.hold_inactive_episode(issue).await?;
+            return Ok(Refined::Settled);
         } else {
-            let action = self.services.refine_apply(issue.number(), draft);
-            match self.admit_action(Start::New, action).await {
+            let action = self
+                .services
+                .refine_apply(issue.number(), draft, job.open_pr());
+            match self.admit_action(job.start(), action).await {
                 Ok(result) if result.action == RefineAction::Applied => {
-                    let done = (WorkState::Done, String::new());
-                    return self.settle(issue, key, done).await;
+                    return self.applied(issue, job, result.revision_after).await;
+                }
+                Ok(result) if job.cycle.is_some() && has_moved(&result.reasons) => {
+                    return Ok(Refined::Settled);
                 }
                 Ok(result) => evidence(&refusals(&result)),
                 Err(error) if error.is_refusal() => vec![error.to_string()],
@@ -1228,14 +1363,60 @@ impl Engine {
         };
         log_declined(issue.number(), "apply", &refusal.join("; "));
         let hold = Hold::decide(AlertReason::ApplyRefused).because(refusal);
-        self.give_up(issue, (key, progress), hold).await
+        self.give_up(issue, (job, progress), hold).await
+    }
+
+    async fn applied(
+        &self,
+        issue: &Admitted,
+        job: &Job<'_>,
+        revision: Option<String>,
+    ) -> CoordResult<Refined> {
+        if job.cycle.is_some() {
+            let revision = revision.unwrap_or_default();
+            return Ok(Refined::Applied { revision });
+        }
+        let done = (WorkState::Done, String::new());
+        self.settle(issue, &job.key, done).await?;
+        Ok(Refined::Settled)
+    }
+
+    async fn is_as_measured(&self, cycle: &CycleScope) -> CoordResult<bool> {
+        let pull = self.github.pull(cycle.open_pr.pr_number).await?;
+        Ok(pull.is_open()
+            && !pull.is_armed()
+            && pull.head.sha == cycle.open_pr.head_sha
+            && pull.base.sha.as_ref() == Some(&cycle.base_sha))
     }
 }
 
+/// Whether an issue body already has the lane and every choice of a verified draft, so that an
+/// apply whose answer was lost is not repeated.
+fn holds_draft(body: &str, draft: &VerifiedDraft) -> bool {
+    let Some(live) = valid_foreman_block(body).and_then(|block| block.lane) else {
+        return false;
+    };
+    let Ok(lane) = draft_lane(&draft.markdown) else {
+        return false;
+    };
+    let choices = |text: &str| section(text, "Choices made").map(|section| section.content);
+    let (Some(kept), Some(drafted)) = (choices(body), choices(&draft.markdown)) else {
+        return false;
+    };
+    let kept: BTreeSet<_> = kept.lines().map(str::trim).collect();
+    let mut drafted = drafted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    live.touches == lane.touches
+        && live.reads.unwrap_or_default() == lane.reads.unwrap_or_default()
+        && drafted.all(|line| kept.contains(line))
+}
+
 fn subject<'a>(
-    pass: &'a Pass,
-    issue: &'a Admitted,
+    (pass, issue, job): (&'a Pass, &'a Admitted, &'a Job<'a>),
     brief: RefineBriefPayload,
+    perf_cycle: Option<Value>,
 ) -> CoordResult<Subject<'a>> {
     let commit = pass.snapshot.repo.default_sha.clone().unwrap_or_default();
     let is_current = foreman_protocol::is_sha40(&commit)
@@ -1256,6 +1437,8 @@ fn subject<'a>(
     Ok(Subject {
         pass,
         issue,
+        job,
+        perf_cycle,
         brief,
         commit,
     })

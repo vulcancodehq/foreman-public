@@ -1,6 +1,7 @@
 //! The event loop. Each pass derives what to do from fresh facts, and asks a judge only for work
 //! that was not judged before.
 
+mod extra_check;
 mod handoff;
 mod lanes;
 mod refine;
@@ -33,6 +34,8 @@ use crate::scope::{CaseId, GoalPolicy};
 use crate::services::{DaemonStatus, Events, Services, Snapshot};
 use crate::state::{Cap, CoordinatorState, HandoffState, Reservation, Work};
 
+pub(crate) use extra_check::CycleRecord;
+use handoff::DueCycle;
 pub use stop::{StopReport, stop_offline};
 
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -181,6 +184,7 @@ impl Admitted {
 
 struct Question {
     role: JudgeRole,
+    start: Start,
     profile: JudgeProfile,
     context: Value,
     resume_session_id: Option<String>,
@@ -331,20 +335,23 @@ impl Engine {
         let pass = self.load(&status).await?;
         self.settle_lane(&pass).await?;
         self.enforce_review_allowance(&pass).await?;
-        let halted = Box::pin(self.review_pulls(&pass)).await?;
-        if !halted {
+        let reviewed = Box::pin(self.review_pulls(&pass)).await?;
+        if !reviewed.halted {
             self.escalate_outsiders(&pass).await?;
             if !pass.snapshot.plan.paused {
-                Box::pin(self.admit_work(&pass)).await?;
+                Box::pin(self.admit_work(&pass, &reviewed.due_cycles)).await?;
             }
         }
         self.state.set_cursor(pass.snapshot.event_cursor).await?;
         Ok(())
     }
 
-    async fn admit_work(&self, pass: &Pass) -> CoordResult<()> {
+    async fn admit_work(&self, pass: &Pass, due_cycles: &[DueCycle]) -> CoordResult<()> {
         let result = async {
             Box::pin(self.wake_stopped_lanes(pass)).await?;
+            if Box::pin(self.advance_extra_check_cycles(pass, due_cycles)).await? {
+                return Ok(());
+            }
             Box::pin(self.launch_ready(pass)).await?;
             Box::pin(self.refine_candidates(pass)).await
         }
@@ -484,20 +491,17 @@ impl Engine {
     ) -> CoordResult<Result<JudgeOutput, Cap>> {
         let Question {
             role,
+            start,
             profile,
             context,
             resume_session_id,
             work,
             headroom,
         } = question;
-        let start = match role {
-            JudgeRole::Wake => Start::Continuation,
-            JudgeRole::Drafter | JudgeRole::Verifier => Start::New,
-        };
         if !self.allows(start) {
             return Err(CoordError::Frozen);
         }
-        if start == Start::New {
+        if role != JudgeRole::Wake {
             self.try_deliver_alerts().await;
             if !self.allows(start) {
                 return Err(CoordError::Frozen);

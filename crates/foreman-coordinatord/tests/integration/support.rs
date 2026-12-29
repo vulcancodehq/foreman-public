@@ -14,7 +14,7 @@ use foreman_coordinatord::judge::{
 };
 use foreman_coordinatord::notify::TelegramSender;
 use foreman_coordinatord::scope::GoalPolicy;
-use foreman_protocol::{HarnessKind, RpcError};
+use foreman_protocol::{ERR_INTERNAL, HarnessKind, RpcError};
 use foreman_runtime::ProcessIdentity;
 use foreman_test_support::{AtomicClock, MockUnixRpcServer};
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ pub struct Facts {
     pub implementer_model: String,
     pub reviewer: Value,
     pub paused: bool,
+    /// Whether the list of open pull requests is empty although each can be read.
+    pub pulls_unlisted: bool,
     pub batch: Vec<u64>,
     pub candidates: Vec<u64>,
     pub prerequisites: Vec<u64>,
@@ -144,6 +146,7 @@ impl Facts {
             implementer_model: "opus".into(),
             reviewer: json!({"status": "ok", "model": "gpt-6.3-astra", "pr_job_allowance": 4}),
             paused: false,
+            pulls_unlisted: false,
             batch: vec![],
             candidates: vec![],
             prerequisites: vec![],
@@ -280,10 +283,15 @@ impl Facts {
             "resume" => {
                 self.refuse()?;
                 let attempt = params["attempt_id"].clone();
+                let starts = self.launch != Launch::Vanishes;
                 for lane in &mut self.lanes {
-                    if lane["attempt_id"] == attempt {
+                    if lane["attempt_id"] == attempt && starts {
                         lane["state"] = json!("running");
+                        lane["ended_at"] = Value::Null;
                     }
+                }
+                if self.launch != Launch::Answers {
+                    return Err(RpcError::new(ERR_INTERNAL, "the answer is lost"));
                 }
                 json!({})
             }
@@ -318,7 +326,11 @@ impl Facts {
             None
         };
         let current = params["expect_revision"] == live;
-        let accepted = verified && current && refusal.is_none();
+        let open_pr = &params["open_pr"];
+        let pull = open_pr["pr_number"].as_u64();
+        let pull = pull.and_then(|number| self.pulls.get(&number));
+        let moved = pull.is_some_and(|pull| pull["head"]["sha"] != open_pr["head_sha"]);
+        let accepted = verified && current && !moved && refusal.is_none();
         let mut result = json!({"dry_run": params["dry_run"], "issue": number, "base": "1111111",
             "action": if accepted { "applied" } else { "refused" }});
         if let Some(refusal) = refusal {
@@ -332,6 +344,13 @@ impl Facts {
             result["reasons"] = json!([format!(
                 "stale issue body: expected revision {expected}, live revision {live}"
             )]);
+        } else if moved {
+            result["reasons"] = json!(["open PR head moved"]);
+        } else if params["dry_run"] == false && !open_pr.is_null() {
+            let (kept, _) = body.split_once("## Choices made").unwrap();
+            let merged = format!("{kept}{draft}");
+            result["revision_after"] = json!(sha256_hex(merged.as_bytes()));
+            self.issues.get_mut(&number).unwrap()["body"] = json!(merged);
         } else if params["dry_run"] == false {
             self.issues.get_mut(&number).unwrap()["body"] = json!(format!("{body}\n{draft}"));
             self.candidates.clear();
@@ -401,6 +420,9 @@ impl Facts {
         }
         if let Some(number) = rest.strip_prefix("issues/") {
             return self.issues.get(&number.parse().ok()?).cloned();
+        }
+        if rest == "pulls" && self.pulls_unlisted {
+            return Some(json!([]));
         }
         if rest == "pulls" {
             return Some(json!(self.pulls.values().collect::<Vec<_>>()));

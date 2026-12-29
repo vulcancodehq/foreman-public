@@ -142,8 +142,8 @@ impl Engine {
         self.services.stop(&lane.attempt_id).await
     }
 
-    pub(super) async fn has_free_slot(&self, pass: &Pass) -> CoordResult<bool> {
-        let busy = pass.lanes.iter().any(|lane| occupies_slot(lane.state));
+    pub(super) async fn has_free_slot(&self, lanes: &[RepoLaneRow]) -> CoordResult<bool> {
+        let busy = lanes.iter().any(|lane| occupies_slot(lane.state));
         if busy || self.state.open_lane().await?.is_some() {
             return Ok(false);
         }
@@ -153,7 +153,7 @@ impl Engine {
     pub(super) async fn launch_ready(&self, pass: &Pass) -> CoordResult<()> {
         if !self.allows(Start::New)
             || pass.snapshot.plan.batch.is_empty()
-            || !self.has_free_slot(pass).await?
+            || !self.has_free_slot(&pass.lanes).await?
         {
             return Ok(());
         }

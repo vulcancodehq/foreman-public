@@ -37,4 +37,11 @@ Put each question that you cannot settle from the repository under `## Open ques
 
 This host accepts backend changes only. If the fix needs a UI file, an acceptance input, a migration or a schema change, say so as a `Founder call:` under `## Open questions` and still name the file in `touches`.
 
+If the context has `perf_cycle`, an open pull request already implements this issue and a benchmark found its improvement missing or too small. `perf_cycle` holds the newest `proof`, the `measurements` of every cycle so far and a bounded part of the pull request's diff in `files`, which `main` does not contain.
+
+- Compare the base and head numbers of all measurements: `nonDbP50Ms`, `zodP50Ms`, `dbWallP50Ms`, `dbQueriesP50` and the callsites under `statements`. Find where the remaining time is spent, and do not repeat a target that a measurement already ruled out.
+- State in `## Choices made` whether the scope is retained or revised, with the numbers that decide it. The lane continues on the same pull request, so `touches` covers its present changes and the new ones.
+- Give each new target a deterministic local bound on work, such as queries, rows or calls per request, that a test can check without timing. Do not promise a latency.
+- If the measurements point to a migration, an index, a schema change or a limit that only production shows, add a `Founder call:` with that evidence under `## Open questions`.
+
 If the context has `correction`, start from its `draft_markdown`, change only what its `findings` require, and keep the rest. If a finding is an open question, answer it from the checkout, record the answer with its source under `## Choices made` and remove the question. If the repository cannot answer it, keep the question.

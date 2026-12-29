@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use foreman_contract::config::{MergeMethod, parse_config};
+use foreman_contract::snapshot::{IssueState, Milestone, RepoSettings};
+use foreman_contract::vocab::{ISSUE_TYPES, vocabulary};
 use foreman_git::RepoSlug;
 use foreman_ipc::Clock;
 use foreman_runtime::BoxFuture;
@@ -28,11 +31,64 @@ pub use mock_tracker::{
 };
 
 use crate::{
-    DaemonConfig, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon,
-    ForemandResult, HydratedRelations, InMemoryBrokerClient, LaneIdentityPolicy,
-    ReviewerProvenance, TrackerDeltaClient, TrackerWriteClient, WorkspaceProvisioningMode,
-    compute_github_signature,
+    DaemonConfig, DaemonCore, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder,
+    ForemandDaemon, ForemandResult, HydratedRelations, InMemoryBrokerClient, LaneIdentityPolicy,
+    RepoCatalog, ReviewerProvenance, TrackerDeltaClient, TrackerWriteClient,
+    WorkspaceProvisioningMode, compute_github_signature,
 };
+
+/// Builds a complete [`RepoCatalog`] matching the metadata the snapshot used to derive from config.
+pub fn complete_repo_catalog(default_branch: &str, config_yaml: Option<&str>) -> RepoCatalog {
+    let cfg = config_yaml.and_then(|yaml| parse_config(yaml).ok());
+    RepoCatalog {
+        default_branch: default_branch.to_owned(),
+        settings: RepoSettings {
+            auto_merge_allowed: true,
+            merge_methods_allowed: cfg
+                .as_ref()
+                .map_or_else(|| vec![MergeMethod::Squash], |cfg| vec![cfg.merge.method]),
+        },
+        required_checks: cfg
+            .as_ref()
+            .map(|cfg| cfg.merge.required_checks.clone())
+            .unwrap_or_default(),
+        pinned_issues: cfg
+            .as_ref()
+            .and_then(|cfg| cfg.control_issue)
+            .into_iter()
+            .collect(),
+        issue_types: ISSUE_TYPES.iter().map(|name| (*name).to_owned()).collect(),
+        labels: cfg
+            .as_ref()
+            .map(|cfg| vocabulary(&cfg.areas))
+            .unwrap_or_default(),
+        milestones: vec![
+            Milestone {
+                number: 1,
+                title: "v1".to_owned(),
+                state: IssueState::Open,
+            },
+            Milestone {
+                number: 2,
+                title: "v2".to_owned(),
+                state: IssueState::Open,
+            },
+        ],
+        complete: true,
+    }
+}
+
+/// Seeds a complete live repository catalog on `core` for `repo`.
+pub fn seed_repo_catalog(
+    core: &DaemonCore,
+    repo: &str,
+    default_branch: &str,
+    config_yaml: Option<&str>,
+) -> RepoCatalog {
+    let catalog = complete_repo_catalog(default_branch, config_yaml);
+    core.set_repo_catalog(repo, Some(catalog.clone()));
+    catalog
+}
 
 /// In-memory fake for [`ReviewerProvenance`] mapping `(repo, pr, head_sha)` to authenticated
 /// `origin_attempt_id`s.

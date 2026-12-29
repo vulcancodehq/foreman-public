@@ -17,7 +17,9 @@ pub async fn handle_lint(core: &DaemonCore, params: LintParams) -> ForemandResul
             entity: "repo",
             key: name.to_owned(),
         })?;
-    let state = core.load_repo_state(&repo_rec, false).await?;
+    let catalog = core.require_live_repo_catalog(&repo_rec).await?;
+    let mut state = core.load_repo_state(&repo_rec, false).await?;
+    state.repo_catalog = Some(catalog);
     let snapshot = state.build_snapshot(&repo_rec);
     let report = lint_snapshot(&snapshot, params.config_yaml.as_deref());
     let rendered = format_lint(&snapshot, &report);

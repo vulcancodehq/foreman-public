@@ -34,7 +34,8 @@ use foremand::refine::{
     handle_refine_apply, handle_refine_brief, handle_refine_next, handle_refine_refresh,
 };
 use foremand::test_support::{
-    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
+    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, seed_repo_catalog,
+    test_daemon_config,
 };
 use foremand::tracker_ops::handle_design;
 use foremand::{
@@ -138,6 +139,7 @@ async fn register_app(core: &DaemonCore, writer: &MockTrackerClient, main_sha: &
         })
         .await
         .unwrap();
+    seed_repo_catalog(core, "acme/app", "main", Some(TEST_CONFIG_YAML));
 
     core.set_relation_completeness("acme/app", RelationCompleteness::complete());
     seed_issue_both(

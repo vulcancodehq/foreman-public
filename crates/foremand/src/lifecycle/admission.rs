@@ -167,7 +167,8 @@ impl AdmissionContext {
             || self.state.pr_files != state.pr_files
             || self.state.base_comparisons != state.base_comparisons
             || self.state.main_commits != state.main_commits
-            || self.state.relation_completeness != state.relation_completeness;
+            || self.state.relation_completeness != state.relation_completeness
+            || self.state.repo_catalog != state.repo_catalog;
         if changed {
             if config_changed {
                 self.settings = parse_config(repo.config_yaml.as_deref().unwrap_or(""));

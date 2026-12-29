@@ -3,12 +3,13 @@
 //! `capacity` / `capacity-clear`, `quota`, `route-exhaust`, and `finding`.
 
 use std::fs;
+use std::sync::Arc;
 
 use foreman_contract::schema::validate_command_result;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, NoticeKind};
 use foreman_qad::foreman_store::{AuthorityGrantRecord, NoticeRecord};
 use foreman_test_support::create_fifo;
-use foremand::test_support::InProcessForemand;
+use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -197,16 +198,15 @@ fn retired_governance_history_survives_startup_and_retired_inputs_are_refused() 
 
 #[test]
 fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() {
-    let daemon = InProcessForemand::start();
+    let config = "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n";
+    let writer = Arc::new(MockTrackerClient::new(1));
+    writer.state().config_yaml = Some(config.to_owned());
+    let daemon = InProcessForemand::start_with_tracker_write(writer);
     let sock = daemon.socket_path.as_path();
     let tmp = TempDir::new().unwrap();
 
     let cfg_path = tmp.path().join("foreman.yml");
-    fs::write(
-        &cfg_path,
-        "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n",
-    )
-    .unwrap();
+    fs::write(&cfg_path, config).unwrap();
     let (code, _, stderr) = run_cli(
         Some(sock),
         &[

@@ -1,10 +1,10 @@
 //! Pure conversion from SQLite WAL records into `foreman-contract` [`Snapshot`],
 //! deterministic [`Plan`], and [`PrAttention`] evaluations.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use foreman_contract::config::{ForemanConfig, MergeMethod, parse_config};
+use foreman_contract::config::{ForemanConfig, parse_config};
 pub use foreman_contract::extract_closing_issues;
 use foreman_contract::goal::{GoalInput, resolve_goal_with_config, validate_goal};
 use foreman_contract::health::WatchCheck;
@@ -16,9 +16,9 @@ use foreman_contract::pr_attention::{
 use foreman_contract::schema::is_valid_calendar_date;
 use foreman_contract::snapshot::{
     BaseComparison, BlockerRef, ComparisonStatus, GoalIssue, Issue, IssueMilestone, IssueRef,
-    IssueState, MainCommit, Milestone, PullRequest, RepoSettings, Snapshot, SnapshotCheck,
+    IssueState, MainCommit, PullRequest, RepoSettings, Snapshot, SnapshotCheck,
 };
-use foreman_contract::vocab::{ISSUE_TYPES, SNAPSHOT_FORMAT_VERSION, vocabulary};
+use foreman_contract::vocab::SNAPSHOT_FORMAT_VERSION;
 use foreman_protocol::{IssueRelationKind, LaneState, MergeableLocal};
 pub use foreman_store::normalize_check_state;
 
@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{ForemandError, ForemandResult};
+use crate::github_gateway::RepoCatalog;
 use crate::harness::had_no_login;
 use crate::scheduler::is_coding_lane_state;
 use crate::sidecar::PrAttentionTimestamp;
@@ -189,11 +190,12 @@ pub struct SnapshotInput<'a> {
     pub main_commits: Option<&'a [MainCommit]>,
     pub relation_completeness: RelationCompleteness,
     pub now_utc: DateTime<Utc>,
+    pub catalog: Option<&'a RepoCatalog>,
 }
 
 pub(crate) fn build_snapshot_with_config(
     input: SnapshotInput<'_>,
-    parsed_cfg: Option<&ForemanConfig>,
+    _parsed_cfg: Option<&ForemanConfig>,
 ) -> Snapshot {
     let SnapshotInput {
         repo,
@@ -205,8 +207,10 @@ pub(crate) fn build_snapshot_with_config(
         main_commits,
         relation_completeness,
         now_utc,
+        catalog,
     } = input;
-    let issues = build_snapshot_issues(issues, relations, relation_completeness, parsed_cfg);
+    let catalog = catalog.filter(|catalog| catalog.usable_for(&repo.default_branch));
+    let issues = build_snapshot_issues(issues, relations, relation_completeness, catalog);
     let base_comparisons =
         complete_base_comparisons(base_comparisons, repo.default_sha.as_deref(), &issues.open);
 
@@ -219,21 +223,28 @@ pub(crate) fn build_snapshot_with_config(
         main_commits: main_commits.map(ToOwned::to_owned),
         base_comparisons,
         visual_evidence: None,
-        settings: RepoSettings {
-            auto_merge_allowed: true,
-            merge_methods_allowed: parsed_cfg
-                .map_or_else(|| vec![MergeMethod::Squash], |c| vec![c.merge.method]),
-        },
-        required_checks: parsed_cfg
-            .map(|c| c.merge.required_checks.clone())
+        settings: catalog.map_or(
+            RepoSettings {
+                auto_merge_allowed: false,
+                merge_methods_allowed: Vec::new(),
+            },
+            |catalog| catalog.settings.clone(),
+        ),
+        required_checks: catalog
+            .map(|catalog| catalog.required_checks.clone())
             .unwrap_or_default(),
-        issue_types: ISSUE_TYPES.iter().map(|s| (*s).to_owned()).collect(),
-        labels: issues.labels,
-        milestones: issues.milestones,
-        pinned_issues: parsed_cfg
-            .and_then(|c| c.control_issue)
-            .into_iter()
-            .collect(),
+        issue_types: catalog
+            .map(|catalog| catalog.issue_types.clone())
+            .unwrap_or_default(),
+        labels: catalog
+            .map(|catalog| catalog.labels.clone())
+            .unwrap_or_default(),
+        milestones: catalog
+            .map(|catalog| catalog.milestones.clone())
+            .unwrap_or_default(),
+        pinned_issues: catalog
+            .map(|catalog| catalog.pinned_issues.clone())
+            .unwrap_or_default(),
         config: repo.config_yaml.clone(),
         issues: issues.open,
         goal_issues: Some(issues.goal),
@@ -294,32 +305,30 @@ fn collect_issue_edges(issues: &[IssueRecord], relations: &[IssueRelation]) -> I
 struct SnapshotIssues {
     open: Vec<Issue>,
     goal: Vec<GoalIssue>,
-    labels: Vec<String>,
-    milestones: Vec<Milestone>,
 }
 
 fn build_snapshot_issues(
     issues: &[IssueRecord],
     relations: &[IssueRelation],
     relation_completeness: RelationCompleteness,
-    parsed_cfg: Option<&ForemanConfig>,
+    catalog: Option<&RepoCatalog>,
 ) -> SnapshotIssues {
     let mut edges = collect_issue_edges(issues, relations);
-    let mut labels: BTreeSet<String> = parsed_cfg
-        .map(|c| vocabulary(&c.areas).into_iter().collect())
-        .unwrap_or_default();
-    let mut milestone_names: BTreeSet<String> = BTreeSet::new();
     let mut open_issues = Vec::new();
     let mut goal_issues = Vec::new();
 
     for rec in issues {
         let state = parse_issue_state(&rec.state);
-        if state == IssueState::Open {
-            labels.extend(rec.labels.iter().cloned());
-            if let Some(ref ms) = rec.milestone {
-                milestone_names.insert(ms.clone());
-            }
-        }
+        let milestone = rec.milestone.as_ref().map(|title| IssueMilestone {
+            title: title.clone(),
+            state: catalog.map_or(IssueState::Open, |catalog| {
+                catalog
+                    .milestones
+                    .iter()
+                    .find(|milestone| milestone.title == *title)
+                    .map_or(IssueState::Closed, |milestone| milestone.state)
+            }),
+        });
         let mut sub_issues = edges.subs_by_parent.remove(&rec.number).unwrap_or_default();
         sub_issues.sort_by_key(|r| r.number);
         let mut blocked_by = edges
@@ -334,10 +343,7 @@ fn build_snapshot_issues(
             body: rec.body.clone(),
             issue_type: rec.issue_type.clone(),
             labels: rec.labels.clone(),
-            milestone: rec.milestone.as_ref().map(|t| IssueMilestone {
-                title: t.clone(),
-                state: IssueState::Open,
-            }),
+            milestone,
             parent: edges.parent_by_child.get(&rec.number).copied(),
             sub_issues,
             blocked_by,
@@ -355,20 +361,9 @@ fn build_snapshot_issues(
         });
     }
 
-    let milestones = milestone_names
-        .into_iter()
-        .enumerate()
-        .map(|(i, title)| Milestone {
-            number: i as u64 + 1,
-            title,
-            state: IssueState::Open,
-        })
-        .collect();
     SnapshotIssues {
         open: open_issues,
         goal: goal_issues,
-        labels: labels.into_iter().collect(),
-        milestones,
     }
 }
 
@@ -448,6 +443,7 @@ pub struct RepoPlanInput<'a> {
     pub today_override: Option<&'a str>,
     pub relation_completeness: RelationCompleteness,
     pub now_utc: DateTime<Utc>,
+    pub repo_catalog: Option<&'a RepoCatalog>,
 }
 
 pub fn parse_goal_param(goal: Option<&serde_json::Value>) -> ForemandResult<Option<GoalInput>> {
@@ -498,6 +494,7 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
             main_commits: input.main_commits,
             relation_completeness: input.relation_completeness,
             now_utc: input.now_utc,
+            catalog: input.repo_catalog,
         },
         config.as_ref().ok(),
     );

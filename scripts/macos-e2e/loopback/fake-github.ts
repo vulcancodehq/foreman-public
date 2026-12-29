@@ -38,6 +38,15 @@ const KEEP_ALIVE_MS = 120_000;
 const MAX_PAGE = 100;
 const RAW_TYPE = "application/vnd.github.raw+json";
 const ROUTES = [
+  {
+    method: "GET",
+    path: /^rules\/branches\/.+$/,
+    handle: ({ repository: { protection } }: { repository: FakeRepository }) =>
+      protection.requiredChecks.map((context) => ({
+        type: "required_status_checks",
+        parameters: { required_status_checks: [{ context }] },
+      })),
+  },
   ...ISSUE_ROUTES,
   ...PULL_ROUTES,
   ...CHECK_ROUTES,
@@ -50,6 +59,8 @@ export interface FakeGithubOptions {
   evidence: string;
   webhook: WebhookTarget;
   requiredChecks: readonly string[];
+  labels?: readonly string[];
+  pinnedIssues?: readonly number[];
   now?: () => Date;
 }
 
@@ -148,6 +159,8 @@ export class FakeGithub {
         path: options.product,
         isPrivate: false,
         protection: { requiredChecks: options.requiredChecks },
+        labels: options.labels,
+        pinnedIssues: options.pinnedIssues,
       },
       sequence,
       (event) => {

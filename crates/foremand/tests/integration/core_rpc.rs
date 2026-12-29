@@ -30,7 +30,8 @@ use foreman_store::{
 };
 use foreman_test_support::{AtomicClock, rpc_call as rpc, rpc_ok, wait_until_async};
 use foremand::test_support::{
-    MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
+    MockPull, MockTrackerClient, RecordedCall, WhClient, complete_repo_catalog, seed_repo_catalog,
+    test_daemon_config,
 };
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, DaemonConfig, DeltaCheckRun, DeltaFetchOutcome,
@@ -402,6 +403,7 @@ async fn founder_rpc_covers_core_ops_planning_reconcile_notices_and_error_codes(
         reg.result().unwrap()["repo"]["default_branch"],
         json!("trunk")
     );
+    seed_repo_catalog(h.core(), "acme/app", "trunk", Some(CFG_YAML));
 
     let store = &h.core().store;
     store
@@ -2349,6 +2351,7 @@ fn plan_treats_a_base_abbreviating_the_default_head_as_fresh() {
     }];
     let (empty_files, empty_ts) = (HashMap::new(), HashMap::new());
     let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let catalog = complete_repo_catalog("main", repo.config_yaml.as_deref());
 
     for (base, admitted) in [
         (&head_sha[..7], true),
@@ -2375,6 +2378,7 @@ fn plan_treats_a_base_abbreviating_the_default_head_as_fresh() {
             today_override: Some("2026-12-10"),
             relation_completeness: RelationCompleteness::complete(),
             now_utc: now,
+            repo_catalog: Some(&catalog),
         })
         .unwrap();
         let row = computed.plan.ready.iter().find(|r| r.number == 4).unwrap();
@@ -2424,6 +2428,7 @@ fn plan_fails_closed_without_base_freshness_evidence_and_honors_base_comparisons
     let run_plan = |repo: &RepoRecord,
                     issues: &[IssueRecord],
                     base_comparisons: Option<&HashMap<String, BaseComparison>>| {
+        let catalog = complete_repo_catalog(&repo.default_branch, repo.config_yaml.as_deref());
         compute_repo_plan(RepoPlanInput {
             repo,
             issues,
@@ -2439,6 +2444,7 @@ fn plan_fails_closed_without_base_freshness_evidence_and_honors_base_comparisons
             today_override: Some("2026-12-10"),
             relation_completeness: RelationCompleteness::complete(),
             now_utc: now,
+            repo_catalog: Some(&catalog),
         })
         .unwrap()
     };
@@ -2773,7 +2779,9 @@ async fn failing_main_checks_leave_planning_and_refinement_open_and_stay_recorde
     record.config_yaml = Some(format!(
         "{config}release:\n  checks: [publish]\ndesign:\n  skill: pair:design\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n"
     ));
+    let config_yaml = record.config_yaml.clone();
     core.store.upsert_repo(record).await.unwrap();
+    seed_repo_catalog(core, repo, "main", config_yaml.as_deref());
     let base = "a".repeat(40);
     seed_base_issue(core, 4, &base, "src/ready.rs").await;
     let mut draft = issue_rec(5, "Feature", false, None);
@@ -2838,16 +2846,16 @@ async fn start_freshness_daemon(dir: &Path, tracker: Arc<MockTrackerClient>) -> 
         .await
         .unwrap();
     let core = daemon.core();
+    let config_yaml = format!("{CFG_YAML}  soft_doc_touches: ['docs/soft.md#log']\n");
     core.store
         .upsert_repo(RepoRecord {
             default_sha: Some("a".repeat(40)),
-            config_yaml: Some(format!(
-                "{CFG_YAML}  soft_doc_touches: ['docs/soft.md#log']\n"
-            )),
+            config_yaml: Some(config_yaml.clone()),
             ..make_repo("acme/app")
         })
         .await
         .unwrap();
+    seed_repo_catalog(core, "acme/app", "main", Some(&config_yaml));
     core.store.upsert_issue(control_issue()).await.unwrap();
     core.set_relation_completeness("acme/app", RelationCompleteness::complete());
     seed_green_main(&core.store).await;

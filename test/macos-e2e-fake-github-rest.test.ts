@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { jsonRecord } from "../scripts/distribution/json.ts";
 import { FIXTURE_REPO } from "../scripts/macos-e2e/lib/fixture.ts";
 import { MAINTAINER } from "../scripts/macos-e2e/loopback/identities.ts";
+import { rows } from "../scripts/packaging/json-fields.ts";
 import { GithubHarness } from "./support/fake-github.ts";
 
 const ascending = (a: number, b: number) => a - b;
@@ -94,4 +96,65 @@ test("a comment needs a body", async (t) => {
     assert.equal(reply.status, 422, JSON.stringify(body));
   }
   assert.deepEqual(github.github.product.pulls.get(number).comments, []);
+});
+
+test("the repository catalog serves metadata and active branch rule checks", async (t) => {
+  const github = await GithubHarness.start(t);
+  github.github.product.issues.create(
+    {
+      title: "Catalog issue",
+      body: "",
+      labels: ["area: app"],
+      milestone: null,
+      type: "Task",
+    },
+    MAINTAINER,
+  );
+  const query = `query($owner: String!, $name: String!) {
+    repository(owner: $owner, name: $name) {
+      defaultBranchRef { name }
+      autoMergeAllowed squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed
+      pinnedIssues(first: 100) { nodes { issue { number } } pageInfo { hasNextPage } }
+      issueTypes(first: 100) { nodes { name } pageInfo { hasNextPage } }
+      labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+      milestones(first: 100, states: [OPEN, CLOSED]) {
+        nodes { number title state } pageInfo { hasNextPage }
+      }
+    }
+  }`;
+  const { data, errors } = await github.graphql("control_plane_token", query, {
+    owner: "acme",
+    name: "foreman-e2e-fixture",
+  });
+  assert.deepEqual(errors, []);
+  const repository = jsonRecord(data.repository);
+  assert.equal(jsonRecord(repository.defaultBranchRef).name, "main");
+  assert.deepEqual(
+    [
+      repository.autoMergeAllowed,
+      repository.squashMergeAllowed,
+      repository.mergeCommitAllowed,
+      repository.rebaseMergeAllowed,
+    ],
+    [true, true, false, false],
+  );
+  assert.deepEqual(
+    rows(jsonRecord(repository.issueTypes), "nodes").map(({ name }) => name),
+    ["Task", "Bug", "Feature", "Epic"],
+  );
+  assert.deepEqual(
+    rows(jsonRecord(repository.labels), "nodes").map(({ name }) => name),
+    ["area: app"],
+  );
+  const { list } = await github.api("control_plane_token", [
+    "GET",
+    "rules/branches/main",
+  ]);
+  const contexts = list
+    .flatMap(({ parameters }) =>
+      rows(jsonRecord(parameters), "required_status_checks"),
+    )
+    .map(({ context }) => String(context))
+    .sort((a, b) => a.localeCompare(b));
+  assert.deepEqual(contexts, ["CI", "Pair review"]);
 });

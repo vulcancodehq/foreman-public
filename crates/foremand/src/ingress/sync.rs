@@ -167,6 +167,7 @@ impl DeltaSyncer {
             .fetch_default_branch_sha(pass.slug, &record.default_branch)
             .await;
         self.sync_config(pass, &mut record, branch.is_ok()).await;
+        refresh_sync_catalog(pass, &record).await?;
         let issues = self.sync_issues(pass, &record).await?;
 
         let pulls = self.sync_pulls(pass, &record).await?;
@@ -564,6 +565,31 @@ struct SyncIssuesOutcome {
     not_modified: bool,
     upserted: usize,
     etag: Option<String>,
+}
+
+fn is_auth_or_broker(error: &ForemandError) -> bool {
+    matches!(
+        error,
+        ForemandError::Broker(_) | ForemandError::BrokerUnavailable(_)
+    ) || matches!(error, ForemandError::GitHub(error) if error.is_unauthorized())
+}
+
+async fn refresh_sync_catalog(pass: &SyncPass<'_>, record: &RepoRecord) -> ForemandResult<()> {
+    let core = &pass.ctx.core;
+    if core.tracker_write().is_none() {
+        return Ok(());
+    }
+    let name = pass.slug.as_str();
+    match core.refresh_repo_catalog(record).await {
+        Ok(catalog) if catalog.usable_for(&record.default_branch) => {}
+        Ok(_) => pass.ctx.owe_recovery(name),
+        Err(error) if is_auth_or_broker(&error) => return Err(error),
+        Err(error) => {
+            pass.ctx
+                .or_recover_later(name, "refreshing repository catalog", Err::<(), _>(error));
+        }
+    }
+    Ok(())
 }
 
 /// Returns the kind of change, or `None` if the stored issue was newer or already said the same.

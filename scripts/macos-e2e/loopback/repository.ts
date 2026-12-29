@@ -15,26 +15,41 @@ export interface RepositoryOptions {
   path: string;
   isPrivate: boolean;
   protection: Protection;
+  labels?: readonly string[];
+  pinnedIssues?: readonly number[];
 }
 
 /** One GitHub repository: its tracker state in memory and its Git state on disk. */
 export class FakeRepository {
   readonly repo: string;
   readonly isPrivate: boolean;
+  readonly protection: Protection;
   readonly git: BareRepository;
   readonly issues: IssueTracker;
   readonly checks: CheckRuns;
   readonly pulls: PullRequests;
   readonly nodeId: string;
+  readonly pinnedIssues: readonly number[];
+  readonly #labels: readonly string[];
   readonly #emit: (event: RepositoryEvent) => void;
 
   constructor(
-    { repo, path, isPrivate, protection }: RepositoryOptions,
+    {
+      repo,
+      path,
+      isPrivate,
+      protection,
+      labels = [],
+      pinnedIssues = [],
+    }: RepositoryOptions,
     sequence: Sequence,
     emit: (event: RepositoryEvent) => void,
   ) {
     this.repo = repo;
     this.isPrivate = isPrivate;
+    this.protection = protection;
+    this.pinnedIssues = pinnedIssues;
+    this.#labels = labels;
     this.nodeId = `R_${repo.replace("/", "_")}`;
     this.#emit = emit;
     this.git = new BareRepository(path);
@@ -49,6 +64,15 @@ export class FakeRepository {
       protection,
       emit,
     });
+  }
+
+  labels(): readonly string[] {
+    return [
+      ...new Set([
+        ...this.#labels,
+        ...this.issues.all().flatMap((issue) => issue.labels),
+      ]),
+    ];
   }
 
   branch(name: string): Promise<string | null> {

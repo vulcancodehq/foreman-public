@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod error;
 mod github_auth;
 pub mod github_gateway;
+pub use github_gateway::RepoCatalog;
 pub mod harness;
 mod ingress;
 pub mod launchagent;

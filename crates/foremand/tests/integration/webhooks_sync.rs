@@ -38,7 +38,7 @@ use foreman_test_support::{
 use foremand::admin::{handle_authority_grant, handle_authority_role_set};
 use foremand::test_support::{
     InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
-    test_daemon_config as test_config,
+    seed_repo_catalog, test_daemon_config as test_config,
 };
 use foremand::tracker_ops::{
     handle_disarm, handle_issue_write, handle_pr_close, handle_pr_ready, handle_rearm,
@@ -2455,7 +2455,9 @@ fn review_parking_arms_the_current_head_and_respects_merge_gates() {
             let cfg = TEST_CFG_YAML.replace("merge:\n", "merge:\n  auto: true\n  method: rebase\n");
             let mut repo = make_repo(name);
             repo.config_yaml = Some(format!("{cfg}control_issue: 99\n"));
+            let config_yaml = repo.config_yaml.clone();
             store.upsert_repo(repo).await.unwrap();
+            seed_repo_catalog(daemon.core(), name, "main", config_yaml.as_deref());
             let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
             let base = "b".repeat(40);
             let mut observed = Vec::new();
@@ -3302,7 +3304,9 @@ async fn a_deliberate_disarm_holds_until_the_pr_is_armed_or_a_new_head_is_approv
     let name = "acme/app";
     let mut repo = make_repo(name);
     repo.config_yaml = Some(TEST_CFG_YAML.replace("merge:\n", "merge:\n  auto: true\n"));
+    let config_yaml = repo.config_yaml.clone();
     core.store.upsert_repo(repo).await.unwrap();
+    seed_repo_catalog(core, name, "main", config_yaml.as_deref());
     let blocker = LaneRecord {
         state: LaneState::Running,
         started_at: 1,
@@ -3432,7 +3436,9 @@ async fn sweep_core(
     }
     let mut repo = make_repo("acme/app");
     repo.config_yaml = Some(TEST_CFG_YAML.replace("merge:\n", "merge:\n  auto: true\n"));
+    let config_yaml = repo.config_yaml.clone();
     core.store.upsert_repo(repo).await.unwrap();
+    seed_repo_catalog(&core, "acme/app", "main", config_yaml.as_deref());
     core
 }
 
@@ -4648,7 +4654,12 @@ impl IssueOrderingRig {
         self.github
             .calls()
             .iter()
-            .filter(|call| matches!(call, RecordedCall::GraphqlQuery(..)))
+            .filter(|call| {
+                matches!(
+                    call,
+                    RecordedCall::GraphqlQuery(query, _) if !query.contains("autoMergeAllowed")
+                )
+            })
             .count()
     }
 
@@ -8366,7 +8377,9 @@ fn acceptance_only_pulls_publish_visual_qa_and_arm_after_pair_review_when_covere
                 "  required_checks: [CI]", "  auto: true\n  required_checks: [Pair review, Visual QA, CI]"
         ), format_args!("{QA_CONFIG}  generated_acceptance:\n    - path: generated.json\n      recipes: [recipes/screen#header]\ndesign:\n  skill: visual-design\n  sources: [design.md]\n  seed_export: seed/export.json\n")));
         github.state().config_yaml = record.config_yaml.clone();
+        let config_yaml = record.config_yaml.clone();
         store.upsert_repo(record).await.unwrap();
+        seed_repo_catalog(daemon.core(), repo, "main", config_yaml.as_deref());
         let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
         let base = "b".repeat(40);
         let checks_file = "recipes/screen/checks.json";
@@ -10074,7 +10087,14 @@ async fn the_first_assessment_covers_the_closing_issues_that_arming_reads() {
             )
         ));
         rig.github.state().config_yaml = repo.config_yaml.clone();
+        let config_yaml = repo.config_yaml.clone();
         store.upsert_repo(repo).await.unwrap();
+        seed_repo_catalog(
+            rig.daemon.core(),
+            "acme/app",
+            "main",
+            config_yaml.as_deref(),
+        );
         for number in [QA_PR, 8] {
             let mut issue = make_issue("acme/app", number, "open");
             issue.body = watch_issue_body(&rig.base, true);

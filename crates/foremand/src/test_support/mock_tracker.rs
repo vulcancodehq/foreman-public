@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use foreman_contract::config::{MergeMethod, parse_config};
+use foreman_contract::snapshot::{IssueState, Milestone};
+use foreman_contract::vocab::{ISSUE_TYPES, vocabulary};
 use foreman_runtime::BoxFuture;
 use foreman_store::{Store, format_rfc3339_utc};
 use serde_json::{Value, json};
 
+use crate::github_gateway::RepoCatalog;
 use crate::{ForemandError, ForemandResult, TrackerWriteClient, WriteMethod};
 
 type Reply = ForemandResult<Value>;
@@ -169,6 +173,7 @@ pub struct MockTrackerState {
     pub label_page_size: Option<usize>,
     pub milestones: Vec<(u64, String)>,
     pub config_yaml: Option<String>,
+    pub catalog: Option<RepoCatalog>,
     pub file_at_ref: HashMap<String, Option<String>>,
     pub compare_responses: HashMap<String, Value>,
     pub reviews: HashMap<String, Vec<Value>>,
@@ -189,6 +194,16 @@ impl MockTrackerState {
     fn read(&self, path: &[&str]) -> Reply {
         let response = match path {
             ["labels"] => json!(label_nodes(&self.labels)),
+            ["rules", "branches", ..] => json!(
+                self.catalog_snapshot()
+                    .required_checks
+                    .iter()
+                    .map(|context| json!({
+                        "type": "required_status_checks",
+                        "parameters": { "required_status_checks": [{ "context": context }] }
+                    }))
+                    .collect::<Vec<_>>()
+            ),
             ["commits", sha, "check-runs" | "check-runs?filter=all"] => {
                 let all = self.pair_reviews.iter().chain(&self.check_runs);
                 let runs: Vec<_> = all.filter(|run| run["head_sha"] == *sha).collect();
@@ -210,6 +225,80 @@ impl MockTrackerState {
             _ => return Err(unexpected(path.join("/"))),
         };
         Ok(response)
+    }
+
+    fn catalog_snapshot(&self) -> RepoCatalog {
+        if let Some(catalog) = &self.catalog {
+            return catalog.clone();
+        }
+        let cfg = self
+            .config_yaml
+            .as_deref()
+            .and_then(|yaml| parse_config(yaml).ok());
+        let areas = cfg
+            .as_ref()
+            .map(|cfg| cfg.areas.clone())
+            .unwrap_or_else(|| vec!["core".to_owned()]);
+        let mut labels = vocabulary(&areas);
+        for label in &self.labels {
+            if !labels.iter().any(|known| known == label) {
+                labels.push(label.clone());
+            }
+        }
+        let merge_methods_allowed = cfg.as_ref().map_or_else(
+            || vec![MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase],
+            |cfg| vec![cfg.merge.method],
+        );
+        let required_checks = match cfg.as_ref() {
+            Some(cfg) if !cfg.merge.required_checks.is_empty() => cfg.merge.required_checks.clone(),
+            _ => ["Pair review", "CI", "Visual QA", "check"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        };
+        RepoCatalog {
+            default_branch: "main".to_owned(),
+            settings: foreman_contract::snapshot::RepoSettings {
+                auto_merge_allowed: true,
+                merge_methods_allowed,
+            },
+            required_checks,
+            pinned_issues: cfg
+                .as_ref()
+                .and_then(|cfg| cfg.control_issue)
+                .into_iter()
+                .collect(),
+            issue_types: ISSUE_TYPES.iter().map(|name| (*name).to_owned()).collect(),
+            labels,
+            milestones: {
+                let mut milestones: Vec<Milestone> = vec![
+                    Milestone {
+                        number: 1,
+                        title: "v1".to_owned(),
+                        state: IssueState::Open,
+                    },
+                    Milestone {
+                        number: 2,
+                        title: "v2".to_owned(),
+                        state: IssueState::Open,
+                    },
+                ];
+                for (number, title) in &self.milestones {
+                    if !milestones
+                        .iter()
+                        .any(|milestone| milestone.number == *number || milestone.title == *title)
+                    {
+                        milestones.push(Milestone {
+                            number: *number,
+                            title: title.clone(),
+                            state: IssueState::Open,
+                        });
+                    }
+                }
+                milestones
+            },
+            complete: true,
+        }
     }
 
     fn write_issue(&mut self, id: &str, method: WriteMethod, path: &[&str], body: &Value) -> Reply {
@@ -344,6 +433,38 @@ impl MockTrackerState {
         let offset = text(&vars["after"]).parse().unwrap_or(0);
         if query.contains("projectV2(") {
             return Ok(self.project.query(offset));
+        }
+        if query.contains("autoMergeAllowed") {
+            let catalog = self.catalog_snapshot();
+            let repository = if catalog.complete {
+                let connection = |nodes: Vec<Value>| {
+                    json!({
+                        "nodes": nodes,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null }
+                    })
+                };
+                json!({
+                    "defaultBranchRef": { "name": catalog.default_branch },
+                    "autoMergeAllowed": catalog.settings.auto_merge_allowed,
+                    "squashMergeAllowed": catalog.settings.merge_methods_allowed.contains(&MergeMethod::Squash),
+                    "mergeCommitAllowed": catalog.settings.merge_methods_allowed.contains(&MergeMethod::Merge),
+                    "rebaseMergeAllowed": catalog.settings.merge_methods_allowed.contains(&MergeMethod::Rebase),
+                    "pinnedIssues": connection(catalog.pinned_issues.iter().map(|number| json!({ "issue": { "number": number } })).collect()),
+                    "issueTypes": connection(catalog.issue_types.iter().map(|name| json!({ "name": name })).collect()),
+                    "labels": connection(catalog.labels.iter().map(|name| json!({ "name": name })).collect()),
+                    "milestones": connection(catalog.milestones.iter().map(|milestone| json!({
+                        "number": milestone.number,
+                        "title": milestone.title,
+                        "state": match milestone.state {
+                            IssueState::Open => "OPEN",
+                            IssueState::Closed => "CLOSED",
+                        }
+                    })).collect()),
+                })
+            } else {
+                Value::Null
+            };
+            return Ok(json!({ "repository": repository }));
         }
         let name = vars["repo"].as_str().or(vars["name"].as_str());
         let slug = match (vars["owner"].as_str(), name) {

@@ -68,6 +68,7 @@ export class Schema {
       nameWithOwner: repo,
       isPrivate,
       defaultBranchRef: () => this.#defaultBranch(),
+      ...this.#catalogFields(),
       object: (args: Arguments) => this.#gitObject(args),
       issue: ({ number }: Arguments) => {
         const issue = issues.find(Number(number));
@@ -114,6 +115,39 @@ export class Schema {
       name: DEFAULT_BRANCH,
       target: oid && this.commitObject(oid),
     });
+  }
+
+  #catalogFields(): Record<string, unknown> {
+    const { issues, pinnedIssues } = this.#repository;
+
+    return {
+      autoMergeAllowed: true,
+      squashMergeAllowed: true,
+      mergeCommitAllowed: false,
+      rebaseMergeAllowed: false,
+      pinnedIssues: (args: Arguments) =>
+        connection(
+          pinnedIssues.flatMap((number) => {
+            const issue = issues.find(number);
+
+            return issue
+              ? [
+                  new GraphqlObject("PinnedIssue", {
+                    issue: this.issueObject(issue),
+                  }),
+                ]
+              : [];
+          }),
+          args,
+        ),
+      issueTypes: (args: Arguments) =>
+        connection(
+          namedObjects("IssueType", ["Task", "Bug", "Feature", "Epic"]),
+          args,
+        ),
+      labels: (args: Arguments) =>
+        connection(namedObjects("Label", this.#repository.labels()), args),
+    };
   }
 
   commitObject(oid: string): GraphqlObject {

@@ -17,7 +17,7 @@ use foreman_store::{
 };
 use foreman_test_support::{AtomicClock, rpc_ok};
 use foremand::test_support::{
-    MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
+    MockPull, MockTrackerClient, RecordedCall, WhClient, seed_repo_catalog, test_daemon_config,
 };
 use foremand::{
     BrokerClient, BrokerPingResult, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder,
@@ -289,7 +289,7 @@ impl Host {
                 exits: Mutex::default(),
             })
         };
-        ForemandBuilder::new(config)
+        let daemon = ForemandBuilder::new(config)
             .with_broker(self.broker.clone())
             .with_runtime(runtime)
             .with_clock(AtomicClock::arc(NOW + 60))
@@ -302,8 +302,27 @@ impl Host {
             .with_time_source(self.time.clone())
             .start()
             .await
-            .unwrap()
+            .unwrap();
+        seed_repo_catalog(
+            daemon.core(),
+            REPO,
+            "main",
+            Some(
+                "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [CI]\nlanes:\n  max_parallel: 8\n  max_running: 8\n",
+            ),
+        );
+        daemon
     }
+}
+
+fn catalog_read(call: &RecordedCall) -> bool {
+    matches!(
+        call,
+        RecordedCall::GraphqlQuery(query, _) if query.contains("autoMergeAllowed")
+    ) || matches!(
+        call,
+        RecordedCall::RestGet(path) if path.contains("/rules/branches/")
+    )
 }
 
 const SETTLING: &str = "UPDATE ON repo_watch_state WHEN NEW.state_json LIKE '%\"follow_ups\":[]%'";
@@ -977,11 +996,41 @@ async fn an_arm_that_failed_before_github_decided_is_done_once() {
             let github = &rig.host.github;
             let writes = if pass == 1 { 5 } else { 0 };
             assert_eq!(github.write_count(), writes, "{recovery:?} {pass}");
-            assert_eq!(github.calls().is_empty(), pass == 2, "{recovery:?} {pass}");
+            let non_catalog: Vec<_> = github
+                .calls()
+                .into_iter()
+                .filter(|call| !catalog_read(call))
+                .collect();
+            assert!(
+                non_catalog.is_empty() == (pass == 2),
+                "{recovery:?} {pass}: {non_catalog:?}"
+            );
             github.clear();
         }
         rig.daemon.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_owed_arm_survives_missing_catalog_until_the_next_sync_reads_it() {
+    let mut rig = Rig::start(Some(NOW)).await;
+    rig.seed_pull(1, &[1]).await;
+    let lane = rig.seed_lane(1, 1, LaneState::Running).await;
+    rig.daemon.core().set_repo_catalog(REPO, None);
+
+    assert!(rig.report(ChecksPassed, 1).await);
+    assert_eq!(rig.lane_state(&lane).await, LaneState::Running);
+    assert_eq!(rig.host.github.write_count(), 0);
+    let owed = rig.daemon.core().store.owed_follow_ups(REPO).await.unwrap();
+    assert!(
+        owed.iter()
+            .any(|owed| matches!(owed.action, PullFollowUp::Arm { .. })),
+        "{owed:?}"
+    );
+
+    rig = rig.recover(Recovery::CatchUp).await;
+    assert_eq!(rig.lane_state(&lane).await, LaneState::ParkedArmed);
+    rig.daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]

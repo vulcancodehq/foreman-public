@@ -23,7 +23,7 @@ use foreman_store::{
 use super::reconcile_guide::reconcile_action_entry;
 use super::{DaemonCore, ReconcileAction, ReconcileResult, canonical_repo_key};
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::GitHubGateway;
+use crate::github_gateway::{GitHubGateway, RepoCatalog};
 use crate::scheduler::is_coding_lane_state;
 use crate::sidecar::{PrAttentionTimestamp, main_commits_from_stored};
 use crate::snapshot_builder::{
@@ -41,7 +41,69 @@ pub(crate) struct LoadedRepoState {
     pub base_comparisons: HashMap<String, BaseComparison>,
     pub main_commits: Option<Vec<MainCommit>>,
     pub relation_completeness: RelationCompleteness,
+    pub repo_catalog: Option<RepoCatalog>,
     pub now_utc: DateTime<Utc>,
+}
+
+#[derive(Default)]
+pub(crate) struct RepoCatalogCache {
+    next_generation: u64,
+    entries: HashMap<String, CachedRepoCatalog>,
+}
+
+struct CachedRepoCatalog {
+    generation: u64,
+    catalog: Option<RepoCatalog>,
+}
+
+impl RepoCatalogCache {
+    fn get(&self, key: &str) -> Option<RepoCatalog> {
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.catalog.clone())
+    }
+
+    fn set(&mut self, key: String, catalog: Option<RepoCatalog>) {
+        let generation = self.next_generation.wrapping_add(1);
+        self.next_generation = generation;
+        match catalog {
+            Some(catalog) => {
+                self.entries.insert(
+                    key,
+                    CachedRepoCatalog {
+                        generation,
+                        catalog: Some(catalog),
+                    },
+                );
+            }
+            None => {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn begin(&mut self, key: String) -> u64 {
+        let generation = self.next_generation.wrapping_add(1);
+        self.next_generation = generation;
+        let entry = self.entries.entry(key).or_insert(CachedRepoCatalog {
+            generation,
+            catalog: None,
+        });
+        entry.generation = generation;
+        entry.catalog = None;
+        generation
+    }
+
+    fn publish(&mut self, key: &str, generation: u64, catalog: Option<RepoCatalog>) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        entry.catalog = catalog;
+        true
+    }
 }
 
 impl LoadedRepoState {
@@ -68,6 +130,7 @@ impl LoadedRepoState {
             main_commits: self.main_commits.as_deref(),
             relation_completeness: self.relation_completeness,
             now_utc: self.now_utc,
+            catalog: self.repo_catalog.as_ref(),
         }
     }
 
@@ -93,6 +156,7 @@ impl LoadedRepoState {
             today_override: today,
             now_utc: self.now_utc,
             relation_completeness: self.relation_completeness,
+            repo_catalog: self.repo_catalog.as_ref(),
         })
     }
 
@@ -306,6 +370,101 @@ impl DaemonCore {
         guard.get(&key).copied().unwrap_or_default()
     }
 
+    /// Returns the cached live repository catalog, if a complete read populated it.
+    pub fn repo_catalog(&self, repo: &str) -> Option<RepoCatalog> {
+        let key = canonical_repo_key(repo);
+        self.repo_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+    }
+
+    /// Replaces the in-memory repository catalog cache entry for `repo`.
+    pub fn set_repo_catalog(&self, repo: &str, catalog: Option<RepoCatalog>) {
+        let key = canonical_repo_key(repo);
+        self.repo_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(key, catalog);
+    }
+
+    /// Fetches the live catalog for `repo_rec.default_branch` and publishes it only if no newer
+    /// refresh started meanwhile. Failed or superseded reads never restore stale metadata.
+    pub(crate) async fn refresh_repo_catalog(
+        &self,
+        repo_rec: &RepoRecord,
+    ) -> ForemandResult<RepoCatalog> {
+        let github = GitHubGateway::for_repo(self, &repo_rec.repo)?;
+        let generation = self
+            .repo_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(canonical_repo_key(&repo_rec.repo));
+        let result = github.repo_catalog(&repo_rec.default_branch).await;
+        match result {
+            Ok(catalog) => {
+                let published = self
+                    .repo_catalog
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publish(
+                        &canonical_repo_key(&repo_rec.repo),
+                        generation,
+                        Some(catalog.clone()),
+                    );
+                if !published {
+                    return Err(ForemandError::Plan(
+                        "repo-catalog-unavailable: repository catalog refresh was superseded"
+                            .into(),
+                    ));
+                }
+                Ok(catalog)
+            }
+            Err(error) => {
+                self.repo_catalog
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publish(&canonical_repo_key(&repo_rec.repo), generation, None);
+                Err(error)
+            }
+        }
+    }
+
+    /// Requires a complete live catalog matching `repo_rec.default_branch`, refreshing it from
+    /// GitHub when a tracker write client is configured or failing closed otherwise.
+    pub(crate) async fn require_live_repo_catalog(
+        &self,
+        repo_rec: &RepoRecord,
+    ) -> ForemandResult<RepoCatalog> {
+        let catalog = if self.tracker_write().is_some() {
+            self.refresh_repo_catalog(repo_rec).await.map_err(|error| {
+                ForemandError::Plan(format!(
+                    "repo-catalog-unavailable: repository catalog read failed: {error}"
+                ))
+            })?
+        } else {
+            self.repo_catalog(&repo_rec.repo).ok_or_else(|| {
+                ForemandError::Plan(format!(
+                    "repo-catalog-unavailable: repository catalog metadata is unavailable for {}",
+                    repo_rec.repo
+                ))
+            })?
+        };
+        if catalog.usable_for(&repo_rec.default_branch) {
+            Ok(catalog)
+        } else if !catalog.is_complete() {
+            Err(ForemandError::Plan(format!(
+                "repo-catalog-unavailable: repository catalog metadata for {} on {} is incomplete",
+                repo_rec.repo, repo_rec.default_branch
+            )))
+        } else {
+            Err(ForemandError::Plan(format!(
+                "repo-catalog-unavailable: repository catalog metadata for {} is bound to {} not {}",
+                repo_rec.repo, catalog.default_branch, repo_rec.default_branch
+            )))
+        }
+    }
+
     pub fn set_relation_completeness(&self, repo: &str, completeness: RelationCompleteness) {
         let key = canonical_repo_key(repo);
         let mut guard = self
@@ -387,6 +546,7 @@ impl DaemonCore {
             base_comparisons: self.cached_base_comparisons(repo_rec),
             main_commits: main_commits.map(main_commits_from_stored),
             relation_completeness: self.relation_completeness(&repo_rec.repo),
+            repo_catalog: self.repo_catalog(&repo_rec.repo),
             now_utc: self.clock.now_utc(),
         }
     }
@@ -771,6 +931,31 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_superseded_catalog_refresh_cannot_restore_stale_metadata_or_clear_newer_data() {
+        let old = crate::test_support::complete_repo_catalog(
+            "main",
+            Some("contract: 2\nareas: [core]\n"),
+        );
+        let new =
+            crate::test_support::complete_repo_catalog("main", Some("contract: 2\nareas: [app]\n"));
+        let mut cache = RepoCatalogCache::default();
+        cache.set("acme/app".into(), Some(old.clone()));
+        let first = cache.begin("acme/app".into());
+        assert_eq!(cache.get("acme/app"), None);
+        let second = cache.begin("acme/app".into());
+        assert!(!cache.publish("acme/app", first, Some(old)));
+        assert_eq!(cache.get("acme/app"), None);
+        assert!(cache.publish("acme/app", second, Some(new.clone())));
+        assert_eq!(cache.get("acme/app"), Some(new.clone()));
+
+        let older_failure = cache.begin("acme/app".into());
+        let newer_success = cache.begin("acme/app".into());
+        assert!(!cache.publish("acme/app", older_failure, None));
+        assert!(cache.publish("acme/app", newer_success, Some(new.clone())));
+        assert_eq!(cache.get("acme/app"), Some(new));
+    }
 
     fn closed_node(number: u64) -> Value {
         json!({

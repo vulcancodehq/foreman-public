@@ -93,8 +93,11 @@ impl SlowComparisons {
 }
 
 impl TrackerWriteClient for SlowComparisons {
-    fn rest_get<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, ForemandResult<Value>> {
-        Box::pin(async {
+    fn rest_get<'a>(&'a self, _: &'a str, path: &'a str) -> BoxFuture<'a, ForemandResult<Value>> {
+        Box::pin(async move {
+            if path.contains("/rules/branches/") {
+                return Ok(json!([]));
+            }
             self.started.send(()).unwrap();
             let mut answers = self.answers.subscribe();
             answers.wait_for(|answers| *answers).await.unwrap();
@@ -115,9 +118,24 @@ impl TrackerWriteClient for SlowComparisons {
     fn graphql_query<'a>(
         &'a self,
         _: &'a str,
-        _: &'a str,
+        query: &'a str,
         _: Value,
     ) -> BoxFuture<'a, ForemandResult<Value>> {
+        if query.contains("autoMergeAllowed") {
+            return Box::pin(async {
+                Ok(json!({ "repository": {
+                    "defaultBranchRef": { "name": "main" },
+                    "autoMergeAllowed": true,
+                    "squashMergeAllowed": true,
+                    "mergeCommitAllowed": false,
+                    "rebaseMergeAllowed": false,
+                    "pinnedIssues": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                    "issueTypes": { "nodes": [{"name":"Task"},{"name":"Bug"},{"name":"Feature"},{"name":"Epic"}], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                    "labels": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                    "milestones": { "nodes": [{"number":1,"title":"v1","state":"OPEN"},{"number":2,"title":"v2","state":"OPEN"}], "pageInfo": { "hasNextPage": false, "endCursor": null } }
+                } }))
+            });
+        }
         Box::pin(pending())
     }
 

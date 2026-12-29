@@ -5,7 +5,7 @@ use foreman_contract::config::{ForemanConfig, MergeMethod, parse_config};
 use foreman_contract::evidence::EvidenceRepeat;
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind};
 use foreman_runtime::BoxFuture;
-use foreman_store::{IssueRecord, LaneRecord, NoticeRecord, PullRecord};
+use foreman_store::{IssueRecord, LaneRecord, NoticeRecord, PullRecord, RepoRecord};
 use tracing::{debug, info};
 
 use super::TrackerStateEngine;
@@ -128,6 +128,7 @@ impl TrackerStateEngine<'_> {
         else {
             return Ok(None);
         };
+        require_catalog_for_arming(&repo, &state)?;
 
         let Some((live, disarm)) = refresh_approval_pull(core, github, &mut pull).await? else {
             return Ok(None);
@@ -195,6 +196,20 @@ impl TrackerStateEngine<'_> {
 fn approval_config(config_yaml: &str) -> ForemandResult<Option<ForemanConfig>> {
     let cfg = parse_config(config_yaml).map_err(|error| ForemandError::Plan(error.to_string()))?;
     Ok(cfg.merge.auto.then_some(cfg))
+}
+
+fn require_catalog_for_arming(repo: &RepoRecord, state: &LoadedRepoState) -> ForemandResult<()> {
+    if state
+        .repo_catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.usable_for(&repo.default_branch))
+    {
+        return Ok(());
+    }
+    Err(ForemandError::Plan(format!(
+        "repo-catalog-unavailable: repository catalog metadata for {} on {} is unavailable or incomplete",
+        repo.repo, repo.default_branch
+    )))
 }
 
 async fn record_uncorroborated_notice(
@@ -443,6 +458,14 @@ mod tests {
             config_yaml: Some("contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\npair:\n  evidence_repeat: once-per-pr\n".into()),
             ..make_repo(repo)
         }).await.unwrap();
+        crate::test_support::seed_repo_catalog(
+            core,
+            repo,
+            "main",
+            Some(
+                "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\npair:\n  evidence_repeat: once-per-pr\n",
+            ),
+        );
         core.store
             .upsert_issue(make_issue(repo, 42, "open"))
             .await

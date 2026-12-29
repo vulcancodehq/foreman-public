@@ -11,7 +11,7 @@ use foreman_protocol::{
     EXIT_USAGE_OR_ERROR, FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldStatus,
     IssueCloseMode, IssueIntakeAction, IssueIntakeCreation, IssueIntakeParams, IssueIntakeTarget,
     IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep,
-    IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState,
+    IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState, LintParams,
     MAX_CONTROL_FRAME_BYTES, MergeableLocal, PrCloseAction, PrCloseParams, PrReadyAction,
     PrReadyParams, QuestionOwner, RearmAction, RearmParams, RetireAction, RetireParams,
     TrackerKind,
@@ -25,10 +25,10 @@ use foreman_store::{
     Store, StoreConfig, format_rfc3339_utc, parse_rfc3339_to_unix,
 };
 use foreman_test_support::AtomicClock as TestClock;
-use foremand::admin::handle_authority_grant;
+use foremand::admin::{handle_authority_grant, handle_lint};
 use foremand::test_support::{
     InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall,
-    test_daemon_config,
+    complete_repo_catalog, seed_repo_catalog, test_daemon_config,
 };
 use foremand::tracker_ops::{
     handle_decide, handle_design, handle_disarm, handle_hold, handle_issue_intake,
@@ -141,6 +141,7 @@ async fn seed_repo(core: &DaemonCore, repo: &str, config: Option<&str>) {
         })
         .await
         .unwrap();
+    seed_repo_catalog(core, repo, "main", config);
 }
 
 async fn seed_issue(
@@ -371,6 +372,162 @@ async fn rearm_refuses_unresolved_evidence_from_the_live_pull() {
             assert_eq!(writer.write_count(), 0);
         }
     }
+}
+
+async fn seed_pull_for_rearm(core: &DaemonCore, writer: &MockTrackerClient, clock: &TestClock) {
+    let repo = "acme/app";
+    seed_issue(
+        core,
+        Some(writer),
+        (repo, 42),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+    seed_lane(core, (repo, 42), LaneState::Running, clock.get(), None).await;
+    seed_pull(
+        core,
+        Some(writer),
+        repo,
+        PullSeed {
+            number: 7,
+            issue: 42,
+            ..PullSeed::default()
+        },
+    )
+    .await;
+}
+
+fn rearm_params() -> RearmParams {
+    RearmParams {
+        repo: "acme/app".into(),
+        pr: Some(7),
+        environment_resolved: false,
+        performance_measured: false,
+        confirm_unlinked: true.into(),
+        dry_run: true,
+    }
+}
+
+const OVERRIDE_CONFIG_YAML: &str =
+    "contract: 2\nareas: [ui]\ncontrol_issue: 2\nmerge:\n  required_checks: [CI]\n";
+const REGISTERED_CONFIG_YAML: &str =
+    "contract: 2\nareas: [core, ui]\ncontrol_issue: 1\nmerge:\n  required_checks: [CI]\n";
+const LIVE_CONFIG_YAML: &str =
+    "contract: 2\nareas: [app]\ncontrol_issue: 1\nmerge:\n  required_checks: [Pair review]\n";
+
+#[tokio::test]
+async fn rearm_and_lint_fail_closed_when_catalog_is_unusable() {
+    for (case, reply) in [
+        ("failed read", None),
+        (
+            "incomplete response",
+            Some(json!({ "repository": { "autoMergeAllowed": true } })),
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let writer = Arc::new(MockTrackerClient::new(1));
+        let clock = TestClock::arc(1_800_000_000);
+        let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+        seed_repo(&core, "acme/app", Some(BASE_CONFIG_YAML)).await;
+        seed_pull_for_rearm(&core, &writer, &clock).await;
+
+        writer.override_response(Arc::new(move |_, _, call| {
+            let catalog_query =
+                matches!(call, RecordedCall::GraphqlQuery(q, _) if q.contains("autoMergeAllowed"));
+            let rules_query =
+                matches!(call, RecordedCall::RestGet(path) if path.contains("/rules/branches/"));
+            if !catalog_query && !rules_query {
+                return None;
+            }
+            Some(match &reply {
+                Some(reply) if catalog_query => Ok(reply.clone()),
+                _ => Err(ForemandError::Plan("injected catalog failure".into())),
+            })
+        }));
+        let lint = handle_lint(
+            &core,
+            LintParams {
+                repo: "acme/app".into(),
+                config_yaml: Some(OVERRIDE_CONFIG_YAML.into()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(lint, Err(ForemandError::Plan(ref message)) if message.contains("repo-catalog-unavailable")),
+            "{case}: {lint:?}"
+        );
+
+        let rearm = handle_rearm(&core, rearm_params()).await.unwrap();
+        assert_eq!(
+            rearm.results[0].action,
+            RearmAction::Refused,
+            "{case}: {:?}",
+            rearm.results
+        );
+        assert!(
+            rearm.results[0].reason.contains("repo-catalog-unavailable"),
+            "{case}: {:?}",
+            rearm.results
+        );
+    }
+}
+
+#[tokio::test]
+async fn lint_and_rearm_follow_live_catalog_over_registered_config() {
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let clock = TestClock::arc(1_800_000_000);
+    let core = make_core(&tmp, clock.clone(), Some(writer.clone()));
+    seed_repo(&core, "acme/app", Some(REGISTERED_CONFIG_YAML)).await;
+    writer.state().catalog = Some(complete_repo_catalog("main", Some(LIVE_CONFIG_YAML)));
+    seed_pull_for_rearm(&core, &writer, &clock).await;
+    seed_issue(
+        &core,
+        Some(&writer),
+        ("acme/app", 1),
+        ("Task", &[]),
+        &sample_body(),
+    )
+    .await;
+
+    let lint = handle_lint(
+        &core,
+        LintParams {
+            repo: "acme/app".into(),
+            config_yaml: Some(OVERRIDE_CONFIG_YAML.into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        lint.findings
+            .iter()
+            .any(|f| f.rule == "label-undefined" && f.message.contains("area: ui")),
+        "{:?}",
+        lint.findings
+    );
+    assert!(
+        lint.findings
+            .iter()
+            .any(|f| f.rule == "merge-check-not-required" && f.message.contains("CI")),
+        "{:?}",
+        lint.findings
+    );
+
+    let rearm = handle_rearm(&core, rearm_params()).await.unwrap();
+    assert_eq!(
+        rearm.results[0].action,
+        RearmAction::Refused,
+        "{:?}",
+        rearm.results
+    );
+    assert!(
+        rearm.results[0].reason.contains("merge-check-not-required")
+            && rearm.results[0].reason.contains("CI"),
+        "{:?}",
+        rearm.results
+    );
 }
 
 #[tokio::test]

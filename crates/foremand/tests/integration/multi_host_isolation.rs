@@ -24,7 +24,7 @@ use foremand::refine::{
 };
 use foremand::test_support::{
     InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient,
-    test_daemon_config,
+    seed_repo_catalog, test_daemon_config,
 };
 use foremand::tracker_ops::handle_rearm;
 use foremand::{
@@ -254,6 +254,7 @@ async fn seed_repo(core: &DaemonCore, config_yaml: &str) {
         ..make_repo(REPO)
     };
     core.store.upsert_repo(rec).await.unwrap();
+    seed_repo_catalog(core, REPO, "main", Some(config_yaml));
 }
 
 async fn seed_lane(core: &DaemonCore, issue: u64, state: LaneState, pr: Option<u64>) -> String {

@@ -8,7 +8,7 @@ use foreman_relayd::broker_client::{DEFAULT_BROKER_RPC_TIMEOUT, UnixBrokerClient
 use foreman_relayd::config::{RelayConfig, default_protected_branches};
 use foreman_relayd::server::{RelayServer, RelayService};
 use foremand::config::VisualQaMode;
-use foremand::test_support::RecordedCall;
+use foremand::test_support::{RecordedCall, seed_repo_catalog};
 use foremand::tracker_ops::handle_rearm;
 
 use foreman_github::GitHubError;
@@ -105,6 +105,7 @@ impl Rig {
             .unwrap();
         let (head, base) = ("b".repeat(40), "a".repeat(40));
         register_repo(daemon.socket_path(), None, &base, config_yaml).await;
+        seed_repo_catalog(daemon.core(), NAME, "main", Some(config_yaml));
         put_issue(&daemon, ready_issue(42, &base, &["src/a.rs"])).await;
         Self {
             daemon,

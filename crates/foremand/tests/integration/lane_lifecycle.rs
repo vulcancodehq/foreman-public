@@ -33,7 +33,9 @@ use foreman_test_support::{
     git as run_git, rpc_call as rpc, rpc_ok, wait_until_async,
 };
 use foremand::config::VisualQaMode;
-use foremand::test_support::{InMemoryReviewerProvenance, MockPull, MockTrackerClient, WhClient};
+use foremand::test_support::{
+    InMemoryReviewerProvenance, MockPull, MockTrackerClient, WhClient, seed_repo_catalog,
+};
 use foremand::workspace_access::{CredentialMode, LauncherRequest};
 use foremand::{
     BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, DaemonConfig,
@@ -1367,6 +1369,7 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
     h.core()
         .set_relation_completeness("acme/app", RelationCompleteness::complete());
     register_repo(sock, None, &base, CFG_YAML).await;
+    seed_repo_catalog(h.core(), "acme/app", "main", Some(CFG_YAML));
     let mut control = ready_issue(99, &base, &[]);
     control.body = BODY.into();
     control.labels = sv(&["area: core"]);
@@ -1478,6 +1481,7 @@ async fn admission_enforces_contract_rules_atomically_on_launch_and_resume() {
     launch_err(sock, &[14]).await;
 
     register_repo(sock, None, &base, CFG_ONE).await;
+    seed_repo_catalog(h.core(), "acme/app", "main", Some(CFG_ONE));
     launch_err(sock, &[1, 2]).await;
 
     let mut paused_ctrl = control.clone();
@@ -4957,6 +4961,7 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
             let base = "a".repeat(40);
             let cfg = CFG_YAML.replace("merge:\n", "merge:\n  auto: true\n");
             register_repo(sock, None, &base, &cfg).await;
+            seed_repo_catalog(h.core(), name, "main", Some(&cfg));
             put_issue(&h, ready_issue(42, &base, &["src/a.rs"])).await;
             let exit = rt.gate_next_exit();
             let launched = launch_one(sock, 42).await;
@@ -5062,6 +5067,7 @@ async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
         let (head, base) = ("b".repeat(40), "a".repeat(40));
         let cfg = CFG_YAML.replace("merge:\n", "merge:\n  auto: true\n");
         register_repo(sock, None, &base, &cfg).await;
+        seed_repo_catalog(h.core(), name, "main", Some(&cfg));
         put_issue(&h, ready_issue(42, &base, &["src/a.rs"])).await;
         let hand_back = if exit_code == 0 {
             rt.gate_next_successful_exit()

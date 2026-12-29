@@ -1,3 +1,4 @@
+mod catalog;
 mod client;
 mod issues;
 mod projects;
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 
+pub use catalog::RepoCatalog;
 pub use client::{GitHubTrackerWriteClient, TrackerWriteClient, WriteMethod};
 pub(crate) use issues::{
     CreatedIssue, LiveIssue, LiveSubIssue, NewIssue, StoredIssue, body_conflict, github_step,

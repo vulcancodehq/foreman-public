@@ -10,6 +10,22 @@ export const CONTROL_ISSUE = 1;
 export const CI_CHECK = "Fixture CI";
 export const PR_CHECK = "Fixture PR check";
 export const REQUIRED_CHECKS = ["Pair review", CI_CHECK];
+export const FIXTURE_LABELS = [
+  "area: app",
+  "area: ui",
+  "area: fixture",
+  "priority: p0",
+  "priority: p1",
+  "priority: p2",
+  "priority: p3",
+  "needs: decision",
+  "needs: human",
+  "needs: approval",
+  "spec: draft",
+  "spec: ready",
+  "foreman: hold",
+  "foreman: paused",
+];
 export const DASHBOARD_SCENARIO = "qa/scenarios/dashboard/scenario.json";
 export const DASHBOARD_PAGE = "app/public/index.html";
 export const ACCEPTANCE_FILES = {

@@ -289,7 +289,7 @@ JSON: [lint result schema](../contract/schema/command-results.schema.json#/$defs
 foreman lint (<REPO> | --fixture <PATH> | --snapshot <PATH>) [--config <PATH>] [--json]
 ```
 
-Checks a repository via `foremand` (`<REPO>`), a YAML contract fixture (`--fixture <PATH>`), or a format-1 JSON snapshot (`--snapshot <PATH>`) against [Contract v2](../contract/CONTRACT.md). `--config <PATH>` supplies an override `.github/foreman.yml`. Exits `0` with no errors, `1` on errors, `2` on invalid input or transport failure.
+Checks a repository via `foremand` (`<REPO>`), a YAML contract fixture (`--fixture <PATH>`), or a format-1 JSON snapshot (`--snapshot <PATH>`) against [Contract v2](../contract/CONTRACT.md). `--config <PATH>` supplies an override `.github/foreman.yml`. Online lint reads live repository settings, ruleset required checks, issue types, labels, pinned issues and milestones from GitHub and exits `2` when that catalog is unavailable or incomplete. Exits `0` with no errors, `1` on errors, `2` on invalid input or transport failure.
 
 #### foreman context
 

@@ -1,5 +1,9 @@
 import { FakeGithub, type FakeGithubOptions } from "./fake-github.ts";
-import { CONTROL_ISSUE, REQUIRED_CHECKS } from "./fixture-repository.ts";
+import {
+  CONTROL_ISSUE,
+  FIXTURE_LABELS,
+  REQUIRED_CHECKS,
+} from "./fixture-repository.ts";
 import { MAINTAINER } from "./identities.ts";
 
 /**
@@ -12,6 +16,8 @@ export async function startFixtureGithub(
   const github = await FakeGithub.start({
     ...options,
     requiredChecks: REQUIRED_CHECKS,
+    labels: FIXTURE_LABELS,
+    pinnedIssues: [CONTROL_ISSUE],
   });
   github.pauseWebhooks();
   const { number } = github.product.issues.create(

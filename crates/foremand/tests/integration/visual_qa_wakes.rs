@@ -20,7 +20,8 @@ use foreman_store::{LaneRecord, Store};
 use foreman_test_support::{AtomicClock, HANG_GUARD, MockUnixRpcServer, TestGitRepo, rpc_ok};
 use foremand::admin::{handle_authority_grant, handle_authority_revoke};
 use foremand::test_support::{
-    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, test_daemon_config,
+    MockIssue, MockPull, MockTrackerClient, RecordedCall, WhClient, seed_repo_catalog,
+    test_daemon_config,
 };
 use foremand::{
     DaemonCore, DeltaCheckRun, DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder,
@@ -511,6 +512,7 @@ fn with_host_at<F: Future<Output = ()>>(
             repo.config_yaml = Some(CONFIG.into());
             repo.default_sha = Some(base.clone());
             daemon.core().store.upsert_repo(repo).await.unwrap();
+            seed_repo_catalog(daemon.core(), REPO, "main", Some(CONFIG));
             test(Rig {
                 daemon,
                 github,

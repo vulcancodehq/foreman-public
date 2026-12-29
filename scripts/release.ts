@@ -278,6 +278,29 @@ const commitsSince = (cwd: string, [before, head]: RefRange, cmd: Command) => {
     .filter((commit) => commit.files.length > 0);
 };
 
+const issueFragmentNumber = (path: string): number | null => {
+  const match = /^changes\/(\d+)-/.exec(path);
+
+  return match ? Number(match[1]) : null;
+};
+
+const compareCodeUnits = (a: string, b: string) => {
+  if (a < b) return -1;
+
+  return a > b ? 1 : 0;
+};
+
+const compareFragmentPaths = (a: string, b: string) => {
+  const aNumber = issueFragmentNumber(a);
+  const bNumber = issueFragmentNumber(b);
+  if (aNumber !== null && bNumber !== null)
+    return aNumber - bNumber || compareCodeUnits(a, b);
+  if (aNumber !== null) return -1;
+  if (bNumber !== null) return 1;
+
+  return compareCodeUnits(a, b);
+};
+
 const fragments = (cwd: string, [before, head]: RefRange, cmd: Command) => {
   const added = names(
     cmd(
@@ -296,12 +319,11 @@ const fragments = (cwd: string, [before, head]: RefRange, cmd: Command) => {
       cwd,
     ),
   )
-    .filter((path) => /^changes\/\d+-.+\.md$/.test(path))
-    .sort(
-      (a, b) =>
-        Number(a.match(/^changes\/(\d+)/)?.[1]) -
-          Number(b.match(/^changes\/(\d+)/)?.[1]) || a.localeCompare(b),
-    );
+    .filter(
+      (path) =>
+        /^changes\/[^/]+\.md$/.test(path) && path !== "changes/README.md",
+    )
+    .sort(compareFragmentPaths);
 
   return added
     .map((path) =>
@@ -311,6 +333,7 @@ const fragments = (cwd: string, [before, head]: RefRange, cmd: Command) => {
         )
         .trim(),
     )
+    .filter(Boolean)
     .join("\n\n");
 };
 

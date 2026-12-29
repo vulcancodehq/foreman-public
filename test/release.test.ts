@@ -444,6 +444,76 @@ test("escaped fallback notes when no fragment was added", async () => {
   }
 });
 
+const fragmentNoteCases: [string, [string, string][], string | RegExp][] = [
+  [
+    "feat(release): mixed fragments",
+    [
+      ["changes/README.md", "# Change fragments\n"],
+      ["changes/nested/ignored.md", "# chore: nested\n"],
+      ["changes/sl-1b-shift-left.md", "# feat(refine): second unnumbered\n"],
+      ["changes/100-second-issue.md", "# fix(cli): hundredth issue\n"],
+      [
+        "changes/multi-host-isolation.md",
+        "# feat(isolation): first unnumbered\n",
+      ],
+      ["changes/20-first-issue.md", "# fix(cli): twentieth issue\n"],
+    ],
+    [
+      "## 0.2.0 — 2026-12-29",
+      "",
+      "### fix(cli): twentieth issue",
+      "",
+      "### fix(cli): hundredth issue",
+      "",
+      "### feat(isolation): first unnumbered",
+      "",
+      "### feat(refine): second unnumbered",
+      "",
+    ].join("\n"),
+  ],
+  [
+    "fix(release): unnumbered only",
+    [
+      ["changes/sl-0b-second.md", "# fix: sl-0b\n"],
+      ["changes/sl-0a-first.md", "# fix: sl-0a\n"],
+    ],
+    "## 0.1.1 — 2026-12-29\n\n### fix: sl-0a\n\n### fix: sl-0b\n",
+  ],
+  [
+    "fix(release): lowercase readme is not README.md",
+    [["changes/readme.md", "# fix(docs): lowercase readme note\n"]],
+    "## 0.1.1 — 2026-12-29\n\n### fix(docs): lowercase readme note\n",
+  ],
+  [
+    "fix(release): fallback when only readme added",
+    [["changes/README.md", "# Change fragments\n"]],
+    /fallback when only readme added/,
+  ],
+];
+
+test("release notes include numbered and unnumbered changes/*.md fragments in deterministic order and exclude README", async () => {
+  const f = fixture();
+  try {
+    await releaseMain(f.source, f.git("rev-parse", "HEAD"), () => null);
+    const released = f.git("rev-parse", "HEAD");
+    for (const [subject, files, expected] of fragmentNoteCases) {
+      f.git("reset", "--hard", released);
+      f.change("crates/foreman-cli/src/main.rs", `${subject}\n`, subject);
+      for (const [path, content] of files)
+        f.change(path, content, `add ${path}`);
+      const plan = planRelease(f.source, "HEAD", "2026-12-29");
+      assert.ok(plan);
+      if (typeof expected === "string") assert.equal(plan.notes, expected);
+      else {
+        assert.doesNotMatch(plan.notes, /Change fragments/);
+        assert.match(plan.notes, expected);
+      }
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 function draftPublisher(f: Fixture, faults: HostFaults = {}) {
   const host = releaseHost(faults);
   const clock = { hour: 1 };
@@ -1533,7 +1603,19 @@ test("native publication runs trusted main scripts against a tag fetched as data
     assert.ok(isMap(checkout) && others.length === 0);
     assert.equal(checkout.getIn(["with", "fetch-depth"]), 0);
     assert.equal(checkout.getIn(["with", "ref"]), undefined);
+    assert.equal(
+      checkout.getIn(["with", "persist-credentials"]),
+      job === "mirror-build" ? false : undefined,
+    );
   }
+  const buildSteps = workflow.getIn(["jobs", "build", "steps"]);
+  assert.ok(isSeq(buildSteps));
+  const [buildCheckout, ...otherBuildCheckouts] = buildSteps.items.filter(
+    (step) =>
+      isMap(step) && String(step.get("uses")).startsWith("actions/checkout"),
+  );
+  assert.ok(isMap(buildCheckout) && otherBuildCheckouts.length === 0);
+  assert.equal(buildCheckout.getIn(["with", "persist-credentials"]), false);
   const names = stepNames(workflow, "publish");
   const verified = names.indexOf("tag");
   assert.ok(verified > 0);

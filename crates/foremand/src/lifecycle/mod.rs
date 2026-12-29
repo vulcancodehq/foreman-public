@@ -19,6 +19,7 @@ use foreman_store::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as TokioMutex, OwnedRwLockReadGuard, RwLock, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::core::{DaemonCore, WeakLockMap};
@@ -29,7 +30,7 @@ use crate::workspace_access::{
 };
 
 use output_log::LaneLogs;
-use telemetry::{BoundGeneration, MetricsFeed};
+use telemetry::{BoundGeneration, MetricsFeed, OccupancyReading};
 
 mod admission;
 mod lane_monitor;
@@ -124,10 +125,17 @@ enum GenerationPhase {
     },
     DepartingParked,
     DepartingAutoParked,
+    /// Replaced by a later generation without a park.
+    DepartingSuperseded,
 }
 
 impl GenerationPhase {
     fn is_departing(self) -> bool {
+        self.is_parked() || self == Self::DepartingSuperseded
+    }
+
+    /// Whether the park that made the generation depart was committed.
+    fn is_parked(self) -> bool {
         matches!(self, Self::DepartingParked | Self::DepartingAutoParked)
     }
 }
@@ -146,7 +154,7 @@ struct GenerationHandle {
     watch_generation: u64,
     bound: Option<BoundGeneration>,
     metrics: Option<MetricsFeed>,
-    live_occupancy: Option<watch::Receiver<LiveOccupancy>>,
+    live_occupancy: Option<watch::Receiver<OccupancyReading>>,
     phase: GenerationPhase,
 }
 
@@ -161,7 +169,7 @@ impl ActiveLane {
         if generation.phase.is_departing() {
             self.departing.push(generation);
         } else if let Some(mut previous) = self.live.replace(generation) {
-            previous.phase = GenerationPhase::DepartingParked;
+            previous.phase = GenerationPhase::DepartingSuperseded;
             self.departing.push(previous);
         }
     }
@@ -175,8 +183,14 @@ impl ActiveLane {
 
     fn live_occupancy(&self) -> Option<(Uuid, LiveOccupancy)> {
         let live = self.live.as_ref()?;
-        let occupancy = *live.live_occupancy.as_ref()?.borrow();
-        (!occupancy.is_empty()).then_some((live.capability_id?, occupancy))
+        let mut occupancy = live.live_occupancy.as_ref()?.borrow().0;
+        if occupancy.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let elapsed_ms = live.bound.and_then(|bound| bound.elapsed_ms(now));
+        occupancy.elapsed_secs = elapsed_ms.map(|ms| ms / 1000);
+        Some((live.capability_id?, occupancy))
     }
 }
 

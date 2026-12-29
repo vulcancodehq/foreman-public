@@ -143,6 +143,20 @@ telemetry_enum! {
     StartFailureStage { CapabilityMint, WorkspacePrepare, Spawn, Activation }
 }
 
+telemetry_enum! {
+    /// What a generation's harness output says about its token use.
+    UsageReporting {
+        /// Token use was reported and no output was lost.
+        Reported,
+        /// Every usage report so far counts zero tokens.
+        ZeroFromProvider,
+        /// No usage report has been seen yet.
+        Absent,
+        /// Lost or unreadable output may hide token use.
+        Lost,
+    }
+}
+
 /// Parameters of `observability.list_generations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -206,6 +220,7 @@ impl StreamMetrics {
                 .peak_input_tokens
                 .zip(context_window)
                 .map(|(peak, window)| utilization_pct(peak, window)),
+            ..LiveOccupancy::default()
         }
     }
 }
@@ -213,6 +228,21 @@ impl StreamMetrics {
 fn utilization_pct(peak: u64, window: u64) -> u8 {
     let pct = u128::from(peak) * 100 / u128::from(window);
     u8::try_from(pct).map_or(100, |pct| pct.min(100))
+}
+
+/// What a harness process has done so far, apart from the tokens it billed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamActivity {
+    /// `None` until a harness event or a loss is seen, like the two counts.
+    pub usage_reporting: Option<UsageReporting>,
+    pub assistant_turns: Option<u64>,
+    pub tool_calls: Option<u64>,
+    /// Whether the harness reported the result of its latest turn.
+    pub result_observed: bool,
+    /// Turns whose result was reported before any output was lost.
+    pub clean_turns: u64,
+    /// Whether output was dropped, unreadable or too long to scan.
+    pub scanner_lost: bool,
 }
 
 /// Peak context occupancy and observed compactions of a running generation. The peak never drops
@@ -228,6 +258,16 @@ pub struct LiveOccupancy {
     /// Whole percent of the window, rounded down and at most 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_utilization_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_reporting: Option<UsageReporting>,
+    /// Main-thread assistant messages and tool calls observed. Lost output can hide more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    /// Whole seconds from the start of the generation to this reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
 }
 
 impl LiveOccupancy {

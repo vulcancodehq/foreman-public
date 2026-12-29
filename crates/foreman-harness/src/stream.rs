@@ -1,7 +1,9 @@
 use std::collections::HashSet;
+use std::fmt;
 
-use foreman_protocol::observability::StreamMetrics;
+use foreman_protocol::observability::{StreamActivity, StreamMetrics, UsageReporting};
 use foreman_protocol::{HarnessKind, OutputStream};
+use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 
 use crate::driver_for;
@@ -34,6 +36,36 @@ pub(crate) fn ndjson_event(line: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str(trimmed).ok()
+}
+
+/// The `type` of the JSON object that starts in `prefix`, or `None` if the prefix ends before it.
+pub(crate) fn top_level_type(prefix: &[u8]) -> Option<String> {
+    struct TypeField<'a>(&'a mut Option<String>);
+
+    impl<'de> Visitor<'de> for TypeField<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    *self.0 = Some(map.next_value()?);
+                    break;
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = None;
+    serde_json::Deserializer::from_slice(prefix)
+        .deserialize_map(TypeField(&mut found))
+        .ok();
+    found
 }
 
 /// Whether a harness's output tails show that it stopped because its account had no login.
@@ -322,6 +354,32 @@ enum Billing {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Turn {
+    #[default]
+    NotStarted,
+    Open,
+    Settled,
+}
+
+/// Distinct identifiers of one turn, in bounded memory.
+#[derive(Debug, Default)]
+pub(crate) struct DistinctIds {
+    turn: HashSet<String>,
+    pub(crate) total: u64,
+}
+
+impl DistinctIds {
+    pub(crate) fn observe(&mut self, id: &str) {
+        if self.turn.len() < MAX_TURN_CALLS
+            && id.len() <= MAX_MESSAGE_ID_BYTES
+            && self.turn.insert(id.to_owned())
+        {
+            self.total += 1;
+        }
+    }
+}
+
 /// Token use and compaction that one harness process has reported so far.
 #[derive(Debug, Default)]
 pub struct UsageTally {
@@ -338,9 +396,26 @@ pub struct UsageTally {
     lost_measurement: bool,
     billing: Billing,
     totals_span_sessions: bool,
+    turn: Turn,
+    clean_turns: u64,
+    /// What the usage reports say, or `None` before any event.
+    usage: Option<UsageReporting>,
+    scanner_lost: bool,
+    /// Main-thread assistant messages.
+    pub(crate) assistant_turns: DistinctIds,
+    /// Main-thread tool calls.
+    pub(crate) tool_calls: DistinctIds,
 }
 
 impl UsageTally {
+    pub(crate) fn usage_reported(&mut self, positive: bool) {
+        self.usage = Some(match self.usage {
+            Some(UsageReporting::Reported) => UsageReporting::Reported,
+            _ if positive => UsageReporting::Reported,
+            _ => UsageReporting::ZeroFromProvider,
+        });
+    }
+
     /// Notes tokens or compactions that were not measured. The next total still covers the tokens.
     pub(crate) fn miss_measurement(&mut self) {
         self.lost_measurement = true;
@@ -350,6 +425,7 @@ impl UsageTally {
     /// Notes lost output. It can hide the end of a turn, so only a session total covers it.
     fn lose_output(&mut self) {
         self.lost_measurement = true;
+        self.scanner_lost = true;
         self.cannot_bill();
     }
 
@@ -359,9 +435,15 @@ impl UsageTally {
 
     /// Starts a turn. The total of this turn does not cover an earlier turn that has none.
     pub(crate) fn begin_turn(&mut self) {
-        if self.open.is_some() || self.billing != Billing::Known {
+        if self.turn == Turn::Open || self.open.is_some() || self.billing != Billing::Known {
             self.cannot_bill();
         }
+        self.reopen_turn();
+    }
+
+    /// Notes main-thread work, which no earlier total covers.
+    pub(crate) fn reopen_turn(&mut self) {
+        self.turn = Turn::Open;
     }
 
     pub(crate) fn span_sessions(&mut self) {
@@ -370,6 +452,7 @@ impl UsageTally {
 
     pub(crate) fn await_total(&mut self) {
         self.billing = self.billing.max(Billing::AwaitsTotal);
+        self.turn = Turn::Open;
     }
 
     pub(crate) fn observe_compactions(&mut self) {
@@ -393,6 +476,10 @@ impl UsageTally {
             self.miss_measurement();
             return;
         };
+        if input == 0 {
+            self.await_total();
+            return;
+        }
         self.occupied(input);
         if self.open_calls.len() == MAX_TURN_CALLS || message.len() > MAX_MESSAGE_ID_BYTES {
             self.await_total();
@@ -403,7 +490,8 @@ impl UsageTally {
     }
 
     /// Ends a turn whose total covers only that turn.
-    pub(crate) fn settle_turn(&mut self, total: Option<BilledTokens>) {
+    pub(crate) fn settle_turn(&mut self, usage: &Value, total: Option<BilledTokens>) {
+        let total = self.reported_total(usage, total);
         self.open_calls.clear();
         let open = self.open.take();
         let open = open.filter(|_| self.billing != Billing::AwaitsTotal);
@@ -417,13 +505,34 @@ impl UsageTally {
     }
 
     /// Replaces the totals by one that covers the whole session.
-    pub(crate) fn settle_session(&mut self, total: Option<BilledTokens>) {
+    pub(crate) fn settle_session(&mut self, usage: &Value, total: Option<BilledTokens>) {
+        let total = self.reported_total(usage, total);
         self.totals_span_sessions = true;
         self.settled = total;
         self.billing = match total {
             Some(_) => Billing::Known,
             None => Billing::AwaitsTotal,
         };
+    }
+
+    /// Usage that is present but gives no total is a lost measurement.
+    fn reported_total(
+        &mut self,
+        usage: &Value,
+        total: Option<BilledTokens>,
+    ) -> Option<BilledTokens> {
+        if total.is_none() && !usage.is_null() {
+            self.miss_measurement();
+        }
+        self.turn = Turn::Settled;
+        self.clean_turns += u64::from(!self.scanner_lost);
+        self.assistant_turns.turn.clear();
+        self.tool_calls.turn.clear();
+        let reported = total.and_then(BilledTokens::reported);
+        if total.is_some() {
+            self.usage_reported(reported.is_some());
+        }
+        reported
     }
 
     fn sum(&mut self, sum: Option<BilledTokens>, tokens: BilledTokens) -> Option<BilledTokens> {
@@ -438,6 +547,7 @@ impl UsageTally {
         let known = self.billing == Billing::Known && !(resumed && self.totals_span_sessions);
         let billed = match (self.settled, self.open) {
             _ if !known => None,
+            (Some(_), None) if self.turn == Turn::Open => None,
             (Some(settled), Some(open)) => settled.plus(open),
             (settled, open) => settled.or(open),
         };
@@ -449,6 +559,20 @@ impl UsageTally {
             cached_input_tokens: billed.map(|tokens| tokens.cached),
             cache_creation_input_tokens: billed.and_then(|tokens| tokens.cache_creation),
             output_tokens: billed.and_then(|tokens| tokens.output),
+        }
+    }
+
+    fn activity(&self) -> StreamActivity {
+        let lost = self.lost_measurement.then_some(UsageReporting::Lost);
+        let usage_reporting = lost.or(self.usage);
+        let count = |ids: &DistinctIds| usage_reporting.map(|_| ids.total);
+        StreamActivity {
+            usage_reporting,
+            assistant_turns: count(&self.assistant_turns),
+            tool_calls: count(&self.tool_calls),
+            result_observed: self.turn == Turn::Settled,
+            clean_turns: self.clean_turns,
+            scanner_lost: self.scanner_lost,
         }
     }
 }
@@ -493,6 +617,12 @@ impl ThreadIdStreamScanner {
         let resumed = self.previous_thread.is_some()
             && (self.captured.is_none() || self.captured == self.previous_thread);
         self.tally.metrics(resumed)
+    }
+
+    /// Activity seen so far. Without a known harness, nothing is.
+    pub fn activity(&self) -> StreamActivity {
+        self.harness
+            .map_or_else(StreamActivity::default, |_| self.tally.activity())
     }
 
     /// Feeds one output chunk and returns `Some(thread_id)` on the chunk that first captures it.
@@ -541,7 +671,8 @@ impl ThreadIdStreamScanner {
     }
 
     fn skip_oversized_line(&mut self) {
-        if self.buf.trim_ascii_start().starts_with(b"{") && !self.line_is_usage_free() {
+        let may_hold_event = matches!(self.buf.trim_ascii_start().first(), None | Some(b'{'));
+        if may_hold_event && !self.line_is_usage_free() {
             self.tally.lose_output();
         }
         self.buf.clear();
@@ -555,7 +686,7 @@ impl ThreadIdStreamScanner {
 
     fn scan_line(&mut self) {
         let done = self.captured.is_some() && self.harness.is_none();
-        if !(self.discard_until_newline || done || self.line_is_usage_free()) {
+        if !(self.discard_until_newline || done) {
             self.scan_event();
         }
         self.buf.clear();
@@ -566,13 +697,16 @@ impl ThreadIdStreamScanner {
             return;
         }
         let Ok(event) = serde_json::from_slice::<Value>(&self.buf) else {
-            self.tally.lose_output();
+            if !self.line_is_usage_free() {
+                self.tally.lose_output();
+            }
             return;
         };
         if self.captured.is_none() {
             self.captured = event_thread_id(&event, self.harness);
         }
         if let Some(harness) = self.harness {
+            self.tally.usage.get_or_insert(UsageReporting::Absent);
             driver_for(harness).observe_usage(&event, &mut self.tally);
         }
     }

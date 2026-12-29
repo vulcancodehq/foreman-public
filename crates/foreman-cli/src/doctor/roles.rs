@@ -8,7 +8,7 @@ use foreman_host_config::pair_config::{
 use foreman_host_config::providers::{OPENROUTER_PROVIDER_ID, ProviderRegistry, ProvidersError};
 use foreman_host_config::roles::{Role, RolesError, RolesFile};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{CheckStatus, DoctorCheck, check};
 
@@ -42,13 +42,15 @@ pub(super) fn probe_providers_file(
 }
 
 /// Checks the role choices that the daemons need, without the QA role unless `visual_qa`, and
-/// that `providers`, when readable, defines the provider of each implementer route.
+/// that `providers`, when readable, defines the provider of each implementer route. Warns about
+/// routes without token limits, because the harness then assumes its own.
 pub(super) fn probe_roles_file(
     path: &Path,
     roles: &Result<RolesFile, RolesError>,
     providers: Option<&ProviderRegistry>,
     visual_qa: bool,
 ) -> DoctorCheck {
+    use CheckStatus::{Fail, Pass, Warn};
     let (status, detail) = match roles {
         Err(err @ RolesError::Missing { .. }) => (CheckStatus::Warn, err.to_string()),
         Err(err) => (CheckStatus::Fail, err.to_string()),
@@ -60,37 +62,30 @@ pub(super) fn probe_roles_file(
                     Role::Implementer => !has_valid_implementer(file),
                     _ => file.choice(role).is_err(),
                 })
-                .map(Role::as_str)
+                .map(|role| role.to_string())
                 .collect();
             let unknown = unknown_providers(file, providers);
-            if !unknown.is_empty() {
-                (
-                    CheckStatus::Fail,
-                    format!(
-                        "{} names providers that the providers file does not define: {}",
-                        path.display(),
-                        unknown.join(", ")
-                    ),
-                )
-            } else if incomplete.is_empty() {
-                (
-                    CheckStatus::Pass,
-                    format!("{} revision {}", path.display(), file.revision),
-                )
+            let failed = !unknown.is_empty();
+            let problems: Vec<_> = [
+                ("names providers missing from the providers file:", unknown),
+                ("needs valid settings for", incomplete),
+                ("leaves token limits unset for", unset_token_limits(file)),
+            ]
+            .into_iter()
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(problem, items)| format!("{problem} {}", items.join(", ")))
+            .collect();
+            let path = path.display();
+            if problems.is_empty() {
+                (Pass, format!("{path} revision {}", file.revision))
             } else {
-                (
-                    CheckStatus::Warn,
-                    format!(
-                        "{} needs valid settings for {}",
-                        path.display(),
-                        incomplete.join(", ")
-                    ),
-                )
+                let status = if failed { Fail } else { Warn };
+                (status, format!("{path} {}", problems.join("; ")))
             }
         }
     };
     let remediation = (status != CheckStatus::Pass)
-        .then(|| "See the roles file setup in docs/setup.md#roles-file".to_owned());
+        .then(|| "Use foreman roles set. See docs/setup.md#roles-file".to_owned());
     check("roles", "roles_file", status, detail, remediation)
 }
 
@@ -111,6 +106,24 @@ fn unknown_providers(file: &RolesFile, providers: Option<&ProviderRegistry>) -> 
         .into_iter()
         .filter(|(_, entry)| providers.get(&entry.provider).is_none())
         .map(|(route, entry)| format!("{} (route {route})", entry.provider))
+        .collect()
+}
+
+fn unset_token_limits(file: &RolesFile) -> Vec<String> {
+    file.implementer_provider_routes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(route, entry)| {
+            let limits = [
+                "context_window_tokens",
+                "auto_compact_window_tokens",
+                "max_output_tokens",
+            ];
+            let entry = json!(entry);
+            let unset = limits.into_iter().filter(|name| entry.get(name).is_none());
+            let unset: Vec<_> = unset.collect();
+            (!unset.is_empty()).then(|| format!("route {route} ({})", unset.join(", ")))
+        })
         .collect()
 }
 
@@ -227,12 +240,10 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    use super::*;
     use foreman_host_config::providers::read_providers;
     use foreman_host_config::roles::read_roles;
     use foreman_ipc::current_euid;
-    use serde_json::json;
-
-    use super::*;
 
     #[test]
     fn leftover_role_probe_combines_files_and_deduplicates_qa_status() {
@@ -361,7 +372,14 @@ mod tests {
         let path = tmp.path().join("roles.json");
         let providers = ProviderRegistry::default();
         let native = json!({"model": "sonnet", "effort": "high"});
-        let route = |provider: &str| json!({"provider": provider, "model": "glm-5"});
+        let route = |provider: &str| {
+            json!({
+                "provider": provider, "model": "glm-5", "context_window_tokens": 200_000,
+                "auto_compact_window_tokens": 150_000, "max_output_tokens": 64_000,
+            })
+        };
+        let mut partial = route("openrouter");
+        partial.as_object_mut().unwrap().remove("max_output_tokens");
         let invalid = json!({"provider": "openrouter", "model": "a b"});
         let key = "OPENROUTER_API_KEY";
         for (implementer, designer, status, detail, keys) in [
@@ -399,6 +417,27 @@ mod tests {
                 CheckStatus::Warn,
                 "designer",
                 Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": {"provider": "openrouter", "model": "glm-5"}}),
+                "haiku",
+                CheckStatus::Warn,
+                "unset for route open-weights (context_window_tokens, auto_compact_window_tokens, max_output_tokens)",
+                Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": partial}),
+                "unknown",
+                CheckStatus::Warn,
+                "settings for designer; leaves token limits unset for route open-weights (max_output_tokens)",
+                Some(vec![key]),
+            ),
+            (
+                json!({"open-weights": {"provider": "acme", "model": "glm-5"}}),
+                "unknown",
+                CheckStatus::Fail,
+                "acme (route open-weights); needs valid settings for designer; leaves token limits unset for route open-weights (",
+                Some(vec![]),
             ),
             (
                 json!({"claude": native, "open-weights": invalid}),

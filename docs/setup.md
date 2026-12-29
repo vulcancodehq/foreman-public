@@ -494,7 +494,7 @@ foreman roles set implementer --route open-weights --provider opencode --model g
 foreman roles unset implementer --route open-weights
 ```
 
-Only `provider` and `model` are required. See the [command reference](commands.md#foreman-roles) for the accepted names and limits. Removing the last route also removes the `implementer` role from the file.
+Only `provider` and `model` are required, but `foreman doctor` warns about a route that leaves a token limit unset. See the [command reference](commands.md#foreman-roles) for the accepted names and limits. Removing the last route also removes the `implementer` role from the file.
 
 A provider route applies to every repository and needs no `implementer.fallbacks` entry in `.github/foreman.yml`. To set up a host whose implementer runs on an open-weight model:
 

@@ -324,6 +324,7 @@ async fn fed_env(
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let mut cfg = logged_cfg(tmp.path());
     cfg.lane_socket_path = Some(tmp.path().join("run/foremand-lane.sock"));
+    cfg.webhook.secret = Some(super::PR_BINDING_WEBHOOK_SECRET.into());
     cfg.default_lane_program = None;
     cfg.default_lane_args.clear();
     for &harness in HarnessKind::ALL {
@@ -335,6 +336,11 @@ async fn fed_env(
             "agy": {"model": "gemini-4-neon", "effort": "high"},
             "claude": {"model": "sonnet", "effort": "high"},
             "codex": {"model": "gpt-6.2-sol", "effort": "high"},
+            "zen": {
+                "provider": "openrouter", "model": "deepseek/deepseek-v4.1",
+                "context_window_tokens": 1_000_000, "auto_compact_window_tokens": 800_000,
+                "max_output_tokens": 64_000,
+            },
         }}),
     );
     let rt = GatedPosixRuntime::new(port, 8, None);
@@ -373,7 +379,22 @@ async fn founder_occupancy(sock: &Path, id: &str) -> Value {
     let lanes = status["lanes"].as_array().unwrap();
     let lane = lanes.iter().find(|lane| lane["attempt_id"] == id).unwrap();
     assert!(lane["live_occupancy"].is_object() || lane.get("live_occupancy").is_none());
-    lane["live_occupancy"].clone()
+    without_elapsed(lane["live_occupancy"].clone())
+}
+
+/// Checks that a known occupancy has an elapsed time, and drops it.
+fn without_elapsed(mut occupancy: Value) -> Value {
+    if let Some(fields) = occupancy.as_object_mut() {
+        assert!(fields.remove("elapsed_secs").unwrap().is_u64());
+    }
+    occupancy
+}
+
+fn seen(reporting: &str, turns: u64, mut occupancy: Value) -> Value {
+    occupancy["usage_reporting"] = json!(reporting);
+    occupancy["assistant_turns"] = json!(turns);
+    occupancy["tool_calls"] = json!(0);
+    occupancy
 }
 
 async fn await_occupancy(sock: &Path, id: &str, expected: &Value) {
@@ -382,6 +403,19 @@ async fn await_occupancy(sock: &Path, id: &str, expected: &Value) {
         &format!("live occupancy {expected}"),
     )
     .await;
+}
+
+/// Waits for the occupancy without what it says about activity.
+async fn await_tokens(sock: &Path, id: &str, expected: &Value) {
+    let tokens = async || {
+        let mut tokens = founder_occupancy(sock, id).await;
+        for field in ["usage_reporting", "assistant_turns", "tool_calls"] {
+            tokens.as_object_mut()?.remove(field);
+        }
+        Some(tokens).filter(|tokens| *tokens != json!({}))
+    };
+    let known = async || tokens().await.unwrap_or_default() == *expected;
+    wait_until(known, &format!("live occupancy {expected}")).await;
 }
 
 fn claude_call(id: &str, input: u64) -> Value {
@@ -483,14 +517,14 @@ async fn live_occupancy_follows_what_each_harness_reports_until_output_is_lost()
             for line in lines {
                 feed.print(line);
             }
-            await_occupancy(sock, &id, &expected).await;
+            await_tokens(sock, &id, &expected).await;
         }
         let bootstrap = rpc_ok(sock, "bootstrap", json!({"repo": "acme/app"})).await;
         validate_command_result("bootstrap", &bootstrap).unwrap();
         let mut lanes = bootstrap["lanes"].as_array().unwrap().iter();
         assert!(lanes.any(|lane| lane["attempt_id"] == id && lane.get("live_occupancy").is_none()));
         feed.print("{malformed");
-        await_occupancy(sock, &id, &after_loss).await;
+        await_tokens(sock, &id, &after_loss).await;
         stop_kill(sock, &id).await;
     }
     h.shutdown().await.unwrap();
@@ -507,7 +541,11 @@ async fn occupancy_covers_only_the_live_generation_of_the_callers_own_attempt() 
     };
     let lane_status = async |h: &ForemandDaemon, token: &str| {
         let params = json!({"capability": token});
-        rpc_ok(h.lane_socket_path().unwrap(), "status", params).await
+        let mut status = rpc_ok(h.lane_socket_path().unwrap(), "status", params).await;
+        if let Some(occupancy) = status.get_mut("occupancy") {
+            *occupancy = without_elapsed(occupancy.take());
+        }
+        status
     };
     let feeds = ["one", "two", "resumed"].map(|name| Feed::open(tmp.path().join(name)));
     let first = launch_fed(sock, 1, "claude", &feeds[0]).await;
@@ -515,11 +553,11 @@ async fn occupancy_covers_only_the_live_generation_of_the_callers_own_attempt() 
     assert!(lane_status(&h, &token(0)).await.get("occupancy").is_none());
     for (spec, id, input) in [(0, &first, 100), (1, &second, 200)] {
         feeds[spec].print(claude_call("m1", input));
-        let own = json!({"peak_input_tokens": input});
+        let own = seen("reported", 1, json!({"peak_input_tokens": input}));
         await_occupancy(sock, id, &own).await;
         assert_eq!(lane_status(&h, &token(spec)).await["occupancy"], own);
     }
-    let own = json!({"peak_input_tokens": 100});
+    let own = seen("reported", 1, json!({"peak_input_tokens": 100}));
     assert_eq!(lane_status(&h, &token(0)).await["occupancy"], own);
     let foreign = json!({"capability": token(0), "attempt_id": second});
     let refused = rpc(h.lane_socket_path().unwrap(), "status", foreign).await;
@@ -535,7 +573,7 @@ async fn occupancy_covers_only_the_live_generation_of_the_callers_own_attempt() 
     assert_eq!(founder_occupancy(sock, &first).await, Value::Null);
     feeds[0].print(claude_call("m2", 900));
     feeds[2].print(claude_call("m1", 30));
-    let live = json!({"peak_input_tokens": 30});
+    let live = seen("reported", 1, json!({"peak_input_tokens": 30}));
     await_occupancy(sock, &first, &live).await;
     assert_eq!(lane_status(&h, &token(2)).await["occupancy"], live);
     let lifecycle = h.try_lifecycle().unwrap();
@@ -562,6 +600,145 @@ async fn occupancy_covers_only_the_live_generation_of_the_callers_own_attempt() 
     );
     assert!(lane_status(&h, &token(1)).await.get("occupancy").is_none());
     stop_kill(h.socket_path(), &second).await;
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_configured_route_window_reaches_the_launch_the_record_and_live_status() {
+    let tmp = TempDir::new().unwrap();
+    let (_, h, rt, _) = fed_env(&tmp, 64_500).await;
+    let sock = h.socket_path();
+    let feed = Feed::open(tmp.path().join("zen.fifo"));
+    let id = launch_fed(sock, 1, "zen", &feed).await;
+    let env = rt.captured_specs.lock().unwrap()[0].env_allowlist.clone();
+    let limits = [
+        "MAX_CONTEXT_TOKENS",
+        "AUTO_COMPACT_WINDOW",
+        "MAX_OUTPUT_TOKENS",
+    ];
+    let limits = limits.map(|name| env[&format!("CLAUDE_CODE_{name}")].as_str());
+    assert_eq!(limits, ["1000000", "800000", "64000"]);
+    let row = detail(sock, &id).await.generations.remove(0);
+    assert_eq!(row.metrics.context_window_tokens, Some(1_000_000));
+    assert_eq!(row.auto_compact_tokens, Some(800_000));
+    let window = json!({"context_window": 1_000_000});
+    assert_eq!(founder_occupancy(sock, &id).await, window);
+    feed.print(claude_call("m1", 0));
+    let zero = seen("zero_from_provider", 1, window.clone());
+    await_occupancy(sock, &id, &zero).await;
+    feed.print(claude_result(0));
+    await_occupancy(sock, &id, &seen("reported", 1, window)).await;
+    stop_kill(sock, &id).await;
+    h.shutdown().await.unwrap();
+}
+
+/// Records the fields of each event that lane telemetry logs on this thread.
+#[derive(Clone, Default)]
+struct TelemetryLog(Arc<Mutex<Vec<LogFields>>>);
+
+#[derive(Default)]
+struct LogFields(std::collections::HashMap<&'static str, String>);
+
+impl TelemetryLog {
+    /// The space-separated fields of each event that has them all.
+    fn fields(&self, names: &str) -> Vec<String> {
+        let row = |event: &LogFields| {
+            let values = names.split(' ').map(|name| event.0.get(name).cloned());
+            Some(values.collect::<Option<Vec<_>>>()?.join(" "))
+        };
+        self.0.lock().unwrap().iter().filter_map(row).collect()
+    }
+}
+
+impl tracing::field::Visit for LogFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for TelemetryLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "foremand::lifecycle::telemetry"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = LogFields::default();
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn context_rot_warns_once_and_exits_log_result_loss_and_park_apart() {
+    let log = TelemetryLog::default();
+    let _second_dispatcher = tracing::Dispatch::new(log.clone());
+    let _scope = tracing::subscriber::set_default(log.clone());
+    let tmp = TempDir::new().unwrap();
+    let (_, h, _, _) = fed_env(&tmp, 64_600).await;
+    let sock = h.socket_path();
+    let warned = || log.fields("review_fix_cycles assistant_turns");
+    let at = |turns| seen("reported", turns, json!({"peak_input_tokens": 5}));
+    let mut exits = Vec::new();
+    for (issue, turns, ending) in [(1, 61, "clean"), (2, 1, "lost"), (3, 1, "parked")] {
+        let (lost, parked) = (ending == "lost", ending == "parked");
+        let feed = Feed::open(tmp.path().join(format!("{issue}.fifo")));
+        let id = launch_fed(sock, issue, "claude", &feed).await;
+        for turn in 1..=turns {
+            feed.print(claude_call(&format!("m{turn}"), 5));
+        }
+        await_occupancy(sock, &id, &at(turns)).await;
+        if lost {
+            feed.print("{malformed");
+            await_occupancy(sock, &id, &seen("lost", turns, json!({}))).await;
+        } else {
+            assert_eq!(warned().len(), exits.len().min(1), "{turns}");
+            feed.print(claude_result(200));
+            feed.print(claude_result(200));
+            let ended = || async { founder_occupancy(sock, &id).await["context_window"] == 200 };
+            wait_until(ended, "result scanned").await;
+            wait_until(|| async { warned().len() == 1 }, "turns warned").await;
+        }
+        assert_eq!(get_lane(&h, &id).await.state, LaneState::Running);
+        if parked {
+            park_ok(sock, &id, 53).await;
+        }
+        stop_kill(sock, &id).await;
+        exits.push(format!("{} {lost} {parked} {id:?}", !lost));
+    }
+    let names = "result_observed scanner_lost committed_park attempt_id";
+    assert_eq!(log.fields(names), exits);
+    assert_eq!(warned(), ["0 61"]);
+
+    let feed = Feed::open(tmp.path().join("reviewed.fifo"));
+    let id = launch_fed(sock, 4, "claude", &feed).await;
+    feed.print(claude_call("m1", 5));
+    await_occupancy(sock, &id, &at(1)).await;
+    let (sha, clean) = ("b".repeat(40), super::MergeableLocal::Clean);
+    for (number, issue) in [(54, 4), (55, 9)] {
+        let pull = super::make_pull(number, "open", &sha, vec![issue], clean);
+        super::put_pull(&h, pull).await;
+    }
+    let secret = Some(super::PR_BINDING_WEBHOOK_SECRET);
+    let webhook = super::WhClient::new(h.webhook_addr().unwrap(), secret);
+    for (review, pr, warnings) in [(1, 55, 1), (2, 55, 1), (3, 54, 1), (4, 54, 2), (5, 54, 2)] {
+        let body = json!({
+            "action": "submitted", "repository": {"full_name": "acme/app"},
+            "pull_request": {"number": pr},
+            "review": {"id": review, "state": "changes_requested", "user": {"login": "alice"}},
+        });
+        let delivery = format!("review-{review}");
+        webhook.ok("pull_request_review", &delivery, body).await;
+        wait_until(|| async { warned().len() == warnings }, &delivery).await;
+    }
+    assert_eq!(get_lane(&h, &id).await.state, LaneState::Running);
+    stop_kill(sock, &id).await;
+    assert_eq!(warned()[1..], ["2 1"]);
     h.shutdown().await.unwrap();
 }
 

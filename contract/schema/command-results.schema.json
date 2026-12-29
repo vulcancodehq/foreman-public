@@ -16403,7 +16403,13 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 100
-            }
+            },
+            "usage_reporting": {
+              "enum": ["reported", "zero_from_provider", "absent", "lost"]
+            },
+            "assistant_turns": { "type": "integer", "minimum": 0 },
+            "tool_calls": { "type": "integer", "minimum": 0 },
+            "elapsed_secs": { "type": "integer", "minimum": 0 }
           },
           "minProperties": 1,
           "additionalProperties": false

@@ -1,16 +1,22 @@
 //! Facts about ended generations, on their way to the commit that settles them.
 
-use foreman_protocol::LaneExitOutcome;
-use foreman_protocol::observability::{GenerationExitCode, GenerationOutcome, StreamMetrics};
+use foreman_protocol::observability::{
+    GenerationExitCode, GenerationOutcome, LiveOccupancy, StreamActivity, StreamMetrics,
+};
+use foreman_protocol::{LaneExitOutcome, WatchEvent};
 use foreman_runtime::PortLease;
-use foreman_store::{GenerationExit, LaneRecord};
+use foreman_store::{GenerationExit, LaneRecord, PullRecord, StoreResult};
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
-use tracing::warn;
+use tracing::{info, warn};
 
+use super::linked_pulls::infer_pull;
 use super::supervisor::format_exit_outcome;
 use super::{GenerationHandle, LaneLifecycle, persisted_identity};
+use crate::core::PersistedWatchEvent;
 use crate::harness::NOT_LOGGED_IN_CAUSE;
+use crate::snapshot_builder::summarize_reviews;
 
 /// The durable generation that a watched process runs as.
 #[derive(Debug, Clone, Copy)]
@@ -21,8 +27,13 @@ pub(super) struct BoundGeneration {
     pub(super) first_observed_pr_ms: Option<u64>,
 }
 
-/// Resolves with the metrics of a generation once its whole output has been scanned.
-pub(super) type MetricsFeed = watch::Receiver<Option<StreamMetrics>>;
+pub(super) type ScanReport = (StreamMetrics, StreamActivity);
+
+/// Occupancy so far, and the number of turns that ended cleanly.
+pub(super) type OccupancyReading = (LiveOccupancy, u64);
+
+/// Resolves with the report of a generation once its whole output has been scanned.
+pub(super) type MetricsFeed = watch::Receiver<Option<ScanReport>>;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExitMoment {
@@ -55,20 +66,57 @@ impl BoundGeneration {
     }
 }
 
+/// Waits until a turn ends cleanly, or until a change request, whose pull request it returns. Missed
+/// events may have held one. `None` means that the output ended.
+async fn next_checkpoint(
+    occupancy: &mut watch::Receiver<OccupancyReading>,
+    events: &mut broadcast::Receiver<PersistedWatchEvent>,
+    clean_turns: &mut u64,
+) -> Option<Option<(String, u64)>> {
+    loop {
+        tokio::select! {
+            biased;
+            ended = occupancy.wait_for(|(_, ended)| ended > clean_turns) => {
+                *clean_turns = ended.ok()?.1;
+                return Some(None);
+            }
+            event = events.recv() => match event.map(|event| event.event) {
+                Ok(WatchEvent::ReviewChangesRequested { repo, pr_number, .. }) => {
+                    return Some(Some((repo, pr_number)));
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => return Some(None),
+                Err(RecvError::Closed) => return None,
+            },
+        }
+    }
+}
+
 impl GenerationHandle {
-    /// Describes the exit. Output that is still open at `deadline` leaves the metrics unmeasured.
+    /// Describes the exit and logs what was observed of it. Output that is still open at
+    /// `deadline` leaves the metrics unmeasured.
     pub(super) async fn exit(
         &mut self,
+        attempt_id: &str,
         outcome: LaneExitOutcome,
         ended: ExitMoment,
         deadline: Instant,
     ) -> Option<GenerationExit> {
         let mut exit = self.bound?.exit(outcome, ended);
+        let mut activity = None;
         if let Some(feed) = &mut self.metrics
-            && let Ok(Ok(metrics)) = timeout_at(deadline, feed.wait_for(Option::is_some)).await
+            && let Ok(Ok(scan)) = timeout_at(deadline, feed.wait_for(Option::is_some)).await
         {
-            exit.metrics = metrics.unwrap_or_default();
+            (exit.metrics, activity) = scan.map(|(m, a)| (m, Some(a))).unwrap_or_default();
         }
+        info!(
+            attempt_id,
+            generation = exit.generation,
+            result_observed = activity.map(|seen| seen.result_observed),
+            scanner_lost = activity.map(|seen| seen.scanner_lost),
+            committed_park = self.phase.is_parked(),
+            "lane generation exit observed"
+        );
         Some(exit)
     }
 }
@@ -147,6 +195,72 @@ pub(super) fn describe_exit(exit: &mut GenerationExit, result: GenerationResult)
 }
 
 impl LaneLifecycle {
+    /// Warns once for each context-rot threshold that a generation has crossed when a turn ends
+    /// cleanly or its pull request gets a change request. It never acts on the lane.
+    pub(super) async fn watch_context_rot(&self, attempt_id: &str, watched: u64) -> Option<()> {
+        let (generation, mut occupancy) = self.reporting_feed(attempt_id, watched).await?;
+        let mut events = self.core.subscribe_events();
+        let (mut turns_due, mut cycles_due, mut clean_turns) = (true, true, 0);
+        while turns_due || cycles_due {
+            let next = next_checkpoint(&mut occupancy, &mut events, &mut clean_turns);
+            let changed_pr = next.await?;
+            let (pr, review_fix_cycles) = self.review_fix_cycles(attempt_id).await;
+            if changed_pr.is_some() && changed_pr != pr {
+                continue;
+            }
+            let assistant_turns = occupancy.borrow().0.assistant_turns.unwrap_or(0);
+            let many_turns = turns_due && assistant_turns >= 60;
+            let many_cycles = cycles_due && review_fix_cycles >= 2;
+            if many_turns || many_cycles {
+                warn!(
+                    attempt_id,
+                    generation, assistant_turns, review_fix_cycles, "lane context may be degrading"
+                );
+            }
+            turns_due &= !many_turns;
+            cycles_due &= !many_cycles;
+        }
+        Some(())
+    }
+
+    /// Waits until the generation's harness has reported anything. An unknown one never does.
+    async fn reporting_feed(
+        &self,
+        attempt_id: &str,
+        watched: u64,
+    ) -> Option<(u32, watch::Receiver<OccupancyReading>)> {
+        let (bound, mut occupancy) = {
+            let lanes = self.active_lanes.lock().await;
+            let handle = lanes.get(attempt_id)?.generation(watched)?;
+            (handle.bound?, handle.live_occupancy.clone()?)
+        };
+        let reports = occupancy.wait_for(|seen| seen.0.usage_reporting.is_some());
+        reports.await.ok()?;
+        Some((bound.generation, occupancy))
+    }
+
+    /// The lane's recorded or only linked pull request, and the change requests made on it.
+    async fn review_fix_cycles(&self, attempt_id: &str) -> (Option<(String, u64)>, u64) {
+        let store = &self.core.store;
+        let read = async {
+            let Some(lane) = store.get_lane(attempt_id).await? else {
+                return Ok((None, 0));
+            };
+            let pulls = store.list_pulls(&lane.repo, None).await?;
+            let inferred = || infer_pull(&pulls, lane.issue, None).ok().flatten();
+            let number = lane.pr_number.or_else(inferred);
+            let pull = pulls.iter().find(|pull| Some(pull.number) == number);
+            let rounds =
+                |pull: &PullRecord| summarize_reviews(&pull.reviews_json).changes_requested_rounds;
+            let cycles = pull.map_or(0, rounds);
+            StoreResult::Ok((number.map(|number| (lane.repo, number)), cycles))
+        };
+        read.await.unwrap_or_else(|error| {
+            warn!(attempt_id, %error, "failed to read the lane's review cycles");
+            (None, 0)
+        })
+    }
+
     pub(super) fn exit_moment(&self) -> ExitMoment {
         ExitMoment {
             at: Instant::now(),

@@ -1,7 +1,7 @@
 use foreman_harness::ThreadIdStreamScanner;
 use foreman_protocol::HarnessKind;
 use foreman_protocol::OutputStream::{Stderr, Stdout};
-use foreman_protocol::observability::StreamMetrics;
+use foreman_protocol::observability::{StreamMetrics, UsageReporting};
 use serde_json::{Value, json};
 
 #[test]
@@ -562,4 +562,214 @@ fn a_claude_result_does_not_cover_an_init_discarded_after_a_loss() {
     push(Stdout, format!("{}\n", claude_init()), false);
     push(Stdout, format!("{}\n", claude_result([9, 0, 0, 1])), false);
     assert_eq!(scanner.metrics(), measured(None, None, UNBILLED));
+}
+
+#[test]
+fn zero_usage_is_told_apart_from_none_until_a_positive_report() {
+    use UsageReporting::{Absent, Lost, Reported, ZeroFromProvider};
+    let mut zero = claude_call("m1", [0; 3]);
+    zero["message"]["usage"]["output_tokens"] = json!(0);
+    let mut notice = zero.clone();
+    notice["message"]["model"] = json!("<synthetic>");
+    let codex = |n: u64| json!({"type": "turn.completed", "usage": {"input_tokens": n, "output_tokens": n}});
+    let agy = |usage: Value| {
+        json!({"event": "step_update", "step_update": {
+            "step_type": "agent_response", "usage": usage,
+        }})
+    };
+    let agy_zero = json!({"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0});
+    let agy_result = json!({"event": "result", "result": {"usage": agy_usage(9, 0)}});
+    let unknown = [None; 2];
+    let claude_steps = vec![
+        (claude_init(), Absent, unknown),
+        (notice, Absent, unknown),
+        (zero, ZeroFromProvider, unknown),
+        (claude_result([9, 0, 0, 4]), Reported, [Some(9), Some(4)]),
+        (claude_init(), Reported, unknown),
+        (claude_call("m2", [0; 3]), Reported, unknown),
+    ];
+    let codex_steps = vec![
+        (json!({"type": "turn.started"}), Absent, unknown),
+        (codex(0), ZeroFromProvider, unknown),
+        (codex(3), Reported, unknown),
+    ];
+    let agy_steps = vec![
+        (agy(Value::Null), Absent, unknown),
+        (agy(agy_zero), ZeroFromProvider, unknown),
+        (agy_result, Reported, [Some(9), Some(4)]),
+    ];
+    for (harness, steps) in [
+        (HarnessKind::Claude, claude_steps),
+        (HarnessKind::Codex, codex_steps),
+        (HarnessKind::Agy, agy_steps),
+    ] {
+        let mut scanner = ThreadIdStreamScanner::new(Some(harness));
+        for (line, reporting, billed) in steps {
+            scanner.push_chunk(Stdout, format!("{line}\n").as_bytes(), false);
+            let (seen, metrics) = (scanner.activity(), scanner.metrics());
+            assert_eq!(seen.usage_reporting, Some(reporting), "{line}");
+            assert_eq!(metrics.peak_input_tokens, None, "{line}");
+            let totals = [metrics.uncached_input_tokens, metrics.output_tokens];
+            assert_eq!(totals, billed, "{line}");
+        }
+        scanner.push_chunk(Stderr, b"", true);
+        assert_eq!(scanner.activity().usage_reporting, Some(Lost));
+    }
+}
+
+#[test]
+fn only_a_top_level_type_excuses_an_oversized_line() {
+    let padding = "x".repeat(300 * 1024);
+    let (claude, codex) = (HarnessKind::Claude, HarnessKind::Codex);
+    let late = format!(r#"{{"a":"{}","type":"user""#, "x".repeat(200 * 1024));
+    let blank = format!(r#"{}{{"type":"user""#, " ".repeat(256 * 1024));
+    let beyond = format!(r#"{{"a":"{padding}","type":"user""#);
+    for (harness, head, lost) in [
+        (claude, late.as_str(), false),
+        (claude, r#" { "a" : "\\\"type\":" , "type" : "user""#, false),
+        (claude, r#"{"\u0074ype":"\u0075ser""#, false),
+        (codex, r#"{"id":1,"type":"item.completed""#, false),
+        (codex, r#"{"type":"turn.completed""#, true),
+        (claude, beyond.as_str(), true),
+        (claude, r#"{"content":"{\"type\":\"user\"}""#, true),
+        (claude, r#"{"m":{"type":"user"},"type":"result""#, true),
+        (HarnessKind::Agy, r#"{"type":"user""#, true),
+        (claude, blank.as_str(), true),
+        (claude, "plain text", false),
+    ] {
+        let mut scanner = ThreadIdStreamScanner::new(Some(harness));
+        let line = format!("{head},\"z\":\"{padding}\"}}\n");
+        scanner.push_chunk(Stdout, line.as_bytes(), false);
+        assert_eq!(scanner.activity().scanner_lost, lost, "{head:.60}");
+    }
+
+    let line = claude_call("m1", [10, 20, 30]).to_string();
+    let line = line.replacen('{', r#"{"a":{"type":"user"},"b":"{\"type\":\"user\"}","#, 1);
+    let mut scanner = ThreadIdStreamScanner::new(Some(claude));
+    scanner.push_chunk(Stdout, format!("{line}\n").as_bytes(), false);
+    assert_eq!(scanner.metrics().peak_input_tokens, Some(60));
+}
+
+#[test]
+fn main_thread_turns_and_tool_calls_are_counted_once() {
+    let claude = [("m1", "t1"), ("m1", "t2"), ("m2", "t3"), ("m1", "t1")].map(|(id, tool)| {
+        let mut call = claude_call(id, [1, 0, 0]);
+        call["message"]["content"] = json!([{"type": "tool_use", "id": tool}, {"type": "text"}]);
+        call
+    });
+    let mut subagent = claude[0].clone();
+    subagent["parent_tool_use_id"] = json!("t1");
+    subagent["message"]["id"] = json!("sub");
+    let codex = [
+        ("item.started", "i1", "command_execution"),
+        ("item.completed", "i1", "command_execution"),
+        ("item.completed", "i2", "file_change"),
+        ("item.completed", "i3", "agent_message"),
+        ("item.completed", "i4", "reasoning"),
+        ("item.completed", "i5", "agent_message"),
+    ]
+    .map(|(event, id, kind)| json!({"type": event, "item": {"id": id, "type": kind}}));
+    let agy = [
+        ("ACTIVE", "tool", Value::Null),
+        ("DONE", "tool", Value::Null),
+        ("ERROR", "tool", Value::Null),
+        ("DONE", "tool", json!({"id": 1})),
+        ("DONE", "agent_response", Value::Null),
+        ("DONE", "agent_response", Value::Null),
+    ]
+    .map(|(state, kind, subagent)| {
+        json!({"event": "step_update", "step_update": {
+            "state": state, "step_type": kind, "subagent_info": subagent,
+        }})
+    });
+    let codex_end = json!({"type": "turn.completed"});
+    let agy_end = json!({"event": "result", "result": {}});
+    let claude = [&claude[..], &[subagent, claude_result([1; 4])]].concat();
+    let codex = [&codex[..], &[codex_end]].concat();
+    let agy = [&agy[..], &[agy_end]].concat();
+    for (harness, lines, tools) in [
+        (HarnessKind::Claude, claude, 3),
+        (HarnessKind::Codex, codex, 2),
+        (HarnessKind::Agy, agy, 2),
+    ] {
+        let mut scanner = ThreadIdStreamScanner::new(Some(harness));
+        for line in lines {
+            assert!(!scanner.activity().result_observed, "{line}");
+            scanner.push_chunk(Stdout, format!("{line}\n").as_bytes(), false);
+        }
+        assert!(scanner.activity().result_observed, "{harness}");
+        let seen = scanner.activity();
+        let counts = (seen.assistant_turns, seen.tool_calls);
+        assert_eq!(counts, (Some(2), Some(tools)), "{harness}");
+    }
+}
+
+#[test]
+fn a_turn_that_never_settled_leaves_later_totals_unknown() {
+    let (claude, codex, agy) = (HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy);
+    let event = |name| match name {
+        "init" => claude_init(),
+        "bare" => json!({"type": "assistant", "message": {"id": "m1"}}),
+        "result" => claude_result([1; 4]),
+        "start" => json!({"type": "turn.started"}),
+        "end" => {
+            json!({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        }
+        "step" => json!({"event": "step_update"}),
+        "total" => json!({"event": "result", "result": {"usage": agy_usage(9, 0)}}),
+        _ => unreachable!(),
+    };
+    for (harness, names, output) in [
+        (claude, "init result init result", Some(2)),
+        (claude, "init result init bare init result", None),
+        (claude, "init result init init result", None),
+        (claude, "init result bare init result", None),
+        (claude, "init result bare", None),
+        (codex, "start end start end", Some(2)),
+        (codex, "start end start start end", None),
+        (agy, "total step", None),
+        (agy, "total step total", Some(4)),
+    ] {
+        let lines: Vec<_> = names.split(' ').map(event).collect();
+        let seen = metrics(harness, &lines);
+        assert_eq!(seen.output_tokens, output, "{names}");
+        let input = seen.uncached_input_tokens;
+        assert_eq!(input.is_some(), output.is_some(), "{names}");
+    }
+}
+
+#[test]
+fn malformed_usage_is_lost_and_missing_usage_is_absent() {
+    use UsageReporting::{Absent, Lost, Reported};
+    let (result, call) = (claude_result([1; 4]), claude_call("m1", [1; 3]));
+    let codex = json!({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}});
+    let agy = json!({"event": "result", "result": {"usage": agy_usage(1, 0)}});
+    let step = json!({"event": "step_update", "step_update": {
+        "step_type": "agent_response", "usage": agy_usage(1, 0),
+    }});
+    for (harness, valid, path) in [
+        (HarnessKind::Claude, result, "/usage"),
+        (HarnessKind::Claude, call, "/message/usage"),
+        (HarnessKind::Codex, codex, "/usage"),
+        (HarnessKind::Agy, agy, "/result/usage"),
+        (HarnessKind::Agy, step, "/step_update/usage"),
+    ] {
+        for (field, value, fresh, later) in [
+            ("/output_tokens", json!(-1), Lost, Lost),
+            ("", json!("none"), Lost, Lost),
+            ("", Value::Null, Absent, Reported),
+        ] {
+            let mut event = valid.clone();
+            *event.pointer_mut(&format!("{path}{field}")).unwrap() = value;
+            for (lines, expected) in [(vec![&event], fresh), (vec![&valid, &event], later)] {
+                let mut scanner = ThreadIdStreamScanner::new(Some(harness));
+                for line in lines {
+                    scanner.push_chunk(Stdout, format!("{line}\n").as_bytes(), false);
+                }
+                let seen = scanner.activity();
+                let state = (seen.usage_reporting, seen.scanner_lost);
+                assert_eq!(state, (Some(expected), false), "{event}");
+            }
+        }
+    }
 }

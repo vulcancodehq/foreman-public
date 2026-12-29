@@ -38,7 +38,9 @@ use crate::workspace_access::{
 use super::lane_result::{ExitLane, ReadReport, ResolvedExit};
 use super::linked_pulls::{infer_pull, linked_pull};
 use super::output_log::{CaptureEnd, EndReason, GenerationCapture};
-use super::telemetry::{BoundGeneration, EndedGenerations, ExitMoment, MetricsFeed};
+use super::telemetry::{
+    BoundGeneration, EndedGenerations, ExitMoment, MetricsFeed, OccupancyReading, ScanReport,
+};
 use super::verify::DefaultMerges;
 use super::{
     AutoParkedProcess, GenerationHandle, GenerationPhase, LaneLifecycle, LaneSelector,
@@ -213,13 +215,14 @@ pub(super) struct OutputPumpConfig {
 
 pub(super) struct OccupancyFeed {
     configured_window: Option<u64>,
-    published: LiveOccupancy,
-    sender: watch::Sender<LiveOccupancy>,
+    published: OccupancyReading,
+    sender: watch::Sender<OccupancyReading>,
 }
 
 impl OccupancyFeed {
     pub(super) fn new(configured_window: Option<u64>) -> Self {
-        let published = StreamMetrics::default().live_occupancy(configured_window);
+        let occupancy = StreamMetrics::default().live_occupancy(configured_window);
+        let published = (occupancy, 0);
         Self {
             configured_window,
             published,
@@ -227,8 +230,15 @@ impl OccupancyFeed {
         }
     }
 
-    fn publish(&mut self, metrics: StreamMetrics) {
-        let next = metrics.live_occupancy(self.configured_window);
+    fn publish(&mut self, scanner: &ThreadIdStreamScanner) {
+        let activity = scanner.activity();
+        let occupancy = LiveOccupancy {
+            usage_reporting: activity.usage_reporting,
+            assistant_turns: activity.assistant_turns,
+            tool_calls: activity.tool_calls,
+            ..scanner.metrics().live_occupancy(self.configured_window)
+        };
+        let next = (occupancy, activity.clean_turns);
         if next != self.published {
             self.published = next;
             self.sender.send_replace(next);
@@ -733,7 +743,7 @@ impl LaneLifecycle {
         let mut tasks = self.exit_tasks.lock().await;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            lc.run_exit_watcher(watcher, shutdown).await;
+            lc.watch_generation(watcher, shutdown).await;
         });
     }
 
@@ -744,7 +754,7 @@ impl LaneLifecycle {
             ThreadIdTarget,
             ThreadIdStreamScanner,
             OccupancyFeed,
-            watch::Sender<Option<StreamMetrics>>,
+            watch::Sender<Option<ScanReport>>,
         ),
         capture: &GenerationCapture,
         (mut output, tail): (mpsc::Receiver<OutputChunk>, OutputTailBuffer),
@@ -756,7 +766,7 @@ impl LaneLifecycle {
             let captured = scanner
                 .push_chunk(chunk.stream, &chunk.bytes, chunk.truncated)
                 .map(str::to_owned);
-            occupancy.publish(scanner.metrics());
+            occupancy.publish(&scanner);
             if let Some(tid) = captured {
                 self.persist_generation_thread_id(&target, &tid).await;
             }
@@ -767,11 +777,11 @@ impl LaneLifecycle {
             scanner.push_chunk(OutputStream::Stdout, &[], true);
         }
         let captured = scanner.finish().map(str::to_owned);
-        occupancy.publish(scanner.metrics());
+        occupancy.publish(&scanner);
         if let Some(tid) = captured {
             self.persist_generation_thread_id(&target, &tid).await;
         }
-        scan_done.send_replace(Some(scanner.metrics()));
+        scan_done.send_replace(Some((scanner.metrics(), scanner.activity())));
     }
 
     /// Ends the generation's log outside the attempt lock, within `lane_log_drain`.
@@ -827,6 +837,12 @@ impl LaneLifecycle {
         }
         (g, live_now)
     }
+    async fn watch_generation(&self, watcher: ExitWatcher, shutdown: watch::Receiver<bool>) {
+        let (attempt, generation) = (watcher.attempt_key.clone(), watcher.generation);
+        let context_rot = self.watch_context_rot(&attempt, generation);
+        tokio::join!(context_rot, self.run_exit_watcher(watcher, shutdown));
+    }
+
     async fn run_exit_watcher(
         &self,
         mut watcher: ExitWatcher,
@@ -891,7 +907,9 @@ impl LaneLifecycle {
         let attempt_key = target.attempt_id.to_string();
         let (removed, replacement) = self.take_generation(&attempt_key, generation).await;
         let mut removed = removed?;
-        let exit = removed.exit(outcome, ended, Instant::now()).await;
+        let exit = removed
+            .exit(&attempt_key, outcome, ended, Instant::now())
+            .await;
         let lane = self.core.store.get_lane(&attempt_key).await;
         let unreadable = lane.is_err();
         let lane = lane.inspect_err(|err| warn!(attempt_id = %attempt_key, error = %err, "failed to load lane for exit settlement"))
@@ -907,7 +925,9 @@ impl LaneLifecycle {
         let read_result = settle_exit
             && matches!(
                 removed.phase,
-                GenerationPhase::Live | GenerationPhase::DepartingParked
+                GenerationPhase::Live
+                    | GenerationPhase::DepartingParked
+                    | GenerationPhase::DepartingSuperseded
             );
         let sweep_tmpdirs = !departing || removed.tmpdir.is_some();
         self.revoke_all(if departing {
@@ -1692,7 +1712,9 @@ impl LaneLifecycle {
                 Teardown::Normal { .. } => Instant::now() + OUTPUT_DRAIN,
                 Teardown::Shutdown { .. } => Instant::now(),
             };
-            let exit = removed.exit(outcome, ended, deadline).await;
+            let exit = removed
+                .exit(&lane.attempt_id, outcome, ended, deadline)
+                .await;
             if removed.phase.is_departing() {
                 progress.ended.departed.extend(exit);
             } else {

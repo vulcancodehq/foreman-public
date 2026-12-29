@@ -15,10 +15,12 @@ use foreman_store::IssueRecord;
 use foreman_store::test_support::{make_issue, make_repo};
 use foreman_test_support::{TestGitRepo, create_fifo, git};
 use foremand::test_support::test_daemon_config;
+#[cfg(target_os = "macos")]
+use foremand::workspace_access::ProvisionStages;
 use foremand::workspace_access::{
     CredentialMode, LaneFiles, LaneFilesRequest, LaneResultFile, LaneResultFileError,
-    LauncherRequest, PrepareFailure, PrepareStage, ProvisionStages, RestrictedLaunch,
-    RestrictedResume, WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output,
+    LauncherRequest, PrepareFailure, PrepareStage, RestrictedLaunch, RestrictedResume,
+    WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output,
 };
 use foremand::{
     CommandOutput, CommandRunner, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,

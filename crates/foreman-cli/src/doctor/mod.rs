@@ -9,8 +9,9 @@ mod sidecars;
 mod storage;
 mod webhooks;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use foreman_host_config::pair_config::{SYSTEM_CONFIG_PATH, user_config_path};
@@ -291,23 +292,44 @@ fn probe_lane_access(
     opts: &DoctorOptions,
     status: Option<&serde_json::Value>,
     routed_keys: Option<&BTreeSet<String>>,
-) -> DoctorCheck {
+) -> [DoctorCheck; 2] {
+    let field = |key| status.and_then(|status| status.get(key));
     let foremand = std::env::current_exe()
         .map(|exe| exe.with_file_name("foremand"))
         .ok()
         .filter(|path| path.is_file());
+    let write_fenced = field("seatbelt_write_fence").and_then(serde_json::Value::as_bool);
     let probe = lane_access::LaneSudoProbe {
+        primary_user: field("lane_users").and_then(|users| users.get(0)?.as_str()),
+        caches_dir: field("caches_dir")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new),
+        sandbox_profile: (write_fenced == Some(true) && !opts.skip_seatbelt)
+            .then(lane_access::smoke_profile)
+            .flatten(),
         foremand: foremand.as_deref(),
         home_of: lane_pair::lane_home,
         timeout: opts.timeout,
     };
-    lane_access::probe_lane_root_access(
+    let observed = RefCell::new(Vec::new());
+    let root_access = lane_access::probe_lane_root_access(
         status,
         routed_keys,
         lane_access::lookup_lane,
-        |user, credentials| probe.check(user, credentials, run_command_bounded),
+        |user, credentials| {
+            let findings = probe.check(user, credentials, run_command_bounded)?;
+            observed.borrow_mut().push((user.to_owned(), findings));
+            Ok(())
+        },
         lane_access::check_path_access,
-    )
+    );
+    let environment =
+        lane_access::probe_lane_environment(status, &observed.into_inner(), |users| {
+            cfg!(target_os = "macos").then(|| {
+                lane_access::audit_pf_anchor(Path::new(lane_access::PF_ANCHOR_PATH), 0, users)
+            })
+        });
+    [root_access, environment]
 }
 
 /// Executes all synchronous `foreman doctor` probes and builds a typed [`DoctorReport`].
@@ -374,7 +396,7 @@ pub fn run_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     #[cfg(not(all(feature = "test-support", target_os = "macos")))]
     let spotlight_probe = probe_spotlight;
     checks.push(spotlight_probe(status_json.as_ref()));
-    checks.push(probe_lane_access(
+    checks.extend(probe_lane_access(
         opts,
         status_json.as_ref(),
         routed_keys.as_ref(),

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::fmt;
 #[cfg(target_os = "macos")]
 use std::io;
@@ -10,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use foreman_ipc::{TrustedFilePolicy, read_trusted_bytes};
 use foreman_protocol::ALLOWED_AI_CREDENTIAL_ENV;
-use foreman_runtime::seatbelt::provision_cache_account;
+use foreman_runtime::seatbelt::{
+    SEATBELT_ACTIVE_ENV, apply_lane_shell_env, provision_cache_account,
+};
 use nix::sys::stat::{Mode, umask};
 use nix::unistd;
 use serde::de::{Deserializer, MapAccess, Visitor};
@@ -103,36 +106,65 @@ pub fn exec_lane_harness(
     match prepare() {
         Ok((program, args, extra_env)) => {
             umask(Mode::S_IWGRP | Mode::S_IWOTH);
-            exec_prepared_command(program, args, extra_env)
+            exec_prepared_command(program, args, lane_env(extra_env))
         }
         Err(err) => err,
     }
+}
+
+/// Merges the mapped credentials into the inherited environment, then applies the lane's shell
+/// policy. The launch marks a fenced lane, and the kernel must confirm that this process, which
+/// `sandbox-exec` started, is sandboxed. A direct caller cannot forge that.
+fn lane_env(extra_env: Vec<(String, String)>) -> BTreeMap<OsString, OsString> {
+    let write_fenced =
+        std::env::var_os(SEATBELT_ACTIVE_ENV).is_some_and(|value| value == "1") && is_sandboxed();
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    env.extend(
+        extra_env
+            .into_iter()
+            .map(|(var, value)| (var.into(), value.into())),
+    );
+    apply_lane_shell_env(&mut env, write_fenced);
+    env
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_sandboxed() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn is_sandboxed() -> bool {
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            op: *const libc::c_char,
+            filter: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: A null operation with filter 0 reads no variadic argument. libSystem then reports
+    // only whether the pid is sandboxed.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn exec_prepared_command(
     program: &str,
     args: &[String],
-    extra_env: Vec<(String, String)>,
+    env: BTreeMap<OsString, OsString>,
 ) -> ForemandError {
     use std::os::unix::process::CommandExt;
 
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    for (var, value) in extra_env {
-        cmd.env(var, value);
-    }
+    cmd.args(args).env_clear().envs(env);
     cmd.exec().into()
 }
 
 #[cfg(target_os = "macos")]
-fn build_c_env(extra_env: Vec<(String, String)>) -> Result<Vec<CString>, ForemandError> {
-    let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    for (var, value) in extra_env {
-        env_map.insert(OsString::from(var), OsString::from(value));
-    }
-    let mut storage = Vec::with_capacity(env_map.len());
-    for (key, value) in env_map {
+fn build_c_env(env: BTreeMap<OsString, OsString>) -> Result<Vec<CString>, ForemandError> {
+    let mut storage = Vec::with_capacity(env.len());
+    for (key, value) in env {
         let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
         entry.extend_from_slice(key.as_bytes());
         entry.push(b'=');
@@ -227,7 +259,7 @@ impl SpawnAttr {
 fn exec_prepared_command(
     program: &str,
     args: &[String],
-    extra_env: Vec<(String, String)>,
+    env: BTreeMap<OsString, OsString>,
 ) -> ForemandError {
     let einval = || ForemandError::Io(io::Error::from_raw_os_error(libc::EINVAL));
     let Ok(program_c) = CString::new(program.as_bytes()) else {
@@ -241,7 +273,7 @@ fn exec_prepared_command(
         };
         argv_storage.push(arg_c);
     }
-    let envp_storage = match build_c_env(extra_env) {
+    let envp_storage = match build_c_env(env) {
         Ok(env) => env,
         Err(err) => return err,
     };

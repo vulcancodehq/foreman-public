@@ -6404,6 +6404,73 @@ async fn seatbelt_write_fence_wires_spawn_spec_cleans_up_tmpdir_and_reports_stat
     h.shutdown().await.unwrap();
 }
 
+fn lane_exec_env(mut command: std::process::Command, vars: &[(&str, &str)]) -> Vec<String> {
+    let output = command.env_clear().envs(vars.iter().copied()).output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let env = String::from_utf8(output.stdout).unwrap();
+    env.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn lane_exec_replaces_shell_startup_variables_after_credential_mappings() {
+    use foreman_runtime::seatbelt::{LANE_DEFAULT_LC_ALL, LANE_ZDOTDIR};
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TempDir::new().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let file = home.join(".config/foreman-lanes/model-env.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, r#"{"ACME_KEY":"mapped"}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    for (var, locale, expected) in [
+        ("ENV", None, LANE_DEFAULT_LC_ALL),
+        ("ZDOTDIR", Some(" "), LANE_DEFAULT_LC_ALL),
+        ("FOREMAN_SEATBELT_ACTIVE", Some("C"), "C"),
+        ("KEPT", Some(""), LANE_DEFAULT_LC_ALL),
+    ] {
+        let mut vars = vec![
+            ("BASH_ENV", "x"),
+            ("Bash_env", "x"),
+            ("Prompt_Command", "x"),
+            ("ZDOTDIR", "x"),
+            ("zdotdir", "x"),
+            ("foreman_seatbelt_active", "1"),
+        ];
+        vars.extend(locale.map(|value| ("LC_ALL", value)));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_foremand"));
+        command.args(["lane-exec", "--home"]).arg(&home);
+        command.args(["--credential", &format!("ACME_KEY={var}")]);
+        command.args(["--", "/usr/bin/env"]);
+        let mut want = vec![
+            format!("LC_ALL={expected}"),
+            format!("ZDOTDIR={LANE_ZDOTDIR}"),
+        ];
+        want.extend((var == "KEPT").then(|| "KEPT=mapped".to_owned()));
+        want.sort();
+        let mut env = lane_exec_env(command, &vars);
+        env.sort();
+        assert_eq!(env, want, "{var}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires unsandboxed macOS host (Seatbelt cannot nest)"]
+fn lane_exec_marks_only_a_launch_that_the_kernel_confirms_as_fenced() {
+    const MARKER: (&str, &str) = ("FOREMAN_SEATBELT_ACTIVE", "1");
+    let profile = "(version 1)(allow default)(deny file-write*)";
+    for (fenced, vars) in [(true, &[MARKER][..]), (true, &[]), (false, &[MARKER])] {
+        let foremand = env!("CARGO_BIN_EXE_foremand");
+        let mut command = std::process::Command::new("/usr/bin/env");
+        if fenced {
+            command.args(["/usr/bin/sandbox-exec", "-p", profile, "--"]);
+        }
+        command.args([foremand, "lane-exec", "--", "/usr/bin/env"]);
+        let marked = lane_exec_env(command, vars).contains(&"FOREMAN_SEATBELT_ACTIVE=1".to_owned());
+        assert_eq!(marked, fenced && !vars.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn native_launch_and_resume_allocate_migrations_from_the_base_tree() {
     use WorkspaceProvisioningMode::{EmptyDirForTests, GitCow};

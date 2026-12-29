@@ -579,6 +579,82 @@ fn lane_caches_skip_unconfigured_and_check_installed_account_permissions() {
 }
 
 #[test]
+fn lane_environment_flags_pollution_and_uncached_write_fences() {
+    use CheckStatus::{Fail, Pass, Skip, Warn};
+    let fenced = json!({"seatbelt_write_fence": true});
+    let cached = json!({"seatbelt_write_fence": true, "caches_dir": "/srv/caches"});
+    let plain = json!({"seatbelt_write_fence": false});
+    let lane = |words: &[&str]| {
+        let mut findings = lane_access::LANE_FINDINGS.to_vec();
+        findings.retain(|(word, ..)| words.contains(word));
+        vec![("lane".to_owned(), findings)]
+    };
+    let (clean, dirty) = (lane(&[]), lane(&["zshenv"]));
+    let broken = lane(&["zshenv", "sandbox"]);
+    let (note, gap) = (Some(Ok("PF note")), Some(Err("PF gap")));
+    let uncached = "caches_root is not set";
+    for (status, observed, pf, expected, detail) in [
+        (None, &vec![], None, Skip, "unavailable"),
+        (Some(&plain), &vec![], None, Skip, "no restricted lane"),
+        (Some(&fenced), &vec![], None, Warn, uncached),
+        (Some(&fenced), &clean, None, Warn, uncached),
+        (Some(&plain), &clean, None, Pass, "no managed caches"),
+        (Some(&cached), &clean, note, Pass, "PF note"),
+        (Some(&cached), &clean, gap, Warn, "PF gap"),
+        (Some(&cached), &dirty, None, Warn, ".zshenv"),
+        (Some(&cached), &broken, None, Fail, "sandbox-exec"),
+    ] {
+        let result = lane_access::probe_lane_environment(status, observed, |users| {
+            assert_eq!(users, ["lane"]);
+            pf.map(|audit: Result<&str, &str>| audit.map(str::to_owned).map_err(str::to_owned))
+        });
+        assert_eq!(result.status, expected, "{}", result.detail);
+        assert!(result.detail.contains(detail), "{}", result.detail);
+        assert_eq!(
+            result.remediation.is_some(),
+            matches!(expected, Warn | Fail)
+        );
+        let strict = DoctorReport::from_checks(true, vec![result]);
+        assert_eq!(strict.ok, matches!(expected, Pass | Skip));
+    }
+}
+
+#[test]
+fn pf_anchor_audit_covers_installed_accounts_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let anchor = tmp.path().join("foreman-lane");
+    let uid = current_euid();
+    let audit = |users: &[&str]| lane_access::audit_pf_anchor(&anchor, uid, users).is_ok();
+    assert!(audit(&["lane"]));
+    let rule = "block return out quick on lo0 proto tcp from any to any port < 49152 user";
+    fs::write(&anchor, format!("{rule} lane\n# {rule} routed\n")).unwrap();
+    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(audit(&["lane"]));
+    assert!(!audit(&["lane", "routed"]));
+    for (rules, covered) in [
+        ("block out proto tcp user nobody # user lane", false),
+        ("block out proto tcp user { lane2 }", false),
+        ("block out proto tcp user != lane", false),
+        ("block out proto tcp user { nobody, != lane }", false),
+        ("pass out proto tcp user { lane }", false),
+        ("block out label \"a user lane b\" user nobody", false),
+        ("block out label 'a\nblock user lane b' user nobody", false),
+        ("pass out label \"{x\"\nblock out user lane", true),
+        ("block out proto tcp user \"lane\"", true),
+        ("block out proto tcp user {routed lane} # both", true),
+        ("block out user { routed, \\\n lane }", true),
+        ("block out proto tcp user = lane", true),
+        ("block out proto tcp user { lane, routed }", true),
+    ] {
+        fs::write(&anchor, rules).unwrap();
+        assert_eq!(audit(&["lane"]), covered, "{rules}");
+    }
+    assert!(lane_access::audit_pf_anchor(&anchor, uid + 1, &["lane"]).is_err());
+    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o622)).unwrap();
+    assert!(!audit(&["lane"]));
+}
+
+#[test]
 fn lane_checks_use_the_installed_release_and_report_only_their_own_failures() {
     use CheckStatus::{Fail, Pass, Skip};
     let both = json!({"lane_users": ["foreman-lane", "foreman-routed"]});

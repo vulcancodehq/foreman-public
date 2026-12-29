@@ -2106,6 +2106,17 @@ mod tests {
             assert_eq!(path.first(), Some(&home.join(".local/bin")));
             assert_eq!(path.last(), Some(&cache_dir.join("cargo/bin")));
             assert_eq!(path.contains(&rustup_bin.to_path_buf()), rustup.is_some());
+            let writable: Vec<_> = path.iter().filter(|p| p.starts_with(cache_dir)).collect();
+            assert_eq!(writable, [&cache_dir.join("cargo/bin")]);
+            for (key, subdir) in [
+                ("GOPATH", "gopath"),
+                ("GOLANGCI_LINT_CACHE", "golangci-lint"),
+                ("XDG_CACHE_HOME", "xdg-cache"),
+                ("npm_config_cache", "npm-cache"),
+                ("PLAYWRIGHT_BROWSERS_PATH", "playwright"),
+            ] {
+                assert_eq!(Path::new(&env[key]), cache_dir.join(subdir));
+            }
         }
     }
 

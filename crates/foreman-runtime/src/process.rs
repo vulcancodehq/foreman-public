@@ -23,6 +23,7 @@ use crate::runtime::{
     PrivilegeStrategy, ProcessIdentity, SignalAuthority, SpawnSpec, SudoSignalAuthority,
     validate_non_root_user,
 };
+use crate::seatbelt::apply_lane_shell_env;
 #[cfg(target_os = "macos")]
 use crate::seatbelt::{SANDBOX_EXEC_BIN_PATH, render_seatbelt_profile};
 
@@ -883,10 +884,12 @@ async fn run_sudo_signal(
 /// Builds the exact clean environment map passed to a spawned lane.
 ///
 /// Runtime-owned variables (`FOREMAN_PORT_BASE`, `FOREMAN_PORT_COUNT`, and
-/// `FOREMAN_LANE_CAP` when present) always override `env_allowlist`.
+/// `FOREMAN_LANE_CAP` when present) always override `env_allowlist`. Shell startup variables and
+/// the write-fence marker never come from `env_allowlist`.
 pub fn build_clean_env(spec: &SpawnSpec, lease: &PortLease) -> BTreeMap<String, String> {
     let mut env = spec.env_allowlist.clone();
     env.remove(FOREMAN_LANE_CAP_ENV);
+    apply_lane_shell_env(&mut env, spec.sandbox.is_some());
     for (key, value) in lease.env_pairs() {
         env.insert(key.to_owned(), value);
     }
@@ -1422,6 +1425,29 @@ mod tests {
             tmp.path().canonicalize().unwrap().display().to_string()
         );
         assert_eq!(sandbox_env["CLAUDE_CODE_TMPDIR"], sandbox_env["TMPDIR"]);
+
+        for key in [
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+            "ZDOTDIR",
+            "zdotdir",
+            "FOREMAN_SEATBELT_ACTIVE",
+        ] {
+            spec.env_allowlist
+                .insert(key.to_owned(), "/spoofed".to_owned());
+        }
+        for fenced in [true, false] {
+            if !fenced {
+                spec.sandbox = None;
+            }
+            let env = build_clean_env(&spec, &lease);
+            assert!(!env.values().any(|value| value == "/spoofed"), "{env:?}");
+            assert_eq!(env["ZDOTDIR"], crate::seatbelt::LANE_ZDOTDIR);
+            assert_eq!(env["LC_ALL"], crate::seatbelt::LANE_DEFAULT_LC_ALL);
+            let marker = env.get("FOREMAN_SEATBELT_ACTIVE").map(String::as_str);
+            assert_eq!(marker, fenced.then_some("1"));
+        }
     }
 
     #[test]

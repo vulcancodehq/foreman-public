@@ -122,12 +122,28 @@ Under the lane identity, the launcher creates missing toolchain directories with
 | `GOCACHE`                           | `gocache`                               |
 | `GOMODCACHE`                        | `gomodcache`                            |
 | `PNPM_HOME`, `npm_config_store_dir` | `pnpm-store`                            |
+| `GOPATH`                            | `gopath`                                |
+| `GOLANGCI_LINT_CACHE`               | `golangci-lint`                         |
+| `XDG_CACHE_HOME`                    | `xdg-cache`                             |
+| `npm_config_cache`                  | `npm-cache`                             |
+| `PLAYWRIGHT_BROWSERS_PATH`          | `playwright`                            |
 
-Restricted lanes append `/opt/homebrew/opt/rustup/bin` when present. With caches enabled, they also append `$CARGO_HOME/bin`. The lane's managed wrappers in `$HOME/.local/bin` keep precedence. Both ordinary builds and `foreman exec --slot build -- cargo test` inherit these paths. The first build can populate the cache with the Rust toolchain pinned by the repository and its downloaded dependencies.
+Playwright looks for browsers only in its cache directory. Run `playwright install` once per lane account after you enable caches.
+
+Restricted lanes append `/opt/homebrew/opt/rustup/bin` when present. With caches enabled, they also append `$CARGO_HOME/bin`. No other cache directory is on `PATH`, so call a tool that `go install` puts in `$GOPATH/bin` by its full path. The lane's managed wrappers in `$HOME/.local/bin` keep precedence. Both ordinary builds and `foreman exec --slot build -- cargo test` inherit these paths. The first build can populate the cache with the Rust toolchain pinned by the repository and its downloaded dependencies.
+
+## Lane shell environment
+
+Every lane starts with these values, whatever its caller or the daemon environment sets:
+
+- `ZDOTDIR` is `/var/empty`, a root-owned directory without startup files. zsh therefore ignores `~/.zshenv` and the other startup files in the lane home.
+- `BASH_ENV`, `ENV` and `PROMPT_COMMAND` are removed.
+- `LC_ALL` keeps a nonblank value. Otherwise it is `en_US.UTF-8` on macOS and `C.UTF-8` elsewhere.
+- `FOREMAN_SEATBELT_ACTIVE` is `1` when the Seatbelt write-fence wraps the lane, and unset otherwise. Tools can use it to skip their own nested sandbox, which macOS refuses. `foremand lane-exec` drops the marker unless the kernel confirms that it runs in a sandbox.
 
 ## Credential inventory
 
-`foreman-brokerd` authorizes each operation on `/var/run/foreman/broker/broker.sock` by kernel peer UID. Every admitted peer can call `broker.ping`. Untrusted lane peers (`foreman-lane` and `foreman-routed`) receive only minimal liveness fields (`status`, `generation`, `role`); trusted internal peers receive telemetry including the boolean `control_plane_app_configured` as the only control-plane App detail.
+`foreman-brokerd` authorizes each operation on `/var/run/foreman/broker/broker.sock` by kernel peer UID. Every admitted peer can call `broker.ping`. A lane UID can hold 4 connections at once. The broker logs each new peak of simultaneous connections per UID, and each refusal at the cap with the running totals. Untrusted lane peers (`foreman-lane` and `foreman-routed`) receive only minimal liveness fields (`status`, `generation`, `role`); trusted internal peers receive telemetry including the boolean `control_plane_app_configured` as the only control-plane App detail.
 
 | Peer                               | Additional permitted broker operations                                                                                                                                           |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

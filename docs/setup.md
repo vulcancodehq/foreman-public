@@ -722,7 +722,7 @@ Flags:
 - `--strict` — exit `1` on any `warn` check in addition to `fail` checks.
 - `--run-dir <PATH>` — override the security sidecar socket directory (default `/var/run/foreman`).
 - `--skip-tailscale` — skip Tailscale Funnel webhook checks.
-- `--skip-seatbelt` — skip the macOS Seatbelt launcher and profile check.
+- `--skip-seatbelt` — skip the macOS Seatbelt launcher and profile check, and the live `sandbox-exec` check of each lane account.
 - `--socket <PATH>` and `--timeout-ms <MS>` — global overrides for `foremand.sock` and RPC deadlines.
 
 Checks performed:
@@ -731,7 +731,7 @@ Checks performed:
 2. **Security sidecar daemons (`sidecars`):** audits `--run-dir` ownership/mode and probes all 5 security daemons across their 6 sockets (`broker/broker.sock`, `relay/relay.sock`, `reviewer/reviewer.sock`, `qa/qa-lane.sock`, `qa/qa-founder.sock`, `diag/diag.sock`). On macOS, `sidecar_launchd` checks that each installed sidecar plist runs as its service account and logs to its private directory.
 3. **Host VM pressure & resource governor (`pressure`):** zero-subprocess VM pressure sampling cross-checked against `foremand` governor caps and route exhaustions.
 4. The **Tailscale Funnel webhook check (`webhooks`)** reads `foremand` webhook stats and checks `tailscale funnel status --json` for a public `/foreman/webhooks` handler that proxies to `http://<bind>/foreman/webhooks`. To repair the default route, run `tailscale funnel --bg --set-path /foreman/webhooks http://127.0.0.1:7432/foreman/webhooks`.
-5. **APFS CoW base trees & mirrors (`filesystem`):** checks `mirrors_dir` and `bases_dir` permissions and `statfs(2)` filesystem type (`apfs` on macOS). The `lane_root_access` check verifies each existing lane user’s path access in-process and runs one `sudo -n -u <lane-user> -- /usr/bin/env -- /bin/kill -l` readiness probe per account. For the routed account, that probe also checks the [provider keys](#routed-account). See [shared roots](#shared-roots).
+5. **APFS CoW base trees & mirrors (`filesystem`):** checks `mirrors_dir` and `bases_dir` permissions and `statfs(2)` filesystem type (`apfs` on macOS). The `lane_root_access` check verifies each existing lane user’s path access in-process and runs one `sudo -n -u <lane-user> -- /usr/bin/env -- …` readiness probe per account. The [`lane_environment`](#enabling-and-troubleshooting-seatbelt_write_fence) check reports what the same call finds in the account’s shell environment. For the routed account, that probe also checks the [provider keys](#routed-account). See [shared roots](#shared-roots).
 6. **Lane Pair plugins (`plugins`):** reads the record of the last lane Pair check by `foreman upgrade` and fails when it is missing, is for another release, leaves out a lane account, or lists a failed `plugin-<host>@<lane-user>` step (`lane_pair`). Run `foreman upgrade` to fix it.
 7. The **Lane GitHub CLI wrapper check (`sidecars/lane_gh_wrapper`)** reads the same record in-process. It fails if `foreman upgrade` has yet to check an existing lane account's wrapper on this release or recorded a wrapper failure. Run `foreman upgrade` to repair it.
 8. The **macOS Seatbelt write-fence check (`sandbox`)** verifies that `/usr/bin/sandbox-exec` is executable and renders a write-fence profile without starting a subprocess (emits `skip` on Linux).
@@ -755,7 +755,8 @@ When enabled on macOS:
 Troubleshooting:
 
 - If `macos_seatbelt` fails, verify that `/usr/bin/sandbox-exec` is executable and inspect the check’s `detail` in `foreman doctor --json`.
-- **Lane tool fails with `Operation not permitted`:** ensure the tool honors `TMPDIR` or places caches inside the workspace.
+- **Lane tool fails with `Operation not permitted`:** set [`caches_root`](isolation.md#per-account-toolchain-caches), and ensure the tool honors `TMPDIR` or places caches inside the workspace. `FOREMAN_SEATBELT_ACTIVE=1` in the lane environment confirms that the write-fence is on.
+- **`lane_environment` warns or fails:** it warns when the write-fence is on without `caches_root`, when a lane account has a `~/.zshenv` with commands, when the account lacks a UTF-8 locale or cannot use its cache directory or an existing toolchain directory in it, and when the [PF anchor](#lane-network-egress) is not a trusted file or is readable and lacks a block rule for an installed account. It fails when `sandbox-exec` cannot run a command as the lane user. The usual mode `0600` hides the PF rules from doctor, which then names the `pfctl` command to confirm them.
 - **`foremand_socket` fails ownership/mode:** apply the `chown`/`chmod` remediation printed by `foreman doctor`.
 
 ### Providers file

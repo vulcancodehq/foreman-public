@@ -3,7 +3,8 @@
 //! Profile generation and fail-closed path validation compile on all platforms so SBPL
 //! rendering and injection-rejection tests run identically on macOS and Linux.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
@@ -21,12 +22,60 @@ use crate::error::{RuntimeError, RuntimeResult};
 /// Absolute path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN_PATH: &str = "/usr/bin/sandbox-exec";
 
-pub const LANE_TOOLCHAIN_CACHES: [(&str, &[&str]); 5] = [
+const ZDOTDIR_ENV: &str = "ZDOTDIR";
+
+/// Set to `1` in a lane that the write-fence wraps, and absent otherwise.
+pub const SEATBELT_ACTIVE_ENV: &str = "FOREMAN_SEATBELT_ACTIVE";
+
+/// Root-owned directory without startup files, so a lane's zsh never reads `~/.zshenv`.
+pub const LANE_ZDOTDIR: &str = "/var/empty";
+
+/// UTF-8 locale for a lane whose environment sets no `LC_ALL`.
+pub const LANE_DEFAULT_LC_ALL: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
+
+/// Replaces every shell startup variable and write-fence marker, in any ASCII case, with the
+/// lane's own values. Apply it after the last untrusted value has been merged into `env`.
+pub fn apply_lane_shell_env<T>(env: &mut BTreeMap<T, T>, write_fenced: bool)
+where
+    T: Ord + AsRef<OsStr> + From<&'static str>,
+{
+    let startup = ["BASH_ENV", "ENV", "PROMPT_COMMAND", ZDOTDIR_ENV];
+    let owned = startup.iter().chain(&[SEATBELT_ACTIVE_ENV]);
+    env.retain(|key, _| {
+        !owned
+            .clone()
+            .any(|name| key.as_ref().eq_ignore_ascii_case(name))
+    });
+    env.insert(ZDOTDIR_ENV.into(), LANE_ZDOTDIR.into());
+    let locale = env.entry("LC_ALL".into()).or_insert_with(|| "".into());
+    if (*locale)
+        .as_ref()
+        .as_encoded_bytes()
+        .trim_ascii()
+        .is_empty()
+    {
+        *locale = LANE_DEFAULT_LC_ALL.into();
+    }
+    if write_fenced {
+        env.insert(SEATBELT_ACTIVE_ENV.into(), "1".into());
+    }
+}
+
+pub const LANE_TOOLCHAIN_CACHES: [(&str, &[&str]); 10] = [
     ("rustup", &["RUSTUP_HOME"]),
     ("cargo", &["CARGO_HOME"]),
     ("gocache", &["GOCACHE"]),
     ("gomodcache", &["GOMODCACHE"]),
     ("pnpm-store", &["PNPM_HOME", "npm_config_store_dir"]),
+    ("gopath", &["GOPATH"]),
+    ("golangci-lint", &["GOLANGCI_LINT_CACHE"]),
+    ("xdg-cache", &["XDG_CACHE_HOME"]),
+    ("npm-cache", &["npm_config_cache"]),
+    ("playwright", &["PLAYWRIGHT_BROWSERS_PATH"]),
 ];
 
 const CACHE_DIRECTORY_FLAGS: OFlag = OFlag::O_RDONLY

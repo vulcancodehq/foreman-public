@@ -1,8 +1,9 @@
 //! Unix-domain socket server and fail-closed RPC dispatcher for `foreman-brokerd`.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -119,6 +120,13 @@ impl Default for BrokerServerLimits {
     }
 }
 
+/// Connection totals of one peer UID since the broker started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionStats {
+    pub peak: usize,
+    pub rejected: u64,
+}
+
 /// Core stateful service serving `foreman-brokerd` RPC requests.
 pub struct BrokerService {
     generation: Uuid,
@@ -128,6 +136,7 @@ pub struct BrokerService {
     rate_limits: Arc<dyn RateLimitReporter>,
     clock: Arc<dyn Clock>,
     capabilities: CapabilityRegistry,
+    connections: Mutex<HashMap<u32, ConnectionStats>>,
 }
 
 impl BrokerService {
@@ -146,7 +155,28 @@ impl BrokerService {
             rate_limits,
             clock,
             capabilities: CapabilityRegistry::new(),
+            connections: Mutex::default(),
         }
+    }
+
+    /// Peak simultaneous connections and per-UID cap rejections of `uid`.
+    pub fn connection_stats(&self, uid: u32) -> ConnectionStats {
+        self.update_connections(uid, |stats| *stats)
+    }
+
+    fn update_connections<T>(&self, uid: u32, update: impl FnOnce(&mut ConnectionStats) -> T) -> T {
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        update(connections.entry(uid).or_default())
+    }
+
+    fn role_name(&self, uid: u32) -> &'static str {
+        self.config
+            .uid_map
+            .resolve(uid)
+            .map_or("unmapped", PeerRole::as_str)
     }
 
     /// Creates a service backed by a [`foreman_github::GitHubClient`] with singleflight token
@@ -644,6 +674,37 @@ impl RpcHandler for BrokerRpcHandler {
             }
             _ => default_max,
         }
+    }
+
+    fn on_connection_admitted(&self, peer: PeerCredentials, active: usize) {
+        let raised = self.service.update_connections(peer.uid, |stats| {
+            let raised = active > stats.peak;
+            stats.peak = stats.peak.max(active);
+            raised
+        });
+        if raised {
+            tracing::info!(
+                uid = peer.uid,
+                role = self.service.role_name(peer.uid),
+                peak = active,
+                "new peak of simultaneous broker connections"
+            );
+        }
+    }
+
+    fn on_connection_rejected(&self, peer: PeerCredentials, cap: usize) {
+        let stats = self.service.update_connections(peer.uid, |stats| {
+            stats.rejected += 1;
+            *stats
+        });
+        tracing::warn!(
+            uid = peer.uid,
+            role = self.service.role_name(peer.uid),
+            cap,
+            peak = stats.peak,
+            rejected = stats.rejected,
+            "broker refused a connection at the per-UID cap"
+        );
     }
 
     fn handle_request<'a>(

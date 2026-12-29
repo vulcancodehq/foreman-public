@@ -68,12 +68,17 @@ fn environments_use_only_the_selected_provider_and_pinned_runtime() {
 }
 
 #[test]
-fn implementer_environment_sets_both_temp_variables_to_the_lane_tmpdir() {
+fn implementer_environment_replaces_spoofed_temp_and_shell_startup_variables() {
     let env = build_implementer_env(
         BTreeMap::from([
             ("TMPDIR".into(), "/spoofed-tmpdir".into()),
             ("CLAUDE_CODE_TMPDIR".into(), "/spoofed-tmpdir".into()),
             ("claude_code_tmpdir".into(), "/spoofed-tmpdir".into()),
+            ("BASH_ENV".into(), "/spoofed-startup".into()),
+            ("ENV".into(), "/spoofed-startup".into()),
+            ("PROMPT_COMMAND".into(), "/spoofed-startup".into()),
+            ("ZDOTDIR".into(), "/spoofed-startup".into()),
+            ("FOREMAN_SEATBELT_ACTIVE".into(), "/spoofed-startup".into()),
         ]),
         "claude",
         BTreeMap::new(),
@@ -87,6 +92,7 @@ fn implementer_environment_sets_both_temp_variables_to_the_lane_tmpdir() {
     assert_eq!(env["TMPDIR"], "/lane-tmp");
     assert_eq!(env["CLAUDE_CODE_TMPDIR"], env["TMPDIR"]);
     assert!(!env.contains_key("claude_code_tmpdir"));
+    assert!(!env.values().any(|value| value == "/spoofed-startup"));
 }
 
 #[test]

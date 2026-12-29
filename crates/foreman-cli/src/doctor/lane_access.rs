@@ -14,7 +14,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use foreman_protocol::LaneAccount;
 use foreman_protocol::fs::{is_trusted_ancestor_meta, is_trusted_test_dir};
+use foreman_runtime::seatbelt::{LANE_DEFAULT_LC_ALL, LANE_TOOLCHAIN_CACHES, LANE_ZDOTDIR};
 #[cfg(target_os = "linux")]
 use nix::unistd::getgrouplist;
 use nix::unistd::{Gid, Uid, User};
@@ -124,30 +126,119 @@ impl LaneProbeFailure {
     }
 }
 
+/// Runs as the lane account with `$1` its home, `$2` its cache directory and `$3` a Seatbelt
+/// profile, each empty when it does not apply, then the managed cache names. Prints one word per finding, then `complete`.
+const LANE_PROBE_SCRIPT: &str = r#"
+/bin/kill -l >/dev/null || exit 1
+[ ! -e "$ZDOTDIR/.zshenv" ] || echo zdotdir
+[ "$(/usr/bin/locale charmap 2>/dev/null)" = UTF-8 ] || echo locale
+[ -z "$1" ] || [ ! -f "$1/.zshenv" ] ||
+  ! /usr/bin/grep -Eq -e '^[[:space:]]*[^#[:space:]]' -- "$1/.zshenv" || echo zshenv
+[ -z "$2" ] || { [ -w "$2" ] && [ -x "$2" ]; } || echo cache
+[ -z "$3" ] || /usr/bin/sandbox-exec -p "$3" /usr/bin/true >/dev/null 2>&1 || echo sandbox
+cache=$2
+shift 3
+for name do
+  dir=$cache/$name
+  [ -z "$cache" ] || { [ ! -e "$dir" ] && [ ! -L "$dir" ]; } ||
+    { [ -d "$dir" ] && [ ! -L "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]; } || echo cache
+done
+echo complete
+"#;
+
+/// Write-fence profile for the live check, or `None` where Seatbelt does not exist.
+pub(super) fn smoke_profile() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let policy = foreman_runtime::SandboxPolicy::new("/private/tmp", "/private/var/tmp");
+    foreman_runtime::seatbelt::render_seatbelt_profile(&policy).ok()
+}
+
+/// A word that [`LANE_PROBE_SCRIPT`] prints, the problem of the account it stands for, and the fix.
+pub(super) type LaneFinding = (&'static str, &'static str, &'static str);
+
+pub(super) const LANE_FINDINGS: [LaneFinding; 5] = [
+    (
+        "zdotdir",
+        "has a .zshenv in the lane ZDOTDIR, which its lanes run",
+        "remove /var/empty/.zshenv",
+    ),
+    (
+        "locale",
+        "has no UTF-8 locale for the default LC_ALL",
+        "install the locale in docs/isolation.md#lane-shell-environment",
+    ),
+    (
+        "zshenv",
+        "has a ~/.zshenv with commands. Lanes ignore it, but other shells of the account run it",
+        "review and remove .zshenv in the home directory of the account",
+    ),
+    (
+        "cache",
+        "cannot use its cache directory or a toolchain directory in it",
+        "check the account directory setup in docs/isolation.md#per-account-toolchain-caches",
+    ),
+    (
+        "sandbox",
+        "cannot run a write-fenced command with sandbox-exec",
+        "check that /usr/bin/sandbox-exec runs outside any other sandbox",
+    ),
+];
+const INCOMPLETE: LaneFinding = (
+    "incomplete",
+    "did not finish the environment probe",
+    "run foreman doctor again",
+);
+
+fn parse_findings(stdout: &str) -> Vec<LaneFinding> {
+    let reported = |word: &str| stdout.lines().any(|line| line == word);
+    let mut findings = LANE_FINDINGS.to_vec();
+    findings.retain(|&(word, ..)| reported(word));
+    findings.extend((!reported("complete")).then_some(INCOMPLETE));
+    findings
+}
+
 pub(super) struct LaneSudoProbe<'a> {
+    pub(super) primary_user: Option<&'a str>,
+    pub(super) caches_dir: Option<&'a Path>,
+    pub(super) sandbox_profile: Option<String>,
     pub(super) foremand: Option<&'a Path>,
     pub(super) home_of: fn(&str) -> Result<Option<PathBuf>, String>,
     pub(super) timeout: Duration,
 }
 
 impl LaneSudoProbe<'_> {
-    /// Runs the stop-signal helper as `user` in one `sudo` call. With `credentials`, the helper
-    /// runs through `foremand lane-exec`, which first applies the launch rules to the credential
+    /// Runs the stop-signal helper and the environment checks as `user` in one `sudo` call.
+    /// With `credentials`, the helper runs through `foremand lane-exec`, which first applies the launch rules to the credential
     /// file and names the first refused file or key, never a value.
     pub(super) fn check(
         &self,
         user: &str,
         credentials: Option<&RoutedCredentials<'_>>,
         run: impl FnOnce(&str, &[&str], Duration) -> io::Result<BoundedCmdOutput>,
-    ) -> Result<(), LaneProbeFailure> {
+    ) -> Result<Vec<LaneFinding>, LaneProbeFailure> {
         let wrapper = self
             .credential_wrapper(user, credentials)
             .map_err(LaneProbeFailure::Credentials)?;
+        let home = (self.home_of)(user).ok().flatten();
+        let home = home.as_deref().and_then(Path::to_str).unwrap_or_default();
+        let cache = self.cache_dir(user);
+        let cache = cache.as_deref().and_then(Path::to_str).unwrap_or_default();
+        let locale = format!("LC_ALL={LANE_DEFAULT_LC_ALL}");
+        let zdotdir = format!("ZDOTDIR={LANE_ZDOTDIR}");
         let mut args = vec!["-n", "-u", user, "--", "/usr/bin/env", "--"];
+        args.extend([locale.as_str(), zdotdir.as_str()]);
         args.extend(wrapper.iter().map(String::as_str));
-        args.extend(["/bin/kill", "-l"]);
+        args.extend(["/bin/sh", "-c", LANE_PROBE_SCRIPT, "foreman-doctor"]);
+        args.extend([
+            home,
+            cache,
+            self.sandbox_profile.as_deref().unwrap_or_default(),
+        ]);
+        args.extend(LANE_TOOLCHAIN_CACHES.iter().map(|(name, _)| *name));
         match run("/usr/bin/sudo", &args, self.timeout) {
-            Ok(out) if out.status_ok => Ok(()),
+            Ok(out) if out.status_ok => Ok(parse_findings(&out.stdout)),
             Ok(out) if !wrapper.is_empty() && out.code != SUDO_REFUSED => {
                 let reason = out
                     .stderr
@@ -161,6 +252,14 @@ impl LaneSudoProbe<'_> {
             }
             _ => Err(LaneProbeFailure::Sudo),
         }
+    }
+
+    fn cache_dir(&self, user: &str) -> Option<PathBuf> {
+        let account = match self.primary_user {
+            Some(primary) if primary.eq_ignore_ascii_case(user) => LaneAccount::Primary,
+            _ => LaneAccount::Routed,
+        };
+        self.caches_dir.map(|dir| dir.join(account.as_str()))
     }
 
     fn credential_wrapper(
@@ -478,6 +577,149 @@ pub(super) fn probe_lane_root_access(
         let fix = fix.or_else(|| untrusted_ancestor.and_then(workspace_ancestor_repair));
         report(CheckStatus::Fail, failures.join("; "), fix)
     }
+}
+
+pub(super) const PF_ANCHOR_PATH: &str = "/etc/pf.anchors/foreman-lane";
+const PF_RULES_COMMAND: &str = "sudo pfctl -a com.apple/foreman-lane -sr";
+
+/// Audits the lane network rules without root: a note for the report, or a finding. The usual
+/// mode 0600 hides the rules from the founder, so only `pfctl` as root can prove coverage.
+pub(super) fn audit_pf_anchor(
+    path: &Path,
+    owner_uid: u32,
+    users: &[&str],
+) -> Result<String, String> {
+    let shown = path.display();
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(format!("PF anchor {shown} is not installed"));
+        }
+        Err(err) => return Err(format!("cannot inspect PF anchor {shown}: {err}")),
+    };
+    if !meta.is_file() || meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "PF anchor {shown} must be a root-owned file that only root can write"
+        ));
+    }
+    let rules = match fs::read_to_string(path) {
+        Ok(rules) => rules,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(format!(
+                "PF anchor {shown} is installed, confirm its rules with {PF_RULES_COMMAND}"
+            ));
+        }
+        Err(err) => return Err(format!("cannot read PF anchor {shown}: {err}")),
+    };
+    match users.iter().find(|user| !pf_blocks_user(&rules, user)) {
+        Some(user) => Err(format!("PF anchor {shown} has no block rule for {user}")),
+        None => Ok(format!(
+            "PF anchor {shown} has block rules for each account"
+        )),
+    }
+}
+
+/// Whether a `block` rule names `user`, alone or in a `{ … }` list. A quoted string stays inside
+/// one word, and only a backslash continues a rule on the next line, as in `pf.conf(5)`.
+fn pf_blocks_user(rules: &str, user: &str) -> bool {
+    let (mut text, mut quote, mut comment) = (String::new(), None, false);
+    for c in rules.replace("\\\n", " ").chars() {
+        match (quote, c) {
+            (Some(_), ' ' | '\t' | '\n') => text.push('_'),
+            (Some(open), _) => {
+                text.push(c);
+                quote = (c != open).then_some(open);
+            }
+            (_, '\n') => {
+                comment = false;
+                text.push(c);
+            }
+            _ if comment => {}
+            (_, '#') => comment = true,
+            (_, ',') => text.push(' '),
+            (_, '{' | '}') => text.extend([' ', c, ' ']),
+            _ => {
+                quote = matches!(c, '"' | '\'').then_some(c);
+                text.push(c);
+            }
+        }
+    }
+    text.lines().any(|rule| {
+        let words: Vec<_> = rule.split_whitespace().collect();
+        let operand = words.iter().position(|word| *word == "user");
+        let names = match operand.map_or(&[][..], |at| &words[at + 1..]) {
+            ["{", list @ ..] => list.split(|word| *word == "}").next().unwrap_or_default(),
+            ["=", name, ..] | [name, ..] => std::slice::from_ref(name),
+            [] => &[],
+        };
+        words.first() == Some(&"block")
+            && names.iter().enumerate().any(|(at, name)| {
+                name.trim_matches(['"', '\'']) == user && (at == 0 || names[at - 1] != "!=")
+            })
+    })
+}
+
+/// Reports what [`LaneSudoProbe::check`] observed for each account that it could run as.
+pub(super) fn probe_lane_environment(
+    status: Option<&Value>,
+    observed: &[(String, Vec<LaneFinding>)],
+    pf_audit: impl FnOnce(&[&str]) -> Option<Result<String, String>>,
+) -> DoctorCheck {
+    let finding =
+        |severity, detail, fix| check("sandbox", "lane_environment", severity, detail, fix);
+    let skip = |why: &str| finding(CheckStatus::Skip, why.to_owned(), None);
+    let Some(status) = status else {
+        return skip("foremand status unavailable");
+    };
+    let mut problems = Vec::new();
+    let caches_dir = status.get("caches_dir").and_then(Value::as_str);
+    if status.get("seatbelt_write_fence").and_then(Value::as_bool) == Some(true)
+        && caches_dir.is_none()
+    {
+        problems.push((
+            "seatbelt_write_fence is on but caches_root is not set, so lanes cannot write toolchain caches".to_owned(),
+            "set caches_root. See docs/isolation.md#per-account-toolchain-caches".to_owned(),
+        ));
+    }
+    for (user, findings) in observed {
+        for (_, what, fix) in findings {
+            problems.push((format!("{user} {what}"), (*fix).to_owned()));
+        }
+    }
+    let users: Vec<_> = observed.iter().map(|(user, _)| user.as_str()).collect();
+    let mut network = None;
+    if !users.is_empty() {
+        match pf_audit(&users) {
+            Some(Err(problem)) => problems.push((
+                problem,
+                "install the rules in docs/setup.md#lane-network-egress".to_owned(),
+            )),
+            Some(Ok(note)) => network = Some(note),
+            None => {}
+        }
+    }
+    if !problems.is_empty() {
+        let mut findings = observed.iter().flat_map(|(_, findings)| findings);
+        let severity = match findings.any(|(word, ..)| *word == "sandbox") {
+            true => CheckStatus::Fail,
+            false => CheckStatus::Warn,
+        };
+        let (details, fixes): (Vec<_>, Vec<_>) = problems.into_iter().unzip();
+        return finding(severity, details.join("; "), Some(fixes.join("; ")));
+    }
+    if users.is_empty() {
+        return skip("no restricted lane account could be probed");
+    }
+    let detail = format!(
+        "{} lanes default to LC_ALL={LANE_DEFAULT_LC_ALL} and ZDOTDIR={LANE_ZDOTDIR}, with {}{}",
+        users.join(", "),
+        caches_dir.map_or_else(
+            || "no managed caches".to_owned(),
+            |dir| format!("writable caches under {dir}")
+        ),
+        network.map_or_else(String::new, |note| format!("; {note}")),
+    );
+    finding(CheckStatus::Pass, detail, None)
 }
 
 #[cfg(test)]

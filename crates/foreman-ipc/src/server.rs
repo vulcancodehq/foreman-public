@@ -348,6 +348,12 @@ pub trait RpcHandler: Send + Sync + 'static {
         default_max
     }
 
+    /// Reports an admitted connection with the peer UID's live connection count, itself included.
+    fn on_connection_admitted(&self, _peer: PeerCredentials, _active: usize) {}
+
+    /// Reports a connection refused at the per-UID cap.
+    fn on_connection_rejected(&self, _peer: PeerCredentials, _cap: usize) {}
+
     /// Invoked once when the server stops accepting new connections and begins draining.
     fn on_shutdown(&self) {}
 
@@ -363,17 +369,18 @@ pub trait RpcHandler: Send + Sync + 'static {
 struct PerUidLimiter(Mutex<HashMap<u32, usize>>);
 
 impl PerUidLimiter {
-    fn try_acquire(self: &Arc<Self>, uid: u32, cap: usize) -> Option<PerUidPermit> {
+    fn try_acquire(self: &Arc<Self>, uid: u32, cap: usize) -> Option<(PerUidPermit, usize)> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let count = map.entry(uid).or_insert(0);
         if *count >= cap.max(1) {
             return None;
         }
         *count += 1;
-        Some(PerUidPermit {
+        let permit = PerUidPermit {
             uid,
             limiter: Arc::clone(self),
-        })
+        };
+        Some((permit, *count))
     }
 }
 
@@ -611,15 +618,17 @@ impl ConnectionServer {
         let cap = self
             .handler
             .max_connections_for_peer(peer, config.max_connections_per_uid);
-        let Some(uid_permit) = self.uid_limiter.try_acquire(peer.uid, cap) else {
+        let Some((uid_permit, active)) = self.uid_limiter.try_acquire(peer.uid, cap) else {
             tracing::warn!(
                 uid = peer.uid,
                 cap,
                 "per-UID Unix RPC connection limit reached"
             );
+            self.handler.on_connection_rejected(peer, cap);
             return;
         };
         guarded._uid = Some(uid_permit);
+        self.handler.on_connection_admitted(peer, active);
         let mut guarded = guarded.map(|stream| {
             let (reader, writer) = stream.into_split();
             RpcConnection {
@@ -857,7 +866,7 @@ mod tests {
         let lim = Arc::new(PerUidLimiter(Mutex::new(HashMap::new())));
         for (with_uid, mapped) in [(false, false), (true, false), (true, true)] {
             let freed = Arc::new(AtomicBool::new(false));
-            let _uid = with_uid.then(|| lim.try_acquire(7, 1).unwrap());
+            let _uid = with_uid.then(|| lim.try_acquire(7, 1).unwrap().0);
             let _global = Arc::clone(&sem).try_acquire_owned().unwrap();
             let g = GuardedConn {
                 _uid,

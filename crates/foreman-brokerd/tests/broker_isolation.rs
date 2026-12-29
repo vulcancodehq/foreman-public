@@ -956,6 +956,54 @@ async fn enforces_connection_caps_frame_size_cap_and_stalled_frame_timeout() {
 }
 
 #[tokio::test]
+async fn connection_stats_keep_the_peak_and_never_leak_active_slots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (uid, cap) in [(UID_LANE_PRIMARY, 2), (UID_FOUNDER, 3)] {
+        let harness = IsolationBroker::start_with_limits(
+            BrokerServerLimits {
+                max_connections_per_uid: 3,
+                max_lane_connections_per_uid: 2,
+                ..BrokerServerLimits::default()
+            },
+            uid,
+        );
+        let stats = || harness.broker.service().connection_stats(uid);
+        let open = || async {
+            let mut stream = UnixStream::connect(harness.broker.socket_path())
+                .await
+                .unwrap();
+            let ping = RpcRequest::new("broker.ping", Value::Null);
+            write_json_frame(&mut stream, &ping, 1024).await.unwrap();
+            let reply = FrameReader::new()
+                .read_json_frame::<RpcResponse, _>(&mut stream, 65_536)
+                .await;
+            assert!(reply.unwrap().unwrap().is_ok());
+            stream
+        };
+        for round in 1..=3 {
+            let mut held = Vec::new();
+            for n in 1..=cap {
+                held.push(open().await);
+                assert_eq!(stats().peak, if round == 1 { n } else { cap });
+            }
+            harness
+                .expect_connection_refused_as(uid, "broker.ping", Value::Null)
+                .await;
+            assert_eq!((stats().peak, stats().rejected), (cap, round));
+            for (n, mut stream) in held.into_iter().enumerate() {
+                if n == 0 {
+                    stream.write_all(&[0x00, 0x00]).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+            }
+        }
+        harness.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn prunes_expired_revocations_and_paginates_7500_active_revocations_within_256kib() {
     let harness = IsolationBroker::start();
     let now = harness.clock.now_unix();

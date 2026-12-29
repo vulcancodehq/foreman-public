@@ -92,6 +92,11 @@ const SCRUBBED_LANE_ENV_EXACT: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "FOREMAN_SEATBELT_ACTIVE",
 ];
 
 #[derive(Debug, Clone, Copy)]

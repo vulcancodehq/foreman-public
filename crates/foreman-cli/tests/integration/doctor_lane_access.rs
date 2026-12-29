@@ -20,10 +20,28 @@ fn identity(uid: u32) -> LaneIdentity {
 
 fn sudo_probe(foremand: Option<&Path>) -> LaneSudoProbe<'_> {
     LaneSudoProbe {
+        primary_user: Some("primary"),
+        caches_dir: Some(Path::new("/srv/caches")),
+        sandbox_profile: Some("(profile)".to_owned()),
         foremand,
         home_of: |_| Ok(Some("/Users/lane".into())),
         timeout: Duration::ZERO,
     }
+}
+
+/// Splits the arguments after `env --` into the credential wrapper and the lane cache directory.
+fn probe_parts<'a>(args: &[&'a str]) -> (String, &'a str) {
+    let locale = format!("LC_ALL={LANE_DEFAULT_LC_ALL}");
+    let zdotdir = format!("ZDOTDIR={LANE_ZDOTDIR}");
+    assert_eq!(args[..2], [locale.as_str(), zdotdir.as_str()]);
+    let shell = args.iter().position(|arg| *arg == "/bin/sh").unwrap();
+    let [_, _, script, _, home, cache, profile, ref names @ ..] = args[shell..] else {
+        panic!("unexpected probe {args:?}");
+    };
+    assert_eq!(script, LANE_PROBE_SCRIPT);
+    assert_eq!((home, profile), ("/Users/lane", "(profile)"));
+    assert!(LANE_TOOLCHAIN_CACHES.iter().map(|(name, _)| name).eq(names));
+    (args[2..shell].join(" "), cache)
 }
 
 fn current_identity() -> LaneIdentity {
@@ -149,14 +167,13 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
             },
             |user, credentials| {
                 calls.borrow_mut().push(user.to_owned());
-                sudo_probe(Some(Path::new("/opt/foremand"))).check(
-                    user,
-                    credentials,
-                    |program, args, _| {
+                sudo_probe(Some(Path::new("/opt/foremand")))
+                    .check(user, credentials, |program, args, _| {
                         assert_eq!(program, "/usr/bin/sudo");
                         assert_eq!(args[..6], ["-n", "-u", user, "--", "/usr/bin/env", "--"]);
-                        let helper_args = if user == "primary" { 0 } else { 6 };
-                        assert_eq!(args[6 + helper_args..], ["/bin/kill", "-l"]);
+                        let (wrapper, cache) = probe_parts(&args[6..]);
+                        assert_eq!(wrapper.is_empty(), user == "primary");
+                        assert_eq!(cache, format!("/srv/caches/{user}"));
                         let status_ok = user != "routed" || sudo;
                         Ok(BoundedCmdOutput {
                             status_ok,
@@ -164,8 +181,8 @@ fn restricted_doctor_probes_sudo_once_per_installed_account_and_checks_each_requ
                             stdout: String::new(),
                             stderr: String::new(),
                         })
-                    },
-                )
+                    })
+                    .map(drop)
             },
             |user, root| {
                 if user.uid == 1002 && inaccessible.is_some_and(|path| root.path == Path::new(path))
@@ -206,9 +223,9 @@ fn routed_credentials_are_checked_inside_the_single_sudo_probe() {
     const PRIMARY: &str = "must not set OPENAI_API_KEY, which belongs to a primary account";
     const REFUSED: &str = "model credential file /Users/lane/m.json: ACME_KEY is required";
     let keys = BTreeSet::from(["ACME_KEY".to_owned(), "OPENROUTER_API_KEY".to_owned()]);
-    let kill = "/bin/kill -l";
-    let unkeyed = "/opt/foremand lane-exec --home /Users/lane --provider-keys-only -- /bin/kill -l";
-    let keyed = "/opt/foremand lane-exec --home /Users/lane --required-credential ACME_KEY=ACME_KEY --required-credential OPENROUTER_API_KEY=OPENROUTER_API_KEY -- /bin/kill -l";
+    let kill = "";
+    let unkeyed = "/opt/foremand lane-exec --home /Users/lane --provider-keys-only --";
+    let keyed = "/opt/foremand lane-exec --home /Users/lane --required-credential ACME_KEY=ACME_KEY --required-credential OPENROUTER_API_KEY=OPENROUTER_API_KEY --";
     let refusal = format!("foremand: {REFUSED}\n");
     let refused_primary = format!("foremand: {PRIMARY}\n");
     let two = &["primary", "routed"][..];
@@ -328,21 +345,23 @@ fn routed_credentials_are_checked_inside_the_single_sudo_probe() {
             |user| Ok((user == "primary" || installed).then(|| identity(1001))),
             |user, credentials| {
                 let foremand = foremand.then_some(Path::new("/opt/foremand"));
-                sudo_probe(foremand).check(user, credentials, |_, args, _| {
-                    assert_eq!(args[..6], ["-n", "-u", user, "--", "/usr/bin/env", "--"]);
-                    calls.borrow_mut().push(args[6..].join(" "));
-                    let (code, stderr) = if user == "routed" {
-                        routed_exit
-                    } else {
-                        (0, "")
-                    };
-                    Ok(BoundedCmdOutput {
-                        status_ok: code == 0,
-                        code,
-                        stdout: String::new(),
-                        stderr: stderr.to_owned(),
+                sudo_probe(foremand)
+                    .check(user, credentials, |_, args, _| {
+                        assert_eq!(args[..6], ["-n", "-u", user, "--", "/usr/bin/env", "--"]);
+                        calls.borrow_mut().push(probe_parts(&args[6..]).0);
+                        let (code, stderr) = if user == "routed" {
+                            routed_exit
+                        } else {
+                            (0, "")
+                        };
+                        Ok(BoundedCmdOutput {
+                            status_ok: code == 0,
+                            code,
+                            stdout: String::new(),
+                            stderr: stderr.to_owned(),
+                        })
                     })
-                })
+                    .map(drop)
             },
             |_, _| PathAccess::Accessible,
         );
@@ -535,4 +554,57 @@ fn lane_path_access_is_independent_of_founder_write_trust() {
             root.path.display()
         );
     }
+}
+
+#[test]
+fn lane_probe_script_reports_each_environment_problem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [caches, missing, locked] = ["caches", "missing", "locked"].map(|dir| tmp.path().join(dir));
+    fs::create_dir_all(caches.join("primary")).unwrap();
+    let gopath = locked.join("primary/gopath");
+    fs::create_dir_all(&gopath).unwrap();
+    fs::set_permissions(&gopath, fs::Permissions::from_mode(0o000)).unwrap();
+    let root = Uid::effective().is_root();
+    let unreadable: &[&str] = if root { &[] } else { &["cache"] };
+    let comments = Some("# note\n\n  # indented\n");
+    let export = Some("# note\nexport PROSPECTOR_DATABASE_PORT=1\n");
+    for (zshenv, caches_dir, profile, expected) in [
+        (None, None, None, &[][..]),
+        (comments, Some(&caches), None, &[]),
+        (export, Some(&caches), None, &["zshenv"]),
+        (None, Some(&missing), None, &["cache"]),
+        (None, Some(&locked), None, unreadable),
+        (None, None, Some("(invalid"), &["sandbox"]),
+    ] {
+        let startup = tmp.path().join(".zshenv");
+        let _ = fs::remove_file(&startup);
+        if let Some(text) = zshenv {
+            fs::write(&startup, text).unwrap();
+        }
+        let probe = LaneSudoProbe {
+            caches_dir: caches_dir.map(|dir| dir.as_path()),
+            sandbox_profile: profile.map(str::to_owned),
+            home_of: |_| Ok(None),
+            ..sudo_probe(None)
+        };
+        let findings = probe.check("PRIMARY", None, |_, sudo_args, _| {
+            let mut own: Vec<_> = sudo_args[5..].iter().map(|arg| (*arg).to_owned()).collect();
+            let home_arg = own.len() - 3 - LANE_TOOLCHAIN_CACHES.len();
+            assert_eq!(own[home_arg], "");
+            own[home_arg] = tmp.path().to_str().unwrap().to_owned();
+            let out = std::process::Command::new("/usr/bin/env")
+                .args(own)
+                .output()?;
+            Ok(BoundedCmdOutput {
+                status_ok: out.status.success(),
+                code: out.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::new(),
+            })
+        });
+        let mut words: Vec<_> = findings.unwrap().iter().map(|found| found.0).collect();
+        words.retain(|word| *word != "locale");
+        assert_eq!(words, expected, "{zshenv:?} {caches_dir:?}");
+    }
+    assert_eq!(parse_findings("zshenv\n"), [LANE_FINDINGS[2], INCOMPLETE]);
 }

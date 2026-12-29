@@ -276,9 +276,9 @@ impl TrackerDeltaClient for GitHubDeltaClient {
     fn fetch_issue_relations<'a>(
         &'a self,
         slug: &'a RepoSlug,
-        open_issues: &'a [u64],
+        issues: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
-        Box::pin(self.hydrate_relations(slug, open_issues))
+        Box::pin(self.hydrate_relations(slug, issues))
     }
 
     fn fetch_pull_files<'a>(

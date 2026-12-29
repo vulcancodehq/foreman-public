@@ -1,15 +1,16 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use foreman_contract::health::WorkflowFile;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_github::RateLimitGovernor;
+use foreman_protocol::IssueRelationKind;
 use foreman_runtime::BoxFuture;
 use foreman_store::IssueRelation;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ForemandResult;
-use crate::snapshot_builder::RelationCompleteness;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaFetchOutcome<T> {
@@ -53,18 +54,57 @@ pub struct DeltaPullMergeState {
     pub status: String,
 }
 
+/// The default is an answer in which nothing was fetched in full.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HydratedRelations {
     pub relations: Vec<IssueRelation>,
-    pub completeness: RelationCompleteness,
+    fetched: FetchedRelations,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchedRelations {
+    Requested,
+    Only(HashSet<(u64, IssueRelationKind)>),
+}
+
+impl Default for FetchedRelations {
+    fn default() -> Self {
+        Self::Only(HashSet::new())
+    }
 }
 
 impl HydratedRelations {
+    /// Both kinds of relations of every requested issue.
     pub fn complete(relations: Vec<IssueRelation>) -> Self {
         Self {
             relations,
-            completeness: RelationCompleteness::complete(),
+            fetched: FetchedRelations::Requested,
         }
+    }
+
+    /// Relations of which only the issues and kinds in `fetched` were returned in full.
+    pub fn partial(
+        relations: Vec<IssueRelation>,
+        fetched: HashSet<(u64, IssueRelationKind)>,
+    ) -> Self {
+        Self {
+            relations,
+            fetched: FetchedRelations::Only(fetched),
+        }
+    }
+
+    pub(super) fn into_fetched(
+        self,
+        requested: &[u64],
+    ) -> (HashSet<(u64, IssueRelationKind)>, Vec<IssueRelation>) {
+        let fetched = match self.fetched {
+            FetchedRelations::Only(fetched) => fetched,
+            FetchedRelations::Requested => requested
+                .iter()
+                .flat_map(|&issue| IssueRelation::KINDS.map(|kind| (issue, kind)))
+                .collect(),
+        };
+        (fetched, self.relations)
     }
 }
 
@@ -146,7 +186,7 @@ pub trait TrackerDeltaClient: Send + Sync {
     fn fetch_issue_relations<'a>(
         &'a self,
         slug: &'a RepoSlug,
-        open_issues: &'a [u64],
+        issues: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>>;
 
     fn fetch_pull_files<'a>(

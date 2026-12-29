@@ -8,7 +8,7 @@ use foreman_contract::config::parse_config;
 use foreman_contract::health::detect_release_source;
 use foreman_git::RepoSlug;
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
-use foreman_store::{IssueRecord, IssueRelation, PrFilesUpdate, PullRecord, RepoRecord};
+use foreman_store::{IssueRecord, PrFilesUpdate, PullRecord, RepoRecord};
 use tracing::{info, warn};
 
 use crate::core::{DaemonCore, WeakLockMap, quota_reset};
@@ -20,13 +20,15 @@ use crate::snapshot_builder::RelationCompleteness;
 use super::visual_qa::{DefaultHead, reconcile_default_visual_qa};
 use super::watch::rate_limit::reconcile_rate_limits;
 use super::{
-    DeltaFetchOutcome, RepoConfigRead, SyncContext, TrackerDeltaClient, is_zero_sha, sync_sha,
-    valid_candidate,
+    DeltaFetchOutcome, HydratedRelations, RepoConfigRead, SyncContext, TrackerDeltaClient,
+    is_zero_sha, sync_sha, valid_candidate,
 };
 
 use self::pulls::SyncPullsOutcome;
 
 const RELATION_REFRESH_INTERVAL_SECS: i64 = 300;
+/// How far GitHub's clock may lag foremand's when an issue's time is compared with the last sync.
+const ISSUE_CHANGE_SKEW_SECS: i64 = 60;
 const MAIN_HEALTH_REFRESH_INTERVAL_SECS: i64 = 300;
 const MAX_MAIN_HEALTH_READS: usize = 3;
 
@@ -205,7 +207,7 @@ impl DeltaSyncer {
         self.hydrate_open_pulls(pass, &record, &open, refresh_files)
             .await?;
         let (relations_hydrated, relation_completeness) =
-            self.sync_relations(pass, issues.not_modified).await?;
+            self.sync_relations(pass, &issues).await?;
 
         self.reconcile_default_branch(pass, &record, branch?)
             .await?;
@@ -462,9 +464,18 @@ impl DeltaSyncer {
             return Ok(SyncIssuesOutcome {
                 not_modified: true,
                 upserted: 0,
+                changed: HashSet::new(),
                 etag: repo.etag_issues.clone(),
             });
         };
+        let since = repo
+            .last_sync_at
+            .map_or(i64::MIN, |last| last.saturating_sub(ISSUE_CHANGE_SKEW_SECS));
+        let mut changed: HashSet<_> = items
+            .iter()
+            .filter(|issue| issue.updated_at <= 0 || issue.updated_at >= since)
+            .map(|issue| issue.number)
+            .collect();
         let records: Vec<_> = items
             .into_iter()
             .map(|issue| IssueRecord {
@@ -483,8 +494,14 @@ impl DeltaSyncer {
         let upserted = records.len();
         let mut all_stored = Ok(());
         for issue in records {
+            let number = issue.number;
             match store_fetched_issue(core, issue).await {
-                Ok(Some(kind)) => pass.found.add(kind, 1),
+                Ok(Some(finding)) => {
+                    changed.insert(number);
+                    if let Some(kind) = finding {
+                        pass.found.add(kind, 1);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => all_stored = all_stored.and(Err(error)),
             }
@@ -493,14 +510,18 @@ impl DeltaSyncer {
         Ok(SyncIssuesOutcome {
             not_modified: false,
             upserted,
+            changed,
             etag,
         })
     }
 
+    /// Reads the relations of the open issues in `issues`. When a repair is due it reads every open
+    /// issue, because GitHub need not report a relation change as an issue change. An issue that
+    /// opens meanwhile leaves the relations incomplete.
     async fn sync_relations(
         &self,
         pass: &mut SyncPass<'_>,
-        issues_not_modified: bool,
+        issues: &SyncIssuesOutcome,
     ) -> ForemandResult<(bool, RelationCompleteness)> {
         let (core, slug) = (&pass.ctx.core, pass.slug);
         let name = slug.as_str();
@@ -512,53 +533,58 @@ impl DeltaSyncer {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .is_none_or(|&last| interval_elapsed(last, now, RELATION_REFRESH_INTERVAL_SECS));
-        let complete = completeness.is_fully_complete();
-        if issues_not_modified && complete && !refresh_due && !pass.recovering {
+        let repair = refresh_due || pass.recovering || !completeness.is_fully_complete();
+        if !repair && issues.changed.is_empty() {
             return Ok((false, completeness));
         }
-        let open_nums: Vec<u64> = core
-            .store
-            .list_issues(name, Some("open"))
-            .await?
+        let open = core.store.list_issues(name, Some("open")).await?;
+        let (requested, skipped): (Vec<u64>, Vec<u64>) = open
             .into_iter()
-            .map(|i| i.number)
-            .collect();
-        let hydrated = self.client.fetch_issue_relations(slug, &open_nums).await?;
-        for (complete, kind, change) in [
-            (
-                hydrated.completeness.sub_issues_complete,
-                IssueRelationKind::SubIssue,
-                "sub_issue_changed",
-            ),
-            (
-                hydrated.completeness.blocked_by_complete,
-                IssueRelationKind::BlockedBy,
-                "blocked_by_changed",
-            ),
-        ] {
-            if !complete {
-                continue;
+            .map(|issue| issue.number)
+            .partition(|number| repair || issues.changed.contains(number));
+        let read = core.store.begin_relation_read(name);
+        let hydrate = repair || !requested.is_empty();
+        let hydrated = if hydrate {
+            self.client.fetch_issue_relations(slug, &requested).await?
+        } else {
+            HydratedRelations::complete(Vec::new())
+        };
+        let (fetched, relations) = hydrated.into_fetched(&requested);
+        let applied = core
+            .store
+            .apply_relation_read(read, fetched, relations)
+            .await?;
+        let completeness = applied.map_or_else(RelationCompleteness::default, |applied| {
+            for relation in applied.changed {
+                if requested.contains(&relation.parent_or_blocked) {
+                    let change = match relation.kind {
+                        IssueRelationKind::SubIssue => "sub_issue_changed",
+                        IssueRelationKind::BlockedBy => "blocked_by_changed",
+                    };
+                    pass.found.add(change, 1);
+                }
             }
-            let of_kind = |r: &&IssueRelation| r.kind == kind;
-            let fetched: HashSet<_> = hydrated.relations.iter().filter(of_kind).copied().collect();
-            let mut stored = core.store.list_issue_relations(name, Some(kind)).await?;
-            stored.retain(|r| open_nums.contains(&r.parent_or_blocked));
-            let stored = stored.into_iter().collect();
-            pass.found
-                .add(change, fetched.symmetric_difference(&stored).count());
-            core.replace_issue_relations_for_kind(name, kind, fetched.into_iter().collect())
-                .await?;
-        }
-        core.set_relation_completeness(name, hydrated.completeness);
-        if hydrated.completeness.is_fully_complete() {
+            let missed: HashSet<_> = applied
+                .unread
+                .into_iter()
+                .filter(|(issue, _)| skipped.binary_search(issue).is_err())
+                .map(|(_, kind)| kind)
+                .collect();
+            RelationCompleteness {
+                sub_issues_complete: !missed.contains(&IssueRelationKind::SubIssue),
+                blocked_by_complete: !missed.contains(&IssueRelationKind::BlockedBy),
+            }
+        });
+        core.set_relation_completeness(name, completeness);
+        if !completeness.is_fully_complete() {
+            pass.ctx.owe_recovery(name);
+        } else if repair {
             self.last_relation_refresh
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(name.to_owned(), now);
-        } else {
-            pass.ctx.owe_recovery(name);
         }
-        Ok((true, hydrated.completeness))
+        Ok((hydrate, completeness))
     }
 
     pub(super) async fn refresh_pull_files(
@@ -618,6 +644,9 @@ impl DeltaSyncer {
 struct SyncIssuesOutcome {
     not_modified: bool,
     upserted: usize,
+    /// Issues that GitHub changed since the last sync, including those a webhook already stored,
+    /// and older ones whose stored version was missing or outdated.
+    changed: HashSet<u64>,
     etag: Option<String>,
 }
 
@@ -663,11 +692,12 @@ async fn refresh_sync_catalog(pass: &SyncPass<'_>, record: &RepoRecord) -> Forem
     Ok(())
 }
 
-/// Returns the kind of change, or `None` if the stored issue was newer or already said the same.
+/// Returns `None` if the stored issue was newer or the same version. Otherwise returns the kind of
+/// change, if the version changed anything that foremand stores.
 async fn store_fetched_issue(
     core: &DaemonCore,
     issue: IssueRecord,
-) -> ForemandResult<Option<&'static str>> {
+) -> ForemandResult<Option<Option<&'static str>>> {
     let (repo, number) = (issue.repo.clone(), issue.number);
     let replaced = Arc::new(Mutex::new(None));
     let compared = Arc::clone(&replaced);
@@ -681,8 +711,9 @@ async fn store_fetched_issue(
     };
     let replaced = replaced.lock().unwrap_or_else(|e| e.into_inner()).take();
     Ok(match replaced {
-        None => Some("issue_new"),
-        Some(old) => issue_differs(&old, &stored).then_some("issue_changed"),
+        None => Some(Some("issue_new")),
+        Some(old) if issue_differs(&old, &stored) => Some(Some("issue_changed")),
+        Some(old) => (old.updated_at != stored.updated_at).then_some(None),
     })
 }
 
@@ -769,7 +800,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::ingress::{DeltaIssue, DeltaPull, HydratedRelations};
+    use crate::ingress::{DeltaIssue, DeltaPull};
     use crate::test_support::{InertDeltaClient, WhClient, test_daemon_config};
     use crate::{ForemandBuilder, ForemandDaemon, InMemoryBrokerClient};
 

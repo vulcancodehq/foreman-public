@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
 use foreman_store::PullMergeStatusUpdate;
 use foreman_store::test_support::{
@@ -257,4 +259,207 @@ async fn recursive_cte_500_issue_tree_uses_covering_index() {
     assert_eq!(all_descendants, expected);
 
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_relation_read_replaces_what_it_fetched_and_what_closed_issues_hold() {
+    let store = TempStore::open().unwrap();
+    let (sub, blk) = (IssueRelationKind::SubIssue, IssueRelationKind::BlockedBy);
+    let seeded = [(1, 11, sub), (1, 12, blk), (2, 21, sub), (2, 22, blk)];
+    let ended = [(3, 1, sub), (3, 32, blk), (9, 91, sub)];
+    let all = [(1, sub), (1, blk), (2, sub), (2, blk)];
+    for repo in ["org/one", "org/two"] {
+        store.upsert_repo(make_repo(repo)).await.unwrap();
+        for (number, state) in [(1, "open"), (2, "open"), (3, "closed")] {
+            let issue = make_issue(repo, number, state);
+            store.upsert_issue(issue).await.unwrap();
+        }
+    }
+    let edges = |edges: &[(u64, u64, IssueRelationKind)]| -> Vec<_> {
+        let edges = edges.iter();
+        edges.map(|&(p, c, k)| make_relation(p, c, k)).collect()
+    };
+    for (case, fetched, relations, expected) in [
+        ("nothing", vec![], vec![(1, 13, sub)], seeded.to_vec()),
+        (
+            "no sub-issues",
+            vec![(1, sub)],
+            vec![],
+            seeded[1..].to_vec(),
+        ),
+        (
+            "no blockers",
+            vec![(1, blk)],
+            vec![],
+            vec![seeded[0], seeded[2], seeded[3]],
+        ),
+        (
+            "a closed issue, unfetched edges and bad numbers",
+            vec![(1, sub), (2, blk), (3, sub)],
+            vec![
+                (1, 13, sub),
+                (1, 0, sub),
+                (1, u64::MAX, sub),
+                (1, 14, blk),
+                (2, 22, blk),
+                (2, 23, sub),
+                (3, 33, sub),
+            ],
+            vec![(1, 13, sub), seeded[1], seeded[2], seeded[3]],
+        ),
+        (
+            "every open issue",
+            all.to_vec(),
+            vec![(2, 24, blk)],
+            vec![(2, 24, blk)],
+        ),
+    ] {
+        for repo in ["org/one", "org/two"] {
+            let stored = edges(&[&seeded[..], &ended].concat());
+            store.replace_issue_relations(repo, stored).await.unwrap();
+        }
+        let read = store.begin_relation_read("org/one");
+        let applied = store
+            .apply_relation_read(read, fetched.iter().copied().collect(), edges(&relations))
+            .await
+            .unwrap()
+            .unwrap();
+        let unread: HashSet<_> = applied.unread.into_iter().collect();
+        let missed = all.into_iter().filter(|owner| !fetched.contains(owner));
+        assert_eq!(unread, missed.collect(), "{case}");
+        let stored = store.list_issue_relations("org/one", None).await.unwrap();
+        let stored: HashSet<_> = stored.into_iter().collect();
+        assert_eq!(stored, edges(&expected).into_iter().collect(), "{case}");
+        let other = store.list_issue_relations("org/two", None).await.unwrap();
+        assert_eq!(other.len(), seeded.len() + ended.len(), "{case}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_relation_read_undoes_no_newer_edge_write_or_newer_read() {
+    let store = TempStore::open().unwrap();
+    store.upsert_repo(make_repo("org/one")).await.unwrap();
+    let live = make_issue("org/one", 1, "open");
+    store.upsert_issue(live.clone()).await.unwrap();
+    for kind in [IssueRelationKind::SubIssue, IssueRelationKind::BlockedBy] {
+        let edge = |child| make_relation(1, child, kind);
+        let fetched = || HashSet::from([(1, kind)]);
+        let stored = async || {
+            let stored = store.list_issue_relations("org/one", Some(kind)).await;
+            let stored = stored.unwrap().into_iter();
+            stored.map(|r| r.child_or_blocker).collect::<Vec<_>>()
+        };
+        for child in [10, 11, 12] {
+            store
+                .upsert_issue_relation("org/one", edge(child))
+                .await
+                .unwrap();
+        }
+        let refused = store.begin_relation_read("org/one");
+        let stale = store.begin_relation_read("org/one");
+        store
+            .delete_issue_relation("org/one", 1, 10, kind)
+            .await
+            .unwrap();
+        for child in [11, 13] {
+            store
+                .upsert_issue_relation("org/one", edge(child))
+                .await
+                .unwrap();
+        }
+        store
+            .store_issue_with_relations(live.clone(), vec![edge(14)], None)
+            .await
+            .unwrap();
+        let newer = store.begin_relation_read("org/one");
+        let answer = vec![edge(10), edge(15)];
+        let applied = store
+            .apply_relation_read(stale, fetched(), answer.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let changed: HashSet<_> = applied.changed.into_iter().collect();
+        assert_eq!(changed, HashSet::from([edge(12), edge(15)]));
+        assert_eq!(stored().await, [11, 13, 14, 15]);
+
+        let applied = store
+            .apply_relation_read(refused, fetched(), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(applied, None);
+        assert_eq!(stored().await, [11, 13, 14, 15]);
+
+        store
+            .apply_relation_read(newer, fetched(), answer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored().await, [10, 15], "it began after the writes");
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_relation_write_that_rolls_back_leaves_an_earlier_read_valid() {
+    let (repo, kind) = ("org/one", IssueRelationKind::BlockedBy);
+    let edge = |child| make_relation(1, child, kind);
+    let fetched = || HashSet::from([(1, kind)]);
+    let abort = "SELECT RAISE(ABORT, 'injected')";
+    let unfinished = "INSERT INTO unfinished VALUES (1)";
+    for (failure, action) in [("statement", abort), ("commit", unfinished)] {
+        for writer in ["read", "upsert", "delete", "live issue"] {
+            let case = format!("{writer}: {failure}");
+            let store = TempStore::open().unwrap();
+            store.upsert_repo(make_repo(repo)).await.unwrap();
+            let live = make_issue(repo, 1, "open");
+            store.upsert_issue(live.clone()).await.unwrap();
+            let seeded = vec![edge(10)];
+            let seed = store.replace_issue_relations(repo, seeded.clone());
+            seed.await.unwrap();
+            let earlier = store.begin_relation_read(repo);
+            let newer = store.begin_relation_read(repo);
+            let run = async |sql: String| {
+                let batch = store.write_conn(move |conn| Ok(conn.execute_batch(&sql)?));
+                batch.await.unwrap();
+            };
+            run(format!(
+                "CREATE TEMP TABLE finished (id INTEGER PRIMARY KEY);
+                 CREATE TEMP TABLE unfinished
+                     (id REFERENCES finished (id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON main.issue_relations
+                 BEGIN {action}; END;
+                 CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON main.issue_relations
+                 BEGIN {action}; END;"
+            ))
+            .await;
+            let failed = match writer {
+                "read" => {
+                    let read = store.apply_relation_read(newer, fetched(), vec![edge(11)]);
+                    read.await.err()
+                }
+                "upsert" => store.upsert_issue_relation(repo, edge(11)).await.err(),
+                "delete" => store.delete_issue_relation(repo, 1, 10, kind).await.err(),
+                _ => {
+                    let write = store.store_issue_with_relations(live, vec![edge(11)], None);
+                    write.await.err()
+                }
+            };
+            assert!(failed.is_some(), "{case}");
+            let stored = store.list_issue_relations(repo, None).await.unwrap();
+            assert_eq!(stored, seeded, "{case}");
+
+            run("DROP TRIGGER fail_insert; DROP TRIGGER fail_delete;".into()).await;
+            let mut answer = vec![edge(11)];
+            answer.retain(|_| writer != "delete");
+            let applied = store
+                .apply_relation_read(earlier, fetched(), answer.clone())
+                .await
+                .unwrap();
+            assert!(applied.is_some(), "{case}");
+            let stored = store.list_issue_relations(repo, None).await.unwrap();
+            assert_eq!(stored, answer, "{case}");
+            store.shutdown().await.unwrap();
+        }
+    }
 }

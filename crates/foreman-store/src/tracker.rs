@@ -2,11 +2,11 @@
 //! and pull requests persistence.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use foreman_protocol::{IssueRelationKind, MergeableLocal, WatchEvent};
-use rusqlite::{Connection, Row, Transaction, params};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
@@ -78,19 +78,70 @@ impl IssueRecord {
     }
 }
 
-/// How often each issue was written since the store opened. Only the writer changes or reads it, so
-/// a count and a row read together always match.
+/// How often each issue was written since the store opened, and which relations were. Only the
+/// writer changes the counts or reads them, so a count and a row read together always match.
 #[derive(Debug, Default)]
-pub(crate) struct IssueChanges(Mutex<HashMap<(String, u64), u64>>);
+pub(crate) struct IssueChanges {
+    issues: Mutex<HashMap<(String, u64), u64>>,
+    relations: Mutex<RelationWrites>,
+}
+
+/// The order of relation reads and single-edge writes since the store opened.
+#[derive(Debug, Default)]
+struct RelationWrites {
+    last: u64,
+    by_repo: HashMap<String, RepoRelationWrites>,
+}
+
+#[derive(Debug, Default)]
+struct RepoRelationWrites {
+    /// When the newest applied read began. Older reads are refused.
+    newest_read: u64,
+    /// Edges written since then, including ones that were deleted or already present.
+    edges: HashMap<IssueRelation, u64>,
+}
+
+impl RelationWrites {
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn repo(&mut self, repo: &str) -> &mut RepoRelationWrites {
+        self.by_repo.entry(repo.to_owned()).or_default()
+    }
+}
+
+/// When a read of relations from GitHub began, relative to other reads and to relation writes.
+#[derive(Debug)]
+pub struct RelationRead {
+    repo: String,
+    begun: u64,
+}
+
+/// What [`Store::apply_relation_read`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedRelationRead {
+    /// The edges added or removed.
+    pub changed: Vec<IssueRelation>,
+    /// Open issues, with the kind of relations that the read did not fetch in full.
+    pub unread: Vec<(u64, IssueRelationKind)>,
+}
 
 impl IssueChanges {
+    fn relations(&self) -> MutexGuard<'_, RelationWrites> {
+        self.relations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn count(&self, repo: &str, number: u64) -> u64 {
-        let counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let counts = self.issues.lock().unwrap_or_else(PoisonError::into_inner);
         counts.get(&(repo.to_owned(), number)).copied().unwrap_or(0)
     }
 
     fn record(&self, repo: &str, number: u64) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.issues.lock().unwrap_or_else(PoisonError::into_inner);
         *counts.entry((repo.to_owned(), number)).or_default() += 1;
     }
 }
@@ -128,6 +179,9 @@ pub struct IssueRelation {
 }
 
 impl IssueRelation {
+    pub const KINDS: [IssueRelationKind; 2] =
+        [IssueRelationKind::SubIssue, IssueRelationKind::BlockedBy];
+
     fn from_row(row: &Row<'_>) -> StoreResult<Self> {
         Ok(Self {
             parent_or_blocked: row.get_u64(0, "issue_relations.parent_or_blocked")?,
@@ -340,12 +394,13 @@ impl Store {
         relations: Vec<IssueRelation>,
         tied: Option<IssueSnapshot>,
     ) -> StoreResult<IssueVersionWrite> {
-        let changes = Arc::clone(self.issue_changes());
-        self.write_tx(move |tx| {
-            let current = Self::issue_snapshot_on(tx, &changes, &issue.repo, issue.number)?;
-            let write = match settle_issue(tx, &changes, current, issue.clone())? {
+        let repo = issue.repo.clone();
+        let written = relations.clone();
+        let store = move |tx: &Transaction<'_>, changes: &IssueChanges| {
+            let current = Self::issue_snapshot_on(tx, changes, &issue.repo, issue.number)?;
+            let write = match settle_issue(tx, changes, current, issue.clone())? {
                 IssueVersionWrite::Undecided(current) if tied.as_ref() == Some(&current) => {
-                    write_issue(tx, &changes, &issue)?;
+                    write_issue(tx, changes, &issue)?;
                     IssueVersionWrite::Stored(issue.clone())
                 }
                 write => write,
@@ -356,6 +411,11 @@ impl Store {
                 }
             }
             Ok(write)
+        };
+        self.write_relations(repo, store, |write, writes, order| {
+            if matches!(write, IssueVersionWrite::Stored(_)) {
+                writes.edges.extend(written.into_iter().map(|r| (r, order)));
+            }
         })
         .await
     }
@@ -442,39 +502,102 @@ impl Store {
         .await
     }
 
-    /// Atomically replaces all `issue_relations` rows of a single `kind` for `repo`, leaving
-    /// other relation kinds untouched when hydration is only partially complete.
-    ///
-    /// Entries whose `kind` differs from `kind`, or whose issue numbers are non-positive or
-    /// outside signed 64-bit SQLite range, are skipped.
-    pub async fn replace_issue_relations_for_kind(
+    /// Call before reading relations from GitHub, then pass the result to
+    /// [`Self::apply_relation_read`].
+    #[must_use]
+    pub fn begin_relation_read(&self, repo: &str) -> RelationRead {
+        RelationRead {
+            repo: repo.to_owned(),
+            begun: self.issue_changes().relations().next(),
+        }
+    }
+
+    /// Runs `op` in a transaction. Once it has committed, and before any other write, `publish`
+    /// records the relations written, at the place in the order that was taken before `op` ran.
+    async fn write_relations<T: Send + 'static>(
         &self,
-        repo: &str,
-        kind: IssueRelationKind,
+        repo: String,
+        op: impl FnOnce(&Transaction<'_>, &IssueChanges) -> StoreResult<T> + Send + 'static,
+        publish: impl FnOnce(&T, &mut RepoRelationWrites, u64) + Send + 'static,
+    ) -> StoreResult<T> {
+        let changes = Arc::clone(self.issue_changes());
+        self.write_conn(move |conn| {
+            let order = changes.relations().next();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = op(&tx, &changes)?;
+            tx.commit()?;
+            publish(&value, changes.relations().repo(&repo), order);
+            Ok(value)
+        })
+        .await
+    }
+
+    /// Atomically stores the relations of the open issues in `fetched`, which GitHub returned in
+    /// full, and removes those of every issue that is not open. Keeps the relations of other open
+    /// issues, and every edge written since `read` began.
+    ///
+    /// Returns `None` and stores nothing if a read that began later was already applied. Skips
+    /// relations that are not in `fetched`, or whose issue numbers are non-positive or outside
+    /// signed 64-bit SQLite range.
+    pub async fn apply_relation_read(
+        &self,
+        read: RelationRead,
+        mut fetched: HashSet<(u64, IssueRelationKind)>,
         relations: Vec<IssueRelation>,
-    ) -> StoreResult<()> {
-        let repo = repo.to_owned();
-        self.write_tx(move |tx| {
-            tx.execute(
-                "DELETE FROM issue_relations WHERE repo = ?1 AND kind = ?2",
-                params![&repo, kind.as_str()],
-            )?;
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO issue_relations (
-                     repo, parent_or_blocked, child_or_blocker, kind
-                 ) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for rel in relations {
-                if rel.kind != kind {
-                    continue;
-                }
-                let p = i64::try_from(rel.parent_or_blocked).unwrap_or(0);
-                let c = i64::try_from(rel.child_or_blocker).unwrap_or(0);
-                if p > 0 && c > 0 {
-                    stmt.execute(params![&repo, p, c, kind.as_str()])?;
+    ) -> StoreResult<Option<AppliedRelationRead>> {
+        let RelationRead { repo, begun } = read;
+        let published = repo.clone();
+        let apply = move |tx: &Transaction<'_>, changes: &IssueChanges| {
+            if changes.relations().repo(&repo).newest_read > begun {
+                return Ok(None);
+            }
+            let open: HashSet<u64> = query_vec(
+                tx,
+                "SELECT number FROM issues WHERE repo = ?1 AND state = 'open'",
+                params![repo],
+                |row| row.get_u64(0, "issues.number"),
+            )?
+            .into_iter()
+            .collect();
+            fetched.retain(|(number, _)| open.contains(number));
+            let storable = |number| number > 0 && i64::try_from(number).is_ok();
+            let wanted: HashSet<_> = relations
+                .into_iter()
+                .filter(|r| fetched.contains(&(r.parent_or_blocked, r.kind)))
+                .filter(|r| storable(r.parent_or_blocked) && storable(r.child_or_blocker))
+                .collect();
+            let replaced: HashSet<_> = Self::list_issue_relations_on(tx, &repo, None)?
+                .into_iter()
+                .filter(|r| {
+                    !open.contains(&r.parent_or_blocked)
+                        || fetched.contains(&(r.parent_or_blocked, r.kind))
+                })
+                .collect();
+            let mut changed: Vec<_> = wanted.symmetric_difference(&replaced).copied().collect();
+            {
+                let mut writes = changes.relations();
+                let edges = &writes.repo(&repo).edges;
+                changed.retain(|relation| edges.get(relation).is_none_or(|&write| write < begun));
+            }
+            for &relation in &changed {
+                if wanted.contains(&relation) {
+                    insert_issue_relation(tx, &repo, relation)?;
+                } else {
+                    remove_issue_relation(tx, &repo, relation)?;
                 }
             }
-            Ok(())
+            let unread = open
+                .into_iter()
+                .flat_map(|number| IssueRelation::KINDS.map(|kind| (number, kind)))
+                .filter(|owner| !fetched.contains(owner))
+                .collect();
+            Ok(Some(AppliedRelationRead { changed, unread }))
+        };
+        self.write_relations(published, apply, move |applied, writes, _| {
+            if applied.is_some() {
+                writes.newest_read = begun;
+                writes.edges.retain(|_, write| *write > begun);
+            }
         })
         .await
     }
@@ -486,8 +609,14 @@ impl Store {
         relation: IssueRelation,
     ) -> StoreResult<()> {
         let repo = repo.to_owned();
-        self.write_tx(move |tx| insert_issue_relation(tx, &repo, relation))
-            .await
+        self.write_relations(
+            repo.to_owned(),
+            move |tx, _| insert_issue_relation(tx, &repo, relation),
+            move |_, writes, order| {
+                writes.edges.insert(relation, order);
+            },
+        )
+        .await
     }
 
     /// Atomically deletes a single issue relation edge. Returns `true` if a row was removed.
@@ -499,16 +628,18 @@ impl Store {
         kind: IssueRelationKind,
     ) -> StoreResult<bool> {
         let repo = repo.to_owned();
-        let parent = u64_to_sql(parent_or_blocked, "issue_relations.parent_or_blocked")?;
-        let child = u64_to_sql(child_or_blocker, "issue_relations.child_or_blocker")?;
-        self.write_tx(move |tx| {
-            let deleted = tx.execute(
-                "DELETE FROM issue_relations
-                 WHERE repo = ?1 AND parent_or_blocked = ?2 AND child_or_blocker = ?3 AND kind = ?4",
-                params![repo, parent, child, kind.as_str()],
-            )?;
-            Ok(deleted > 0)
-        })
+        let relation = IssueRelation {
+            parent_or_blocked,
+            child_or_blocker,
+            kind,
+        };
+        self.write_relations(
+            repo.to_owned(),
+            move |tx, _| remove_issue_relation(tx, &repo, relation),
+            move |_, writes, order| {
+                writes.edges.insert(relation, order);
+            },
+        )
         .await
     }
 
@@ -880,6 +1011,31 @@ fn insert_issue_relation(
         relation.kind.as_str(),
     ])?;
     Ok(())
+}
+
+fn remove_issue_relation(
+    tx: &Transaction<'_>,
+    repo: &str,
+    relation: IssueRelation,
+) -> StoreResult<bool> {
+    let deleted = tx
+        .prepare_cached(
+            "DELETE FROM issue_relations
+             WHERE repo = ?1 AND parent_or_blocked = ?2 AND child_or_blocker = ?3 AND kind = ?4",
+        )?
+        .execute(params![
+            repo,
+            u64_to_sql(
+                relation.parent_or_blocked,
+                "issue_relations.parent_or_blocked"
+            )?,
+            u64_to_sql(
+                relation.child_or_blocker,
+                "issue_relations.child_or_blocker"
+            )?,
+            relation.kind.as_str(),
+        ])?;
+    Ok(deleted > 0)
 }
 
 fn terminal_pull_changed(

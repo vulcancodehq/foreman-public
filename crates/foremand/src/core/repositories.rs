@@ -7,7 +7,7 @@ use foreman_git::{RepoSlug, validate_commit_sha, validate_git_ref, validate_remo
 use foreman_protocol::IssueRelationKind;
 use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::tracker::PullEffects;
-use foreman_store::{IssueRelation, PullRecord, RepoRecord, RepoRegistration};
+use foreman_store::{PullRecord, RepoRecord, RepoRegistration};
 use tokio::sync::Mutex as TokioMutex;
 
 use super::{DaemonCore, PersistedWatchEvent, RegisterRepoInput, canonical_repo_key};
@@ -65,21 +65,6 @@ impl DaemonCore {
             .store
             .delete_issue_relation(&key, parent_or_blocked, child_or_blocker, kind)
             .await?)
-    }
-
-    /// Atomically replaces all `issue_relations` rows of a single `kind` for `repo`, leaving
-    /// other relation kinds untouched when hydration is only partially complete.
-    pub async fn replace_issue_relations_for_kind(
-        &self,
-        repo: &str,
-        kind: IssueRelationKind,
-        relations: Vec<IssueRelation>,
-    ) -> ForemandResult<()> {
-        let key = RepoSlug::parse(repo)?.canonical().as_str().to_owned();
-        self.store
-            .replace_issue_relations_for_kind(&key, kind, relations)
-            .await?;
-        Ok(())
     }
 
     /// Commits a pull request change with its effects, then broadcasts its events and returns the

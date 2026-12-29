@@ -76,4 +76,7 @@ pub use store::{
     DEFAULT_READER_POOL_SIZE, DEFAULT_WRITER_QUEUE_CAPACITY, Store, StoreConfig,
     configure_reader_connection, configure_writer_connection,
 };
-pub use tracker::{IssueRecord, IssueRelation, PullMergeStatusUpdate, PullRecord};
+pub use tracker::{
+    AppliedRelationRead, IssueRecord, IssueRelation, PullMergeStatusUpdate, PullRecord,
+    RelationRead,
+};

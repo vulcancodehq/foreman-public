@@ -134,6 +134,10 @@ struct MockDeltaState {
     main_commits: Option<Vec<MainCommit>>,
     merge_state_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pulls_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    relations_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// The next answer about relations. Without one, GitHub has none.
+    relations: Option<HydratedRelations>,
+    relation_requests: Vec<Vec<u64>>,
     sync_calls: Vec<String>,
     on_sync: Option<Arc<dyn Fn() + Send + Sync>>,
     failing_read: Option<&'static str>,
@@ -308,11 +312,21 @@ impl TrackerDeltaClient for MockDeltaClient {
     fn fetch_issue_relations<'a>(
         &'a self,
         _: &'a RepoSlug,
-        _: &'a [u64],
+        issues: &'a [u64],
     ) -> BoxFuture<'a, ForemandResult<HydratedRelations>> {
         Box::pin(async {
+            let gate = {
+                let mut state = self.0.lock().unwrap();
+                state.relation_requests.push(issues.to_vec());
+                state.relations_gate.take()
+            };
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
             self.check_read("relations")?;
-            Ok(HydratedRelations::complete(Vec::new()))
+            let answer = self.0.lock().unwrap().relations.take();
+            Ok(answer.unwrap_or_else(|| HydratedRelations::complete(Vec::new())))
         })
     }
     fn fetch_pull_files<'a>(
@@ -7317,6 +7331,280 @@ async fn a_sync_that_cannot_settle_a_lane_is_repeated_on_the_backoff() {
             assert_eq!(rig.tick().await, expected, "{refused}");
         }
         assert_eq!(settled().await, (merges, usize::from(!merges)), "{refused}");
+        rig.daemon.shutdown().await.unwrap();
+    }
+}
+
+fn changed_issue(number: u64, updated_at: i64) -> DeltaIssue {
+    let issue = make_issue("acme/app", number, "open");
+    DeltaIssue {
+        number,
+        state: issue.state,
+        title: issue.title,
+        body: issue.body,
+        labels: issue.labels,
+        milestone: issue.milestone,
+        issue_type: issue.issue_type,
+        updated_at,
+    }
+}
+
+impl CatchupRig {
+    async fn seed_relations(&self) {
+        let store = &self.daemon.core().store;
+        for number in [1, 2] {
+            let issue = make_issue("acme/app", number, "open");
+            store.upsert_issue(issue).await.unwrap();
+        }
+        let closed = make_issue("acme/app", 3, "closed");
+        store.upsert_issue(closed).await.unwrap();
+        let relations = [
+            make_relation(1, 11, IssueRelationKind::SubIssue),
+            make_relation(1, 12, IssueRelationKind::BlockedBy),
+            make_relation(2, 21, IssueRelationKind::SubIssue),
+            make_relation(2, 22, IssueRelationKind::BlockedBy),
+        ];
+        store
+            .replace_issue_relations("acme/app", relations.to_vec())
+            .await
+            .unwrap();
+    }
+
+    /// Syncs a minute later, when GitHub returns `issues` and then `answer`. Returns the issues
+    /// whose relations each read asked for.
+    async fn sync_relations(
+        &self,
+        issues: Vec<DeltaIssue>,
+        answer: HydratedRelations,
+    ) -> Vec<Vec<u64>> {
+        self.advance(60);
+        let (_entered, finish) = self.delta.gate("acme/app");
+        assert!(finish.send(Ok(issues)).is_ok());
+        {
+            let mut delta = self.delta.0.lock().unwrap();
+            delta.relations = Some(answer);
+            delta.relation_requests.clear();
+        }
+        assert_eq!(self.tick().await, ["acme/app"]);
+        std::mem::take(&mut self.delta.0.lock().unwrap().relation_requests)
+    }
+
+    /// Parents or blocked issues with their children or blockers, sub-issues first.
+    async fn relation_edges(&self) -> Vec<(u64, u64)> {
+        let store = &self.daemon.core().store;
+        let mut edges = Vec::new();
+        for kind in [IssueRelationKind::SubIssue, IssueRelationKind::BlockedBy] {
+            let stored = store.list_issue_relations("acme/app", Some(kind)).await;
+            let stored = stored.unwrap().into_iter();
+            edges.extend(stored.map(|r| (r.parent_or_blocked, r.child_or_blocker)));
+        }
+        edges
+    }
+}
+
+#[tokio::test]
+async fn a_sync_reads_relations_of_changed_open_issues_until_a_repair_is_due() {
+    let rig = CatchupRig::start().await;
+    rig.seed_relations().await;
+    let none = || HydratedRelations::complete(Vec::new());
+    let old = BOOT_NOW - 10_000;
+
+    let unchanged = rig.sync_relations(vec![changed_issue(2, old)], none());
+    assert!(unchanged.await.is_empty());
+    let closed = DeltaIssue {
+        state: "closed".into(),
+        ..changed_issue(3, BOOT_NOW + 100)
+    };
+    assert!(rig.sync_relations(vec![closed], none()).await.is_empty());
+    assert_eq!(rig.relation_edges().await.len(), 4);
+
+    let page = vec![changed_issue(1, BOOT_NOW + 170), changed_issue(2, old)];
+    assert_eq!(rig.sync_relations(page, none()).await, [[1]]);
+    assert_eq!(rig.relation_edges().await, [(2, 21), (2, 22)]);
+
+    let opened = vec![changed_issue(4, BOOT_NOW + 230)];
+    let blocker = make_relation(4, 2, IssueRelationKind::BlockedBy);
+    let answer = HydratedRelations::complete(vec![blocker]);
+    assert_eq!(rig.sync_relations(opened, answer.clone()).await, [[4]]);
+    assert_eq!(rig.relation_edges().await, [(2, 21), (2, 22), (4, 2)]);
+
+    assert_eq!(rig.sync_relations(Vec::new(), answer).await, [[1, 2, 4]]);
+    assert_eq!(rig.relation_edges().await, [(4, 2)], "a missed deletion");
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_issue_first_stored_from_an_old_version_has_its_relations_read() {
+    let rig = CatchupRig::start().await;
+    rig.seed_relations().await;
+    let store = &rig.daemon.core().store;
+    let old = rig.repo().await.last_sync_at.unwrap() - 120;
+    for number in [1, 2, 5] {
+        let issue = IssueRecord {
+            updated_at: if number == 5 { old - 1 } else { old },
+            ..make_issue("acme/app", number, "open")
+        };
+        store.upsert_issue(issue).await.unwrap();
+    }
+    let blocker = make_relation(4, 2, IssueRelationKind::BlockedBy);
+    let answer = HydratedRelations::complete(vec![blocker]);
+    let page = [4, 1, 2, 5].map(|number| changed_issue(number, old));
+    let read = rig.sync_relations(page.to_vec(), answer).await;
+    assert_eq!(read, [[4, 5]], "a new issue and a missed version");
+    assert!(store.get_issue("acme/app", 4).await.unwrap().is_some());
+    let edges = [(1, 11), (2, 21), (1, 12), (2, 22), (4, 2)];
+    assert_eq!(rig.relation_edges().await, edges);
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn issues_that_close_or_open_during_a_relation_read_are_judged_when_it_is_stored() {
+    let incoming = make_relation(2, 1, IssueRelationKind::SubIssue);
+    let kept = [(1, 11), (2, 1), (2, 21), (1, 12), (2, 22)];
+    let cleared = [(2, 1), (2, 21), (2, 22)];
+    let added = [(1, 15), (2, 1), (2, 21), (2, 22)];
+    for (case, during, expected, complete) in [
+        ("closed", None, &cleared[..], true),
+        ("closed, then given a sub-issue", None, &added, true),
+        ("reopened", Some((1, "open")), &kept, false),
+        ("another opened", Some((4, "open")), &cleared, false),
+        ("the requested one closed", Some((2, "closed")), &[], true),
+    ] {
+        for repair in [false, true] {
+            let case = format!("{case}, repair: {repair}");
+            let rig = CatchupRig::start().await;
+            rig.seed_relations().await;
+            let store = &rig.daemon.core().store;
+            store
+                .upsert_issue_relation("acme/app", incoming)
+                .await
+                .unwrap();
+            if repair {
+                rig.advance(300);
+            }
+            let (entered, started) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            rig.delta.0.lock().unwrap().relations_gate = Some((entered, released));
+            let closed = DeltaIssue {
+                state: "closed".into(),
+                ..changed_issue(1, BOOT_NOW + 350)
+            };
+            let issues = vec![closed, changed_issue(2, BOOT_NOW + 350)];
+            let answer = HydratedRelations::complete(vec![
+                incoming,
+                make_relation(2, 21, IssueRelationKind::SubIssue),
+                make_relation(2, 22, IssueRelationKind::BlockedBy),
+            ]);
+            let mut sync = Box::pin(rig.sync_relations(issues, answer.clone()));
+            tokio::select! {
+                _ = &mut sync => panic!("the sync did not wait for GitHub"),
+                started = started => started.unwrap(),
+            }
+            if let Some((number, state)) = during {
+                let issue = make_issue("acme/app", number, state);
+                store.upsert_issue(issue).await.unwrap();
+            } else if expected == added {
+                let child = make_relation(1, 15, IssueRelationKind::SubIssue);
+                store
+                    .upsert_issue_relation("acme/app", child)
+                    .await
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            assert_eq!(sync.await, [[2]], "{case}");
+            assert_eq!(rig.relation_edges().await, expected, "{case}");
+            let stored = rig.daemon.core().relation_completeness("acme/app");
+            assert_eq!(stored.is_fully_complete(), complete, "{case}");
+            assert_eq!(stored.sub_issues_complete, complete, "{case}");
+            let next = rig.sync_relations(Vec::new(), answer).await;
+            let opened = during.filter(|_| !complete).map(|(number, _)| number);
+            let mut owed: Vec<_> = opened.into_iter().chain([2]).collect();
+            owed.sort_unstable();
+            let owed = if complete { vec![] } else { vec![owed] };
+            assert_eq!(next, owed, "{case}");
+            rig.daemon.shutdown().await.unwrap();
+        }
+    }
+
+    let rig = CatchupRig::start().await;
+    rig.seed_relations().await;
+    let closed = DeltaIssue {
+        state: "closed".into(),
+        ..changed_issue(1, BOOT_NOW + 50)
+    };
+    let none = HydratedRelations::complete(Vec::new());
+    let read = rig.sync_relations(vec![closed], none).await;
+    assert!(read.is_empty(), "no open issue changed");
+    assert_eq!(rig.relation_edges().await, [(2, 21), (2, 22)]);
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn relations_that_github_did_not_return_in_full_are_kept_until_a_repair_reads_them() {
+    let rig = CatchupRig::start().await;
+    rig.seed_relations().await;
+    let completeness = || rig.daemon.core().relation_completeness("acme/app");
+
+    let truncated = make_relation(1, 13, IssueRelationKind::BlockedBy);
+    let fetched = [(1, IssueRelationKind::SubIssue)].into();
+    let answer = HydratedRelations::partial(vec![truncated], fetched);
+    let changed = vec![changed_issue(1, BOOT_NOW + 50)];
+    assert_eq!(rig.sync_relations(changed, answer).await, [[1]]);
+    assert_eq!(rig.relation_edges().await, [(2, 21), (1, 12), (2, 22)]);
+    assert!(completeness().sub_issues_complete && !completeness().blocked_by_complete);
+
+    let fetched = [
+        (1, IssueRelationKind::SubIssue),
+        (2, IssueRelationKind::SubIssue),
+        (1, IssueRelationKind::BlockedBy),
+    ];
+    let answer = HydratedRelations::partial(Vec::new(), fetched.into());
+    let changed = vec![changed_issue(1, BOOT_NOW + 110)];
+    assert_eq!(rig.sync_relations(changed, answer).await, [[1, 2]]);
+    assert_eq!(rig.relation_edges().await, [(2, 22)]);
+    assert!(!completeness().blocked_by_complete);
+
+    let answer = HydratedRelations::complete(Vec::new());
+    assert_eq!(rig.sync_relations(Vec::new(), answer).await, [[1, 2]]);
+    assert!(rig.relation_edges().await.is_empty());
+    assert!(completeness().is_fully_complete());
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_relation_webhook_wins_over_an_older_read_still_in_flight() {
+    for (repair, requested) in [(false, vec![1]), (true, vec![1, 2])] {
+        let rig = CatchupRig::start().await;
+        rig.seed_relations().await;
+        if repair {
+            rig.advance(300);
+        }
+        let (entered, started) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        rig.delta.0.lock().unwrap().relations_gate = Some((entered, released));
+        let answer = HydratedRelations::complete(vec![
+            make_relation(1, 11, IssueRelationKind::SubIssue),
+            make_relation(1, 14, IssueRelationKind::SubIssue),
+            make_relation(2, 21, IssueRelationKind::SubIssue),
+            make_relation(2, 22, IssueRelationKind::BlockedBy),
+        ]);
+        let changed = vec![changed_issue(1, BOOT_NOW + 400)];
+        let mut sync = Box::pin(rig.sync_relations(changed, answer));
+        tokio::select! {
+            _ = &mut sync => panic!("the sync did not wait for GitHub"),
+            started = started => started.unwrap(),
+        }
+        for (action, child) in [("sub_issue_removed", 11), ("sub_issue_added", 15)] {
+            let event = json!({
+                "action": action, "repository": {"full_name": "acme/app"},
+                "parent_issue": {"number": 1}, "sub_issue": {"number": child}
+            });
+            assert_eq!(rig.deliver("sub_issues", &event).await.0, 200);
+        }
+        release.send(()).unwrap();
+        assert_eq!(sync.await, [requested]);
+        let edges = [(1, 14), (1, 15), (2, 21), (2, 22)];
+        assert_eq!(rig.relation_edges().await, edges, "repair: {repair}");
         rig.daemon.shutdown().await.unwrap();
     }
 }

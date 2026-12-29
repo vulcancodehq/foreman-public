@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use foreman_git::RepoSlug;
 use foreman_protocol::IssueRelationKind;
 use foreman_store::IssueRelation;
@@ -17,11 +19,11 @@ impl GitHubDeltaClient {
     pub(super) async fn hydrate_relations(
         &self,
         slug: &RepoSlug,
-        open_issues: &[u64],
+        issues: &[u64],
     ) -> ForemandResult<HydratedRelations> {
         let root = format!("/repos/{}/{}/issues", slug.owner(), slug.name());
         let page_size = self.page_size.to_string();
-        hydrate_relations(slug, open_issues, |issue, kind| {
+        hydrate_relations(slug, issues, |issue, kind| {
             let client = self.clone();
             let slug = slug.clone();
             let page_size = page_size.clone();
@@ -47,20 +49,18 @@ impl GitHubDeltaClient {
 
 async fn hydrate_relations<F>(
     slug: &RepoSlug,
-    open_issues: &[u64],
+    issues: &[u64],
     fetch_pages: impl Fn(u64, IssueRelationKind) -> F,
 ) -> ForemandResult<HydratedRelations>
 where
     F: Future<Output = RelationPages> + Send + 'static,
 {
-    let mut requests = open_issues.iter().flat_map(|&issue| {
-        [
-            (issue, IssueRelationKind::SubIssue),
-            (issue, IssueRelationKind::BlockedBy),
-        ]
-    });
+    let mut requests = issues
+        .iter()
+        .flat_map(|&issue| IssueRelation::KINDS.map(|kind| (issue, kind)));
     let mut fetch = JoinSet::new();
-    let mut hydrated = HydratedRelations::complete(Vec::new());
+    let mut relations = Vec::new();
+    let mut fetched = HashSet::new();
     loop {
         for (issue, kind) in requests
             .by_ref()
@@ -74,39 +74,34 @@ where
         };
         let (issue, kind, result) = joined
             .map_err(|err| ForemandError::TaskJoin(format!("issue relation fetch: {err}")))?;
-        let complete = match kind {
-            IssueRelationKind::SubIssue => &mut hydrated.completeness.sub_issues_complete,
-            IssueRelationKind::BlockedBy => &mut hydrated.completeness.blocked_by_complete,
-        };
         match result {
             Ok((rows, truncated)) => {
-                *complete &= !truncated;
-                hydrated
-                    .relations
-                    .extend(rows.into_iter().map(|r| IssueRelation {
-                        parent_or_blocked: issue,
-                        child_or_blocker: r.number,
-                        kind,
-                    }));
+                if !truncated {
+                    fetched.insert((issue, kind));
+                }
+                relations.extend(rows.into_iter().map(|r| IssueRelation {
+                    parent_or_blocked: issue,
+                    child_or_blocker: r.number,
+                    kind,
+                }));
             }
             Err(err) if stops_sync(&err) => {
                 fetch.shutdown().await;
                 return Err(err);
             }
             Err(err) => {
-                *complete = false;
                 warn!(repo = %slug.as_str(), issue, %kind, error = %err, "issue relation fetch failed");
             }
         }
     }
-    hydrated.relations.sort_unstable_by_key(|r| {
+    relations.sort_unstable_by_key(|r| {
         (
             r.parent_or_blocked,
             r.kind == IssueRelationKind::BlockedBy,
             r.child_or_blocker,
         )
     });
-    Ok(hydrated)
+    Ok(HydratedRelations::partial(relations, fetched))
 }
 
 #[cfg(test)]
@@ -205,16 +200,17 @@ mod tests {
             }
 
             let hydrated = task.await.unwrap().unwrap();
-            assert_eq!(hydrated.completeness.sub_issues_complete, kind != SubIssue);
-            assert_eq!(hydrated.completeness.blocked_by_complete, kind != BlockedBy);
-            assert_eq!(
-                hydrated.relations,
-                [
-                    make_relation(3, 31, BlockedBy),
-                    make_relation(5, 51, SubIssue),
-                    make_relation(5, 52, SubIssue),
-                ]
-            );
+            let requested = [5, 3, 7, 9, 11].into_iter();
+            let mut fetched: HashSet<_> = requested
+                .flat_map(|issue| [(issue, SubIssue), (issue, BlockedBy)])
+                .collect();
+            fetched.remove(&(3, kind));
+            let relations = vec![
+                make_relation(3, 31, BlockedBy),
+                make_relation(5, 51, SubIssue),
+                make_relation(5, 52, SubIssue),
+            ];
+            assert_eq!(hydrated, HydratedRelations::partial(relations, fetched));
         }
     }
 

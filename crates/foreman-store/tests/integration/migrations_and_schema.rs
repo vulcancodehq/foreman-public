@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use foreman_protocol::observability::GenerationRole;
 use foreman_protocol::{HarnessKind, IssueRelationKind, LaneAccount, MergeableLocal};
 use foreman_store::lanes::LaneReservation;
@@ -1999,6 +2001,27 @@ async fn migration_0007_authority_state_roles_findings_and_optimistic_concurrenc
             .unwrap(),
         findings
     );
+    let newest_first: Vec<_> = findings.iter().rev().cloned().collect();
+    for (scope, limit, expected, truncated) in [
+        (None, 2, &newest_first[..], false),
+        (None, 1, &newest_first[..1], true),
+        (Some(vec![12]), 2, &newest_first[..], false),
+        (Some(vec![12]), 1, &newest_first[..1], true),
+        (Some(vec![13]), 1, &newest_first[..1], false),
+        (Some(vec![]), 1, &[], false),
+        (Some(vec![u64::MAX]), 1, &[], false),
+    ] {
+        let scope: Option<BTreeSet<u64>> = scope.map(BTreeSet::from_iter);
+        let (listed, more) = store
+            .list_scoped_findings("acme/app", scope.as_ref(), limit)
+            .await
+            .unwrap();
+        assert_eq!(
+            (listed.as_slice(), more),
+            (expected, truncated),
+            "{scope:?} limit {limit}"
+        );
+    }
 
     store
         .insert_approval(ApprovalRecord {

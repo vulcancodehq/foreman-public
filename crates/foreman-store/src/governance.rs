@@ -1,5 +1,7 @@
 //! Persistence for notices, rate limits, route exhaustion, authority, approvals, alerts, and findings.
 
+use std::collections::BTreeSet;
+
 use foreman_protocol::{HealthFailureKind, NoticeKind, ParseEnumError};
 use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -1445,6 +1447,51 @@ impl Store {
             ),
         })
         .await
+    }
+
+    /// Returns the newest `limit` findings for `repo`, newest first, and whether more matched.
+    ///
+    /// A non-empty `scope_issues` also matches findings without an issue. An empty scope matches
+    /// nothing.
+    pub async fn list_scoped_findings(
+        &self,
+        repo: &str,
+        scope_issues: Option<&BTreeSet<u64>>,
+        limit: usize,
+    ) -> StoreResult<(Vec<FindingRecord>, bool)> {
+        let scope_json = match scope_issues {
+            None => None,
+            Some(issues) => {
+                let ids: Vec<i64> = issues
+                    .iter()
+                    .filter_map(|&issue| i64::try_from(issue).ok())
+                    .collect();
+                if ids.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+                Some(serde_json::to_string(&ids)?)
+            }
+        };
+        let repo = repo.to_owned();
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut rows = self
+            .read(move |conn| {
+                query_vec(
+                    conn,
+                    &format!(
+                        "{FINDING_SELECT} \
+                         WHERE repo = ?1 AND (?2 IS NULL OR issue IS NULL \
+                                              OR issue IN (SELECT value FROM json_each(?2))) \
+                         ORDER BY id DESC LIMIT ?3"
+                    ),
+                    params![repo, scope_json, fetch],
+                    FindingRecord::from_row,
+                )
+            })
+            .await?;
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
     }
 }
 

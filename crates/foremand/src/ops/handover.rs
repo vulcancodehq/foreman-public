@@ -41,13 +41,20 @@ pub(super) async fn handle_handover_generate(
             p.today.as_deref(),
         )?
         .plan;
-    let scoped: Option<BTreeSet<u64>> = plan.scope.as_ref().map(|scope| {
-        let mut set: BTreeSet<_> = effective_goal(scope).into_iter().collect();
+    let effective: Option<BTreeSet<u64>> = plan
+        .scope
+        .as_ref()
+        .map(|scope| effective_goal(scope).into_iter().collect());
+    let scoped = effective.clone().map(|mut set| {
         if let Some(goal) = &goal {
             set.extend(positive_under_roots(&goal.goal.select));
         }
         set
     });
+    let finding_scope = effective
+        .as_ref()
+        .filter(|set| set.is_empty())
+        .or(scoped.as_ref());
     let in_scope = |issue: Option<u64>| {
         issue.is_none_or(|number| scoped.as_ref().is_none_or(|set| set.contains(&number)))
     };
@@ -59,7 +66,7 @@ pub(super) async fn handle_handover_generate(
         .map(lane_to_row)
         .collect();
     let open_notices = load_notices(core, name, in_scope).await?;
-    let findings = load_findings(core, name, in_scope).await?;
+    let (findings, findings_truncated) = load_findings(core, name, finding_scope).await?;
     let HandoverQueue {
         paused,
         goal_pauses,
@@ -76,6 +83,7 @@ pub(super) async fn handle_handover_generate(
         open_notices,
         open_questions: open_questions(&snapshot.issues, in_scope),
         findings,
+        findings_truncated,
         paused,
         goal_pauses,
         ready,
@@ -204,21 +212,22 @@ async fn load_notices(
 async fn load_findings(
     core: &DaemonCore,
     repo: &str,
-    in_scope: impl Fn(Option<u64>) -> bool,
-) -> ForemandResult<Vec<HandoverFindingSummary>> {
-    Ok(core
+    scope: Option<&BTreeSet<u64>>,
+) -> ForemandResult<(Vec<HandoverFindingSummary>, bool)> {
+    let (findings, truncated) = core
         .store
-        .list_findings(Some(repo), None, Some(MAX_HANDOVER_FINDINGS))
-        .await?
+        .list_scoped_findings(repo, scope, MAX_HANDOVER_FINDINGS)
+        .await?;
+    let findings = findings
         .into_iter()
-        .filter(|finding| in_scope(finding.issue))
         .map(|finding| HandoverFindingSummary {
             issue: finding.issue,
             category: finding.category,
             message: finding.message,
             created_at: finding.created_at,
         })
-        .collect())
+        .collect();
+    Ok((findings, truncated))
 }
 
 fn render_handover_markdown(h: &HandoverResult) -> String {
@@ -290,6 +299,11 @@ fn render_handover_markdown(h: &HandoverResult) -> String {
             )
         }),
     );
+    if h.findings_truncated {
+        lines.push(format!(
+            "- Truncated: showing only the newest {MAX_HANDOVER_FINDINGS} matching findings"
+        ));
+    }
     render_queue(&mut lines, h);
     lines.join("\n")
 }

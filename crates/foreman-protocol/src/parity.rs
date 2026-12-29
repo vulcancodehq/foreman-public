@@ -397,6 +397,8 @@ pub struct HandoverResult {
     pub open_notices: Vec<HandoverNoticeSummary>,
     pub open_questions: Vec<HandoverQuestionSummary>,
     pub findings: Vec<HandoverFindingSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub findings_truncated: bool,
     pub markdown: String,
 }
 

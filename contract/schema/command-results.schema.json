@@ -9051,6 +9051,7 @@
         "open_notices": { "type": "array", "items": { "type": "object" } },
         "open_questions": { "type": "array", "items": { "type": "object" } },
         "findings": { "type": "array", "items": { "type": "object" } },
+        "findings_truncated": { "type": "boolean" },
         "markdown": { "type": "string" }
       },
       "required": [

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use foreman_contract::schema::validate_command_result;
 use foreman_github::GitHubError;
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
 use foreman_protocol::{
@@ -9,12 +10,12 @@ use foreman_protocol::{
     ProjectSyncResult, QuestionOwner, RecoveryPromptResult, RepoConfigResult, RepoInitAction,
     RepoInitLabelStatus, RepoInitResult, RepoLanesResult, RepoStateResult, WatchEvent,
 };
-use foreman_store::test_support::make_repo;
+use foreman_store::test_support::{make_issue, make_relation, make_repo};
 use foreman_store::{
     IssueRecord, IssueRelation, LaneRecord, NewFinding, PullRecord, RepoRegistration,
     format_rfc3339_utc,
 };
-use foreman_test_support::{FixedClock, rpc_err, rpc_ok_typed};
+use foreman_test_support::{FixedClock, rpc_err, rpc_ok, rpc_ok_typed};
 use foremand::test_support::{
     MockIssue, MockProjectPaging, MockTrackerClient, RecordedCall, test_daemon_config,
 };
@@ -879,6 +880,142 @@ merge:
     assert_eq!(recovery.repo, "acme/app");
     assert!(recovery.prompt.contains("Repository: acme/app"));
     assert!(recovery.prompt.contains("# Foreman handover: acme/app"));
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_and_recovery_prompt_return_newest_goal_findings_and_disclose_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_daemon_config(tmp.path(), None);
+    let sock = cfg.socket_path.clone();
+    let daemon = ForemandBuilder::new(cfg)
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(Arc::new(FixedClock::new(1_800_000_000)))
+        .start()
+        .await
+        .unwrap();
+    let core = daemon.core();
+    let store = &core.store;
+    for repo in ["acme/app", "acme/quiet"] {
+        let mut record = make_repo(repo);
+        record.config_yaml = Some(
+            "contract: 2\nareas: [core]\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n"
+                .into(),
+        );
+        store.upsert_repo(record).await.unwrap();
+        core.set_relation_completeness(repo, RelationCompleteness::complete());
+    }
+    for number in [1, 10, 11, 12] {
+        store
+            .upsert_issue(make_issue("acme/app", number, "open"))
+            .await
+            .unwrap();
+    }
+    store
+        .replace_issue_relations(
+            "acme/app",
+            vec![make_relation(10, 11, IssueRelationKind::SubIssue)],
+        )
+        .await
+        .unwrap();
+
+    let outside = (0..201).map(|n| (Some(1), format!("outside-{n}")));
+    let inside = (0..200).map(|n| (Some(11), format!("inside-{n}")));
+    for (issue, message) in std::iter::once((Some(12), "single".to_owned()))
+        .chain([(Some(10), "epic".to_owned())])
+        .chain(outside)
+        .chain(inside)
+        .chain([(None, "repository-wide".to_owned())])
+    {
+        store
+            .insert_finding_if_unique(NewFinding {
+                repo: "acme/app".into(),
+                issue,
+                category: "review".into(),
+                message,
+                created_at: format_rfc3339_utc(1_800_000_000),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let newest_inside: Vec<_> = std::iter::once("repository-wide".to_owned())
+        .chain((1..200).rev().map(|n| format!("inside-{n}")))
+        .collect();
+    let goal = |select: Value| Some(json!({ "version": 1, "select": select }));
+    for (case, repo, goal, expected, truncated) in [
+        (
+            "goal over the cap",
+            "acme/app",
+            goal(json!({ "under": 10 })),
+            newest_inside.clone(),
+            true,
+        ),
+        (
+            "repository over the cap",
+            "acme/app",
+            None,
+            newest_inside,
+            true,
+        ),
+        (
+            "goal under the cap",
+            "acme/app",
+            goal(json!({ "issue": 12 })),
+            vec!["repository-wide".to_owned(), "single".to_owned()],
+            false,
+        ),
+        (
+            "empty goal scope",
+            "acme/app",
+            goal(json!({ "all": [{ "issue": 1 }, { "issue": 12 }] })),
+            Vec::new(),
+            false,
+        ),
+        (
+            "empty goal scope under an epic",
+            "acme/app",
+            goal(json!({ "all": [{ "under": 10 }, { "issue": 12 }] })),
+            Vec::new(),
+            false,
+        ),
+        (
+            "repository without findings",
+            "acme/quiet",
+            None,
+            Vec::new(),
+            false,
+        ),
+    ] {
+        let params = json!({ "repo": repo, "goal": goal });
+        let handover = rpc_ok(&sock, "handover.generate", params.clone()).await;
+        let recovery = rpc_ok(&sock, "recovery_prompt.generate", params).await;
+        for report in [&handover, &recovery["handover"]] {
+            let messages: Vec<_> = report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|finding| finding["message"].as_str().unwrap())
+                .collect();
+            assert_eq!(messages, expected, "{case}");
+            assert_eq!(
+                report.get("findings_truncated"),
+                truncated.then_some(&Value::Bool(true)),
+                "{case}"
+            );
+            validate_command_result("v2-handover", report)
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        }
+        for text in [&handover["markdown"], &recovery["prompt"]] {
+            assert_eq!(
+                text.as_str().unwrap().contains("- Truncated:"),
+                truncated,
+                "{case}"
+            );
+        }
+    }
 
     daemon.shutdown().await.unwrap();
 }

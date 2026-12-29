@@ -907,7 +907,7 @@ foreman handover <REPO> [ISSUE] [goal selectors] [--today <YYYY-MM-DD>] [--json]
 
 Generates a structured coordinator handover summary (Markdown and JSON) covering open PRs, lanes, queues, and open questions.
 
-Unacknowledged lane-result notices appear in `open_notices`. Valid lane findings appear in `findings` with category `lane` and are deduplicated by repository, issue and text.
+Unacknowledged lane-result notices appear in `open_notices`. Valid lane findings appear in `findings` with category `lane` and are deduplicated by repository, issue and text. `findings` lists the newest 200 findings in the goal scope, newest first. When more match, JSON sets `findings_truncated` to `true` and the Markdown `## Findings` section ends with a `- Truncated:` line. `recovery-prompt` embeds the same handover.
 
 #### foreman recovery-prompt
 

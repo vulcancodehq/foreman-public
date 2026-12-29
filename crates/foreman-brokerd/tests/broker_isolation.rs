@@ -959,15 +959,18 @@ async fn enforces_connection_caps_frame_size_cap_and_stalled_frame_timeout() {
 async fn connection_stats_keep_the_peak_and_never_leak_active_slots() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for (uid, cap) in [(UID_LANE_PRIMARY, 2), (UID_FOUNDER, 3)] {
-        let harness = IsolationBroker::start_with_limits(
-            BrokerServerLimits {
-                max_connections_per_uid: 3,
-                max_lane_connections_per_uid: 2,
-                ..BrokerServerLimits::default()
-            },
-            uid,
-        );
+    let custom = BrokerServerLimits {
+        max_connections_per_uid: 3,
+        max_lane_connections_per_uid: 2,
+        ..BrokerServerLimits::default()
+    };
+    for (limits, uid, cap) in [
+        (custom, UID_LANE_PRIMARY, 2),
+        (custom, UID_FOUNDER, 3),
+        (BrokerServerLimits::default(), UID_LANE_PRIMARY, 16),
+        (BrokerServerLimits::default(), UID_LANE_ROUTED, 16),
+    ] {
+        let harness = IsolationBroker::start_with_limits(limits, uid);
         let stats = || harness.broker.service().connection_stats(uid);
         let open = || async {
             let mut stream = UnixStream::connect(harness.broker.socket_path())
@@ -986,6 +989,7 @@ async fn connection_stats_keep_the_peak_and_never_leak_active_slots() {
             for n in 1..=cap {
                 held.push(open().await);
                 assert_eq!(stats().peak, if round == 1 { n } else { cap });
+                assert_eq!(stats().rejected, round - 1);
             }
             harness
                 .expect_connection_refused_as(uid, "broker.ping", Value::Null)

@@ -87,8 +87,8 @@ pub const DEFAULT_BROKER_MAX_CONNECTIONS: usize = 64;
 /// Default maximum concurrent connections from a single non-lane UID.
 pub const DEFAULT_BROKER_MAX_CONNECTIONS_PER_UID: usize = 16;
 
-/// Tighter default concurrent connection cap per lane UID (lanes may only call `broker.ping`).
-pub const DEFAULT_BROKER_MAX_LANE_CONNECTIONS_PER_UID: usize = 4;
+/// Default maximum concurrent connections from a single lane UID (lanes may only call `broker.ping`).
+pub const DEFAULT_BROKER_MAX_LANE_CONNECTIONS_PER_UID: usize = 16;
 
 /// Default deadline for reading a single RPC frame before closing a stalled connection.
 pub const DEFAULT_BROKER_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);

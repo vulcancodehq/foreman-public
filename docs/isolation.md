@@ -143,7 +143,7 @@ Every lane starts with these values, whatever its caller or the daemon environme
 
 ## Credential inventory
 
-`foreman-brokerd` authorizes each operation on `/var/run/foreman/broker/broker.sock` by kernel peer UID. Every admitted peer can call `broker.ping`. A lane UID can hold 4 connections at once. The broker logs each new peak of simultaneous connections per UID, and each refusal at the cap with the running totals. Untrusted lane peers (`foreman-lane` and `foreman-routed`) receive only minimal liveness fields (`status`, `generation`, `role`); trusted internal peers receive telemetry including the boolean `control_plane_app_configured` as the only control-plane App detail.
+`foreman-brokerd` authorizes each operation on `/var/run/foreman/broker/broker.sock` by kernel peer UID. Every admitted peer can call `broker.ping`. By default, a lane UID can hold 16 connections at once. The broker logs each new peak of simultaneous connections per UID, and each refusal at the cap with the running totals. Untrusted lane peers (`foreman-lane` and `foreman-routed`) receive only minimal liveness fields (`status`, `generation`, `role`); trusted internal peers receive telemetry including the boolean `control_plane_app_configured` as the only control-plane App detail.
 
 | Peer                               | Additional permitted broker operations                                                                                                                                           |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

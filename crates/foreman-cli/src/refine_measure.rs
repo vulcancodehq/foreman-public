@@ -58,6 +58,110 @@ enum RefineOffline {
     /// The launcher sets `FOREMAN_VERIFIER_DRAFT_PATH`, `FOREMAN_VERIFIER_BRIEF_CONTEXT` and
     /// `FOREMAN_VERIFIER_CHECKOUT`. No argument can name a path.
     PatchDraft(PatchDraftArgs),
+    /// Bind the verifier of a draft to its brief, or decide whether to continue that verifier.
+    VerifierSession(VerifierSessionArgs),
+}
+
+#[derive(Debug, Args)]
+struct VerifierSessionArgs {
+    #[command(subcommand)]
+    command: VerifierSessionCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum VerifierSessionCommand {
+    /// Record the handles that the host returned for the drafter and the verifier.
+    Bind(VerifierSessionBindArgs),
+    /// Report `resume` with the bound handle, `fresh` or `refused`.
+    Check(VerifierSessionCheckArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("handles").args(["drafter_handle", "verifier_handle"]).required(true).multiple(true)))]
+struct VerifierSessionBindArgs {
+    #[command(flatten)]
+    target: VerifierSessionTarget,
+
+    /// Handle of an agent that drafted or corrected. Every recorded one stays refused.
+    #[arg(long, value_name = "ID", value_parser = parse_handle)]
+    drafter_handle: Option<String>,
+
+    /// Handle of the agent that verifies the draft.
+    #[arg(long, value_name = "ID", value_parser = parse_handle)]
+    verifier_handle: Option<String>,
+
+    /// Drop the bound verifier first. Drafter handles stay recorded.
+    #[arg(long)]
+    reset: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifierSessionCheckArgs {
+    #[command(flatten)]
+    target: VerifierSessionTarget,
+
+    /// Full SHA of the default-branch commit that the verifier read.
+    #[arg(long, value_name = "SHA")]
+    main: String,
+
+    /// Refuse unless this is the bound verifier handle.
+    #[arg(long, value_name = "ID", value_parser = parse_handle)]
+    candidate_handle: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct VerifierSessionTarget {
+    /// Absolute context file that `--brief-file` reported as `context_path`.
+    #[arg(long, value_name = "CONTEXT_JSON")]
+    brief: PathBuf,
+
+    /// Host that runs the agents (claude, codex or agy).
+    #[arg(long, value_name = "HOST")]
+    host: Host,
+
+    /// SHA-256 of the issue body that the draft revises.
+    #[arg(long, value_name = "SHA256")]
+    expect_revision: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierSession {
+    drafter_handles: BTreeSet<String>,
+    /// Absent after a brief is published, until the next `bind`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    binding: Option<VerifierBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierBinding {
+    repo: String,
+    issue: u64,
+    body_revision: String,
+    main: String,
+    context_sha256: String,
+    host: Host,
+    #[serde(deserialize_with = "Option::deserialize")]
+    verifier_handle: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum VerifierSessionDecision {
+    Bound {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verifier_handle: Option<String>,
+    },
+    Resume {
+        verifier_handle: String,
+    },
+    Fresh {
+        reason: String,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -460,6 +564,9 @@ pub(crate) fn run_refine(rpc: RpcOptions<'_>, mut args: RefineArgs) -> Result<i3
     match args.offline {
         Some(RefineOffline::ValidateDraft(args)) => return run_validate_draft(rpc.json, &args),
         Some(RefineOffline::PatchDraft(args)) => return run_patch_draft(rpc.json, &args),
+        Some(RefineOffline::VerifierSession(args)) => {
+            return run_verifier_session(rpc.json, args.command);
+        }
         None => {}
     }
     let repo = args.repo.take().unwrap_or_default();
@@ -628,6 +735,233 @@ fn emit_draft_patch(json_mode: bool, result: &DraftPatchResult) -> Result<i32, C
     })
 }
 
+fn parse_handle(value: &str) -> Result<String, String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("expected printable ASCII without spaces".to_owned());
+    }
+    Ok(value.to_owned())
+}
+
+fn run_verifier_session(json_mode: bool, command: VerifierSessionCommand) -> Result<i32, CliError> {
+    let target = match &command {
+        VerifierSessionCommand::Bind(args) => &args.target,
+        VerifierSessionCommand::Check(args) => &args.target,
+    };
+    let brief = validate_absolute_path("--brief", &target.brief)?;
+    let refused = |err: &dyn std::fmt::Display| {
+        CliError::usage(format!("--brief {}: {err}", brief.display()))
+    };
+    let (Some(parent), Some(leaf)) = (brief.parent(), brief.file_name().and_then(OsStr::to_str))
+    else {
+        return Err(refused(&"does not name a file"));
+    };
+    let session_leaf =
+        verifier_session_leaf(leaf).ok_or_else(|| refused(&"expected a .ctx.json file"))?;
+
+    let dir = lock_trusted_dir(parent).map_err(|err| refused(&err))?;
+    let bytes = read_regular_file_at_nofollow(&dir, leaf, &brief, MAX_LOCAL_FILE_BYTES)
+        .map_err(|err| refused(&err))?;
+    let context =
+        parse_brief_context(&bytes).map_err(|err| refused(&format!("invalid context: {err}")))?;
+    let session = read_verifier_session(&dir, &session_leaf, &brief.with_file_name(&session_leaf))?;
+    let refuse = |reason| VerifierSessionDecision::Refused { reason };
+    let mut current = VerifierBinding {
+        repo: context.repo,
+        issue: context.issue,
+        body_revision: context.body_revision,
+        main: context.main,
+        context_sha256: sha256_hex(&bytes),
+        host: target.host,
+        verifier_handle: None,
+    };
+
+    let decision = if target.expect_revision != current.body_revision {
+        refuse("--expect-revision does not match the brief".to_owned())
+    } else {
+        match command {
+            VerifierSessionCommand::Bind(args) => {
+                current.verifier_handle = args.verifier_handle;
+                match bind_verifier_session(session, current, args.drafter_handle, args.reset) {
+                    Ok(session) => {
+                        publish_verifier_session(dir.as_fd(), &session_leaf, &session).map_err(
+                            |err| {
+                                CliError::runtime(format!("cannot publish {session_leaf}: {err}"))
+                            },
+                        )?;
+                        VerifierSessionDecision::Bound {
+                            verifier_handle: session
+                                .binding
+                                .and_then(|bound| bound.verifier_handle),
+                        }
+                    }
+                    Err(reason) => refuse(reason),
+                }
+            }
+            VerifierSessionCommand::Check(args) if args.main != current.main => {
+                refuse("--main does not match the brief".to_owned())
+            }
+            VerifierSessionCommand::Check(args) => {
+                check_verifier_session(session, &current, args.candidate_handle.as_deref())
+            }
+        }
+    };
+    emit_verifier_session(json_mode, &decision)
+}
+
+fn verifier_session_leaf(context_leaf: &str) -> Option<String> {
+    let stem = context_leaf.strip_suffix(".ctx.json")?;
+    (!stem.is_empty()).then(|| format!("{stem}.verifier-session.json"))
+}
+
+fn publish_verifier_session(
+    dir: BorrowedFd<'_>,
+    leaf: &str,
+    session: &VerifierSession,
+) -> io::Result<()> {
+    publish_files(dir, [(leaf, &serde_json::to_string(session)?)])
+}
+
+fn read_verifier_session(
+    dir: &OwnedFd,
+    leaf: &str,
+    path: &Path,
+) -> Result<Option<VerifierSession>, CliError> {
+    let bytes = match read_regular_file_at_nofollow(dir, leaf, path, MAX_LOCAL_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(TrustedFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(CliError::usage(err.to_string())),
+    };
+    let invalid = |err: &dyn std::fmt::Display| {
+        CliError::usage(format!(
+            "{} is not a verifier session: {err}",
+            path.display()
+        ))
+    };
+    let session: VerifierSession = serde_json::from_slice(&bytes).map_err(|err| invalid(&err))?;
+    for handle in session
+        .drafter_handles
+        .iter()
+        .chain(session.verifier_handle())
+    {
+        parse_handle(handle).map_err(|err| invalid(&err))?;
+    }
+    if session.verifier_is_drafter() {
+        return Err(invalid(&"the verifier is a drafter"));
+    }
+    Ok(Some(session))
+}
+
+impl VerifierSession {
+    fn verifier_handle(&self) -> Option<&String> {
+        self.binding.as_ref()?.verifier_handle.as_ref()
+    }
+
+    fn verifier_is_drafter(&self) -> bool {
+        self.verifier_handle()
+            .is_some_and(|handle| self.drafter_handles.contains(handle))
+    }
+}
+
+impl VerifierBinding {
+    fn changed_field(&self, current: &Self) -> Option<&'static str> {
+        [
+            ("repo", self.repo == current.repo),
+            ("issue", self.issue == current.issue),
+            ("body_revision", self.body_revision == current.body_revision),
+            ("main", self.main == current.main),
+            ("host", self.host == current.host),
+        ]
+        .into_iter()
+        .find_map(|(field, same)| (!same).then_some(field))
+    }
+}
+
+/// Binds `current` and keeps every recorded drafter. `reset` drops the bound verifier and host.
+fn bind_verifier_session(
+    recorded: Option<VerifierSession>,
+    mut current: VerifierBinding,
+    drafter: Option<String>,
+    reset: bool,
+) -> Result<VerifierSession, String> {
+    let mut session = recorded.unwrap_or_default();
+    session.drafter_handles.extend(drafter);
+    if let Some(bound) = session.binding.take()
+        && bound.context_sha256 == current.context_sha256
+    {
+        if let Some(field) = bound.changed_field(&current)
+            && !(reset && field == "host")
+        {
+            return Err(format!("{field} differs from the recorded binding"));
+        }
+        if let Some(handle) = bound.verifier_handle
+            && !reset
+            && *current
+                .verifier_handle
+                .get_or_insert_with(|| handle.clone())
+                != handle
+        {
+            return Err("another verifier is already bound".to_owned());
+        }
+    }
+    session.binding = Some(current);
+    if session.verifier_is_drafter() {
+        return Err("the verifier handle is a drafter handle".to_owned());
+    }
+    Ok(session)
+}
+
+fn check_verifier_session(
+    session: Option<VerifierSession>,
+    current: &VerifierBinding,
+    candidate: Option<&str>,
+) -> VerifierSessionDecision {
+    let refused = |reason: String| VerifierSessionDecision::Refused { reason };
+    let session = session.unwrap_or_default();
+    if let Some(field) = session
+        .binding
+        .as_ref()
+        .and_then(|bound| bound.changed_field(current))
+    {
+        return refused(format!("{field} differs from the recorded binding"));
+    }
+    if candidate.is_some_and(|handle| session.drafter_handles.contains(handle)) {
+        return refused("the candidate handle is a drafter handle".to_owned());
+    }
+    let Some(verifier_handle) = session
+        .binding
+        .filter(|bound| bound.context_sha256 == current.context_sha256)
+        .and_then(|bound| bound.verifier_handle)
+    else {
+        return VerifierSessionDecision::Fresh {
+            reason: "no verifier is bound to this brief; start a fresh verifier".to_owned(),
+        };
+    };
+    if candidate.is_some_and(|handle| handle != verifier_handle) {
+        return refused("the candidate handle is not the bound verifier".to_owned());
+    }
+    VerifierSessionDecision::Resume { verifier_handle }
+}
+
+fn emit_verifier_session(
+    json_mode: bool,
+    decision: &VerifierSessionDecision,
+) -> Result<i32, CliError> {
+    let result = json!(decision);
+    emit_result(json_mode, &result, || {
+        for (field, value) in result.as_object().into_iter().flatten() {
+            let text = value.as_str().unwrap_or_default();
+            write_stdout_line(&format!("{field}: {text}"))?;
+        }
+        Ok(())
+    })?;
+    Ok(match decision {
+        VerifierSessionDecision::Refused { .. } => EXIT_FINDINGS,
+        _ => EXIT_OK,
+    })
+}
+
 /// Applies `edits` in order. Each `old` must occur exactly once in the text it edits.
 fn edit_draft(mut text: String, edits: &[DraftEdit]) -> Result<String, String> {
     if edits.is_empty() {
@@ -730,6 +1064,7 @@ fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
 }
 
 /// Records the attempt beside its draft, with the digest of any draft an earlier attempt left.
+/// First unbinds the verifier of that attempt, even when the context stays the same.
 fn write_brief_context(
     result: &RefineBriefResult,
     brief: &RefineBriefPayload,
@@ -751,9 +1086,17 @@ fn write_brief_context(
     let leaf = path.file_name().unwrap_or_default().to_string_lossy();
     let mut private_dir = DirBuilder::new();
     let created = private_dir.recursive(true).mode(0o700).create(parent);
-    created
-        .and_then(|()| write_brief_file(parent, [(&leaf, &text)]))
+    let dir = created
+        .and_then(|()| lock_trusted_dir(parent))
         .map_err(write_error)?;
+    if let Some(session_leaf) = verifier_session_leaf(&leaf)
+        && let Some(mut session) =
+            read_verifier_session(&dir, &session_leaf, &path.with_file_name(&session_leaf))?
+    {
+        session.binding = None;
+        publish_verifier_session(dir.as_fd(), &session_leaf, &session).map_err(write_error)?;
+    }
+    publish_files(dir.as_fd(), [(&leaf, &text)]).map_err(write_error)?;
     Ok(path)
 }
 

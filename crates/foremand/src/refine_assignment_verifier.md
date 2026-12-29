@@ -37,6 +37,14 @@ Use the read-only `research` subagent tools.
 
 Run `shasum -a 256` (or `sha256sum`) on the draft before you read it and again after your last check. If the digests differ, verify the changed draft again.
 
+If the coordinator continues you after a correction, treat your earlier verdict and digest as void. Hash the draft, read all of it from disk again, and compare it with the draft you read before. Then check:
+
+- every point you disputed and every coordinator ruling;
+- every edit since your last turn, including edits that the correction summary does not mention;
+- each `touches`, `reads`, `Done when`, `Choices made` and `Evidence plan` rule that an edit affects.
+
+If you cannot tell what changed, repeat the whole checklist. Any edit with the patch helper still requires the whole checklist again. Hash the draft once more after your last check and reply in the same form, with a new `Verified-SHA256:` on `pass` or concrete evidence on `revise`.
+
 The coordinator decides from your reply without opening the draft, the brief or the source. Reply with these parts, omit the empty ones and keep each entry to a few lines:
 
 - `Verdict: pass` or `Verdict: revise`. A `pass` has no disputed points.

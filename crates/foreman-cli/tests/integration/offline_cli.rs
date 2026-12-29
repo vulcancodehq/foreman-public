@@ -2,12 +2,14 @@
 //! `--json` contract schema conformance, and exit codes `0` / `1` / `2`.
 
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use foreman_contract::schema::{validate_command_error, validate_command_result};
+use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR};
+use foreman_test_support::MockUnixRpcServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -570,4 +572,339 @@ fn exclude_label_and_confirm_unlinked_cli_flags() {
     assert!(
         String::from_utf8_lossy(&missing_pr.stderr).contains("--confirm-unlinked requires --pr")
     );
+}
+
+const SESSION_MAIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BOTH: &str = "--drafter-handle drafter-1 --verifier-handle verifier-1";
+
+type SessionOutput = (Option<i32>, Value);
+
+struct SessionWorld {
+    _dir: TempDir,
+    context: PathBuf,
+    session: PathBuf,
+}
+
+impl SessionWorld {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let world = Self {
+            _dir: dir,
+            context: root.join("1.ctx.json"),
+            session: root.join("1.verifier-session.json"),
+        };
+        world.write_brief("issue", json!(1));
+        world
+    }
+
+    fn brief(field: &str, value: Value) -> Value {
+        let mut brief = json!({
+            "repo": "acme/app", "issue": 1, "issue_type": "Bug", "body": "text",
+            "body_revision": "", "main": SESSION_MAIN, "design": false,
+            "visual_qa": null, "unsupported_commands": [], "initial_draft_sha256": null
+        });
+        brief[field] = value;
+        brief["body_revision"] = json!(sha256_hex(brief["body"].as_str().unwrap().as_bytes()));
+        brief
+    }
+
+    fn write_brief(&self, field: &str, value: Value) {
+        fs::write(&self.context, Self::brief(field, value).to_string()).unwrap();
+    }
+
+    fn run(&self, verb: &str, host: &str, body: &str, args: &[&str]) -> SessionOutput {
+        let output = Command::new(env!("CARGO_BIN_EXE_foreman"))
+            .args(["--json", "refine", "verifier-session", verb])
+            .args(["--host", host, "--brief"])
+            .arg(&self.context)
+            .args(["--expect-revision", &sha256_hex(body.as_bytes())])
+            .args(args)
+            .output()
+            .unwrap();
+        let result = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code(), result)
+    }
+
+    fn bind(&self, args: &str) -> SessionOutput {
+        let args: Vec<_> = args.split(' ').collect();
+        self.run("bind", "claude", "text", &args)
+    }
+
+    fn check(&self, candidate: Option<&str>) -> SessionOutput {
+        let mut args = vec!["--main", SESSION_MAIN];
+        args.extend(candidate.iter().flat_map(|id| ["--candidate-handle", id]));
+        self.run("check", "claude", "text", &args)
+    }
+
+    fn assert_unusable(&self, name: &str) {
+        for (code, result) in [self.check(None), self.bind(BOTH)] {
+            assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{name}: {result}");
+            assert!(result.get("action").is_none(), "{name}: {result}");
+        }
+    }
+}
+
+fn assert_session(name: &str, (code, result): SessionOutput, action: &str) {
+    let refused = action == "refused";
+    let expected = if refused { EXIT_FINDINGS } else { EXIT_OK };
+    assert_eq!(code, Some(expected), "{name}: {result}");
+    assert_eq!(result["action"], action, "{name}: {result}");
+    match action {
+        "resume" => assert_eq!(result["verifier_handle"], "verifier-1", "{name}"),
+        "bound" => {}
+        _ => {
+            assert!(result["reason"].is_string(), "{name}: {result}");
+            assert!(result.get("verifier_handle").is_none(), "{name}: {result}");
+        }
+    }
+}
+
+#[test]
+fn verifier_session_resumes_only_the_bound_independent_verifier() {
+    let world = SessionWorld::new();
+    let drafter = Some("drafter-1");
+    assert_session("nothing recorded", world.check(None), "fresh");
+    assert_session("bind", world.bind("--drafter-handle drafter-1"), "bound");
+    assert_session("no verifier", world.check(None), "fresh");
+    assert_session("drafter, no verifier", world.check(drafter), "refused");
+
+    assert_session("bind", world.bind("--verifier-handle verifier-1"), "bound");
+    let mode = fs::metadata(&world.session).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    for (name, candidate, action) in [
+        ("bound handle", None, "resume"),
+        ("matching candidate", Some("verifier-1"), "resume"),
+        ("drafter", drafter, "refused"),
+        ("unknown", Some("other"), "refused"),
+    ] {
+        assert_session(name, world.check(candidate), action);
+    }
+
+    let other_main = "b".repeat(40);
+    for (name, host, body, main) in [
+        ("host", "codex", "text", SESSION_MAIN),
+        ("revision", "claude", "new", SESSION_MAIN),
+        ("commit", "claude", "text", &other_main),
+    ] {
+        let result = world.run("check", host, body, &["--main", main]);
+        assert_session(name, result, "refused");
+    }
+}
+
+#[test]
+fn verifier_session_is_invalid_after_the_brief_changes() {
+    let world = SessionWorld::new();
+    assert_session("bind", world.bind(BOTH), "bound");
+    let main = "b".repeat(40);
+    let leftover = sha256_hex(b"draft");
+    for (field, value, body, main, action) in [
+        ("repo", json!("acme/other"), "text", SESSION_MAIN, "refused"),
+        ("issue", json!(2), "text", SESSION_MAIN, "refused"),
+        ("body", json!("new"), "new", SESSION_MAIN, "refused"),
+        ("main", json!(main), "text", &main, "refused"),
+        (
+            "initial_draft_sha256",
+            json!(leftover),
+            "text",
+            SESSION_MAIN,
+            "fresh",
+        ),
+    ] {
+        world.write_brief(field, value);
+        let result = world.run("check", "claude", body, &["--main", main]);
+        assert_session(field, result, action);
+    }
+
+    let rebind = world.bind("--verifier-handle verifier-2");
+    assert_session("new brief", rebind, "bound");
+    let drafter = world.bind("--reset --verifier-handle drafter-1");
+    assert_session("earlier drafter", drafter, "refused");
+}
+
+#[test]
+fn verifier_session_bind_refuses_conflicting_handles() {
+    let world = SessionWorld::new();
+    let same = world.bind("--drafter-handle same --verifier-handle same");
+    assert_session("same handle", same, "refused");
+    for (name, args) in [
+        ("no handle", &["--reset"][..]),
+        ("empty", &["--verifier-handle", ""]),
+        ("space", &["--verifier-handle", "verifier-1 "]),
+        ("control", &["--drafter-handle", "a\nb"]),
+    ] {
+        let (code, _) = world.run("bind", "claude", "text", args);
+        assert_eq!(code, Some(EXIT_USAGE_OR_ERROR), "{name}");
+    }
+    assert!(!world.session.exists());
+
+    assert_session("bind", world.bind("--drafter-handle drafter-1"), "bound");
+    let before = fs::read(&world.session).unwrap();
+    let args = ["--verifier-handle", "verifier-1"];
+    let other_host = world.run("bind", "codex", "text", &args);
+    assert_session("host change without a verifier", other_host, "refused");
+    assert_eq!(fs::read(&world.session).unwrap(), before);
+
+    assert_session("bind", world.bind(BOTH), "bound");
+    assert_session("same handles", world.bind(BOTH), "bound");
+    let before = fs::read(&world.session).unwrap();
+    for (host, body, args) in [
+        ("claude", "text", "--reset --verifier-handle drafter-1"),
+        ("claude", "text", "--drafter-handle verifier-1"),
+        ("claude", "text", "--verifier-handle verifier-2"),
+        (
+            "claude",
+            "text",
+            "--drafter-handle verifier-1 --verifier-handle verifier-2",
+        ),
+        ("codex", "text", BOTH),
+        ("claude", "new", BOTH),
+    ] {
+        let split: Vec<_> = args.split(' ').collect();
+        let name = format!("{host} {body} {args}");
+        assert_session(&name, world.run("bind", host, body, &split), "refused");
+        assert_eq!(fs::read(&world.session).unwrap(), before, "{name}");
+        assert_session(&name, world.check(Some("verifier-2")), "refused");
+    }
+
+    let corrector = world.bind("--drafter-handle corrector");
+    assert_session("corrector", corrector, "bound");
+    assert_session("corrector", world.check(Some("corrector")), "refused");
+    for args in ["", "--reset "] {
+        let result = world.bind(&format!("{args}--verifier-handle corrector"));
+        assert_session("corrector as verifier", result, "refused");
+    }
+    assert_session("verifier kept", world.check(Some("verifier-1")), "resume");
+
+    let reset = world.bind("--reset --verifier-handle verifier-2");
+    assert_session("reset", reset, "bound");
+    assert_session("replaced", world.check(Some("verifier-1")), "refused");
+}
+
+#[test]
+fn verifier_session_bind_keeps_a_contradictory_record() {
+    let world = SessionWorld::new();
+    assert_session("bind", world.bind(BOTH), "bound");
+    let valid = fs::read_to_string(&world.session).unwrap();
+    for (field, value) in [
+        ("repo", json!("acme/other")),
+        ("issue", json!(2)),
+        ("body_revision", json!(sha256_hex(b"new"))),
+        ("main", json!("b".repeat(40))),
+        ("host", json!("codex")),
+    ] {
+        let mut record: Value = serde_json::from_str(&valid).unwrap();
+        record["binding"][field] = value;
+        let text = record.to_string();
+        fs::write(&world.session, &text).unwrap();
+        assert_session(field, world.bind("--drafter-handle other"), "refused");
+        if field != "host" {
+            let reset = world.bind("--reset --verifier-handle verifier-2");
+            assert_session(field, reset, "refused");
+        }
+        assert_session(field, world.check(Some("verifier-1")), "refused");
+        assert_eq!(fs::read_to_string(&world.session).unwrap(), text, "{field}");
+    }
+}
+
+#[test]
+fn publishing_the_same_brief_again_unbinds_the_verifier_but_keeps_drafters() {
+    let world = SessionWorld::new();
+    let root = world.context.parent().unwrap();
+    let draft = root.join("1.md");
+    let server = MockUnixRpcServer::start("refine.sock", move |_, _| {
+        Ok(json!({
+            "action": "brief", "issue": 1, "checkout_path": "/checkout",
+            "context": SessionWorld::brief("issue", json!(1)),
+            "assignments": {"drafter": "", "verifier": "", "correction": ""},
+            "brief": {
+                "version": 1, "repo": "acme/app", "draft_path": draft, "main": SESSION_MAIN,
+                "issue": {"number": 1, "title": "Work", "state": "open"}, "truncated": false,
+                "blockers": [], "running": [], "unlinked_prs": [],
+                "instructions": "Draft", "template": ""
+            }
+        }))
+    });
+    let publish = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_foreman"))
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["refine", "acme/app", "1", "--brief-file"])
+            .arg(root.join("brief.md"))
+            .output()
+            .unwrap();
+        output.status.code()
+    };
+    assert_eq!(publish(), Some(EXIT_OK));
+    assert!(!world.session.exists());
+    let context = fs::read(&world.context).unwrap();
+    assert_session("bind", world.bind(BOTH), "bound");
+    assert_session("bound", world.check(None), "resume");
+
+    assert_eq!(publish(), Some(EXIT_OK));
+    assert_eq!(fs::read(&world.context).unwrap(), context);
+    assert_session("republished", world.check(None), "fresh");
+    assert_session("old verifier", world.check(Some("verifier-1")), "fresh");
+    assert_session("old drafter", world.check(Some("drafter-1")), "refused");
+    let drafter = world.bind("--verifier-handle drafter-1");
+    assert_session("old drafter", drafter, "refused");
+    let args = ["--verifier-handle", "verifier-2"];
+    let other_host = world.run("bind", "codex", "text", &args);
+    assert_session("new host", other_host, "bound");
+
+    fs::write(&world.session, "{").unwrap();
+    assert_eq!(publish(), Some(EXIT_USAGE_OR_ERROR));
+    assert_eq!(fs::read_to_string(&world.session).unwrap(), "{");
+    fs::remove_file(&world.session).unwrap();
+    symlink(&world.context, &world.session).unwrap();
+    assert_eq!(publish(), Some(EXIT_USAGE_OR_ERROR));
+    assert_eq!(fs::read(&world.context).unwrap(), context);
+}
+
+#[test]
+fn verifier_session_fails_closed_on_unsafe_files() {
+    let mut world = SessionWorld::new();
+    assert_session("bind", world.bind(BOTH), "bound");
+    let valid = fs::read_to_string(&world.session).unwrap();
+    let verifier = ",\"verifier_handle\":\"verifier-1\"";
+    for (name, text) in [
+        ("empty", String::new()),
+        ("truncated", valid[..valid.len() / 2].to_owned()),
+        ("no verifier field", valid.replace(verifier, "")),
+        ("same handles", valid.replace("verifier-1", "drafter-1")),
+        ("control character", valid.replace("verifier-1", "a\\nb")),
+    ] {
+        assert_ne!(text, valid, "{name}");
+        fs::write(&world.session, &text).unwrap();
+        world.assert_unusable(name);
+        assert_eq!(fs::read_to_string(&world.session).unwrap(), text, "{name}");
+    }
+
+    let root = world.context.parent().unwrap().to_owned();
+    let target = root.join("target.json");
+    fs::write(&target, &valid).unwrap();
+    for link in [&target, &root.join("absent")] {
+        fs::remove_file(&world.session).unwrap();
+        symlink(link, &world.session).unwrap();
+        world.assert_unusable("symlinked session");
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), valid);
+    fs::remove_file(&world.session).unwrap();
+
+    let linked = root.join("linked");
+    symlink(&root, &linked).unwrap();
+    symlink(&world.context, root.join("2.ctx.json")).unwrap();
+    fs::copy(&world.context, root.join("other.json")).unwrap();
+    for context in [
+        PathBuf::from("1.ctx.json"),
+        root.join("../1.ctx.json"),
+        linked.join("1.ctx.json"),
+        root.join("2.ctx.json"),
+        root.join("absent.ctx.json"),
+        root.join("other.json"),
+    ] {
+        world.context = context;
+        world.assert_unusable(world.context.to_str().unwrap());
+    }
+    assert!(!world.session.exists());
 }

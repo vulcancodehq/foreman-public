@@ -58,6 +58,8 @@ const hostToolIdentifiers = [
   "write_file",
   "read_file",
   "invoke_subagent",
+  "followup_task",
+  "send_message",
 ];
 const referencedFilenames = [
   "package.json",

@@ -12,7 +12,7 @@ use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_protocol::{
     BrokerPingGeneration, BrokerPingStatus, CapClaims, CapabilityAudience, CapabilitySecret,
     ERR_OUTSIDE_GOAL, IssueRelationKind, LaneAccount, LaneExitOutcome, LaneResumeReason, LaneState,
-    MergeableLocal, NoticeKind, PressureLevel, WatchEvent, sign_capability,
+    MergeableLocal, NoticeKind, PressureLevel, WatchEvent, sha256_hex, sign_capability,
 };
 use foreman_runtime::{
     BoxFuture, DirectPipeTransport, LaneRuntime, LocalPosixRuntime, PortAllocator, PortPoolConfig,
@@ -4652,11 +4652,9 @@ async fn failed_stop_keeps_capability_revoked_across_restart() {
     let base = "a".repeat(40);
     let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
     cfg.lane_socket_path = Some(tmp.path().join("run/foremand-lane.sock"));
-    let secret = CapabilitySecret::new([42; 32]);
-    let broker = RecordingBroker::signed(secret.clone());
+    let broker = RecordingBroker::signed(CapabilitySecret::new([42; 32]));
     let rt = GatedPosixRuntime::new(52_900, 2, None);
     let h = builder(tmp.path(), cfg.clone(), broker.clone(), rt.clone(), T0)
-        .with_capability_secret(secret.clone())
         .start()
         .await
         .unwrap();
@@ -4688,7 +4686,6 @@ async fn failed_stop_keeps_capability_revoked_across_restart() {
     h.shutdown().await.unwrap();
 
     let h = builder(tmp.path(), cfg, broker, rt, T0 + 1)
-        .with_capability_secret(secret)
         .start()
         .await
         .unwrap();
@@ -4837,11 +4834,9 @@ async fn resumed_lane_rejects_its_previous_capability_before_spawn() {
         let base = "a".repeat(40);
         let mut cfg = test_cfg(tmp.path(), WorkspaceProvisioningMode::EmptyDirForTests);
         cfg.lane_socket_path = Some(tmp.path().join("run/foremand-lane.sock"));
-        let secret = CapabilitySecret::new([42; 32]);
-        let broker = RecordingBroker::signed(secret.clone());
+        let broker = RecordingBroker::signed(CapabilitySecret::new([42; 32]));
         let rt = GatedPosixRuntime::new(52_900, 2, None);
         let h = builder(tmp.path(), cfg.clone(), broker.clone(), rt.clone(), T0)
-            .with_capability_secret(secret.clone())
             .start()
             .await
             .unwrap();
@@ -4862,6 +4857,8 @@ async fn resumed_lane_rejects_its_previous_capability_before_spawn() {
             .unwrap();
         let mut lane = lane_row(&id, 42, state, old.cap_id);
         lane.pr_number = (state == LaneState::ParkedArmed).then_some(52);
+        lane.token_sha256 = Some(sha256_hex(old.token.expose_secret().as_bytes()));
+        lane.token_exp_unix = Some(old.claims.exp_unix);
         h.core().store.insert_lane(lane).await.unwrap();
         let expiry = Some(old.claims.exp_unix);
         if state == LaneState::ParkedArmed {
@@ -4875,7 +4872,6 @@ async fn resumed_lane_rejects_its_previous_capability_before_spawn() {
         h.shutdown().await.unwrap();
 
         let h = builder(tmp.path(), cfg, broker.clone(), rt.clone(), T0 + 1)
-            .with_capability_secret(secret)
             .start()
             .await
             .unwrap();
@@ -4883,13 +4879,13 @@ async fn resumed_lane_rejects_its_previous_capability_before_spawn() {
         let cap_id = old.cap_id.to_string();
         let token = old.token.expose_secret();
         if state == LaneState::ParkedArmed {
-            let retry = rpc_ok(
+            let retry = rpc(
                 lane_sock,
                 "lane.park_armed",
                 json!({"capability": token, "pr_number": 52}),
             )
             .await;
-            assert_eq!(retry["state"], json!("parked_armed"));
+            assert_eq!(retry.error().map(|e| e.code.as_str()), Some(ERR_FORBIDDEN));
             let status = rpc(lane_sock, "status", json!({"capability": token})).await;
             assert_eq!(status.error().map(|e| e.code.as_str()), Some(ERR_FORBIDDEN));
         }

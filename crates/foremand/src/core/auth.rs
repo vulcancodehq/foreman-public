@@ -5,8 +5,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use foreman_ipc::{IpcError, PeerCredentials, resolve_user_uid};
 use foreman_protocol::{
-    CAPABILITY_TOKEN_VERSION, CapClaims, CapabilitySecret, ExpectedBinding, LaneAccount, LaneState,
-    RpcError, sha256_hex, verify_capability,
+    CAPABILITY_TOKEN_VERSION, CapClaims, LaneAccount, LaneState, RpcError, sha256_hex,
 };
 use foreman_store::LaneRecord;
 use secrecy::ExposeSecret;
@@ -72,7 +71,6 @@ pub(super) struct LaneAuth {
     parked_lane_caps: Mutex<HashMap<Uuid, RegisteredLaneCap>>,
     revoked_cap_ids: Mutex<HashMap<Uuid, i64>>,
     cap_revoked_tx: broadcast::Sender<Uuid>,
-    capability_secret: Option<CapabilitySecret>,
     revocation_notify: Notify,
     lane_user_uids: LaneUserUids,
 }
@@ -86,7 +84,6 @@ impl LaneAuth {
             parked_lane_caps: Mutex::new(HashMap::new()),
             revoked_cap_ids: Mutex::new(HashMap::new()),
             cap_revoked_tx,
-            capability_secret: None,
             revocation_notify: Notify::new(),
             lane_user_uids: LaneUserUids::load(policy, resolve_user_uid),
         }
@@ -94,11 +91,6 @@ impl LaneAuth {
 }
 
 impl DaemonCore {
-    pub fn with_capability_secret(mut self, secret: CapabilitySecret) -> Self {
-        self.auth.capability_secret = Some(secret);
-        self
-    }
-
     pub(crate) fn allowed_lane_uids(&self) -> Vec<u32> {
         let mut uids = self.config.lane_uids.clone();
         for account in [LaneAccount::Primary, LaneAccount::Routed] {
@@ -245,13 +237,7 @@ impl DaemonCore {
         &self,
         token: &str,
         claims: &CapClaims,
-        now: i64,
     ) -> Result<(), RpcError> {
-        if self.auth.capability_secret.is_some() {
-            return self.verify_signed_lane_token(token, claims, now, |id| {
-                self.is_cap_revoked_locally(id)
-            });
-        }
         let lane = self
             .store
             .get_lane(&claims.attempt_id.to_string())
@@ -262,31 +248,6 @@ impl DaemonCore {
         } else {
             Err(forbidden("unknown or revoked lane capability"))
         }
-    }
-
-    fn verify_signed_lane_token(
-        &self,
-        token: &str,
-        claims: &CapClaims,
-        now: i64,
-        is_revoked: impl Fn(Uuid) -> bool,
-    ) -> Result<(), RpcError> {
-        let Some(ref secret) = self.auth.capability_secret else {
-            return Err(RpcError::new(
-                ERR_FORBIDDEN,
-                "unknown or revoked lane capability",
-            ));
-        };
-        let binding = ExpectedBinding::Lane {
-            aud: claims.aud,
-            repo: &claims.repo,
-            issue: claims.issue,
-            attempt_id: claims.attempt_id,
-            account: claims.account,
-        };
-        verify_capability(secret, token, now, binding, is_revoked)
-            .map_err(|e| RpcError::new(ERR_FORBIDDEN, e.to_string()))?;
-        Ok(())
     }
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<Uuid> {
@@ -313,8 +274,7 @@ impl DaemonCore {
         }
         let is_registered = self.is_registered_lane_token(token, &claims);
         if !is_registered {
-            self.verify_unregistered_lane_token(token, &claims, now)
-                .await?;
+            self.verify_unregistered_lane_token(token, &claims).await?;
         }
         self.check_capability_revocations(claims.cap_id, now)
             .await?;
@@ -359,11 +319,7 @@ impl DaemonCore {
                 .get(&claims.cap_id)
                 .is_some_and(|entry| entry.matches(token, &claims))
         };
-        if !registered_ok
-            && self
-                .verify_signed_lane_token(token, &claims, now, |_| false)
-                .is_err()
-        {
+        if !registered_ok {
             return Err(error);
         }
         self.auth.lane_user_uids.verify_peer(

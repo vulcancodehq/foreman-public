@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use foreman_protocol::{
-    CapabilitySecret, ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_SHUTTING_DOWN, GovernorStatusView,
-    LaneState, MAX_CONTROL_FRAME_BYTES, PressureLevel, RpcRequest, SlotLeaseView, SlotStatusView,
-    WatchEvent, write_json_frame,
+    ERR_CONCURRENCY_LIMIT, ERR_FORBIDDEN, ERR_SHUTTING_DOWN, GovernorStatusView, LaneState,
+    MAX_CONTROL_FRAME_BYTES, PressureLevel, RpcRequest, SlotLeaseView, SlotStatusView, WatchEvent,
+    write_json_frame,
 };
 use foreman_runtime::{HostPressureProbe, HostPressureSnapshot, RuntimeError, StaticPressureProbe};
 use foreman_store::IssueRecord;
@@ -664,7 +664,6 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
     cfg.governor.max_builds = 6;
     cfg.stop_running_lanes_on_shutdown = false;
 
-    let secret = CapabilitySecret::new([0x5A; 32]);
     let clock = AtomicClock::arc(START_TS);
     let probe = Arc::new(StaticPressureProbe::with_level(PressureLevel::Normal));
 
@@ -674,7 +673,6 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
         )))
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
         .with_pressure_probe(Arc::clone(&probe) as Arc<dyn HostPressureProbe>)
-        .with_capability_secret(secret.clone())
         .with_webhook_enabled(false)
         .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()
@@ -927,7 +925,6 @@ async fn build_semaphore_founder_lane_isolation_exit_cleanup_and_durable_port_le
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(clock)
         .with_pressure_probe(probe)
-        .with_capability_secret(secret)
         .with_webhook_enabled(false)
         .with_tracker_write(MockTrackerClient::with_armed_pulls())
         .start()

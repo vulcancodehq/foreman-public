@@ -610,7 +610,6 @@ async fn lane_status_and_subscription_share_the_bound_repo_cursor()
     let daemon = ForemandBuilder::new(cfg)
         .without_lifecycle()
         .with_authenticator(auth.clone())
-        .with_capability_secret(secret.clone())
         .with_clock(FixedClock::arc(BASE_TS))
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .start()
@@ -620,14 +619,7 @@ async fn lane_status_and_subscription_share_the_bound_repo_cursor()
     core.store
         .upsert_repo(foreman_store::test_support::make_repo(repo))
         .await?;
-    core.store
-        .insert_lane(foreman_store::LaneRecord {
-            state: LaneState::Running,
-            pid: Some(std::process::id()),
-            capability_id: Some(cap_id.to_string()),
-            ..starting_lane(&attempt_id.to_string(), repo, 7, 1)
-        })
-        .await?;
+    let exp_unix = BASE_TS + 3600;
     let token = sign_capability(
         &secret,
         &CapClaims {
@@ -637,9 +629,19 @@ async fn lane_status_and_subscription_share_the_bound_repo_cursor()
             issue: 7,
             attempt_id,
             account: LaneAccount::Primary,
-            exp_unix: BASE_TS + 3600,
+            exp_unix,
         },
     )?;
+    core.store
+        .insert_lane(foreman_store::LaneRecord {
+            state: LaneState::Running,
+            pid: Some(std::process::id()),
+            capability_id: Some(cap_id.to_string()),
+            token_sha256: Some(sha256_hex(token.as_bytes())),
+            token_exp_unix: Some(exp_unix),
+            ..starting_lane(&attempt_id.to_string(), repo, 7, 1)
+        })
+        .await?;
     auth.set_uid(3001);
     for (name, issue) in [(repo, 7), ("acme/other", 8)] {
         core.emit_event(WatchEvent::LaneStarted {

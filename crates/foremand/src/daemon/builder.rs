@@ -51,7 +51,6 @@ pub struct ForemandBuilder {
     oracle: Option<Arc<ConflictOracle>>,
     conflict_canceller: Option<Arc<dyn ConflictCanceller>>,
     merge_planner: Option<Arc<dyn MergePlanEvaluator>>,
-    capability_secret: Option<foreman_protocol::CapabilitySecret>,
     pressure_probe: Option<Arc<dyn HostPressureProbe>>,
     webhook_enabled: Option<bool>,
     enable_lifecycle: bool,
@@ -79,7 +78,6 @@ impl ForemandBuilder {
             oracle: None,
             conflict_canceller: None,
             merge_planner: None,
-            capability_secret: None,
             pressure_probe: None,
             webhook_enabled: None,
             enable_lifecycle: true,
@@ -181,13 +179,6 @@ impl ForemandBuilder {
 
     pub fn with_merge_planner(mut self, planner: Arc<dyn MergePlanEvaluator>) -> Self {
         self.merge_planner = Some(planner);
-        self
-    }
-
-    /// Configures a capability verification secret so surviving lanes reattached across
-    /// daemon restarts can still authenticate against `foremand-lane.sock`.
-    pub fn with_capability_secret(mut self, secret: foreman_protocol::CapabilitySecret) -> Self {
-        self.capability_secret = Some(secret);
         self
     }
 
@@ -320,9 +311,6 @@ impl ForemandBuilder {
             },
         )?
         .with_github_sync_configured(self.enable_lifecycle && self.delta_client.is_some());
-        if let Some(secret) = self.capability_secret.take() {
-            core = core.with_capability_secret(secret);
-        }
         if let Some(writer) = self.tracker_write.take() {
             core = core.with_tracker_write(writer);
         }

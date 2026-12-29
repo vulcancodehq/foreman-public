@@ -73,7 +73,8 @@ Unexpired(p) == p \in auth.issued \ auth.expired
 \* Durably revoked: the broker has confirmed it, or SQLite holds it until the broker does.
 Revoke(p) ==
     IF RevokeOnLeave /\ Unexpired(p)
-    THEN [auth EXCEPT !.registered = @ \ {p}, !.stored = @ \ {p},
+    THEN [auth EXCEPT !.registered = @ \ {p},
+                      !.stored = IF PersistLocalRevocations THEN @ \ {p} ELSE @,
                       !.localRevoked = @ \cup {p}, !.durablyRevoked = @ \cup {p}]
     ELSE auth
 
@@ -255,20 +256,20 @@ SettleExit ==
     /\ FinishLane("Merged", "None", processes.alivePids, FALSE)
     /\ UNCHANGED pr
 
-GeneralRpc(p, signed) ==
+GeneralRpc(p) ==
     /\ Unexpired(p) /\ p = lane.capabilityId /\ lane.state \in LiveStates
-    /\ p \notin auth.localRevoked /\ (p \in auth.registered \cup auth.stored \/ signed)
+    /\ p \notin auth.localRevoked /\ p \in auth.registered \cup auth.stored
 
 \* The first call after a restart matches the digest in the lane's row and registers the token (#2010).
 RegisterStored(p) ==
-    /\ Serving /\ p \notin auth.registered /\ p \in auth.stored /\ GeneralRpc(p, FALSE)
+    /\ Serving /\ p \notin auth.registered /\ p \in auth.stored /\ GeneralRpc(p)
     /\ auth' = [auth EXCEPT !.registered = @ \cup {p}]
     /\ UNCHANGED <<lane, processes, pr>>
 
-ParkRpc(p, number, signed) ==
-    /\ \/ GeneralRpc(p, signed) /\ Eligible /\ lane.boundPr \in {0, number}
+ParkRpc(p, number) ==
+    /\ \/ GeneralRpc(p) /\ Eligible /\ lane.boundPr \in {0, number}
        \/ Unexpired(p) /\ p = lane.capabilityId /\ lane.state = "ParkedArmed"
-          /\ lane.boundPr = number /\ (p \in auth.remembered \/ signed)
+          /\ lane.boundPr = number /\ p \in auth.remembered
 
 Expire(p) ==
     /\ Unexpired(p)
@@ -294,7 +295,7 @@ Park(automatic) ==
 \* settles the lane, and the request that names it is the merge evidence.
 ManualPark(founder) ==
     /\ Serving /\ Eligible /\ ~StartInFlight
-    /\ (founder \/ (\E p \in Pids, signed \in BOOLEAN : ParkRpc(p, 1, signed)))
+    /\ (founder \/ (\E p \in Pids : ParkRpc(p, 1)))
     /\ \/ /\ pr.prState = "Open" /\ (pr.autoMergeState = "Armed" \/ ~RequireArmToPark)
           /\ Park(FALSE) /\ UNCHANGED pr
        \/ /\ pr.prState = "Merged" \/ pr.autoMergeState = "CleanDirectMerged"
@@ -303,7 +304,7 @@ ManualPark(founder) ==
 
 RetryPark ==
     /\ daemonUp /\ lane.state = "ParkedArmed"
-    /\ \E p \in Pids, signed \in BOOLEAN : ParkRpc(p, 1, signed)
+    /\ \E p \in Pids : ParkRpc(p, 1)
     /\ UNCHANGED vars
 
 ObservePull(to) ==
@@ -424,20 +425,20 @@ RevokedCapFailClosed ==
     /\ auth.remembered \cap auth.expired = {}
     /\ \A p \in auth.registered \cup auth.stored :
            p = lane.capabilityId /\ lane.state \in LiveStates /\ processes.phase # "Interrupted"
-    /\ daemonUp => \A p \in Pids, signed \in BOOLEAN :
-         /\ GeneralRpc(p, signed) =>
+    /\ daemonUp => \A p \in Pids :
+         /\ GeneralRpc(p) =>
               p \notin auth.durablyRevoked \cup processes.departingPids
               /\ lane.state \in LiveStates /\ processes.phase # "Interrupted"
          /\ p \in auth.durablyRevoked =>
-              \A number \in Pids : ParkRpc(p, number, signed) =
+              \A number \in Pids : ParkRpc(p, number) =
                   (Unexpired(p) /\ p = lane.capabilityId /\ lane.state = "ParkedArmed"
-                   /\ lane.boundPr = number /\ (p \in auth.remembered \/ signed))
+                   /\ lane.boundPr = number /\ p \in auth.remembered)
 
-\* A daemon that lost its registrations still recognizes a live lane's token without a signing key.
+\* A daemon that lost its registrations still recognizes a live lane's token.
 SurvivingLaneAuthenticates ==
     LET p == lane.capabilityId IN
     (daemonUp /\ lane.state \in LiveStates /\ Unexpired(p)
-     /\ p \notin auth.localRevoked \cup auth.durablyRevoked) => GeneralRpc(p, FALSE)
+     /\ p \notin auth.localRevoked \cup auth.durablyRevoked) => GeneralRpc(p)
 
 ParkedCapRevocationSurvivesRestart ==
     lane.state = "ParkedArmed" /\ Unexpired(lane.capabilityId) =>

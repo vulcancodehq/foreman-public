@@ -115,14 +115,14 @@ fn classify(applied: &ForemandResult<RefineResult>) -> (RefineOutcome, Option<Re
         RefineAction::Refused if !result.reasons.is_empty() => {
             (RefineOutcome::RefusedIneligible, Code::IssueIneligible)
         }
+        RefineAction::Refused if result.revision_before.is_none() => {
+            (RefineOutcome::RefusedGaps, Code::DraftMalformed)
+        }
         RefineAction::Refused if result.gaps.iter().any(|gap| gap.rule == "draft-stale") => {
             (RefineOutcome::RefusedGaps, Code::DraftStale)
         }
         RefineAction::Refused if !result.gaps.is_empty() => {
             (RefineOutcome::RefusedGaps, Code::DraftGaps)
-        }
-        RefineAction::Refused if result.revision_before.is_none() => {
-            (RefineOutcome::RefusedGaps, Code::DraftMalformed)
         }
         RefineAction::Refused => (RefineOutcome::RefusedGaps, Code::DraftFindings),
         RefineAction::Applied
@@ -216,6 +216,7 @@ async fn review_request(
             result.gaps = design_gaps;
             record_gap_findings(&mut result);
             extend_unique(&mut result.findings, findings.iter().cloned());
+            extend_unique(&mut result.findings, reading.open_question.clone());
             if let Some(prior) = prior {
                 extend_unique(&mut result.findings, reading.changed_read_only(&prior.body));
             }
@@ -257,6 +258,7 @@ async fn review_request(
         published,
     };
     result.findings = reading.changed_read_only(&live_issue.body);
+    extend_unique(&mut result.findings, reading.open_question.clone());
     review.run(live_issue, live_rec, design_gaps, result).await
 }
 

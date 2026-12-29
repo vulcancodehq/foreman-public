@@ -500,7 +500,21 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
             (path_line, "Refinement path: src/private.rs"),
             Some(("unknown", 1, false)),
         ),
+        (
+            "open question",
+            false,
+            true,
+            ("## Foreman", "## Open questions\nWhich?\n\n## Foreman"),
+            Some(("routine", 0, false)),
+        ),
         ("malformed", false, true, ("## Foreman", "## Other"), None),
+        (
+            "malformed with an open question",
+            false,
+            true,
+            ("## Foreman", "## Open questions\nWhich?\n\n## Other"),
+            None,
+        ),
         ("unverified", false, false, ("## Foreman", "## Other"), None),
     ] {
         let (_dir, mut core, _clock, writer) =
@@ -526,7 +540,12 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
         };
         let parsed = usize::from(expected.is_some());
         let (path, gaps, applied) = expected.unwrap_or(("unknown", 0, false));
-        let findings = if name == "malformed" { 3 } else { gaps };
+        let findings = match name {
+            "malformed" => 3,
+            "malformed with an open question" => 4,
+            "open question" => 1,
+            _ => gaps,
+        };
         let expected = [json!({
             "message": "reviewed a draft",
             "coordinator_route": if pr_only { "unattributed" } else { "interactive_roles" },
@@ -545,12 +564,189 @@ async fn refine_apply_logs_counts_and_fixed_words_for_each_reviewed_draft() {
         })];
         assert_eq!(REFINE_EVENTS.take(), expected, "{name}: {result:?}");
         let code = match name {
-            "malformed" => RefineFailureCode::DraftMalformed,
+            "malformed" | "malformed with an open question" => RefineFailureCode::DraftMalformed,
+            "open question" => RefineFailureCode::DraftFindings,
             "gap" | "path outside the fixed words" => RefineFailureCode::DraftGaps,
             _ => continue,
         };
         let refused = [(RefineOutcome::RefusedGaps, Some(code))];
         assert_eq!(take_outcomes(&core).await, refused, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_runs_every_check_but_never_publishes_an_unresolved_question() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    mock_visual_evidence(&writer, &[("README.md", b"# App\n")]);
+    let asked = "\n## Open questions\n- Which cache?\n";
+    let undecided =
+        "### Decision needed, 2025-10-10 (Q1; founder)\n\nWhich delivery mode should we use?\n";
+    let answered = format!(
+        "{undecided}\n### Decision, 2025-10-11 (founder; D1; answers Q1)\n\nSend it once.\n"
+    );
+    let carried = |decisions: &str| format!("\n## Decisions\n\n{decisions}");
+    let question = "open questions: ";
+    let findings = Some(RefineFailureCode::DraftFindings);
+    let gaps = Some(RefineFailureCode::DraftGaps);
+    let ready = "priority: p1";
+    for (name, recorded, footer, priority, read, code, expected) in [
+        (
+            "question",
+            "",
+            asked.to_owned(),
+            ready,
+            "",
+            findings,
+            &[question][..],
+        ),
+        (
+            "question and a lint error",
+            "",
+            asked.to_owned(),
+            "area: ui",
+            "",
+            findings,
+            &[question, "priority-missing: "],
+        ),
+        (
+            "question and a missing read",
+            "",
+            asked.to_owned(),
+            ready,
+            "docs/absent.md",
+            gaps,
+            &[question, "Foreman: lane-path-missing: "],
+        ),
+        (
+            "undecided",
+            undecided,
+            carried(undecided),
+            ready,
+            "",
+            findings,
+            &[question, "decision-ungated: "],
+        ),
+        (
+            "decided",
+            &answered,
+            carried(&answered),
+            ready,
+            "",
+            None,
+            &[],
+        ),
+        (
+            "none",
+            "",
+            "\n## Open questions\nNone.\n".to_owned(),
+            ready,
+            "",
+            None,
+            &[],
+        ),
+        (
+            "design only",
+            "",
+            "\n## Open questions\n- Design needed: report panel\n".to_owned(),
+            ready,
+            "",
+            gaps,
+            &["design-needed"],
+        ),
+    ] {
+        let body = format!("{VISUAL_ISSUE_BODY}\n{recorded}");
+        let labels = (Some("Task"), &["area: ui", priority, "spec: draft"][..]);
+        seed_issue_both(&core, &writer, (60, "Small change"), &body, labels).await;
+        let writes_before = writer.write_count();
+        for dry_run in [true, false] {
+            let mut request = visual_apply_request(dry_run, "README.md#install", &[]);
+            request.validate_visual = false;
+            request.draft_body = request
+                .draft_body
+                .replace("reads: []", &format!("reads: [{read}]"));
+            request.draft_body.push_str(&footer);
+            request.expect_revision = Some(sha256_hex(body.as_bytes()));
+            let result = apply_verified(&core, request).await.unwrap();
+            let name = format!("{name}, dry run {dry_run}: {result:?}");
+            let revision = sha256_hex(body.as_bytes());
+            assert_eq!(result.revision_before, Some(revision), "{name}");
+            let anchor = "lane-anchor-unverified: ";
+            assert!(
+                result.warnings.iter().any(|text| text.starts_with(anchor)),
+                "{name}"
+            );
+            assert_eq!(result.gaps.is_empty(), code != gaps, "{name}");
+            assert_eq!(result.findings.len(), expected.len(), "{name}");
+            for text in expected {
+                let mut found = result.findings.iter();
+                assert!(found.any(|finding| finding.contains(text)), "{name}");
+            }
+            let outcome = match (code, dry_run) {
+                (Some(_), _) => RefineOutcome::RefusedGaps,
+                (None, true) => RefineOutcome::DryRunOk,
+                (None, false) => RefineOutcome::Applied,
+            };
+            assert_eq!(take_outcomes(&core).await, [(outcome, code)], "{name}");
+            let wrote = writer.write_count() > writes_before;
+            assert_eq!(wrote, code.is_none() && !dry_run, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refine_apply_records_a_malformed_draft_despite_its_other_findings() {
+    let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
+    seed_visual_apply_issue(&core, &writer).await;
+    let writes_before = writer.write_count();
+    let design = "\n## Open questions\n- Design needed: report panel\n- Which cache?\n";
+    let question = "open questions: ";
+    let heading = "malformed decision heading: ";
+    let impossible = "- Existing note.\n\n### Decision needed, 2025-02-30 (Q1; founder)\n";
+    let undecided = "\n## Decisions\n### Decision needed, 2025-1-1\n";
+    for (name, (from, to), footer, gaps, expected) in [
+        (
+            "design, question and heading",
+            ("", ""),
+            format!("{design}{undecided}"),
+            1,
+            &["design-needed", question, heading][..],
+        ),
+        (
+            "design, question and missing Foreman",
+            ("## Foreman", "## Other"),
+            design.to_owned(),
+            1,
+            &["design-needed", question, "missing Foreman"],
+        ),
+        (
+            "impossible date in Choices made",
+            (
+                "- Done-when coverage:\n  - Item 1: implements the feature\n",
+                impossible,
+            ),
+            String::new(),
+            0,
+            &[question, heading],
+        ),
+    ] {
+        for dry_run in [true, false] {
+            let mut request = visual_apply_request(dry_run, "README.md", &[]);
+            request.draft_body = request.draft_body.replacen(from, to, 1) + &footer;
+            let result = apply_verified(&core, request).await.unwrap();
+            assert!(result.revision_before.is_none(), "{name}: {result:?}");
+            assert_eq!(result.gaps.len(), gaps, "{name}: {result:?}");
+            for text in expected {
+                let mut found = result.findings.iter();
+                assert!(
+                    found.any(|finding| finding.contains(text)),
+                    "{name}, {text}: {result:?}"
+                );
+            }
+            let code = Some(RefineFailureCode::DraftMalformed);
+            let refused = [(RefineOutcome::RefusedGaps, code)];
+            assert_eq!(take_outcomes(&core).await, refused, "{name}");
+            assert_eq!(writer.write_count(), writes_before, "{name}");
+        }
     }
 }
 

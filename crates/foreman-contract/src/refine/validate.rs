@@ -112,6 +112,7 @@ pub fn validate_draft(
         }
     }
     extend_unique(&mut findings, reading.changed_read_only(&context.body));
+    extend_unique(&mut findings, reading.open_question);
     extend_unique(&mut findings, gaps.iter().map(gap_finding));
     Ok(RefineDraftValidation {
         issue: context.issue,
@@ -195,4 +196,226 @@ pub fn check_body_choices(
     extend_unique(gaps, uncovered);
     gaps.extend(contradiction_gaps(&choices));
     Some(choices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::draft::parse_draft;
+    use super::{parse_brief_context, sha256_hex, validate_draft};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    const MAIN: &str = "abcdef1abcdef1abcdef1abcdef1abcdef1abcde";
+    const BODY: &str = "## Done when\n- [ ] It loads.\n\n## Choices made\n- Keep the format.\n";
+    const QUESTION: &str = "open questions: ";
+    const HEADING: &str = "malformed decision heading: ";
+    const DATED: &str = "Decisions needs dated";
+    const DUPLICATE: &str = "duplicate section: Open questions";
+
+    fn draft(choices_tail: &str, footer: &str) -> String {
+        format!(
+            "## Choices made\n- Keep the format.\n- Refinement path: bug\n- Evidence plan (bug): the loader test fails first\n- Done-when coverage:\n  - Item 1: the loader\n{choices_tail}\n## Foreman\n```yaml\nlane:\n  base: \"{MAIN}\"\n  touches: [docs/a.md]\n  reads: []\n  resources: []\n  run_surface: none\n```\n{footer}"
+        )
+    }
+
+    #[test]
+    fn unresolved_questions_are_reported_whether_or_not_the_draft_parses() {
+        let asked = "\n## Open questions\n- Which cache?\n";
+        let none = "\n## Open questions\nNone.\n";
+        let design = "\n## Open questions\n- Design needed: panel\n";
+        let other_design = "\n## Open questions\n- Design needed: dialog\n";
+        let undecided = "\n### Decision needed, 2025-02-28 (Q1; founder)\n\nWhich cache?\n";
+        let decided =
+            format!("{undecided}\n### Decision, 2025-02-28 (founder; D1; answers Q1)\n\nNone.\n");
+        let impossible = undecided.replace("02-28", "02-30");
+        let answer = "\n### Decision, 2025-02-30 (founder; D1)\n\nNo cache.\n";
+        let q = undecided;
+        let answered = |date: &str, detail: &str| {
+            format!("\n### Decision, 2025-02-{date} ({detail})\n\nNo cache.\n")
+        };
+        let bad = answered("30", "founder; D1; answers Q1");
+        let bad_super = answered("30", "founder; D2; supersedes D1");
+        let good = answered("28", "founder; D1; answers Q1");
+        let good2 = answered("28", "founder; D2; answers Q1");
+        let good_super = answered("28", "founder; D2; answers Q1; supersedes D1");
+        let parked = format!("{q}\n<!-- foreman-parked: spec-ruling -->\n");
+        let ruled = answered("28", "coordinator; D1; answers Q1");
+        let grant = "Authority: grant g-1 revision 1, action spec-ruling, decision";
+        let bad_authority =
+            answered("30", "coordinator; D2") + &format!("{grant} {}\n", "a".repeat(64));
+        let under = |decisions: &str| format!("\n## Decisions\n{decisions}");
+        for (name, choices_tail, footer, parses, expected, designs) in [
+            ("asked", "", asked.to_owned(), true, &[QUESTION][..], 0),
+            ("undecided", "", under(undecided), true, &[QUESTION], 0),
+            (
+                "undecided in Choices",
+                undecided,
+                String::new(),
+                true,
+                &[QUESTION],
+                0,
+            ),
+            (
+                "asked and undecided",
+                "",
+                under(undecided) + asked,
+                true,
+                &[QUESTION],
+                0,
+            ),
+            ("decided", "", under(&decided), true, &[], 0),
+            ("none", "", none.to_owned(), true, &[], 0),
+            (
+                "bare none",
+                "",
+                "\n## Open questions\nNone\n".to_owned(),
+                true,
+                &[],
+                0,
+            ),
+            ("design only", "", design.to_owned(), true, &[], 1),
+            (
+                "design and asked",
+                "",
+                format!("{design}- Which cache?\n"),
+                true,
+                &[QUESTION],
+                1,
+            ),
+            (
+                "asked second",
+                "",
+                format!("{none}{asked}"),
+                false,
+                &[QUESTION, DUPLICATE],
+                0,
+            ),
+            (
+                "asked first",
+                "",
+                format!("{asked}{none}"),
+                false,
+                &[QUESTION, DUPLICATE],
+                0,
+            ),
+            (
+                "two designs",
+                "",
+                format!("{design}{other_design}"),
+                false,
+                &[DUPLICATE],
+                2,
+            ),
+            (
+                "fenced second section",
+                "",
+                format!("{none}\n## Decisions\n### Resolved by #7\n```\n{asked}```\n"),
+                true,
+                &[],
+                0,
+            ),
+            (
+                "impossible date",
+                &impossible,
+                String::new(),
+                false,
+                &[QUESTION, HEADING],
+                0,
+            ),
+            (
+                "impossible answer date",
+                answer,
+                String::new(),
+                false,
+                &[HEADING],
+                0,
+            ),
+            (
+                "question with an impossible answer",
+                "",
+                under(&format!("{q}{bad}")),
+                false,
+                &[QUESTION, HEADING, DATED],
+                0,
+            ),
+            (
+                "question with impossible and valid answers",
+                "",
+                under(&format!("{q}{bad}{good2}")),
+                false,
+                &[HEADING, DATED],
+                0,
+            ),
+            (
+                "impossible and valid answers of one identity",
+                "",
+                under(&format!("{q}{bad}{good}")),
+                false,
+                &[HEADING, DATED],
+                0,
+            ),
+            (
+                "impossible answer supersedes a valid one",
+                "",
+                under(&format!("{q}{good}{bad_super}")),
+                false,
+                &[HEADING, DATED],
+                0,
+            ),
+            (
+                "valid answer supersedes an impossible one",
+                "",
+                under(&format!("{q}{bad}{good_super}")),
+                false,
+                &[QUESTION, HEADING, DATED],
+                0,
+            ),
+            (
+                "impossible question with a valid answer",
+                "",
+                under(&format!("{impossible}{good}")),
+                false,
+                &[HEADING, DATED],
+                0,
+            ),
+            (
+                "authority under an impossible answer",
+                "",
+                under(&format!("{parked}{ruled}{bad_authority}")),
+                false,
+                &[QUESTION, HEADING, DATED],
+                0,
+            ),
+            (
+                "unclosed fence",
+                "",
+                under(undecided) + "\n```\n## Open questions\n",
+                false,
+                &[QUESTION, "unclosed fence"],
+                0,
+            ),
+        ] {
+            let text = draft(choices_tail, &footer);
+            assert_eq!(parse_draft(&text, true).draft.is_ok(), parses, "{name}");
+            let context = json!({
+                "repo": "acme/app", "issue": 1, "issue_type": "Bug",
+                "body": BODY,
+                "body_revision": sha256_hex(BODY.as_bytes()), "main": MAIN, "design": true,
+                "visual_qa": null, "unsupported_commands": [], "initial_draft_sha256": null
+            });
+            let context = parse_brief_context(context.to_string().as_bytes()).unwrap();
+            let tree = BTreeMap::from([("docs/a.md".to_owned(), false)]);
+            let result = validate_draft(&context, &text, |_| Ok(tree)).unwrap();
+            assert_eq!(result.valid, expected.is_empty(), "{name}: {result:?}");
+            assert_eq!(result.findings.len(), expected.len(), "{name}: {result:?}");
+            for text in expected {
+                let mut found = result.findings.iter();
+                assert!(
+                    found.any(|finding| finding.contains(text)),
+                    "{name}: {result:?}"
+                );
+            }
+            assert_eq!(result.warnings.len(), designs, "{name}: {result:?}");
+        }
+    }
 }

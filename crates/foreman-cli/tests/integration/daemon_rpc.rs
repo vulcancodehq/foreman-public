@@ -847,6 +847,14 @@ fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn 
             &["workflow-founder-push", "unsupported-command"],
         ),
         (
+            "open question and a missing read",
+            &context,
+            valid.replace("reads: []", "reads: [absent.md]")
+                + "\n## Open questions\n- Which cache?\n",
+            &["open questions: ", "lane-path-missing"],
+            &[],
+        ),
+        (
             "unparsed",
             &context,
             "## Choices made\n".to_owned(),
@@ -1124,6 +1132,19 @@ fn patch_draft_publishes_only_a_valid_edit_of_the_expected_draft() -> TestResult
             "Evidence plan (bug)",
         ),
         ("read-only section", read_only, "Goal"),
+        (
+            "open question",
+            draft_edit("## Foreman", "## Open questions\nWhich?\n\n## Foreman"),
+            "open questions: ",
+        ),
+        (
+            "undecided question",
+            draft_edit(
+                "## Foreman",
+                "## Decisions\n### Decision needed, 2025-10-10\n\nWhich?\n\n## Foreman",
+            ),
+            "open questions: ",
+        ),
     ] {
         let output = world.patch(&edits)?;
         assert_eq!(output.status.code(), Some(EXIT_FINDINGS), "{name}");

@@ -3,10 +3,11 @@ use super::choices::{
     own_section_text, parse_unordered_bullet, trim_blank_lines,
 };
 use super::lane::parse_draft_lane;
+use super::validate::extend_unique;
 use super::visual::{declared_scenarios, scenario_elements};
 use crate::body::{
-    FenceIndent, FenceLine, FenceScanner, ForemanLane, headings, normalize_lines, parse_decisions,
-    section,
+    FenceIndent, FenceLine, FenceScanner, ForemanLane, QuestionState, heading_matches, headings,
+    normalize_lines, parse_decisions, section,
 };
 use crate::schema::is_valid_calendar_date;
 use std::collections::HashMap;
@@ -45,6 +46,8 @@ const READ_ONLY_SECTIONS: [&str; 4] = ["Goal", "Why", "Out of scope", "Productio
 pub struct DraftReading {
     pub draft: Result<ParsedDraft, Vec<String>>,
     pub design_needed: Vec<String>,
+    /// Refuses the draft even when `draft` is `Ok`: it leaves a question unresolved.
+    pub open_question: Option<String>,
     read_only: Vec<(String, String)>,
 }
 
@@ -140,28 +143,43 @@ fn is_valid_draft_decision_heading(text: &str) -> bool {
     if lower.starts_with("decision,") {
         return is_valid_dated_decision_heading(text);
     }
-    if let Some(rest) = lower.strip_prefix("decision needed, ") {
-        return rest.get(..10).is_some_and(is_valid_calendar_date);
-    }
-    is_decision_heading(text)
+    is_decision_heading(text) && !has_impossible_date(text)
+}
+
+fn has_impossible_date(heading: &str) -> bool {
+    let lower = heading.to_ascii_lowercase();
+    ["decision needed, ", "decision, "]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))
+        .is_some_and(|rest| !rest.get(..10).is_some_and(is_valid_calendar_date))
 }
 
 pub fn parse_draft(text: &str, design_enabled: bool) -> DraftReading {
     let mut findings: Vec<_> = unclosed_section_fence(text).into_iter().collect();
     let (text, read_only) = split_read_only(text);
-    let (draft, design_needed) = parse_editable(&text, design_enabled, &mut findings);
+    let mut design_needed = Vec::new();
+    let (malformed, mut unresolved) = read_decisions(&text);
+    for questions in question_sections(&text) {
+        let (questions, design) = split_questions(&questions, design_enabled);
+        extend_unique(&mut design_needed, design);
+        unresolved |= !matches!(
+            questions.trim().to_ascii_lowercase().as_str(),
+            "" | "none" | "none."
+        );
+    }
     DraftReading {
-        draft: draft.ok_or(findings),
+        draft: parse_editable(&text, &malformed, &mut findings).ok_or(findings),
         design_needed,
+        open_question: unresolved.then(open_question_finding),
         read_only,
     }
 }
 
 fn parse_editable(
     text: &str,
-    design_enabled: bool,
+    malformed: &[String],
     findings: &mut Vec<String>,
-) -> (Option<ParsedDraft>, Vec<String>) {
+) -> Option<ParsedDraft> {
     findings.extend(validate_sections(text));
     let choices_sec = section(text, "Choices made");
     let choices_content = choices_sec.as_ref().map_or("", |s| &s.content);
@@ -190,27 +208,20 @@ fn parse_editable(
         findings.push("empty touches needs a Choices made bullet starting `Empty touches:` that explains why the lane edits no file".to_owned());
     }
 
-    let questions_sec = section(text, "Open questions");
-    let questions = questions_sec.as_ref().map_or("", |s| &s.content);
-    let (questions, design_needed) = split_questions(questions, design_enabled);
-    if !matches!(
-        questions.trim().to_ascii_lowercase().as_str(),
-        "" | "none" | "none."
-    ) {
-        findings.push(open_question_finding());
-    }
-
     let decision_sec = section(text, "Decisions");
     let (choices_text, mut all_decisions) = split_choices(choices_content, findings);
+    if !malformed.is_empty() {
+        findings.push(format!(
+            "malformed decision heading: {}",
+            malformed.join(", ")
+        ));
+    }
     all_decisions.extend(draft_decisions(
-        text,
         decision_sec.as_ref().map(|s| s.content.as_str()),
         findings,
     ));
 
-    let Some(lane) = lane.filter(|_| findings.is_empty()) else {
-        return (None, design_needed);
-    };
+    let lane = lane.filter(|_| findings.is_empty())?;
     let joined = std::iter::once(choices_text.as_str())
         .chain(all_decisions.iter().map(|decision| decision.text.as_str()))
         .collect::<Vec<_>>()
@@ -221,7 +232,7 @@ fn parse_editable(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let draft = ParsedDraft {
+    Some(ParsedDraft {
         bullets: choice_bullets_raw(&choices_text),
         decision_bullets: choice_bullets_raw(&joined_no_dec_heads),
         scenarios: scenario_elements(&joined),
@@ -232,9 +243,8 @@ fn parse_editable(
         done_when: section(text, "Done when").map(|s| trim_blank_lines(&s.content).to_owned()),
         decisions: all_decisions,
         has_decisions: decision_sec.is_some(),
-        has_open_questions: questions_sec.is_some(),
-    };
-    (Some(draft), design_needed)
+        has_open_questions: section(text, "Open questions").is_some(),
+    })
 }
 
 fn unclosed_section_fence(text: &str) -> Option<String> {
@@ -295,6 +305,21 @@ fn validate_sections(text: &str) -> Vec<String> {
     findings
 }
 
+fn question_sections(text: &str) -> Vec<String> {
+    let lines = normalize_lines(text);
+    let mut sections = headings(text);
+    sections.retain(|heading| heading.level <= 2);
+    let ends = sections.iter().skip(1).map(|next| next.line);
+    sections
+        .iter()
+        .zip(ends.chain([lines.len()]))
+        .filter(|(heading, _)| {
+            heading.level == 2 && heading_matches(&heading.text, "Open questions")
+        })
+        .map(|(heading, end)| lines[heading.line + 1..end].join("\n"))
+        .collect()
+}
+
 fn split_questions(text: &str, design_enabled: bool) -> (String, Vec<String>) {
     let mut design_needed = Vec::new();
     let questions_filtered = if design_enabled {
@@ -325,26 +350,28 @@ fn open_question_finding() -> String {
         .to_owned()
 }
 
-fn draft_decisions(
-    text: &str,
-    decisions: Option<&str>,
-    findings: &mut Vec<String>,
-) -> Vec<DraftDecision> {
-    let parsed_decs = parse_decisions(text);
-    if parsed_decs
+fn read_decisions(text: &str) -> (Vec<String>, bool) {
+    let mut lines = normalize_lines(text);
+    let mut malformed = Vec::new();
+    for heading in headings(text) {
+        if !has_impossible_date(&heading.text) {
+            continue;
+        }
+        if heading.text.to_ascii_lowercase().starts_with("decision,") {
+            lines[heading.line] = format!("{} Malformed answer", "#".repeat(heading.level));
+        }
+        extend_unique(&mut malformed, [heading.text]);
+    }
+    let record = parse_decisions(&lines.join("\n"));
+    extend_unique(&mut malformed, record.malformed);
+    let unresolved = record
         .questions
         .iter()
-        .any(|q| q.state != crate::body::QuestionState::Resolved)
-    {
-        findings.push(open_question_finding());
-    }
-    if !parsed_decs.malformed.is_empty() {
-        findings.push(format!(
-            "malformed decision heading: {}",
-            parsed_decs.malformed.join(", ")
-        ));
-    }
+        .any(|question| question.state != QuestionState::Resolved);
+    (malformed, unresolved)
+}
 
+fn draft_decisions(decisions: Option<&str>, findings: &mut Vec<String>) -> Vec<DraftDecision> {
     let Some(text) = decisions else {
         return Vec::new();
     };

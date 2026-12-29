@@ -9,7 +9,7 @@ use foreman_protocol::{
 
 use super::{context::detect_git_repo_info, resolve_cwd};
 use crate::goal_flags::GoalFlags;
-use crate::{RpcOptions, validate_today_opt};
+use crate::{IssueTarget, RpcOptions, validate_today_opt};
 
 #[derive(Debug, Args)]
 pub(crate) struct LanesArgs {
@@ -105,6 +105,8 @@ pub(crate) struct HandoverArgs {
     #[arg(value_name = "REPO")]
     repo: String,
     #[command(flatten)]
+    target: IssueTarget,
+    #[command(flatten)]
     goal: GoalFlags,
     /// Override reference calendar date (`YYYY-MM-DD`).
     #[arg(long, value_name = "YYYY-MM-DD")]
@@ -113,9 +115,12 @@ pub(crate) struct HandoverArgs {
 
 pub(crate) fn run_handover(rpc: RpcOptions<'_>, args: HandoverArgs) -> Result<i32, CliError> {
     validate_today_opt(args.today.as_deref())?;
+    let goal = args
+        .target
+        .into_goal(rpc, &args.repo, args.goal, args.today.as_deref())?;
     let params = HandoverParams {
         repo: args.repo,
-        goal: args.goal.into_wire()?,
+        goal,
         today: args.today,
     };
     let raw = rpc.call_unary("handover.generate", &params)?;
@@ -130,6 +135,8 @@ pub(crate) struct RecoveryPromptArgs {
     /// Repository slug (`owner/name`; auto-detected from git origin when omitted).
     #[arg(value_name = "REPO")]
     repo: Option<String>,
+    #[command(flatten)]
+    target: IssueTarget,
     #[command(flatten)]
     goal: GoalFlags,
     /// Working directory used to detect git origin when `<REPO>` is omitted.
@@ -156,9 +163,12 @@ pub(crate) fn run_recovery_prompt(
             })?
         }
     };
+    let goal = args
+        .target
+        .into_goal(rpc, &repo, args.goal, args.today.as_deref())?;
     let params = RecoveryPromptParams {
         repo,
-        goal: args.goal.into_wire()?,
+        goal,
         today: args.today,
     };
     let raw = rpc.call_unary("recovery_prompt.generate", &params)?;

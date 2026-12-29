@@ -942,6 +942,89 @@ fn bootstrap_startup_selects_the_digest_and_reports_errors_atomically()
 }
 
 #[test]
+fn a_bare_issue_selects_the_same_goal_as_its_explicit_flag()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let goal_file = dir.path().join("goal.json");
+    fs::write(&goal_file, r#"{"version": 1, "select": {"under": 21}}"#)?;
+    let goal_flags = ["--goal", goal_file.to_str().unwrap()];
+    let server = MockUnixRpcServer::start("bare-target.sock", |op, params| match op {
+        "repo.state" => Ok(json!({
+            "repo": params["repo"],
+            "today": "2027-01-15",
+            "has_invalid": true,
+            "rendered": "",
+            "issues": [
+                {"number": 2128, "title": "Epic", "state": "container", "reasons": ["Epic"]},
+                {"number": 7, "title": "Task", "state": "refinable", "reasons": ["spec: draft"]},
+                {"number": 8, "title": "Broken", "state": "invalid", "reasons": ["type-missing"]},
+            ],
+        })),
+        "bootstrap" => Ok(json!({"goal": params["goal"]})),
+        "handover.generate" | "recovery_prompt.generate" => {
+            Err(RpcError::new("goal", params["goal"].to_string()))
+        }
+        _ => Err(RpcError::new("unknown_op", op)),
+    });
+    let run = |command: &str, flags: &[&str]| {
+        Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args([command, "acme/app", "--json"])
+            .args(flags)
+            .output()
+    };
+    for command in ["bootstrap", "handover", "recovery-prompt"] {
+        for (bare, explicit) in [
+            (vec!["2128"], vec!["--under", "2128"]),
+            (vec!["#2128"], vec!["--under", "2128"]),
+            (vec!["7"], vec!["--issue", "7"]),
+            (vec!["#7"], vec!["--issue", "7"]),
+        ] {
+            let actual = run(command, &bare)?;
+            let expected = run(command, &explicit)?;
+            assert_eq!(
+                actual.status.code(),
+                expected.status.code(),
+                "{command} {bare:?}"
+            );
+            assert_eq!(actual.stdout, expected.stdout, "{command} {bare:?}");
+            assert!(String::from_utf8_lossy(&actual.stdout).contains(explicit[1]));
+        }
+    }
+
+    let combined = run("bootstrap", &["2128", "--label", "ui"])?;
+    let goal = serde_json::from_slice::<Value>(&combined.stdout)?["goal"].to_string();
+    assert!(
+        goal.contains(r#"{"under":2128}"#) && goal.contains(r#"{"label":"ui"}"#),
+        "{goal}"
+    );
+
+    let goal_alone = run("bootstrap", &goal_flags)?;
+    assert_eq!(goal_alone.status.code(), Some(EXIT_OK));
+
+    for flags in [
+        vec!["2128", "--under", "2128"],
+        vec!["7", "--issue", "7"],
+        vec!["7", goal_flags[0], goal_flags[1]],
+        vec!["0"],
+        vec!["#0"],
+        vec!["#"],
+        vec!["+7"],
+        vec!["8"],
+        vec!["404"],
+    ] {
+        let output = run("bootstrap", &flags)?;
+        assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{flags:?}");
+        assert!(
+            output.stdout.is_empty() && !output.stderr.is_empty(),
+            "{flags:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn online_plan_emits_excluded_labels_inside_plan_payload() -> Result<(), Box<dyn std::error::Error>>
 {
     let server = MockUnixRpcServer::start("plan-exclude.sock", |op, params| {

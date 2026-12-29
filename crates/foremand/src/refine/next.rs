@@ -8,11 +8,11 @@ use crate::error::{ForemandError, ForemandResult};
 use crate::snapshot_builder::parse_goal_param;
 use crate::tracker_ops::{invalid, norm_repo};
 use foreman_contract::body::{parse_holds, verification_marker};
-use foreman_contract::config::ForemanConfig;
+use foreman_contract::config::{ForemanConfig, parse_config};
 use foreman_contract::goal::{outside_goal, resolve_goal};
 use foreman_contract::lint::{RuleId, Severity, lint_snapshot};
 use foreman_contract::planner::state::{design_for, lane_spec, stale_reasons};
-use foreman_contract::planner::{Plan, PlanInputs, plan_with_states};
+use foreman_contract::planner::{Plan, PlanInputs, RefinementSelection, plan_with_states};
 use foreman_contract::snapshot::{Issue, Snapshot, open_blocker_names};
 use foreman_contract::vocab::reserved_family;
 use foreman_protocol::{RefineDisposition, RefineNextEntry, RefineNextParams, RefineNextResult};
@@ -148,26 +148,31 @@ pub async fn handle_refine_next(
         &running,
         cfg.as_ref(),
         &lint_report.findings,
-    );
-    let candidates = collect_next_candidates(
-        repairs,
-        &plan.refinement.candidates,
-        &excluded_issues,
-        &issues,
-    );
+    )
+    .into_iter()
+    .filter(|number| !excluded_issues.contains(number));
+    let repairs = without_verification(repairs, &issues);
+    let planned = without_verification(plan.refinement.candidates.iter().copied(), &issues);
     let count = p.count.unwrap_or(plan.refinement.count as i64);
-    let mut reason = wake.stop_reason(&plan, count, &running, &issues);
-    let slots = if reason.is_none() {
-        wake.slots(count, p.limit)
-    } else {
-        0
+    let config = parse_config(snapshot.config.as_deref().unwrap_or(""))
+        .map_err(|e| ForemandError::Plan(e.to_string()))?;
+    let selection = RefinementSelection {
+        snapshot: &snapshot,
+        config: &config,
+        plan: &plan,
+        running: &running,
+        written: &wake.written,
+        in_progress: &wake.in_progress,
     };
-    let next: Vec<_> = candidates
+    let (selected, reason) =
+        wake.select(&selection, (&repairs, &planned), &issues, (count, p.limit));
+    let mut candidates = [repairs, planned].concat();
+    let unlisted = |number: &u64| !candidates.contains(number);
+    let promoted: Vec<u64> = selected.iter().copied().filter(unlisted).collect();
+    candidates.extend(promoted);
+    let next: Vec<_> = selected
         .iter()
-        .filter(|number| !wake.tried.contains(number) && !wake.in_progress.contains(number))
         .filter_map(|number| issues.get(number))
-        .filter(|issue| design_for(&issue.body).is_none_or(|product| issues.contains_key(&product)))
-        .take(slots)
         .map(|issue| {
             next_entry(
                 core,
@@ -178,13 +183,6 @@ pub async fn handle_refine_next(
             )
         })
         .collect();
-    if next.is_empty() && reason.is_none() {
-        reason = Some(if wake.in_progress.is_empty() {
-            "no untried candidate"
-        } else {
-            "drafts in progress"
-        });
-    }
     Ok(RefineNextResult {
         repo,
         count,
@@ -196,16 +194,11 @@ pub async fn handle_refine_next(
     })
 }
 
-fn collect_next_candidates(
-    repairs: Vec<u64>,
-    planned: &[u64],
-    excluded_issues: &HashSet<u64>,
+fn without_verification(
+    numbers: impl Iterator<Item = u64>,
     issues: &HashMap<u64, &Issue>,
 ) -> Vec<u64> {
-    repairs
-        .into_iter()
-        .filter(|number| !excluded_issues.contains(number))
-        .chain(planned.iter().copied())
+    numbers
         .filter(|n| {
             issues
                 .get(n)
@@ -243,13 +236,58 @@ impl WakeState {
         Ok(wake)
     }
 
-    fn slots(&self, count: i64, limit: Option<usize>) -> usize {
-        let slots = if count <= 0 {
-            usize::from(self.in_progress.is_empty())
+    fn select(
+        &self,
+        selection: &RefinementSelection<'_>,
+        (repairs, planned): (&[u64], &[u64]),
+        issues: &HashMap<u64, &Issue>,
+        (count, limit): (i64, Option<usize>),
+    ) -> (Vec<u64>, Option<&'static str>) {
+        if let Some(reason) = self.stop_reason(selection.plan, count, selection.running, issues) {
+            return (Vec::new(), Some(reason));
+        }
+        let limit = limit.unwrap_or(usize::MAX);
+        let budget = self.remaining_budget(count, selection.free_capacity());
+        let idle_floor = usize::from(self.in_progress.is_empty());
+        let mut selected = self.untried(repairs, issues);
+        selected.truncate(budget.max(idle_floor).min(limit));
+        let ranked_ahead = selection.ahead_candidates();
+        let mut ordinary = self.untried(planned, issues);
+        ordinary.retain(|number| !ranked_ahead.contains(number));
+        let ahead = without_verification(self.untried(ranked_ahead, issues).into_iter(), issues);
+        let left = budget.min(limit).saturating_sub(selected.len());
+        selected.extend(selection.select(&selected, &ordinary, &ahead, left));
+        let reason = if !selected.is_empty() {
+            None
+        } else if !self.in_progress.is_empty() {
+            Some("drafts in progress")
+        } else if ordinary.is_empty() && ahead.is_empty() {
+            Some("no untried candidate")
         } else {
-            (count as usize).saturating_sub(self.in_progress.len())
+            Some("no refinement capacity")
         };
-        slots.min(limit.unwrap_or(usize::MAX))
+        (selected, reason)
+    }
+
+    /// Returns what is left of both the wake's budget and the live capacity.
+    fn remaining_budget(&self, count: i64, free_capacity: usize) -> usize {
+        usize::try_from(count)
+            .unwrap_or(0)
+            .saturating_sub(self.in_progress.len() + self.written.len())
+            .min(free_capacity)
+    }
+
+    fn untried(&self, candidates: &[u64], issues: &HashMap<u64, &Issue>) -> Vec<u64> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|number| !self.tried.contains(number) && !self.in_progress.contains(number))
+            .filter(|number| {
+                issues.get(number).is_some_and(|issue| {
+                    design_for(&issue.body).is_none_or(|product| issues.contains_key(&product))
+                })
+            })
+            .collect()
     }
 
     fn stop_reason(

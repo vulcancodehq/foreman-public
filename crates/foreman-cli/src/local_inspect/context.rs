@@ -736,6 +736,8 @@ mod tests {
             ),
             ("--afk -- --repo ignored/repo", None, None, None),
             ("-- --repo ignored/repo", None, None, None),
+            ("2128", Some("coordinator"), None, None),
+            ("#2128 --afk", Some("coordinator"), None, None),
             (
                 "Acme/Demo 'some path'",
                 Some("setup"),

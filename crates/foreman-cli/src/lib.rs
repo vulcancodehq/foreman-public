@@ -36,7 +36,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use foreman_contract::goal::{offline_goal_closure_review, resolve_goal};
+use foreman_contract::goal::{
+    GoalError, GoalSelectors, goal_from_selectors, offline_goal_closure_review, resolve_goal,
+    validate_goal,
+};
 use foreman_contract::lint::lint_snapshot;
 use foreman_contract::planner::state::DerivedState;
 use foreman_contract::planner::{GoalOutcome, Plan, PlanInputs, PlanLoad, plan_with_states};
@@ -52,8 +55,8 @@ use foreman_protocol::{
     ERR_OUTSIDE_GOAL, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, EventsSubscribeParams,
     LaneAccount, LaneResumeReason, LaneSelector, LaunchParams, LintParams, LintResult,
     MAX_STOP_GRACE_MS, NoticeKind, NotifyParams, ParkArmedParams, ReconcileParams,
-    RegisterRepoParams, RepoScopeParams, ResumeParams, StatusParams, StopParams, VerifyParams,
-    WireStopAction,
+    RegisterRepoParams, RepoScopeParams, RepoStateParams, RepoStateResult, ResumeParams,
+    StatusParams, StopParams, VerifyParams, WireStopAction,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -342,10 +345,88 @@ struct RegisterArgs {
     config_sha: Option<String>,
 }
 
+/// A positional issue that stands for `--under` or `--issue`.
+#[derive(Debug, Args)]
+struct IssueTarget {
+    /// Issue `<N>` or `#<N>`: selects an Epic or parent as `--under`, any other issue as `--issue`.
+    #[arg(
+        value_name = "ISSUE",
+        value_parser = parse_issue_selector,
+        conflicts_with_all = ["goal_issues", "goal_under", "goal_file"]
+    )]
+    target: Option<u64>,
+}
+
+impl IssueTarget {
+    fn into_goal(
+        self,
+        rpc: RpcOptions<'_>,
+        repo: &str,
+        goal: GoalFlags,
+        today: Option<&str>,
+    ) -> Result<Option<Value>, CliError> {
+        let goal = goal.into_wire()?;
+        let Some(number) = self.target else {
+            return Ok(goal);
+        };
+        let params = RepoStateParams {
+            repo: repo.to_owned(),
+            today: today.map(str::to_owned),
+            config_yaml: None,
+        };
+        let state: RepoStateResult = serde_json::from_value(rpc.call_unary("repo.state", &params)?)
+            .map_err(|e| CliError::runtime(format!("invalid repo.state response: {e}")))?;
+        let row = state
+            .issues
+            .iter()
+            .find(|row| row.number == number)
+            .ok_or_else(|| {
+                CliError::usage(format!("#{number} is not an open work issue in {repo}"))
+            })?;
+        let mut selectors = GoalSelectors::default();
+        match row.state {
+            DerivedState::Container => selectors.under.push(number),
+            DerivedState::Invalid => {
+                return Err(CliError::usage(format!(
+                    "#{number} fails lint ({}), so its kind is unknown; pass --under {number} or --issue {number}",
+                    row.reasons.join(", ")
+                )));
+            }
+            _ => selectors.issues.push(number),
+        }
+        let usage = |e: GoalError| CliError::usage(e.to_string());
+        let target = goal_from_selectors(&selectors)
+            .map_err(usage)?
+            .map(|input| goal_wire(input.goal))
+            .transpose()?;
+        match (target, goal) {
+            (Some(target), Some(goal)) => validate_goal(&json!({
+                "version": 1,
+                "select": { "all": [target["select"], goal["select"]] },
+            }))
+            .map_err(usage)
+            .and_then(goal_wire)
+            .map(Some),
+            (target, goal) => Ok(target.or(goal)),
+        }
+    }
+}
+
+fn parse_issue_selector(raw: &str) -> Result<u64, String> {
+    let digits = raw.strip_prefix('#').unwrap_or(raw);
+    digits
+        .parse()
+        .ok()
+        .filter(|&number| number > 0 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| "expected a positive issue number, <N> or #<N>".to_owned())
+}
+
 #[derive(Debug, Args)]
 struct BootstrapArgs {
     #[arg(value_name = "REPO")]
     repo: String,
+    #[command(flatten)]
+    target: IssueTarget,
     #[command(flatten)]
     goal: GoalFlags,
     #[arg(long, value_name = "YYYY-MM-DD")]
@@ -1050,9 +1131,12 @@ fn run_register(rpc: RpcOptions<'_>, args: RegisterArgs) -> Result<i32, CliError
 fn run_bootstrap(rpc: RpcOptions<'_>, args: BootstrapArgs) -> Result<i32, CliError> {
     validate_today_opt(args.today.as_deref())?;
 
+    let goal = args
+        .target
+        .into_goal(rpc, &args.repo, args.goal, args.today.as_deref())?;
     let params = RepoScopeParams {
         repo: args.repo,
-        goal: args.goal.into_wire()?,
+        goal,
         today: args.today,
     };
     if args.startup {

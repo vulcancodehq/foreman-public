@@ -2,6 +2,7 @@
 
 mod allocation;
 pub mod overlap;
+mod refinement;
 pub mod state;
 pub mod stop;
 pub mod symbols;
@@ -33,6 +34,7 @@ pub use crate::closure::GoalClosureReview;
 pub use allocation::{
     allocate_sequential_resources, needs_sequential_allocation, resource_maximum,
 };
+pub use refinement::RefinementSelection;
 
 /// Error returned when planning fails (e.g., invalid config).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -240,6 +242,15 @@ pub struct Plan {
     pub human: Vec<PlanItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_labels: Vec<String>,
+    /// Every eligible refine-ahead issue in rank order, before the budget cuts the public list.
+    #[serde(skip)]
+    ahead_pool: AheadPool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AheadPool {
+    ranked: Vec<u64>,
+    lookahead: usize,
 }
 
 impl Plan {
@@ -648,6 +659,17 @@ struct Occupant {
     resources: Vec<String>,
 }
 
+impl Occupant {
+    fn declared(issue: u64, lane: LaneFootprint, config: &ForemanConfig) -> Self {
+        Self {
+            issue: Some(issue),
+            pr: None,
+            resources: needed_resources(&lane, config),
+            lane: Some(lane),
+        }
+    }
+}
+
 fn lane_conflicts(
     candidate: &LaneFootprint,
     occupants: &[&Occupant],
@@ -1032,6 +1054,7 @@ pub fn plan_with_config(
         paused_refinable: refinement.paused,
         human,
         excluded_labels: Vec::new(),
+        ahead_pool: refinement.ahead_pool,
     };
     planned.goal = GoalProgress::new(&planned, snapshot, &states, &report.findings);
 
@@ -1278,6 +1301,7 @@ impl PlanContext<'_> {
 struct Admission {
     ready: Vec<ReadyItem>,
     batch: Vec<u64>,
+    occupants: Vec<Occupant>,
 }
 
 fn admit_ready(
@@ -1352,18 +1376,16 @@ fn admit_ready(
                 exclusive = Some(issue.number);
             }
             if !continuing && let Some(l) = lane {
-                let resources = needed_resources(&l, context.settings);
-                batch_occupants.push(Occupant {
-                    issue: Some(issue.number),
-                    pr: None,
-                    lane: Some(l),
-                    resources,
-                });
+                batch_occupants.push(Occupant::declared(issue.number, l, context.settings));
             }
         }
     }
 
-    Admission { ready, batch }
+    Admission {
+        ready,
+        batch,
+        occupants: batch_occupants,
+    }
 }
 
 fn load_hold(
@@ -1404,6 +1426,7 @@ fn load_hold(
 struct Refinement {
     refinable: Vec<PlanItem>,
     ahead: Vec<RefineAheadItem>,
+    ahead_pool: AheadPool,
     plan: RefinementPlan,
     paused: Vec<PausedRefinableItem>,
 }
@@ -1427,15 +1450,20 @@ fn plan_refinement<'a>(
         .iter()
         .copied()
         .filter(|issue| !context.paused_ancestors.contains_key(&issue.number));
-    let running_occ_refs: Vec<&Occupant> = running.occupants.iter().collect();
-    let (launchable, delayed): (Vec<_>, Vec<_>) = active_refinable.partition(|issue| {
-        issue_foreman_info(issue).1.is_none_or(|lane| {
-            lane_conflicts(&lane, &running_occ_refs, context.settings).is_empty()
-        })
-    });
+    let active: Vec<&Occupant> = running
+        .occupants
+        .iter()
+        .chain(&admission.occupants)
+        .collect();
+    let is_disjoint = |issue: &Issue| {
+        issue_foreman_info(issue)
+            .1
+            .is_none_or(|lane| lane_conflicts(&lane, &active, context.settings).is_empty())
+    };
+    let (launchable, delayed): (Vec<_>, Vec<_>) =
+        active_refinable.partition(|issue| is_disjoint(issue));
 
-    let ordinary = launchable.len() + delayed.len();
-    let (count, ahead_budget) = refinement_capacity(context.settings, running, admission, ordinary);
+    let (total, lookahead) = refinement_capacity(context.settings, running, admission);
 
     let blocked_for_ahead: Vec<&Issue> = if context.trust_errors {
         Vec::new()
@@ -1445,6 +1473,7 @@ fn plan_refinement<'a>(
             .filter(|issue| {
                 !context.paused_ancestors.contains_key(&issue.number)
                     && context.may_refine(issue.number)
+                    && is_disjoint(issue)
             })
             .collect()
     };
@@ -1454,7 +1483,15 @@ fn plan_refinement<'a>(
         context.settings,
         &running.pr_by_issue,
     );
-    ahead.truncate(ahead_budget);
+    let ahead_pool = if context.paused || lookahead == 0 {
+        AheadPool::default()
+    } else {
+        AheadPool {
+            ranked: ahead.iter().map(|item| item.number).collect(),
+            lookahead,
+        }
+    };
+    ahead.truncate(lookahead.min(total.saturating_sub(launchable.len())));
 
     let plan = if context.paused {
         RefinementPlan {
@@ -1467,7 +1504,10 @@ fn plan_refinement<'a>(
             .map(|i| i.number)
             .chain(ahead.iter().map(|a| a.number))
             .collect();
-        RefinementPlan { count, candidates }
+        RefinementPlan {
+            count: total,
+            candidates,
+        }
     };
 
     Refinement {
@@ -1477,16 +1517,17 @@ fn plan_refinement<'a>(
             .map(plan_item)
             .collect(),
         ahead,
+        ahead_pool,
         plan,
         paused: paused_refinable_items(&refinable, &context.paused_ancestors),
     }
 }
 
+/// Returns the total refinement capacity and the part that refine-ahead may use.
 fn refinement_capacity(
     settings: &ForemanConfig,
     running: &RunningWork<'_>,
     admission: &Admission,
-    ordinary: usize,
 ) -> (usize, usize) {
     let batch_new_count = admission
         .batch
@@ -1497,10 +1538,8 @@ fn refinement_capacity(
         - running.numbers.len() as isize
         - batch_new_count as isize;
     let unadmitted_ready = admission.ready.iter().filter(|r| !r.admitted).count();
-    let lookahead = settings.lanes.refine_ahead.saturating_sub(unadmitted_ready) as isize;
-    let total = free + lookahead;
-    let ahead = lookahead.min(total - ordinary as isize);
-    (total.max(0) as usize, ahead.max(0) as usize)
+    let lookahead = settings.lanes.refine_ahead.saturating_sub(unadmitted_ready);
+    ((free + lookahead as isize).max(0) as usize, lookahead)
 }
 
 fn paused_refinable_items(

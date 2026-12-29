@@ -201,7 +201,7 @@ fn shared_lane_entry<'a>(writer: &'a ForemanLane, other: &ForemanLane) -> Option
     })
 }
 
-fn declaration_paths(issue: &Issue) -> Vec<String> {
+pub(crate) fn declaration_paths(issue: &Issue) -> Vec<String> {
     let combined = DECLARATION_SECTIONS
         .iter()
         .map(|name| {

@@ -341,7 +341,7 @@ Pair review requires an installed plugin. Antigravity reads `~/.gemini/config/pl
 #### foreman bootstrap
 
 ```sh
-foreman bootstrap <REPO> [goal selectors] [--today <YYYY-MM-DD>] [--startup] [--json]
+foreman bootstrap <REPO> [ISSUE] [goal selectors] [--today <YYYY-MM-DD>] [--startup] [--json]
 ```
 
 Single-call warm coordinator startup for `<REPO>`. Returns repository metadata, status summary, computed work `plan`, `has_invalid`, `pr_attention`, active `lanes`, open `notices`, `rate_limits`, `sidecars`, `broker` health, latest SQLite `event_cursor`, and `scoped_descendants`: the transitive descendants of every `--under` root outside a `not`. If the broker ping times out after 250 ms, `broker` is `{ "available": false, "retryable": true, "error": "timeout" }`.
@@ -350,7 +350,7 @@ Use the returned `plan` for the first admission pass. The `event_cursor` include
 
 `--startup` selects a compact coordinator digest with active authority roles and grants, routine readiness, and owed reconcile actions. Readiness reports covering grant IDs and uncovered action and subject pairs. The digest drops the repeated input goal and puts each notice message in `notices`, where actions can find it by `notice_id`. Healthy probes collapse to `"reachable"` for sidecars and `"available"` for the broker. Unhealthy probes retain their full detail. Inside an `hc` terminal (`HC_TERMINAL_ID` is set), a successful `--startup` also labels that terminal `foreman_coordinator=<repo>`, so that [`foreman-pane-bridge`](unattended.md#pane-bridge) nests panes under it. A failure to set the label is ignored.
 
-The digest makes no GitHub reads. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
+The digest makes no GitHub reads, but a bare `ISSUE` is first resolved through [`state`](#foreman-state), which can read GitHub comparisons. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
 
 #### foreman state
 
@@ -375,7 +375,7 @@ foreman refine <REPO> <ISSUE> --refresh [--expect-revision <SHA256>] [goal selec
 
 Four mutually exclusive modes via `foremand`:
 
-- `--next`: selects the next refinement candidates (`redraft`, `refresh`, or `adopt` for design issues) using caller-supplied wake state (`--tried`, `--written`, `--in-progress`, `--count`, `--limit`).
+- `--next`: selects the next refinement candidates (`redraft`, `refresh`, or `adopt` for design issues) using caller-supplied wake state (`--tried`, `--written`, `--in-progress`, `--count`, `--limit`). New drafts stay within both the wake's `--count` and the capacity that is free now, after in-progress and written issues are reserved. Design adoptions and drafts share this budget. With nothing in progress, one adoption can be returned even when the budget is zero. A candidate whose lane conflicts with a running, admitted, written, in-progress or already selected issue is left out. Paths in backticks in an issue without a lane only move it behind candidates with no overlap.
 - `<ISSUE>` (brief): read-only drafting brief including current default SHA, issue context, parent Epic/siblings/blockers, hotspots, lane note, production gates, and a draft template filled from the issue (`--force` bypasses non-existence refusals).
 - `--apply <FILE|->`: reads the draft locally (`<= 1 MiB` or stdin `-`), validates structural/Done-when coverage/choice-preservation/authority/visual rules, and writes the updated body and `spec: ready` label. `--expect-revision` guards against concurrent body edits. In repositories with Visual QA configured, `--validate-visual` checks declared scenario files, PNG references, scenario ownership, recipe check IDs, and coverage of each required recipe at the pinned default-branch SHA. It also requires the product's owned design scenarios. Dry runs and live applies use the same visual checks. When the draft declares no scenarios, validation skips non-UI and acceptance-only drafts only if the product owns no design scenarios. With `design` also configured, `--validate-visual` refuses a non-Bug draft with `design-needed` when it declares another design's `approved_design` scenario with a non-regression or missing `Rendered element:`. A product design issue or a live dated coordinator or founder Decision recording `existing design holds` for the exact scenario path satisfies the design requirement. For copy, label, or data changes within `acceptance.details` that preserve the approved layout, use `foreman issue-write <repo> <issue> --append-decision --by coordinator --body-file -` to record the Decision and run the apply dry run again. For a new design, the refusal points to `foreman design <repo> <issue> --file`.
 - `--refresh`: refreshes `lane.base` and `lane.refreshed_at` on a valid ready lane. On a product with an active lane or an open closing PR, it can declare missing design scenarios from the default branch and reports `design-declared`. It verifies the issue body revision before publishing those declarations.
@@ -431,6 +431,8 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 ```
 
 `bootstrap`, `plan`, `refine`, `reconcile`, `handover`, `recovery-prompt`, `launch` and `resume` accept the same goal selectors. Each selector flag is repeatable. Different dimensions are ANDed; repeated values within one dimension are ORed. `--type` matches the exact native issue type, `--priority` takes `p0` to `p3`, `--label` and `--exclude-label` are case-insensitive (`--exclude-label` negates each named label), `--milestone` matches the exact title, and `--issue` and `--under` take positive repository-local issue numbers. `--issue <N>` selects issue N itself; `--under <N>` selects the recursive native sub-issue descendants of N, not N. Omit every selector to use the whole repository. Explicit `--issue <N>` or `--label <LABEL>` selectors override matching `default_exclude_labels` configured on `foremand` for that command.
+
+`bootstrap`, `handover` and `recovery-prompt` also take one bare issue after `<REPO>`, as `2128` or `#2128` (quote `'#2128'` where the shell treats `#` as a comment). An Epic, or another issue with open sub-issues, stands for `--under <N>`; any other open issue stands for `--issue <N>`. The bare issue is ANDed with the other selector flags and cannot be combined with `--issue`, `--under` or `--goal`. An issue that is not open or that fails lint exits `2`; for a lint failure, pass `--under` or `--issue` explicitly.
 
 `--goal <path>` reads a version 1 JSON object with `select` (at most 128 KiB) for nested combinations; it cannot be combined with the selector flags. Pass an absolute path in a coordinator session. The expression uses `all`, `any`, `not` and the selectors above, for example:
 
@@ -858,7 +860,7 @@ Foreman acknowledges all notices linked directly to an issue when it closes (and
 #### foreman handover
 
 ```sh
-foreman handover <REPO> [goal selectors] [--today <YYYY-MM-DD>] [--json]
+foreman handover <REPO> [ISSUE] [goal selectors] [--today <YYYY-MM-DD>] [--json]
 ```
 
 Generates a structured coordinator handover summary (Markdown and JSON) covering open PRs, lanes, queues, and open questions.
@@ -868,7 +870,7 @@ Unacknowledged lane-result notices appear in `open_notices`. Valid lane findings
 #### foreman recovery-prompt
 
 ```sh
-foreman recovery-prompt [REPO] [goal selectors] [--cwd <PATH>] [--today <YYYY-MM-DD>] [--json]
+foreman recovery-prompt [REPO] [ISSUE] [goal selectors] [--cwd <PATH>] [--today <YYYY-MM-DD>] [--json]
 ```
 
 Generates a concise post-compaction recovery prompt for coordinator `SessionStart` hooks. Auto-detects `<REPO>` from `--cwd` git origin when omitted.

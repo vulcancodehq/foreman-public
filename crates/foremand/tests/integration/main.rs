@@ -10,6 +10,7 @@ mod merge_settlement;
 mod multi_host_isolation;
 mod parity;
 mod refine_measure;
+mod refine_next;
 mod resource_governor;
 mod timed_alerts;
 mod tracker_ops;

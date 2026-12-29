@@ -183,8 +183,13 @@ fn unverified_draft(p: &RefineApplyParams) -> Option<String> {
         });
     };
     let received = sha256_hex(p.draft_body.as_bytes());
-    (verified != received).then(|| {
-        format!("draft-unverified: verified SHA-256 {verified} does not match draft {received}")
+    if verified != received {
+        return Some(format!(
+            "draft-unverified: verified SHA-256 {verified} does not match draft {received}"
+        ));
+    }
+    (!p.dry_run && p.expect_revision.is_none()).then(|| {
+        "revision-unverified: live apply requires the expected issue body revision".to_owned()
     })
 }
 

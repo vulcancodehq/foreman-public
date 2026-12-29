@@ -129,6 +129,11 @@ fn check_brief_files(
             ] {
                 assert!(contents.contains(input), "{host} {role}: {input}");
             }
+            assert_eq!(
+                contents.contains("foreman refine patch-draft"),
+                role == "verifier" && host != "agy",
+                "{host} {role}"
+            );
             if role == "verifier" {
                 for (other_host, other_dir) in hosts {
                     let checklist = home
@@ -179,13 +184,28 @@ fn check_brief_files(
         let assignment = root.join(format!("refresh brief.{role}.md"));
         let line = format!("{role}_assignment_path: {}", assignment.display());
         assert!(stdout.lines().any(|entry| entry == line));
-        assert!(
-            fs::read_to_string(assignment)?
-                .contains(root.join("registered checkout").to_str().unwrap())
-        );
+        let contents = fs::read_to_string(assignment)?;
+        assert!(contents.contains(root.join("registered checkout").to_str().unwrap()));
+        assert!(!contents.contains("foreman refine patch-draft"), "{role}");
     }
     assert!(stdout.len() < 1024 && fs::metadata(new_path)?.len() > 1024);
     Ok(())
+}
+
+fn live_revision(sock: &Path, draft: &str) -> String {
+    let args = [
+        "refine",
+        "acme/app",
+        "1",
+        "--apply",
+        "-",
+        "--dry-run",
+        "--json",
+    ];
+    let (code, stdout, stderr) = run_cli(sock, &args, Some(draft.as_bytes()));
+    assert_eq!(code, EXIT_OK, "{stderr}");
+    let preview: Value = serde_json::from_str(&stdout).unwrap();
+    preview["revision_before"].as_str().unwrap().to_owned()
 }
 
 fn check_human_apply(sock: &Path, draft: &str) -> String {
@@ -203,8 +223,10 @@ fn check_human_apply(sock: &Path, draft: &str) -> String {
         let mut args = vec!["refine", "acme/app", "1", "--apply", "-"];
         args.extend(flags);
         let digest = sha256_hex(body.as_bytes());
+        let revision = live_revision(sock, body);
         if !args.contains(&"--dry-run") {
             args.extend(["--verified-sha256", &digest]);
+            args.extend(["--expect-revision", &revision]);
         }
         let (code, stdout, stderr) = run_cli(sock, &args, Some(body.as_bytes()));
         assert_eq!(code, EXIT_OK, "{stdout}\n{stderr}");
@@ -591,6 +613,7 @@ lane:
             "1",
             "--apply",
             missing_path.to_str().unwrap(),
+            "--dry-run",
             "--json",
         ],
         None,
@@ -609,6 +632,7 @@ lane:
             "1",
             "--apply",
             fifo_path.to_str().unwrap(),
+            "--dry-run",
             "--json",
         ],
         None,
@@ -625,6 +649,7 @@ lane:
             "1",
             "--apply",
             big_path.to_str().unwrap(),
+            "--dry-run",
             "--json",
         ],
         None,
@@ -678,18 +703,23 @@ lane:
     );
     assert_eq!(writer.write_count(), 0);
 
-    let (code, stdout, stderr) = run_cli(
-        &server.socket_path,
-        &["refine", "acme/app", "1", "--apply", "-", "--json"],
-        Some(valid_draft.as_bytes()),
-    );
-    assert_eq!(code, EXIT_FINDINGS, "{stderr}");
-    let unverified: Value = serde_json::from_str(&stdout)?;
-    assert_eq!(unverified["action"], "refused");
-    assert_eq!(writer.write_count(), 0);
+    let digest = sha256_hex(valid_draft.as_bytes());
+    let revision = dry_res["revision_before"].as_str().unwrap();
+    for proof in [
+        &[][..],
+        &["--verified-sha256", &digest],
+        &["--expect-revision", revision],
+    ] {
+        let mut args = vec!["refine", "acme/app", "1", "--apply", "-", "--json"];
+        args.extend(proof);
+        let (code, stdout, _) = run_cli(&unused_socket, &args, Some(valid_draft.as_bytes()));
+        assert_eq!(code, EXIT_USAGE_OR_ERROR, "{proof:?}");
+        assert!(stdout.is_empty(), "{proof:?}: {stdout}");
+    }
 
     let valid_draft = check_human_apply(&server.socket_path, &valid_draft);
     let digest = sha256_hex(valid_draft.as_bytes());
+    let revision = live_revision(&server.socket_path, &valid_draft);
     let (code, stdout, stderr) = run_cli(
         &server.socket_path,
         &[
@@ -700,6 +730,8 @@ lane:
             "-",
             "--verified-sha256",
             &digest,
+            "--expect-revision",
+            &revision,
             "--json",
         ],
         Some(valid_draft.as_bytes()),

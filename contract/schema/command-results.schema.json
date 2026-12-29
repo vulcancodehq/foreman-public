@@ -5117,7 +5117,8 @@
         { "$ref": "#/$defs/refine-brief-payload" },
         { "$ref": "#/$defs/refine-brief-file" },
         { "$ref": "#/$defs/refine-brief-refused" },
-        { "$ref": "#/$defs/refine-draft-validation" }
+        { "$ref": "#/$defs/refine-draft-validation" },
+        { "$ref": "#/$defs/refine-draft-patch" }
       ]
     },
     "refine-brief-issue": {
@@ -5393,6 +5394,34 @@
         }
       },
       "required": [
+        "issue",
+        "valid",
+        "findings",
+        "gaps",
+        "warnings",
+        "deferred_checks"
+      ],
+      "additionalProperties": false
+    },
+    "refine-draft-patch": {
+      "type": "object",
+      "properties": {
+        "patched": { "type": "boolean" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "issue": { "type": "integer", "minimum": 1 },
+        "valid": { "type": "boolean" },
+        "findings": { "$ref": "#/$defs/reasons" },
+        "gaps": { "type": "array", "items": { "$ref": "#/$defs/DraftGap" } },
+        "warnings": { "$ref": "#/$defs/reasons" },
+        "deferred_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        }
+      },
+      "required": [
+        "patched",
+        "sha256",
         "issue",
         "valid",
         "findings",

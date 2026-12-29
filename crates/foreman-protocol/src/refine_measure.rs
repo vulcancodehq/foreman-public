@@ -382,6 +382,7 @@ pub struct RefineApplyParams {
     pub verified_sha256: Option<String>,
     #[serde(default)]
     pub validate_visual: bool,
+    /// SHA-256 of the issue body that the draft revises. Live applies require it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_revision: Option<String>,
     #[serde(default)]

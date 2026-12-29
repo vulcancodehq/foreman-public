@@ -901,6 +901,324 @@ fn validate_draft_checks_offline_and_defers_live_checks() -> Result<(), Box<dyn 
     Ok(())
 }
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const DRAFT_PLAN: &str = "- Evidence plan (bug): the loader test fails first\n";
+
+struct BoundDraft {
+    repo: TestGitRepo,
+    _dir: TempDir,
+    root: PathBuf,
+    draft: PathBuf,
+    context: PathBuf,
+    original: String,
+    digest: String,
+}
+
+impl BoundDraft {
+    fn new() -> std::io::Result<Self> {
+        let repo = TestGitRepo::empty();
+        repo.write_file("docs/a.md", b"text");
+        let main = repo.commit_all("initial");
+        let dir = TempDir::new()?;
+        let root = dir.path().canonicalize()?;
+        fs::create_dir(root.join("state"))?;
+        let draft = root.join("state/1.md");
+        let context = draft.with_extension("ctx.json");
+        let original = offline_draft(&main, DRAFT_PLAN, "docs/a.md");
+        fs::write(&draft, &original)?;
+        fs::write(&context, brief_context(&main).to_string())?;
+        Ok(Self {
+            digest: sha256_hex(original.as_bytes()),
+            repo,
+            _dir: dir,
+            root,
+            draft,
+            context,
+            original,
+        })
+    }
+
+    fn bound(&self) -> [Option<&Path>; 3] {
+        [&self.draft, &self.context, &self.repo.work_dir].map(|path| Some(path.as_path()))
+    }
+
+    fn command(
+        &self,
+        bound: [Option<&Path>; 3],
+        args: &[&str],
+        stdin: &[u8],
+    ) -> std::io::Result<Command> {
+        let input = self.root.join("stdin");
+        fs::write(&input, stdin)?;
+        let mut command = Command::new(foreman_bin());
+        command
+            .env("FOREMAN_SOCKET", self.root.join("absent.sock"))
+            .args(["--json", "refine", "patch-draft"])
+            .args(args)
+            .stdin(fs::File::open(&input)?);
+        let variables = ["DRAFT_PATH", "BRIEF_CONTEXT", "CHECKOUT"];
+        for (variable, path) in variables.into_iter().zip(bound) {
+            let variable = format!("FOREMAN_VERIFIER_{variable}");
+            match path {
+                Some(path) => command.env(variable, path),
+                None => command.env_remove(variable),
+            };
+        }
+        Ok(command)
+    }
+
+    fn patch(&self, edits: &str) -> std::io::Result<std::process::Output> {
+        let args = ["--expect-sha256", &self.digest];
+        self.command(self.bound(), &args, edits.as_bytes())?
+            .output()
+    }
+
+    fn inode(&self) -> std::io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(&self.draft)?.ino())
+    }
+
+    fn entries(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        let mut names = fs::read_dir(self.root.join("state"))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names)
+    }
+}
+
+fn draft_edit(old: &str, new: &str) -> String {
+    json!({"edits": [{"old": old, "new": new}]}).to_string()
+}
+
+fn cache_edit() -> String {
+    draft_edit("the loader\n", "the loader and its cache\n")
+}
+
+#[test]
+fn patch_draft_refuses_unsafe_input_and_paths() -> TestResult {
+    let world = BoundDraft::new()?;
+    let state = world.root.join("state");
+    let [linked, dangling, fifo, folder, other] =
+        ["linked", "dangling", "fifo", "folder", "other"].map(|name| state.join(name));
+    symlink(&world.draft, &linked)?;
+    symlink(state.join("absent.md"), &dangling)?;
+    foreman_test_support::create_fifo(&fifo)?;
+    fs::create_dir(&folder)?;
+    fs::write(&other, &world.original)?;
+    for path in [&linked, &dangling, &fifo, &folder, &other] {
+        fs::copy(&world.context, path.with_extension("ctx.json"))?;
+    }
+    let linked_parent = world.root.join("linked-state");
+    symlink(&state, &linked_parent)?;
+    let before = world.entries()?;
+    let good = cache_edit();
+    let bound = world.bound();
+    let refuses =
+        |name: &str, bound: [Option<&Path>; 3], args: &[&str], stdin: &[u8]| -> TestResult {
+            let output = world.command(bound, args, stdin)?.output()?;
+            assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{name}");
+            assert_eq!(fs::read_to_string(&world.draft)?, world.original, "{name}");
+            assert_eq!(world.entries()?, before, "{name}");
+            Ok(())
+        };
+
+    let expect = ["--expect-sha256", world.digest.as_str()];
+    let [stale, upper] = ["0".repeat(64), world.digest.to_uppercase()];
+    let other_text = other.to_str().ok_or("UTF-8 path")?;
+    let positional = [expect[0], expect[1], other_text];
+    let flag = [expect[0], expect[1], "--draft", other_text];
+    for (name, args) in [
+        ("positional path", &positional[..]),
+        ("draft flag", &flag),
+        ("no digest", &[]),
+        ("stale digest", &[expect[0], &stale]),
+        ("malformed digest", &[expect[0], &upper]),
+    ] {
+        refuses(name, bound, args, good.as_bytes())?;
+    }
+
+    let huge = format!("{good}{}", " ".repeat(1024 * 1024));
+    let grown = draft_edit("the loader\n", &"x".repeat(1024 * 1024 - 100));
+    let unknown = good.replace("\"edits\"", "\"draft\":\"/tmp/x\",\"edits\"");
+    for (name, stdin) in [
+        ("oversized stdin", huge.as_bytes()),
+        ("oversized draft", grown.as_bytes()),
+        (
+            "invalid UTF-8",
+            b"{\"edits\":[{\"old\":\"\xff\",\"new\":\"\"}]}",
+        ),
+        ("path on stdin", unknown.as_bytes()),
+        ("no edits", b"{\"edits\":[]}"),
+        ("ambiguous edit", draft_edit("- ", "* ").as_bytes()),
+        (
+            "absent text",
+            draft_edit("not in the draft", "x").as_bytes(),
+        ),
+    ] {
+        refuses(name, bound, &expect, stdin)?;
+    }
+
+    let [up, through_link] = [&state.join("../state"), &linked_parent].map(|dir| dir.join("1.md"));
+    for (name, path) in [
+        ("relative", Path::new("state/1.md")),
+        ("parent component", &up),
+        ("symlinked parent", &through_link),
+        ("symlinked draft", &linked),
+        ("dangling draft", &dangling),
+        ("FIFO", &fifo),
+        ("directory", &folder),
+    ] {
+        let context = path.with_extension("ctx.json");
+        let bound = [Some(path), Some(context.as_path()), bound[2]];
+        refuses(name, bound, &expect, good.as_bytes())?;
+    }
+    let foreign = other.with_extension("ctx.json");
+    for (name, bound) in [
+        ("no draft", [None, bound[1], bound[2]]),
+        ("no context", [bound[0], None, bound[2]]),
+        ("no checkout", [bound[0], bound[1], None]),
+        ("another context", [bound[0], Some(&foreign), bound[2]]),
+        ("not a checkout", [bound[0], bound[1], Some(&world.root)]),
+    ] {
+        refuses(name, bound, &expect, good.as_bytes())?;
+    }
+
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    let unwritable = world.patch(&good);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    if !nix::unistd::geteuid().is_root() {
+        assert_eq!(unwritable?.status.code(), Some(EXIT_USAGE_OR_ERROR));
+        assert_eq!(fs::read_to_string(&world.draft)?, world.original);
+        assert_eq!(world.entries()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_draft_publishes_only_a_valid_edit_of_the_expected_draft() -> TestResult {
+    let world = BoundDraft::new()?;
+    let before = world.entries()?;
+    let inode = world.inode()?;
+    let cancelling = json!({"edits": [
+        {"old": "the loader\n", "new": "the cache\n"},
+        {"old": "the cache\n", "new": "the loader\n"}
+    ]});
+    for (name, edits) in [
+        ("same text", draft_edit("the loader\n", "the loader\n")),
+        ("cancelling edits", cancelling.to_string()),
+    ] {
+        let output = world.patch(&edits)?;
+        assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{name}");
+        assert_eq!(fs::read_to_string(&world.draft)?, world.original, "{name}");
+        assert_eq!(world.inode()?, inode, "{name}");
+        assert_eq!(world.entries()?, before, "{name}");
+    }
+
+    let read_only = draft_edit("## Foreman", "## Goal\nFaster.\n\n## Foreman");
+    for (name, edits, finding) in [
+        (
+            "plan removed",
+            draft_edit(DRAFT_PLAN, ""),
+            "Evidence plan (bug)",
+        ),
+        ("read-only section", read_only, "Goal"),
+    ] {
+        let output = world.patch(&edits)?;
+        assert_eq!(output.status.code(), Some(EXIT_FINDINGS), "{name}");
+        let result: Value = serde_json::from_slice(&output.stdout)?;
+        validate_command_result("refine", &result)?;
+        assert_eq!(result["patched"], false, "{name}");
+        assert_eq!(result["valid"], false, "{name}");
+        assert_eq!(result["sha256"], world.digest, "{name}");
+        let findings = result["findings"].to_string();
+        assert!(findings.contains(finding), "{name}: {findings}");
+        assert_eq!(fs::read_to_string(&world.draft)?, world.original, "{name}");
+        assert_eq!(world.entries()?, before, "{name}");
+    }
+
+    let output = world.patch(&cache_edit())?;
+    assert_eq!(output.status.code(), Some(EXIT_OK), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    validate_command_result("refine", &result)?;
+    let patched = fs::read_to_string(&world.draft)?;
+    let expected = world
+        .original
+        .replace("the loader\n", "the loader and its cache\n");
+    assert_eq!(patched, expected);
+    assert_ne!(world.inode()?, inode);
+    assert_eq!(result["patched"], true);
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["sha256"], sha256_hex(patched.as_bytes()));
+    assert_ne!(result["deferred_checks"], json!([]));
+    let mode = fs::metadata(&world.draft)?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(world.entries()?, before);
+
+    let replayed = world.patch(&cache_edit())?;
+    assert_eq!(replayed.status.code(), Some(EXIT_USAGE_OR_ERROR));
+    assert_eq!(fs::read_to_string(&world.draft)?, patched);
+    Ok(())
+}
+
+#[test]
+fn patch_draft_reports_a_receipt_that_it_cannot_write() -> TestResult {
+    use std::os::fd::OwnedFd;
+    let broken_pipe = || std::io::pipe().map(|(_, writer)| OwnedFd::from(writer));
+    let unbound = || std::os::unix::net::UnixDatagram::unbound().map(OwnedFd::from);
+    let invalid = draft_edit(DRAFT_PLAN, "");
+    for (name, edits, stdout, changes) in [
+        ("valid, broken pipe", cache_edit(), broken_pipe()?, true),
+        ("valid, failed write", cache_edit(), unbound()?, true),
+        (
+            "invalid, broken pipe",
+            invalid.clone(),
+            broken_pipe()?,
+            false,
+        ),
+        ("invalid, failed write", invalid, unbound()?, false),
+    ] {
+        let world = BoundDraft::new()?;
+        let before = world.entries()?;
+        let args = ["--expect-sha256", &world.digest];
+        let output = world
+            .command(world.bound(), &args, edits.as_bytes())?
+            .stdout(stdout)
+            .output()?;
+        assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{name}");
+        let draft = fs::read_to_string(&world.draft)?;
+        assert_eq!(draft != world.original, changes, "{name}");
+        assert_eq!(draft.contains("and its cache"), changes, "{name}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains(&sha256_hex(draft.as_bytes())),
+            "{name}: {stderr}"
+        );
+        assert_eq!(world.entries()?, before, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_draft_keeps_a_change_made_under_the_directory_lock() -> TestResult {
+    use nix::fcntl::{Flock, FlockArg};
+    let world = BoundDraft::new()?;
+    let dir = fs::File::open(world.root.join("state"))?;
+    let lock = Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, err)| err)?;
+    let args = ["--expect-sha256", &world.digest];
+    let mut child = world
+        .command(world.bound(), &args, cache_edit().as_bytes())?
+        .stderr(Stdio::null())
+        .spawn()?;
+    let changed = format!("{}\n", world.original);
+    fs::write(&world.draft, &changed)?;
+    drop(lock);
+    assert_eq!(child.wait()?.code(), Some(EXIT_USAGE_OR_ERROR));
+    assert_eq!(fs::read_to_string(&world.draft)?, changed);
+    Ok(())
+}
+
 #[test]
 fn refine_apply_refuses_a_draft_from_another_attempt() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
@@ -944,7 +1262,8 @@ fn refine_apply_refuses_a_draft_from_another_attempt() -> Result<(), Box<dyn std
             .arg(&server.socket_path)
             .arg("refine")
             .args(target.split(' '))
-            .args([flag, "--apply"])
+            .args([flag, "--verified-sha256", &digest])
+            .args(["--expect-revision", &digest, "--apply"])
             .arg(draft)
             .output()
     };
@@ -1073,6 +1392,9 @@ fn assert_refine_apply_diff_is_opt_in(json_mode: bool) -> Result<(), Box<dyn std
         }
         if dry_run {
             command.arg("--dry-run");
+        } else {
+            command.args(["--verified-sha256", &revision]);
+            command.args(["--expect-revision", &revision]);
         }
         if diff {
             command.arg("--diff");

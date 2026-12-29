@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, Permissions};
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -18,8 +18,8 @@ use foreman_contract::refine::{leftover_draft, parse_brief_context, validate_dra
 use foreman_contract::sha256::sha256_hex;
 use foreman_ipc::cli::{CliError, emit_result, write_stdout_line};
 use foreman_ipc::{
-    TrustedFileError, current_euid, open_trusted_dir_chain, read_regular_file_bounded,
-    read_regular_file_bounded_nofollow,
+    TrustedFileError, current_euid, open_trusted_dir_chain, read_regular_file_at_nofollow,
+    read_regular_file_bounded, read_regular_file_bounded_nofollow,
 };
 use foreman_protocol::{
     EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, HarnessKind as Host, MeasureAction,
@@ -28,15 +28,16 @@ use foreman_protocol::{
     MeasureRefreshParams, MeasureRefreshResult, MeasureStage, MeasureTicketParams,
     MeasureTicketResult, RefineAction, RefineApplyParams, RefineBriefAction, RefineBriefContext,
     RefineBriefIssue, RefineBriefParams, RefineBriefPayload, RefineBriefResult,
-    RefineChoiceChanges, RefineDisposition, RefineLabelChanges, RefineNextParams, RefineNextResult,
-    RefineRefreshParams, RefineResult, RefineSectionChange,
+    RefineChoiceChanges, RefineDisposition, RefineDraftValidation, RefineLabelChanges,
+    RefineNextParams, RefineNextResult, RefineRefreshParams, RefineResult, RefineSectionChange,
+    is_sha256_hex,
 };
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, openat};
 use nix::sys::stat::{Mode, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use ring::rand::{SystemRandom, generate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::RpcOptions;
@@ -52,6 +53,40 @@ const MAX_LOCAL_FILE_BYTES: usize = 1024 * 1024;
 enum RefineOffline {
     /// Check a draft against its brief context without contacting the daemon.
     ValidateDraft(ValidateDraftArgs),
+    /// Edit the draft that the launcher bound, with JSON edits from stdin.
+    ///
+    /// The launcher sets `FOREMAN_VERIFIER_DRAFT_PATH`, `FOREMAN_VERIFIER_BRIEF_CONTEXT` and
+    /// `FOREMAN_VERIFIER_CHECKOUT`. No argument can name a path.
+    PatchDraft(PatchDraftArgs),
+}
+
+#[derive(Debug, Args)]
+struct PatchDraftArgs {
+    /// SHA-256 of the draft before the edits.
+    #[arg(long, value_name = "SHA256")]
+    expect_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftEdits {
+    edits: Vec<DraftEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftEdit {
+    old: String,
+    new: String,
+}
+
+#[derive(Serialize)]
+struct DraftPatchResult {
+    patched: bool,
+    /// Digest of the draft now on disk.
+    sha256: String,
+    #[serde(flatten)]
+    validation: RefineDraftValidation,
 }
 
 #[derive(Debug, Args)]
@@ -117,7 +152,7 @@ pub(crate) struct RefineArgs {
     #[arg(long, value_name = "SHA256")]
     verified_sha256: Option<String>,
 
-    /// Require the live issue body SHA-256 to match before writing.
+    /// Require the live issue body SHA-256 to match before writing (a live `--apply` needs it).
     #[arg(long, value_name = "SHA256")]
     expect_revision: Option<String>,
 
@@ -422,8 +457,10 @@ fn refine_exit_code(action: RefineAction) -> i32 {
 }
 
 pub(crate) fn run_refine(rpc: RpcOptions<'_>, mut args: RefineArgs) -> Result<i32, CliError> {
-    if let Some(RefineOffline::ValidateDraft(args)) = args.offline {
-        return run_validate_draft(rpc.json, &args);
+    match args.offline {
+        Some(RefineOffline::ValidateDraft(args)) => return run_validate_draft(rpc.json, &args),
+        Some(RefineOffline::PatchDraft(args)) => return run_patch_draft(rpc.json, &args),
+        None => {}
     }
     let repo = args.repo.take().unwrap_or_default();
     validate_refine_flags(&args)?;
@@ -469,21 +506,146 @@ fn run_validate_draft(json_mode: bool, args: &ValidateDraftArgs) -> Result<i32, 
         pinned_tree(&args.checkout, &context.main, paths)
     })
     .map_err(|err| CliError::usage(format!("--brief {}: {err}", args.brief)))?;
-    emit_result(json_mode, &result, || {
-        let verdict = if result.valid { "valid" } else { "invalid" };
-        write_stdout_line(&format!("#{}: {verdict}", result.issue))?;
-        for (mark, lines) in [
-            ("- ", &result.findings),
-            ("warning: ", &result.warnings),
-            ("deferred: ", &result.deferred_checks),
-        ] {
-            for line in lines {
-                write_stdout_line(&format!("{mark}{line}"))?;
-            }
-        }
-        Ok(())
-    })?;
+    emit_result(json_mode, &result, || render_draft_validation(&result))?;
     Ok(if result.valid { EXIT_OK } else { EXIT_FINDINGS })
+}
+
+fn render_draft_validation(result: &RefineDraftValidation) -> Result<(), CliError> {
+    let verdict = if result.valid { "valid" } else { "invalid" };
+    write_stdout_line(&format!("#{}: {verdict}", result.issue))?;
+    for (mark, lines) in [
+        ("- ", &result.findings),
+        ("warning: ", &result.warnings),
+        ("deferred: ", &result.deferred_checks),
+    ] {
+        for line in lines {
+            write_stdout_line(&format!("{mark}{line}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn bound_path(variable: &str) -> Result<PathBuf, CliError> {
+    let path = std::env::var_os(variable)
+        .ok_or_else(|| CliError::usage(format!("{variable} is not set by the launcher")))?;
+    validate_absolute_path(variable, Path::new(&path))
+}
+
+fn run_patch_draft(json_mode: bool, args: &PatchDraftArgs) -> Result<i32, CliError> {
+    if !is_sha256_hex(&args.expect_sha256) {
+        return Err(CliError::usage(
+            "--expect-sha256 expects 64 lowercase hex digits",
+        ));
+    }
+    let draft_path = bound_path("FOREMAN_VERIFIER_DRAFT_PATH")?;
+    let context_path = bound_path("FOREMAN_VERIFIER_BRIEF_CONTEXT")?;
+    let checkout = bound_path("FOREMAN_VERIFIER_CHECKOUT")?;
+    if context_path != context_path_for(&draft_path) {
+        return Err(CliError::usage(
+            "FOREMAN_VERIFIER_BRIEF_CONTEXT is not the context beside the bound draft",
+        ));
+    }
+    let (Some(parent), Some(leaf), Some(context_leaf)) = (
+        draft_path.parent(),
+        draft_path.file_name().and_then(OsStr::to_str),
+        context_path.file_name().and_then(OsStr::to_str),
+    ) else {
+        return Err(CliError::usage(
+            "FOREMAN_VERIFIER_DRAFT_PATH does not name a file",
+        ));
+    };
+    require_git_checkout(&checkout)?;
+    let edits: DraftEdits = serde_json::from_str(&read_body_file("-", "patch-draft")?)
+        .map_err(|err| CliError::usage(format!("invalid edits on stdin: {err}")))?;
+
+    let refused = |err: &dyn std::fmt::Display| {
+        CliError::usage(format!("cannot patch {}: {err}", draft_path.display()))
+    };
+    let dir = lock_trusted_dir(parent).map_err(|err| refused(&err))?;
+    let read = |leaf, path| {
+        read_regular_file_at_nofollow(&dir, leaf, path, MAX_LOCAL_FILE_BYTES)
+            .map_err(|err| refused(&err))
+    };
+    let original = read(leaf, &draft_path)?;
+    let context = parse_brief_context(&read(context_leaf, &context_path)?)
+        .map_err(|err| refused(&format!("invalid context: {err}")))?;
+    let found = sha256_hex(&original);
+    if found != args.expect_sha256 {
+        return Err(refused(&format!("its SHA-256 is {found}")));
+    }
+    let original = String::from_utf8(original).map_err(|err| refused(&err))?;
+    let patched = edit_draft(original, &edits.edits).map_err(|err| refused(&err))?;
+    let edited = sha256_hex(patched.as_bytes());
+    if edited == found {
+        return Err(refused(&"the edits change nothing"));
+    }
+    let validation = validate_draft(&context, &patched, |paths| {
+        pinned_tree(&checkout, &context.main, paths)
+    })
+    .map_err(|err| refused(&err))?;
+    let result = DraftPatchResult {
+        patched: validation.valid,
+        sha256: if validation.valid {
+            publish_files(dir.as_fd(), [(leaf, &patched)]).map_err(|err| {
+                let draft = draft_path.display();
+                CliError::runtime(format!("cannot publish {draft}: {err}"))
+            })?;
+            edited
+        } else {
+            found
+        },
+        validation,
+    };
+    emit_draft_patch(json_mode, &result)
+}
+
+/// Reports what is on disk even when stdout fails, because the draft may already have changed.
+fn emit_draft_patch(json_mode: bool, result: &DraftPatchResult) -> Result<i32, CliError> {
+    emit_result(json_mode, result, || {
+        write_stdout_line(&format!("patched: {}", result.patched))?;
+        write_stdout_line(&format!("sha256: {}", result.sha256))?;
+        render_draft_validation(&result.validation)
+    })
+    .map_err(|err| {
+        let reason = match err {
+            CliError::BrokenPipe => "broken pipe".to_owned(),
+            CliError::Usage(message) | CliError::Runtime { message, .. } => message,
+        };
+        let state = if result.patched {
+            "was changed"
+        } else {
+            "is unchanged"
+        };
+        CliError::runtime(format!(
+            "cannot write the receipt: {reason}; the draft {state}, with SHA-256 {}",
+            result.sha256
+        ))
+    })?;
+    Ok(if result.patched {
+        EXIT_OK
+    } else {
+        EXIT_FINDINGS
+    })
+}
+
+/// Applies `edits` in order. Each `old` must occur exactly once in the text it edits.
+fn edit_draft(mut text: String, edits: &[DraftEdit]) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err("no edits".to_owned());
+    }
+    for (index, DraftEdit { old, new }) in edits.iter().enumerate() {
+        let at = text
+            .find(old.as_str())
+            .filter(|&at| !old.is_empty() && text.rfind(old.as_str()) == Some(at))
+            .ok_or_else(|| format!("edits[{index}].old must occur exactly once"))?;
+        text.replace_range(at..at + old.len(), new);
+        if text.len() > MAX_LOCAL_FILE_BYTES {
+            return Err(format!(
+                "the draft would exceed {MAX_LOCAL_FILE_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(text)
 }
 
 /// Reads the context at `path` without following a symlink. Only an absent entry gives `None`.
@@ -828,9 +990,16 @@ fn verifier_checklist(host: Option<Host>) -> Result<String, CliError> {
 }
 
 fn write_brief_file<const N: usize>(parent: &Path, files: [(&str, &str); N]) -> io::Result<()> {
-    let dir = open_trusted_dir_chain(parent, Some(current_euid())).map_err(io::Error::other)?;
-    let locked = Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, err)| err)?;
-    let dir = locked.as_fd();
+    publish_files(lock_trusted_dir(parent)?.as_fd(), files)
+}
+
+fn lock_trusted_dir(path: &Path) -> io::Result<Flock<OwnedFd>> {
+    let dir = open_trusted_dir_chain(path, Some(current_euid())).map_err(io::Error::other)?;
+    Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, err)| err.into())
+}
+
+/// Replaces `files` in `dir`, which the caller has locked. A failure restores every file.
+fn publish_files<const N: usize>(dir: BorrowedFd<'_>, files: [(&str, &str); N]) -> io::Result<()> {
     let destinations = files
         .into_iter()
         .map(|(leaf, text)| {
@@ -910,6 +1079,14 @@ fn validate_refine_flags(args: &RefineArgs) -> Result<(), CliError> {
     }
     if let Some(checkout) = args.output.checkout.as_deref() {
         validate_absolute_path("--checkout", Path::new(checkout))?;
+    }
+    if args.mode.apply.is_some()
+        && !args.dry_run
+        && (args.verified_sha256.is_none() || args.expect_revision.is_none())
+    {
+        return Err(CliError::usage(
+            "a live --apply requires --verified-sha256 and --expect-revision; use --dry-run to preview",
+        ));
     }
     if args.output.diff && args.mode.apply.is_none() {
         return Err(CliError::usage("--diff requires --apply"));

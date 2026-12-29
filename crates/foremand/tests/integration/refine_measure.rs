@@ -212,6 +212,10 @@ async fn apply_verified(
     mut request: RefineApplyParams,
 ) -> foremand::error::ForemandResult<foreman_protocol::RefineResult> {
     request.verified_sha256 = Some(sha256_hex(request.draft_body.as_bytes()));
+    if !request.dry_run && request.expect_revision.is_none() {
+        let held = core.store.get_issue(&request.repo, request.issue).await;
+        request.expect_revision = held.unwrap().map(|issue| sha256_hex(issue.body.as_bytes()));
+    }
     handle_refine_apply(core, request).await
 }
 
@@ -272,7 +276,7 @@ async fn seed_draft_issue(core: &DaemonCore, writer: &MockTrackerClient, kind: &
 }
 
 #[tokio::test]
-async fn refine_apply_refuses_unverified_or_changed_drafts()
+async fn refine_apply_refuses_unverified_drafts_and_unconfirmed_revisions()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, core, _clock, writer) = build_core_and_repo(1_760_000_000, VISUAL_BASE).await;
     seed_visual_apply_issue(&core, &writer).await;
@@ -281,6 +285,32 @@ async fn refine_apply_refuses_unverified_or_changed_drafts()
     let draft = request(false).draft_body;
     let verified = sha256_hex(draft.as_bytes());
     let edited = format!("{draft}\n");
+    let live = sha256_hex(VISUAL_ISSUE_BODY.as_bytes());
+    let stale = "0".repeat(64);
+
+    for (name, dry_run, revision, rule) in [
+        ("live, no revision", false, None, "revision-unverified: "),
+        (
+            "live, stale revision",
+            false,
+            Some(&stale),
+            "stale issue body: ",
+        ),
+        (
+            "preview, stale revision",
+            true,
+            Some(&stale),
+            "stale issue body: ",
+        ),
+    ] {
+        let mut request = request(dry_run);
+        request.verified_sha256 = Some(verified.clone());
+        request.expect_revision = revision.cloned();
+        let result = handle_refine_apply(&core, request).await?;
+        assert_eq!(result.action, RefineAction::Refused, "{name}");
+        assert!(result.reasons[0].starts_with(rule), "{name}: {result:?}");
+        assert_eq!(writer.write_count(), writes_before, "{name}");
+    }
 
     for (name, dry_run, body, digest, expected) in [
         (
@@ -331,6 +361,7 @@ async fn refine_apply_refuses_unverified_or_changed_drafts()
             RefineApplyParams {
                 draft_body: body.clone(),
                 verified_sha256: digest.cloned(),
+                expect_revision: (!dry_run).then(|| live.clone()),
                 ..request(dry_run)
             },
         )
@@ -2174,11 +2205,12 @@ async fn refine_visual_validation_gates_extending_foreign_approved_design() {
             }
             DesignGate::Enabled | DesignGate::NoVisualValidation => {}
         }
+        let live_body = format!("{VISUAL_ISSUE_BODY}\n{}\n", case.live_decision);
         seed_issue_both(
             &core,
             &writer,
             (ISSUE, "Show connector capacity"),
-            &format!("{VISUAL_ISSUE_BODY}\n{}\n", case.live_decision),
+            &live_body,
             (
                 Some(case.issue_type),
                 &["area: ui", "priority: p1", "spec: draft"],
@@ -2231,6 +2263,7 @@ async fn refine_visual_validation_gates_extending_foreign_approved_design() {
             let mut request =
                 visual_apply_request_with_choices(dry_run, "src/ui/home.tsx", &choices);
             request.issue = ISSUE;
+            request.expect_revision = Some(sha256_hex(live_body.as_bytes()));
             request.validate_visual = !matches!(case.gate, DesignGate::NoVisualValidation);
             request.draft_body.push('\n');
             request.draft_body.push_str(case.draft_footer);
@@ -6284,6 +6317,7 @@ async fn each_founder_command_is_announced_once_even_when_it_fails_part_way() {
     let apply = |dry_run: bool| {
         let mut request = visual_apply_request(dry_run, "src/core/engine.rs", &[]);
         request.verified_sha256 = Some(sha256_hex(request.draft_body.as_bytes()));
+        request.expect_revision = Some(sha256_hex(VISUAL_ISSUE_BODY.as_bytes()));
         serde_json::to_value(request).unwrap()
     };
     let never: Fault = |_, _| false;

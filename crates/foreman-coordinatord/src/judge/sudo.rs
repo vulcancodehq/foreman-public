@@ -440,3 +440,69 @@ impl JudgeRunner for SudoJudge {
         Box::pin(self.kill_group(process))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::judge::JudgeRole;
+    use foreman_protocol::HarnessKind;
+    use serde_json::json;
+
+    #[test]
+    fn a_verifier_job_gets_only_read_tools_and_no_bound_draft() {
+        let choice = |harness| JudgeOverride {
+            harness,
+            model: "fixture".into(),
+            effort: None,
+            command: Some("/usr/bin/true".into()),
+        };
+        let exchange = tempfile::tempdir().unwrap();
+        let config = JudgeConfig {
+            user: "foreman-judge".into(),
+            home: "/home/foreman-judge".into(),
+            harness: HarnessKind::Claude,
+            model: "fixture".into(),
+            effort: None,
+            command: None,
+            exchange_dir: exchange.path().to_owned(),
+        };
+        std::fs::create_dir(exchange.path().join("checkout")).unwrap();
+        let judge = SudoJudge::new(config, Duration::from_secs(1));
+        let request = JudgeRequest {
+            role: JudgeRole::Verifier,
+            profile: JudgeProfile::Primary,
+            context: json!({}),
+            commit: "a".repeat(40),
+            on_spawn: Arc::new(|_| Box::pin(async {})),
+        };
+        let argv = |harness| -> Vec<String> {
+            let argv = judge.argv(&request, &choice(harness), Path::new("/exchange/schema"));
+            let argv = argv.unwrap().into_iter();
+            argv.map(|arg| arg.into_string().unwrap()).collect()
+        };
+        let value = |argv: &[String], flag: &str| {
+            let at = argv.iter().position(|arg| arg == flag).unwrap();
+            argv[at + 1].clone()
+        };
+
+        let claude = argv(HarnessKind::Claude);
+        for tool in value(&claude, "--allowedTools").split(',') {
+            let is_read = ["Read(", "Grep(", "Glob("]
+                .iter()
+                .any(|prefix| tool.starts_with(prefix));
+            let is_git = JUDGE_GIT_COMMANDS
+                .iter()
+                .any(|command| tool == format!("Bash(git {command}:*)"));
+            assert!(is_read || is_git, "{tool}");
+        }
+        let denied = value(&claude, "--disallowedTools");
+        for tool in ["Write", "Edit"] {
+            assert!(denied.split(',').any(|entry| entry == tool), "{tool}");
+        }
+        let codex = argv(HarnessKind::Codex);
+        assert_eq!(value(&codex, "--sandbox"), "read-only");
+        for argv in [claude, codex] {
+            assert!(!argv.iter().any(|arg| arg.contains("FOREMAN_VERIFIER_")));
+        }
+    }
+}

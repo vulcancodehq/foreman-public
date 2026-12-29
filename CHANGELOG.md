@@ -1,5 +1,555 @@
 # Changelog
 
+## 0.337.0 — 2026-12-29
+
+### feat(measure): align native reviewer workload capture and claim contract
+
+#### What changed
+
+`foreman-runtime` sandbox policies gain opt-in network denial, and a capture workspace nested under a denied read path stays readable with metadata access on its ancestors. `foreman-reviewerd` snapshots performance obligations from all closing issue pages, captures declared workloads on macOS under `/usr/bin/sandbox-exec` with `deny_network`, rejects empty capture output, fails closed on Linux, persists performance records on review results, supplies bounded escaped capture data only for captured obligations in the `performance-workload-data` prompt block, and publishes exact-head workload digest markers on approved `Pair review` checks across check summary and text without splitting marker lines or trusting marker-like reviewer summary lines. The end-to-end measure test covers native review publication, ticket, claim, adapter execution, observation import, stale digest refusal and tampered parameter refusal. Documentation describes the native capture boundary.
+
+#### Why
+
+Performance measurement claims, reviewer digests and tickets must interoperate end to end with declared consumer workloads without failing before measurement or accepting unverified digests.
+
+#### Decisions
+
+- Native capture is restricted to macOS `sandbox-exec` with `deny_network: true` and `node` resolved without a shell from `PATH`; Linux fails closed as `capture-failed` until Bubblewrap and a seccomp BPF filter are added.
+
+### feat(tracker): fetch live repository catalog and fail closed on arming and lint
+
+#### What changed
+
+Live sync cycles and online `foreman lint` now read repository settings, active default-branch
+ruleset required checks, pinned issues, issue types, milestones, and repository label definitions
+from GitHub into a `RepoCatalog` cache on `DaemonCore`. Snapshot construction uses only that live
+catalog; when it is absent, incomplete, or bound to another default branch, snapshots emit
+fail-closed metadata and `ArmingGates`, `approval_plan`, `handle_rearm`, and `handle_lint` refuse
+instead of synthesizing settings, required checks, labels, issue types, or milestones from the
+repository config. `handle_lint --config` evaluates the override against the live catalog.
+
+#### Why
+
+Snapshots previously hardcoded auto-merge as allowed and copied required checks, merge methods,
+pinned issues, issue types, and labels from the parsed config, so contract rules could not catch
+missing required checks or undefined labels, and arming could authorize config-derived truth.
+
+#### Decisions
+
+- `RepoCatalog` is cached in memory on `DaemonCore` rather than persisted, so a daemon restart
+  stays fail-closed until the first successful live sync or lint read.
+- One catalog fetch per sync cycle reads repository metadata through a single paginated GraphQL
+  query family and active branch rules through `GET /repos/{owner}/{repo}/rules/branches/{branch}`;
+  truncated pagination, partial GraphQL errors, or missing fields mark the catalog incomplete and
+  clear or replace the cached entry.
+- `handle_lint` refreshes the live catalog before loading repo state and exits `2` with a plan
+  error when catalog metadata is unavailable or incomplete.
+- `ApprovalPlan` returns a plan error rather than `Ok(None)` when the catalog is unavailable, so an
+  owed `PullFollowUp::Arm` row survives restart and recovery is owed until a live catalog arrives.
+
+### fix(release): include unnumbered change fragments and harden build checkout
+
+#### What changed
+
+`scripts/release.ts` now collects every added top-level `changes/*.md` fragment (excluding `changes/README.md`) when building `CHANGELOG.md` sections and GitHub release notes, sorting numbered issue fragments numerically first and unnumbered fragments deterministically afterward by filename. The `build` job checkout in `.github/workflows/release-binaries.yml` now sets `persist-credentials: false`, while leaving the `publish` job checkout (which runs `git fetch`) intact.
+
+#### Why
+
+The previous `/^changes\/\d+-.+\.md$/` filter silently dropped unnumbered fragments such as `changes/multi-host-isolation.md` and `changes/sl-*.md` whenever a release also contained numbered fragments, and the native build checkout left credentials persisted unnecessarily.
+
+### feat(measure): persist private parameters and verify claim evidence atomically
+
+#### What changed
+
+`foreman measure ticket` persists raw parameter file bytes under the control directory with 0700 directories and a 0600 file before inserting the ticket row, and parameter-set digests hash those raw bytes with SHA-256. `foreman measure claim` verifies the private parameter file, emits `FOREMAN_MEASURE_PARAMETERS` and `FOREMAN_MEASURE_OUTPUT` alongside the existing claim environment, and atomically rechecks the ticket, digest and candidate parameter-set freshness before spending. Live measure commands purge private evidence older than seven days, while dry runs and unpublished previews write nothing.
+
+#### Why
+
+Consumer measurement adapters need exact raw parameter file digests, private claim evidence paths, and single-use claims that refuse tampered or changed parameter files atomically.
+
+### feat(measure): plumb reviewer_app_id and share workload_digest
+
+#### What changed
+
+`broker.ping` now exposes `reviewer_app_id` to privileged roles while lane roles keep the minimal
+payload. `ControlPlaneTokenProvider`, `TrackerWriteClient`, `GitHubTrackerWriteClient`,
+`GitHubGateway` and `MockTrackerClient` plumb the pinned reviewer App ID and fail closed when it is
+absent or zero. Measure candidate verification reads all check runs for the head and accepts only
+the latest exact-head `Pair review` run owned by that App. `workload_digest` is exported from
+`foreman-contract` and re-exported by `foremand::measure`.
+
+#### Why
+
+Performance candidates must be gated on an exact-head `Pair review` check run issued by the pinned
+reviewer App; unverified, missing-SHA or shadowed check runs must not approve them. Sharing the
+CRLF-normalized workload digest calculation lets `foreman-reviewerd` reuse the contract formula.
+
+#### Decisions
+
+- `broker.ping` emits `reviewer_app_id` only to privileged roles and filters zero to `null`.
+- `ControlPlaneTokenProvider::discover` keeps the provider available when `reviewer_app_id` is
+  missing or zero, leaving fail-closed enforcement to `GitHubGateway` and measure verification.
+- `MockTrackerClient::seed_pair_review` stamps the App identity only when configured, preserving
+  callers that do not set one.
+
+### fix(supervision): refuse clean-status merge without passing required checks
+
+#### What changed
+
+When GitHub refuses to enable auto-merge because the pull request is in a clean state, foremand now reads live check runs and combined commit statuses on the evaluated head and only falls back to a direct merge when every configured required check passes. Missing, pending, failed, unreadable, or empty required-check configuration refuses the direct merge instead of calling `mergePullRequest`.
+
+#### Why
+
+The clean-status fallback previously called `mergePullRequest` without verifying required CI checks on the head, so a pull request whose required checks were missing or pending could merge whenever GitHub reported it clean.
+
+#### Decisions
+
+`AutoMerge::Enable` carries the `merge.required_checks` evaluated by `ArmingGates` and `ApprovalPlan` instead of re-reading repository config in the fallback. Check runs are normalized with the shared `(status, conclusion)` helper also used by the snapshot wire mapping, keeping non-completed runs pending, and commit statuses use `normalize_check_state` with only GitHub's pending, success, failure, and error states accepted. Malformed paginated envelopes and malformed status entries are read errors. The check verification runs before the second authority gate so delegated authority is still checked immediately before `mergePullRequest` and is not spent when required checks are unsatisfied. Read failures return `Undecided`; unsatisfied checks and an empty required-check list return `Refused`.
+
+### feat(workspace): prune stale base trees and snapshots after pre-warming
+
+#### What changed
+
+- After each base pre-warm, foremand removes the repository's oldest base trees and their Git snapshots. It keeps three, and never removes the base it just built or the one at the current default head.
+- Pruning also removes Git snapshots whose base tree is already gone. Links, staging entries and names it does not know stay as they are.
+- Removing a base tree now renames it aside before deleting it, so a crash cannot leave a partial tree that a later launch takes for a complete one.
+
+#### Why
+
+Pre-warming builds a base for every move of the default branch, so `bases_root` grew without limit.
+
+#### Decisions
+
+- The limit is fixed at three. The two spares serve launches still finishing on a superseded commit and give the next snapshot recent packs to reuse.
+- Pruning runs only in the background pre-warm task, never during `launch` or `doctor`. A failure is logged and does not affect the pre-warm.
+
+### fix(test): align entry_sessions host test with compact skill descriptions
+
+#### What changed
+
+The Claude slash-command menu check in `test/hosts/entry_sessions.py` now expects the opening words of each installed skill's frontmatter description.
+
+#### Why
+
+PR #1937 compacted the `/foreman` and `/foreman-coordinator` descriptions, but the check still expected the old wording, so `pnpm test:hosts` failed.
+
+#### Decisions
+
+The check matches the first four words because Claude wraps and truncates longer descriptions in the menu.
+
+### fix(test): fix routed-Seatbelt test parity, Linux ETXTBSY, and webhooks_sync decoupling
+
+#### What changed
+
+- `lane_lifecycle` and `workspace_access` recognize an account's paths by their first component under the workspaces root, not by a `/routed/` substring.
+- The fake GitHub accepts port 0, and the unit-test harness uses it. The macOS E2E suite keeps the default listener on ports 41000 to 48999.
+- The scripted-lane test forwards `TMPDIR` to the process that it spawns.
+- The `coordinator_label` test runs one checked-in `hc` script through a symlink and never writes an executable.
+- `ApproveMergePlan` lives in the integration `harness` module, and the `lane_lifecycle` submodules name their imports.
+
+#### Why
+
+Routed lanes run tests under a temporary directory whose path contains `/routed/` and the packet filter keeps lanes from connecting to low loopback ports, so correct code failed there. Rewriting a script that was just executed can fail with `ETXTBSY` on Linux. The import from `webhooks_sync` and the wildcard imports made a change to `webhooks_sync.rs` alone select every `foremand` integration test.
+
+### fix(redact): preserve cross-record PEM safety during JSONL compaction and redact lane cap
+
+#### What changed
+
+- Lane logs and sidecar transcripts inspect lines of up to 1 MiB. A record that does not fit 64 KiB keeps shortened tool results, or is replaced by a `record_omitted` event. The records after it stay visible.
+- `thinking_tokens` ticks are no longer stored.
+- `generation_end`, `capture_interrupted` and `transcript_end` report `bytes_omitted`, separately from dropped bytes. Omitted output does not make a capture `partial`.
+- A line over 1 MiB, invalid UTF-8 or lost output now hides the rest of its stream. A PEM end marker no longer ends that.
+- `FOREMAN_LANE_CAP` and other names that end in `_cap` are redacted as credentials.
+
+#### Why
+
+One long tool result hid all later output of a generation, and thinking ticks took up to half of a log.
+
+#### Decisions
+
+- Every line is scrubbed and checked for PEM blocks as a whole before anything is cut or left out. A line over 64 KiB that holds a PEM block is withheld.
+- The line that closes a PEM block stays withheld. A PEM opening after it is found at every JSON and escape depth that the scrubber reads.
+- An end record counts exactly the omissions committed before it.
+
+### fix(supervision): eliminate phantom became_ready, auto-ack recovered notices, and harden merge settlement
+
+#### What changed
+
+- An issue closed by a default-branch merge no longer emits `became_ready` while GitHub has yet to close it. A newer open version of the issue, such as a reopen, emits the event. Merges into other branches hold nothing.
+- When a failure recovers, its `main-ci-advisory` founder notices are acknowledged in the same transaction. Other notices stay open.
+- `foreman reconcile` exits `0` when it lists only `info` and `health` notices.
+- A merge webhook settles its lanes before it updates the mirror and the default branch, so a failure there no longer delays settlement.
+- `foreman reconcile` without a goal reads lanes, pull requests and notices from one database snapshot.
+
+#### Why
+
+Merged issues woke coordinators as if they were ready to launch, recovered advisories kept `reconcile` at exit `1`, and slow mirror work left merged lanes unsettled.
+
+#### Decisions
+
+- A merge in the same second as the issue's last open version still holds the issue, because GitHub's times have a resolution of one second.
+- A notice recorded by commit alone is acknowledged only by a main CI recovery. Release failures always carry a fingerprint.
+
+### feat(refine): accumulate daemon preview findings, tolerate Markdown wrappers, and scaffold Bug briefs
+
+#### What changed
+
+- `refine --apply` reports all independent structural, visual, coverage, contradiction, amendment and lint defects in one pass. Lint warnings appear in `warnings`.
+- Every `refine.apply` request that reaches a configured repository logs `foremand::refine` telemetry with `parse_failed`, also when it fails.
+- Drafts can wrap labels and lane paths in `**`, `__` or backticks, put `Refinement path:` anywhere in Choices made, and use any list marker for Visual scenarios.
+- Unchanged copies of read-only sections are ignored. Edited copies are refused.
+- `foreman-coordinatord` reads a wrapped `Investigation:` question as an investigation.
+- Refinement briefs carry the issue type, recorded choices and Done-when count, and their draft template is filled from the issue.
+
+#### Why
+
+Drafts needed several correction rounds because each preview stopped at its first defect and refused harmless Markdown formatting.
+
+#### Decisions
+
+- Apply removes the marks when it reads the draft, so the stored issue body keeps the plain labels that lint, amendment authority checks and lanes match.
+- Blank template rows stay refused until the drafter fills them.
+
+### feat(refine): add pinned-tree path verification, workflow pushability, and preflight diagnostics
+
+#### What changed
+
+- `refine --apply` and its dry run check `touches` and `reads` paths in the default-branch commit that becomes `lane.base`. An absent path refuses the draft as `lane-path-missing`.
+- A `` New file: `<path>` `` bullet in `## Choices made` declares a `touches` file that the lane creates.
+- Apply warns about anchors it cannot locate, `.github/workflows/` touches, non-empty `## Production effects`, and commands listed in the new optional `lanes.unsupported_commands`.
+
+#### Why
+
+A mistyped path, a workflow file that no lane can push, or a command that the sandbox blocks surfaced only after a lane had started.
+
+#### Decisions
+
+- Only a path proven absent refuses a draft. An unreadable tree and an unlocated anchor warn, because the symbol scanner parses only JavaScript, TypeScript and Markdown.
+- New files stay in `touches`, so overlap planning still sees them.
+- `lanes.unsupported_commands` is optional, so the contract stays at version 2.
+
+### feat(refine): add offline validate-draft, pre-verifier dry-run, and draft preservation
+
+#### What changed
+
+- `foreman refine validate-draft` checks a draft without the daemon or GitHub, and lists the checks that only the daemon can make in `deferred_checks`. Drafters run it before they finish.
+- `--brief-file` writes a private context file beside the draft. `--apply` refuses a draft that belongs to another issue, or that nobody has revised since the brief, and keeps the file. `--apply` finds the context without a flag.
+- The coordinator previews a draft before it starts the verifier, and no longer deletes earlier drafts.
+- The pure draft parser and checks moved from `foremand` to `foreman-contract`, so both paths run the same code.
+
+#### Why
+
+Drafters learned of structural errors only after a verifier had read the draft. Deleting drafts lost work that a later attempt could revise.
+
+#### Decisions
+
+- Path checks read the pinned commit with `git ls-tree`, because the working copy can be on another branch.
+- An issue body that changes after the brief is not refused here; `--expect-revision` covers it.
+
+### feat(refine): add bounded single-file interactive verifier patching with read-only fallback
+
+#### What changed
+
+- `foreman refine patch-draft` applies small edits from stdin to one draft. The launcher binds the draft, its context and the checkout through environment variables; no argument can name a path. The draft changes only when its digest matches and the edited text passes the offline checks.
+- A live `foreman refine --apply` now requires `--expect-revision` as well as `--verified-sha256`. Previews need neither.
+- The claude and codex verifier assignments describe the helper for a bound draft. The agy and host-neutral assignments stay read-only, and so does the unattended judge.
+
+#### Why
+
+A small omission that nobody disputed cost a correction and a second full verification. A live apply without a revision could also overwrite an issue edit made after the preview.
+
+#### Decisions
+
+- Edits replace text that occurs exactly once, so a patch cannot silently change another part of the draft.
+- An edited draft with findings is not written, and the result reports the digest of the unchanged file.
+- The environment binding confines the verifier only on a host that allows no other write and no environment assignments. Every other host uses the read-only path.
+
+### fix(planner): enforce real capacity accounting in refine --next and accept bare numeric selectors
+
+#### What changed
+
+- `foreman refine --next` returns new drafts only within both the wake budget and the live capacity left after in-progress and written issues. At zero capacity it returns at most one design adoption and no draft, even when the caller's `--count` is stale.
+- Candidates whose lanes conflict with running, admitted, written, in-progress or already selected issues are left out. Refine-ahead candidates follow the same rule.
+- Issues delayed by a conflict no longer use up the `lanes.refine_ahead` budget, and neither do refine-ahead candidates that conflict or were already tried: the next one in rank is used.
+- `bootstrap`, `handover` and `recovery-prompt` accept one bare issue, `2128` or `#2128`, in place of `--under` or `--issue`.
+
+#### Why
+
+A full repository still started a draft on every wake, and one wake could draft two issues that touch the same files. Coordinators also had to know whether a number was an Epic before scoping a session.
+
+#### Decisions
+
+- Backticked paths in an issue without a lane only change the order of candidates, because prose can name a file that the work does not touch.
+- A refine-ahead issue that conflicts with its own armed blocker waits, because the blocker's merge would make the new lane spec stale.
+- A bare issue that fails lint is refused, because `repo.state` does not report its kind.
+
+### feat(coordinator): enable streaming launch-on-ready, bounded waits, and admission SLO logging
+
+#### What changed
+
+- The coordinator re-plans and launches the newly admitted batch after each live refinement write, while other drafts continue. This repository pilots `lanes.refine_ahead: 0`.
+- Each event reader gets an explicit `--max-wait-secs` taken from the scoped plan and the next eligible retry. An empty expiry re-plans even when unrelated PRs are open. Refinement failures are counted per issue revision and escalated once, through a `refine:<issue>:<revision>` alert. `refine --next` passes over that revision until its body changes or the alert expires after 30 days.
+- `events.subscribe` ends an idle wait, or a capability's lifetime, when either the monotonic or the wall clock reaches the deadline. The wire format is unchanged.
+- `foremand` logs admission evidence under the `foremand::admission` target on each plan, bootstrap and bounded wake: `session`, `eligible_issue_revisions`, `occupied_slots`, `admitted_batch`, `in_flight_refinements`, `hold_reason` and the wait that the coordinator rules give, `recommended_wait_secs`. List fields hold JSON arrays.
+
+#### Why
+
+Finished drafts waited for the whole refinement batch before launch, and a sleeping Mac stopped the timer that wakes an idle coordinator. Historical events also could not separate held work from an idle coordinator.
+
+#### Decisions
+
+- `foreman init` keeps its `refine_ahead` default until the pilot is measured.
+- A plan with an explicit `--today` is hypothetical and logs no evidence. A dated refine call leaves the in-flight drafts alone.
+- A wake logs evidence for the goal last planned in that repository. It logs nothing before the first plan after a daemon start.
+
+### fix(ingress): add GitHub quota storm shield and unified background dequeue deadline
+
+#### What changed
+
+- A primary or secondary GitHub rate limit now ends a catch-up sync at once, including relation hydration. The remaining requests are not sent, and stored relations stay as they were.
+- The limit's reset time pauses background catch-up for every repository, whatever makes it due: staleness, a clock jump, an owed recovery or a queued retry. Queued and owed work stays and runs once the quota resets.
+- Commands do not wait for startup syncs during the pause.
+- Catch-up reads use background priority. Reads that a webhook or Visual QA waits for keep foreground priority.
+- An unchanged default-branch head has its checks read again after five minutes, or sooner for a recovery, instead of on every sync.
+
+#### Why
+
+An exhausted quota made every repository repeat a full sync that could not succeed. These storms also spent the quota reserved for lanes and merges.
+
+#### Decisions
+
+- One pause covers all repositories, because repositories of one installation or token share a quota. With several installations, one exhausted quota also delays background catch-up for the others. Webhooks and commands are unaffected.
+- The pause is held in memory. After a restart, the first sync finds the limit again.
+
+### feat(store): add atomic per-issue relation replacement for delta sync
+
+#### What changed
+
+- A catch-up sync now reads sub-issues and blockers only for the open issues that changed since the last sync, or whose stored version was missing or outdated. Before, one changed issue made it read them for every open issue.
+- It still reads every open issue on the first sync after a start, for a recovery, while earlier relation reads are incomplete, and when five minutes have passed since the last full read.
+- The store replaces relations per issue and kind, in one transaction. An issue with no relations left on GitHub loses its own, and other open issues keep theirs.
+- Every sync that stores relations also removes those that closed issues hold. Relations of other issues that point to a closed issue stay.
+- An issue that opens while a sync reads relations keeps what is stored for it. Relations then count as incomplete until a full read, which follows as a recovery.
+- When GitHub fails to return some relations, or cuts them short, only those stay as they were. What was read in full is stored.
+- A relation written by a webhook or a command during a sync is no longer overwritten by the sync's older read. The store also refuses a read older than the last one it applied.
+- `docs/commands.md` now describes how commands behave while a GitHub rate limit pauses catch-up, and which escalated issues `foreman refine --next` skips.
+
+#### Why
+
+One changed issue cost two requests for every open issue. A failed read for one issue also discarded what GitHub returned for all others.
+
+#### Decisions
+
+- The full read stays at five minutes, because GitHub may not report a changed blocker as a change to the issue.
+- The order of relation writes is kept in memory for each edge. It only has to outlive a read in flight, so it needs no migration.
+- The store decides which issues are open when it writes, not when the read began. The unused replacement of all relations of one kind is removed, because it deleted relations of issues that nobody had read.
+
+### fix(pane-bridge): add dynamic coordinator reparenting and log hygiene
+
+#### What changed
+
+- `foreman-pane-bridge` looks every 30 seconds at the parent of each `hc` pane of a running lane, review or assessment. If the coordinator terminal above it ended, or a newer interactive coordinator for the repository started, the bridge replaces the pane with one under the current coordinator.
+- Reports of missing output show their reason and size, such as `[record_omitted: oversized_record, 120 KiB, 3 times]`. Consecutive reports of the same sort show as one. A reason that Foreman does not give is left out.
+- Removing an `hc` terminal that vanishes at the same moment succeeds.
+- A lasting failure to read the status, the lanes or the coordinator health is logged once, and again only after it changed or ended.
+- The **Lane logs** section of `docs/commands.md` describes the 1 MiB inspection limit, intentional omissions and what stays withheld after a loss.
+
+#### Why
+
+Herdr Desktop hides what is nested under an ended coordinator, so running lanes disappeared from view (#2185). Bursts of omitted records and a stopped daemon also flooded the panes and the log of the bridge.
+
+#### Decisions
+
+- `hc` sets a parent only when a terminal starts, so a move replaces the pane. The old pane stays until the follower of the new one is connected, and for good if there is no new one. Lines shown before the move stay behind. Panes of ended work do not move, because a new pane would lack their output.
+- A pane never moves with `--parent`. Without a live coordinator it moves only to an explicit `--hc-space`; otherwise it stays where it is.
+
+### feat(telemetry): add route window doctor checks, honest usage separation, and context-rot warning
+
+#### What changed
+
+- `foreman doctor` warns in `roles_file` about provider routes that leave `context_window_tokens`, `auto_compact_window_tokens` or `max_output_tokens` unset, and `live_occupancy` adds `usage_reporting`, `assistant_turns`, `tool_calls` and `elapsed_secs`.
+- Only the top-level `type` of an oversized harness line can excuse it from a loss, and an unfinished turn no longer shows earlier totals as complete.
+- `foremand` logs the harness result, scanner loss and committed park of each ended generation separately, and warns once per generation at 60 assistant turns and once at two review change requests, without acting on the lane.
+
+#### Why
+
+Lanes on providers that stream zero usage looked the same as lanes with no or lost usage, and routes without a window went unnoticed.
+
+#### Decisions
+
+The new counters stay out of the stored generation metrics, so there is no migration.
+
+### feat(supervision): separate daemon park disposition and inline lane result schema
+
+#### What changed
+
+- Each lane generation has a `park_disposition`: `auto_parked`, `manual_parked` or `null`. `observability.list_generations`, `observability.lane_detail` and `foreman telemetry export` report it. A result that the lane wrote, the exit code and the exit cause keep their own values. A generation parked on request whose lane left no valid result no longer reports `failed`; its outcome is `null`, as for an automatic park.
+- Launch and resume prompts, and the Pair implement and land skills, state the accepted `$FOREMAN_RESULT` fields and values.
+
+#### Why
+
+A parked lane usually ends with `exited(143)` and no outcome, which looked the same as a lane killed from outside. Lanes also had to guess the result values in repositories that do not carry the contract.
+
+#### Decisions
+
+- The park transaction records the disposition, so it survives a restart and is never inferred from an exit code. Generations parked before this change stay `null`.
+- There is no migration. The store keeps the disposition as a prefix of `lane_generations.exit_cause`, removes it on read, and drops the same prefix from any cause it is given.
+- Lanes still report only the five contract outcomes. A reported `parked_armed` is invalid.
+
+### feat(lanes): enforce branch ownership preflight, launcher declaration hint, and manual park entry guard
+
+#### What changed
+
+- `foreman-relayd` accepts a lane's ref creation, commit or `gh pr create` only for a branch named `<type>/<issue>-<slug>` with the issue of the verified capability. `pair push` refuses other names before it calls the relay. The reviewer and Visual QA refusals name the format.
+- Foreman writes `declaration_identity` to the launcher file, and `pair merge-plan` uses it when `--declaration-identity` is omitted. When there is performance evidence to judge, `foreman-reviewerd` computes the identity from the default branch.
+- `foremand` parks a lane on request only if GitHub shows an open pull request of its repository and issue with auto-merge armed. A merged pull request settles the lane.
+
+#### Why
+
+Lanes learned that a branch name was wrong only after opening a pull request, guessed the declaration identity, and could park for a pull request that nothing would merge.
+
+#### Decisions
+
+- Pushes to `pr-pictures` stay allowed, because contract §7 has every lane commit its author screenshots there. A pull request cannot be opened from it.
+- The declaration identity from a caller is an expectation. A different one, or an unreadable declaration, blocks with `declaration-differs`.
+- The park guard applies on entry. A later disarm, a repeated request and a resume rollback leave the lane parked. `LaneLifecycle.tla` checks this with `ParkEntersArmed`, and a mutation removes the guard.
+
+### feat(reviewerd): enforce anti-spiral lane caps, file-level oscillation, and bloat hand-back
+
+#### What changed
+
+- A lane can no longer start another review loop with `new_loop`. The founder still can.
+- Blocking findings anywhere in one file now count as recurring. `oscillation_warning.granularity` says whether they matched by `lineage`, `hotspot` or `file`.
+- A review loop that grows the PR by 600 changed lines is handed back with `stop_cause: "bloat"`. Set `bloat_hand_back_lines` to change the limit, or to `0` to turn it off.
+- A hand-back for spent rounds also carries the `stop_cause` that applies.
+- `review_changes_requested` events include `changed_lines`, `diff_growth` and `oscillation_warning` from reviews that the Pair reviewer App wrote.
+
+#### Why
+
+Review loops could keep growing a PR and fixing the same file without stopping, and the coordinator could not see it happening.
+
+#### Decisions
+
+- GitHub reviews carry no App ID, so `foremand` links the author's login to the reviewer App through the `Pair review` check on the same head. If it cannot, the event leaves the fields out.
+- Recurrence still only warns unless `oscillation_hand_back_heads` is set.
+
+### feat(reviewerd): promote deterministic risk floors into first-review Auto split mode
+
+#### What changed
+
+- Under `review_mode: "auto"`, the first whole-PR review of a loop now splits when the PR changes a path with a risk floor: `contract`, `migration`, `security_isolation`, `state_machine_lifecycle` or `ci_release_infra`. The result says `by: "risk_floor"` and names the floors.
+- `auto_split_risk_floors` in `/etc/pair/reviewerd.json` turns this off. It defaults to `true`.
+- The `shadow triage` log line includes `loop_id`, `selected_by` and the named `risk_floors`. It is also written when the PR could not be assessed, with `assessment_unavailable`.
+
+#### Why
+
+Small PRs that change a risky path got a single review, although triage already recorded their risk.
+
+#### Decisions
+
+- A forced mode, the mode of a stale review being retried and a `complexity:` label still win over a risk floor. A risk floor wins over the docs-only rule.
+- When the list of changed paths is incomplete or cannot be read, the other `auto` rules decide.
+- The setting is not part of the panel policy revision, so changing it keeps the approvals of open PRs.
+
+### fix(visual-qa): preview companion pairing in refinement and surface screen rejection diagnostics
+
+#### What changed
+
+- `refine apply` refuses a draft that touches a generated acceptance companion without an associated `checks.json`, and names each touch that is not an acceptance input. It warns when a draft touches `.github/foreman.yml`, and when the default branch holds no evidence that Visual QA could assess for the draft.
+- A withheld `Visual QA classification` names fixed codes, such as `missing_reference` or `unmatched_companion`, in its summary and reasons. Paths and details stay in the daemon log.
+- An unchanged rejection is logged once until it recovers. Inputs that were refused are read again only after a backoff.
+
+#### Why
+
+A pull request could wait for hours behind `neutral: ui_paths_touched` with no cause, while the daemon logged the same historical rejection on every pass.
+
+#### Decisions
+
+- A companion still needs a changed associated `checks.json`. Refinement and classification share one pairing rule, and neither runs a generator.
+- Only defects of pinned inputs are held between retries. Authority and the exact-head Pair review are read on every pass.
+- A draft that touches only `.github/foreman.yml` gets a warning, because a refusal would make policy issues impossible to refine.
+
+### feat(workspace): add async base snapshot pre-warming and per-stage provisioning timings
+
+#### What changed
+
+- When a repository's default branch moves, foremand builds the base that the next launch needs in the background: the mirror commit, the sealed base tree, the Git snapshot and the lane read grants. Syncs, catch-ups, push webhooks and merge webhooks all trigger it.
+- The `lane batch launch finished` log line now reports `git_refresh_ms`, `acl_repair_ms`, `clone_ms`, `mode_restore_ms` and `git_setup_ms`, with `base_cache_hit`, `snapshot_cache_hit` and `acl_cache_hit`. A `base pre-warm finished` line reports the background build.
+
+#### Why
+
+The first launch after a merge built the base tree while the operator waited. The timings show which stage to improve next.
+
+#### Decisions
+
+- One worker builds one repository at a time. Moves that arrive during a build collapse into one build of the latest head.
+- A failed build is logged and changes nothing else. The launch builds the base itself, as before.
+
+### fix(test): gate ProvisionStages import on macOS in workspace_access.rs
+
+#### What changed
+
+The `workspace_access` integration test imports `ProvisionStages` only on macOS.
+
+#### Why
+
+Only the macOS snapshot fixture uses the type, so Linux Clippy rejected the import as unused.
+
+### feat(sandbox): harden lane env/cache parity and single-sudo doctor probe
+
+#### What changed
+
+- Every lane starts with `ZDOTDIR=/var/empty` and a UTF-8 `LC_ALL` default, and without `BASH_ENV`, `ENV` or `PROMPT_COMMAND`. `FOREMAN_SEATBELT_ACTIVE=1` is set only when the Seatbelt write-fence wraps the lane.
+- `caches_root` now also holds `GOPATH`, `GOLANGCI_LINT_CACHE`, `XDG_CACHE_HOME`, `npm_config_cache` and `PLAYWRIGHT_BROWSERS_PATH`. None of them is added to `PATH`.
+- `foreman doctor` has a `lane_environment` check. It covers `~/.zshenv`, the locale, cache access, a live `sandbox-exec` run, a write-fence without `caches_root`, and the PF anchor. It uses the one `sudo` call per account that doctor already made.
+- `foreman-brokerd` logs each new peak of simultaneous connections per UID, and refusals at the per-UID cap.
+
+#### Why
+
+A lane account's `~/.zshenv` leaked variables into lane shells. Go, lint, npm and Playwright caches failed with `EPERM` inside the write-fence, and doctor did not show the cause.
+
+#### Decisions
+
+- The lane connection cap stays at 4 until the logged peaks show real contention.
+- Playwright browsers must be installed once into each account's cache directory.
+- Doctor cannot read the PF rules when the anchor has its usual mode `0600`, so it names the `pfctl` command instead of using root.
+
+### chore(ci): add routed-Seatbelt CI parity gate and incremental monolith test extraction
+
+#### What changed
+
+- `ci.yml` has a `routed-parity` job. It runs path-sensitive `foremand` integration tests and the macOS E2E loopback tests with `TMPDIR` in a `routed/.test` directory. `check` fails if the job fails.
+- Five tests that read through the real GitHub delta client moved unchanged from `webhooks_sync.rs` to `github_delta_reads.rs`. The helpers that both files use moved to `harness.rs`.
+- `foreman-file` advises against blocking more than 8 disjoint leaves behind one Epic or a blanket chain.
+
+#### Why
+
+Tests that passed in CI failed in lanes of the routed account, whose temporary directory contains `routed/`. Any edit to the largest `foremand` test file selected all of its tests. Blanket blockers kept independent leaves from starting.
+
+#### Decisions
+
+- The job is skipped when no relevant path changed, so `check` accepts a skipped result and no other result except success.
+- The job sets the path but applies no Seatbelt profile. The `rust` job runs the live Seatbelt tests.
+- The extracted tests are a module of the existing integration target, so no second test binary is linked.
+
+### feat(telemetry): add 0023_refine_attempts migration and foreman activity --slo
+
+#### What changed
+
+- `foremand` stores the outcome, failure code and stage latencies of every `refine --apply` attempt, also of dry runs, refusals and errors, for 90 days. `observability.list_refine_attempts` lists them.
+- `foreman telemetry export` writes them as `refine_attempt` records.
+- `foreman activity --slo` reports the share of eligible time without a running lane, the delay of admitted launches behind another refinement, and how refinement attempts ended.
+
+#### Why
+
+Refinement churn and idle capacity could only be estimated from events, which do not say whether work was eligible.
+
+#### Decisions
+
+- Time without valid admission evidence is reported as unknown. It is in no numerator or denominator, and an unknown ratio is `null`, not `0`.
+- An admission record is valid for at most 31 minutes, because `events --wait-batch` waits up to 30.
+- Records hold closed codes, numbers and IDs only. The export leaves out the hash of the issue body.
+
 ## 0.336.0 — 2026-12-28
 
 ### fix(relay): remove markPullRequestReadyForReview from lane GraphQL allowlist

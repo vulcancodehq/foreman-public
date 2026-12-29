@@ -2,7 +2,7 @@
 //! from raw bare-mirror Git objects (zero `checkout-index`, zero `.gitattributes`
 //! filters, zero hooks).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
@@ -32,8 +32,7 @@ use crate::mirror::{
 use crate::path_guard::{
     child_stat_nofollow, ensure_symlink_free_dir, io_errno, make_tree_children_readonly,
     open_child_dir, open_pinned_dir, open_single_link_file, openat_dir_nofollow, os_str_to_cstring,
-    read_dir_names_at, remove_entry_cstr_in_dir_fd, remove_tree_force, repair_dir,
-    unlink_entry_in_dir_fd,
+    read_dir_names_at, remove_entry_cstr_in_dir_fd, rename_entry_at, unlink_entry_in_dir_fd,
 };
 use crate::slug::{RepoSlug, validate_commit_sha};
 
@@ -44,6 +43,9 @@ const RECORD_SUFFIX: &str = ".git.digest";
 const SNAPSHOT_STAGING_PREFIX: &str = ".git-staging-";
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const RETAINED_SNAPSHOTS: usize = 4;
+/// Base trees that routine pruning keeps per repository, pinned ones included. The spares serve
+/// launches still finishing on a superseded commit and seed the next snapshot's packs.
+pub const DEFAULT_RETAINED_BASE_TREES: usize = 3;
 const MAX_SEED_PACKS: usize = 16;
 const MAX_SEED_TIPS: usize = 256;
 const PACK_DIR: &str = "objects/pack";
@@ -277,36 +279,126 @@ impl BaseTreeManager {
             .map_err(|err| GitError::TaskJoin(err.to_string()))?
     }
 
-    /// Removes a previously materialized read-only base tree and its Git snapshot if present.
+    /// Removes the base tree at `sha`, its Git snapshot and its digest record, or whichever of them
+    /// an interrupted removal left. A link or another type of entry under one of these names stays.
+    /// Returns whether a base tree or snapshot was removed.
     pub async fn remove_base_tree(&self, slug: &RepoSlug, sha: &str) -> GitResult<bool> {
-        let sha_lower = validate_commit_sha(sha)?;
-        let lock = self.build_lock(slug, &sha_lower);
+        let sha = validate_commit_sha(sha)?;
+        self.remove_stale(slug, Stale::Base(sha)).await
+    }
+
+    async fn remove_stale(&self, slug: &RepoSlug, stale: Stale) -> GitResult<bool> {
+        let lock = self.build_lock(slug, stale.sha());
         let root = self.root.clone();
-        let canonical = slug.canonical();
+        let slug = slug.clone();
         tokio::spawn(async move {
             let _guard = lock.acquire().await;
-            let repo_bases_dir =
-                ensure_symlink_free_dir(&root, &[BASES_DIR, canonical.owner(), canonical.name()])?;
-            let target = repo_bases_dir.join(&sha_lower);
-
-            match fs::symlink_metadata(&target) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(GitError::SymlinkNotAllowed { path: target });
-                    }
-                    tokio::task::spawn_blocking(move || remove_tree_force(&target))
-                        .await
-                        .map_err(|err| GitError::TaskJoin(err.to_string()))??;
-                    remove_git_snapshot(repo_bases_dir, &sha_lower).await?;
-                    Ok(true)
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-                Err(source) => Err(GitError::io_path(target, source)),
-            }
+            let Some(repo_bases_dir) = existing_repo_bases_dir(&root, &slug)? else {
+                return Ok(false);
+            };
+            let repo = SnapshotRepo::lock(repo_bases_dir).await?;
+            tokio::task::spawn_blocking(move || repo.remove_stale(&stale))
+                .await
+                .map_err(|err| GitError::TaskJoin(err.to_string()))?
         })
         .await
         .map_err(|err| GitError::TaskJoin(err.to_string()))?
     }
+
+    /// Removes the oldest base trees of `slug` beyond `max_retained`, and every Git snapshot
+    /// without a base tree. Returns how many commits it removed.
+    ///
+    /// Commits in `keep_shas` count towards `max_retained` but are never removed, even beyond it.
+    /// A commit that cannot be removed does not stop the others; the first failure is returned.
+    pub async fn prune_base_trees(
+        &self,
+        slug: &RepoSlug,
+        keep_shas: &[&str],
+        max_retained: usize,
+    ) -> GitResult<usize> {
+        let pinned = keep_shas
+            .iter()
+            .map(|sha| validate_commit_sha(sha))
+            .collect::<GitResult<HashSet<_>>>()?;
+        let Some(dir) = existing_repo_bases_dir(&self.root, slug)? else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        let mut failure = None;
+        for stale in find_stale(&dir, &pinned, max_retained)? {
+            match self.remove_stale(slug, stale).await {
+                Ok(existed) => removed += usize::from(existed),
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        failure.map_or(Ok(removed), Err)
+    }
+}
+
+/// What pruning found to remove at a commit.
+enum Stale {
+    Base(String),
+    /// Counts only while the commit has no base tree: a build may publish one after the scan.
+    OrphanSnapshot(String),
+}
+
+impl Stale {
+    fn sha(&self) -> &str {
+        match self {
+            Self::Base(sha) | Self::OrphanSnapshot(sha) => sha,
+        }
+    }
+}
+
+fn existing_repo_bases_dir(root: &Path, slug: &RepoSlug) -> GitResult<Option<PathBuf>> {
+    let slug = slug.canonical();
+    let components = [BASES_DIR, slug.owner(), slug.name()];
+    let dir = root.join(components.iter().collect::<PathBuf>());
+    match fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        _ => ensure_symlink_free_dir(root, &components).map(Some),
+    }
+}
+
+fn find_stale(
+    repo_bases_dir: &Path,
+    pinned: &HashSet<String>,
+    max_retained: usize,
+) -> GitResult<Vec<Stale>> {
+    let dir = open_pinned_dir(repo_bases_dir)?;
+    let mut trees = newest_dirs_first(&dir, repo_bases_dir, "")?;
+    let mut orphans = newest_dirs_first(&dir, repo_bases_dir, SNAPSHOT_SUFFIX)?;
+    orphans.retain(|sha| !pinned.contains(sha) && !trees.contains(sha));
+    let existing = trees.len();
+    trees.retain(|sha| !pinned.contains(sha));
+    let spares = max_retained.saturating_sub(existing - trees.len());
+    let excess = trees.into_iter().skip(spares).map(Stale::Base);
+    Ok(orphans
+        .into_iter()
+        .map(Stale::OrphanSnapshot)
+        .chain(excess)
+        .collect())
+}
+
+/// Returns the commit of each directory named `<sha><suffix>` in `dir`, newest directory first.
+fn newest_dirs_first(dir: &OwnedFd, path: &Path, suffix: &str) -> GitResult<Vec<String>> {
+    let mut found = Vec::new();
+    for name in read_dir_names_at(dir, path)? {
+        let sha = name
+            .to_str()
+            .ok()
+            .and_then(|name| canonical_sha(name, suffix));
+        if let Some(sha) = sha
+            && let Ok(st) = child_stat_nofollow(dir, &name)
+            && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+        {
+            found.push(((st.st_mtime, st.st_mtime_nsec), sha.to_owned()));
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|(_, sha)| sha).collect())
 }
 
 /// Returns the path of the Git snapshot paired with `base_tree`: its sibling `<sha>.git`.
@@ -451,6 +543,19 @@ fn is_paired_pack_file(name: &CStr, sorted_names: &[CString]) -> bool {
         && listed("idx")
 }
 
+/// Removes `name`, unless a lane is still cloning it or another caller is removing it. The next
+/// build sweeps what is left.
+fn reap(dir: &OwnedFd, path: &Path, name: &CStr) -> GitResult<()> {
+    let _unused = match open_child_dir(dir, OsStr::from_bytes(name.to_bytes())) {
+        Ok(child) => match Flock::lock(child, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => Some(lock),
+            Err(_) => return Ok(()),
+        },
+        Err(_) => None,
+    };
+    remove_entry_cstr_in_dir_fd(dir, path, name)
+}
+
 struct SnapshotRepo {
     dir: Flock<OwnedFd>,
     path: PathBuf,
@@ -465,18 +570,6 @@ impl SnapshotRepo {
         })
         .await
         .map_err(|err| GitError::TaskJoin(err.to_string()))?
-    }
-
-    /// Removes `name`, unless a lane is still cloning it. The next build sweeps what is left.
-    fn reap(&self, name: &CStr) -> GitResult<()> {
-        let _unused = match open_child_dir(&*self.dir, OsStr::from_bytes(name.to_bytes())) {
-            Ok(dir) => match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
-                Ok(lock) => Some(lock),
-                Err(_) => return Ok(()),
-            },
-            Err(_) => None,
-        };
-        remove_entry_cstr_in_dir_fd(&*self.dir, &self.path, name)
     }
 
     /// Removes what an interrupted build left: staging entries and records without a snapshot.
@@ -494,19 +587,26 @@ impl SnapshotRepo {
                     self.unlink_record(sha)?;
                 }
             } else if is_staging_name(text) {
-                self.reap(name)?;
+                reap(&self.dir, &self.path, name)?;
             }
         }
         Ok(())
     }
 
-    fn record_is_directory(&self, sha: &str) -> GitResult<bool> {
-        let record = record_name(sha, &self.path)?;
-        match child_stat_nofollow(&*self.dir, &record) {
-            Ok(st) => Ok(st.st_mode & libc::S_IFMT == libc::S_IFDIR),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(err) => Err(io_errno(&child_path(&self.path, &record), err)),
+    /// Returns the `S_IFMT` type of the entry `name`, without following a link.
+    fn entry_type(&self, name: &str) -> GitResult<Option<libc::mode_t>> {
+        let path = self.path.join(name);
+        let name = os_str_to_cstring(OsStr::new(name), &path)?;
+        match child_stat_nofollow(&*self.dir, &name) {
+            Ok(st) => Ok(Some(st.st_mode & libc::S_IFMT)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(err) => Err(io_errno(&path, err)),
         }
+    }
+
+    fn record_is_directory(&self, sha: &str) -> GitResult<bool> {
+        let record = self.entry_type(&format!("{sha}{RECORD_SUFFIX}"))?;
+        Ok(record == Some(libc::S_IFDIR))
     }
 
     fn unlink_record(&self, sha: &str) -> GitResult<()> {
@@ -548,44 +648,59 @@ impl SnapshotRepo {
         self.path.join(format!("{sha}{SNAPSHOT_SUFFIX}"))
     }
 
-    /// Removes the snapshot at `sha` and its record. The snapshot is moved aside first, so that no
-    /// lane finds a partial one.
+    /// Removes the snapshot at `sha` and its record, or any file or link in their place.
     fn retire(&self, sha: &str) -> GitResult<()> {
         self.unlink_record(sha)?;
-        let path = self.snapshot_path(sha);
-        let name = os_str_to_cstring(OsStr::new(&format!("{sha}{SNAPSHOT_SUFFIX}")), &path)?;
-        let name = name.as_c_str();
-        let st = match child_stat_nofollow(&*self.dir, name) {
-            Ok(st) => st,
-            Err(Errno::ENOENT) => return Ok(()),
-            Err(err) => return Err(io_errno(&path, err)),
-        };
-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            repair_dir(&*self.dir, OsStr::from_bytes(name.to_bytes()))
-                .map_err(|err| GitError::io_path(&path, err))?;
+        match self.move_aside(&format!("{sha}{SNAPSHOT_SUFFIX}"))? {
+            Some(retired) => reap(&self.dir, &self.path, &retired),
+            None => Ok(()),
         }
+    }
+
+    /// Removes what [`BaseTreeManager::remove_base_tree`] documents. The entries are deleted after
+    /// the repository is unlocked, so that a large tree does not hold up a snapshot build.
+    fn remove_stale(self, stale: &Stale) -> GitResult<bool> {
+        let sha = stale.sha();
+        let has_tree = self.entry_type(sha)? == Some(libc::S_IFDIR);
+        if has_tree && matches!(stale, Stale::OrphanSnapshot(_)) {
+            return Ok(false);
+        }
+        let mut retired = Vec::new();
+        if has_tree {
+            retired.extend(self.move_aside(sha)?);
+        }
+        if self.entry_type(&format!("{sha}{RECORD_SUFFIX}"))? == Some(libc::S_IFREG) {
+            self.unlink_record(sha)?;
+        }
+        let snapshot = format!("{sha}{SNAPSHOT_SUFFIX}");
+        if self.entry_type(&snapshot)? == Some(libc::S_IFDIR) {
+            retired.extend(self.move_aside(&snapshot)?);
+        }
+        let Self { dir, path } = self;
+        let unlocked = dir.unlock().map_err(|(_, err)| io_errno(&path, err))?;
+        for name in &retired {
+            reap(&unlocked, &path, name)?;
+        }
+        Ok(!retired.is_empty())
+    }
+
+    /// Renames the entry `name`, if it exists, to the returned name for [`reap`], so that neither
+    /// a lane nor a restart after a crash finds a partly removed one. A failed rename leaves the
+    /// mode of the entry as it was.
+    fn move_aside(&self, name: &str) -> GitResult<Option<CString>> {
+        let path = self.path.join(name);
+        let name = os_str_to_cstring(OsStr::new(name), &path)?;
         let (_, retired) = staging_name(&self.path)?;
-        renameat(&*self.dir, name, &*self.dir, retired.as_c_str())
-            .map_err(|err| io_errno(&path, err))?;
-        self.reap(&retired)
+        match rename_entry_at(&self.dir, &name, &self.dir, &retired) {
+            Ok(()) => Ok(Some(retired)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(err) => Err(io_errno(&path, err)),
+        }
     }
 
     /// Returns the commit of each snapshot, newest snapshot first.
     fn newest_first(&self) -> GitResult<Vec<String>> {
-        let mut found = Vec::new();
-        for name in read_dir_names_at(&*self.dir, &self.path)? {
-            let sha = name
-                .to_str()
-                .ok()
-                .and_then(|name| canonical_sha(name, SNAPSHOT_SUFFIX));
-            if let Some(sha) = sha
-                && let Ok(st) = child_stat_nofollow(&*self.dir, &name)
-            {
-                found.push(((st.st_mtime, st.st_mtime_nsec), sha.to_owned()));
-            }
-        }
-        found.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(found.into_iter().map(|(_, sha)| sha).collect())
+        newest_dirs_first(&self.dir, &self.path, SNAPSHOT_SUFFIX)
     }
 
     fn find_seed(&self) -> GitResult<Option<PackSeed>> {
@@ -764,10 +879,6 @@ impl PackSeed {
                 .collect(),
         })
     }
-}
-
-async fn remove_git_snapshot(repo_bases_dir: PathBuf, sha: &str) -> GitResult<()> {
-    SnapshotRepo::lock(repo_bases_dir).await?.retire(sha)
 }
 
 fn canonical_sha<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
@@ -1354,6 +1465,7 @@ fn ensure_staging_parent_dirs(staging: &Path, components: &[Vec<u8>]) -> GitResu
 mod tests {
     use super::*;
     use crate::mirror::MirrorManager;
+    use crate::path_guard::make_dir_fd_writable;
     use foreman_test_support::TestGitRepo;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::Barrier;
@@ -1424,6 +1536,230 @@ mod tests {
             assert!(bases.remove_base_tree(&slug, &sha).await.unwrap());
             assert_eq!(reused.unwrap(), published);
         }
+    }
+
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+            .await
+    }
+
+    fn sha(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    fn plant_sealed_dir(dir: &Path, name: &str, age: u64) {
+        let path = dir.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("file"), b"payload").unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 - age);
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        make_tree_children_readonly(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[tokio::test]
+    async fn pruning_keeps_pinned_and_newest_bases_and_touches_nothing_else() {
+        let slug = RepoSlug::parse("Acme/App").unwrap();
+        let cases: [(&str, usize, &str, usize); 9] = [
+            ("", 0, "", 7),
+            ("", 1, "1", 6),
+            ("", 3, "123", 4),
+            ("", 4, "1235", 3),
+            ("", 9, "12345", 2),
+            ("4", 0, "4", 6),
+            ("4", 3, "124", 4),
+            ("345", 1, "345", 4),
+            ("9", 3, "123", 4),
+        ];
+        for (pinned, max_retained, kept, removed) in cases {
+            let storage = TempDir::new().unwrap();
+            let bases = BaseTreeManager::new(storage.path());
+            let dir = storage.path().join("bases/acme/app");
+            fs::create_dir_all(&dir).unwrap();
+            for (tree, age) in [('1', 1), ('2', 2), ('3', 3), ('4', 4), ('5', 4)] {
+                plant_sealed_dir(&dir, &sha(tree), age);
+                fs::write(dir.join(format!("{}.git.digest", sha(tree))), b"d").unwrap();
+            }
+            for snapshot in ['1', '2', '3', '4', '6', '7'] {
+                plant_sealed_dir(&dir, &format!("{}.git", sha(snapshot)), 0);
+            }
+            fs::write(dir.join(format!("{}.git.digest", sha('6'))), b"d").unwrap();
+
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("file"), b"outside").unwrap();
+            let untouched = [
+                sha('a'),
+                format!("{}.git", sha('b')),
+                format!("{}.git", sha('5')),
+                format!("{}.git.digest", sha('7')),
+                sha('6'),
+                "a".repeat(39),
+                format!(".staging-{}-{}", sha('1'), Uuid::new_v4()),
+                format!(".git-staging-{}", Uuid::new_v4()),
+                "notes".to_owned(),
+            ];
+            for link in &untouched[..4] {
+                symlink(outside.path(), dir.join(link)).unwrap();
+            }
+            fs::write(dir.join(&untouched[4]), b"file").unwrap();
+            for name in &untouched[5..] {
+                plant_sealed_dir(&dir, name, 9);
+            }
+
+            let pins: Vec<String> = pinned.chars().map(sha).collect();
+            let pins: Vec<&str> = pins.iter().map(String::as_str).collect();
+            let case = format!("pinned {pinned:?}, max_retained {max_retained}");
+            let pruned = bases.prune_base_trees(&slug, &pins, max_retained).await;
+            assert_eq!(pruned.unwrap(), removed, "{case}");
+            let mut expected = untouched.to_vec();
+            for tree in kept.chars().map(sha) {
+                expected.extend([format!("{tree}.git"), format!("{tree}.git.digest"), tree]);
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(entries(&dir), expected, "{case}");
+            assert_eq!(entries(outside.path()), ["file"], "{case}");
+            make_dir_fd_writable(open_pinned_dir(&dir).unwrap(), &dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pruning_refuses_bad_input_and_creates_no_directories() {
+        let storage = TempDir::new().unwrap();
+        let bases = BaseTreeManager::new(storage.path());
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        assert_eq!(bases.prune_base_trees(&slug, &[], 0).await.unwrap(), 0);
+        assert!(!bases.remove_base_tree(&slug, &sha('1')).await.unwrap());
+        assert!(entries(storage.path()).is_empty());
+
+        let outside = TempDir::new().unwrap();
+        plant_sealed_dir(outside.path(), &sha('1'), 1);
+        fs::create_dir_all(storage.path().join("bases/acme")).unwrap();
+        symlink(outside.path(), storage.path().join("bases/acme/app")).unwrap();
+        let linked = bases.prune_base_trees(&slug, &[], 0).await;
+        assert!(matches!(linked, Err(GitError::SymlinkNotAllowed { .. })));
+        let invalid = bases.prune_base_trees(&slug, &["main"], 0).await;
+        assert!(matches!(invalid, Err(GitError::InvalidSha { .. })));
+        assert_eq!(entries(outside.path()), [sha('1')]);
+        make_dir_fd_writable(open_pinned_dir(outside.path()).unwrap(), outside.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_snapshot_whose_base_is_built_during_a_prune_is_kept() {
+        let storage = TempDir::new().unwrap();
+        let bases = BaseTreeManager::new(storage.path());
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let dir = storage.path().join("bases/acme/app");
+        fs::create_dir_all(&dir).unwrap();
+        for orphan in ['1', '2'] {
+            plant_sealed_dir(&dir, &format!("{}.git", sha(orphan)), 0);
+        }
+        let build = bases.build_lock(&slug, &sha('1'));
+        let building = build.acquire().await;
+        let mut prune = Box::pin(bases.prune_base_trees(&slug, &[], 3));
+        while entries(&dir).len() == 2 {
+            assert!(poll_once(&mut prune).await.is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert!(poll_once(&mut prune).await.is_pending());
+        plant_sealed_dir(&dir, &sha('1'), 0);
+        drop(building);
+        assert_eq!(prune.await.unwrap(), 1);
+        assert_eq!(entries(&dir), [sha('1'), format!("{}.git", sha('1'))]);
+        assert!(bases.remove_base_tree(&slug, &sha('1')).await.unwrap());
+        assert!(entries(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retired_base_is_unsealed_only_after_its_rename() {
+        let storage = TempDir::new().unwrap();
+        let bases = BaseTreeManager::new(storage.path());
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let dir = storage.path().join("bases/acme/app");
+        fs::create_dir_all(&dir).unwrap();
+        for tree in ['1', '2'] {
+            plant_sealed_dir(&dir, &sha(tree), 0);
+        }
+        let repo = SnapshotRepo::lock(dir.clone()).await.unwrap();
+        let retired = repo.move_aside(&sha('1')).unwrap().unwrap();
+        assert_eq!(mode(&child_path(&dir, &retired)) & 0o555, 0o555);
+        reap(&repo.dir, &dir, &retired).unwrap();
+        drop(repo);
+        assert_eq!(entries(&dir), [sha('2')]);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = bases.remove_base_tree(&slug, &sha('2')).await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if refused.is_err() {
+            assert_eq!(mode(&dir.join(sha('2'))), 0o555);
+            assert!(bases.remove_base_tree(&slug, &sha('2')).await.unwrap());
+        }
+        assert!(entries(&dir).is_empty());
+    }
+
+    #[tokio::test]
+    async fn removal_stays_in_the_locked_directory_when_its_path_is_replaced() {
+        let storage = TempDir::new().unwrap();
+        let dir = storage.path().join("app");
+        let locked = storage.path().join("old");
+        let names = ["", SNAPSHOT_SUFFIX, RECORD_SUFFIX].map(|suffix| sha('1') + suffix);
+        let plant = || {
+            fs::create_dir(&dir).unwrap();
+            plant_sealed_dir(&dir, &names[0], 0);
+            plant_sealed_dir(&dir, &names[1], 0);
+            fs::write(dir.join(&names[2]), b"d").unwrap();
+        };
+        plant();
+        let repo = SnapshotRepo::lock(dir.clone()).await.unwrap();
+        fs::rename(&dir, &locked).unwrap();
+        plant();
+
+        let removed = repo.remove_stale(&Stale::Base(sha('1')));
+        let left = (entries(&dir), entries(&locked));
+        for root in [&dir, &locked] {
+            make_dir_fd_writable(open_pinned_dir(root).unwrap(), root).unwrap();
+        }
+        assert_eq!(left, (names.to_vec(), Vec::new()));
+        assert!(removed.unwrap());
+    }
+
+    #[tokio::test]
+    async fn removal_finishes_what_an_interrupted_one_left_and_waits_for_a_build() {
+        let storage = TempDir::new().unwrap();
+        let bases = BaseTreeManager::new(storage.path());
+        let slug = RepoSlug::parse("acme/app").unwrap();
+        let dir = storage.path().join("bases/acme/app");
+        fs::create_dir_all(&dir).unwrap();
+        plant_sealed_dir(&dir, &format!("{}.git", sha('1')), 0);
+        fs::write(dir.join(format!("{}.git.digest", sha('1'))), b"d").unwrap();
+        assert!(bases.remove_base_tree(&slug, &sha('1')).await.unwrap());
+        assert!(entries(&dir).is_empty());
+        assert!(!bases.remove_base_tree(&slug, &sha('1')).await.unwrap());
+
+        plant_sealed_dir(&dir, &sha('2'), 0);
+        let build = bases.build_lock(&slug, &sha('2'));
+        let building = build.acquire().await;
+        let mut prune = Box::pin(bases.prune_base_trees(&slug, &[], 0));
+        for _ in 0..32 {
+            assert!(poll_once(&mut prune).await.is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entries(&dir), [sha('2')]);
+        drop(building);
+        assert_eq!(prune.await.unwrap(), 1);
+        assert!(entries(&dir).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

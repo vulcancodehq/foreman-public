@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use foreman_contract::goal::GoalInput;
-use foreman_git::{ProvisionOptions, RepoSlug, provision_workspace, validate_commit_sha};
+use foreman_git::{
+    DEFAULT_RETAINED_BASE_TREES, ProvisionOptions, RepoSlug, provision_workspace,
+    validate_commit_sha,
+};
 use foreman_harness::AmbientLaneEnv;
 use foreman_protocol::observability::{GenerationRoute, StartFailureStage};
 use foreman_protocol::redact::SecretScrubber;
@@ -207,7 +210,7 @@ pub(super) enum LaunchExecution {
 
 /// A base built before any launch needed it.
 pub(crate) struct PrewarmedBase {
-    base_sha: String,
+    pub(crate) base_sha: String,
     base_cache_hit: bool,
     snapshot_cache_hit: Option<bool>,
     git_refresh: Duration,
@@ -355,6 +358,27 @@ impl LaneLifecycle {
             snapshot_cache_hit,
             git_refresh: started.elapsed(),
         }))
+    }
+
+    /// Removes `repo`'s old base trees, but never the one at `built_sha` or at the default head
+    /// stored now, which may have moved since that build. Returns how many it removed.
+    pub(crate) async fn prune_stale_base_trees(
+        &self,
+        repo: &str,
+        built_sha: &str,
+    ) -> ForemandResult<usize> {
+        if self.core.config.workspace_provisioning != WorkspaceProvisioningMode::GitCow {
+            return Ok(0);
+        }
+        let stored = self.core.store.get_repo(repo).await?;
+        let current = stored.and_then(|repo| repo.default_sha);
+        let keep: Vec<&str> = std::iter::once(built_sha)
+            .chain(current.as_deref())
+            .collect();
+        self.base_trees
+            .prune_base_trees(&RepoSlug::parse(repo)?, &keep, DEFAULT_RETAINED_BASE_TREES)
+            .await
+            .map_err(|err| ws_err(format!("prune base trees of {repo}: {err}")))
     }
 
     /// Grants every configured restricted lane user read access to the mirrors and base trees.

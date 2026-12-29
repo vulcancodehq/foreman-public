@@ -3650,6 +3650,39 @@ async fn heads_that_move_during_a_prewarm_collapse_to_the_latest_and_shutdown_ca
 }
 
 #[tokio::test]
+async fn prewarms_keep_the_newest_three_bases_and_the_current_default_head() {
+    let mut rig = PrewarmRig::unrestricted(Semaphore::MAX_PERMITS).await;
+    let mut heads = vec![rig.first.clone()];
+    for message in ["second", "third", "fourth", "fifth"] {
+        let head = rig
+            .remote
+            .commit_on_branch("main", "a.txt", message.as_bytes(), message);
+        heads.push(head);
+    }
+    let existing = |rig: &PrewarmRig| -> Vec<usize> {
+        let kept = |index: &usize| rig.base(&heads[*index]).exists();
+        (0..heads.len()).filter(kept).collect()
+    };
+    let steps: [(usize, &[usize]); 6] = [
+        (0, &[0]),
+        (1, &[0, 1]),
+        (2, &[0, 1, 2]),
+        (3, &[1, 2, 3]),
+        (1, &[1, 2, 3]),
+        (4, &[2, 3, 4]),
+    ];
+    for (head, kept) in steps {
+        rig.advance(&heads[head]).await;
+        let warmed = rig.logged(PrewarmRig::FINISHED).await;
+        assert_eq!(warmed["base_sha"], heads[head]);
+        assert_eq!(existing(&rig), kept, "after head {head}");
+    }
+
+    rig.launch(1, &heads[4]).await;
+    rig.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_launch_overtaken_by_a_prewarm_of_the_same_head_reuses_its_base() {
     let mut rig = PrewarmRig::unrestricted(0).await;
     let first = rig.first.clone();

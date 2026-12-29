@@ -506,26 +506,39 @@ pub(crate) fn rename_contained_to_dir(
     }
     let dest_path = trash_root.join(dest_name);
     let dest_cstr = os_str_to_cstring(dest_name, &dest_path)?;
-    let rename = || {
-        fcntl::renameat(
-            &pinned.parent_fd,
-            pinned.leaf_name.as_c_str(),
-            trash_root_fd,
-            dest_cstr.as_c_str(),
-        )
-    };
-    match rename() {
-        Err(Errno::EACCES) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => {
-            with_owner_writable_dir(pinned.parent_fd.as_fd(), &pinned.leaf_name, rename)
-        }
-        result => result,
-    }
+    rename_entry_at(
+        &pinned.parent_fd,
+        &pinned.leaf_name,
+        trash_root_fd,
+        &dest_cstr,
+    )
     .map_err(|e| io_errno(&pinned.full_path, e))?;
     Ok(dest_path)
 }
 
+/// Renames the entry `name` of `from` to `dest` in `to`, without following a link. A read-only
+/// directory is given owner write only if the kernel refuses to move it without.
+pub(crate) fn rename_entry_at(
+    from: &OwnedFd,
+    name: &CStr,
+    to: &OwnedFd,
+    dest: &CStr,
+) -> nix::Result<()> {
+    let rename = || fcntl::renameat(from, name, to, dest);
+    match rename() {
+        Err(Errno::EACCES)
+            if child_stat_nofollow(from, name)
+                .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR) =>
+        {
+            with_owner_writable_dir(from.as_fd(), name, rename)
+        }
+        result => result,
+    }
+}
+
 // Moving a directory to another parent rewrites its `..` entry, so the kernel
-// requires write permission on the directory itself.
+// requires write permission on the directory itself. macOS 15 requires it even
+// when the parent stays the same.
 fn with_owner_writable_dir(
     parent: BorrowedFd<'_>,
     name: &CStr,

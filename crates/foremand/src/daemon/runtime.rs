@@ -49,8 +49,9 @@ pub(super) fn spawn_maintenance_loop(
     })
 }
 
-/// Builds the base of each repository whose default head moves, one at a time. Shutdown cancels a
-/// build, but waits for lane grants, whose blocking walk cannot be cancelled.
+/// Builds the base of each repository whose default head moves, one at a time, then removes its old
+/// bases. Shutdown cancels a build or removal, but waits for lane grants, whose blocking walk cannot
+/// be cancelled.
 async fn prewarm_moved_bases(
     core: Arc<DaemonCore>,
     lifecycle: Arc<LaneLifecycle>,
@@ -62,9 +63,8 @@ async fn prewarm_moved_bases(
         };
         match built {
             Ok(Some(base)) => {
-                let granting = Instant::now();
-                lifecycle.grant_lane_code_access().await;
-                base.log(&repo, granting.elapsed());
+                let granted = grant_and_prune(&lifecycle, &repo, &base.base_sha, &mut stop).await;
+                base.log(&repo, granted);
             }
             Ok(None) => {}
             Err(error) => {
@@ -72,6 +72,23 @@ async fn prewarm_moved_bases(
             }
         }
     }
+}
+
+/// Returns how long the lane grants took.
+async fn grant_and_prune(
+    lifecycle: &LaneLifecycle,
+    repo: &str,
+    built_sha: &str,
+    stop: &mut watch::Receiver<bool>,
+) -> Duration {
+    let granting = Instant::now();
+    lifecycle.grant_lane_code_access().await;
+    let granted = granting.elapsed();
+    let prune = lifecycle.prune_stale_base_trees(repo, built_sha);
+    if let Some(Err(error)) = until_shutdown(stop, prune).await {
+        warn!(repo, %error, "stale base trees were not all removed");
+    }
+    granted
 }
 
 async fn maintain_store(core: &DaemonCore) {

@@ -79,9 +79,9 @@ pub use launchagent::{
     DEFAULT_FOREMAND_BIN, render_launchagent_plist, render_launchagent_plist_with_config,
 };
 pub use lifecycle::{
-    EnvMirrorAuthProvider, LaneLifecycle, LaneSelector, LaunchBatchResult, LaunchEntry,
-    LaunchRequest, MirrorAuthProvider, ParkArmedResult, ResumeLaneRequest, ResumeResult,
-    RetireLaneOutcome, StopResult, VerifiedLane, VerifyResult,
+    LaneLifecycle, LaneSelector, LaunchBatchResult, LaunchEntry, LaunchRequest, MirrorAuthProvider,
+    ParkArmedResult, ResumeLaneRequest, ResumeResult, RetireLaneOutcome, StopResult, VerifiedLane,
+    VerifyResult,
 };
 pub use peer::{
     BoundUnixListener, Clock, FounderPeerPolicy, LanePeerPolicy, OsPeerAuthenticator,

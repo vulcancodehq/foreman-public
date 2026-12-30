@@ -49,7 +49,9 @@ mod verify;
 pub(crate) use lane_monitor::LaneMonitor;
 pub(crate) use linked_pulls::linked_pull;
 pub use log_dir::{LaneLogDir, LaneLogFile, LaneLogFiles, StoredLaneLog};
-pub use mirror_auth::{EnvMirrorAuthProvider, MirrorAuthProvider};
+pub use mirror_auth::MirrorAuthProvider;
+#[cfg(test)]
+pub(crate) use mirror_auth::mirror_tests;
 pub use resume::ResumeLaneRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +244,8 @@ impl LaneLifecycle {
             &cfg.lane_identity,
             deleter,
         )?;
-        let mirror_auth = mirror_auth.unwrap_or_else(|| Arc::new(EnvMirrorAuthProvider::new()));
+        let mirror_auth =
+            mirror_auth.unwrap_or_else(|| Arc::new(mirror_auth::NoopMirrorAuthProvider));
         let lane_logs = LaneLogs::new(Arc::new(LaneLogDir::new(cfg.lane_logs_dir.clone())));
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {

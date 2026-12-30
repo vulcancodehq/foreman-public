@@ -1,4 +1,3 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,7 +9,6 @@ use foreman_git::{
 };
 use foreman_runtime::BoxFuture;
 use foreman_store::RepoRecord;
-use secrecy::{ExposeSecret, SecretString};
 use tokio::io::AsyncReadExt;
 
 use crate::config::WorkspaceProvisioningMode;
@@ -19,23 +17,7 @@ use crate::harness::{MAX_PAIR_CONFIG_BYTES, RepoPairSource};
 
 use super::{LaneLifecycle, ws_err};
 
-const MIRROR_TOKEN_ENV_VARS: [&str; 3] = ["FOREMAN_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 const MAX_RESOURCE_TREE_BYTES: usize = 16 * 1024 * 1024;
-fn url_matches_allowed_https_host(raw: &str, allowed_hosts: &[String]) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if host.is_empty() || host.contains('"') || host.contains('\\') {
-        return false;
-    }
-    allowed_hosts.iter().any(|h| host.eq_ignore_ascii_case(h))
-}
 
 /// Injectable provider supplying transient HTTP authentication for private HTTPS mirrors.
 pub trait MirrorAuthProvider: Send + Sync {
@@ -92,94 +74,15 @@ fn git_auth_rejection(line: &str) -> bool {
                 || message.ends_with("': The requested URL returned error: 403")))
 }
 
-#[derive(Clone)]
-enum MirrorAuthSource {
-    Env,
-    Static(Option<(String, SecretString)>),
-}
+pub(super) struct NoopMirrorAuthProvider;
 
-/// Default [`MirrorAuthProvider`] reading `FOREMAN_GITHUB_TOKEN` (fallback `GH_TOKEN`/`GITHUB_TOKEN`),
-/// or explicit static credentials, strictly for allowlisted `https://` hosts (defaulting to
-/// `github.com`). Never logs or persists tokens.
-#[derive(Clone)]
-pub struct EnvMirrorAuthProvider {
-    allowed_hosts: Vec<String>,
-    source: MirrorAuthSource,
-}
-impl Default for EnvMirrorAuthProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl fmt::Debug for EnvMirrorAuthProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret_dbg = match &self.source {
-            MirrorAuthSource::Env => "Env",
-            MirrorAuthSource::Static(Some(_)) => "Static([REDACTED])",
-            MirrorAuthSource::Static(None) => "Static(None)",
-        };
-        f.debug_struct("EnvMirrorAuthProvider")
-            .field("allowed_hosts", &self.allowed_hosts)
-            .field("source", &secret_dbg)
-            .finish()
-    }
-}
-impl EnvMirrorAuthProvider {
-    pub fn new() -> Self {
-        Self::with_allowed_hosts(vec!["github.com".to_owned()])
-    }
-    pub fn with_allowed_hosts(allowed_hosts: Vec<String>) -> Self {
-        Self {
-            allowed_hosts,
-            source: MirrorAuthSource::Env,
-        }
-    }
-    pub fn with_secret_and_hosts(secret: SecretString, allowed_hosts: Vec<String>) -> Self {
-        Self {
-            allowed_hosts,
-            source: MirrorAuthSource::Static(Some(("x-access-token".to_owned(), secret))),
-        }
-    }
-    pub fn with_static_auth(auth: Option<GitHttpAuth>, allowed_hosts: Vec<String>) -> Self {
-        let creds = auth.map(|GitHttpAuth::Basic { username, password }| {
-            (username, SecretString::from(password))
-        });
-        Self {
-            allowed_hosts,
-            source: MirrorAuthSource::Static(creds),
-        }
-    }
-}
-
-impl MirrorAuthProvider for EnvMirrorAuthProvider {
+impl MirrorAuthProvider for NoopMirrorAuthProvider {
     fn http_auth_for(
         &self,
         _repo: &RepoSlug,
-        url: &str,
+        _remote_url: &str,
     ) -> BoxFuture<'_, ForemandResult<Option<GitHttpAuth>>> {
-        let creds = if url_matches_allowed_https_host(url, &self.allowed_hosts) {
-            match &self.source {
-                MirrorAuthSource::Env => MIRROR_TOKEN_ENV_VARS.iter().find_map(|k| {
-                    let raw = SecretString::from(std::env::var(k).ok()?);
-                    let trimmed = raw.expose_secret().trim();
-                    (!trimmed.is_empty()).then(|| {
-                        (
-                            "x-access-token".to_owned(),
-                            SecretString::from(trimmed.to_owned()),
-                        )
-                    })
-                }),
-                MirrorAuthSource::Static(creds) => creds.clone(),
-            }
-        } else {
-            None
-        };
-        Box::pin(async move {
-            Ok(creds.and_then(|(user, secret)| {
-                let t = secret.expose_secret().trim();
-                (!t.is_empty()).then(|| GitHttpAuth::basic(user, t))
-            }))
-        })
+        Box::pin(std::future::ready(Ok(None)))
     }
 }
 
@@ -779,7 +682,7 @@ impl LaneLifecycle {
 }
 
 #[cfg(test)]
-mod mirror_tests {
+pub(crate) mod mirror_tests {
     use super::*;
     use std::fs;
     use std::io::{Read as _, Write as _};
@@ -792,15 +695,23 @@ mod mirror_tests {
     use foreman_runtime::LocalPosixRuntime;
     use foreman_store::{Store, test_support::make_repo};
     use foreman_test_support::{AtomicClock, TestGitRepo, git};
+    use secrecy::SecretString;
 
     use crate::core::DaemonCore;
     use crate::test_support::test_daemon_config;
-    use crate::{InMemoryBrokerClient, SidecarEndpoints};
+    use crate::{ControlPlaneTokenProvider, InMemoryBrokerClient, SidecarEndpoints};
 
     const GITHUB_REMOTE: &str = "https://github.com/acme/app.git";
     const GITHUB_CREDENTIAL: &str = "fixture-mirror-credential";
 
-    fn test_lifecycle(root: &Path, auth: EnvMirrorAuthProvider) -> LaneLifecycle {
+    type Auth = Option<Arc<dyn MirrorAuthProvider>>;
+
+    pub(crate) fn github_auth() -> Auth {
+        let secret = SecretString::from(GITHUB_CREDENTIAL);
+        Some(Arc::new(ControlPlaneTokenProvider::static_token(secret)))
+    }
+
+    pub(crate) fn test_core(root: &Path) -> Arc<DaemonCore> {
         let config = test_daemon_config(root, None);
         config.ensure_directories().unwrap();
         let store = Store::open(&config.db_path).unwrap();
@@ -813,27 +724,46 @@ mod mirror_tests {
             endpoints,
         )
         .unwrap();
+        Arc::new(core)
+    }
+
+    pub(crate) fn lifecycle_for(core: Arc<DaemonCore>, auth: Auth) -> LaneLifecycle {
         LaneLifecycle::new(
-            Arc::new(core),
+            core,
             Arc::new(LocalPosixRuntime::with_defaults().unwrap()),
             None,
             None,
-            Some(Arc::new(auth)),
+            auth,
         )
         .unwrap()
     }
 
+    fn test_lifecycle(root: &Path, auth: Auth) -> LaneLifecycle {
+        lifecycle_for(test_core(root), auth)
+    }
+
     #[tokio::test]
     async fn stale_local_mirror_uses_authenticated_github() {
+        let Some(remote) = github_remote_fixture(
+            "lifecycle::mirror_auth::mirror_tests::stale_local_mirror_uses_authenticated_github",
+        ) else {
+            return;
+        };
+        let root = remote.parent().unwrap();
+        check_authenticated_local_mirror(root, &remote).await;
+        check_offline_local_mirrors(root, &remote).await;
+        check_default_head_without_checkout(root, &remote).await;
+        check_default_head_after_a_concurrent_clone(root, &remote).await;
+    }
+
+    /// Reruns `test` in a child process whose Git reaches a local repository as `acme/app` on
+    /// GitHub, but only with [`github_auth`]. The child also has that credential in its ambient
+    /// token variables. Returns the repository in the child, and `None` in the parent.
+    pub(crate) fn github_remote_fixture(test: &str) -> Option<PathBuf> {
         use base64::Engine as _;
         const FIXTURE: &str = "FOREMAN_TEST_STALE_MIRROR_REMOTE";
         if let Some(remote) = std::env::var_os(FIXTURE) {
-            let root = Path::new(&remote).parent().unwrap();
-            check_authenticated_local_mirror(root, Path::new(&remote)).await;
-            check_offline_local_mirrors(root, Path::new(&remote)).await;
-            check_default_head_without_checkout(root, Path::new(&remote)).await;
-            check_default_head_after_a_concurrent_clone(root, Path::new(&remote)).await;
-            return;
+            return Some(remote.into());
         }
 
         let fixture = TestGitRepo::empty();
@@ -883,10 +813,11 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         let header = base64::engine::general_purpose::STANDARD
             .encode(format!("x-access-token:{GITHUB_CREDENTIAL}"));
         let output = StdCommand::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "lifecycle::mirror_auth::mirror_tests::stale_local_mirror_uses_authenticated_github",
-            ])
+            .args(["--exact", test])
+            .envs(
+                ["FOREMAN_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+                    .map(|name| (name, GITHUB_CREDENTIAL)),
+            )
             .env(FIXTURE, fixture.origin_url())
             .env("FOREMAN_TEST_STALE_MIRROR_HEADER", header)
             .env("FOREMAN_TEST_REAL_GIT", real_git)
@@ -900,6 +831,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        None
     }
 
     async fn check_authenticated_local_mirror(root: &Path, remote: &Path) {
@@ -907,13 +839,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         let checkout = root.join("checkout");
         let checkout = checkout.to_str().unwrap();
         let base_sha = git(remote, &["rev-parse", "HEAD"]);
-        let lifecycle = test_lifecycle(
-            &root.join("authenticated"),
-            EnvMirrorAuthProvider::with_secret_and_hosts(
-                SecretString::from(GITHUB_CREDENTIAL),
-                vec!["github.com".into()],
-            ),
-        );
+        let lifecycle = github_lifecycle(&root.join("authenticated"));
         lifecycle
             .mirrors
             .ensure_mirror(&slug, checkout)
@@ -952,10 +878,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         assert!(!config.contains("extraHeader"));
 
         drop(lifecycle);
-        let offline = test_lifecycle(
-            &root.join("authenticated"),
-            EnvMirrorAuthProvider::with_static_auth(None, vec!["github.com".into()]),
-        );
+        let offline = test_lifecycle(&root.join("authenticated"), None);
         assert!(
             offline
                 .ensure_and_fetch_mirror(&slug, Some(checkout))
@@ -968,7 +891,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         );
     }
 
-    fn advance_main(remote: &Path, message: &str) -> String {
+    pub(crate) fn advance_main(remote: &Path, message: &str) -> String {
         let tree = git(remote, &["rev-parse", "HEAD^{tree}"]);
         let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
         let commit = ["commit-tree", &tree, "-p", "HEAD", "-m", message];
@@ -978,12 +901,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
     }
 
     fn github_lifecycle(root: &Path) -> LaneLifecycle {
-        let secret = SecretString::from(GITHUB_CREDENTIAL);
-        let hosts = vec!["github.com".to_owned()];
-        test_lifecycle(
-            root,
-            EnvMirrorAuthProvider::with_secret_and_hosts(secret, hosts),
-        )
+        test_lifecycle(root, github_auth())
     }
 
     async fn check_default_head_without_checkout(root: &Path, remote: &Path) {
@@ -994,10 +912,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         let checkout = root.join("checkout");
         let checkout = checkout.to_str().unwrap();
 
-        let anonymous = test_lifecycle(
-            &root.join("anonymous"),
-            EnvMirrorAuthProvider::with_static_auth(None, vec!["github.com".into()]),
-        );
+        let anonymous = test_lifecycle(&root.join("anonymous"), None);
         anonymous.mirror_default_head(&repo, &head).await.unwrap();
         assert!(!anonymous.mirrors.mirror_path(&slug).exists());
         let mirrors = &anonymous.mirrors;
@@ -1091,27 +1006,15 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         let checkout = root.join("checkout");
         let local_sha = git(&checkout, &["rev-parse", "HEAD"]);
         let remote_sha = git(remote, &["rev-parse", "HEAD"]);
-        let auth = |host: &str| {
-            EnvMirrorAuthProvider::with_secret_and_hosts(
-                SecretString::from(GITHUB_CREDENTIAL),
-                vec![host.into()],
-            )
-        };
         let mut repo = make_repo(slug.as_str());
         for (case, origin, sha, auth) in [
             (
                 "working tree without credentials",
                 checkout.as_path(),
                 &local_sha,
-                EnvMirrorAuthProvider::with_static_auth(None, vec!["github.com".into()]),
+                None,
             ),
-            (
-                "working tree outside the allowlist",
-                checkout.as_path(),
-                &local_sha,
-                auth("example.com"),
-            ),
-            ("bare repository", remote, &remote_sha, auth("github.com")),
+            ("bare repository", remote, &remote_sha, github_auth()),
         ] {
             let lifecycle = test_lifecycle(&root.join(case), auth);
             let url = origin.to_str().unwrap();
@@ -1162,8 +1065,7 @@ exec "$FOREMAN_TEST_REAL_GIT" "$@"
         let sha = fixture.commit_file("README.md", b"base\n", "base");
         fixture.push_ref("main");
         let storage = tempfile::tempdir().unwrap();
-        let auth = EnvMirrorAuthProvider::with_static_auth(None, Vec::new());
-        let lifecycle = test_lifecycle(storage.path(), auth);
+        let lifecycle = test_lifecycle(storage.path(), None);
         let slug = RepoSlug::parse("acme/app").unwrap();
         let mut repo = make_repo(slug.as_str());
         repo.checkout_path = Some(fixture.origin_url().to_owned());

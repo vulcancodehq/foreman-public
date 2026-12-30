@@ -40,8 +40,8 @@ use foremand::test_support::{
 };
 use foremand::workspace_access::{CredentialMode, LauncherRequest};
 use foremand::{
-    BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, DaemonConfig,
-    ERR_CONCURRENCY_LIMIT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_PARAMS, EnvMirrorAuthProvider,
+    BrokerClient, BrokerPingResult, Clock, CommandOutput, CommandRunner, ControlPlaneTokenProvider,
+    DaemonConfig, ERR_CONCURRENCY_LIMIT, ERR_CONFLICT, ERR_FORBIDDEN, ERR_INVALID_PARAMS,
     ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult, InMemoryBrokerClient,
     LaneIdentityPolicy, MintLaneCapRequest, MintedLaneCapability, MirrorAuthProvider,
     OsCommandRunner, OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer, RelationCompleteness,
@@ -2783,14 +2783,7 @@ async fn mirror_auth_is_host_scoped_https_only_and_rpc_rejects_invalid_wire_para
     .await;
 
     let slug = RepoSlug::parse("acme/app").unwrap();
-    let env_auth = EnvMirrorAuthProvider::with_secret_and_hosts(
-        SecretString::from("ghp_secret_test"),
-        vec!["github.com".into()],
-    );
-    let static_auth = EnvMirrorAuthProvider::with_static_auth(
-        Some(GitHttpAuth::basic("x-access-token", "static_secret")),
-        vec!["github.com".into()],
-    );
+    let provider = ControlPlaneTokenProvider::static_token(SecretString::from("ghp_secret_test"));
     for (url, expect_some) in [
         ("https://github.com/acme/app.git", true),
         ("https://GITHUB.COM/acme/app.git", true),
@@ -2800,22 +2793,12 @@ async fn mirror_auth_is_host_scoped_https_only_and_rpc_rejects_invalid_wire_para
         ("https://127.0.0.1/acme/app.git", false),
     ] {
         assert_eq!(
-            env_auth.http_auth_for(&slug, url).await.unwrap().is_some(),
+            provider.http_auth_for(&slug, url).await.unwrap().is_some(),
             expect_some,
-            "env auth mismatch for {url}"
-        );
-        assert_eq!(
-            static_auth
-                .http_auth_for(&slug, url)
-                .await
-                .unwrap()
-                .is_some(),
-            expect_some,
-            "static auth mismatch for {url}"
+            "mirror auth mismatch for {url}"
         );
     }
-    assert!(!format!("{env_auth:?}").contains("ghp_secret_test"));
-    assert!(!format!("{static_auth:?}").contains("static_secret"));
+    assert!(!format!("{provider:?}").contains("ghp_secret_test"));
 
     for (op, params) in [
         (

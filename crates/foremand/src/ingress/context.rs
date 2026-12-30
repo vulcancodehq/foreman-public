@@ -475,3 +475,62 @@ impl SyncContext {
         while join_set.join_next().await.is_some() {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use foreman_store::test_support::make_repo;
+
+    use super::*;
+    use crate::MirrorAuthProvider;
+    use crate::lifecycle::mirror_tests::{
+        advance_main, github_auth, github_remote_fixture, lifecycle_for, test_core,
+    };
+
+    fn context(root: &Path, auth: Option<Arc<dyn MirrorAuthProvider>>) -> SyncContext {
+        let core = test_core(root);
+        let lifecycle = Arc::new(lifecycle_for(core.clone(), auth));
+        SyncContext::new(core, lifecycle, None)
+    }
+
+    #[tokio::test]
+    async fn default_head_without_a_checkout_needs_an_explicit_provider() {
+        let Some(remote) = github_remote_fixture(
+            "ingress::context::tests::default_head_without_a_checkout_needs_an_explicit_provider",
+        ) else {
+            return;
+        };
+        let dir = remote.parent().unwrap();
+        let repo = make_repo("acme/app");
+        assert_eq!(repo.checkout_path, None);
+        let slug = RepoSlug::parse(&repo.repo).unwrap();
+
+        for (case, root, auth, mirrored, owed) in [
+            ("no provider, no mirror", "empty", None, false, false),
+            (
+                "provider, no mirror",
+                "mirrored",
+                github_auth(),
+                true,
+                false,
+            ),
+            ("no provider, stale mirror", "mirrored", None, false, true),
+            (
+                "provider, stale mirror",
+                "mirrored",
+                github_auth(),
+                true,
+                false,
+            ),
+        ] {
+            let head = advance_main(&remote, case);
+            let ctx = context(&dir.join(root), auth);
+            ctx.mirror_default_head(&repo, &head).await;
+            let held = ctx.lifecycle.has_mirror_commit(&slug, &head).await;
+            assert_eq!(held.unwrap_or(false), mirrored, "{case}");
+            let owes = ctx.recovery.retry_times().contains_key(&repo.repo);
+            assert_eq!(owes, owed, "{case}");
+        }
+    }
+}

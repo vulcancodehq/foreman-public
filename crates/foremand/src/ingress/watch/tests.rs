@@ -1,12 +1,24 @@
+use std::sync::Arc;
+
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::health::{CheckIdentity, incident_fingerprint};
+use foreman_contract::pr_attention::PrAttentionDetail;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
-use foreman_protocol::{HealthStatus, ReleaseLifecycleState};
-use foreman_store::test_support::TempStore;
-use serde_json::json;
+use foreman_protocol::tracker::{PrReadyAction, PrReadyParams};
+use foreman_protocol::{HealthStatus, LaneState, ReleaseLifecycleState};
+use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
+use foreman_store::{LaneRecord, PullRecord};
+use foreman_test_support::{AtomicClock, rpc_ok};
+use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use super::health::REMEMBERED_COMMITS;
 use super::*;
+use crate::core::pr_only::FOUNDER_HAND_BACK;
+use crate::ingress::engine::{CheckSnapshot, PrHydrationUpdate, VerificationResult};
+use crate::test_support::{MockTrackerClient, REVIEWER_APP_ID, TEST_BASE_UNIX, test_daemon_config};
+use crate::tracker_ops::handle_pr_ready;
+use crate::{ForemandBuilder, InMemoryBrokerClient, ReconcileAction};
 
 #[test]
 fn refinable_changed_tracks_actionable_payload_and_idle_transition() {
@@ -728,4 +740,222 @@ async fn malformed_repo_watch_state_reseeds_without_historical_events() {
             .unwrap()
             .is_empty()
     );
+}
+
+async fn failure_alerts(
+    core: &DaemonCore,
+    record: &RepoRecord,
+    rows: &mut LoadedRepoState,
+) -> [bool; 2] {
+    rows.pulls[0].auto_merge = true;
+    let attention = rows.plan(record, None, None, None).unwrap().pr_attention;
+    let reconciled = core.reconcile(&record.repo, None).await.unwrap();
+    [
+        attention
+            .iter()
+            .any(|entry| matches!(entry.detail, PrAttentionDetail::ReviewBlocked { .. })),
+        reconciled
+            .actions
+            .iter()
+            .any(|entry| matches!(entry.action, ReconcileAction::WakeCheckFailed { .. })),
+    ]
+}
+
+#[tokio::test]
+async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app() {
+    const APP: u64 = REVIEWER_APP_ID;
+    const NAME: &str = "Pair review";
+    const PR: u64 = 7;
+    const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\n";
+    let run = |id: Option<u64>, app: Option<u64>, name: &str, state: &str| {
+        let mut run = json!({ "name": name, "state": state, "issuer": "pair" });
+        if let Some(id) = id {
+            run["id"] = json!(id);
+        }
+        if let Some(app) = app {
+            run["app_id"] = json!(app);
+        }
+        run
+    };
+    let ours = |id, state| run(id, Some(APP), NAME, state);
+    let approval = ours(Some(1), "SUCCESS");
+    let another_app = run(Some(1), Some(9), NAME, "SUCCESS");
+    let without_app = run(Some(1), None, NAME, "SUCCESS");
+    let zero_app = run(Some(1), Some(0), NAME, "SUCCESS");
+    let other_case = run(Some(1), Some(APP), "pair review", "SUCCESS");
+    let foreign_failure = run(Some(2), Some(9), NAME, "FAILURE");
+    let cases = [
+        ("approval", Some(APP), vec![approval.clone()], "passed"),
+        ("no run", Some(APP), vec![], "pending"),
+        ("another App", Some(APP), vec![another_app], "pending"),
+        ("no App", Some(APP), vec![without_app], "pending"),
+        ("unknown reviewer", None, vec![approval.clone()], "pending"),
+        ("zero reviewer", Some(0), vec![zero_app], "pending"),
+        ("other letter case", Some(APP), vec![other_case], "pending"),
+        (
+            "newer failure by another App",
+            Some(APP),
+            vec![approval.clone(), foreign_failure],
+            "passed",
+        ),
+        (
+            "newer run failed",
+            Some(APP),
+            vec![ours(Some(2), "FAILURE"), approval.clone()],
+            "failed",
+        ),
+        (
+            "older failure without an App",
+            Some(APP),
+            vec![
+                run(Some(1), None, NAME, "FAILURE"),
+                ours(Some(2), "SUCCESS"),
+            ],
+            "passed",
+        ),
+        (
+            "newer run is pending",
+            Some(APP),
+            vec![ours(Some(2), "PENDING"), approval.clone()],
+            "pending",
+        ),
+        (
+            "newer run has no App",
+            Some(APP),
+            vec![approval.clone(), run(Some(2), None, NAME, "FAILURE")],
+            "pending",
+        ),
+        (
+            "newer run passed",
+            Some(APP),
+            vec![ours(Some(2), "SUCCESS"), ours(Some(1), "FAILURE")],
+            "passed",
+        ),
+        (
+            "runs without IDs conflict",
+            Some(APP),
+            vec![ours(None, "FAILURE"), ours(None, "SUCCESS")],
+            "failed",
+        ),
+        (
+            "a run without an ID is pending",
+            Some(APP),
+            vec![ours(None, "PENDING"), ours(None, "SUCCESS")],
+            "pending",
+        ),
+    ];
+
+    let tmp = TempDir::new().unwrap();
+    let writer = Arc::new(MockTrackerClient::new(1));
+    let mut config = test_daemon_config(tmp.path(), None);
+    config.disable_auto_merge = true;
+    let daemon = ForemandBuilder::new(config)
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(AtomicClock::arc(TEST_BASE_UNIX))
+        .with_tracker_write(writer.clone())
+        .start()
+        .await
+        .unwrap();
+    let core = daemon.core();
+    let store = &core.store;
+    let mut wrong = Vec::new();
+    for (index, (case, reviewer, checks, expected)) in cases.into_iter().enumerate() {
+        writer.state().reviewer_app_id = reviewer;
+        let repo = format!("acme/app-{index}");
+        let head = "a".repeat(40);
+        let record = RepoRecord {
+            config_yaml: Some(CONFIG.into()),
+            ..make_repo(&repo)
+        };
+        store.upsert_repo(record.clone()).await.unwrap();
+        let lane = LaneRecord {
+            state: LaneState::Exited,
+            pr_number: Some(PR),
+            exit_cause: Some(FOUNDER_HAND_BACK.to_owned()),
+            ..starting_lane(&format!("attempt-{index}"), &repo, 42, 1)
+        };
+        store.insert_lane(lane).await.unwrap();
+        let pull = PullRecord {
+            branch: "feat/42-example".into(),
+            closing_issues: vec![42],
+            draft: true,
+            ..make_pull(&repo, PR, &head, &"b".repeat(40))
+        };
+        store.upsert_pull(pull).await.unwrap();
+
+        let update = PrHydrationUpdate {
+            head_sha: &head,
+            checks: Some(CheckSnapshot {
+                fence: core.check_fence(&repo, PR).await.unwrap(),
+                checks: serde_json::from_value(Value::Array(checks)).unwrap(),
+            }),
+            reviews: None,
+        };
+        let tracker = daemon.sync_context().unwrap().tracker();
+        let applied = tracker.apply_pr_checks_and_reviews(&record, PR, update);
+        let VerificationResult::Applied { checks_passed, .. } = applied.await.unwrap() else {
+            panic!("{case}: the checks were not applied");
+        };
+
+        let status = json!({ "repo": repo, "pr": PR });
+        let status = rpc_ok(daemon.socket_path(), "pr.status", status).await;
+        let gate = status["gates"][0]["state"].as_str().unwrap();
+
+        let ready = PrReadyParams {
+            repo: repo.clone(),
+            pr: PR,
+            dry_run: true,
+        };
+        let ready = handle_pr_ready(core, ready).await.unwrap().action == PrReadyAction::Ready;
+
+        let mut pull = store.get_pull(&repo, PR).await.unwrap().unwrap();
+        pull.draft = false;
+        store.upsert_pull(pull).await.unwrap();
+        let mut rows = core.load_repo_state(&record, false).await.unwrap();
+        let settled = core.settle_pr_only(&record, &[], &rows, None).await;
+        settled.unwrap();
+        let alerts = failure_alerts(core, &record, &mut rows).await;
+        let notices = store.list_notices(Some(&repo), true).await.unwrap();
+        let handed_back = notices
+            .iter()
+            .any(|notice| notice.notice_id.starts_with("pr-only-handoff:"));
+
+        let waiting = json!({
+            "pulls": { "open": {}, "merged": {}, "closed": {} }, "gates": {},
+            "sidecars": { "waiting_gates": { "7": {
+                "head": head, "conclusion": "failure", "ts_unix": TEST_BASE_UNIX,
+                "reasons": ["pair_review_in_progress", "qa_verdict_failed"],
+            }}},
+        });
+        let waiting: RepoWatchState = serde_json::from_value(waiting).unwrap();
+        core.commit_watch_state(&repo, TEST_BASE_UNIX, |_| (Some(waiting), Vec::new()))
+            .await
+            .unwrap();
+        let owed = Some(BTreeSet::new());
+        assert!(hold_pulls(core, &repo, Vec::new(), owed).await.unwrap());
+        let events = store.query_events_since(Some(&repo), 0, 100).await.unwrap();
+        let released =
+            events
+                .iter()
+                .find_map(|event| match serde_json::from_str(&event.payload_json) {
+                    Ok(WatchEvent::AcceptanceGateHeld { reasons, .. }) => Some(reasons.join(",")),
+                    _ => None,
+                });
+        let watched = match released.as_deref() {
+            None => "pending",
+            Some("qa_verdict_failed") => "passed",
+            Some("pair_review_not_approved,qa_verdict_failed") => "failed",
+            Some(other) => panic!("{case}: {other}"),
+        };
+
+        let approved = expected == "passed";
+        let failed = [expected == "failed"; 2];
+        let observed = (checks_passed, gate, ready, handed_back, watched, alerts);
+        let wanted = (approved, expected, approved, approved, expected, failed);
+        if observed != wanted {
+            wrong.push(format!("{case}: {observed:?}, expected {wanted:?}"));
+        }
+    }
+    daemon.shutdown().await.unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

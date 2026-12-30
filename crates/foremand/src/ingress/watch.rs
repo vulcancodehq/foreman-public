@@ -102,7 +102,7 @@ pub(super) async fn hold_pulls(
     }
     let pulls = core.store.list_pulls(repo, Some("open")).await?;
     let release = owed.is_some();
-    let open = OpenPulls::new(&pulls, owed.unwrap_or_default());
+    let open = OpenPulls::new(&pulls, owed.unwrap_or_default(), core.reviewer_app_id());
     let now = core.clock.now_unix();
     let name = repo.to_owned();
     let announce = move |saved: Option<Option<RepoWatchState>>| {
@@ -366,6 +366,11 @@ impl SyncContext {
         }
     }
 
+    fn open_pulls(&self, repo: &str, pulls: &[PullRecord]) -> OpenPulls {
+        let owed = self.visual_qa_jobs.owed_pulls(repo);
+        OpenPulls::new(pulls, owed, self.core.reviewer_app_id())
+    }
+
     async fn reconcile_watch_snapshot(
         &self,
         record: &RepoRecord,
@@ -432,7 +437,7 @@ impl SyncContext {
             }),
             disarmed_limit: config.map(|cfg| cfg.lanes.disarmed_alert_minutes),
             sidecars,
-            open_pulls: OpenPulls::new(&rows.pulls, self.visual_qa_jobs.owed_pulls(repo)),
+            open_pulls: self.open_pulls(repo, &rows.pulls),
             default_qa,
             closing: ClosingEvidence::new(record, &rows, &stored_merges, &merge_commits),
         };

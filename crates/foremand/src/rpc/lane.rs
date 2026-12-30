@@ -381,7 +381,7 @@ async fn handle_pr_status(lane: LanePeer<'_>, params: Value) -> Result<Value, Rp
             format!("lane is bound to PR #{bound_pr}, not #{}", p.pr),
         ));
     }
-    pr_status_json(&bound_repo, p.pr, snapshot).map_err(map_err)
+    pr_status_json(&bound_repo, p.pr, snapshot, lane.core.reviewer_app_id()).map_err(map_err)
 }
 
 async fn handle_park_armed(

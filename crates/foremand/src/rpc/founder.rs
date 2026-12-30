@@ -941,13 +941,14 @@ async fn handle_pr(core: &DaemonCore, op: &str, params: Value) -> Result<Value, 
         .load_pull_status_snapshot_tx(&repo, p.pr, None)
         .await
         .map_err(|err| map_err(err.into()))?;
-    pr_status_json(&repo, p.pr, snapshot).map_err(map_err)
+    pr_status_json(&repo, p.pr, snapshot, core.reviewer_app_id()).map_err(map_err)
 }
 
 pub(super) fn pr_status_json(
     repo: &str,
     pr: u64,
     snapshot: PullStatusSnapshot,
+    reviewer_app_id: Option<u64>,
 ) -> ForemandResult<Value> {
     let required = decode_required_checks(&snapshot.repo)?;
     let Some(pull) = snapshot.pull else {
@@ -964,7 +965,7 @@ pub(super) fn pr_status_json(
         "pr": pr,
         "state": pull.state.to_ascii_lowercase(),
         "head_sha": pull.head_sha,
-        "gates": pull_verification_gates(&pull, &required)?,
+        "gates": pull_verification_gates(&pull, &required, reviewer_app_id)?,
         "event_cursor": snapshot.event_cursor,
     });
     if let Some(merge_sha) = snapshot.merge_sha {

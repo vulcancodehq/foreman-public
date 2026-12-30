@@ -93,13 +93,17 @@ fn is_open(pull: &PullRecord) -> bool {
 
 /// Whether only the founder's merge is left: the pull request is no draft, its head is approved and
 /// unarmed, and no conflict, failed required check or requested change needs a fix.
-pub(crate) fn ready_for_founder(repo: &RepoRecord, pull: &PullRecord) -> bool {
+pub(crate) fn ready_for_founder(
+    repo: &RepoRecord,
+    pull: &PullRecord,
+    reviewer_app_id: Option<u64>,
+) -> bool {
     is_open(pull)
         && !pull.draft
         && !pull.auto_merge
         && pull.mergeable_local != MergeableLocal::Conflicting
-        && approved_at_head(pull)
-        && !verification_blocks_parking(pull, &required_checks(repo))
+        && approved_at_head(pull, reviewer_app_id)
+        && !verification_blocks_parking(pull, &required_checks(repo), reviewer_app_id)
 }
 
 /// Whether a lane may be working on `pull`. A lane without a recorded pull request may be working on
@@ -309,7 +313,11 @@ impl DaemonCore {
             return Ok(());
         }
         let mut handed_back = BTreeSet::new();
-        for pull in pulls.iter().filter(|pull| ready_for_founder(record, pull)) {
+        let reviewer = self.reviewer_app_id();
+        for pull in pulls
+            .iter()
+            .filter(|pull| ready_for_founder(record, pull, reviewer))
+        {
             if self.is_handed_back(pull).await? {
                 handed_back.insert(pull.number);
             }
@@ -427,7 +435,7 @@ impl DaemonCore {
                         .await?;
                 }
                 standing.insert(id);
-            } else if ready_for_founder(record, pull) {
+            } else if ready_for_founder(record, pull, self.reviewer_app_id()) {
                 let id = handoff_id(pull);
                 let recorded = known.contains(id.as_str());
                 if !hand_back_holds(lanes, pull, recorded) {
@@ -676,7 +684,9 @@ mod tests {
         use crate::broker::InMemoryBrokerClient;
         use crate::daemon::ForemandBuilder;
         use crate::sidecar::SidecarEndpoints;
-        use crate::test_support::{InMemoryReviewerProvenance, test_daemon_config};
+        use crate::test_support::{
+            InMemoryReviewerProvenance, MockTrackerClient, test_daemon_config,
+        };
 
         const REPO: &str = "acme/app";
         const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -718,6 +728,7 @@ mod tests {
                 .with_clock(clock)
                 .with_sidecar_endpoints(ep)
                 .with_reviewer_provenance(provenance.clone())
+                .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
                 .start()
                 .await
                 .unwrap();
@@ -735,7 +746,7 @@ mod tests {
 
             let id1 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [71] })).await["launched"][0]["attempt_id"].as_str().unwrap().to_owned();
             let h1 = "1".repeat(40);
-            let pull1 = PullRecord { closing_issues: vec![71], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_010, ..make_pull(REPO, 101, &h1, BASE) };
+            let pull1 = PullRecord { closing_issues: vec![71], checks_json: r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#.into(), updated_at: 1_800_000_010, ..make_pull(REPO, 101, &h1, BASE) };
             core.store.upsert_pull(pull1.clone()).await.unwrap();
             core.store.set_pr_files(foreman_store::PrFilesUpdate { repo: REPO, pr_number: 101, head_sha: &h1, files: vec!["src/p71.rs".into()], updated_at: 1_800_000_010 }).await.unwrap();
             provenance.record(REPO, 101, &h1, &id1);
@@ -753,7 +764,7 @@ mod tests {
 
             let id2 = rpc_ok(sock, "launch", json!({ "repo": REPO, "issues": [72] })).await["launched"][0]["attempt_id"].as_str().unwrap().to_owned();
             let (ha, hb) = ("2".repeat(39) + "a", "2".repeat(39) + "b");
-            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_030, ..make_pull(REPO, 102, &ha, BASE) }).await.unwrap();
+            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#.into(), updated_at: 1_800_000_030, ..make_pull(REPO, 102, &ha, BASE) }).await.unwrap();
             let id2_bind = id2.clone();
             core.store.write_tx(move |tx| { tx.execute("UPDATE lanes SET pr_number = 102 WHERE attempt_id = ?1", (id2_bind,))?; Ok(()) }).await.unwrap();
             let mut ev2 = core.subscribe_events();
@@ -762,7 +773,7 @@ mod tests {
             while !core.store.list_findings(Some(REPO), Some(72), None).await.unwrap().iter().any(|f| f.message == "bound-resolved-a") {
                 tokio::task::yield_now().await;
             }
-            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(), updated_at: 1_800_000_031, ..make_pull(REPO, 102, &hb, BASE) }).await.unwrap();
+            core.store.upsert_pull(PullRecord { closing_issues: vec![72], checks_json: r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#.into(), updated_at: 1_800_000_031, ..make_pull(REPO, 102, &hb, BASE) }).await.unwrap();
             drop(guard);
             loop {
                 match ev2.recv().await.unwrap().event {

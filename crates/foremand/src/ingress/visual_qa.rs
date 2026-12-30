@@ -31,6 +31,7 @@ use crate::core::wakes::{Wake, WakeCause, WakeKey, WakeRun};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{ChangedFile, CheckRun, GitHubGateway};
 use crate::refine::{visual_acceptance_matcher, visual_recipes_for_paths};
+use crate::snapshot_builder::{self, live_check_run};
 
 pub(super) use self::acceptance::Acceptance;
 pub(super) use self::default_branch::{
@@ -1120,19 +1121,12 @@ fn gate_waits_for_review(
 }
 
 fn pair_review_approved(runs: &[CheckRun], head: &str, pins: &AppPins) -> bool {
-    pins.reviewer_app_id.is_some_and(|app| {
-        runs.iter()
-            .filter(|run| {
-                run.name.as_deref() == Some("Pair review")
-                    && run.head_sha.as_deref() == Some(head)
-                    && run.app.as_ref().is_some_and(|identity| identity.id == app)
-            })
-            .max_by_key(|run| run.id)
-            .is_some_and(|run| {
-                run.status.as_deref() == Some("completed")
-                    && run.conclusion.as_deref() == Some("success")
-            })
-    })
+    let at_head: Vec<_> = runs
+        .iter()
+        .filter(|run| run.head_sha.as_deref() == Some(head))
+        .filter_map(live_check_run)
+        .collect();
+    snapshot_builder::pair_review_approved(&at_head, pins.reviewer_app_id)
 }
 
 async fn confirmed_files(
@@ -1448,6 +1442,91 @@ mod tests {
                 attestation_payload(&attestation),
                 expected,
                 "{attestation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_at_the_head_counts_only_if_every_latest_run_passed() {
+        let head = "a".repeat(40);
+        let other = "b".repeat(40);
+        let pins = AppPins {
+            foreman_app_id: 1,
+            qa_app_id: 2,
+            reviewer_app_id: Some(3),
+        };
+        let app = json!({"id": 3, "slug": "pair"});
+        let zero = json!({"id": 0, "slug": "pair"});
+        let no_id = json!({"slug": "pair"});
+        let named = json!({"name": "pair"});
+        let unknown = Value::Null;
+        for (runs, approved) in [
+            (vec![(None, &head, "success", &app)], true),
+            (
+                vec![
+                    (None, &head, "failure", &app),
+                    (None, &head, "success", &app),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    (Some(1), &head, "failure", &app),
+                    (Some(2), &head, "success", &app),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    (Some(1), &head, "success", &app),
+                    (Some(2), &other, "failure", &app),
+                ],
+                true,
+            ),
+            (vec![(Some(1), &other, "success", &app)], false),
+            (
+                vec![
+                    (Some(1), &head, "success", &app),
+                    (Some(2), &head, "success", &zero),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    (Some(1), &head, "success", &app),
+                    (Some(2), &head, "success", &no_id),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    (Some(1), &head, "success", &app),
+                    (Some(2), &head, "failure", &named),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    (Some(1), &head, "success", &app),
+                    (Some(2), &head, "failure", &unknown),
+                ],
+                true,
+            ),
+        ] {
+            let checks: Vec<CheckRun> = runs
+                .iter()
+                .map(|(id, sha, conclusion, app)| {
+                    serde_json::from_value(json!({
+                        "id": id, "name": "Pair review", "head_sha": sha,
+                        "status": "completed", "conclusion": conclusion, "app": app,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                pair_review_approved(&checks, &head, &pins),
+                approved,
+                "{runs:?}"
             );
         }
     }

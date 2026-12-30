@@ -33,11 +33,8 @@ pub(super) async fn handle_check_run(
         return skip("invalid_head_sha");
     }
     let check_name = non_empty_str(&obj.name.0).unwrap_or("check");
-    let issuer = obj
-        .app
-        .0
-        .as_ref()
-        .and_then(|a| non_empty_str(&a.slug.0).or_else(|| non_empty_str(&a.name.0)));
+    let app = obj.app.0.as_ref();
+    let issuer = app.and_then(|a| non_empty_str(&a.slug.0).or_else(|| non_empty_str(&a.name.0)));
     let is_completed = action == Some("completed")
         || (action == Some("created")
             && obj
@@ -70,6 +67,7 @@ pub(super) async fn handle_check_run(
             check_name,
             normalized_state: &normalized,
             issuer,
+            app_id: app.and_then(|app| app.id.0).filter(|&id| id != 0),
             head_sha: &head_sha,
         },
         check_location(
@@ -158,6 +156,7 @@ pub(super) async fn handle_commit_status(
             check_name: context,
             normalized_state: &normalized,
             issuer: issuer.as_deref(),
+            app_id: None,
             head_sha: &head_sha,
         },
         CheckLocation {
@@ -208,6 +207,7 @@ async fn process_check_update(
         let VerificationResult::Applied {
             owed,
             checks_passed,
+            pair_review_succeeded,
             ..
         } = tracker.apply_check(repo, pr_num, check).await?
         else {
@@ -217,7 +217,7 @@ async fn process_check_update(
         let visual_qa_due = check.is_completed
             && check.normalized_state == "SUCCESS"
             && !matches!(check.check_name, GATE_CHECK | CLASSIFICATION_CHECK)
-            && (checks_passed || check.check_name == "Pair review");
+            && (checks_passed || pair_review_succeeded);
         let woken = if visual_qa_due {
             let pass = PullPass {
                 pr: pr_num,

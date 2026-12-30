@@ -36,7 +36,8 @@ use foreman_test_support::{
 };
 use foremand::config::VisualQaMode;
 use foremand::test_support::{
-    InMemoryReviewerProvenance, MockPull, MockTrackerClient, WhClient, seed_repo_catalog,
+    InMemoryReviewerProvenance, MockPull, MockTrackerClient, REVIEWER_APP_ID, WhClient,
+    seed_repo_catalog,
 };
 use foremand::workspace_access::{CredentialMode, LauncherRequest};
 use foremand::{
@@ -5104,7 +5105,7 @@ fn review_parking_stops_the_departing_process_and_allows_same_pr_retries() {
             wh.ok("check_run", "approval", json!({
                 "action": "completed", "repository": { "full_name": name },
                 "check_run": { "name": "Pair review", "status": "completed", "conclusion": "success",
-                    "head_sha": head, "pull_requests": [{ "number": 52 }] },
+                    "head_sha": head, "app": { "id": REVIEWER_APP_ID }, "pull_requests": [{ "number": 52 }] },
             })).await;
             let parked = get_lane(&h, &id).await;
             assert_eq!(parked.state, LaneState::ParkedArmed);
@@ -5336,7 +5337,7 @@ async fn approval_arms_a_handed_back_pr_only_when_its_own_lane_disarmed_it() {
         wh.ok("check_run", "approval", json!({
             "action": "completed", "repository": { "full_name": name },
             "check_run": { "name": "Pair review", "status": "completed", "conclusion": "success",
-                "head_sha": head, "pull_requests": [{ "number": 52 }] },
+                "head_sha": head, "app": { "id": REVIEWER_APP_ID }, "pull_requests": [{ "number": 52 }] },
         }))
         .await;
         assert_eq!(

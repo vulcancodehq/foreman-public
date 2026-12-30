@@ -360,7 +360,7 @@ ArmOnRequest ==
 DispatchArm ==
     /\ Serving /\ pr.autoArmPending
     /\ IF pr.prState = "Open" /\ Eligible /\ pr.reviewState # "ChangesRequested"
-             /\ pr.pairReviewCheck # "Failed" /\ pr.autoMergeState # "CleanDirectMerged"
+             /\ pr.pairReviewCheck = "Success" /\ pr.autoMergeState # "CleanDirectMerged"
              /\ (~DisarmStands \/ ~EnforceDisarm)
        THEN /\ ~StartInFlight
             /\ \E outcome \in ArmOutcomes :

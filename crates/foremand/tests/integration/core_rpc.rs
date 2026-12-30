@@ -2815,6 +2815,7 @@ fn pr_attention_keeps_parked_owner_after_failed_provisioning() {
             lanes: &[parked, failed],
             timestamps: &HashMap::new(),
             late_conflict_disarms: &BTreeMap::new(),
+            reviewer_app_id: None,
         },
         DateTime::from_timestamp(1_700_000_010, 0).unwrap(),
     );
@@ -2849,6 +2850,7 @@ fn late_conflict_disarm_silences_only_its_own_pull_and_head() {
                 lanes: &[],
                 timestamps: &HashMap::new(),
                 late_conflict_disarms: &BTreeMap::from([(marked_pr, disarm)]),
+                reviewer_app_id: None,
             },
             DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
         );
@@ -2907,6 +2909,7 @@ fn plan_treats_a_base_abbreviating_the_default_head_as_fresh() {
             relation_completeness: RelationCompleteness::complete(),
             now_utc: now,
             repo_catalog: Some(&catalog),
+            reviewer_app_id: None,
         })
         .unwrap();
         let row = computed.plan.ready.iter().find(|r| r.number == 4).unwrap();
@@ -2974,6 +2977,7 @@ fn plan_fails_closed_without_base_freshness_evidence_and_honors_base_comparisons
             relation_completeness: RelationCompleteness::complete(),
             now_utc: now,
             repo_catalog: Some(&catalog),
+            reviewer_app_id: None,
         })
         .unwrap()
     };
@@ -3802,6 +3806,7 @@ impl TrackerDeltaClient for HeldChecks {
                 state: "SUCCESS".into(),
                 issuer: None,
                 id: None,
+                app_id: None,
             }]))
         })
     }

@@ -66,6 +66,46 @@ async fn github_config_and_status_reads_tell_an_absent_file_from_a_failed_read()
 }
 
 #[tokio::test]
+async fn pull_checks_keep_the_app_of_a_check_run_and_the_creator_of_a_commit_status() {
+    let gh = MockGh::start().await;
+    let commit = "b".repeat(40);
+    let runs = [
+        json!({ "id": 5678, "slug": "pair" }),
+        json!({ "id": 0, "slug": "pair" }),
+        json!({ "slug": "pair" }),
+        Value::Null,
+    ]
+    .map(|app| {
+        json!({ "id": 1, "name": "Pair review", "status": "completed",
+            "conclusion": "success", "app": app })
+    });
+    gh.get(
+        &format!("/repos/acme/app/commits/{commit}/check-runs"),
+        json!({ "check_runs": runs }),
+    )
+    .await;
+    gh.get(
+        &format!("/repos/acme/app/commits/{commit}/status"),
+        json!({ "statuses": [
+            { "context": "deploy", "state": "success", "creator": { "login": "bot", "id": 5678 } },
+        ] }),
+    )
+    .await;
+    let slug = RepoSlug::parse("acme/app").unwrap();
+    let checks = gh.delta_client().fetch_pull_checks(&slug, &commit).await;
+    let checks = serde_json::to_value(checks.unwrap().unwrap()).unwrap();
+    let unknown = json!({ "id": 1, "name": "Pair review", "state": "SUCCESS", "issuer": "pair" });
+    let mut known = unknown.clone();
+    known["app_id"] = json!(5678);
+    assert_eq!(
+        checks,
+        json!([known, unknown, unknown,
+            { "id": 1, "name": "Pair review", "state": "SUCCESS" },
+            { "name": "deploy", "state": "SUCCESS", "issuer": "status:bot" }])
+    );
+}
+
+#[tokio::test]
 async fn github_supplies_workflows_and_where_each_main_check_ran() {
     let gh = MockGh::start().await;
     let commit = "b".repeat(40);

@@ -17,7 +17,7 @@ type Override = dyn Fn(&mut MockTrackerState, &str, &RecordedCall) -> Option<Rep
 type Delay = dyn Fn(&RecordedCall) -> Option<BoxFuture<'static, ()>> + Send + Sync;
 
 const FOREMAN_APP_ID: u64 = 1234;
-const REVIEWER_APP_ID: u64 = 5678;
+pub const REVIEWER_APP_ID: u64 = 5678;
 const LATER_THAN_SEEDED_ROWS: i64 = 4_000_000_000;
 
 #[derive(Debug, Clone)]

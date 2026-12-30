@@ -27,7 +27,7 @@ stateDiagram-v2
     Retired --> [*]
 ```
 
-The model bounds the attempt to two generations and one linked PR at a single head. Pair review can succeed before or after approval, including while changes are requested. Clearing those requests with Pair review already passing schedules another arm. An arm can enable auto-merge or merge the already-`CLEAN` head directly before the merge webhook arrives.
+The model bounds the attempt to two generations and one linked PR at a single head. Pair review can succeed before or after approval, including while changes are requested. Clearing those requests with Pair review already passing schedules another arm. An owed arm lapses unless Pair review still passes when it is dispatched. An arm can enable auto-merge or merge the already-`CLEAN` head directly before the merge webhook arrives.
 
 GitHub can switch auto-merge off while the daemon is up or down. A disarm by a person or a founder command stands until someone arms the PR on request. A disarm by the PR's running lane also stands, unless the exit that follows is stored as a hand-back. A failed exit or a stop is not a hand-back. The model takes the stored run boundaries as complete and has a single head, so event pruning, exits in the same second and the approval of a newer head are left to the Rust tests. An arm on request appears only after a disarm.
 

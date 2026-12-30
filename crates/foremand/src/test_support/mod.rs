@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 pub use mock_tracker::{
     MockIssue, MockProjectBoard, MockProjectPaging, MockPull, MockTrackerClient, MockTrackerState,
-    RecordedCall,
+    REVIEWER_APP_ID, RecordedCall,
 };
 
 use crate::{

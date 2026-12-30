@@ -47,8 +47,9 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{ForemandError, ForemandResult};
-use crate::github_gateway::RepoCatalog;
+use crate::github_gateway::{CheckRun, RepoCatalog};
 use crate::harness::had_no_login;
+use crate::ingress::DeltaCheckRun;
 use crate::scheduler::is_coding_lane_state;
 use crate::sidecar::PrAttentionTimestamp;
 
@@ -140,16 +141,18 @@ pub(crate) fn active_change_request(entries: &[StoredReview]) -> Option<&StoredR
 }
 
 /// Returns deduplicated check names in `checks_json` whose normalized state indicates failure.
-pub fn extract_failed_check_names(checks_json: &str) -> Vec<String> {
+/// `Pair review` counts only as reported by the reviewer App.
+pub fn extract_failed_check_names(checks_json: &str, reviewer_app_id: Option<u64>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for c in parse_snapshot_checks(checks_json) {
+    let checks = parse_pull_checks(checks_json);
+    for (name, state) in trusted_states(&checks, reviewer_app_id) {
         let failed = matches!(
-            c.state.as_str(),
+            state,
             "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "ERROR" | "CANCELLED"
         );
-        if failed && seen.insert(c.name.clone()) {
-            out.push(c.name);
+        if failed && seen.insert(name) {
+            out.push(name.to_owned());
         }
     }
     out
@@ -442,6 +445,7 @@ pub struct RepoPlanInput<'a> {
     pub relation_completeness: RelationCompleteness,
     pub now_utc: DateTime<Utc>,
     pub repo_catalog: Option<&'a RepoCatalog>,
+    pub reviewer_app_id: Option<u64>,
 }
 
 pub fn parse_goal_param(goal: Option<&serde_json::Value>) -> ForemandResult<Option<GoalInput>> {
@@ -549,6 +553,7 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
         lanes: input.lanes,
         timestamps: input.pr_timestamps,
         late_conflict_disarms: input.late_conflict_disarms,
+        reviewer_app_id: input.reviewer_app_id,
     });
     let next_timed_change = next_attention_change(&attention, &settings, now)
         .into_iter()
@@ -618,6 +623,7 @@ pub struct PrAttentionRows<'a> {
     pub lanes: &'a [LaneRecord],
     pub timestamps: &'a HashMap<u64, PrAttentionTimestamp>,
     pub late_conflict_disarms: &'a BTreeMap<u64, LateConflictDisarmRecord>,
+    pub reviewer_app_id: Option<u64>,
 }
 
 /// Evaluates [`PrAttention`] over persisted SQLite state using stable observed timestamps
@@ -653,7 +659,10 @@ fn attention_input(rows: PrAttentionRows<'_>) -> AttentionInput {
         .pulls
         .iter()
         .filter(|pr| pr.state.eq_ignore_ascii_case("open"))
-        .map(|pr| watch_pull(pr, rows.timestamps.get(&pr.number)))
+        .map(|pr| {
+            let timestamp = rows.timestamps.get(&pr.number);
+            watch_pull(pr, timestamp, rows.reviewer_app_id)
+        })
         .collect();
 
     let late_conflict_disarms = open_pulls
@@ -701,7 +710,11 @@ fn latest_started_lanes(lanes: &[LaneRecord]) -> BTreeMap<u64, &LaneRecord> {
     latest_lane
 }
 
-fn watch_pull(pr: &PullRecord, ts: Option<&PrAttentionTimestamp>) -> WatchPull {
+fn watch_pull(
+    pr: &PullRecord,
+    ts: Option<&PrAttentionTimestamp>,
+    reviewer_app_id: Option<u64>,
+) -> WatchPull {
     let created_at = DateTime::from_timestamp(ts.map_or(pr.updated_at, |t| t.first_seen_at), 0)
         .unwrap_or(DateTime::UNIX_EPOCH);
     let disabled_at = ts
@@ -718,7 +731,7 @@ fn watch_pull(pr: &PullRecord, ts: Option<&PrAttentionTimestamp>) -> WatchPull {
         auto_merge: pr.auto_merge,
         disabled_at,
         review_rounds: rev.changes_requested_rounds,
-        head_checks: parse_watch_checks(&pr.checks_json),
+        head_checks: parse_watch_checks(&pr.checks_json, reviewer_app_id),
         changes_requested: rev.has_active_changes_requested,
         changes_requested_at: rev
             .latest_changes_requested_at
@@ -779,14 +792,129 @@ pub(crate) fn parse_snapshot_checks(raw: &str) -> Vec<SnapshotCheck> {
     }
 }
 
-fn parse_watch_checks(raw: &str) -> Vec<WatchCheck> {
-    parse_snapshot_checks(raw)
+pub(crate) fn decode_pull_checks(raw: &str) -> serde_json::Result<Vec<DeltaCheckRun>> {
+    let mut checks: Vec<DeltaCheckRun> = serde_json::from_str(raw)?;
+    for check in &mut checks {
+        check.state = normalize_check_state(&check.state);
+    }
+    Ok(checks)
+}
+
+pub(crate) fn parse_pull_checks(raw: &str) -> Vec<DeltaCheckRun> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    decode_pull_checks(raw).unwrap_or_else(|err| {
+        warn!(error = %err, "failed to deserialize pulls.checks_json");
+        Vec::new()
+    })
+}
+
+/// `None` for a run without a name.
+pub(crate) fn live_check_run(run: &CheckRun) -> Option<DeltaCheckRun> {
+    let name = run.name.as_ref().filter(|name| !name.trim().is_empty())?;
+    let app = run.app.as_ref();
+    let issuer = app.and_then(|app| {
+        let named = |label: &&String| !label.trim().is_empty();
+        let slug = app.slug.as_ref().filter(named);
+        slug.or_else(|| app.name.as_ref().filter(named))
+    });
+    Some(DeltaCheckRun {
+        name: name.clone(),
+        state: normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
+        issuer: issuer.cloned(),
+        id: run.id,
+        app_id: app.map(|app| app.id).filter(|&id| id != 0),
+    })
+}
+
+pub(crate) const PAIR_REVIEW_CHECK: &str = "Pair review";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+/// The `Pair review` runs of the reviewer App that share its highest run ID. Runs of any other or
+/// an unknown App are not evidence, so none remain when the reviewer App is unknown. None remain
+/// either while the same issuer has a newer run stored without its App, whose result is unproven.
+pub(crate) fn latest_pair_reviews(
+    checks: &[DeltaCheckRun],
+    reviewer_app_id: Option<u64>,
+) -> Vec<&DeltaCheckRun> {
+    let Some(app_id) = reviewer_app_id.filter(|&id| id != 0) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<_> = checks
+        .iter()
+        .filter(|check| check.name == PAIR_REVIEW_CHECK && check.app_id == Some(app_id))
+        .collect();
+    let latest = runs.iter().map(|run| run.id).max();
+    runs.retain(|run| Some(run.id) == latest);
+    let superseded = checks.iter().any(|check| {
+        check.name == PAIR_REVIEW_CHECK
+            && check.app_id.is_none()
+            && runs
+                .iter()
+                .any(|run| check.issuer == run.issuer && check.id > run.id)
+    });
+    if superseded { Vec::new() } else { runs }
+}
+
+/// `Pending` without a run of the reviewer App. Runs that share the highest ID must all pass.
+pub(crate) fn pair_review_status(
+    checks: &[DeltaCheckRun],
+    reviewer_app_id: Option<u64>,
+) -> PairReviewStatus {
+    let runs = latest_pair_reviews(checks, reviewer_app_id);
+    let states: Vec<_> = runs
+        .iter()
+        .map(|run| normalize_check_state(&run.state))
+        .collect();
+    if states.is_empty() || states.iter().any(|state| state == "PENDING") {
+        PairReviewStatus::Pending
+    } else if states.iter().all(|state| state == "SUCCESS") {
+        PairReviewStatus::Approved
+    } else {
+        PairReviewStatus::Rejected
+    }
+}
+
+pub(crate) fn pair_review_approved(checks: &[DeltaCheckRun], reviewer_app_id: Option<u64>) -> bool {
+    pair_review_status(checks, reviewer_app_id) == PairReviewStatus::Approved
+}
+
+/// The name and state of each check. The reviewer App's latest result stands for every
+/// `Pair review` entry, and nothing does when that App has not reported one.
+pub(crate) fn trusted_states(
+    checks: &[DeltaCheckRun],
+    reviewer_app_id: Option<u64>,
+) -> impl Iterator<Item = (&str, &str)> + Clone {
+    let reported = !latest_pair_reviews(checks, reviewer_app_id).is_empty();
+    let review = reported.then(|| match pair_review_status(checks, reviewer_app_id) {
+        PairReviewStatus::Pending => "PENDING",
+        PairReviewStatus::Approved => "SUCCESS",
+        PairReviewStatus::Rejected => "FAILURE",
+    });
+    let others = checks
+        .iter()
+        .filter(|check| check.name != PAIR_REVIEW_CHECK)
+        .map(|check| (check.name.as_str(), check.state.as_str()));
+    review
+        .map(|state| (PAIR_REVIEW_CHECK, state))
         .into_iter()
-        .map(|c| WatchCheck {
+        .chain(others)
+}
+
+fn parse_watch_checks(raw: &str, reviewer_app_id: Option<u64>) -> Vec<WatchCheck> {
+    trusted_states(&parse_pull_checks(raw), reviewer_app_id)
+        .map(|(name, state)| WatchCheck {
             app_id: None,
-            name: c.name,
-            state: c.state,
-            issuer: c.issuer,
+            name: name.to_owned(),
+            state: state.to_owned(),
+            issuer: None,
             run: None,
             job: None,
             url: None,

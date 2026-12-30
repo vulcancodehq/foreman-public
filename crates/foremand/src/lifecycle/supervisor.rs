@@ -1349,6 +1349,7 @@ impl LaneLifecycle {
             closed,
             merges,
             repo_rec,
+            reviewer_app_id: self.core.reviewer_app_id(),
             observed_bound_head,
             corroborated_open_heads,
         }
@@ -2065,6 +2066,7 @@ struct ExitSnapshot {
     closed: bool,
     merges: DefaultMerges,
     repo_rec: Option<RepoRecord>,
+    reviewer_app_id: Option<u64>,
     observed_bound_head: Option<String>,
     corroborated_open_heads: HashMap<u64, String>,
 }
@@ -2131,7 +2133,8 @@ impl ExitSnapshot {
                     .observed_bound_head
                     .as_deref()
                     .is_none_or(|head| pull.head_sha.eq_ignore_ascii_case(head));
-                head_stable && crate::core::pr_only::ready_for_founder(repo_rec, pull)
+                head_stable
+                    && crate::core::pr_only::ready_for_founder(repo_rec, pull, self.reviewer_app_id)
             }
             _ => false,
         };

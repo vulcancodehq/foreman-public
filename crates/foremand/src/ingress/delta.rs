@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use foreman_contract::health::WorkflowFile;
-use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
+use foreman_contract::snapshot::MainCommit;
 use foreman_git::RepoSlug;
 use foreman_github::RateLimitGovernor;
 use foreman_protocol::IssueRelationKind;
@@ -131,17 +131,9 @@ pub struct DeltaCheckRun {
     pub issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
-}
-
-impl From<SnapshotCheck> for DeltaCheckRun {
-    fn from(check: SnapshotCheck) -> Self {
-        Self {
-            name: check.name,
-            state: check.state,
-            issuer: check.issuer,
-            id: check.job,
-        }
-    }
+    /// The GitHub App that created the check run. A commit status has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<u64>,
 }
 
 /// Injectable client trait for paginated conditional `ETag` delta catch-up syncs.

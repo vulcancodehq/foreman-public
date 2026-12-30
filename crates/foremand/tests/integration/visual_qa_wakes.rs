@@ -40,7 +40,7 @@ const REPO: &str = "acme/app";
 const PR: u64 = 7;
 const SECRET: &str = "visual-qa-wakes";
 const FOREMAN_APP: u64 = 1001;
-const REVIEWER_APP: u64 = 2001;
+const REVIEWER_APP: u64 = foremand::test_support::REVIEWER_APP_ID;
 const QA_APP: u64 = 3001;
 const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  auto: true\n  required_checks: [Pair review, Visual QA]\nvisual_qa:\n  scenario_dir: qa\n  ui_paths:\n    - paths: [ui/**]\n      recipes: [recipes/screen#header]\n  generated_acceptance:\n    - path: generated.json\n      recipes: [recipes/screen#header]\n";
 const CLASSIFICATION: &str = "Visual QA classification";
@@ -835,6 +835,7 @@ impl Rig {
             state: "SUCCESS".into(),
             issuer: Some("pair".into()),
             id: review["id"].as_u64(),
+            app_id: Some(REVIEWER_APP),
         }]);
     }
 
@@ -1010,7 +1011,8 @@ impl Rig {
     async fn store_passed_check(&self, name: &str) {
         let store = &self.daemon.core().store;
         let mut pull = store.get_pull(REPO, PR).await.unwrap().unwrap();
-        pull.checks_json = json!([{"name": name, "state": "SUCCESS"}]).to_string();
+        pull.checks_json =
+            json!([{"name": name, "state": "SUCCESS", "app_id": REVIEWER_APP}]).to_string();
         store.upsert_pull(pull).await.unwrap();
     }
 
@@ -1822,6 +1824,11 @@ fn a_late_arm_of_an_abandoned_head_keeps_the_unstored_arm_of_the_current_one() {
         rig.assert_owed_arms(0, "abandoned head").await;
 
         accept_ledger(&store).await;
+        let review = rig
+            .checks("Pair review")
+            .into_iter()
+            .find(|run| run["head_sha"] == current);
+        rig.report_approval_to_sync(&review.unwrap());
         rig.sync().await;
         rig.assert_mutations(1, None, "recovery");
         rig.assert_owed_arms(0, "recovery").await;

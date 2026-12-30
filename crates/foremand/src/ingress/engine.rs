@@ -19,7 +19,9 @@ pub(super) use self::pulls::{
     ConflictOutcome, HeadObservation, PullTransition, PullUpdate, VisualQaInputs,
 };
 pub use self::verification::is_required_check;
-pub(super) use self::verification::{CheckUpdate, PrHydrationUpdate, VerificationResult};
+pub(super) use self::verification::{
+    CheckSnapshot, CheckUpdate, PrHydrationUpdate, VerificationResult,
+};
 pub(crate) use self::verification::{
     decode_required_checks, pull_verification_gates, required_checks, verification_blocks_parking,
     wake_still_applies,
@@ -191,7 +193,10 @@ impl<'a> TrackerStateEngine<'a> {
         ) else {
             return Ok(Vec::new());
         };
-        if !pull.state.eq_ignore_ascii_case("open") || !wake_still_applies(&pull, &record, reason) {
+        let reviewer = self.ctx.core.reviewer_app_id();
+        if !pull.state.eq_ignore_ascii_case("open")
+            || !wake_still_applies(&pull, &record, reason, reviewer)
+        {
             return Ok(Vec::new());
         }
         self.ctx

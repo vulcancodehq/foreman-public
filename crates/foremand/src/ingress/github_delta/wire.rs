@@ -8,7 +8,7 @@ use crate::snapshot_builder::{
 };
 
 use super::super::commit_status_issuer;
-use super::{DeltaIssue, DeltaPull, SnapshotCheck};
+use super::{DeltaCheckRun, DeltaIssue, DeltaPull, SnapshotCheck};
 
 #[derive(Deserialize)]
 pub(super) struct WireNamed {
@@ -50,6 +50,8 @@ pub(super) struct WireGitRef {
 }
 #[derive(Deserialize)]
 pub(super) struct WireApp {
+    #[serde(default)]
+    pub(super) id: Option<u64>,
     #[serde(default)]
     pub(super) slug: Option<String>,
     #[serde(default)]
@@ -174,20 +176,41 @@ pub(super) struct WireFileContent {
     pub(super) size: Option<u64>,
 }
 
-pub(super) fn wire_check_to_snapshot(repo: &str, run: WireCheckRun) -> SnapshotCheck {
+pub(super) struct CommitCheck {
+    pub(super) check: SnapshotCheck,
+    pub(super) app_id: Option<u64>,
+}
+
+impl From<CommitCheck> for DeltaCheckRun {
+    fn from(CommitCheck { check, app_id }: CommitCheck) -> Self {
+        Self {
+            name: check.name,
+            state: check.state,
+            issuer: check.issuer,
+            id: check.job,
+            app_id,
+        }
+    }
+}
+
+pub(super) fn wire_check_to_commit_check(repo: &str, run: WireCheckRun) -> CommitCheck {
+    let app_id = run.app.as_ref().and_then(|app| app.id);
     let issuer = run
         .app
         .and_then(|a| a.slug.or(a.name))
         .filter(|s| !s.trim().is_empty());
     let urls = [run.html_url.as_deref(), run.details_url.as_deref()];
     let CheckLocation { run: run_id, url } = check_location(repo, urls);
-    SnapshotCheck {
-        name: run.name,
-        state: normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
-        issuer,
-        run: run_id,
-        job: run.id,
-        url,
+    CommitCheck {
+        check: SnapshotCheck {
+            name: run.name,
+            state: normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
+            issuer,
+            run: run_id,
+            job: run.id,
+            url,
+        },
+        app_id: app_id.filter(|&id| id != 0),
     }
 }
 

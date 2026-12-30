@@ -109,7 +109,7 @@ impl GitHubDeltaClient {
         &self,
         slug: &RepoSlug,
         head_sha: &str,
-    ) -> ForemandResult<Vec<SnapshotCheck>> {
+    ) -> ForemandResult<Vec<CommitCheck>> {
         let sha = sync_sha(head_sha, "check target")?;
         let (o, n, ps_str) = (slug.owner(), slug.name(), self.page_size.to_string());
         let base = format!("/repos/{o}/{n}/commits/{sha}/check-runs");
@@ -123,7 +123,7 @@ impl GitHubDeltaClient {
             checks.extend(
                 env.check_runs
                     .into_iter()
-                    .map(|run| wire_check_to_snapshot(slug.as_str(), run)),
+                    .map(|run| wire_check_to_commit_check(slug.as_str(), run)),
             );
             if count < self.page_size {
                 break;
@@ -131,7 +131,11 @@ impl GitHubDeltaClient {
             page += 1;
         }
 
-        checks.extend(self.read_commit_statuses(slug, &sha).await?);
+        let statuses = self.read_commit_statuses(slug, &sha).await?.into_iter();
+        checks.extend(statuses.map(|check| CommitCheck {
+            check,
+            app_id: None,
+        }));
         Ok(checks)
     }
 
@@ -333,6 +337,7 @@ impl TrackerDeltaClient for GitHubDeltaClient {
             for item in raw {
                 let sha = sync_sha(&item.sha, "default branch commit")?;
                 let checks = self.read_commit_checks(slug, &sha).await?;
+                let checks = checks.into_iter().map(|entry| entry.check).collect();
                 out.push(MainCommit { oid: sha, checks });
             }
             Ok(Some(out))

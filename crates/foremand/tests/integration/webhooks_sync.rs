@@ -126,6 +126,7 @@ struct MockDeltaState {
     pulls: Option<Vec<DeltaPull>>,
     pull_files: HashMap<(String, u64), Vec<String>>,
     pull_checks: HashMap<String, Vec<DeltaCheckRun>>,
+    checks_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     pull_reviews: HashMap<u64, Vec<DeltaReview>>,
     main_commits: Option<Vec<MainCommit>>,
     merge_state_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
@@ -165,6 +166,13 @@ impl MockDeltaClient {
             .unwrap()
             .gates
             .insert(repo.into(), IssueGate { entered, release });
+        (started, finish)
+    }
+    /// Holds the next read of a pull request's checks after GitHub has answered it.
+    fn gate_checks(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (finish, release) = oneshot::channel();
+        self.0.lock().unwrap().checks_gate = Some((entered, release));
         (started, finish)
     }
     fn set_files(&self, repo: &str, pr: u64, files: &[&str]) {
@@ -344,7 +352,16 @@ impl TrackerDeltaClient for MockDeltaClient {
     ) -> BoxFuture<'a, ForemandResult<Option<Vec<DeltaCheckRun>>>> {
         Box::pin(async move {
             self.check_read("checks")?;
-            Ok(self.0.lock().unwrap().pull_checks.get(head).cloned())
+            let (checks, gate) = {
+                let mut state = self.0.lock().unwrap();
+                let checks = state.pull_checks.get(head).cloned();
+                (checks, state.checks_gate.take())
+            };
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
+            Ok(checks)
         })
     }
 
@@ -2259,6 +2276,7 @@ async fn required_checks_pass_once_across_ingress_sources_even_with_optional_fai
             state: state.into(),
             issuer: Some("actions".into()),
             id: None,
+            app_id: None,
         });
     for sha in [&head, &next_head] {
         delta
@@ -2567,7 +2585,7 @@ fn review_parking_arms_the_current_head_and_respects_merge_gates() {
                 let check = || json!({
                     "action": "completed", "repository": { "full_name": name },
                     "check_run": { "name": "Pair review", "status": "completed", "conclusion": "success",
-                        "head_sha": head, "app": { "slug": "pair" }, "pull_requests": [{ "number": pr }] },
+                        "head_sha": head, "app": { "id": QA_REVIEWER_APP, "slug": "pair" }, "pull_requests": [{ "number": pr }] },
                 });
                 match case {
                     SnapshotPair | SnapshotRequired | SnapshotFailure => {
@@ -2581,6 +2599,7 @@ fn review_parking_arms_the_current_head_and_respects_merge_gates() {
                             state: (*state).into(),
                             issuer: None,
                             id: None,
+                            app_id: Some(QA_REVIEWER_APP),
                         }).collect();
                         delta.0.lock().unwrap().pull_checks.insert(head.clone(), checks);
                         wh.ok("check_suite", &format!("suite-{pr}"), json!({
@@ -2711,7 +2730,7 @@ async fn check_before_review(
         json!({
             "action": "completed", "repository": { "full_name": "acme/app" },
             "check_run": { "name": name, "status": "completed", "conclusion": conclusion,
-                "head_sha": sha, "app": { "slug": "pair" }, "pull_requests": [{ "number": pr }] },
+                "head_sha": sha, "app": { "id": QA_REVIEWER_APP, "slug": "pair" }, "pull_requests": [{ "number": pr }] },
         })
     };
     wh.ok(
@@ -2881,7 +2900,7 @@ async fn review_parking_finishes_on_github_merge_webhook_or_catchup() {
         wh.ok("check_run", &format!("review-{pr}"), json!({
             "action": "completed", "repository": { "full_name": "acme/app" },
             "check_run": { "name": "Pair review", "status": "completed", "conclusion": "success",
-                "head_sha": head, "app": { "slug": "pair" }, "pull_requests": [{ "number": pr }] },
+                "head_sha": head, "app": { "id": QA_REVIEWER_APP, "slug": "pair" }, "pull_requests": [{ "number": pr }] },
         })).await;
 
         let pull = get_pull(&daemon, pr).await;
@@ -3364,7 +3383,7 @@ async fn a_deliberate_disarm_holds_until_the_pr_is_armed_or_a_new_head_is_approv
         wh.ok("check_run", &format!("review-{pr}"), json!({
             "action": "completed", "repository": { "full_name": name },
             "check_run": { "name": "Pair review", "status": "completed", "conclusion": "success",
-                "head_sha": head, "app": { "slug": "pair" }, "pull_requests": [{ "number": pr }] },
+                "head_sha": head, "app": { "id": QA_REVIEWER_APP, "slug": "pair" }, "pull_requests": [{ "number": pr }] },
         }))
         .await;
         let armed = github.write_count() > 0;
@@ -3459,7 +3478,9 @@ fn every_pr() -> RearmParams {
 
 #[tokio::test]
 async fn a_sweep_arms_a_head_newer_than_the_disarm_only_once_it_is_approved() {
-    let check = |state: &str| json!([{ "name": "Pair review", "state": state }]).to_string();
+    let run =
+        |app: u64, state: &str| json!({ "name": "Pair review", "app_id": app, "state": state });
+    let check = |state: &str| json!([run(QA_REVIEWER_APP, state)]).to_string();
     let changes = json!([{ "id": 7, "author": "human", "state": "changes_requested" }]).to_string();
     let none = || "[]".to_owned();
     for (case, stored_at_new_head, checks, reviews, expected) in [
@@ -3477,6 +3498,38 @@ async fn a_sweep_arms_a_head_newer_than_the_disarm_only_once_it_is_approved() {
             check("FAILURE"),
             none(),
             RearmAction::Skipped,
+        ),
+        (
+            "approval by another App",
+            true,
+            json!([run(9, "SUCCESS")]).to_string(),
+            none(),
+            RearmAction::Skipped,
+        ),
+        (
+            "approval without an App",
+            true,
+            json!([{ "name": "Pair review", "state": "SUCCESS" }]).to_string(),
+            none(),
+            RearmAction::Skipped,
+        ),
+        (
+            "conflicting runs",
+            true,
+            json!([
+                run(QA_REVIEWER_APP, "FAILURE"),
+                run(QA_REVIEWER_APP, "SUCCESS")
+            ])
+            .to_string(),
+            none(),
+            RearmAction::Skipped,
+        ),
+        (
+            "approval beside a failure by another App",
+            true,
+            json!([run(QA_REVIEWER_APP, "SUCCESS"), run(9, "FAILURE")]).to_string(),
+            none(),
+            RearmAction::Armed,
         ),
         (
             "changes requested",
@@ -3787,7 +3840,9 @@ impl PullOrderingRig {
         let pull = change.before(PullRecord {
             branch: format!("feat/{pr}-example"),
             closing_issues: vec![pr],
-            checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.into(),
+            checks_json:
+                json!([{ "name": "Pair review", "state": "SUCCESS", "app_id": QA_REVIEWER_APP }])
+                    .to_string(),
             updated_at,
             ..make_pull("acme/app", pr, &format!("{pr:040x}"), &"b".repeat(40))
         });
@@ -5355,7 +5410,7 @@ async fn out_of_order_check_run_deliveries_preserve_the_latest_run() {
             "repository": { "full_name": "acme/app" },
             "check_run": {
                 "id": id, "name": "Pair review", "head_sha": head, "status": status,
-                "conclusion": conclusion, "app": { "slug": "pair" },
+                "conclusion": conclusion, "app": { "id": QA_REVIEWER_APP, "slug": "pair" },
                 "pull_requests": [{ "number": number }]
             }
         })
@@ -5369,7 +5424,7 @@ async fn out_of_order_check_run_deliveries_preserve_the_latest_run() {
         &checks_path,
         json!({ "check_runs": [{
             "id": 100, "name": "Pair review", "status": "completed",
-            "conclusion": "success", "app": { "slug": "pair" }
+            "conclusion": "success", "app": { "id": QA_REVIEWER_APP, "slug": "pair" }
         }] }),
     )
     .await;
@@ -5493,7 +5548,7 @@ async fn out_of_order_check_run_deliveries_preserve_the_latest_run() {
             serde_json::from_str(&get_pull(&daemon, number).await.checks_json).unwrap();
         assert_eq!(
             stored,
-            json!([{ "id": expected_id, "name": "Pair review", "issuer": "pair", "state": expected_state }]),
+            json!([{ "id": expected_id, "name": "Pair review", "issuer": "pair", "app_id": QA_REVIEWER_APP, "state": expected_state }]),
             "{delivery}"
         );
     }
@@ -5501,7 +5556,7 @@ async fn out_of_order_check_run_deliveries_preserve_the_latest_run() {
     gh.get(
         &checks_path,
         json!({ "check_runs": [{
-            "id": 300, "name": "Pair review", "status": "queued", "app": { "slug": "pair" }
+            "id": 300, "name": "Pair review", "status": "queued", "app": { "id": QA_REVIEWER_APP, "slug": "pair" }
         }] }),
     )
     .await;
@@ -5509,9 +5564,266 @@ async fn out_of_order_check_run_deliveries_preserve_the_latest_run() {
     let stored: Value = serde_json::from_str(&get_pull(&daemon, number).await.checks_json).unwrap();
     assert_eq!(
         stored,
-        json!([{ "id": 300, "name": "Pair review", "issuer": "pair", "state": "PENDING" }])
+        json!([{ "id": 300, "name": "Pair review", "issuer": "pair", "app_id": QA_REVIEWER_APP, "state": "PENDING" }])
     );
     daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_or_unnumbered_run_never_replaces_a_newer_review() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start_ingress_test(&tmp, Arc::new(MockDeltaClient::new())).await;
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let run = |id: Option<u64>, app: Option<u64>, state: &str| {
+        let mut run = json!({ "name": "Pair review", "issuer": "pair", "state": state });
+        for (key, value) in [("id", id), ("app_id", app)] {
+            if let Some(value) = value {
+                run[key] = json!(value);
+            }
+        }
+        run
+    };
+    let reviewer = Some(QA_REVIEWER_APP);
+    let legacy = run(Some(200), None, "FAILURE");
+    let failed = run(Some(200), reviewer, "FAILURE");
+    let passed = |id| run(id, reviewer, "SUCCESS");
+    let foreign = QA_REVIEWER_APP + 1;
+    for (number, (case, stored, (id, app), expected)) in [
+        (
+            "late",
+            vec![legacy.clone()],
+            (Some(100), QA_REVIEWER_APP),
+            vec![legacy.clone(), passed(Some(100))],
+        ),
+        (
+            "late, stored beside the newer run",
+            vec![run(Some(100), None, "FAILURE"), legacy.clone()],
+            (Some(100), QA_REVIEWER_APP),
+            vec![passed(Some(100)), legacy.clone()],
+        ),
+        (
+            "same",
+            vec![legacy.clone()],
+            (Some(200), QA_REVIEWER_APP),
+            vec![passed(Some(200))],
+        ),
+        (
+            "newer",
+            vec![legacy.clone()],
+            (Some(300), QA_REVIEWER_APP),
+            vec![legacy.clone(), passed(Some(300))],
+        ),
+        (
+            "no ID, legacy",
+            vec![legacy.clone()],
+            (None, QA_REVIEWER_APP),
+            vec![legacy.clone(), passed(None)],
+        ),
+        (
+            "no ID",
+            vec![failed.clone()],
+            (None, QA_REVIEWER_APP),
+            vec![failed.clone()],
+        ),
+        (
+            "another App, legacy",
+            vec![passed(Some(100)), legacy.clone()],
+            (Some(300), foreign),
+            vec![
+                passed(Some(100)),
+                legacy.clone(),
+                run(Some(300), Some(foreign), "SUCCESS"),
+            ],
+        ),
+        (
+            "another App",
+            vec![failed.clone()],
+            (Some(300), foreign),
+            vec![failed.clone(), run(Some(300), Some(foreign), "SUCCESS")],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = number as u64 + 1;
+        let head = format!("{number:040x}");
+        let mut pull = make_pull("acme/app", number, &head, &"a".repeat(40));
+        pull.checks_json = json!(stored).to_string();
+        daemon.core().store.upsert_pull(pull).await.unwrap();
+        let delivery = json!({
+            "action": "completed", "repository": { "full_name": "acme/app" },
+            "check_run": { "id": id, "name": "Pair review", "head_sha": head,
+                "status": "completed", "conclusion": "success",
+                "app": { "id": app, "slug": "pair" },
+                "pull_requests": [{ "number": number }] }
+        });
+        wh.ok("check_run", case, delivery).await;
+        let checks: Value =
+            serde_json::from_str(&get_pull(&daemon, number).await.checks_json).unwrap();
+        assert_eq!(checks, json!(expected), "{case}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fetched_check_list_applies_only_without_an_update_during_the_fetch() {
+    const CHECK_FETCHES: usize = 3;
+    let tmp = TempDir::new().unwrap();
+    let delta = Arc::new(MockDeltaClient::new());
+    let daemon = start_ingress_test(&tmp, delta.clone()).await;
+    let store = &daemon.core().store;
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let run = |id: u64, name: &str, state: &str| json!({ "name": name, "state": state, "issuer": "pair", "id": id, "app_id": QA_REVIEWER_APP });
+    let review = |state| run(200, "Pair review", state);
+    let older = run(100, "Pair review", "FAILURE");
+    let rerequested = (200, "Pair review", "rerequested");
+    let completed = (200, "Pair review", "completed");
+    let unrelated = (300, "CI", "completed");
+    let approved = run(100, "Pair review", "SUCCESS");
+    let passed_ci = run(300, "CI", "SUCCESS");
+    let cases = [
+        (
+            "rerequested",
+            vec![review("SUCCESS")],
+            vec![review("SUCCESS"), older],
+            (1, vec![rerequested]),
+            vec![review("PENDING")],
+            vec![review("PENDING")],
+        ),
+        (
+            "passed and rerequested",
+            vec![review("PENDING")],
+            vec![review("SUCCESS")],
+            (1, vec![completed, rerequested]),
+            vec![review("PENDING")],
+            vec![review("PENDING")],
+        ),
+        (
+            "rerequested while pending",
+            vec![review("PENDING")],
+            vec![review("SUCCESS")],
+            (CHECK_FETCHES, vec![rerequested]),
+            vec![review("SUCCESS")],
+            vec![review("PENDING")],
+        ),
+        (
+            "another check completed",
+            vec![approved.clone()],
+            vec![review("FAILURE")],
+            (1, vec![unrelated]),
+            vec![review("FAILURE"), passed_ci.clone()],
+            vec![review("FAILURE"), passed_ci.clone()],
+        ),
+        (
+            "another check completed each time",
+            vec![approved.clone()],
+            vec![review("FAILURE")],
+            (CHECK_FETCHES, vec![unrelated]),
+            vec![review("FAILURE")],
+            vec![approved, passed_ci],
+        ),
+        (
+            "no update",
+            vec![review("PENDING")],
+            vec![review("SUCCESS")],
+            (1, vec![]),
+            vec![],
+            vec![review("SUCCESS")],
+        ),
+        (
+            "no update, renamed run",
+            vec![run(200, "CI", "FAILURE")],
+            vec![run(200, "Build", "FAILURE")],
+            (1, vec![]),
+            vec![],
+            vec![run(200, "Build", "FAILURE")],
+        ),
+    ];
+    let cases = [true, false]
+        .into_iter()
+        .flat_map(|sync| cases.iter().map(move |case| (sync, case)));
+    let mut wrong = Vec::new();
+    for (number, (sync, (case, stored, fetched, (fetches, during), later, expected))) in
+        (1_u64..).zip(cases)
+    {
+        let case = format!("{case}, sync: {sync}");
+        let head = format!("{number:040x}");
+        let mut pull = make_pull("acme/app", number, &head, &"a".repeat(40));
+        pull.checks_json = json!(stored).to_string();
+        pull.reviews_json =
+            json!([{ "id": 1, "author": "ann", "state": "changes_requested" }]).to_string();
+        store.upsert_pull(pull).await.unwrap();
+        let (mut entered, mut release) = delta.gate_checks();
+        {
+            let mut github = delta.0.lock().unwrap();
+            let fetched = serde_json::from_value(json!(fetched)).unwrap();
+            github.pull_checks.insert(head.clone(), fetched);
+            let reviews = json!([{ "id": 1, "author": "ann", "state": "approved" }]);
+            let reviews = serde_json::from_value(reviews).unwrap();
+            github.pull_reviews.insert(number, reviews);
+        }
+        let refresh = async {
+            if sync {
+                sync_watch_repo(&daemon).await;
+                None
+            } else {
+                let suite = json!({
+                    "action": "completed", "repository": { "full_name": "acme/app" },
+                    "check_suite": { "head_sha": head, "pull_requests": [{ "number": number }] }
+                });
+                let delivery = format!("suite-{number}");
+                let answer = wh.ok("check_suite", &delivery, suite).await;
+                Some(answer["detail"]["refreshed_prs"].clone())
+            }
+        };
+        tokio::pin!(refresh);
+        for fetch in 1..=*fetches {
+            tokio::select! {
+                _ = &mut refresh => panic!("{case}: fetch {fetch} did not start"),
+                started = &mut entered => started.unwrap(),
+            }
+            for (id, name, action) in during {
+                let delivery = json!({
+                    "action": action, "repository": { "full_name": "acme/app" },
+                    "check_run": { "id": id, "name": name, "head_sha": head,
+                        "status": "completed", "conclusion": "success",
+                        "app": { "id": QA_REVIEWER_APP, "slug": "pair" },
+                        "pull_requests": [{ "number": number }] }
+                });
+                wh.ok("check_run", &format!("{action}-{number}-{fetch}"), delivery)
+                    .await;
+            }
+            if !during.is_empty() {
+                let later = serde_json::from_value(json!(later)).unwrap();
+                let mut github = delta.0.lock().unwrap();
+                github.pull_checks.insert(head.clone(), later);
+            }
+            let next = (fetch < *fetches).then(|| delta.gate_checks());
+            release.send(()).unwrap();
+            let Some(next) = next else { break };
+            (entered, release) = next;
+        }
+        let contested = *fetches == CHECK_FETCHES;
+        if let Some(refreshed) = refresh.await {
+            let applied = if contested {
+                json!([])
+            } else {
+                json!([number])
+            };
+            assert_eq!(refreshed, applied, "{case}");
+        }
+        let mut pull = get_pull(&daemon, number).await;
+        let checks: Value = serde_json::from_str(&pull.checks_json).unwrap();
+        if checks != json!(expected) {
+            wrong.push(format!("{case}: {checks}"));
+        }
+        let cleared = pull.reviews_json.contains("approved");
+        assert_eq!(cleared, sync && !contested, "{case}");
+        pull.state = "closed".into();
+        store.upsert_pull(pull).await.unwrap();
+    }
+    daemon.shutdown().await.unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
@@ -5539,6 +5851,7 @@ async fn same_named_check_runs_update_independently_after_a_snapshot() {
                 state: state.into(),
                 issuer: Some("actions".into()),
                 id: Some(id),
+                app_id: None,
             });
             delta
                 .0
@@ -5645,6 +5958,7 @@ async fn start_ingress_test_with_provenance(
         )))
         .with_delta_client(delta)
         .with_reviewer_provenance(provenance)
+        .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
         .start()
         .await
         .unwrap();
@@ -6562,6 +6876,7 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
             .with_broker(Arc::new(InMemoryBrokerClient::new()))
             .with_clock(AtomicClock::arc(BOOT_NOW))
             .with_sidecar_endpoints(endpoints.clone())
+            .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
             .start()
     };
     let daemon = start().await.unwrap();
@@ -6574,7 +6889,9 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
     for pr in 7..=12 {
         let mut pull = make_pull("acme/app", pr, &"a".repeat(40), "base");
         let review = if pr == 12 { "in_progress" } else { "failure" };
-        pull.checks_json = json!([{"name": "Pair review", "state": review}]).to_string();
+        pull.checks_json =
+            json!([{"name": "Pair review", "state": review, "app_id": QA_REVIEWER_APP}])
+                .to_string();
         daemon.core().store.upsert_pull(pull).await.unwrap();
     }
     daemon.trigger_watch_tick().await.unwrap();
@@ -7858,6 +8175,7 @@ fn check_run(name: &str, state: &str) -> DeltaCheckRun {
         state: state.into(),
         issuer: None,
         id: None,
+        app_id: None,
     }
 }
 
@@ -8922,7 +9240,7 @@ async fn an_incomplete_workflow_keeps_the_release_source_and_owes_a_recovery() {
     rig.daemon.shutdown().await.unwrap();
 }
 
-const QA_REVIEWER_APP: u64 = 2001;
+const QA_REVIEWER_APP: u64 = foremand::test_support::REVIEWER_APP_ID;
 
 fn start_visual_qa_mock(github: Arc<MockTrackerClient>) -> MockUnixRpcServer {
     github.state().foreman_app_id = Some(1001);
@@ -9493,7 +9811,8 @@ fn opened_non_ui_pull_publishes_visual_classification() {
                 wh.ok("check_run", "pair-success", json!({
                     "action": "completed", "repository": {"full_name": "acme/app"},
                     "check_run": { "name": "Pair review", "head_sha": head, "status": "completed",
-                        "conclusion": "success", "pull_requests": [{"number": pr}] },
+                        "conclusion": "success", "app": {"id": QA_REVIEWER_APP},
+                        "pull_requests": [{"number": pr}] },
                 })).await;
             } else {
                 github.state().check_runs.push(json!({
@@ -9660,6 +9979,7 @@ fn pair_review_backfills_visual_qa_at_live_pull_base() {
                 state: "SUCCESS".into(),
                 issuer: None,
                 id: None,
+                app_id: Some(QA_REVIEWER_APP),
             }])
             .unwrap();
             store.upsert_pull(pull).await.unwrap();
@@ -9710,7 +10030,8 @@ fn pair_review_backfills_visual_qa_at_live_pull_base() {
                 json!({
                     "action": "completed", "repository": {"full_name": "acme/app"},
                     "check_run": {"name": "Pair review", "head_sha": head, "status": "completed",
-                        "conclusion": "success", "pull_requests": [{"number": pr}]},
+                        "conclusion": "success", "app": {"id": QA_REVIEWER_APP},
+                        "pull_requests": [{"number": pr}]},
                 }),
             )
             .await;
@@ -10444,6 +10765,20 @@ async fn ui_assessment_waits_for_current_pair_approval_and_cancels_stale_heads()
 
     rig.github.clear();
     rig.record_pair_review(&third, 5, QA_REVIEWER_APP, Some("success"));
+    let suite = json!({
+        "action": "completed", "repository": {"full_name": "acme/app"},
+        "check_suite": {"head_sha": third, "pull_requests": [{"number": QA_PR}]},
+    });
+    let spoofed = json!([{ "id": 5, "name": "Pair review", "state": "SUCCESS", "app_id": 9999 }]);
+    rig.delta
+        .0
+        .lock()
+        .unwrap()
+        .pull_checks
+        .insert(third.clone(), serde_json::from_value(spoofed).unwrap());
+    wh.ok("check_suite", "spoofed-suite", suite.clone()).await;
+    assert!(!rig.checked_head_repository());
+    rig.assert_no_qa_dispatch();
     rig.delta.0.lock().unwrap().pull_checks.insert(
         third.clone(),
         vec![DeltaCheckRun {
@@ -10451,17 +10786,39 @@ async fn ui_assessment_waits_for_current_pair_approval_and_cancels_stale_heads()
             state: "SUCCESS".into(),
             issuer: Some("pair".into()),
             id: Some(5),
+            app_id: Some(QA_REVIEWER_APP),
         }],
     );
-    wh.ok(
-        "check_suite",
-        "ui-suite-completed",
-        json!({
-            "action": "completed", "repository": {"full_name": "acme/app"},
-            "check_suite": {"head_sha": third, "pull_requests": [{"number": QA_PR}]},
-        }),
-    )
-    .await;
+    let pending = rig.record_pair_review(&third, 5, QA_REVIEWER_APP, None);
+    let rerequested = json!({
+        "action": "rerequested", "repository": {"full_name": "acme/app"}, "check_run": pending,
+    });
+    let (entered, release) = rig.delta.gate_checks();
+    let refresh = wh.ok("check_suite", "stale-suite", suite.clone());
+    tokio::pin!(refresh);
+    tokio::select! {
+        _ = &mut refresh => panic!("the refresh did not fetch the checks"),
+        entered = entered => entered.unwrap(),
+    }
+    wh.ok("check_run", "rerequested-during-fetch", rerequested)
+        .await;
+    rig.record_pair_review(&third, 5, QA_REVIEWER_APP, Some("success"));
+    let approved = {
+        let mut github = rig.delta.0.lock().unwrap();
+        let checks = github.pull_checks.get_mut(&third).unwrap();
+        let approved = checks.clone();
+        checks[0].state = "PENDING".into();
+        approved
+    };
+    release.send(()).unwrap();
+    refresh.await;
+    assert!(!rig.checked_head_repository());
+    rig.assert_no_qa_dispatch();
+    {
+        let mut github = rig.delta.0.lock().unwrap();
+        github.pull_checks.insert(third.clone(), approved);
+    }
+    wh.ok("check_suite", "ui-suite-completed", suite).await;
     assert!(rig.checked_head_repository());
     let third_run = rig.assessment(&third).await;
     assert_eq!(third_run["head_sha"], third);
@@ -10481,6 +10838,7 @@ async fn ui_assessment_waits_for_current_pair_approval_and_cancels_stale_heads()
             state: "SUCCESS".into(),
             issuer: Some("pair".into()),
             id: Some(6),
+            app_id: Some(QA_REVIEWER_APP),
         }],
     );
     rig.delta.0.lock().unwrap().pulls = Some(vec![DeltaPull {

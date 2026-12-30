@@ -28,6 +28,7 @@ use foreman_qad::rpc::{ERR_BROKER_ERROR, ERR_FORBIDDEN};
 use foreman_qad::secrecy::SecretString;
 use foreman_qad::service::{QadServer, QadService};
 use foreman_test_support::{FakeCapabilityBroker, FixedClock, make_seeded_png, rpc_ok};
+use foremand::test_support::{MockTrackerClient, REVIEWER_APP_ID};
 use foremand::{ForemandBuilder, InMemoryBrokerClient, SidecarEndpoints};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -572,6 +573,7 @@ async fn assert_gate_watch_round_trip(root: &Path, mock_gh: &MockServer, founder
     let daemon = ForemandBuilder::new(cfg)
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(FixedClock::arc(now))
+        .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
         .with_sidecar_endpoints(SidecarEndpoints {
             diag: root.join("diag.sock"),
             qa_founder: founder_sock.to_owned(),
@@ -587,7 +589,8 @@ async fn assert_gate_watch_round_trip(root: &Path, mock_gh: &MockServer, founder
     )
     .await;
     let mut pull = make_pull("acme/app", 7, HEAD_SHA, BASE_SHA);
-    pull.checks_json = json!([{"name": "Pair review", "state": "SUCCESS"}]).to_string();
+    pull.checks_json =
+        json!([{"name": "Pair review", "state": "SUCCESS", "app_id": REVIEWER_APP_ID}]).to_string();
     daemon.core().store.upsert_pull(pull).await.unwrap();
     let initial = rpc_ok(founder_sock, "qa.watch_events", json!({})).await;
     let initial = initial.as_array().unwrap();

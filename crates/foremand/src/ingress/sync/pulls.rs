@@ -1,20 +1,34 @@
 use std::collections::HashSet;
 
 use foreman_git::RepoSlug;
+use foreman_store::sidecar::OwedFollowUp;
 use foreman_store::{PullRecord, RepoRecord};
 
 use crate::error::ForemandResult;
 use crate::snapshot_builder::extract_closing_issues;
 
-use super::super::DeltaPull;
-use super::super::engine::{HeadObservation, PrHydrationUpdate, PullUpdate, VerificationResult};
+use super::super::engine::{
+    CheckSnapshot, HeadObservation, PrHydrationUpdate, PullUpdate, VerificationResult,
+};
 use super::super::pr_check::schedule_pr_check;
 use super::super::visual_qa::{
     PullPass, VisualQaTrigger, cancel_closed_visual_qa, settle_with_visual_qa,
 };
 use super::super::watch::WatchSource;
+use super::super::{DeltaPull, TrackerDeltaClient};
 use super::super::{is_zero_sha, sync_sha};
 use super::{DeltaFetchOutcome, DeltaSyncer, SyncContext, SyncPass};
+
+const CHECK_FETCH_ATTEMPTS: usize = 3;
+
+#[derive(Default)]
+struct RefreshedVerification {
+    checks_read: bool,
+    visual_qa_due: bool,
+    owed: Vec<OwedFollowUp>,
+    checks_changed: usize,
+    reviews_changed: usize,
+}
 
 #[derive(Default)]
 pub(super) struct SyncPullsOutcome {
@@ -128,7 +142,6 @@ impl DeltaSyncer {
         let name = slug.as_str();
         let core = &ctx.core;
         let cached = core.store.list_pr_files_for_repo(name).await?;
-        let tracker = ctx.tracker();
         for pr in pulls {
             let visual_trigger = if refresh_files
                 || cached
@@ -144,43 +157,17 @@ impl DeltaSyncer {
             } else {
                 VisualQaTrigger::Backfill
             };
-            let checks = if pr.head_sha.is_empty() {
-                None
-            } else {
-                self.client.fetch_pull_checks(slug, &pr.head_sha).await?
-            };
-            let reviews = self.client.fetch_pull_reviews(slug, pr.number).await?;
-            let mut follow_ups = Vec::new();
-            if checks.is_some() || reviews.is_some() {
-                let applied = tracker
-                    .apply_pr_checks_and_reviews(
-                        repo,
-                        pr.number,
-                        PrHydrationUpdate {
-                            head_sha: &pr.head_sha,
-                            checks,
-                            reviews,
-                        },
-                    )
+            let refreshed =
+                refresh_verification(&*self.client, ctx, repo, (pr.number, &pr.head_sha), true)
                     .await?;
-                if let VerificationResult::Applied {
-                    owed,
-                    checks_changed,
-                    reviews_changed,
-                    ..
-                } = applied
-                {
-                    follow_ups = owed;
-                    pass.found.add("checks_changed", checks_changed.into());
-                    pass.found.add("reviews_changed", reviews_changed.into());
-                }
-            }
+            pass.found.add("checks_changed", refreshed.checks_changed);
+            pass.found.add("reviews_changed", refreshed.reviews_changed);
             let visual_pass = PullPass {
                 pr: pr.number,
                 head: &pr.head_sha,
                 trigger: visual_trigger,
             };
-            settle_with_visual_qa(ctx, repo, visual_pass, &follow_ups).await;
+            settle_with_visual_qa(ctx, repo, visual_pass, &refreshed.owed).await;
         }
         Ok(())
     }
@@ -193,44 +180,83 @@ impl DeltaSyncer {
         pr_number: u64,
         head_sha: &str,
     ) -> ForemandResult<bool> {
-        let slug = RepoSlug::parse(&repo.repo)?.canonical();
-        let Some(checks) = self.foreground.fetch_pull_checks(&slug, head_sha).await? else {
-            return Ok(false);
+        let refreshed =
+            refresh_verification(&*self.foreground, ctx, repo, (pr_number, head_sha), false)
+                .await?;
+        if refreshed.visual_qa_due {
+            let pass = PullPass {
+                pr: pr_number,
+                head: head_sha,
+                trigger: VisualQaTrigger::Backfill,
+            };
+            settle_with_visual_qa(ctx, repo, pass, &refreshed.owed).await;
+        } else {
+            let tracker = ctx.tracker();
+            tracker.settle_all(&repo.repo, &refreshed.owed).await;
+        }
+        Ok(refreshed.checks_read)
+    }
+}
+
+/// Fetches again while another check update makes the fetched checks stale. After the last
+/// attempt it leaves them to a recovery sync.
+async fn refresh_verification(
+    client: &dyn TrackerDeltaClient,
+    ctx: &SyncContext,
+    repo: &RepoRecord,
+    (pr_number, head_sha): (u64, &str),
+    with_reviews: bool,
+) -> ForemandResult<RefreshedVerification> {
+    let slug = RepoSlug::parse(&repo.repo)?.canonical();
+    let mut refreshed = RefreshedVerification::default();
+    for _ in 0..CHECK_FETCH_ATTEMPTS {
+        let checks = if head_sha.is_empty() {
+            None
+        } else {
+            let fence = ctx.core.check_fence(slug.as_str(), pr_number).await?;
+            let checks = client.fetch_pull_checks(&slug, head_sha).await?;
+            checks.map(|checks| CheckSnapshot { fence, checks })
         };
-        let pair_review_passed = checks.iter().any(|check| {
-            check.name == "Pair review" && check.state.eq_ignore_ascii_case("success")
-        });
+        let reviews = if with_reviews {
+            client.fetch_pull_reviews(&slug, pr_number).await?
+        } else {
+            None
+        };
+        let checks_read = checks.is_some();
+        if !checks_read && reviews.is_none() {
+            return Ok(refreshed);
+        }
+        let update = PrHydrationUpdate {
+            head_sha,
+            checks,
+            reviews,
+        };
         let tracker = ctx.tracker();
-        let result = tracker
-            .apply_pr_checks_and_reviews(
-                repo,
-                pr_number,
-                PrHydrationUpdate {
-                    head_sha,
-                    checks: Some(checks),
-                    reviews: None,
-                },
-            )
-            .await?;
-        if let VerificationResult::Applied {
+        let applied = tracker.apply_pr_checks_and_reviews(repo, pr_number, update);
+        let VerificationResult::Applied {
             owed,
             checks_passed,
+            pair_review_approved,
+            checks_changed,
+            reviews_changed,
+            stale_checks_dropped,
             ..
-        } = result
-        {
-            if checks_passed || pair_review_passed {
-                let pass = PullPass {
-                    pr: pr_number,
-                    head: head_sha,
-                    trigger: VisualQaTrigger::Backfill,
-                };
-                settle_with_visual_qa(ctx, repo, pass, &owed).await;
-            } else {
-                tracker.settle_all(&repo.repo, &owed).await;
-            }
+        } = applied.await?
+        else {
+            refreshed.checks_read = checks_read;
+            return Ok(refreshed);
+        };
+        refreshed.owed.extend(owed);
+        refreshed.checks_changed += usize::from(checks_changed);
+        refreshed.reviews_changed += usize::from(reviews_changed);
+        if !stale_checks_dropped {
+            refreshed.checks_read = checks_read;
+            refreshed.visual_qa_due = checks_passed || pair_review_approved;
+            return Ok(refreshed);
         }
-        Ok(true)
     }
+    ctx.owe_recovery(&repo.repo);
+    Ok(refreshed)
 }
 
 fn pull_change(fetched: &DeltaPull, stored: Option<&PullRecord>) -> Option<&'static str> {

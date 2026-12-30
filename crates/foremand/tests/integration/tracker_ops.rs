@@ -28,8 +28,8 @@ use foreman_store::{
 use foreman_test_support::AtomicClock as TestClock;
 use foremand::admin::{handle_authority_grant, handle_lint};
 use foremand::test_support::{
-    InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, RecordedCall,
-    complete_repo_catalog, seed_repo_catalog, test_daemon_config,
+    InMemoryReviewerProvenance, MockIssue, MockPull, MockTrackerClient, REVIEWER_APP_ID,
+    RecordedCall, complete_repo_catalog, seed_repo_catalog, test_daemon_config,
 };
 use foremand::tracker_ops::{
     handle_decide, handle_design, handle_disarm, handle_hold, handle_issue_intake,
@@ -644,6 +644,9 @@ enum LiveCheck {
     NonCompletedPass,
     CompletedWithoutConclusion,
     Failed,
+    OtherAppFailed,
+    OtherAppPassed,
+    PairReviewStatusPassed,
     BlankName,
     StatusPass,
     StatusPending,
@@ -800,6 +803,27 @@ fn clean_status_cases() -> Vec<(&'static str, serde_json::Value, bool, i32, Live
             LiveCheck::Failed,
         ),
         (
+            "a failed review of another App is ignored",
+            json!([github_clean]),
+            true,
+            EXIT_OK,
+            LiveCheck::OtherAppFailed,
+        ),
+        (
+            "a passed review of another App is no approval",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::OtherAppPassed,
+        ),
+        (
+            "a commit status is no approval",
+            json!([github_clean]),
+            false,
+            EXIT_USAGE_OR_ERROR,
+            LiveCheck::PairReviewStatusPassed,
+        ),
+        (
             "blank required check name is ignored",
             json!([github_clean]),
             false,
@@ -873,49 +897,55 @@ fn clean_status_cases() -> Vec<(&'static str, serde_json::Value, bool, i32, Live
 }
 
 fn seed_live_check(writer: &MockTrackerClient, head: &str, live: LiveCheck) {
-    let push_run = |name: &str, status: &str, conclusion: Option<&str>| {
-        writer.state().check_runs.push(json!({
+    let push_run = |app: u64, name: &str, status: &str, conclusion: Option<&str>| {
+        let mut state = writer.state();
+        let id = 900 + state.check_runs.len();
+        state.check_runs.push(json!({
+            "id": id,
             "name": name,
             "head_sha": head,
             "status": status,
             "conclusion": conclusion,
+            "app": { "id": app },
         }));
     };
-    match live {
-        LiveCheck::PairReviewPass => writer.seed_pair_review(head, "success", ""),
-        LiveCheck::Missing => {}
-        LiveCheck::Pending => push_run("Pair review", "in_progress", None),
-        LiveCheck::PendingWithConclusion => {
-            push_run("Pair review", "in_progress", Some("success"));
-        }
-        LiveCheck::NonCompletedPass => push_run("Pair review", "success", None),
-        LiveCheck::CompletedWithoutConclusion => push_run("Pair review", "completed", None),
-        LiveCheck::Failed => push_run("Pair review", "completed", Some("failure")),
-        LiveCheck::BlankName => push_run(" ", "completed", Some("success")),
-        LiveCheck::StatusPass => seed_commit_status(writer, head, "success"),
-        LiveCheck::StatusPending => seed_commit_status(writer, head, "pending"),
-        LiveCheck::UnsupportedStatus => seed_commit_status(writer, head, "skipped"),
-        LiveCheck::MalformedStatus => {
-            writer.seed_pair_review(head, "success", "");
-            writer
-                .state()
-                .commit_statuses
-                .insert(head.to_owned(), vec![json!({"context": "Pair review"})]);
-        }
-        LiveCheck::StatusNotFound
-        | LiveCheck::MalformedStatusEnvelope
-        | LiveCheck::StatusReadError => {
-            writer.seed_pair_review(head, "success", "");
-        }
-        LiveCheck::CheckReadError | LiveCheck::MalformedCheckEnvelope => {}
+    let review = |status: &str, conclusion: Option<&str>| {
+        push_run(REVIEWER_APP_ID, "Pair review", status, conclusion);
+    };
+    let seed_status = |status: serde_json::Value| {
+        let mut state = writer.state();
+        state.commit_statuses.insert(head.to_owned(), vec![status]);
+    };
+    let ci_status = match live {
+        LiveCheck::StatusPass => Some(json!({"context": "CI", "state": "success"})),
+        LiveCheck::StatusPending => Some(json!({"context": "CI", "state": "pending"})),
+        LiveCheck::UnsupportedStatus => Some(json!({"context": "CI", "state": "skipped"})),
+        LiveCheck::MalformedStatus => Some(json!({"context": "CI"})),
+        _ => None,
+    };
+    if let Some(status) = ci_status {
+        writer.seed_pair_review(head, "success", "");
+        return seed_status(status);
     }
-}
-
-fn seed_commit_status(writer: &MockTrackerClient, head: &str, state: &str) {
-    writer.state().commit_statuses.insert(
-        head.to_owned(),
-        vec![json!({"context": "Pair review", "state": state})],
-    );
+    push_run(1, "CI", "completed", Some("success"));
+    match live {
+        LiveCheck::Missing | LiveCheck::CheckReadError | LiveCheck::MalformedCheckEnvelope => {}
+        LiveCheck::Pending => review("in_progress", None),
+        LiveCheck::PendingWithConclusion => review("in_progress", Some("success")),
+        LiveCheck::NonCompletedPass => review("success", None),
+        LiveCheck::CompletedWithoutConclusion => review("completed", None),
+        LiveCheck::Failed => review("completed", Some("failure")),
+        LiveCheck::BlankName => push_run(1, " ", "completed", Some("success")),
+        LiveCheck::OtherAppFailed => {
+            writer.seed_pair_review(head, "success", "");
+            push_run(9, "Pair review", "completed", Some("failure"));
+        }
+        LiveCheck::OtherAppPassed => push_run(9, "Pair review", "completed", Some("success")),
+        LiveCheck::PairReviewStatusPassed => {
+            seed_status(json!({"context": "Pair review", "state": "success"}));
+        }
+        _ => writer.seed_pair_review(head, "success", ""),
+    }
 }
 
 fn clean_status_merges(writer: &MockTrackerClient) -> Vec<serde_json::Value> {
@@ -947,7 +977,8 @@ async fn rearm_merges_only_the_evaluated_head_after_a_clean_status_error() {
         provenance.clone(),
     );
     let repo = "acme/app";
-    seed_repo(&core, repo, Some(BASE_CONFIG_YAML)).await;
+    let config = BASE_CONFIG_YAML.replace("[Pair review]", "[Pair review, CI]");
+    seed_repo(&core, repo, Some(&config)).await;
 
     let cases = clean_status_cases();
     for (index, (case, errors, attempts_merge, exit, live)) in cases.into_iter().enumerate() {
@@ -2566,7 +2597,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             number: 20,
             issue: 12,
             draft: true,
-            checks_json: r#"[{"name":"Pair review","conclusion":"success"}]"#,
+            checks_json: r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#,
             ..PullSeed::default()
         },
     )
@@ -2622,7 +2653,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
         PrAttentionReason::CleanDisarmed,
     ];
     let armed = PullRecord {
-        checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.to_owned(),
+        checks_json: r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#.to_owned(),
         ..core.store.get_pull("acme/app", 20).await.unwrap().unwrap()
     };
     let disarmed = PullRecord {

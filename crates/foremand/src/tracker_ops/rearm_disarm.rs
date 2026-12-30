@@ -17,9 +17,10 @@ use uuid::Uuid;
 use crate::core::DaemonCore;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{Disarm, DisarmState, GitHubGateway, PullWrite};
+use crate::ingress::DeltaCheckRun;
 use crate::snapshot_builder::{
-    StoredReview, normalize_check_run_state, normalize_check_state, parse_snapshot_checks,
-    summarize_reviews,
+    StoredReview, live_check_run, normalize_check_state, pair_review_approved, parse_pull_checks,
+    summarize_reviews, trusted_states,
 };
 
 use super::{
@@ -40,7 +41,9 @@ async fn automatic_arming_refusal(
 ) -> ForemandResult<Option<String>> {
     let reason = match disarm {
         DisarmState::NotDisarmed => return Ok(None),
-        DisarmState::NewerHead if approved_at_head(pull) => return Ok(None),
+        DisarmState::NewerHead if approved_at_head(pull, core.reviewer_app_id()) => {
+            return Ok(None);
+        }
         DisarmState::NewerHead => {
             "auto-merge was switched off and the newer head is not approved yet".to_owned()
         }
@@ -64,18 +67,12 @@ async fn automatic_arming_refusal(
 }
 
 /// The stored checks belong to the stored head, and a head change discards them.
-pub(crate) fn approved_at_head(pull: &PullRecord) -> bool {
+pub(crate) fn approved_at_head(pull: &PullRecord, reviewer_app_id: Option<u64>) -> bool {
     let reviews = pull.reviews_json.trim();
     if !reviews.is_empty() && serde_json::from_str::<Vec<StoredReview>>(reviews).is_err() {
         return false;
     }
-    let checks = parse_snapshot_checks(&pull.checks_json);
-    let mut pair_reviews = checks
-        .iter()
-        .filter(|check| check.name.eq_ignore_ascii_case("Pair review"))
-        .peekable();
-    pair_reviews.peek().is_some()
-        && pair_reviews.all(|check| check.state == "SUCCESS")
+    pair_review_approved(&parse_pull_checks(&pull.checks_json), reviewer_app_id)
         && !summarize_reviews(reviews).has_active_changes_requested
 }
 
@@ -429,28 +426,19 @@ async fn require_passing_checks(
         .commit_statuses(head_sha)
         .await
         .map_err(AutoMergeFailure::Undecided)?;
-    let mut observed: Vec<(String, String)> = check_runs
+    let mut observed: Vec<_> = check_runs
         .into_iter()
-        .filter_map(|run| {
-            let name = run.name.filter(|name| !name.trim().is_empty())?;
-            Some((
-                name,
-                normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
-            ))
-        })
+        .filter_map(|run| live_check_run(&run))
         .collect();
-    observed.extend(
-        statuses
-            .into_iter()
-            .map(|status| (status.context, normalize_check_state(&status.state))),
-    );
-    let gates = required_verification_gates(
-        required_checks,
-        head_sha,
-        observed
-            .iter()
-            .map(|(name, state)| (name.as_str(), state.as_str())),
-    );
+    observed.extend(statuses.into_iter().map(|status| DeltaCheckRun {
+        name: status.context,
+        state: normalize_check_state(&status.state),
+        issuer: None,
+        id: None,
+        app_id: None,
+    }));
+    let states = trusted_states(&observed, github.reviewer_app_id().ok());
+    let gates = required_verification_gates(required_checks, head_sha, states);
     if all_gates_passed(&gates) {
         return Ok(());
     }

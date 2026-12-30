@@ -22,8 +22,8 @@ use foreman_test_support::{
 };
 use foremand::config::VisualQaMode;
 use foremand::test_support::{
-    InMemoryReviewerProvenance, MockPull, MockTrackerClient, RecordedCall, WhClient,
-    seed_repo_catalog,
+    InMemoryReviewerProvenance, MockPull, MockTrackerClient, REVIEWER_APP_ID, RecordedCall,
+    WhClient, seed_repo_catalog,
 };
 use foremand::tracker_ops::handle_rearm;
 use foremand::{
@@ -180,7 +180,8 @@ impl Rig {
         let payload = json!({
             "action": "completed", "repository": { "full_name": NAME },
             "check_run": { "name": name, "status": "completed", "conclusion": conclusion,
-                "head_sha": head, "pull_requests": [{ "number": pr }] },
+                "head_sha": head, "app": { "id": REVIEWER_APP_ID },
+                "pull_requests": [{ "number": pr }] },
         });
         hook.ok("check_run", delivery, payload).await;
     }

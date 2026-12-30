@@ -57,7 +57,7 @@ const PERF_DRAFT: &[&str] = &[
     "spec: draft",
     "perf-regression",
 ];
-const OK_REVIEW: &str = r#"[{"name":"Pair review","state":"SUCCESS"}]"#;
+const OK_REVIEW: &str = r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#;
 const CFG_YAML: &str = "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  auto: true\n  required_checks: [Pair review]\n";
 const ROLES_JSON: &str = r#"{"version":1,"revision":1,"updated_at":"2026-12-10T00:00:00Z","roles":{"implementer":{"model":"gpt-6.3-astra","effort":"high"},"designer":{"model":"fable","effort":"medium"}}}"#;
 
@@ -356,7 +356,7 @@ async fn send_check(wh: &WhClient, delivery: &str, check: (&str, &str), target: 
             "action": "completed", "repository": { "full_name": REPO },
             "check_run": {
                 "name": check.0, "status": "completed", "conclusion": check.1,
-                "head_sha": target.0, "pull_requests": [{ "number": target.1 }]
+                "head_sha": target.0, "app": { "id": 5678 }, "pull_requests": [{ "number": target.1 }]
             }
         }),
     )
@@ -1535,7 +1535,7 @@ fn parked_wake_aborts_when_head_changes_during_live_label_read_in_both_modes() {
             &hc,
             (
                 false,
-                r#"[{"name":"Pair review","state":"FAILURE"}]"#,
+                r#"[{"name":"Pair review","state":"FAILURE","app_id":5678}]"#,
                 T0 + 21,
             ),
         )

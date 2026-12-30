@@ -244,6 +244,7 @@ pub struct DaemonCore {
     base_comparisons: BaseComparisonCache,
     admission_sessions: std::sync::Mutex<planning::AdmissionSessions>,
     head_observed_at: std::sync::Mutex<HashMap<(String, u64), i64>>,
+    check_generations: std::sync::Mutex<HashMap<(String, u64), u64>>,
     pr_locks: WeakLockMap<(String, u64)>,
     repo_sync_locks: WeakLockMap<String>,
     watch_reconcile_locks: WeakLockMap<String>,
@@ -253,6 +254,13 @@ pub struct DaemonCore {
     event_tx: broadcast::Sender<PersistedWatchEvent>,
     pub webhook_stats: WebhookStats,
     pub started_at_unix: i64,
+}
+
+/// Which check updates of a pull request had been applied at one moment.
+#[derive(PartialEq, Eq)]
+pub(crate) struct CheckFence {
+    generation: u64,
+    checks_json: Option<String>,
 }
 
 pub(crate) struct CoreServices {
@@ -321,6 +329,7 @@ impl DaemonCore {
             base_comparisons: BaseComparisonCache::default(),
             admission_sessions: std::sync::Mutex::default(),
             head_observed_at: std::sync::Mutex::default(),
+            check_generations: std::sync::Mutex::default(),
             pr_locks: WeakLockMap::new(256),
             repo_sync_locks: WeakLockMap::new(128),
             watch_reconcile_locks: WeakLockMap::new(128),
@@ -349,6 +358,11 @@ impl DaemonCore {
 
     pub fn tracker_write(&self) -> Option<&Arc<dyn TrackerWriteClient>> {
         self.tracker_write.as_ref()
+    }
+
+    pub(crate) fn reviewer_app_id(&self) -> Option<u64> {
+        let writer = self.tracker_write()?;
+        writer.reviewer_app_id().filter(|&id| id != 0)
     }
 
     pub fn with_reviewer_provenance(mut self, provenance: Arc<dyn ReviewerProvenance>) -> Self {
@@ -418,6 +432,44 @@ impl DaemonCore {
     /// Returns a per-PR async mutex serializing read-modify-write mutations for `(repo, pr_number)`.
     pub fn pr_lock(&self, repo: &str, pr_number: u64) -> Arc<TokioMutex<()>> {
         self.pr_locks.get((canonical_repo_key(repo), pr_number))
+    }
+
+    /// Take this before fetching a PR's checks. The fetched list is stale once the fence no longer
+    /// equals a new one taken under [`Self::pr_lock`].
+    pub(crate) async fn check_fence(&self, repo: &str, pr: u64) -> ForemandResult<CheckFence> {
+        let lock = self.pr_lock(repo, pr);
+        let _guard = lock.lock().await;
+        let stored = self.store.get_pull(repo, pr).await?;
+        Ok(self.check_fence_of(repo, pr, stored.as_ref()))
+    }
+
+    /// The caller holds [`Self::pr_lock`] and read `stored` under it.
+    pub(crate) fn check_fence_of(
+        &self,
+        repo: &str,
+        pr: u64,
+        stored: Option<&PullRecord>,
+    ) -> CheckFence {
+        let generations = self.check_generations();
+        let generation = generations.get(&(canonical_repo_key(repo), pr));
+        CheckFence {
+            generation: generation.copied().unwrap_or_default(),
+            checks_json: stored.map(|pull| pull.checks_json.clone()),
+        }
+    }
+
+    /// The caller holds [`Self::pr_lock`].
+    pub(crate) fn record_checks_observed(&self, repo: &str, pr: u64) {
+        let mut generations = self.check_generations();
+        *generations
+            .entry((canonical_repo_key(repo), pr))
+            .or_default() += 1;
+    }
+
+    fn check_generations(&self) -> std::sync::MutexGuard<'_, HashMap<(String, u64), u64>> {
+        self.check_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// GitHub's latest time at which an open PR's stored head was known to be current. Nothing

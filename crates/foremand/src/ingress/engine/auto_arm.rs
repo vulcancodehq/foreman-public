@@ -16,10 +16,11 @@ use crate::github_gateway::{DisarmState, GitHubGateway, LivePull};
 use crate::ingress::visual_qa::{Acceptance, ArmingAuthority, arming_authority};
 use crate::ingress::{MergePlanIssue, MergePlanRequest, is_zero_sha, sync_sha};
 use crate::measure::{declaration_identity, spec_digest};
+use crate::snapshot_builder::PAIR_REVIEW_CHECK;
 use crate::tracker_body::branch_issue;
 use crate::tracker_ops::{
-    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, apply_live_pull, change_auto_merge_while,
-    record_live_armed,
+    ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, apply_live_pull, approved_at_head,
+    change_auto_merge_while, record_live_armed,
 };
 
 pub(super) enum ArmOutcome {
@@ -124,7 +125,7 @@ impl TrackerStateEngine<'_> {
         };
         let state = core.load_repo_state(&repo, false).await?;
         let Some(mut pull) = approval_candidate(&state, pr, expected_head)
-            .filter(|pull| !verification_blocks_parking(pull, &cfg.merge.required_checks))
+            .filter(|pull| !blocks_parking(core, pull, &cfg))
             .cloned()
         else {
             return Ok(None);
@@ -260,6 +261,15 @@ async fn refresh_approval_pull(
     core.confirm_head(pull, &live.head_sha, live.updated_at);
     apply_live_pull(pull, &live);
     Ok(Some((live, disarm)))
+}
+
+fn blocks_parking(core: &DaemonCore, pull: &PullRecord, cfg: &ForemanConfig) -> bool {
+    let required = &cfg.merge.required_checks;
+    let reviewer = core.reviewer_app_id();
+    let needs_review =
+        required.is_empty() || required.iter().any(|check| check == PAIR_REVIEW_CHECK);
+    (needs_review && !approved_at_head(pull, reviewer))
+        || verification_blocks_parking(pull, required, reviewer)
 }
 
 fn approval_candidate<'a>(
@@ -442,11 +452,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::{MockPull, MockTrackerClient, TEST_BASE_UNIX, test_daemon_config};
+    use crate::ingress::engine::{CheckSnapshot, PrHydrationUpdate, VerificationResult};
+    use crate::test_support::{
+        MockPull, MockTrackerClient, REVIEWER_APP_ID, TEST_BASE_UNIX, test_daemon_config,
+    };
     use crate::{ForemandBuilder, InMemoryBrokerClient};
 
     #[tokio::test]
-    async fn post_approval_plan_requires_live_evidence_to_pass() {
+    async fn post_approval_plan_requires_a_current_approval_and_live_evidence() {
         let tmp = TempDir::new().unwrap();
         let writer = Arc::new(MockTrackerClient::new(1));
         let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
@@ -489,13 +502,25 @@ mod tests {
             ..make_pull(repo, 7, &head, &base)
         };
         let branch = pull.branch.clone();
-        core.store.upsert_pull(pull).await.unwrap();
         let engine = daemon.sync_context().unwrap().tracker();
         let github = GitHubGateway::for_repo(core, repo).unwrap();
         let failure = format!("## Checks\nEvidence result: fail {base} cargo test red");
         let passed = format!("{failure}\nEvidence result: pass {head} cargo test red");
 
-        for (body, allowed) in [(failure, false), (passed, true)] {
+        for (body, review, allowed) in [
+            (&failure, "SUCCESS", false),
+            (&passed, "PENDING", false),
+            (&passed, "SUCCESS", true),
+        ] {
+            let checks = json!([
+                { "id": 1, "name": "Pair review", "state": "FAILURE", "app_id": REVIEWER_APP_ID },
+                { "id": 2, "name": "Pair review", "state": review, "app_id": REVIEWER_APP_ID },
+            ]);
+            let pull = PullRecord {
+                checks_json: checks.to_string(),
+                ..pull.clone()
+            };
+            core.store.upsert_pull(pull).await.unwrap();
             let mut live = MockPull::open(&branch, &head, vec![42]);
             live.node["body"] = json!(body);
             writer.seed_pull(repo, 7, live);
@@ -503,15 +528,73 @@ mod tests {
                 writer.arm_pull(repo, 7);
             }
             let plan = engine.approval_plan(&github, repo, 7, &head).await.unwrap();
-            assert_eq!(plan.is_some(), allowed, "{body}");
+            assert_eq!(plan.is_some(), allowed, "{review}: {body}");
             if let Some(plan) = plan {
                 let request = serde_json::to_value(plan.request).unwrap();
                 assert_eq!(request["evidence_repeat"], "once-per-pr");
                 assert!(request.get("pr_body").is_none());
-            } else {
+            } else if review == "SUCCESS" {
                 let stored = core.store.get_pull(repo, 7).await.unwrap().unwrap();
                 assert!(stored.auto_merge, "an armed read must be stored");
             }
+        }
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_arm_waits_for_checks_that_did_not_change_while_they_were_fetched() {
+        let tmp = TempDir::new().unwrap();
+        let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+            .with_broker(Arc::new(InMemoryBrokerClient::new()))
+            .with_clock(AtomicClock::arc(TEST_BASE_UNIX))
+            .with_tracker_write(Arc::new(MockTrackerClient::new(1)))
+            .start()
+            .await
+            .unwrap();
+        let core = daemon.core();
+        let repo = RepoRecord {
+            config_yaml: Some(
+                "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\n".into(),
+            ),
+            ..make_repo("acme/app")
+        };
+        core.store.upsert_repo(repo.clone()).await.unwrap();
+        let head = "b".repeat(40);
+        let checks = json!([
+            { "id": 1, "name": "Pair review", "state": "SUCCESS", "app_id": REVIEWER_APP_ID },
+        ]);
+        let review = |state| json!([{ "id": 1, "author": "ann", "state": state }]);
+        let pull = PullRecord {
+            checks_json: checks.to_string(),
+            reviews_json: review("changes_requested").to_string(),
+            ..make_pull(&repo.repo, 7, &head, &"a".repeat(40))
+        };
+        core.store.upsert_pull(pull).await.unwrap();
+        let engine = daemon.sync_context().unwrap().tracker();
+
+        for (changed, arms) in [(true, 0), (false, 1)] {
+            let fence = core.check_fence(&repo.repo, 7).await.unwrap();
+            if changed {
+                core.record_checks_observed(&repo.repo, 7);
+            }
+            let update = PrHydrationUpdate {
+                head_sha: &head,
+                checks: Some(CheckSnapshot {
+                    fence,
+                    checks: serde_json::from_value(checks.clone()).unwrap(),
+                }),
+                reviews: Some(serde_json::from_value(review("approved")).unwrap()),
+            };
+            let applied = engine.apply_pr_checks_and_reviews(&repo, 7, update);
+            let VerificationResult::Applied {
+                owed,
+                stale_checks_dropped,
+                ..
+            } = applied.await.unwrap()
+            else {
+                panic!("the update was not applied");
+            };
+            assert_eq!((stale_checks_dropped, owed.len()), (changed, arms));
         }
         daemon.shutdown().await.unwrap();
     }

@@ -157,6 +157,7 @@ pub(crate) struct LoadedRepoState {
     pub relation_completeness: RelationCompleteness,
     pub repo_catalog: Option<RepoCatalog>,
     pub now_utc: DateTime<Utc>,
+    pub reviewer_app_id: Option<u64>,
 }
 
 #[derive(Default)]
@@ -272,6 +273,7 @@ impl LoadedRepoState {
             now_utc: self.now_utc,
             relation_completeness: self.relation_completeness,
             repo_catalog: self.repo_catalog.as_ref(),
+            reviewer_app_id: self.reviewer_app_id,
         })
     }
 
@@ -305,6 +307,7 @@ impl LoadedRepoState {
             excluded: excluded_issues,
             pulls: &self.pulls,
             lanes: &self.lanes,
+            reviewer_app_id: self.reviewer_app_id,
         })
     }
 }
@@ -665,6 +668,7 @@ impl DaemonCore {
             relation_completeness: self.relation_completeness(&repo_rec.repo),
             repo_catalog: self.repo_catalog(&repo_rec.repo),
             now_utc: self.clock.now_utc(),
+            reviewer_app_id: self.reviewer_app_id(),
         }
     }
 
@@ -937,6 +941,7 @@ impl DaemonCore {
             excluded,
             pulls: &plan.pulls,
             lanes: &plan.lanes,
+            reviewer_app_id: self.reviewer_app_id(),
         }
         .result(name, &open_notices, &tracked))
     }
@@ -1050,6 +1055,7 @@ pub(crate) struct ReconcileRows<'a> {
     excluded: HashSet<u64>,
     pulls: &'a [PullRecord],
     lanes: &'a [LaneRecord],
+    reviewer_app_id: Option<u64>,
 }
 
 impl ReconcileRows<'_> {
@@ -1136,7 +1142,7 @@ impl ReconcileRows<'_> {
                         .iter()
                         .any(|issue| tracked_active_issues.contains(issue))
                 {
-                    add_open_pull_actions(pr, &mut actions);
+                    add_open_pull_actions(pr, self.reviewer_app_id, &mut actions);
                 }
             } else if pr.state.eq_ignore_ascii_case("merged") {
                 actions.extend(
@@ -1159,7 +1165,11 @@ impl ReconcileRows<'_> {
     }
 }
 
-fn add_open_pull_actions(pr: &PullRecord, actions: &mut Vec<ReconcileAction>) {
+fn add_open_pull_actions(
+    pr: &PullRecord,
+    reviewer_app_id: Option<u64>,
+    actions: &mut Vec<ReconcileAction>,
+) {
     let issue = pr.closing_issues.first().copied();
     if pr.mergeable_local == MergeableLocal::Conflicting {
         actions.push(ReconcileAction::WakeConflict {
@@ -1168,7 +1178,7 @@ fn add_open_pull_actions(pr: &PullRecord, actions: &mut Vec<ReconcileAction>) {
             conflicting_files: pr.conflicting_files.clone().unwrap_or_default(),
         });
     }
-    let failed_checks = extract_failed_check_names(&pr.checks_json);
+    let failed_checks = extract_failed_check_names(&pr.checks_json, reviewer_app_id);
     if !failed_checks.is_empty() {
         actions.push(ReconcileAction::WakeCheckFailed {
             pr_number: pr.number,

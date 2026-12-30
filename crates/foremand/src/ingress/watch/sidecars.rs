@@ -13,14 +13,15 @@ use crate::daemon::sidecar_events::{
 };
 use crate::ingress::diagnostic::{FaultKind, Sidecar, hold_reason};
 use crate::ingress::visual_qa::GATE_CHECK;
-use crate::snapshot_builder::parse_snapshot_checks;
+use crate::snapshot_builder::{
+    PairReviewStatus, pair_review_status, parse_pull_checks, parse_snapshot_checks,
+};
 
 use super::{Signals, pulls::PullState};
 
 const DEFAULT_BRANCH_QA_CONTEXT: &str = "Visual QA (default branch)";
 const RECENT_DEFAULT_FEED_RESULTS: usize = 128;
 const MAX_DEFAULT_FINDINGS: usize = 8;
-const PAIR_REVIEW_CHECK: &str = "Pair review";
 const PAIR_REVIEW_IN_PROGRESS: &str = "pair_review_in_progress";
 const PAIR_REVIEW_NOT_APPROVED: &str = "pair_review_not_approved";
 /// `foremand` classifies the head again after it withdraws a pass for this reason.
@@ -67,32 +68,6 @@ struct WaitingGate {
     after_pass: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PairReview {
-    Pending,
-    Approved,
-    Rejected,
-}
-
-impl PairReview {
-    fn of(pull: &PullRecord) -> Self {
-        let checks = parse_snapshot_checks(&pull.checks_json);
-        let mut states = checks
-            .iter()
-            .filter(|check| check.name == PAIR_REVIEW_CHECK)
-            .map(|check| check.state.as_str())
-            .peekable();
-        if states.peek().is_none() {
-            return Self::Pending;
-        }
-        states.fold(Self::Rejected, |review, state| match (review, state) {
-            (Self::Pending, _) | (_, "PENDING") => Self::Pending,
-            (Self::Approved, _) | (_, "SUCCESS") => Self::Approved,
-            _ => Self::Rejected,
-        })
-    }
-}
-
 /// What GitHub shows for the `Visual QA` check. `foreman-qad` puts only a blocking gate in its feed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ingress) enum StoredGate {
@@ -122,7 +97,7 @@ impl StoredGate {
 
 struct OpenHead {
     sha: String,
-    review: PairReview,
+    review: PairReviewStatus,
     gate: StoredGate,
 }
 
@@ -134,13 +109,17 @@ pub(in crate::ingress) struct OpenPulls {
 }
 
 impl OpenPulls {
-    pub(in crate::ingress) fn new(pulls: &[PullRecord], owed_assessments: BTreeSet<u64>) -> Self {
+    pub(in crate::ingress) fn new(
+        pulls: &[PullRecord],
+        owed_assessments: BTreeSet<u64>,
+        reviewer_app_id: Option<u64>,
+    ) -> Self {
         let open = pulls
             .iter()
             .filter(|pull| pull.state.eq_ignore_ascii_case("open"));
         let head = |pull: &PullRecord| OpenHead {
             sha: pull.head_sha.clone(),
-            review: PairReview::of(pull),
+            review: pair_review_status(&parse_pull_checks(&pull.checks_json), reviewer_app_id),
             gate: StoredGate::of(pull),
         };
         Self {
@@ -180,14 +159,14 @@ impl OpenPulls {
             return GateDecision::Wait(gate);
         }
         match head.review {
-            PairReview::Pending => return GateDecision::Wait(gate),
-            PairReview::Approved => gate.reasons.retain(|reason| {
+            PairReviewStatus::Pending => return GateDecision::Wait(gate),
+            PairReviewStatus::Approved => gate.reasons.retain(|reason| {
                 !matches!(
                     reason.as_str(),
                     PAIR_REVIEW_IN_PROGRESS | PAIR_REVIEW_NOT_APPROVED
                 )
             }),
-            PairReview::Rejected => {
+            PairReviewStatus::Rejected => {
                 for reason in &mut gate.reasons {
                     if reason == PAIR_REVIEW_IN_PROGRESS {
                         PAIR_REVIEW_NOT_APPROVED.clone_into(reason);
@@ -859,9 +838,10 @@ mod tests {
 
     #[test]
     fn a_gate_is_announced_once_nothing_that_waiting_clears_holds_it_back() {
-        const PENDING: &str = r#"[{"name": "Pair review", "state": "in_progress"}]"#;
-        const REJECTED: &str = r#"[{"name": "Pair review", "state": "failure"}]"#;
-        const APPROVED: &str = r#"[{"name": "Pair review", "state": "success"}]"#;
+        const PENDING: &str =
+            r#"[{"name": "Pair review", "app_id": 5678, "state": "in_progress"}]"#;
+        const REJECTED: &str = r#"[{"name": "Pair review", "app_id": 5678, "state": "failure"}]"#;
+        const APPROVED: &str = r#"[{"name": "Pair review", "app_id": 5678, "state": "success"}]"#;
         let head = "a".repeat(40);
         let pulls: PullState = serde_json::from_value(
             json!({"open": {"7": {"head_sha": head}}, "closed": {}, "merged": {}}),
@@ -870,7 +850,7 @@ mod tests {
         let waits = |checks: &str, owed: bool| {
             let mut pull = make_pull("acme/app", 7, &head, "base");
             pull.checks_json = checks.to_owned();
-            OpenPulls::new(&[pull], owed.then_some(7).into_iter().collect())
+            OpenPulls::new(&[pull], owed.then_some(7).into_iter().collect(), Some(5678))
         };
         let failed = "qa_verdict_failed";
         let running = [PAIR_REVIEW_IN_PROGRESS, failed];
@@ -967,12 +947,13 @@ mod tests {
         }
     }
 
-    const APPROVED_REVIEW: &str = r#"[{"name": "Pair review", "state": "success"}]"#;
+    const APPROVED_REVIEW: &str =
+        r#"[{"name": "Pair review", "app_id": 5678, "state": "success"}]"#;
 
     fn open_at(head: &str, checks: &str, owed: bool) -> OpenPulls {
         let mut pull = make_pull("acme/app", 7, head, "base");
         pull.checks_json = checks.to_owned();
-        OpenPulls::new(&[pull], owed.then_some(7).into_iter().collect())
+        OpenPulls::new(&[pull], owed.then_some(7).into_iter().collect(), Some(5678))
     }
 
     fn gate(id: u128, head: &str, reason: &str) -> Vec<ObservedSidecar> {
@@ -1026,9 +1007,10 @@ mod tests {
 
     #[test]
     fn the_stored_visual_qa_check_decides_whether_a_waiting_gate_still_blocks() {
-        const RUNNING: &str = r#"[{"name": "Pair review", "state": "in_progress"}]"#;
+        const RUNNING: &str =
+            r#"[{"name": "Pair review", "app_id": 5678, "state": "in_progress"}]"#;
         let approved_with = |gate: &str| {
-            json!([{"name": "Pair review", "state": "success"}, {"name": "Visual QA", "state": gate}])
+            json!([{"name": "Pair review", "app_id": 5678, "state": "success"}, {"name": "Visual QA", "state": gate}])
                 .to_string()
         };
         let head = "a".repeat(40);

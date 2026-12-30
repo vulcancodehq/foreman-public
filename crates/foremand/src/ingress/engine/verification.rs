@@ -11,10 +11,13 @@ use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
 
+use crate::core::CheckFence;
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::snapshot_builder::{
-    StoredReview, active_change_request, normalize_check_state, summarize_reviews,
+    PAIR_REVIEW_CHECK, StoredReview, active_change_request, decode_pull_checks,
+    latest_pair_reviews, normalize_check_state, pair_review_approved, parse_pull_checks,
+    summarize_reviews, trusted_states,
 };
 
 use super::TrackerStateEngine;
@@ -30,18 +33,34 @@ pub(in crate::ingress) struct CheckUpdate<'a> {
     pub check_name: &'a str,
     pub normalized_state: &'a str,
     pub issuer: Option<&'a str>,
+    pub app_id: Option<u64>,
     pub head_sha: &'a str,
+}
+
+pub(in crate::ingress) struct CheckSnapshot {
+    /// Taken before `checks` was fetched.
+    pub fence: CheckFence,
+    pub checks: Vec<DeltaCheckRun>,
 }
 
 pub(in crate::ingress) struct PrHydrationUpdate<'a> {
     pub head_sha: &'a str,
-    pub checks: Option<Vec<DeltaCheckRun>>,
+    pub checks: Option<CheckSnapshot>,
     pub reviews: Option<Vec<DeltaReview>>,
 }
 
 enum CheckObservation<'a> {
     Single(CheckUpdate<'a>),
-    Snapshot(Vec<DeltaCheckRun>),
+    Snapshot(CheckSnapshot),
+}
+
+impl CheckObservation<'_> {
+    fn is_current(&self, fence: &CheckFence) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Snapshot(snapshot) => snapshot.fence == *fence,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,8 +87,14 @@ pub(in crate::ingress) enum VerificationResult {
         /// The caller settles these with [`TrackerStateEngine::settle_all`].
         owed: Vec<OwedFollowUp>,
         checks_passed: bool,
+        pair_review_succeeded: bool,
+        pair_review_approved: bool,
         checks_changed: bool,
         reviews_changed: bool,
+        /// The fetched checks were not applied, because the stored ones changed during the fetch.
+        /// Reviews that would clear a change request are held back with them, so that a repeated
+        /// fetch can decide the arm on current checks.
+        stale_checks_dropped: bool,
     },
 }
 
@@ -144,8 +169,7 @@ impl TrackerStateEngine<'_> {
         pr_number: u64,
         update: VerificationUpdate<'_>,
     ) -> ForemandResult<VerificationResult> {
-        let name = &repo.repo;
-        let core = &self.ctx.core;
+        let (name, core) = (&repo.repo, &self.ctx.core);
         let sent = update.reviews.as_ref();
         let attributed = self.attributed_loop_claim(name, pr_number, sent).await?;
         let lock = core.pr_lock(name, pr_number);
@@ -153,41 +177,39 @@ impl TrackerStateEngine<'_> {
         let Some(mut pr) = core.store.get_pull(name, pr_number).await? else {
             return Ok(VerificationResult::Unknown);
         };
-        if !pr.state.eq_ignore_ascii_case("open") {
-            return Ok(VerificationResult::Closed);
-        }
-        if update
-            .expected_head
-            .is_some_and(|head| !pr.head_sha.eq_ignore_ascii_case(head))
-        {
-            return Ok(VerificationResult::StaleHead);
+        if let Some(refused) = refused_update(&pr, update.expected_head) {
+            return Ok(refused);
         }
         let now = core.clock.now_unix();
+        let reviewer = core.reviewer_app_id();
+        let fence = core.check_fence_of(name, pr_number, Some(&pr));
+        let current = update
+            .checks
+            .as_ref()
+            .map(|checks| checks.is_current(&fence));
+        let stale_checks_dropped = current == Some(false);
         let checked = update
             .checks
-            .map(|checks| ChecksUpdate::evaluate(&pr, repo, checks))
+            .filter(|_| !stale_checks_dropped)
+            .map(|checks| ChecksUpdate::evaluate(&pr, repo, reviewer, checks))
             .transpose()?;
         let reviewed = update
             .reviews
             .map(|reviews| ReviewsUpdate::evaluate(&pr, reviews, now))
             .transpose()?
+            .filter(|review| !(stale_checks_dropped && review.cleared_changes_requested))
             .map(|review| review.trusting_only(attributed.as_ref()));
-        let checks_passed = checked
-            .as_ref()
-            .is_some_and(|check| check.transitions.passed);
+        if checked.is_some() {
+            core.record_checks_observed(name, pr_number);
+        }
+        let shows = |fact: fn(&ChecksUpdate) -> bool| checked.as_ref().is_some_and(fact);
+        let checks_passed = shows(|check| check.transitions.passed);
+        let pair_review_succeeded = shows(|check| check.transitions.pair_review_succeeded);
+        let pair_review_approved = shows(|check| check.pair_review_approved);
         let (events, wake_reasons) =
             verification_events(&pr, checked.as_ref(), reviewed.as_ref(), now);
-        let mut follow_ups: Vec<_> = wake_reasons
-            .into_iter()
-            .map(PullFollowUp::WakeLanes)
-            .collect();
-        if follow_ups.is_empty()
-            && verification_triggers_auto_arm(&pr, repo, checked.as_ref(), reviewed.as_ref())
-        {
-            follow_ups.push(PullFollowUp::Arm {
-                head_sha: pr.head_sha.clone(),
-            });
-        }
+        let observed = (checked.as_ref(), reviewed.as_ref());
+        let follow_ups = verification_follow_ups(&pr, repo, reviewer, observed, wake_reasons);
         let round = reviewed.as_ref().map_or(1, |review| review.round);
         let checks = checked
             .map(|check| check.json)
@@ -220,8 +242,11 @@ impl TrackerStateEngine<'_> {
             round,
             owed,
             checks_passed,
+            pair_review_succeeded,
+            pair_review_approved,
             checks_changed,
             reviews_changed,
+            stale_checks_dropped,
         })
     }
 }
@@ -283,11 +308,38 @@ impl TrackerStateEngine<'_> {
     }
 }
 
+fn refused_update(pr: &PullRecord, expected_head: Option<&str>) -> Option<VerificationResult> {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        return Some(VerificationResult::Closed);
+    }
+    expected_head
+        .is_some_and(|head| !pr.head_sha.eq_ignore_ascii_case(head))
+        .then_some(VerificationResult::StaleHead)
+}
+
+fn verification_follow_ups(
+    pr: &PullRecord,
+    repo: &RepoRecord,
+    reviewer_app_id: Option<u64>,
+    observed: (Option<&ChecksUpdate>, Option<&ReviewsUpdate>),
+    wake_reasons: Vec<LaneResumeReason>,
+) -> Vec<PullFollowUp> {
+    if wake_reasons.is_empty()
+        && verification_triggers_auto_arm(pr, repo, reviewer_app_id, observed)
+    {
+        return vec![PullFollowUp::Arm {
+            head_sha: pr.head_sha.clone(),
+        }];
+    }
+    let wakes = wake_reasons.into_iter();
+    wakes.map(PullFollowUp::WakeLanes).collect()
+}
+
 fn verification_triggers_auto_arm(
     pr: &PullRecord,
     repo: &RepoRecord,
-    checks: Option<&ChecksUpdate>,
-    reviews: Option<&ReviewsUpdate>,
+    reviewer_app_id: Option<u64>,
+    (checks, reviews): (Option<&ChecksUpdate>, Option<&ReviewsUpdate>),
 ) -> bool {
     if checks
         .is_some_and(|check| check.transitions.passed || check.transitions.pair_review_succeeded)
@@ -297,14 +349,15 @@ fn verification_triggers_auto_arm(
     if !reviews.is_some_and(|review| review.cleared_changes_requested) {
         return false;
     }
-    let checks = parse_stored_checks(checks.map_or(pr.checks_json.as_str(), |check| &check.json));
-    checks.iter().any(passing_pair_review)
-        && !has_failed_required_check(&checks, &required_checks(repo))
+    let checks = parse_pull_checks(checks.map_or(pr.checks_json.as_str(), |check| &check.json));
+    pair_review_approved(&checks, reviewer_app_id)
+        && !has_failed_required_check(&checks, &required_checks(repo), reviewer_app_id)
 }
 
 struct ChecksUpdate {
     json: String,
     transitions: CheckTransitions,
+    pair_review_approved: bool,
     gates: Vec<GateStatus>,
 }
 
@@ -312,51 +365,48 @@ impl ChecksUpdate {
     fn evaluate(
         pr: &PullRecord,
         repo: &RepoRecord,
+        reviewer: Option<u64>,
         observation: CheckObservation<'_>,
     ) -> ForemandResult<Self> {
-        let previous = parse_stored_checks(&pr.checks_json);
-        let (current, pair_review_succeeded) = match observation {
+        let previous = parse_pull_checks(&pr.checks_json);
+        let (current, approved, pair_review_succeeded) = match observation {
             CheckObservation::Single(check) => {
                 let current = upsert_check(previous.clone(), check);
+                let approved = pair_review_approved(&current, reviewer);
                 let completed = check.is_completed
-                    && check.check_name.eq_ignore_ascii_case("Pair review")
+                    && check.check_name == PAIR_REVIEW_CHECK
                     && check.normalized_state == "SUCCESS"
-                    && current.iter().any(|entry| {
-                        passing_pair_review(entry)
-                            && entry.id == check.id
+                    && approved
+                    && latest_pair_reviews(&current, reviewer).iter().any(|entry| {
+                        entry.id == check.id
+                            && entry.app_id == check.app_id
                             && entry.issuer.as_deref() == check.issuer
                     });
-                (current, completed)
+                (current, approved, completed)
             }
-            CheckObservation::Snapshot(checks) => {
-                let current = normalize_checks(checks);
-                let completed = current.iter().any(passing_pair_review)
-                    && !previous.iter().any(passing_pair_review);
-                (current, completed)
+            CheckObservation::Snapshot(snapshot) => {
+                let current = normalize_checks(snapshot.checks);
+                let approved = pair_review_approved(&current, reviewer);
+                let completed = approved && !pair_review_approved(&previous, reviewer);
+                (current, approved, completed)
             }
         };
         let required = required_checks(repo);
-        let had_failed: HashSet<_> = previous
-            .iter()
-            .filter(|check| check_gate_state(&check.state) == GateState::Failed)
-            .map(|check| check.name.as_str())
-            .collect();
-        let mut failures = current.iter().filter(|check| {
-            check_gate_state(&check.state) == GateState::Failed
-                && !had_failed.contains(check.name.as_str())
-        });
+        let had_failed: HashSet<_> = failed_checks(&previous, reviewer).collect();
+        let mut failures =
+            failed_checks(&current, reviewer).filter(|name| !had_failed.contains(name));
         let first = failures.next();
         let failure = first
             .into_iter()
             .chain(failures)
-            .map(|check| (check.name.as_str(), check_required(&required, &check.name)))
+            .map(|name| (name, check_required(&required, name)))
             .find(|(_, required)| *required)
-            .or_else(|| first.map(|check| (check.name.as_str(), false)))
+            .or_else(|| first.map(|name| (name, false)))
             .map(|(name, required)| (name.to_owned(), required));
-        let current_gates = required_gates(pr, &required, &current);
+        let current_gates = required_gates(pr, &required, &current, reviewer);
         let passed = !current_gates.is_empty()
             && all_gates_passed(&current_gates)
-            && !all_gates_passed(&required_gates(pr, &required, &previous));
+            && !all_gates_passed(&required_gates(pr, &required, &previous, reviewer));
         Ok(Self {
             json: serde_json::to_string(&current)?,
             transitions: CheckTransitions {
@@ -364,23 +414,29 @@ impl ChecksUpdate {
                 passed,
                 pair_review_succeeded,
             },
+            pair_review_approved: approved,
             gates: current_gates,
         })
     }
+}
+
+fn failed_checks(
+    checks: &[DeltaCheckRun],
+    reviewer_app_id: Option<u64>,
+) -> impl Iterator<Item = &str> {
+    trusted_states(checks, reviewer_app_id)
+        .filter(|(_, state)| check_gate_state(state) == GateState::Failed)
+        .map(|(name, _)| name)
 }
 
 fn required_gates(
     pr: &PullRecord,
     required: &[String],
     checks: &[DeltaCheckRun],
+    reviewer_app_id: Option<u64>,
 ) -> Vec<GateStatus> {
-    required_verification_gates(
-        required,
-        &pr.head_sha,
-        checks
-            .iter()
-            .map(|check| (check.name.as_str(), check.state.as_str())),
-    )
+    let states = trusted_states(checks, reviewer_app_id);
+    required_verification_gates(required, &pr.head_sha, states)
 }
 
 fn failed_gate(pr: &PullRecord, check_name: &str) -> GateStatus {
@@ -398,24 +454,17 @@ fn failed_gate(pr: &PullRecord, check_name: &str) -> GateStatus {
 pub(crate) fn pull_verification_gates(
     pr: &PullRecord,
     required: &[String],
+    reviewer_app_id: Option<u64>,
 ) -> ForemandResult<Vec<GateStatus>> {
-    let checks = decode_stored_checks(&pr.checks_json)?;
+    let checks = decode_pull_checks(&pr.checks_json)?;
     if !required.is_empty() {
-        return Ok(required_gates(pr, required, &checks));
+        return Ok(required_gates(pr, required, &checks, reviewer_app_id));
     }
-    let failed: BTreeSet<_> = checks
-        .iter()
-        .filter(|check| check_gate_state(&check.state) == GateState::Failed)
-        .map(|check| check.name.as_str())
-        .collect();
+    let failed: BTreeSet<_> = failed_checks(&checks, reviewer_app_id).collect();
     Ok(failed
         .into_iter()
         .map(|name| failed_gate(pr, name))
         .collect())
-}
-
-fn passing_pair_review(check: &DeltaCheckRun) -> bool {
-    check.name.eq_ignore_ascii_case("Pair review") && check.state == "SUCCESS"
 }
 
 struct ReviewsUpdate {
@@ -547,20 +596,6 @@ fn verification_events(
     (events, wake_reasons)
 }
 
-fn decode_stored_checks(raw: &str) -> serde_json::Result<Vec<DeltaCheckRun>> {
-    serde_json::from_str(raw).map(normalize_checks)
-}
-
-fn parse_stored_checks(raw: &str) -> Vec<DeltaCheckRun> {
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    decode_stored_checks(raw).unwrap_or_else(|err| {
-        warn!(error = %err, "failed to deserialize pulls.checks_json");
-        Vec::new()
-    })
-}
-
 fn normalize_checks(mut checks: Vec<DeltaCheckRun>) -> Vec<DeltaCheckRun> {
     for check in &mut checks {
         check.state = normalize_check_state(&check.state);
@@ -569,16 +604,15 @@ fn normalize_checks(mut checks: Vec<DeltaCheckRun>) -> Vec<DeltaCheckRun> {
 }
 
 fn stale_check_run(old: &DeltaCheckRun, update: CheckUpdate<'_>) -> bool {
-    if update.id.zip(old.id).is_some_and(|(new, old)| new < old) {
+    if update.id < old.id {
         return true;
     }
     if update.is_completed || old.state == "PENDING" || update.action == Some("rerequested") {
         return false;
     }
-    match (update.id, old.id) {
-        (Some(id), Some(old_id)) => id == old_id,
-        (_, None) => update.action == Some("created"),
-        (None, Some(_)) => false,
+    match old.id {
+        Some(_) => update.id == old.id,
+        None => update.id.is_none() && update.action == Some("created"),
     }
 }
 
@@ -593,6 +627,7 @@ fn upsert_check(mut current: Vec<DeltaCheckRun>, update: CheckUpdate<'_>) -> Vec
             .filter(|check| {
                 check.name == update.check_name
                     && check.issuer.as_deref() == update.issuer
+                    && check.app_id == update.app_id
                     && (update.issuer.is_some() || check.id.is_some() == update.id.is_some())
             })
             .max_by_key(|check| check.id),
@@ -614,6 +649,7 @@ fn upsert_check(mut current: Vec<DeltaCheckRun>, update: CheckUpdate<'_>) -> Vec
         state: state.to_owned(),
         issuer: update.issuer.map(ToOwned::to_owned),
         id: update.id,
+        app_id: update.app_id,
     };
     if let Some(old) = matched {
         *old = entry;
@@ -668,10 +704,12 @@ fn check_required(required: &[String], name: &str) -> bool {
     required.is_empty() || required.iter().any(|check| check == name)
 }
 
-fn has_failed_required_check(checks: &[DeltaCheckRun], required: &[String]) -> bool {
-    checks.iter().any(|check| {
-        check_required(required, &check.name) && check_gate_state(&check.state) == GateState::Failed
-    })
+fn has_failed_required_check(
+    checks: &[DeltaCheckRun],
+    required: &[String],
+    reviewer_app_id: Option<u64>,
+) -> bool {
+    failed_checks(checks, reviewer_app_id).any(|name| check_required(required, name))
 }
 
 /// Whether an open pull request still has the problem its parked lanes were to be woken for.
@@ -679,12 +717,14 @@ pub(crate) fn wake_still_applies(
     pull: &PullRecord,
     repo: &RepoRecord,
     reason: LaneResumeReason,
+    reviewer_app_id: Option<u64>,
 ) -> bool {
     match reason {
         LaneResumeReason::Conflict => pull.mergeable_local == MergeableLocal::Conflicting,
         LaneResumeReason::CheckFailed => has_failed_required_check(
-            &parse_stored_checks(&pull.checks_json),
+            &parse_pull_checks(&pull.checks_json),
             &required_checks(repo),
+            reviewer_app_id,
         ),
         LaneResumeReason::ReviewChangesRequested => {
             summarize_reviews(&pull.reviews_json).has_active_changes_requested
@@ -693,8 +733,13 @@ pub(crate) fn wake_still_applies(
     }
 }
 
-pub(crate) fn verification_blocks_parking(pull: &PullRecord, required: &[String]) -> bool {
-    has_failed_required_check(&parse_stored_checks(&pull.checks_json), required)
+pub(crate) fn verification_blocks_parking(
+    pull: &PullRecord,
+    required: &[String],
+    reviewer_app_id: Option<u64>,
+) -> bool {
+    let checks = parse_pull_checks(&pull.checks_json);
+    has_failed_required_check(&checks, required, reviewer_app_id)
         || summarize_reviews(&pull.reviews_json).has_active_changes_requested
 }
 
@@ -703,9 +748,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completed_checks_without_ids_only_ignore_late_check_creation() {
+    fn completed_checks_without_ids_only_ignore_unnumbered_check_creation() {
         for (previous, action, id, state, stored_id) in [
-            ("SUCCESS", Some("created"), Some(100), "SUCCESS", None),
+            ("SUCCESS", Some("created"), None, "SUCCESS", None),
+            ("SUCCESS", Some("created"), Some(100), "PENDING", Some(100)),
             (
                 "SUCCESS",
                 Some("rerequested"),
@@ -723,7 +769,7 @@ mod tests {
             };
             let legacy = format!(r#"[{{"name":"CI","state":"{previous}","issuer":"{issuer}"}}]"#);
             let checks = upsert_check(
-                parse_stored_checks(&legacy),
+                parse_pull_checks(&legacy),
                 CheckUpdate {
                     id,
                     action,
@@ -731,6 +777,7 @@ mod tests {
                     check_name: "CI",
                     normalized_state: "PENDING",
                     issuer: Some(issuer),
+                    app_id: None,
                     head_sha: "head",
                 },
             );

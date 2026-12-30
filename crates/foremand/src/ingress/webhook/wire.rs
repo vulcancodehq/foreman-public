@@ -72,6 +72,7 @@ pub(super) struct WhLogin {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(super) struct WhApp {
+    pub(super) id: Lenient<u64>,
     pub(super) slug: Lenient<String>,
     pub(super) name: Lenient<String>,
 }

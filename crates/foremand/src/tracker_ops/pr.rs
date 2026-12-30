@@ -4,7 +4,6 @@ use foreman_protocol::{
     PrReadyResult, TrackerAuthorityView,
 };
 use foreman_store::PullRecord;
-use serde_json::Value;
 
 use super::{
     authorize_basis, handle_issue_write, invalid, is_closed, is_merged, is_open, load_repo,
@@ -16,6 +15,7 @@ use super::{
 use crate::core::DaemonCore;
 use crate::error::ForemandResult;
 use crate::github_gateway::GitHubGateway;
+use crate::snapshot_builder::{pair_review_approved, parse_pull_checks};
 use crate::tracker_body::{branch_issue, format_authority_receipt};
 
 pub async fn handle_pr_close(
@@ -224,26 +224,6 @@ async fn record_pr_closure(
     Ok(false)
 }
 
-fn pair_review_succeeded(checks_json: &str) -> bool {
-    let Ok(items) = serde_json::from_str::<Vec<Value>>(checks_json) else {
-        return false;
-    };
-    items
-        .iter()
-        .rev()
-        .find(|c| {
-            c.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.eq_ignore_ascii_case("Pair review"))
-        })
-        .and_then(|e| {
-            e.get("conclusion")
-                .or_else(|| e.get("state"))
-                .and_then(Value::as_str)
-        })
-        .is_some_and(|s| s.eq_ignore_ascii_case("success") || s.eq_ignore_ascii_case("passed"))
-}
-
 pub async fn handle_pr_ready(
     core: &DaemonCore,
     params: PrReadyParams,
@@ -289,7 +269,8 @@ pub async fn handle_pr_ready(
         res.action = PrReadyAction::Skipped;
         return Ok(res);
     }
-    if !pair_review_succeeded(&pull.checks_json) {
+    let checks = parse_pull_checks(&pull.checks_json);
+    if !pair_review_approved(&checks, core.reviewer_app_id()) {
         res.reasons.push(format!(
             "Pair review has not succeeded on PR #{} head",
             params.pr

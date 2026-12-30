@@ -129,7 +129,11 @@ impl ResumeScope<'_> {
         }
     }
 
-    fn wake_guard(self, repo: RepoRecord) -> Option<Box<OwnedWakeGuard>> {
+    fn wake_guard(
+        self,
+        repo: RepoRecord,
+        reviewer_app_id: Option<u64>,
+    ) -> Option<Box<OwnedWakeGuard>> {
         match self {
             Self::Manual => None,
             Self::Wake(wake) => Some(Box::new(OwnedWakeGuard {
@@ -137,6 +141,7 @@ impl ResumeScope<'_> {
                 pr: wake.owed.pr,
                 head_sha: wake.head_sha.to_owned(),
                 reason: wake.reason,
+                reviewer_app_id,
             })),
         }
     }
@@ -229,6 +234,7 @@ struct OwnedWakeGuard {
     pr: u64,
     head_sha: String,
     reason: LaneResumeReason,
+    reviewer_app_id: Option<u64>,
 }
 
 impl OwnedWakeGuard {
@@ -247,7 +253,8 @@ impl OwnedWakeGuard {
                 self.pr, self.head_sha
             )));
         }
-        if !crate::ingress::wake_still_applies(pull, &self.repo, self.reason) {
+        if !crate::ingress::wake_still_applies(pull, &self.repo, self.reason, self.reviewer_app_id)
+        {
             return Err(conflict(format!(
                 "wake reason {} no longer applies to PR #{}",
                 self.reason.as_str(),
@@ -287,26 +294,6 @@ struct ResumeSession {
     resume_note: Option<String>,
     privilege: PrivilegeStrategy,
     clean_checkpoint: bool,
-}
-
-fn verify_parked_wake_still_valid(
-    repo: &RepoRecord,
-    pulls: &[PullRecord],
-    lane: &LaneRecord,
-    wake: &ParkedWake<'_>,
-) -> ForemandResult<()> {
-    let pr_number = wake.owed.pr;
-    let pull = pulls
-        .iter()
-        .find(|pull| pull.number == pr_number)
-        .ok_or_else(|| conflict(format!("PR #{pr_number} is no longer present for wake")))?;
-    OwnedWakeGuard {
-        repo: repo.clone(),
-        pr: pr_number,
-        head_sha: wake.head_sha.to_owned(),
-        reason: wake.reason,
-    }
-    .check(pull, lane)
 }
 
 enum ManualParkEvidence {
@@ -490,6 +477,7 @@ impl LaneLifecycle {
             pr: pr_number,
             head_sha: wake.head_sha.to_owned(),
             reason,
+            reviewer_app_id: self.core.reviewer_app_id(),
         };
         let attempt_owned = attempt_id.to_owned();
         let store = &self.core.store;
@@ -516,6 +504,28 @@ impl LaneLifecycle {
         Ok(true)
     }
 
+    fn verify_parked_wake_still_valid(
+        &self,
+        repo: &RepoRecord,
+        pulls: &[PullRecord],
+        lane: &LaneRecord,
+        wake: &ParkedWake<'_>,
+    ) -> ForemandResult<()> {
+        let pr_number = wake.owed.pr;
+        let pull = pulls
+            .iter()
+            .find(|pull| pull.number == pr_number)
+            .ok_or_else(|| conflict(format!("PR #{pr_number} is no longer present for wake")))?;
+        OwnedWakeGuard {
+            repo: repo.clone(),
+            pr: pr_number,
+            head_sha: wake.head_sha.to_owned(),
+            reason: wake.reason,
+            reviewer_app_id: self.core.reviewer_app_id(),
+        }
+        .check(pull, lane)
+    }
+
     async fn admit_queued_wake(
         &self,
         lane: &LaneRecord,
@@ -530,7 +540,7 @@ impl LaneLifecycle {
             .check_live_exclude_labels(repo_name, &[lane.issue], None)
             .await?;
         let (repo, state) = self.load_admission_state(repo_name).await?;
-        verify_parked_wake_still_valid(&repo, &state.pulls, lane, wake)?;
+        self.verify_parked_wake_still_valid(&repo, &state.pulls, lane, wake)?;
         let context = AdmissionContext::new(&repo, state);
         context.check_default_exclude_labels(&self.core, None, &[lane.issue])?;
         Self::evaluate_resume_admission(&context, lane)?;
@@ -962,7 +972,7 @@ impl LaneLifecycle {
                 })?;
             let context = AdmissionContext::new(&repo, state);
             if let ResumeScope::Wake(wake) = scope {
-                verify_parked_wake_still_valid(&repo, &context.state.pulls, &lane, &wake)?;
+                self.verify_parked_wake_still_valid(&repo, &context.state.pulls, &lane, &wake)?;
             }
             self.core
                 .refuse_unmergeable_visual_qa(&repo.repo, repo.config_yaml.as_deref())?;
@@ -1000,7 +1010,7 @@ impl LaneLifecycle {
             };
             let mut plan = self.plan_resume(&context, &lane, request, program).await?;
             plan.settled = scope.settled_by(attempt_id);
-            plan.wake_guard = scope.wake_guard(repo);
+            plan.wake_guard = scope.wake_guard(repo, self.core.reviewer_app_id());
             return Ok(ResumeAdmission {
                 guard,
                 attempt,

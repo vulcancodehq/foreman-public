@@ -331,7 +331,10 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         "acme/app",
         2,
         30,
-        (true, r#"[{"name":"Pair review","conclusion":"success"}]"#),
+        (
+            true,
+            r#"[{"name":"Pair review","state":"SUCCESS","app_id":5678}]"#,
+        ),
     );
     let mut pull = MockPull::open("feat/2-work", &"b".repeat(40), vec![2]);
     pull.node["isDraft"] = json!(true);

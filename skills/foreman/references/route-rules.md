@@ -4,7 +4,7 @@ Choose one route from the available `routes` entries and the founder's requested
 
 If two routes fit, ask one question naming both (for example, release planning through product versus inspecting the current execution plan through status). If no route fits, show the route list and stop. For an empty request, show the resolved target when available and available routes, and ask for the desired outcome. A bare entry never starts coordination implicitly.
 
-Research never publishes, launches, refines with apply, files issues or edits files. An implementation request with an existing issue goes to coordinate with `--issue N`. Without an issue, explain the issue-driven requirement and offer issue filing or product planning; never call pair:implement or edit files. Select publish only on an explicit founder publication request; preserve that workflow's separate publication authorization.
+Research never publishes, launches, refines with apply, files issues or edits files. An implementation request with an existing issue goes to coordinate with `--target N`. Without an issue, explain the issue-driven requirement and offer issue filing or product planning; never call pair:implement or edit files. Select publish only on an explicit founder publication request; preserve that workflow's separate publication authorization.
 
 ## Filing routes
 

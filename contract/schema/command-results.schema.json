@@ -6623,6 +6623,19 @@
         "excluded_labels": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "resolved_targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "number": { "type": "integer", "minimum": 1 },
+              "selector": { "enum": ["under", "issue"] }
+            },
+            "required": ["number", "selector"],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -6661,6 +6674,9 @@
         },
         "excluded_labels": {
           "$ref": "#/$defs/bootstrap/properties/excluded_labels"
+        },
+        "resolved_targets": {
+          "$ref": "#/$defs/bootstrap/properties/resolved_targets"
         },
         "sidecars": {
           "oneOf": [

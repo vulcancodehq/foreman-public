@@ -8,3 +8,10 @@ Running-limit, resource-governor pressure, and exclusive-run holds are normal ad
 4. Launch the reviewed admitted issues together in one parallel batch call so `foremand` provisions CoW workspaces, port leases, and scoped capabilities concurrently: preview `foreman launch <repo> <issue1> <issue2> ... --dry-run --json`, then run `foreman launch <repo> <issue1> <issue2> ... --json`, adding the goal selectors when scoped to both (and `--account <primary|routed>` or `--route <route>` only when routing explicitly). Stop at the first refusal or nonzero exit; do not retry launch in this wake.
 
 For a route-exhaustion or capacity refusal, use [Launch capacity outage](launch-capacity-outage.md#launch-capacity-outage).
+
+## Resolved targets
+
+Name each `resolved_targets` entry's `number` and `selector` in the start report. In later scoped commands and the recovery prompt, replace `--target` or the bare issue and keep the other selectors. Append the scope to every `foreman resume`, preview and live, including a `command` from reconcile:
+
+- One shared `selector`: pass `--under <number>` or `--issue <number>` per entry.
+- Mixed: write a goal file outside the checkout and pass only `--goal <absolute path>`: `{"version":1,"select":{"all":[{"any":[{"under":2128},{"issue":7}]},{"label":"ui"}]}}`, with each other selector dimension as a further `all` item.

@@ -342,9 +342,11 @@ Single-call warm coordinator startup for `<REPO>`. Returns repository metadata, 
 
 Use the returned `plan` for the first admission pass. The `event_cursor` includes repository events and host-wide `_global` events. The `repo` object contains `repo`, `checkout_path`, `default_branch`, `default_sha`, `config_sha`, and `last_sync_at`. `--json` emits a single compact line by default. Set `FOREMAN_PRETTY_JSON=1` to indent shared CLI JSON results.
 
+With a bare `ISSUE` or `--target`, the result of `bootstrap`, with or without `--startup`, adds `resolved_targets`: one `{ "number": <N>, "selector": "under" | "issue" }` per distinct target, in the order given. It is absent otherwise.
+
 `--startup` selects a compact coordinator digest with active authority roles and grants, routine readiness, and owed reconcile actions. Readiness reports covering grant IDs and uncovered action and subject pairs. The digest drops the repeated input goal and puts each notice message in `notices`, where actions can find it by `notice_id`. Healthy probes collapse to `"reachable"` for sidecars and `"available"` for the broker. Unhealthy probes retain their full detail. Inside an `hc` terminal (`HC_TERMINAL_ID` is set), a successful `--startup` also labels that terminal `foreman_coordinator=<repo>`, so that [`foreman-pane-bridge`](unattended.md#pane-bridge) nests panes under it. A failure to set the label is ignored.
 
-The digest makes no GitHub reads, but a bare `ISSUE` is first resolved through [`state`](#foreman-state), which can read GitHub comparisons. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
+The digest makes no GitHub reads, but a bare `ISSUE` or `--target` is first resolved through [`state`](#foreman-state), which can read GitHub comparisons. It exits `0` when all parts are read, including when readiness is false or actions are owed. A failed read exits `2`, names the failing part, and emits no partial digest. See the [startup result schema](../contract/schema/command-results.schema.json#/$defs/bootstrap-startup).
 
 #### foreman state
 
@@ -470,13 +472,15 @@ Online `plan` and `launch` treat a ready issue as fresh when its `lane.base` nam
 #### Goal selectors
 
 ```text
-[--type <TYPE>...] [--priority <p0..p3>...] [--label <LABEL>...] [--exclude-label <LABEL>...] [--milestone <TITLE>...] [--issue <ISSUE>...] [--under <ISSUE>...]
+[--type <TYPE>...] [--priority <p0..p3>...] [--label <LABEL>...] [--exclude-label <LABEL>...] [--milestone <TITLE>...] [--issue <ISSUE>...] [--under <ISSUE>...] [--target <ISSUE>...]
 [--goal <PATH>]
 ```
 
 `bootstrap`, `plan`, `refine`, `reconcile`, `handover`, `recovery-prompt`, `launch` and `resume` accept the same goal selectors. Each selector flag is repeatable. Different dimensions are ANDed; repeated values within one dimension are ORed. `--type` matches the exact native issue type, `--priority` takes `p0` to `p3`, `--label` and `--exclude-label` are case-insensitive (`--exclude-label` negates each named label), `--milestone` matches the exact title, and `--issue` and `--under` take positive repository-local issue numbers. `--issue <N>` selects issue N itself; `--under <N>` selects the recursive native sub-issue descendants of N, not N. Omit every selector to use the whole repository. Explicit `--issue <N>` or `--label <LABEL>` selectors override matching `default_exclude_labels` configured on `foremand` for that command.
 
-`bootstrap`, `handover` and `recovery-prompt` also take one bare issue after `<REPO>`, as `2128` or `#2128` (quote `'#2128'` where the shell treats `#` as a comment). An Epic, or another issue with open sub-issues, stands for `--under <N>`; any other open issue stands for `--issue <N>`. The bare issue is ANDed with the other selector flags and cannot be combined with `--issue`, `--under` or `--goal`. An issue that is not open or that fails lint exits `2`; for a lint failure, pass `--under` or `--issue` explicitly.
+`--target <N>` takes `2128` or `#2128` (quote `'#2128'` where the shell treats `#` as a comment) and resolves it against current issue state. An Epic, or another issue with open sub-issues, stands for `--under <N>`; any other open issue stands for `--issue <N>`. Repeated targets are ORed, so an Epic and a leaf form a union, and the result is ANDed with the other selector flags. `--target` cannot be combined with `--issue`, `--under` or `--goal`. A target that is not an open work issue or that fails lint exits `2` before the command runs; pass `--under <N>` or `--issue <N>` explicitly. Offline `plan` resolves targets from its fixture or snapshot. `resume --attempt-id` resolves them in the repository of that attempt.
+
+`bootstrap`, `handover` and `recovery-prompt` also take one bare issue after `<REPO>`, which behaves as a single `--target` and cannot be combined with one.
 
 `--goal <path>` reads a version 1 JSON object with `select` (at most 128 KiB) for nested combinations; it cannot be combined with the selector flags. Pass an absolute path in a coordinator session. The expression uses `all`, `any`, `not` and the selectors above, for example:
 
@@ -491,7 +495,7 @@ The CLI builds one version 1 goal object from the flags or the file and sends it
 
 `launch` and `resume` resolve the goal fresh on each call and refuse an issue outside it with exit `1`, `#N is outside the goal` on stderr and nothing on stdout; `refine` refuses an issue outside the goal with action `refused`. Without selectors their behavior is unchanged. `reconcile` with only `--under` roots keeps the roots and all their stored descendants in scope; any other goal limits owed actions to the resolved goal and closed issues the expression matches. Label and milestone selectors also resolve when only closed issues carry the value.
 
-Coordinator sessions pass the same selectors when invoking `/foreman-coordinator` or `$foreman-coordinator`; for example the entry route's `--issue N` handoff reaches `bootstrap` and `plan` unchanged.
+Coordinator sessions pass the same selectors when invoking `/foreman-coordinator` or `$foreman-coordinator`; for example the entry route's `--target N` handoff reaches `bootstrap`, which resolves it. Later commands use the scope in `resolved_targets`: `--under` or `--issue` flags when every target has the same selector, or a `--goal` file that ORs them when they differ, because separate `--under` and `--issue` flags are ANDed.
 
 When a scoped plan reaches `goal.outcome: "completed"`, it adds `goal.closure_review` and prints `Closure review: <status> — <issues or reason>` in human output. The review field leaves the outcome and exit status unchanged.
 

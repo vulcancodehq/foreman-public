@@ -186,13 +186,11 @@ fn lint_fixture_clean_findings_and_warnings_only_exit_codes_and_schema() {
 
 #[test]
 fn plan_fixture_and_snapshot_with_under_conform_to_plan_schema() {
-    // 1. Offline plan on example snapshot.json -> exit 0, valid plan schema.
     let snap = repo_path("contract/examples/snapshot.json");
     let out = run_foreman(&["plan", "--snapshot", &snap, "--json"]);
     assert_eq!(out.status.code(), Some(EXIT_OK));
     validate_command_result("plan", &serde_json::from_slice(&out.stdout).unwrap()).unwrap();
 
-    // 2-3. Plan on all-states.yml (with and without --under 3 -> exit 1).
     let state_fixture = repo_path("test/fixtures/state/all-states.yml");
     for (extra, expected_ready, expected_targets) in [
         (&[][..], vec![4u64, 13], None),
@@ -200,6 +198,16 @@ fn plan_fixture_and_snapshot_with_under_conform_to_plan_schema() {
             &["--under", "3"][..],
             vec![4u64],
             Some(serde_json::json!([4])),
+        ),
+        (
+            &["--target", "3"][..],
+            vec![4u64],
+            Some(serde_json::json!([4])),
+        ),
+        (
+            &["--target", "3", "--target", "#13"][..],
+            vec![4u64, 13],
+            Some(serde_json::json!([4, 13])),
         ),
     ] {
         let mut args = vec!["plan", "--fixture", &state_fixture];
@@ -221,7 +229,6 @@ fn plan_fixture_and_snapshot_with_under_conform_to_plan_schema() {
         }
     }
 
-    // 4. Clean fixture plan -> exit 0 in human output mode.
     let valid_fixture = repo_path("contract/fixtures/valid-minimal.yml");
     let out = run_foreman(&["plan", "--fixture", &valid_fixture]);
     assert_eq!(out.status.code(), Some(EXIT_OK));
@@ -235,8 +242,11 @@ fn plan_fixture_and_snapshot_with_under_conform_to_plan_schema() {
 #[test]
 fn runtime_errors_emit_command_error_json_on_stdout_while_usage_errors_stay_stderr_only() {
     let valid_fixture = repo_path("contract/fixtures/valid-minimal.yml");
+    let states = repo_path("test/fixtures/state/all-states.yml");
     // Usage errors (with or without --json, including bad --today dates) -> exit 2, empty stdout, stderr non-empty.
     for args in [
+        vec!["plan", "--fixture", &states, "--target", "2", "--json"],
+        vec!["plan", "--fixture", &states, "--target", "404", "--json"],
         vec!["lint"],
         vec!["lint", "--json"],
         vec!["lint", "--unknown-flag", "--json"],

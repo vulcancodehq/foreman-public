@@ -658,7 +658,9 @@ pub(crate) fn run_refine(rpc: RpcOptions<'_>, mut args: RefineArgs) -> Result<i3
     }
     let repo = args.repo.take().unwrap_or_default();
     validate_refine_flags(&args)?;
-    let goal = std::mem::take(&mut args.goal).into_wire()?;
+    let goal = std::mem::take(&mut args.goal)
+        .resolve_online(rpc, &repo, args.today.as_deref())?
+        .into_wire()?;
 
     if args.mode.next {
         return run_refine_next(rpc, repo, args, goal);

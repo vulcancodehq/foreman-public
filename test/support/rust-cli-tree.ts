@@ -15,6 +15,7 @@ export interface ResolvedCliSpan {
 
 const FOREMAN_CLI_SOURCES = [
   "lib",
+  "goal_flags",
   "admin",
   "tracker",
   "refine_measure",

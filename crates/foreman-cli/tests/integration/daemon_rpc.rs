@@ -1674,86 +1674,239 @@ fn bootstrap_startup_selects_the_digest_and_reports_errors_atomically()
     Ok(())
 }
 
+const TARGET_ATTEMPT: &str = "00000000-0000-4000-8000-000000000001";
+
+fn goal_echo_server() -> MockUnixRpcServer {
+    MockUnixRpcServer::start("bare-target.sock", |op, params| match op {
+        "repo.state" => {
+            assert_eq!(params["repo"], "acme/app");
+            Ok(json!({
+                "repo": params["repo"],
+                "today": "2027-01-15",
+                "has_invalid": true,
+                "rendered": "",
+                "issues": [
+                    {"number": 2128, "title": "Epic", "state": "container", "reasons": ["Epic"]},
+                    {"number": 7, "title": "Task", "state": "refinable", "reasons": ["spec: draft"]},
+                    {"number": 8, "title": "Broken", "state": "invalid", "reasons": ["type-missing"]},
+                ],
+            }))
+        }
+        "observability.lane_detail" if params["attempt_id"] == TARGET_ATTEMPT => Ok(json!({
+            "lane": {
+                "attempt_id": TARGET_ATTEMPT, "repo": "acme/app", "issue": 7, "attempt_num": 1,
+                "state": "exited", "role": "implementer", "account": "primary", "started_at": 0,
+            },
+            "generations": [], "findings": [], "notices": [], "next_cursor": null,
+        })),
+        "observability.lane_detail" => Err(RpcError::new("not_found", "no such attempt")),
+        "bootstrap" | "bootstrap.startup" => Ok(json!({"goal": params["goal"]})),
+        _ => Err(RpcError::new("goal", params["goal"].to_string())),
+    })
+}
+
+fn run_scoped(
+    server: &MockUnixRpcServer,
+    command: &[&str],
+    flags: &[&str],
+) -> std::io::Result<std::process::Output> {
+    Command::new(foreman_bin())
+        .arg("--socket")
+        .arg(&server.socket_path)
+        .args(command)
+        .args(flags)
+        .arg("--json")
+        .env_remove("HC_TERMINAL_ID")
+        .output()
+}
+
 #[test]
-fn a_bare_issue_selects_the_same_goal_as_its_explicit_flag()
+fn auto_resolved_issues_select_the_same_goal_as_their_explicit_flags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = goal_echo_server();
+    let run = |command: &[&str], flags: &[&str]| run_scoped(&server, command, flags);
+    let bootstrap = &["bootstrap", "acme/app"][..];
+    let startup = &["bootstrap", "acme/app", "--startup"][..];
+    let handover = &["handover", "acme/app"][..];
+    let recovery = &["recovery-prompt", "acme/app"][..];
+    let plan = &["plan", "acme/app"][..];
+    let equivalent = [
+        (vec!["2128"], vec!["--under", "2128"]),
+        (vec!["#2128"], vec!["--under", "2128"]),
+        (vec!["7"], vec!["--issue", "7"]),
+        (vec!["#7"], vec!["--issue", "7"]),
+        (vec!["--target", "2128"], vec!["--under", "2128"]),
+        (vec!["--target", "#7"], vec!["--issue", "7"]),
+    ];
+    for (command, takes_positional) in [
+        (bootstrap, true),
+        (startup, true),
+        (handover, true),
+        (recovery, true),
+        (plan, false),
+        (&["reconcile", "acme/app"], false),
+        (&["refine", "acme/app", "--next"], false),
+        (&["refine", "acme/app", "12"], false),
+        (
+            &["refine", "acme/app", "12", "--refresh", "--dry-run"],
+            false,
+        ),
+        (&["launch", "acme/app", "12", "--dry-run"], false),
+        (&["resume", "acme/app", "12", "--dry-run"], false),
+        (
+            &["resume", "--attempt-id", TARGET_ATTEMPT, "--dry-run"],
+            false,
+        ),
+    ] {
+        for (auto, explicit) in &equivalent {
+            if auto[0] != "--target" && !takes_positional {
+                continue;
+            }
+            let actual = run(command, auto)?;
+            let expected = run(command, explicit)?;
+            let mut value: Value = serde_json::from_slice(&actual.stdout)
+                .map_err(|e| format!("{command:?} {auto:?}: {e}: {actual:?}"))?;
+            assert_eq!(
+                actual.status.code(),
+                expected.status.code(),
+                "{command:?} {auto:?}"
+            );
+            if command[0] == "bootstrap" {
+                assert_eq!(
+                    value.as_object_mut().unwrap().remove("resolved_targets"),
+                    Some(json!([{
+                        "number": explicit[1].parse::<u64>()?,
+                        "selector": explicit[0].trim_start_matches("--"),
+                    }])),
+                    "{command:?} {auto:?}"
+                );
+            }
+            assert_eq!(
+                value,
+                serde_json::from_slice::<Value>(&expected.stdout)?,
+                "{command:?} {auto:?}"
+            );
+            assert!(
+                value.to_string().contains(explicit[1]),
+                "{command:?} {value}"
+            );
+        }
+    }
+
+    for command in [bootstrap, startup] {
+        let combined = run(
+            command,
+            &[
+                "--target", "2128", "--target", "7", "--target", "#7", "--label", "ui",
+            ],
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&combined.stdout)?,
+            json!({
+                "goal": {"version": 1, "select": {"all": [
+                    {"any": [{"issue": 7}, {"under": 2128}]},
+                    {"label": "ui"},
+                ]}},
+                "resolved_targets": [
+                    {"number": 2128, "selector": "under"},
+                    {"number": 7, "selector": "issue"},
+                ],
+            })
+        );
+    }
+
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../../contract/examples/output-formats.json"
+    ))?;
+    let mut digest = examples["commands"]["bootstrap-startup"].clone();
+    digest["resolved_targets"] = json!([
+        {"number": 2128, "selector": "under"},
+        {"number": 7, "selector": "issue"},
+    ]);
+    validate_command_result("bootstrap-startup", &digest)?;
+    Ok(())
+}
+
+#[test]
+fn auto_resolving_targets_refuse_conflicting_and_unresolvable_issues()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let goal_file = dir.path().join("goal.json");
     fs::write(&goal_file, r#"{"version": 1, "select": {"under": 21}}"#)?;
     let goal_flags = ["--goal", goal_file.to_str().unwrap()];
-    let server = MockUnixRpcServer::start("bare-target.sock", |op, params| match op {
-        "repo.state" => Ok(json!({
-            "repo": params["repo"],
-            "today": "2027-01-15",
-            "has_invalid": true,
-            "rendered": "",
-            "issues": [
-                {"number": 2128, "title": "Epic", "state": "container", "reasons": ["Epic"]},
-                {"number": 7, "title": "Task", "state": "refinable", "reasons": ["spec: draft"]},
-                {"number": 8, "title": "Broken", "state": "invalid", "reasons": ["type-missing"]},
-            ],
-        })),
-        "bootstrap" => Ok(json!({"goal": params["goal"]})),
-        "handover.generate" | "recovery_prompt.generate" => {
-            Err(RpcError::new("goal", params["goal"].to_string()))
-        }
-        _ => Err(RpcError::new("unknown_op", op)),
-    });
-    let run = |command: &str, flags: &[&str]| {
-        Command::new(foreman_bin())
-            .arg("--socket")
-            .arg(&server.socket_path)
-            .args([command, "acme/app", "--json"])
-            .args(flags)
-            .output()
-    };
-    for command in ["bootstrap", "handover", "recovery-prompt"] {
-        for (bare, explicit) in [
-            (vec!["2128"], vec!["--under", "2128"]),
-            (vec!["#2128"], vec!["--under", "2128"]),
-            (vec!["7"], vec!["--issue", "7"]),
-            (vec!["#7"], vec!["--issue", "7"]),
-        ] {
-            let actual = run(command, &bare)?;
-            let expected = run(command, &explicit)?;
-            assert_eq!(
-                actual.status.code(),
-                expected.status.code(),
-                "{command} {bare:?}"
-            );
-            assert_eq!(actual.stdout, expected.stdout, "{command} {bare:?}");
-            assert!(String::from_utf8_lossy(&actual.stdout).contains(explicit[1]));
-        }
-    }
-
-    let combined = run("bootstrap", &["2128", "--label", "ui"])?;
-    let goal = serde_json::from_slice::<Value>(&combined.stdout)?["goal"].to_string();
-    assert!(
-        goal.contains(r#"{"under":2128}"#) && goal.contains(r#"{"label":"ui"}"#),
-        "{goal}"
-    );
-
-    let goal_alone = run("bootstrap", &goal_flags)?;
+    let server = goal_echo_server();
+    let run = |command: &[&str], flags: &[&str]| run_scoped(&server, command, flags);
+    let bootstrap = &["bootstrap", "acme/app"][..];
+    let handover = &["handover", "acme/app"][..];
+    let recovery = &["recovery-prompt", "acme/app"][..];
+    let plan = &["plan", "acme/app"][..];
+    let resume_missing = &[
+        "resume",
+        "--attempt-id",
+        "00000000-0000-4000-8000-000000000002",
+    ][..];
+    let goal_alone = run(bootstrap, &goal_flags)?;
     assert_eq!(goal_alone.status.code(), Some(EXIT_OK));
 
-    for flags in [
-        vec!["2128", "--under", "2128"],
-        vec!["7", "--issue", "7"],
-        vec!["7", goal_flags[0], goal_flags[1]],
-        vec!["0"],
-        vec!["#0"],
-        vec!["#"],
-        vec!["+7"],
-        vec!["8"],
-        vec!["404"],
+    for (command, flags) in [
+        (bootstrap, vec!["2128", "--under", "2128"]),
+        (bootstrap, vec!["7", "--issue", "7"]),
+        (bootstrap, vec!["7", goal_flags[0], goal_flags[1]]),
+        (bootstrap, vec!["7", "--target", "2128"]),
+        (handover, vec!["7", "--target", "2128"]),
+        (recovery, vec!["7", "--target", "2128"]),
+        (plan, vec!["--target", "7", "--issue", "7"]),
+        (plan, vec!["--target", "7", "--under", "2128"]),
+        (plan, vec!["--target", "7", goal_flags[0], goal_flags[1]]),
+        (bootstrap, vec!["0"]),
+        (bootstrap, vec!["#0"]),
+        (bootstrap, vec!["#"]),
+        (bootstrap, vec!["+7"]),
+        (plan, vec!["--target", "0"]),
+        (plan, vec!["--target", "+7"]),
     ] {
-        let output = run("bootstrap", &flags)?;
-        assert_eq!(output.status.code(), Some(EXIT_USAGE_OR_ERROR), "{flags:?}");
+        let output = run(command, &flags)?;
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "{command:?} {flags:?}"
+        );
         assert!(
             output.stdout.is_empty() && !output.stderr.is_empty(),
-            "{flags:?}"
+            "{command:?} {flags:?}"
         );
     }
+
+    for (command, flags) in [
+        (bootstrap, vec!["8"]),
+        (bootstrap, vec!["404"]),
+        (plan, vec!["--target", "7", "--target", "8"]),
+        (&["launch", "acme/app", "12"], vec!["--target", "404"]),
+        (&["resume", "acme/app", "12"], vec!["--target", "8"]),
+        (
+            &["refine", "acme/app", "12", "--refresh"],
+            vec!["--target", "404"],
+        ),
+    ] {
+        let output = run(command, &flags)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let number = flags.last().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_USAGE_OR_ERROR),
+            "{command:?} {flags:?}"
+        );
+        assert!(output.stdout.is_empty(), "{command:?} {flags:?}");
+        assert!(
+            stderr.contains(&format!("--under {number}"))
+                && stderr.contains(&format!("--issue {number}")),
+            "{command:?} {flags:?}: {stderr}"
+        );
+    }
+
+    let missing = run(resume_missing, &["--target", "7"])?;
+    assert_eq!(missing.status.code(), Some(EXIT_USAGE_OR_ERROR));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no such attempt"));
     Ok(())
 }
 

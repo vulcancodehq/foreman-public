@@ -202,8 +202,10 @@ pub(crate) struct HandoverArgs {
 pub(crate) fn run_handover(rpc: RpcOptions<'_>, args: HandoverArgs) -> Result<i32, CliError> {
     validate_today_opt(args.today.as_deref())?;
     let goal = args
-        .target
-        .into_goal(rpc, &args.repo, args.goal, args.today.as_deref())?;
+        .goal
+        .with_target(args.target.target)
+        .resolve_online(rpc, &args.repo, args.today.as_deref())?
+        .into_wire()?;
     let params = HandoverParams {
         repo: args.repo,
         goal,
@@ -250,8 +252,10 @@ pub(crate) fn run_recovery_prompt(
         }
     };
     let goal = args
-        .target
-        .into_goal(rpc, &repo, args.goal, args.today.as_deref())?;
+        .goal
+        .with_target(args.target.target)
+        .resolve_online(rpc, &repo, args.today.as_deref())?
+        .into_wire()?;
     let params = RecoveryPromptParams {
         repo,
         goal,

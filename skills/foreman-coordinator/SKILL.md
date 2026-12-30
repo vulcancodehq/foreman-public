@@ -20,12 +20,12 @@ Read after `/foreman-coordinator`. Use `write_file`, `read_file` and direct `run
 
 Run `foreman events <repo> --since <event_cursor> --json --wait-batch --max-wait-secs <wait>` with `WaitMsBeforeAsync: 500` and `IsDaemon: false`. End turns with one reader pending; reuse it on founder turns. A command or `invoke_subagent` exit wakes the session even in refinement, without polling, `sleep` or `schedule`.
 
-Empty stdout is a heartbeat; keep `event_cursor`. Re-arm while the goal is active.
+On empty stdout keep `event_cursor` and re-arm while the goal is active.
 <!-- /host -->
 
 Use the host's editor to write raw arguments verbatim to a new temporary file outside the checkout. Pass only its shell-quoted path.
 
-First run `foreman context --skill coordinator --args-file <args-file> --json` in the session's working directory. Report and stop if `foreman` is missing from PATH.
+First run `foreman context --skill coordinator --args-file <args-file> --json` in the session's working directory. If `foreman` is not on PATH, report and stop.
 
 Use `repo` and `checkout` as targets and quoted recovery `<overrides>`. Summarize them with `sources`, scope and availability from `args_raw`. `--afk` and `--interactive` are never forwarded to a foreman command. On context exit 1/2 or `invalid goal` report stderr and ask interactively or use [AFK escalation](references/afk-escalation.md#afk-escalation). For git use [Safe git reads](references/safe-git-reads.md#safe-git-reads).
 
@@ -46,7 +46,7 @@ Do not end the Codex AFK turn while the scoped goal is unfinished, unless the fo
 
 ### Startup reads
 
-Run `foreman bootstrap <repo> --startup --json` in foreground with goal selectors. Repeat cancelled or empty reads. Save `event_cursor`, `status`, `plan`, `lanes`, `pr_attention`, `notices`, `rate_limits`, `sidecars`, and `broker`. Summarize `authority` roles, grants and boundaries. Never escalate calls covered repository-wide by a live role or grant. On daemon failure report failed checks and `remediation` from `foreman doctor --json`. Use `plan` for the first [launch pass](references/launch-and-refine.md#launch-once).
+Run `foreman bootstrap <repo> --startup --json` in foreground with goal selectors. Repeat cancelled or empty reads. Save `event_cursor`, `status`, `plan`, `lanes`, `pr_attention`, `notices`, `rate_limits`, `sidecars`, and `broker`. Summarize `authority` roles, grants and boundaries. Never escalate calls covered repository-wide by a live role or grant. On daemon failure report failed checks and `remediation` from `foreman doctor --json`. Report and [carry](references/launch-and-refine.md#resolved-targets) `resolved_targets`. Use `plan` for the first [launch pass](references/launch-and-refine.md#launch-once).
 
 ### Initial AFK readiness
 
@@ -54,15 +54,15 @@ Before AFK attachment or launch, check `readiness` and follow any [gap guidance]
 
 ### Event stream lifecycle
 
-Attach one [full-duplex](references/refine-once.md#full-duplex) reader from `event_cursor` with `<wait>` from [Bounded wait](references/refine-once.md#bounded-wait). Track the highest processed `seq` in NDJSON. On expiry or disconnect re-arm from it. First re-plan and reconcile, unless no event came and a quota `reset_unix` is ahead. On exit 2 run `foreman doctor --json`, report once and ask before retrying.
+Attach one [full-duplex](references/refine-once.md#full-duplex) reader from `event_cursor` with `<wait>` from [Bounded wait](references/refine-once.md#bounded-wait). Track the highest processed `seq`. On expiry or disconnect re-arm from it. First re-plan and reconcile, unless no event came and a quota `reset_unix` is ahead. On exit 2 run `foreman doctor --json`, report once and ask before retrying.
 
 `foremand` owns sync, conflicts, lanes and governor accounting (`pressure`, `active_coding_lanes`, `build_slots`).
 
 ### Wake processing
 
-At attachment use startup `actions`. On later batches and founder turns run `foreman reconcile <repo> --json` with goal selectors. Find notice messages by `notice_id` in `notices`. Read each `guide` and use its `command` when the guide calls for it. Stop at the first nonzero exit you cannot explain.
+At attachment use startup `actions`. On later batches and founder turns run `foreman reconcile <repo> --json` with goal selectors. Find notice messages by `notice_id` in `notices`. Read each `guide` and use its `command` when it says so. Stop at the first nonzero exit you cannot explain.
 
-Handle [verified merges](references/playbooks.md#post-merge-supervision), then run the delegated-question pass, [Launch once](references/launch-and-refine.md#launch-once), and [Refine once](references/refine-once.md#refine-once). Keep supervising and report actions and blockers as they occur.
+Handle [verified merges](references/playbooks.md#post-merge-supervision), then run the delegated-question pass, [Launch once](references/launch-and-refine.md#launch-once), and [Refine once](references/refine-once.md#refine-once). Keep supervising and report actions and blockers.
 
 ### Delegated-question pass
 
@@ -70,7 +70,7 @@ Follow [Delegated-question pass](references/delegated-question-pass.md#delegated
 
 ## Events
 
-For a reported event use [Event judgement](references/events.md#events).
+Use [Event judgement](references/events.md#events).
 
 ## Supervision playbooks
 
@@ -86,4 +86,4 @@ AFK sets availability only. Never ask an interactive question under `--afk`. Nev
 
 ## Background commands
 
-Use the host's background interface for long calls. Act on exit JSON.
+Run long calls in the background. Act on exit JSON.

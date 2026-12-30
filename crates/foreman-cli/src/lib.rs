@@ -36,12 +36,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use foreman_contract::goal::{
-    GoalError, GoalSelectors, goal_from_selectors, offline_goal_closure_review, resolve_goal,
-    validate_goal,
-};
+use foreman_contract::goal::{offline_goal_closure_review, resolve_goal};
 use foreman_contract::lint::lint_snapshot;
-use foreman_contract::planner::state::DerivedState;
+use foreman_contract::planner::state::{DerivedState, derive_states};
 use foreman_contract::planner::{GoalOutcome, Plan, PlanInputs, PlanLoad, plan_with_states};
 use foreman_contract::report::{format_lint, format_plan};
 use foreman_contract::schema::is_valid_calendar_date;
@@ -51,12 +48,13 @@ use foreman_ipc::cli::{
     CliError, JsonView, emit_cli_error, emit_json_or, emit_result, resolve_timeout_ms,
     validate_socket_override, write_stdout_line,
 };
+use foreman_protocol::observability::{LaneDetailParams, LaneDetailResult};
 use foreman_protocol::{
     ERR_OUTSIDE_GOAL, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, EventsSubscribeParams,
     LaneAccount, LaneResumeReason, LaneSelector, LaunchParams, LintParams, LintResult,
-    MAX_STOP_GRACE_MS, NoticeKind, NotifyParams, ParkArmedParams, ReconcileParams,
-    RegisterRepoParams, RepoScopeParams, RepoStateParams, RepoStateResult, ResumeParams,
-    StatusParams, StopParams, VerifyParams, WireStopAction,
+    MAX_CONTROL_FRAME_BYTES, MAX_STOP_GRACE_MS, NoticeKind, NotifyParams, ParkArmedParams,
+    ReconcileParams, RegisterRepoParams, RepoScopeParams, ResumeParams, StatusParams, StopParams,
+    VerifyParams, WireStopAction,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -71,7 +69,7 @@ use crate::debug_bundle::{DEFAULT_MAX_BYTES, MIN_MAX_BYTES, run_debug_bundle};
 #[cfg(feature = "test-support")]
 pub use crate::doctor::DoctorHostPaths;
 use crate::doctor::{DoctorOptions, run_doctor_checks};
-use crate::goal_flags::{GoalFlags, goal_wire};
+use crate::goal_flags::{GoalFlags, ResolvedTarget, TargetState};
 use crate::local_inspect::{
     ActivityArgs, CiProfileArgs, ConfigArgs, ContextArgs, HandoverArgs, InitArgs, LanesArgs,
     ProjectSyncArgs, RecoveryPromptArgs, RunDiagnosticArgs, StateArgs, run_activity,
@@ -352,64 +350,9 @@ struct IssueTarget {
     #[arg(
         value_name = "ISSUE",
         value_parser = parse_issue_selector,
-        conflicts_with_all = ["goal_issues", "goal_under", "goal_file"]
+        conflicts_with_all = ["goal_issues", "goal_under", "goal_targets", "goal_file"]
     )]
     target: Option<u64>,
-}
-
-impl IssueTarget {
-    fn into_goal(
-        self,
-        rpc: RpcOptions<'_>,
-        repo: &str,
-        goal: GoalFlags,
-        today: Option<&str>,
-    ) -> Result<Option<Value>, CliError> {
-        let goal = goal.into_wire()?;
-        let Some(number) = self.target else {
-            return Ok(goal);
-        };
-        let params = RepoStateParams {
-            repo: repo.to_owned(),
-            today: today.map(str::to_owned),
-            config_yaml: None,
-        };
-        let state: RepoStateResult = serde_json::from_value(rpc.call_unary("repo.state", &params)?)
-            .map_err(|e| CliError::runtime(format!("invalid repo.state response: {e}")))?;
-        let row = state
-            .issues
-            .iter()
-            .find(|row| row.number == number)
-            .ok_or_else(|| {
-                CliError::usage(format!("#{number} is not an open work issue in {repo}"))
-            })?;
-        let mut selectors = GoalSelectors::default();
-        match row.state {
-            DerivedState::Container => selectors.under.push(number),
-            DerivedState::Invalid => {
-                return Err(CliError::usage(format!(
-                    "#{number} fails lint ({}), so its kind is unknown; pass --under {number} or --issue {number}",
-                    row.reasons.join(", ")
-                )));
-            }
-            _ => selectors.issues.push(number),
-        }
-        let usage = |e: GoalError| CliError::usage(e.to_string());
-        let target = goal_from_selectors(&selectors)
-            .map_err(usage)?
-            .map(|input| goal_wire(input.goal))
-            .transpose()?;
-        match (target, goal) {
-            (Some(target), Some(goal)) => validate_goal(&json!({
-                "version": 1,
-                "select": { "all": [target["select"], goal["select"]] },
-            }))
-            .map_err(usage)
-            .and_then(goal_wire)
-            .map(Some),
-            (target, goal) => Ok(target.or(goal)),
-        }
-    }
 }
 
 fn parse_issue_selector(raw: &str) -> Result<u64, String> {
@@ -999,7 +942,6 @@ fn run_lint(rpc: RpcOptions<'_>, args: LintArgs) -> Result<i32, CliError> {
 
 fn run_plan(rpc: RpcOptions<'_>, args: PlanArgs) -> Result<i32, CliError> {
     validate_today_opt(args.today.as_deref())?;
-    let goal = args.goal.resolve()?;
 
     if let Some(repo) = args.repo {
         if args.running.is_some() || args.config.is_some() {
@@ -1007,9 +949,13 @@ fn run_plan(rpc: RpcOptions<'_>, args: PlanArgs) -> Result<i32, CliError> {
                 "--running and --config are only supported in offline --fixture/--snapshot mode",
             ));
         }
+        let goal = args
+            .goal
+            .resolve_online(rpc, &repo, args.today.as_deref())?
+            .into_wire()?;
         let params = RepoScopeParams {
             repo,
-            goal: goal.map(|g| goal_wire(g.goal)).transpose()?,
+            goal,
             today: args.today,
         };
         let result = rpc.call_unary("plan", &params)?;
@@ -1028,10 +974,6 @@ fn run_plan(rpc: RpcOptions<'_>, args: PlanArgs) -> Result<i32, CliError> {
     let snapshot = load_snapshot_source(args.fixture.as_ref(), args.snapshot.as_ref())?;
     let override_cfg = load_override_config(args.config.as_ref())?;
     let running = parse_running_arg(args.running.as_deref(), &snapshot)?;
-    let scope = goal
-        .as_ref()
-        .map(|goal| resolve_goal(&snapshot, goal).map_err(|e| CliError::runtime(e.to_string())))
-        .transpose()?;
     let today = args.today.unwrap_or_else(|| {
         snapshot
             .fetched_at
@@ -1039,6 +981,25 @@ fn run_plan(rpc: RpcOptions<'_>, args: PlanArgs) -> Result<i32, CliError> {
             .unwrap_or("1970-01-01")
             .to_owned()
     });
+    let goal = args
+        .goal
+        .resolve(&snapshot.repo, || {
+            Ok(
+                derive_states(&snapshot, override_cfg.as_deref(), &running, &today, None)
+                    .into_iter()
+                    .map(|row| TargetState {
+                        number: row.number,
+                        state: row.state,
+                        reasons: row.reasons,
+                    })
+                    .collect(),
+            )
+        })?
+        .goal;
+    let scope = goal
+        .as_ref()
+        .map(|goal| resolve_goal(&snapshot, goal).map_err(|e| CliError::runtime(e.to_string())))
+        .transpose()?;
 
     let mut inputs = PlanInputs::new(today);
     inputs.override_config = override_cfg.as_deref();
@@ -1128,19 +1089,30 @@ fn run_register(rpc: RpcOptions<'_>, args: RegisterArgs) -> Result<i32, CliError
     })
 }
 
+fn with_resolved_targets(mut result: Value, targets: &[ResolvedTarget]) -> Value {
+    if !targets.is_empty() {
+        result["resolved_targets"] = json!(targets);
+    }
+    result
+}
+
 fn run_bootstrap(rpc: RpcOptions<'_>, args: BootstrapArgs) -> Result<i32, CliError> {
     validate_today_opt(args.today.as_deref())?;
 
-    let goal = args
-        .target
-        .into_goal(rpc, &args.repo, args.goal, args.today.as_deref())?;
+    let mut resolved = args.goal.with_target(args.target.target).resolve_online(
+        rpc,
+        &args.repo,
+        args.today.as_deref(),
+    )?;
+    let targets = std::mem::take(&mut resolved.targets);
+    let goal = resolved.into_wire()?;
     let params = RepoScopeParams {
         repo: args.repo,
         goal,
         today: args.today,
     };
     if args.startup {
-        let result = rpc.call_unary("bootstrap.startup", &params)?;
+        let result = with_resolved_targets(rpc.call_unary("bootstrap.startup", &params)?, &targets);
         let code = emit_json_or(rpc.json, &result, || {
             let v = JsonView(&result);
             format!(
@@ -1156,7 +1128,7 @@ fn run_bootstrap(rpc: RpcOptions<'_>, args: BootstrapArgs) -> Result<i32, CliErr
         coordinator_label::label_this_terminal(&params.repo);
         return Ok(code);
     }
-    let result = rpc.call_unary("bootstrap", &params)?;
+    let result = with_resolved_targets(rpc.call_unary("bootstrap", &params)?, &targets);
     emit_result(rpc.json, &result, || {
         let v = JsonView(&result);
         write_stdout_line(&format!(
@@ -1193,6 +1165,10 @@ fn run_launch(rpc: RpcOptions<'_>, args: LaunchArgs) -> Result<i32, CliError> {
         return Err(CliError::usage("--route must not be empty"));
     }
     let exec = args.exec.resolve()?;
+    let goal = args
+        .goal
+        .resolve_online(rpc, &args.repo, None)?
+        .into_wire()?;
     let params = LaunchParams {
         repo: args.repo,
         issues: args.issues,
@@ -1203,7 +1179,7 @@ fn run_launch(rpc: RpcOptions<'_>, args: LaunchArgs) -> Result<i32, CliError> {
         args: exec.args,
         base_sha: args.base_sha,
         env: exec.env,
-        goal: args.goal.into_wire()?,
+        goal,
     };
     let result = match call_launch(rpc, &params)? {
         Ok(result) => result,
@@ -1375,9 +1351,13 @@ fn run_status(rpc: RpcOptions<'_>, args: StatusArgs) -> Result<i32, CliError> {
 }
 
 fn run_reconcile(rpc: RpcOptions<'_>, args: ReconcileArgs) -> Result<i32, CliError> {
+    let goal = args
+        .goal
+        .resolve_online(rpc, &args.repo, None)?
+        .into_wire()?;
     let params = ReconcileParams {
         repo: args.repo,
-        goal: args.goal.into_wire()?,
+        goal,
     };
     let result = rpc.call_unary("reconcile", &params)?;
     let v = JsonView(&result);
@@ -1468,6 +1448,20 @@ fn run_stop(rpc: RpcOptions<'_>, args: StopArgs) -> Result<i32, CliError> {
     })
 }
 
+fn attempt_repo(rpc: RpcOptions<'_>, attempt_id: &str) -> Result<String, CliError> {
+    let params = LaneDetailParams {
+        attempt_id: attempt_id
+            .parse()
+            .map_err(|_| CliError::usage("--attempt-id expects a UUID"))?,
+        cursor: None,
+        max_response_bytes: Some(MAX_CONTROL_FRAME_BYTES),
+    };
+    let detail: LaneDetailResult =
+        serde_json::from_value(rpc.call_unary("observability.lane_detail", &params)?)
+            .map_err(|e| CliError::runtime(format!("invalid lane_detail response: {e}")))?;
+    Ok(detail.lane.repo)
+}
+
 fn run_resume(rpc: RpcOptions<'_>, args: ResumeArgs) -> Result<i32, CliError> {
     let selector = selector_from_flags(args.selector)?;
     let reason = LaneResumeReason::from_str(&args.reason).map_err(|_| {
@@ -1478,6 +1472,14 @@ fn run_resume(rpc: RpcOptions<'_>, args: ResumeArgs) -> Result<i32, CliError> {
     })?;
     let exec = args.exec.resolve()?;
     let (attempt_id, repo, issue) = selector.into_wire_parts();
+    let target_repo = match (&repo, &attempt_id) {
+        (None, Some(id)) if args.goal.has_targets() => Some(attempt_repo(rpc, id)?),
+        _ => repo.clone(),
+    };
+    let goal = args
+        .goal
+        .resolve_online(rpc, target_repo.as_deref().unwrap_or_default(), None)?
+        .into_wire()?;
     let params = ResumeParams {
         attempt_id,
         repo,
@@ -1487,7 +1489,7 @@ fn run_resume(rpc: RpcOptions<'_>, args: ResumeArgs) -> Result<i32, CliError> {
         args: exec.args,
         env: exec.env,
         dry_run: args.dry_run,
-        goal: args.goal.into_wire()?,
+        goal,
         resume_note: None,
     };
     let result = match goal_checked(rpc.call_unary_raw("resume", &params))? {

@@ -1297,6 +1297,44 @@ fn run_events(rpc: RpcOptions<'_>, args: EventsArgs) -> Result<i32, CliError> {
     }
 }
 
+fn health_series(series: &Value) -> String {
+    let result = |key: &str| {
+        let result = JsonView(series.get(key).filter(|result| !result.is_null())?);
+        let commit = result.str("commit", "?");
+        let commit = commit.get(..7).unwrap_or(commit);
+        Some(format!("{} {commit}", result.str("status", "?")))
+    };
+    let mut line = format!("latest {}", result("latest").unwrap_or("none".into()));
+    if let Some(completed) = result("last_completed") {
+        line.push_str(&format!(", last completed {completed}"));
+    }
+    let passed = series.pointer("/last_completed/status") == Some(&Value::from("passed"));
+    if let Some(incident) = series
+        .pointer("/last_completed/incident/commit")
+        .and_then(Value::as_str)
+        .filter(|_| passed)
+    {
+        let commit = incident.get(..7).unwrap_or(incident);
+        line.push_str(&format!(", open failure {commit}"));
+    }
+    line
+}
+
+fn main_health_line(repo: &Value) -> Option<String> {
+    let health = repo.get("main_health").filter(|health| !health.is_null())?;
+    let v = JsonView(repo);
+    let mut line = format!(
+        "  {} {} health (advisory): {}",
+        v.str("repo", "?"),
+        v.str("default_branch", "?"),
+        health_series(health)
+    );
+    if let Some(release) = health.get("release").filter(|release| !release.is_null()) {
+        line.push_str(&format!("; release: {}", health_series(release)));
+    }
+    Some(line)
+}
+
 fn run_status(rpc: RpcOptions<'_>, args: StatusArgs) -> Result<i32, CliError> {
     let result = rpc.call_unary("status", &StatusParams { repo: args.repo })?;
     emit_json_or(rpc.json, &result, || {
@@ -1327,6 +1365,10 @@ fn run_status(rpc: RpcOptions<'_>, args: StatusArgs) -> Result<i32, CliError> {
             if exhausted > 0 {
                 line.push_str(&format!(" exhausted_routes={exhausted}"));
             }
+        }
+        for health in v.arr("repos").iter().filter_map(main_health_line) {
+            line.push('\n');
+            line.push_str(&health);
         }
         line
     })

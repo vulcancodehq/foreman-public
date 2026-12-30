@@ -4,9 +4,9 @@ use std::{iter, mem};
 use foreman_contract::config::ForemanConfig;
 use foreman_contract::health::{
     CheckIdentity, CheckPolicy, Classification, CommitHealthStatus, CompletedHealthStatus,
-    HealthPolicy, Incident, LastCompletedHealth, ReleaseSource, WatchCheck, WatchCommit,
-    classify_commit, classify_release, deciding_release, health_policy, incident_fingerprint,
-    main_health, proves_recovery, reported_checks,
+    HealthPolicy, Incident, LastCompletedHealth, ReleaseSource, WatchCommit, classify_commit,
+    classify_release, deciding_release, health_policy, incident_fingerprint, main_health,
+    proves_recovery, reported_checks,
 };
 use foreman_contract::snapshot::MainCommit;
 use foreman_protocol::events::{HealthIncidentCheck, HealthIncidentSummary};
@@ -14,6 +14,7 @@ use foreman_protocol::{HealthStatus, ReleaseLifecycleState, WatchEvent};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::core::DaemonCore;
+use crate::sidecar::watch_commits;
 
 use super::Signals;
 use super::pulls::PullState;
@@ -128,26 +129,7 @@ impl HealthObservation {
                 strict: policy.strict,
             },
             policy,
-            commits: commits
-                .into_iter()
-                .map(|c| WatchCommit {
-                    oid: c.oid,
-                    checks: c
-                        .checks
-                        .into_iter()
-                        .map(|ck| WatchCheck {
-                            app_id: None,
-                            name: ck.name,
-                            state: ck.state,
-                            issuer: ck.issuer,
-                            run: ck.run,
-                            job: ck.job,
-                            url: ck.url,
-                        })
-                        .collect(),
-                    pr: None,
-                })
-                .collect(),
+            commits: watch_commits(commits),
         }
     }
 

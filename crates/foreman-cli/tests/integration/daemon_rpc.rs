@@ -565,6 +565,73 @@ fn tracker_errors_emit_coded_command_error_json_with_the_matching_exit_status()
 }
 
 #[test]
+fn status_shows_advisory_main_health_and_exits_zero() {
+    let commit = |letter: &str| letter.repeat(40);
+    let status = json!({
+        "repos": [
+            {
+                "repo": "acme/red",
+                "default_branch": "trunk",
+                "main_health": {
+                    "latest": {"commit": commit("c"), "status": "pending"},
+                    "last_completed": {
+                        "commit": commit("b"), "status": "failed", "kind": "source",
+                        "incident": null, "recovered": null,
+                    },
+                    "release": {
+                        "latest": {"commit": commit("c"), "status": "none"},
+                        "last_completed": null,
+                    },
+                },
+            },
+            {
+                "repo": "acme/unproven",
+                "default_branch": "main",
+                "main_health": {
+                    "latest": {"commit": commit("c"), "status": "passed"},
+                    "last_completed": {
+                        "commit": commit("c"), "status": "passed", "kind": "source",
+                        "incident": {"commit": commit("a")}, "recovered": null,
+                    },
+                    "release": {
+                        "latest": {"commit": commit("c"), "status": "passed"},
+                        "last_completed": {
+                            "commit": commit("c"), "status": "passed", "kind": "release",
+                            "incident": {"commit": commit("b")}, "recovered": null,
+                        },
+                    },
+                },
+            },
+            {"repo": "acme/unknown", "default_branch": "main"},
+        ],
+        "lanes": [], "open_notices": [], "event_cursor": 1, "uptime_secs": 5,
+    });
+    let reply = status.clone();
+    let server = MockUnixRpcServer::start("status.sock", move |_, _| Ok(reply.clone()));
+    let run = |flags: &[&str]| {
+        let output = Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .arg("status")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(EXIT_OK), "{flags:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let printed: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(printed, status);
+    let human = run(&[]);
+    assert_eq!(
+        human.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "  acme/red trunk health (advisory): latest pending ccccccc, last completed failed bbbbbbb; release: latest none ccccccc",
+            "  acme/unproven main health (advisory): latest passed ccccccc, last completed passed ccccccc, open failure aaaaaaa; release: latest passed ccccccc, last completed passed ccccccc, open failure bbbbbbb",
+        ]
+    );
+}
+
+#[test]
 fn launch_timeout_reports_unknown_outcome_and_the_lane_inspection_command()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, sock, release_tx, server) = spawn_mock_server(MockBehavior::HoldOpenUntilDrop);

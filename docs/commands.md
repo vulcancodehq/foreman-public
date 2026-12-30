@@ -665,6 +665,20 @@ The repository-scoped `event_cursor` includes that repository's events and host-
 
 JSON `repos[]` entries use the same metadata fields as `bootstrap.repo`. Use `foreman config <REPO>` to inspect repository configuration.
 
+In `--json`, a `repos[]` entry also has a `main_health` object when `foremand` has a readable cached configuration and stored default-branch commits for the repository. The command makes no GitHub request for it, so it is as recent as the last sync or webhook.
+
+- `latest` is the newest default-branch commit and its `status`: `none`, `pending`, `missing`, `failed` or `passed`.
+- `last_completed` is the newest commit that passed or failed. `incident` describes the open failure and its checks. `recovered` is the fingerprint of the failure that the commit ended.
+- `release` holds `latest` and `last_completed` for the checks declared under `release` in `.github/foreman.yml`, and is `null` without them. Releases that `foremand` detects from workflow files are not included.
+
+Without `--json`, each repository that has `main_health` gets one more line, with commits cut to seven characters:
+
+```text
+  acme/app main health (advisory): latest pending ccccccc, last completed passed bbbbbbb, open failure aaaaaaa; release: latest none ccccccc
+```
+
+`last completed` is left out when no commit has passed or failed, and `release` when `release` is `null`. `open failure` names the commit of an `incident` that a later passing commit did not end, for example because it skipped the failed check. Default-branch health is advisory: a failure changes neither the exit status nor what `foreman plan` admits.
+
 With or without `[REPO]`, `--json` includes the top-level boolean `github_sync_configured`. It reports whether `foremand` has a GitHub sync client. A value of `true` does not verify token permissions or indicate that a repository has finished syncing.
 
 In `--json`, a `lanes[]` entry has a `live_occupancy` object while its process runs and has reported context use or has a configured window. The object holds what is known so far:

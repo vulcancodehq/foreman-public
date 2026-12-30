@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use foreman_contract::config::parse_config;
 use foreman_contract::goal::{GoalInput, positive_under_roots};
+use foreman_contract::health::{MainHealth, health_policy, main_health};
 use foreman_git::RepoSlug;
 use foreman_ipc::{
     BoxFuture as IpcBoxFuture, PeerAuthenticator, PeerCredentials, RpcAction, RpcConnection,
@@ -21,7 +23,10 @@ use foreman_protocol::{
 };
 use foreman_runtime::StopAction;
 use foreman_store::snapshots::{PullStatusSnapshot, RepoSnapshot, StatusSnapshot};
-use foreman_store::{LaneRecord, NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_state};
+use foreman_store::{
+    LaneRecord, NoticeRecord, RateLimitRecord, RepoRecord, StoredMainHealthCommit,
+    is_active_lane_state,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -49,6 +54,7 @@ use crate::measure::dispatch_measure_unary;
 use crate::ops::dispatch_parity_unary;
 use crate::peer::{BoundUnixListener, FounderPeerPolicy, bind_founder_unix_listener};
 use crate::refine::dispatch_refine_unary;
+use crate::sidecar::{main_commits_from_stored, watch_commits};
 use crate::snapshot_builder::{ComputedRepoPlan, parse_goal_param};
 use crate::tracker_ops::{dispatch_tracker_unary, norm_repo};
 
@@ -623,6 +629,8 @@ struct RepoSummary<'a> {
     default_sha: Option<&'a str>,
     config_sha: Option<&'a str>,
     last_sync_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    main_health: Option<MainHealth>,
 }
 
 impl<'a> From<&'a RepoRecord> for RepoSummary<'a> {
@@ -634,8 +642,19 @@ impl<'a> From<&'a RepoRecord> for RepoSummary<'a> {
             default_sha: record.default_sha.as_deref(),
             config_sha: record.config_sha.as_deref(),
             last_sync_at: record.last_sync_at,
+            main_health: None,
         }
     }
+}
+
+fn stored_main_health(
+    record: &RepoRecord,
+    commits: Vec<StoredMainHealthCommit>,
+) -> Option<MainHealth> {
+    let config = parse_config(record.config_yaml.as_deref()?).ok()?;
+    let commits = watch_commits(main_commits_from_stored(commits));
+    let policy = health_policy(&config, None);
+    Some(main_health(&record.repo, &commits, &policy))
 }
 
 struct BootstrapData {
@@ -991,7 +1010,17 @@ async fn handle_status(
         mut active_lanes,
         open_notices,
         event_cursor,
+        mut main_health_commits,
     } = core.store.load_status_snapshot(filter.as_deref()).await?;
+    let repos: Vec<_> = repos
+        .iter()
+        .map(|record| RepoSummary {
+            main_health: main_health_commits
+                .remove(&record.repo)
+                .and_then(|commits| stored_main_health(record, commits)),
+            ..RepoSummary::from(record)
+        })
+        .collect();
     let governor = core.governor.status_view_with_lanes(&active_lanes).await?;
     let now = core.clock.now_unix();
     let recent_launch_failures = core
@@ -1011,7 +1040,7 @@ async fn handle_status(
         None => HashMap::new(),
     };
     let mut status = json!({
-        "repos": repos.iter().map(RepoSummary::from).collect::<Vec<_>>(),
+        "repos": repos,
         "lanes": status_lanes(&active_lanes, &occupancies),
         "open_notices": open_notices,
         "sidecars": sidecars,
@@ -1053,6 +1082,7 @@ mod tests {
     use foreman_contract::schema::validate_command_result;
     use foreman_protocol::PressureLevel;
     use foreman_runtime::StaticPressureProbe;
+    use foreman_store::StoredCommitCheck;
     use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
     use foreman_test_support::FixedClock;
 
@@ -1125,6 +1155,53 @@ mod tests {
                 .unwrap();
             assert_eq!(status.get("caches_dir"), expected.as_ref());
             validate_command_result("v2-status", &status).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn status_reports_main_health_only_with_a_readable_config_and_stored_commits() {
+        const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\n";
+        let store = TempStore::open().unwrap();
+        let root = store.path().parent().unwrap();
+        let mut cfg = DaemonConfig::in_dir(root);
+        cfg.lane_socket_path = Some(root.join("foremand-lane.sock"));
+        let core = DaemonCore::new(
+            cfg,
+            store.store().clone(),
+            Arc::new(InMemoryBrokerClient::new()),
+            FixedClock::arc(1_700_000_000),
+            SidecarEndpoints::in_dir(root),
+        )
+        .unwrap();
+        for (repo, config, has_commits, expected) in [
+            ("acme/failing", Some(CONFIG), true, Some("failed")),
+            ("acme/no-commits", Some(CONFIG), false, None),
+            ("acme/no-config", None, true, None),
+            ("acme/unreadable", Some("contract: ["), true, None),
+        ] {
+            let mut record = make_repo(repo);
+            record.config_yaml = config.map(str::to_owned);
+            core.store.upsert_repo(record).await.unwrap();
+            if has_commits {
+                let failed = StoredMainHealthCommit {
+                    oid: "a".repeat(40),
+                    checks: vec![StoredCommitCheck {
+                        name: "CI".into(),
+                        state: "FAILURE".into(),
+                        ..StoredCommitCheck::default()
+                    }],
+                };
+                let stored = core.store.replace_main_health_commits(repo, vec![failed]);
+                stored.await.unwrap();
+            }
+            let params = StatusParams {
+                repo: Some(repo.into()),
+            };
+            let status = handle_status(&core, None, params).await.unwrap();
+            validate_command_result("v2-status", &status).unwrap();
+            let health = status["repos"][0].get("main_health");
+            let completed = health.map(|health| health["last_completed"]["status"].clone());
+            assert_eq!(completed, expected.map(Value::from), "{repo}");
         }
     }
 

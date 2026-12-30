@@ -12,13 +12,14 @@ use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_protocol::{HealthStatus, PressureLevel, ReleaseLifecycleState, WatchEvent};
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
-use foreman_store::RepoRecord;
-use foreman_store::test_support::make_repo;
+use foreman_store::test_support::{make_issue, make_repo};
+use foreman_store::{IssueRecord, RepoRecord};
 use foreman_test_support::{AtomicClock, rpc_ok};
-use foremand::test_support::{WhClient, test_daemon_config};
+use foremand::test_support::{WhClient, seed_repo_catalog, test_daemon_config};
 use foremand::{
     DeltaFetchOutcome, DeltaIssue, DeltaPull, ForemandBuilder, ForemandDaemon, ForemandError,
-    ForemandResult, HydratedRelations, InMemoryBrokerClient, TrackerDeltaClient,
+    ForemandResult, HydratedRelations, InMemoryBrokerClient, RelationCompleteness,
+    TrackerDeltaClient,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -866,6 +867,71 @@ async fn a_recovery_acknowledges_exactly_the_advisories_of_the_failures_it_ends(
     sync(&daemon).await;
     left.retain(|message| !message.starts_with("d's release"));
     assert_eq!(open().await, left);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failure_persisted_before_startup_shows_in_status_and_leaves_planning_open() {
+    let dir = TempDir::new().unwrap();
+    let branch = Arc::new(MainBranch::default());
+    let daemon = start_with_repo(dir.path(), branch.clone(), PUBLISH).await;
+    let store = &daemon.core().store;
+    let record = RepoRecord {
+        default_sha: Some(sha('a')),
+        ..store.get_repo(REPO).await.unwrap().unwrap()
+    };
+    let config_yaml = record.config_yaml.clone();
+    store.upsert_repo(record).await.unwrap();
+    let issue = IssueRecord {
+        body: format!(
+            "## Goal\nShip\n\n## Done when\n- [ ] Ok\n\n## Out of scope\nNone\n\n## Choices made\nDefault\n\n## Foreman\n```yaml\nlane:\n  base: {}\n  refreshed_at: 2026-12-10T00:00:00Z\n  touches: [src/ready.rs]\n```\n",
+            sha('a')
+        ),
+        labels: ["area: core", "priority: p1", "spec: ready"]
+            .map(String::from)
+            .into(),
+        milestone: Some("v1".into()),
+        foreman_block_json: None,
+        ..make_issue(REPO, 4, "open")
+    };
+    store.upsert_issue(issue).await.unwrap();
+    branch.set(&[
+        ('c', "CI:PENDING"),
+        ('b', "CI:FAILURE"),
+        ('a', "CI:SUCCESS publish:SUCCESS"),
+    ]);
+    sync(&daemon).await;
+    daemon.shutdown().await.unwrap();
+
+    let daemon = start(dir.path(), branch).await;
+    sync(&daemon).await;
+    assert_eq!(announced(&daemon).await, Vec::<String>::new());
+    let status = rpc_ok(daemon.socket_path(), "status", json!({})).await;
+    let health = &status["repos"][0]["main_health"];
+    assert_eq!(
+        health["latest"],
+        json!({"commit": sha('c'), "status": "pending"})
+    );
+    let failed = &health["last_completed"];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["commit"], sha('b'));
+    assert_eq!(
+        failure(failed["incident"]["fingerprint"].as_str().unwrap()),
+        "b's CI"
+    );
+    assert_eq!(
+        health["release"]["last_completed"],
+        json!({
+            "commit": sha('a'), "status": "passed", "kind": "release",
+            "incident": null, "recovered": null,
+        })
+    );
+
+    let core = daemon.core();
+    seed_repo_catalog(core, REPO, "main", config_yaml.as_deref());
+    core.set_relation_completeness(REPO, RelationCompleteness::complete());
+    let plan = rpc_ok(daemon.socket_path(), "plan", json!({"repo": REPO})).await["plan"].clone();
+    assert_eq!(plan["batch"], json!([4]), "{plan}");
     daemon.shutdown().await.unwrap();
 }
 

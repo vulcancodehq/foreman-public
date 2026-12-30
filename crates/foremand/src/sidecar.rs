@@ -7,7 +7,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use foreman_contract::health::ReleaseSource;
+use foreman_contract::health::{ReleaseSource, WatchCheck, WatchCommit};
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_protocol::{
     BROKER_SOCKET, DIAG_SOCKET, QA_FOUNDER_SOCKET, QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET,
@@ -163,6 +163,29 @@ pub(crate) fn main_commits_from_stored(commits: Vec<StoredMainHealthCommit>) -> 
                     url: chk.url,
                 })
                 .collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn watch_commits(commits: Vec<MainCommit>) -> Vec<WatchCommit> {
+    commits
+        .into_iter()
+        .map(|c| WatchCommit {
+            oid: c.oid,
+            checks: c
+                .checks
+                .into_iter()
+                .map(|ck| WatchCheck {
+                    app_id: None,
+                    name: ck.name,
+                    state: ck.state,
+                    issuer: ck.issuer,
+                    run: ck.run,
+                    job: ck.job,
+                    url: ck.url,
+                })
+                .collect(),
+            pr: None,
         })
         .collect()
 }

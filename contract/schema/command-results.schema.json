@@ -7589,7 +7589,7 @@
     "bootstrap": {
       "type": "object",
       "properties": {
-        "repo": { "type": "object" },
+        "repo": { "$ref": "#/$defs/repo-summary" },
         "status": {
           "type": "object",
           "properties": {
@@ -7942,10 +7942,98 @@
       ],
       "additionalProperties": false
     },
+    "main-health-incident": {
+      "type": "object",
+      "properties": {
+        "fingerprint": { "type": "string" },
+        "repo": { "type": "string" },
+        "commit": { "type": "string" },
+        "kind": { "enum": ["source", "infrastructure", "release"] },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "issuer": { "type": "string" },
+              "state": { "type": "string" },
+              "run": { "type": ["integer", "null"], "minimum": 1 },
+              "job": { "type": ["integer", "null"], "minimum": 1 },
+              "url": { "type": ["string", "null"] }
+            },
+            "required": ["name", "issuer", "state", "run", "job", "url"],
+            "additionalProperties": false
+          }
+        },
+        "truncated": { "type": "boolean" }
+      },
+      "required": [
+        "fingerprint",
+        "repo",
+        "commit",
+        "kind",
+        "checks",
+        "truncated"
+      ],
+      "additionalProperties": false
+    },
+    "main-health-latest": {
+      "type": ["object", "null"],
+      "properties": {
+        "commit": { "type": "string" },
+        "status": { "enum": ["none", "pending", "missing", "failed", "passed"] }
+      },
+      "required": ["commit", "status"],
+      "additionalProperties": false
+    },
+    "main-health-last-completed": {
+      "type": ["object", "null"],
+      "properties": {
+        "commit": { "type": "string" },
+        "status": { "enum": ["passed", "failed"] },
+        "kind": { "enum": ["source", "infrastructure", "release"] },
+        "incident": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/main-health-incident" }
+          ]
+        },
+        "recovered": { "type": ["string", "null"] }
+      },
+      "required": ["commit", "status", "kind", "incident", "recovered"],
+      "additionalProperties": false
+    },
+    "main-health": {
+      "type": "object",
+      "properties": {
+        "latest": { "$ref": "#/$defs/main-health-latest" },
+        "last_completed": { "$ref": "#/$defs/main-health-last-completed" },
+        "release": {
+          "type": ["object", "null"],
+          "properties": {
+            "latest": { "$ref": "#/$defs/main-health-latest" },
+            "last_completed": { "$ref": "#/$defs/main-health-last-completed" }
+          },
+          "required": ["latest", "last_completed"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["latest", "last_completed", "release"],
+      "additionalProperties": false
+    },
+    "repo-summary": {
+      "type": "object",
+      "properties": {
+        "main_health": { "$ref": "#/$defs/main-health" }
+      }
+    },
     "v2-status": {
       "type": "object",
       "properties": {
-        "repos": { "type": "array", "items": { "type": "object" } },
+        "repos": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repo-summary" }
+        },
         "lanes": {
           "type": "array",
           "items": { "$ref": "#/$defs/v2-lane-record" }

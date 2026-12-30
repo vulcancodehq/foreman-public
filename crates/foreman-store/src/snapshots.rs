@@ -50,6 +50,8 @@ pub struct StatusSnapshot {
     pub active_lanes: Vec<LaneRecord>,
     pub open_notices: Vec<NoticeRecord>,
     pub event_cursor: i64,
+    /// Stored default-branch commits, newest first, of each repository that has any.
+    pub main_health_commits: HashMap<String, Vec<StoredMainHealthCommit>>,
 }
 
 pub struct PullStatusSnapshot {
@@ -102,11 +104,19 @@ impl Store {
         let repo = repo.map(str::to_owned);
         self.read_tx(move |tx| {
             let repo = repo.as_deref();
+            let repos = match repo {
+                Some(name) => vec![require_repo(tx, name)?],
+                None => Self::list_repos_on(tx)?,
+            };
+            let mut main_health_commits = HashMap::new();
+            for record in &repos {
+                if let Some(commits) = Self::list_main_health_commits_on(tx, &record.repo)? {
+                    main_health_commits.insert(record.repo.clone(), commits);
+                }
+            }
             Ok(StatusSnapshot {
-                repos: match repo {
-                    Some(name) => vec![require_repo(tx, name)?],
-                    None => Self::list_repos_on(tx)?,
-                },
+                repos,
+                main_health_commits,
                 active_lanes: Self::list_active_lanes_on(tx, None)?,
                 open_notices: Self::list_notices_on(tx, repo, false)?,
                 event_cursor: Self::latest_event_cursor_for_repo_on(tx, repo)?,

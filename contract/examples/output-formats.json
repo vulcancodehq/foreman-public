@@ -367,6 +367,81 @@
     "exit": 2
   },
   "commands": {
+    "v2-status": {
+      "repos": [
+        {
+          "repo": "acme/app",
+          "checkout_path": null,
+          "default_branch": "main",
+          "default_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "config_sha": null,
+          "last_sync_at": 1798000000,
+          "main_health": {
+            "latest": {
+              "commit": "cccccccccccccccccccccccccccccccccccccccc",
+              "status": "pending"
+            },
+            "last_completed": {
+              "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "status": "failed",
+              "kind": "source",
+              "incident": {
+                "fingerprint": "sha256:c6252c8304cff60f7bc16973733737dd2814c64dd0ad8095662386be511214f6",
+                "repo": "acme/app",
+                "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "kind": "source",
+                "checks": [
+                  {
+                    "name": "CI",
+                    "issuer": "github-actions",
+                    "state": "FAILURE",
+                    "run": 7,
+                    "job": 70,
+                    "url": "https://github.com/acme/app/actions/runs/7/job/70"
+                  }
+                ],
+                "truncated": false
+              },
+              "recovered": null
+            },
+            "release": {
+              "latest": {
+                "commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "status": "none"
+              },
+              "last_completed": null
+            }
+          }
+        }
+      ],
+      "lanes": [],
+      "open_notices": [],
+      "sidecars": [],
+      "governor": {
+        "pressure": {
+          "level": "normal",
+          "total_bytes": 34359738368,
+          "available_bytes": 17179869184,
+          "free_ratio": 0.5,
+          "swap_used_bytes": 0,
+          "raw_level": 1,
+          "sampled_at": "2026-12-22T00:00:00Z"
+        },
+        "max_lanes": 4,
+        "active_lanes": 0,
+        "max_active_coding": 2,
+        "active_coding_lanes": 0,
+        "build_slots": {
+          "kind": "build",
+          "max_slots": 2,
+          "active_count": 0,
+          "available_count": 2,
+          "leases": []
+        }
+      },
+      "event_cursor": 12,
+      "uptime_secs": 60
+    },
     "v2-roles-show": {
       "path": "/etc/foreman/roles.json",
       "version": 1,

@@ -78,7 +78,7 @@ async fn seeded_core(
         store,
         Arc::new(InMemoryBrokerClient::new()),
         Arc::new(AtomicClock::new(NOW)),
-        SidecarEndpoints::default(),
+        SidecarEndpoints::in_dir(dir.path()),
     )
     .unwrap()
     .with_tracker_write(Arc::new(MockTrackerClient::new(500)));

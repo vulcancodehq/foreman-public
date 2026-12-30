@@ -1,4 +1,8 @@
 use std::collections::BTreeSet;
+#[cfg(any(test, feature = "test-support"))]
+use std::os::unix::fs::MetadataExt;
+#[cfg(any(test, feature = "test-support"))]
+use std::path::Path;
 use std::sync::Arc;
 
 use foreman_git::ConflictOracle;
@@ -15,6 +19,8 @@ use super::{BootSync, CatchupCoordinator, ForemandDaemon};
 use crate::broker::{BrokerClient, UnixBrokerClient};
 use crate::config::DaemonConfig;
 use crate::core::{CoreServices, DaemonCore, ReviewerProvenance, spawn_revocation_retry_loop};
+#[cfg(any(test, feature = "test-support"))]
+use crate::error::ForemandError;
 use crate::error::ForemandResult;
 use crate::lifecycle::{LaneLifecycle, LaneLogFiles, MirrorAuthProvider};
 use crate::peer::{
@@ -54,6 +60,8 @@ pub struct ForemandBuilder {
     pressure_probe: Option<Arc<dyn HostPressureProbe>>,
     webhook_enabled: Option<bool>,
     enable_lifecycle: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    allow_system_sidecar_endpoints: bool,
 }
 
 impl ForemandBuilder {
@@ -81,6 +89,8 @@ impl ForemandBuilder {
             pressure_probe: None,
             webhook_enabled: None,
             enable_lifecycle: true,
+            #[cfg(any(test, feature = "test-support"))]
+            allow_system_sidecar_endpoints: false,
         }
     }
 
@@ -88,6 +98,13 @@ impl ForemandBuilder {
     #[cfg(any(test, feature = "test-support"))]
     pub fn without_lifecycle(mut self) -> Self {
         self.enable_lifecycle = false;
+        self
+    }
+
+    /// Lets a test build use sidecar sockets under `/var/run/foreman`, which it otherwise refuses.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn allow_system_sidecar_endpoints(mut self) -> Self {
+        self.allow_system_sidecar_endpoints = true;
         self
     }
 
@@ -278,7 +295,63 @@ impl ForemandBuilder {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn isolate_sidecar_endpoints(&mut self) -> ForemandResult<()> {
+        let invalid = |reason: String| ForemandError::InvalidConfig { reason };
+        let is_system = |path: &Path| {
+            foreman_ipc::peer::is_system_run_path(path)
+                .map(|matches| matches || may_be_inside(path, Path::new(foreman_protocol::RUN_DIR)))
+                .map_err(|error| invalid(error.to_string()))
+        };
+        let config = &self.config;
+        let broker_socket = &config.broker_socket_path;
+        let endpoints = match self.sidecar_endpoints.take() {
+            Some(endpoints) => endpoints,
+            None => {
+                let dir = config
+                    .socket_path
+                    .parent()
+                    .or_else(|| config.db_path.parent())
+                    .ok_or_else(|| invalid("test sidecars need a control directory".to_owned()))?;
+                let mut endpoints = SidecarEndpoints::in_dir(dir);
+                let replace_broker = match is_system(broker_socket) {
+                    Err(_) if self.allow_system_sidecar_endpoints => true,
+                    checked => checked?,
+                };
+                if !replace_broker {
+                    endpoints.broker.clone_from(broker_socket);
+                }
+                endpoints
+            }
+        };
+        if !self.allow_system_sidecar_endpoints {
+            let connected_broker = self.broker.is_none().then_some(broker_socket);
+            for path in [
+                &endpoints.broker,
+                &endpoints.relay,
+                &endpoints.reviewer,
+                &endpoints.qa_lane,
+                &endpoints.qa_founder,
+                &endpoints.diag,
+            ]
+            .into_iter()
+            .chain(connected_broker)
+            {
+                if is_system(path)? {
+                    return Err(invalid(format!(
+                        "test daemon refuses system sidecar socket {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        self.sidecar_endpoints = Some(endpoints);
+        Ok(())
+    }
+
     fn open_core(&mut self) -> ForemandResult<Arc<DaemonCore>> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.isolate_sidecar_endpoints()?;
         let store = Store::open_with_config(
             &self.config.db_path,
             StoreConfig::default().with_schema_profile(SchemaProfile::Foremand),
@@ -476,4 +549,61 @@ async fn boot_repos(core: &DaemonCore, sync_enabled: bool) -> ForemandResult<BTr
         .into_iter()
         .map(|repo| repo.repo.to_ascii_lowercase())
         .collect())
+}
+
+/// Compares directories by identity, so another spelling of `dir` on a case-insensitive volume
+/// still matches. A symlink that cannot be resolved counts as inside.
+#[cfg(any(test, feature = "test-support"))]
+fn may_be_inside(path: &Path, dir: &Path) -> bool {
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    let dir = identity(dir);
+    path.ancestors()
+        .find_map(|entry| match std::fs::canonicalize(entry) {
+            Ok(real) => {
+                Some(dir.is_some() && real.ancestors().any(|parent| identity(parent) == dir))
+            }
+            Err(_) => entry.is_symlink().then_some(true),
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_proven_outside_a_directory_are_accepted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let run_dir = tmp.path().join("foreman");
+        std::fs::create_dir_all(run_dir.join("diag")).unwrap();
+        std::os::unix::fs::symlink(run_dir.join("diag"), tmp.path().join("link")).unwrap();
+        for (link, target) in [
+            ("dangling.sock", "Foreman/diag/diag.sock"),
+            ("dangling", "Foreman/absent"),
+        ] {
+            std::os::unix::fs::symlink(tmp.path().join(target), tmp.path().join(link)).unwrap();
+        }
+        let other_case = tmp.path().join("Foreman");
+        for (path, inside) in [
+            ("foreman/diag/diag.sock", true),
+            ("link/diag.sock", true),
+            ("Foreman/diag/diag.sock", other_case.exists()),
+            ("dangling.sock", true),
+            ("dangling/diag.sock", true),
+            ("foreman-other/diag.sock", false),
+            ("diag.sock", false),
+        ] {
+            assert_eq!(
+                may_be_inside(&tmp.path().join(path), &run_dir),
+                inside,
+                "{path}"
+            );
+        }
+        let absent = tmp.path().join("absent");
+        assert!(!may_be_inside(&run_dir, &absent));
+        assert!(may_be_inside(&tmp.path().join("dangling.sock"), &absent));
+    }
 }

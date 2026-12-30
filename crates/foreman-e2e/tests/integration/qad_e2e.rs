@@ -577,7 +577,7 @@ async fn assert_gate_watch_round_trip(root: &Path, mock_gh: &MockServer, founder
         .with_sidecar_endpoints(SidecarEndpoints {
             diag: root.join("diag.sock"),
             qa_founder: founder_sock.to_owned(),
-            ..SidecarEndpoints::default()
+            ..SidecarEndpoints::in_dir(root)
         })
         .start()
         .await

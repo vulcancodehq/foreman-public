@@ -439,7 +439,7 @@ mod tests {
             store.store().clone(),
             Arc::new(InMemoryBrokerClient::new()),
             AtomicClock::arc(now),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(store.path().parent().unwrap()),
         )
         .unwrap();
         let runtime = Arc::new(LocalPosixRuntime::with_defaults().unwrap());

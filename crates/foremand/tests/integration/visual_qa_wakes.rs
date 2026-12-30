@@ -503,7 +503,7 @@ fn with_host_at<F: Future<Output = ()>>(
         .with_sidecar_endpoints(SidecarEndpoints {
             qa_founder: qa.socket_path.clone(),
             diag: diag.socket_path.clone(),
-            ..SidecarEndpoints::with_broker(tmp.path().join("broker.sock"))
+            ..SidecarEndpoints::in_dir(tmp.path())
         })
         .with_clock(clock.clone())
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(

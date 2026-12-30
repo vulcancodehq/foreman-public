@@ -408,7 +408,7 @@ fn positive_local_provenance_blocks_foreign_pr_adoption_arming_rearm_and_wake() 
         };
         Ok(json!({ "cutoff_ms": T0 * 1000, "jobs": slice, "next_cursor": next }))
     });
-    let mut endpoints = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
+    let mut endpoints = SidecarEndpoints::in_dir(tmp.path());
     endpoints.reviewer = reviewer_sock;
 
     run_async(async move {
@@ -969,7 +969,7 @@ fn disable_pr_check_and_visual_qa_scope_owned_lanes_enforce_single_publisher() {
         diag_ref.fetch_add(1, Ordering::SeqCst);
         Ok(json!({ "ok": true }))
     });
-    let mut ep = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
+    let mut ep = SidecarEndpoints::in_dir(tmp.path());
     ep.qa_founder = qa_sock;
     ep.diag = diag_sock;
 
@@ -980,7 +980,7 @@ fn disable_pr_check_and_visual_qa_scope_owned_lanes_enforce_single_publisher() {
     });
 
     run_async(async move {
-        let mut req_ep = SidecarEndpoints::with_broker(tmp_req.path().join("broker.sock"));
+        let mut req_ep = SidecarEndpoints::in_dir(tmp_req.path());
         req_ep.relay = relay_sock;
         let mut req_cfg = test_daemon_config(tmp_req.path(), None);
         req_cfg.visual_qa_scope = VisualQaScope::OwnedLanes;
@@ -1438,7 +1438,7 @@ fn parked_wake_aborts_when_head_changes_during_live_label_read_in_both_modes() {
             daemon.shutdown().await.unwrap();
         }
 
-        let mut ep = SidecarEndpoints::with_broker(handoff_tmp.path().join("broker.sock"));
+        let mut ep = SidecarEndpoints::in_dir(handoff_tmp.path());
         ep.relay = relay_sock;
         let clock = AtomicClock::arc(T0);
         let gated = GatedProvenance::new(92);

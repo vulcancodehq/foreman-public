@@ -11,6 +11,7 @@ use foreman_contract::health::ReleaseSource;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_protocol::{
     BROKER_SOCKET, DIAG_SOCKET, QA_FOUNDER_SOCKET, QA_LANE_SOCKET, RELAY_SOCKET, REVIEWER_SOCKET,
+    SocketEndpoint,
 };
 pub use foreman_protocol::{SidecarHealthState, SidecarProbe};
 use foreman_store::RepoRecord;
@@ -51,6 +52,18 @@ impl SidecarEndpoints {
         Self {
             broker: broker_socket.into(),
             ..Self::default()
+        }
+    }
+
+    /// Places every sidecar socket directly inside `dir`.
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            broker: SocketEndpoint::Broker.path_in(dir),
+            relay: SocketEndpoint::Relay.path_in(dir),
+            reviewer: SocketEndpoint::Reviewer.path_in(dir),
+            qa_lane: SocketEndpoint::QaLane.path_in(dir),
+            qa_founder: SocketEndpoint::QaFounder.path_in(dir),
+            diag: SocketEndpoint::Diag.path_in(dir),
         }
     }
 }

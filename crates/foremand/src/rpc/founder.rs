@@ -1136,7 +1136,7 @@ mod tests {
             store.store().clone(),
             Arc::new(InMemoryBrokerClient::new()),
             FixedClock::arc(1_700_000_000),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(store.path().parent().unwrap()),
         );
         let core = Arc::new(core.unwrap());
         assert!(core.tracker_write().is_none());

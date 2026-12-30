@@ -385,7 +385,7 @@ mod tests {
             store,
             Arc::new(InMemoryBrokerClient::new()),
             clock.clone(),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(dir.path()),
         )
         .unwrap();
         let now = clock.now_unix();

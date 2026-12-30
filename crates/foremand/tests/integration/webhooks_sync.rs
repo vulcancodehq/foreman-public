@@ -21,8 +21,8 @@ use foreman_protocol::{
     IssueWriteAction, IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome,
     LaneResumeReason, LaneState, MAX_CONTROL_FRAME_BYTES, MergeableLocal, NoticeKind,
     PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams, PressureLevel,
-    RearmAction, RearmEntry, RearmParams, RpcError, RpcRequest, RpcResponse, WatchEvent,
-    write_json_frame,
+    RUN_DIR, RearmAction, RearmEntry, RearmParams, RpcError, RpcRequest, RpcResponse,
+    SocketEndpoint, WatchEvent, write_json_frame,
 };
 use foreman_runtime::{
     BoxFuture, LaneRuntime, LocalPosixRuntime, PortAllocator, PortPoolConfig, ProcessIdentity,
@@ -3449,7 +3449,7 @@ async fn sweep_core(
         store,
         Arc::new(InMemoryBrokerClient::new()),
         AtomicClock::arc(BOOT_NOW + 1_000),
-        SidecarEndpoints::with_broker(dir.path().join("broker.sock")),
+        SidecarEndpoints::in_dir(dir.path()),
     )
     .unwrap();
     if let Some(github) = github {
@@ -6858,7 +6858,7 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
     let endpoints = SidecarEndpoints {
         diag: tmp.path().join("d.sock"),
         qa_founder: tmp.path().join("q.sock"),
-        ..SidecarEndpoints::default()
+        ..SidecarEndpoints::in_dir(tmp.path())
     };
     let diagnostic = WatchFeed::default();
     let qa = WatchFeed::default();
@@ -6966,14 +6966,101 @@ async fn sidecar_watch_emits_new_observations_and_replays_none_after_restart() {
 }
 
 #[tokio::test]
+async fn builder_isolates_omitted_sidecar_endpoints() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = ForemandBuilder::new(test_config(tmp.path(), None))
+        .without_lifecycle()
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .start()
+        .await
+        .unwrap();
+    let ep = daemon.core().sidecar_endpoints().clone();
+    daemon.shutdown().await.unwrap();
+    for path in [
+        ep.broker,
+        ep.relay,
+        ep.reviewer,
+        ep.qa_lane,
+        ep.qa_founder,
+        ep.diag,
+    ] {
+        assert!(path.starts_with(tmp.path()), "{}", path.display());
+    }
+}
+
+#[tokio::test]
+async fn builder_refuses_system_sidecar_endpoints() {
+    for index in 0..SocketEndpoint::SIDECARS.len() {
+        let tmp = TempDir::new().unwrap();
+        let mut paths = SocketEndpoint::SIDECARS.map(|endpoint| endpoint.path_in(tmp.path()));
+        paths[index] = Path::new(RUN_DIR).join("absent/test.sock");
+        let builder = || {
+            ForemandBuilder::new(test_config(tmp.path(), None))
+                .without_lifecycle()
+                .with_broker(Arc::new(InMemoryBrokerClient::new()))
+                .with_sidecar_endpoints(endpoints_at(paths.clone()))
+        };
+        let endpoint = SocketEndpoint::SIDECARS[index];
+        let refused = builder().start().await;
+        assert!(
+            matches!(refused, Err(ForemandError::InvalidConfig { .. })),
+            "{endpoint:?}"
+        );
+        let allowed = builder().allow_system_sidecar_endpoints().start().await;
+        allowed.unwrap().shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn builder_requires_an_opt_in_for_a_broker_socket_it_cannot_isolate() {
+    let tmp = TempDir::new().unwrap();
+    let looped = tmp.path().join("loop.sock");
+    std::os::unix::fs::symlink("loop.sock", &looped).unwrap();
+    for broker_socket in [Path::new(RUN_DIR).join("absent/test.sock"), looped] {
+        let mut cfg = test_config(tmp.path(), None);
+        cfg.broker_socket_path = broker_socket.clone();
+        let started = ForemandBuilder::new(cfg).without_lifecycle().start().await;
+        assert!(
+            matches!(started, Err(ForemandError::InvalidConfig { .. })),
+            "{}",
+            broker_socket.display()
+        );
+    }
+
+    let mut cfg = test_config(tmp.path(), None);
+    cfg.broker_socket_path = tmp.path().join("loop.sock");
+    let daemon = ForemandBuilder::new(cfg.clone())
+        .without_lifecycle()
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .allow_system_sidecar_endpoints()
+        .start()
+        .await
+        .unwrap();
+    let broker = daemon.core().sidecar_endpoints().broker.clone();
+    daemon.shutdown().await.unwrap();
+    assert_eq!(broker.parent(), cfg.socket_path.parent());
+}
+
+fn endpoints_at(paths: [PathBuf; 6]) -> SidecarEndpoints {
+    let [broker, relay, reviewer, qa_lane, qa_founder, diag] = paths;
+    SidecarEndpoints {
+        broker,
+        relay,
+        reviewer,
+        qa_lane,
+        qa_founder,
+        diag,
+    }
+}
+
+#[tokio::test]
 async fn sidecar_watch_recovers_when_a_socket_becomes_available_after_start() {
     let tmp = TempDir::new().unwrap();
     let endpoints = SidecarEndpoints {
         diag: tmp.path().join("d.sock"),
         qa_founder: tmp.path().join("q.sock"),
-        ..SidecarEndpoints::default()
+        ..SidecarEndpoints::in_dir(tmp.path())
     };
-    std::os::unix::fs::symlink("d.sock", &endpoints.diag).unwrap();
     let daemon = ForemandBuilder::new(test_config(tmp.path(), None))
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_clock(AtomicClock::arc(BOOT_NOW))
@@ -6981,6 +7068,7 @@ async fn sidecar_watch_recovers_when_a_socket_becomes_available_after_start() {
         .start()
         .await
         .unwrap();
+    std::os::unix::fs::symlink("d.sock", &endpoints.diag).unwrap();
     daemon
         .core()
         .store
@@ -8334,7 +8422,7 @@ async fn webhook_server_rejects_non_loopback_bind_and_helpers_work() {
     cfg.ensure_directories().unwrap();
     let store = foreman_store::Store::open(&cfg.db_path).unwrap();
     cfg.webhook.bind_addr = "192.168.1.10:7432".parse().unwrap();
-    let ep = SidecarEndpoints::with_broker(&cfg.broker_socket_path);
+    let ep = SidecarEndpoints::in_dir(tmp.path());
     let broker = Arc::new(InMemoryBrokerClient::new());
     let core = Arc::new(
         foremand::DaemonCore::new(cfg, store, broker, Arc::new(AtomicClock::new(1_000)), ep)

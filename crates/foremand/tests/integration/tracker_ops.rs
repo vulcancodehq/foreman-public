@@ -85,7 +85,7 @@ fn make_core_with_provenance(
         store,
         Arc::new(InMemoryBrokerClient::new()),
         clock,
-        SidecarEndpoints::with_broker(dir.path().join("broker.sock")),
+        SidecarEndpoints::in_dir(dir.path()),
     )
     .unwrap()
     .with_reviewer_provenance(provenance);

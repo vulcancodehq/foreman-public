@@ -271,7 +271,7 @@ mod tests {
             store.store().clone(),
             Arc::new(InMemoryBrokerClient::new()),
             clock.clone(),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(store.path().parent().unwrap()),
         )
         .unwrap();
         store.upsert_repo(foreman_store::RepoRecord {

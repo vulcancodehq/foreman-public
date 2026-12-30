@@ -116,7 +116,7 @@ async fn build_core_and_repo(
         store,
         Arc::new(InMemoryBrokerClient::new()),
         clock.clone(),
-        SidecarEndpoints::default(),
+        SidecarEndpoints::in_dir(dir.path()),
     )
     .unwrap()
     .with_tracker_write(writer.clone());

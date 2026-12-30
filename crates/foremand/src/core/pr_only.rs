@@ -713,7 +713,7 @@ mod tests {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
             let clock = AtomicClock::arc(1_800_000_000);
             let provenance = Arc::new(InMemoryReviewerProvenance::new());
-            let mut ep = SidecarEndpoints::with_broker(tmp.path().join("broker.sock"));
+            let mut ep = SidecarEndpoints::in_dir(tmp.path());
             ep.relay = relay_sock;
             let mut cfg = test_daemon_config(tmp.path(), None);
             std::fs::create_dir_all(cfg.roles_file_path.parent().unwrap()).unwrap();

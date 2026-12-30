@@ -1282,7 +1282,7 @@ mod tests {
             store,
             Arc::new(InMemoryBrokerClient::new()),
             AtomicClock::arc(1_776_000_000),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(dir.path()),
         )
         .unwrap();
         let labelled = IssueRecord {
@@ -1352,7 +1352,7 @@ mod tests {
             store,
             Arc::new(InMemoryBrokerClient::new()),
             clock.clone(),
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(dir.path()),
         )?
         .with_tracker_write(writer.clone());
         writer.override_response(Arc::new(|_, _, call| {

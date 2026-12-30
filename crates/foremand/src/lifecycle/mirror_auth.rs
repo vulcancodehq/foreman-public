@@ -715,7 +715,7 @@ pub(crate) mod mirror_tests {
         let config = test_daemon_config(root, None);
         config.ensure_directories().unwrap();
         let store = Store::open(&config.db_path).unwrap();
-        let endpoints = SidecarEndpoints::with_broker(&config.broker_socket_path);
+        let endpoints = SidecarEndpoints::in_dir(root);
         let core = DaemonCore::new(
             config,
             store,

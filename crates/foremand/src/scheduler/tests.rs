@@ -76,7 +76,7 @@ async fn launch_admission_uses_the_worse_of_cpu_and_memory_pressure() {
             CoreServices {
                 broker: Arc::new(InMemoryBrokerClient::new()),
                 clock: clock.clone(),
-                sidecar_endpoints: SidecarEndpoints::default(),
+                sidecar_endpoints: SidecarEndpoints::in_dir(dir.path()),
                 pressure_probe: Arc::new(StaticPressureProbe::new(HostPressureSnapshot {
                     cpu_load_1m,
                     cpu_cores,

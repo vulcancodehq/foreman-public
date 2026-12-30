@@ -2176,7 +2176,7 @@ mod tests {
             store.store().clone(),
             Arc::new(InMemoryBrokerClient::with_clock(clock.clone())),
             clock,
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(store.path().parent().unwrap()),
         )
         .unwrap();
         let runtime = Arc::new(LocalPosixRuntime::with_defaults().unwrap());
@@ -2268,7 +2268,7 @@ mod tests {
             store.store().clone(),
             broker,
             clock,
-            SidecarEndpoints::default(),
+            SidecarEndpoints::in_dir(store.path().parent().unwrap()),
         )
         .unwrap();
         let runtime = Arc::new(LocalPosixRuntime::with_defaults().unwrap());

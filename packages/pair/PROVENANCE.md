@@ -2,34 +2,31 @@
 
 Imported on 2026-10-14 from [vulcancodehq/agent-plugins](https://github.com/vulcancodehq/agent-plugins/tree/bf1d2bb3b926d66791287bc3f944cda9b8ddb675), commit `bf1d2bb3b926d66791287bc3f944cda9b8ddb675`, release 6.1.2, Pair 0.29.2. The package version records that source version. The imported MIT license is Copyright (c) 2026 Vulcancode. The source has no NOTICE or docs/upstream third-party notices.
 
-| Workspace path                                          | Source path                                          | Source git blob id                         | Status   |
-| ------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------ | -------- |
-| `packages/pair/config.schema.json`                      | `scripts/pair-config.schema.json`                    | `17f3f57b266bbc112b9578935932442067f304a7` | adapted  |
-| `packages/pair/launcher.schema.json`                    | `scripts/pair-launcher.schema.json`                  | `943b9591648e1918c5f9afb18e0b77ae8101d3da` | adapted  |
-| `packages/pair/LICENSE`                                 | `codex/plugins/pair/LICENSE`                         | `51aad11c569b152f8506398ad920bf901b8c599c` | verbatim |
-| `packages/pair/skills/review-rubric.md`                 | `codex/plugins/pair/skills/review-rubric.md`         | `601dcf7f75c6b4014a555fbf33566c4ff39b5088` | adapted  |
-| `packages/pair/skills/implement/SKILL.md`               | `codex/plugins/pair/skills/implement/SKILL.md`       | `ec759ec15c777eeac02d7a578d99db35ed69f94c` | adapted  |
-| `packages/pair/skills/land/SKILL.md`                    | `codex/plugins/pair/skills/land/SKILL.md`            | `70b93e0c3485823b814bb72527c3d248610bd56a` | adapted  |
-| `packages/pair/skills/discussion.schema.json`           | `codex/plugins/pair/skills/discussion.schema.json`   | `c17b52ff4956903ed742b9c86bba3df1c86a73d3` | verbatim |
-| `packages/pair/skills/findings.schema.json`             | `codex/plugins/pair/skills/findings.schema.json`     | `efcb0d157e60de9bcbc021a8ad576552c8704cc8` | adapted  |
-| `packages/pair/skills/verification.schema.json`         | `codex/plugins/pair/skills/verification.schema.json` | `64e65574207c99e4f16047fec947293fee44c29d` | adapted  |
-| `packages/pair/hosts/claude/README.md`                  | `claude/plugins/pair/README.md`                      | `d75b7a53d3502f3869a65293bcc739503fbccea3` | adapted  |
-| `packages/pair/hosts/claude/package.json`               | `claude/plugins/pair/package.json`                   | `11ea9ae816e6f38567e62294aee007f0d5eabdc0` | adapted  |
-| `packages/pair/hosts/claude/.claude-plugin/plugin.json` | `claude/plugins/pair/.claude-plugin/plugin.json`     | `9679519e0076019813b34cf22b66ae104d8ecd70` | adapted  |
-| `packages/pair/hosts/claude/commands/result.md`         | `claude/plugins/pair/commands/result.md`             | `8fe93dba30c306641ee0e12d7e7790bcc0c578a0` | adapted  |
-| `packages/pair/hosts/claude/commands/land.md`           | `claude/plugins/pair/commands/land.md`               | `b3c3fef43e18780bc001e60f79b1c6c2faf1324b` | verbatim |
-| `packages/pair/hosts/claude/commands/status.md`         | `claude/plugins/pair/commands/status.md`             | `6a17fd40fdbd351019551facef97397920fbd8c1` | adapted  |
-| `packages/pair/hosts/claude/commands/config.md`         | `claude/plugins/pair/commands/config.md`             | `6c4946724e090db47650f240332413832a3bc110` | adapted  |
-| `packages/pair/hosts/claude/commands/review.md`         | `claude/plugins/pair/commands/review.md`             | `c57a1b494512807e109b342b36450768f42f47ff` | adapted  |
-| `packages/pair/hosts/codex/package.json`                | `codex/plugins/pair/package.json`                    | `ea967e5d537b64058bddc4c95c2ad93bc95adfa9` | adapted  |
-| `packages/pair/hosts/codex/.codex-plugin/plugin.json`   | `codex/plugins/pair/.codex-plugin/plugin.json`       | `508b265c2b785607773810c7eda94274cd99c4e2` | adapted  |
-| `packages/pair/hosts/codex/skills/result/SKILL.md`      | `codex/plugins/pair/skills/result/SKILL.md`          | `40193275c7e1a0e33c023b726a88d8959e923598` | adapted  |
-| `packages/pair/hosts/codex/skills/config/SKILL.md`      | `codex/plugins/pair/skills/config/SKILL.md`          | `bb13c8974b8ea7eaa470e697756633c43c332953` | adapted  |
-| `packages/pair/hosts/codex/skills/status/SKILL.md`      | `codex/plugins/pair/skills/status/SKILL.md`          | `24d5bf67436cd38f3adc4f2a8e6662973be94366` | adapted  |
-| `packages/pair/hosts/codex/skills/review/SKILL.md`      | `codex/plugins/pair/skills/review/SKILL.md`          | `c561f062fa07d2854893ba9b0a3af49c8da6cb32` | adapted  |
-| `packages/pair/hosts/test/host_sessions.py`             | `scripts/host_sessions.py`                           | `af0bdb5a4b156d640335b7d9dd53633201b447ed` | adapted  |
-| `packages/pair/hosts/test/smoke-sessions.py`            | `scripts/smoke-sessions.py`                          | `dd1bf069f3fb6c3398aad9d4b92d5e15da1f478b` | adapted  |
-| `packages/pair/skills/coding-principles.md`             | `local (new)`                                        | `a4196cb663319107a1e8d39f03a64e08f29e2834` | adapted  |
+| Workspace path                                          | Source path                                      | Source git blob id                         | Status   |
+| ------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------ | -------- |
+| `packages/pair/config.schema.json`                      | `scripts/pair-config.schema.json`                | `17f3f57b266bbc112b9578935932442067f304a7` | adapted  |
+| `packages/pair/launcher.schema.json`                    | `scripts/pair-launcher.schema.json`              | `943b9591648e1918c5f9afb18e0b77ae8101d3da` | adapted  |
+| `packages/pair/LICENSE`                                 | `codex/plugins/pair/LICENSE`                     | `51aad11c569b152f8506398ad920bf901b8c599c` | verbatim |
+| `packages/pair/skills/review-rubric.md`                 | `codex/plugins/pair/skills/review-rubric.md`     | `601dcf7f75c6b4014a555fbf33566c4ff39b5088` | adapted  |
+| `packages/pair/skills/implement/SKILL.md`               | `codex/plugins/pair/skills/implement/SKILL.md`   | `ec759ec15c777eeac02d7a578d99db35ed69f94c` | adapted  |
+| `packages/pair/skills/land/SKILL.md`                    | `codex/plugins/pair/skills/land/SKILL.md`        | `70b93e0c3485823b814bb72527c3d248610bd56a` | adapted  |
+| `packages/pair/hosts/claude/README.md`                  | `claude/plugins/pair/README.md`                  | `d75b7a53d3502f3869a65293bcc739503fbccea3` | adapted  |
+| `packages/pair/hosts/claude/package.json`               | `claude/plugins/pair/package.json`               | `11ea9ae816e6f38567e62294aee007f0d5eabdc0` | adapted  |
+| `packages/pair/hosts/claude/.claude-plugin/plugin.json` | `claude/plugins/pair/.claude-plugin/plugin.json` | `9679519e0076019813b34cf22b66ae104d8ecd70` | adapted  |
+| `packages/pair/hosts/claude/commands/result.md`         | `claude/plugins/pair/commands/result.md`         | `8fe93dba30c306641ee0e12d7e7790bcc0c578a0` | adapted  |
+| `packages/pair/hosts/claude/commands/land.md`           | `claude/plugins/pair/commands/land.md`           | `b3c3fef43e18780bc001e60f79b1c6c2faf1324b` | verbatim |
+| `packages/pair/hosts/claude/commands/status.md`         | `claude/plugins/pair/commands/status.md`         | `6a17fd40fdbd351019551facef97397920fbd8c1` | adapted  |
+| `packages/pair/hosts/claude/commands/config.md`         | `claude/plugins/pair/commands/config.md`         | `6c4946724e090db47650f240332413832a3bc110` | adapted  |
+| `packages/pair/hosts/claude/commands/review.md`         | `claude/plugins/pair/commands/review.md`         | `c57a1b494512807e109b342b36450768f42f47ff` | adapted  |
+| `packages/pair/hosts/codex/package.json`                | `codex/plugins/pair/package.json`                | `ea967e5d537b64058bddc4c95c2ad93bc95adfa9` | adapted  |
+| `packages/pair/hosts/codex/.codex-plugin/plugin.json`   | `codex/plugins/pair/.codex-plugin/plugin.json`   | `508b265c2b785607773810c7eda94274cd99c4e2` | adapted  |
+| `packages/pair/hosts/codex/skills/result/SKILL.md`      | `codex/plugins/pair/skills/result/SKILL.md`      | `40193275c7e1a0e33c023b726a88d8959e923598` | adapted  |
+| `packages/pair/hosts/codex/skills/config/SKILL.md`      | `codex/plugins/pair/skills/config/SKILL.md`      | `bb13c8974b8ea7eaa470e697756633c43c332953` | adapted  |
+| `packages/pair/hosts/codex/skills/status/SKILL.md`      | `codex/plugins/pair/skills/status/SKILL.md`      | `24d5bf67436cd38f3adc4f2a8e6662973be94366` | adapted  |
+| `packages/pair/hosts/codex/skills/review/SKILL.md`      | `codex/plugins/pair/skills/review/SKILL.md`      | `c561f062fa07d2854893ba9b0a3af49c8da6cb32` | adapted  |
+| `packages/pair/hosts/test/host_sessions.py`             | `scripts/host_sessions.py`                       | `af0bdb5a4b156d640335b7d9dd53633201b447ed` | adapted  |
+| `packages/pair/hosts/test/smoke-sessions.py`            | `scripts/smoke-sessions.py`                      | `dd1bf069f3fb6c3398aad9d4b92d5e15da1f478b` | adapted  |
+| `packages/pair/skills/coding-principles.md`             | `local (new)`                                    | `a4196cb663319107a1e8d39f03a64e08f29e2834` | adapted  |
 
 New local rows use `adapted` for the asset inventory; their blob IDs identify the initial local content, not an upstream import.
 
@@ -257,3 +254,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-25 (#2053): `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `hosts/claude/README.md` tell Foreman lanes to wait up to 10 minutes for a build slot.
 
 - 2026-12-29 (sl-4a): `launcher.schema.json` accepts the optional `declaration_identity` hint. `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `skills/land/SKILL.md` omit `--declaration-identity`, name the required lane branch format and describe the evidence that parking needs. `hosts/claude/README.md` omits the flag and describes the hint.
+
+- 2026-12-30 (#2164): removes the imported reviewer output schemas (`discussion`, `findings` and `verification`) from `skills/`. They served the retired Node.js runner; `foreman-reviewerd` builds in its own output schemas. `README.md` and `hosts/claude/README.md` drop the references.

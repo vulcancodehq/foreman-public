@@ -131,15 +131,12 @@ test("distribution records source, versions, interfaces, portable runtime invent
     "qa-gate.schema.json",
     "qa-status.schema.json",
     "package.json",
-    "skills/discussion.schema.json",
-    "skills/findings.schema.json",
     "skills/implement/SKILL.md",
     "skills/design/SKILL.md",
     "skills/implement/references/review-loop.md",
     "skills/implement/references/findings.md",
     "skills/land/SKILL.md",
     "skills/review-rubric.md",
-    "skills/verification.schema.json",
   ];
   for (const host of ["claude", "codex", "agy"] as const) {
     const base = join(release, host, "plugins/pair");

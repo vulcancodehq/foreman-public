@@ -2,7 +2,7 @@
 
 Pair owns the review and implementation lifecycle. This self-contained workspace package provides Pair's lifecycle skills (`skills/`), host adapter sources (`hosts/`), and JSON schemas (`config.schema.json`, `launcher.schema.json`, and `qa-*.schema.json`). Foreman owns admission and supervision; host adapters own host command syntax. Foreman lanes invoke the native Rust `pair` binary (`crates/pair-cli`) alongside the installed Pair plugin and `PAIR_LAUNCHER_FILE`.
 
-The native `pair` CLI is built from the Rust workspace (`crates/pair-cli`, with shared contract/protocol crates under `crates/`). Root schemas in `packages/pair/` describe configuration, launcher files, and Visual QA contracts; `skills/` contains the rubric, lifecycle instructions, and backend schemas; `hosts/` contains the Claude Code, Codex, and Antigravity (`agy`) plugin adapters and host-session harnesses. See [PROVENANCE.md](PROVENANCE.md) for source revision, licensing, exact blob identities, adaptations, and exclusions.
+The native `pair` CLI is built from the Rust workspace (`crates/pair-cli`, with shared contract/protocol crates under `crates/`). Root schemas in `packages/pair/` describe configuration, launcher files, and Visual QA contracts; `skills/` contains the rubric and lifecycle instructions; `hosts/` contains the Claude Code, Codex, and Antigravity (`agy`) plugin adapters and host-session harnesses. See [PROVENANCE.md](PROVENANCE.md) for source revision, licensing, exact blob identities, adaptations, and exclusions.
 
 From the workspace root:
 

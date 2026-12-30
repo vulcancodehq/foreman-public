@@ -79,6 +79,12 @@ jobs:
             echo "Timed out waiting for foremand" >&2
             return 1
           }
+          printf '%s\n' \
+            'lane_identity:' \
+            '  mode: drop_uid_gid' \
+            '  primary: { uid: 65534, gid: 65534 }' \
+            '  routed: { uid: 65534, gid: 65534 }' >"$tmp/foremand.yaml"
+          chmod -- 0600 "$tmp/foremand.yaml"
           daemon_args=(
             --socket "$sock"
             --db "$db"
@@ -86,6 +92,8 @@ jobs:
             --bases-root "$tmp/git"
             --workspaces-root "$tmp/workspaces"
             --trash-root "$tmp/trash"
+            --broker-socket "$tmp/control/broker.sock"
+            --config "$tmp/foremand.yaml"
           )
           target/debug/foremand "${daemon_args[@]}" >"$log" 2>&1 &
           pid=$!

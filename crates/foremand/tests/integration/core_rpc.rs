@@ -15,11 +15,13 @@ use foreman_contract::schema::validate_command_result;
 use foreman_contract::snapshot::{BaseComparison, ComparisonStatus, MainCommit, SnapshotCheck};
 use foreman_git::RepoSlug;
 use foreman_github::GitHubError;
+use foreman_ipc::peer::resolve_sidecar_expected_peer_uid_with;
 use foreman_protocol::{
     CapClaims, CapabilityAudience, CapabilitySecret, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_VERSION,
     FrameReader, HarnessKind, IssueRelationKind, LaneAccount, LaneExitOutcome, LaneState,
     MAX_CONTROL_FRAME_BYTES, MergeableLocal, NoticeKind, PressureLevel, RpcError, RpcPayload,
-    RpcRequest, RpcResponse, WatchEvent, sha256_hex, sign_capability, write_json_frame,
+    RpcRequest, RpcResponse, SocketEndpoint, WatchEvent, sha256_hex, sign_capability,
+    write_json_frame,
 };
 use foreman_runtime::{BoxFuture, StaticPressureProbe};
 use foreman_store::lanes::LaneReservation;
@@ -30,7 +32,7 @@ use foreman_store::{
     RepoRecord, SchemaProfile, Store, StoreConfig, StoredCommitCheck, StoredMainHealthCommit,
 };
 use foreman_test_support::{
-    AtomicClock, SwitchPeerAuth, rpc_call as rpc, rpc_ok, wait_until_async,
+    AtomicClock, ChildGuard, HANG_GUARD, SwitchPeerAuth, rpc_call as rpc, rpc_ok, wait_until_async,
 };
 use foremand::test_support::{
     MockPull, MockTrackerClient, RecordedCall, WhClient, complete_repo_catalog, seed_repo_catalog,
@@ -4053,6 +4055,91 @@ fn webhook_delivery_that_succeeds_after_the_store_closes_stays_recorded() {
         assert_eq!((status, &reply["status"]), (200, &json!("processed")));
         assert_deliveries_after_restart(dir.path(), &[("late", true)]).await;
     });
+}
+
+fn tracker_daemon_args(root: &Path) -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/tracker.yml");
+    let workflow: serde_json::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let script = workflow["jobs"]["lint"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"] == "Lint tracker")
+        .and_then(|step| step["run"].as_str())
+        .unwrap();
+    let (setup, _) = script.split_once("target/debug/foremand ").unwrap();
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            r#"mktemp() {{ printf '%s\n' "$TRACKER_ROOT"; }}
+{setup}
+trap - EXIT
+printf '%s\n' "${{daemon_args[@]}}""#
+        ))
+        .env("TRACKER_ROOT", root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn tracker_workflow_daemon_starts_without_service_accounts() {
+    let dir = TempDir::new().unwrap();
+    let args = tracker_daemon_args(dir.path());
+    let flag = |name: &str| {
+        let at = args.iter().position(|arg| arg == name)?;
+        args.get(at + 1).map(Path::new)
+    };
+    let config = flag("--config").map_or_else(DaemonConfig::default, |path| {
+        DaemonConfig::from_file(path).unwrap()
+    });
+    resolve_sidecar_expected_peer_uid_with(
+        flag("--broker-socket").unwrap_or(&config.broker_socket_path),
+        SocketEndpoint::Broker,
+        config.expected_broker_uid,
+        foreman_ipc::current_euid(),
+        &|_| Ok(None),
+    )
+    .expect("the workflow's broker socket must not need a service account");
+    assert!(
+        config.lane_identity.restricted_users().is_empty(),
+        "the workflow's lane identity must not need OS accounts"
+    );
+
+    let log_path = dir.path().join("test.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_foremand"))
+            .args(&args)
+            .env("HOME", dir.path())
+            .env_remove("FOREMAN_GITHUB_TOKEN")
+            .env_remove("FOREMAN_WEBHOOK_SECRET")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    let socket = flag("--socket").unwrap();
+    let ready = wait_until_async(HANG_GUARD, || {
+        let exited = child.as_mut().unwrap().try_wait().unwrap().is_some();
+        async move {
+            let connected = UnixStream::connect(socket).await.is_ok();
+            (connected || exited).then_some(connected)
+        }
+    })
+    .await;
+    assert!(
+        matches!(ready, Ok(true)),
+        "foremand did not become ready: {}",
+        fs::read_to_string(&log_path).unwrap()
+    );
+    rpc_ok(socket, "ping", json!({})).await;
 }
 
 #[test]

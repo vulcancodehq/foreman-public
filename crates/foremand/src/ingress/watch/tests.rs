@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use foreman_contract::config::ForemanConfig;
+use foreman_contract::goal::{Expression, Goal, GoalInput};
 use foreman_contract::health::{CheckIdentity, incident_fingerprint};
+use foreman_contract::planner::GoalOutcome;
+use foreman_contract::planner::state::DerivedState;
 use foreman_contract::pr_attention::PrAttentionDetail;
 use foreman_contract::snapshot::{MainCommit, SnapshotCheck};
 use foreman_protocol::tracker::{PrReadyAction, PrReadyParams};
 use foreman_protocol::{HealthStatus, LaneState, ReleaseLifecycleState};
-use foreman_store::test_support::{TempStore, make_pull, make_repo, starting_lane};
-use foreman_store::{LaneRecord, PullRecord};
+use foreman_store::test_support::{TempStore, make_issue, make_pull, make_repo, starting_lane};
+use foreman_store::{IssueRecord, LaneRecord, PullRecord};
 use foreman_test_support::{AtomicClock, rpc_ok};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -16,7 +19,10 @@ use super::health::REMEMBERED_COMMITS;
 use super::*;
 use crate::core::pr_only::FOUNDER_HAND_BACK;
 use crate::ingress::engine::{CheckSnapshot, PrHydrationUpdate, VerificationResult};
-use crate::test_support::{MockTrackerClient, REVIEWER_APP_ID, TEST_BASE_UNIX, test_daemon_config};
+use crate::snapshot_builder::RelationCompleteness;
+use crate::test_support::{
+    MockTrackerClient, REVIEWER_APP_ID, TEST_BASE_UNIX, complete_repo_catalog, test_daemon_config,
+};
 use crate::tracker_ops::handle_pr_ready;
 use crate::{ForemandBuilder, InMemoryBrokerClient, ReconcileAction};
 
@@ -761,12 +767,84 @@ async fn failure_alerts(
     ]
 }
 
+fn armed_goal_outcome(record: &RepoRecord, rows: &mut LoadedRepoState) -> GoalOutcome {
+    const ISSUE: u64 = 42;
+    rows.pulls[0].auto_merge = true;
+    let control = make_issue(&record.repo, 1, "open");
+    let target = IssueRecord {
+        issue_type: Some("Task".into()),
+        milestone: Some("v1".into()),
+        labels: ["area: core", "priority: p1", "spec: draft"]
+            .map(Into::into)
+            .into(),
+        body: "## Goal\nShip.\n\n## Done when\n- [ ] Passes.\n\n## Out of scope\nNone.\n\n\
+               ## Choices made\nDirect.\n"
+            .into(),
+        ..make_issue(&record.repo, ISSUE, "open")
+    };
+    rows.issues = vec![control, target];
+    rows.relation_completeness = RelationCompleteness::complete();
+    let catalog = complete_repo_catalog(&record.default_branch, record.config_yaml.as_deref());
+    rows.repo_catalog = Some(catalog);
+    let goal = GoalInput {
+        goal: Goal {
+            version: 1,
+            select: Expression::Issue(ISSUE),
+        },
+    };
+    let plan = rows.plan(record, Some(&goal), None, None).unwrap().plan;
+    let progress = plan.goal.unwrap();
+    assert_eq!(progress.reasons, Vec::<String>::new());
+    let [work] = progress.remaining.as_slice() else {
+        panic!("{:?}", progress.remaining)
+    };
+    assert_eq!(
+        work.state,
+        DerivedState::InReview.as_str(),
+        "{:?}",
+        work.reasons
+    );
+    progress.outcome
+}
+
+async fn held_gate_review(core: &DaemonCore, repo: &str, head: &str) -> &'static str {
+    let store = &core.store;
+    let waiting = json!({
+        "pulls": { "open": {}, "merged": {}, "closed": {} }, "gates": {},
+        "sidecars": { "waiting_gates": { "7": {
+            "head": head, "conclusion": "failure", "ts_unix": TEST_BASE_UNIX,
+            "reasons": ["pair_review_in_progress", "qa_verdict_failed"],
+        }}},
+    });
+    let waiting: RepoWatchState = serde_json::from_value(waiting).unwrap();
+    core.commit_watch_state(repo, TEST_BASE_UNIX, |_| (Some(waiting), Vec::new()))
+        .await
+        .unwrap();
+    let owed = Some(BTreeSet::new());
+    assert!(hold_pulls(core, repo, Vec::new(), owed).await.unwrap());
+    let events = store.query_events_since(Some(repo), 0, 100).await.unwrap();
+    let released =
+        events
+            .iter()
+            .find_map(|event| match serde_json::from_str(&event.payload_json) {
+                Ok(WatchEvent::AcceptanceGateHeld { reasons, .. }) => Some(reasons.join(",")),
+                _ => None,
+            });
+    match released.as_deref() {
+        None => "pending",
+        Some("qa_verdict_failed") => "passed",
+        Some("pair_review_not_approved,qa_verdict_failed") => "failed",
+        Some(other) => panic!("{repo}: {other}"),
+    }
+}
+
 #[tokio::test]
 async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app() {
     const APP: u64 = REVIEWER_APP_ID;
     const NAME: &str = "Pair review";
     const PR: u64 = 7;
-    const CONFIG: &str = "contract: 2\nareas: [core]\nmerge:\n  required_checks: [Pair review]\n";
+    const CONFIG: &str =
+        "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  required_checks: [Pair review]\n";
     let run = |id: Option<u64>, app: Option<u64>, name: &str, state: &str| {
         let mut run = json!({ "name": name, "state": state, "issuer": "pair" });
         if let Some(id) = id {
@@ -784,6 +862,7 @@ async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app
     let zero_app = run(Some(1), Some(0), NAME, "SUCCESS");
     let other_case = run(Some(1), Some(APP), "pair review", "SUCCESS");
     let foreign_failure = run(Some(2), Some(9), NAME, "FAILURE");
+    let foreign_pending = run(Some(2), Some(9), NAME, "PENDING");
     let cases = [
         ("approval", Some(APP), vec![approval.clone()], "passed"),
         ("no run", Some(APP), vec![], "pending"),
@@ -797,6 +876,12 @@ async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app
             Some(APP),
             vec![approval.clone(), foreign_failure],
             "passed",
+        ),
+        (
+            "newer pending run by another App",
+            Some(APP),
+            vec![ours(Some(1), "FAILURE"), foreign_pending],
+            "failed",
         ),
         (
             "newer run failed",
@@ -915,43 +1000,27 @@ async fn every_pair_review_reader_trusts_only_the_latest_run_of_the_reviewer_app
         let settled = core.settle_pr_only(&record, &[], &rows, None).await;
         settled.unwrap();
         let alerts = failure_alerts(core, &record, &mut rows).await;
+        let outcome = armed_goal_outcome(&record, &mut rows);
         let notices = store.list_notices(Some(&repo), true).await.unwrap();
         let handed_back = notices
             .iter()
             .any(|notice| notice.notice_id.starts_with("pr-only-handoff:"));
 
-        let waiting = json!({
-            "pulls": { "open": {}, "merged": {}, "closed": {} }, "gates": {},
-            "sidecars": { "waiting_gates": { "7": {
-                "head": head, "conclusion": "failure", "ts_unix": TEST_BASE_UNIX,
-                "reasons": ["pair_review_in_progress", "qa_verdict_failed"],
-            }}},
-        });
-        let waiting: RepoWatchState = serde_json::from_value(waiting).unwrap();
-        core.commit_watch_state(&repo, TEST_BASE_UNIX, |_| (Some(waiting), Vec::new()))
-            .await
-            .unwrap();
-        let owed = Some(BTreeSet::new());
-        assert!(hold_pulls(core, &repo, Vec::new(), owed).await.unwrap());
-        let events = store.query_events_since(Some(&repo), 0, 100).await.unwrap();
-        let released =
-            events
-                .iter()
-                .find_map(|event| match serde_json::from_str(&event.payload_json) {
-                    Ok(WatchEvent::AcceptanceGateHeld { reasons, .. }) => Some(reasons.join(",")),
-                    _ => None,
-                });
-        let watched = match released.as_deref() {
-            None => "pending",
-            Some("qa_verdict_failed") => "passed",
-            Some("pair_review_not_approved,qa_verdict_failed") => "failed",
-            Some(other) => panic!("{case}: {other}"),
-        };
+        let watched = held_gate_review(core, &repo, &head).await;
 
         let approved = expected == "passed";
         let failed = [expected == "failed"; 2];
         let observed = (checks_passed, gate, ready, handed_back, watched, alerts);
         let wanted = (approved, expected, approved, approved, expected, failed);
+        let wanted_outcome = match expected {
+            "failed" => GoalOutcome::Unresolved,
+            _ => GoalOutcome::Waiting,
+        };
+        if outcome != wanted_outcome {
+            wrong.push(format!(
+                "{case}: goal {outcome:?}, expected {wanted_outcome:?}"
+            ));
+        }
         if observed != wanted {
             wrong.push(format!("{case}: {observed:?}, expected {wanted:?}"));
         }

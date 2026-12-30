@@ -246,6 +246,7 @@ impl LoadedRepoState {
             relation_completeness: self.relation_completeness,
             now_utc: self.now_utc,
             catalog: self.repo_catalog.as_ref(),
+            reviewer_app_id: self.reviewer_app_id,
         }
     }
 

@@ -191,6 +191,7 @@ pub struct SnapshotInput<'a> {
     pub relation_completeness: RelationCompleteness,
     pub now_utc: DateTime<Utc>,
     pub catalog: Option<&'a RepoCatalog>,
+    pub reviewer_app_id: Option<u64>,
 }
 
 pub(crate) fn build_snapshot_with_config(
@@ -208,6 +209,7 @@ pub(crate) fn build_snapshot_with_config(
         relation_completeness,
         now_utc,
         catalog,
+        reviewer_app_id,
     } = input;
     let catalog = catalog.filter(|catalog| catalog.usable_for(&repo.default_branch));
     let issues = build_snapshot_issues(issues, relations, relation_completeness, catalog);
@@ -248,7 +250,7 @@ pub(crate) fn build_snapshot_with_config(
         config: repo.config_yaml.clone(),
         issues: issues.open,
         goal_issues: Some(issues.goal),
-        pull_requests: build_open_pull_requests(pulls, pr_files),
+        pull_requests: build_open_pull_requests(pulls, pr_files, reviewer_app_id),
     }
 }
 
@@ -370,6 +372,7 @@ fn build_snapshot_issues(
 fn build_open_pull_requests(
     pulls: &[PullRecord],
     pr_files: &HashMap<u64, Vec<String>>,
+    reviewer_app_id: Option<u64>,
 ) -> Vec<PullRequest> {
     pulls
         .iter()
@@ -383,7 +386,7 @@ fn build_open_pull_requests(
             closing_issues: pr.closing_issues.clone(),
             files: pr_files.get(&pr.number).cloned().unwrap_or_default(),
             auto_merge: pr.auto_merge,
-            checks: Some(parse_snapshot_checks(&pr.checks_json)),
+            checks: Some(trusted_snapshot_checks(&pr.checks_json, reviewer_app_id)),
             checks_complete: Some(true),
             merge_state_status: merge_state_status_from_local(pr.mergeable_local),
         })
@@ -497,6 +500,7 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
             relation_completeness: input.relation_completeness,
             now_utc: input.now_utc,
             catalog: input.repo_catalog,
+            reviewer_app_id: input.reviewer_app_id,
         },
         config.as_ref().ok(),
     );
@@ -510,25 +514,10 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
         })
         .transpose()?;
 
-    let held_for_freshness = snapshot
-        .issues
-        .iter()
-        .filter(|issue| {
-            lane_spec(issue).is_some_and(|lane| {
-                snapshot
-                    .base_comparisons
-                    .as_ref()
-                    .and_then(|m| m.get(&lane.base))
-                    .is_none()
-            })
-        })
-        .map(|issue| issue.number)
-        .collect();
-
     let mut inputs = PlanInputs::new(today);
     inputs.running = running.clone();
     inputs.budgets = build_attempt_budgets(input.lanes);
-    inputs.freshness_unavailable = held_for_freshness;
+    inputs.freshness_unavailable = issues_without_base_comparison(&snapshot);
     inputs.load = Some(PlanLoad {
         capacity: None,
         designer_capacity: None,
@@ -568,6 +557,19 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
         freshness_unavailable: !inputs.freshness_unavailable.is_empty(),
         relation_completeness: input.relation_completeness,
     })
+}
+
+fn issues_without_base_comparison(snapshot: &Snapshot) -> HashSet<u64> {
+    let comparisons = snapshot.base_comparisons.as_ref();
+    snapshot
+        .issues
+        .iter()
+        .filter(|issue| {
+            lane_spec(issue)
+                .is_some_and(|lane| comparisons.and_then(|m| m.get(&lane.base)).is_none())
+        })
+        .map(|issue| issue.number)
+        .collect()
 }
 
 fn planning_date(today: Option<&str>, now: DateTime<Utc>) -> ForemandResult<String> {
@@ -906,6 +908,16 @@ pub(crate) fn trusted_states(
         .map(|state| (PAIR_REVIEW_CHECK, state))
         .into_iter()
         .chain(others)
+}
+
+fn trusted_snapshot_checks(raw: &str, reviewer_app_id: Option<u64>) -> Vec<SnapshotCheck> {
+    trusted_states(&parse_pull_checks(raw), reviewer_app_id)
+        .map(|(name, state)| SnapshotCheck {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            ..SnapshotCheck::default()
+        })
+        .collect()
 }
 
 fn parse_watch_checks(raw: &str, reviewer_app_id: Option<u64>) -> Vec<WatchCheck> {

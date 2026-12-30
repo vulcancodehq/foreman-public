@@ -97,8 +97,10 @@ jobs:
           target/debug/foremand "${daemon_args[@]}" --github-token-env GH_TOKEN >"$log" 2>&1 &
           pid=$!
           wait_ready
-          if grep -q "initial startup delta sync failed" "$log"; then
+          status=0
+          target/debug/foreman --socket "$sock" --timeout-ms 300000 lint "$GITHUB_REPOSITORY" || status=$?
+          if [ "$status" -gt 1 ] || grep -q "catch-up sync failed for repository" "$log"; then
             cat "$log" >&2
             exit 2
           fi
-          target/debug/foreman --socket "$sock" lint "$GITHUB_REPOSITORY"
+          exit "$status"

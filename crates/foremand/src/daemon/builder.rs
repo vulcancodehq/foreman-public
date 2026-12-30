@@ -11,7 +11,7 @@ use tracing::warn;
 
 use super::reconciler::ReconcilerTask;
 use super::runtime::{spawn_maintenance_loop, spawn_pressure_poll_loop};
-use super::{CatchupCoordinator, ForemandDaemon};
+use super::{BootSync, CatchupCoordinator, ForemandDaemon};
 use crate::broker::{BrokerClient, UnixBrokerClient};
 use crate::config::DaemonConfig;
 use crate::core::{CoreServices, DaemonCore, ReviewerProvenance, spawn_revocation_retry_loop};
@@ -224,9 +224,8 @@ impl ForemandBuilder {
                 .unwrap_or_else(|| Arc::new(SystemTimeSource::new())),
             core.config.webhook.catchup_silence_secs,
         ));
-        let boot_pending = catchup.queue_boot(boot_repos(&core, delta_syncer.is_some()).await);
-        let (rpc, lane_rpc) =
-            self.build_rpc_servers(&core, lifecycle.as_ref(), bound, boot_pending);
+        let boot_sync = catchup.queue_boot(boot_repos(&core, delta_syncer.is_some()).await?);
+        let (rpc, lane_rpc) = self.build_rpc_servers(&core, lifecycle.as_ref(), bound, boot_sync);
         let (shutdown_tx, stop) = watch::channel(false);
         if let Some(ctx) = &sync_ctx {
             ctx.bind_pr_check_shutdown(stop.clone());
@@ -421,7 +420,7 @@ impl ForemandBuilder {
         core: &Arc<DaemonCore>,
         lifecycle: Option<&Arc<LaneLifecycle>>,
         bound: RpcListeners,
-        boot_pending: watch::Receiver<BTreeSet<String>>,
+        boot_sync: watch::Receiver<BootSync>,
     ) -> (RpcServer, Option<LaneRpcServer>) {
         let auth = self
             .authenticator
@@ -438,7 +437,7 @@ impl ForemandBuilder {
             Arc::clone(&auth),
             policy,
         )
-        .with_boot_sync(boot_pending);
+        .with_boot_sync(boot_sync);
         let mut lane = bound.lane.map(|(path, listener)| {
             let policy = LanePeerPolicy::new(policy.expected_uid(), core.allowed_lane_uids());
             LaneRpcServer::from_bound(&path, listener, Arc::clone(core), auth, policy)
@@ -468,15 +467,13 @@ impl RpcListeners {
     }
 }
 
-async fn boot_repos(core: &DaemonCore, sync_enabled: bool) -> BTreeSet<String> {
-    let mut pending = BTreeSet::new();
-    if sync_enabled {
-        match core.store.list_repos().await {
-            Ok(repos) => {
-                pending.extend(repos.into_iter().map(|repo| repo.repo.to_ascii_lowercase()))
-            }
-            Err(err) => warn!(error = %err, "failed to list repositories for startup delta sync"),
-        }
+async fn boot_repos(core: &DaemonCore, sync_enabled: bool) -> ForemandResult<BTreeSet<String>> {
+    if !sync_enabled {
+        return Ok(BTreeSet::new());
     }
-    pending
+    let repos = core.store.list_repos().await?;
+    Ok(repos
+        .into_iter()
+        .map(|repo| repo.repo.to_ascii_lowercase())
+        .collect())
 }

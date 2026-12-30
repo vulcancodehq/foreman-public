@@ -889,6 +889,60 @@ async fn assert_still_pending(daemon: &ForemandDaemon, response: impl Future) {
 }
 
 #[tokio::test]
+async fn lint_waits_for_boot_sync_and_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let delta = Arc::new(MockDeltaClient::new());
+    let repos = ["acme/synced", "acme/failed", "acme/limited", "acme/paused"];
+    let [synced, failed, limited, paused] = repos.map(|repo| delta.gate(repo));
+    let daemon = restart_with_delta(&tmp, &repos, delta).await;
+    for repo in repos {
+        seed_repo_catalog(daemon.core(), repo, "main", Some(TEST_CFG_YAML));
+    }
+    for entered in [synced.0, failed.0, limited.0, paused.0] {
+        entered.await.unwrap();
+    }
+    let sock = &daemon.socket_path().to_owned();
+    let synced_lint = rpc_ok(sock, "lint", json!({"repo":"ACME/Synced"}));
+    let failed_lint = rpc_err(sock, "lint", json!({"repo":"acme/failed"}));
+    let limited_lint = rpc_err(sock, "lint", json!({"repo":"acme/limited"}));
+    let paused_lint = rpc_err(sock, "lint", json!({"repo":"acme/paused"}));
+    tokio::pin!(synced_lint, failed_lint, limited_lint, paused_lint);
+    assert_still_pending(&daemon, async {
+        tokio::select! {
+            _ = &mut synced_lint => {}
+            _ = &mut failed_lint => {}
+            _ = &mut limited_lint => {}
+            _ = &mut paused_lint => {}
+        }
+    })
+    .await;
+
+    synced.1.send(Ok(vec![])).unwrap();
+    assert_eq!(synced_lint.await["repo"], "acme/synced");
+
+    let offline = ForemandError::BrokerUnavailable("offline".into());
+    failed.1.send(Err(offline)).unwrap();
+    let refused = failed_lint.await;
+    assert_eq!(refused.code, foreman_protocol::ERR_INTERNAL, "{refused:?}");
+    rpc_ok(sock, "bootstrap", json!({"repo":"acme/failed"})).await;
+
+    let exhausted = GitHubError::RateLimited {
+        bucket: RateLimitBucket::Core,
+        priority: Priority::Background,
+        retry_at: DateTime::<Utc>::MAX_UTC,
+        reason: RateLimitReason::PrimaryExhausted,
+    };
+    limited.1.send(Err(exhausted.into())).unwrap();
+    for refused in [limited_lint.await, paused_lint.await] {
+        assert_eq!(refused.code, foreman_protocol::ERR_INTERNAL, "{refused:?}");
+    }
+    assert!(!paused.1.is_closed(), "the paused sync ended");
+    rpc_ok(sock, "bootstrap", json!({"repo":"acme/paused"})).await;
+    rpc_ok(sock, "lint", json!({"repo":"acme/synced"})).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn boot_sync_preserves_pipelined_frames_after_client_half_close() {
     let tmp = TempDir::new().unwrap();
     let delta = Arc::new(MockDeltaClient::new());

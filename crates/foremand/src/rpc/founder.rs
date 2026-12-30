@@ -38,6 +38,7 @@ use super::{
 use crate::admin::{dispatch_admin_unary, handle_authority_readiness, handle_authority_show};
 use crate::core::wakes::{Wake, WakeCause, WakeKey};
 use crate::core::{AdmissionTrigger, DaemonCore, LoadedRepoState, RefinementProgress};
+use crate::daemon::BootSync;
 use crate::error::{
     ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
     ForemandResult,
@@ -55,7 +56,7 @@ struct FounderRpcHandler {
     shutdown: watch::Receiver<bool>,
     core: Arc<DaemonCore>,
     founder_policy: FounderPeerPolicy,
-    boot_sync: Option<watch::Receiver<BTreeSet<String>>>,
+    boot_sync: Option<watch::Receiver<BootSync>>,
     lifecycle: Option<Arc<LaneLifecycle>>,
 }
 
@@ -99,8 +100,8 @@ impl RpcHandler for FounderRpcHandler {
                 _ => {
                     if matches!(
                         op,
-                        "launch" | "launch.queue" | "bootstrap" | "bootstrap.startup"
-                    ) && let Err(err) = self.wait_for_boot_sync(&params).await
+                        "launch" | "launch.queue" | "bootstrap" | "bootstrap.startup" | "lint"
+                    ) && let Err(err) = self.wait_for_boot_sync(op, &params).await
                     {
                         let err = if op == "bootstrap.startup" {
                             startup_error("bootstrap", err)
@@ -126,37 +127,40 @@ impl RpcHandler for FounderRpcHandler {
 }
 
 impl FounderRpcHandler {
-    async fn wait_for_boot_sync(&self, params: &Value) -> Result<(), RpcError> {
-        let Some(pending) = &self.boot_sync else {
+    /// `lint` also needs the startup sync to have succeeded, because it would report an unsynced
+    /// ledger as findings.
+    async fn wait_for_boot_sync(&self, op: &str, params: &Value) -> Result<(), RpcError> {
+        let Some(boot_sync) = &self.boot_sync else {
             return Ok(());
         };
-        if pending.borrow().is_empty() {
-            return Ok(());
-        }
         let repo = params
             .get("repo")
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
-        let ready = |repos: &BTreeSet<String>| match &repo {
-            Some(name) => !repos.contains(name),
-            None => repos.is_empty(),
-        };
-        if ready(&pending.borrow()) {
-            return Ok(());
+        let repo = repo.as_deref();
+        if boot_sync.borrow().is_pending(repo) {
+            let mut boot_sync = boot_sync.clone();
+            let ended = tokio::select! {
+                biased;
+                () = wait_for_shutdown(self.shutdown.clone()) => false,
+                result = boot_sync.wait_for(|boot| !boot.is_pending(repo)) => result.is_ok(),
+            };
+            if *self.shutdown.borrow() {
+                return Err(RpcError::new(ERR_SHUTTING_DOWN, "daemon is shutting down"));
+            }
+            if !ended {
+                return Err(RpcError::new(
+                    ERR_INTERNAL,
+                    "startup sync ended before admission was ready",
+                ));
+            }
         }
-        let mut pending = pending.clone();
-        let synced = tokio::select! {
-            biased;
-            () = wait_for_shutdown(self.shutdown.clone()) => false,
-            result = pending.wait_for(ready) => result.is_ok(),
-        };
-        if *self.shutdown.borrow() {
-            return Err(RpcError::new(ERR_SHUTTING_DOWN, "daemon is shutting down"));
-        }
-        if !synced {
+        if op == "lint"
+            && let Some(reason) = boot_sync.borrow().failure(repo)
+        {
             return Err(RpcError::new(
                 ERR_INTERNAL,
-                "startup sync ended before admission was ready",
+                format!("startup sync has not succeeded: {reason}"),
             ));
         }
         Ok(())
@@ -170,7 +174,7 @@ pub struct RpcServer {
     core: Arc<DaemonCore>,
     authenticator: Arc<dyn PeerAuthenticator>,
     founder_policy: FounderPeerPolicy,
-    boot_sync: Option<watch::Receiver<BTreeSet<String>>>,
+    boot_sync: Option<watch::Receiver<BootSync>>,
     lifecycle: Option<Arc<LaneLifecycle>>,
 }
 
@@ -210,8 +214,8 @@ impl RpcServer {
         }
     }
 
-    pub(crate) fn with_boot_sync(mut self, pending: watch::Receiver<BTreeSet<String>>) -> Self {
-        self.boot_sync = Some(pending);
+    pub(crate) fn with_boot_sync(mut self, boot_sync: watch::Receiver<BootSync>) -> Self {
+        self.boot_sync = Some(boot_sync);
         self
     }
 

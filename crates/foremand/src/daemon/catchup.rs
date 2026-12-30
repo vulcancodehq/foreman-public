@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use foreman_store::RepoRecord;
@@ -35,10 +35,55 @@ struct RepoSync {
     running: bool,
 }
 
+/// The startup syncs that commands wait for, and those that `lint` cannot rely on.
+#[derive(Default)]
+pub(crate) struct BootSync {
+    pending: BTreeSet<String>,
+    /// Why each repository has not synced since startup. Its next successful sync removes it.
+    unsynced: BTreeMap<String, String>,
+}
+
+impl BootSync {
+    pub(crate) fn is_pending(&self, repo: Option<&str>) -> bool {
+        match repo {
+            Some(repo) => self.pending.contains(repo),
+            None => !self.pending.is_empty(),
+        }
+    }
+
+    pub(crate) fn failure(&self, repo: Option<&str>) -> Option<&str> {
+        match repo {
+            Some(repo) => self.unsynced.get(repo),
+            None => self.unsynced.values().next(),
+        }
+        .map(String::as_str)
+    }
+
+    fn pause_pending(&mut self) -> bool {
+        let paused = std::mem::take(&mut self.pending);
+        let changed = !paused.is_empty();
+        let reason = "paused until the GitHub quota resets";
+        self.unsynced
+            .extend(paused.into_iter().map(|repo| (repo, reason.to_owned())));
+        changed
+    }
+
+    /// Ignores a failure after the repository has synced since startup.
+    fn finish(&mut self, repo: &str, error: Option<String>) -> bool {
+        let was_pending = self.pending.remove(repo);
+        let was_unsynced = self.unsynced.remove(repo).is_some();
+        let changed = was_pending || was_unsynced;
+        if let Some(error) = error.filter(|_| changed) {
+            self.unsynced.insert(repo.to_owned(), error);
+        }
+        changed
+    }
+}
+
 /// Decides when repositories sync and runs the syncs, several at once but one per repository.
 pub struct CatchupCoordinator {
     state: Mutex<CatchupState>,
-    boot_pending: watch::Sender<BTreeSet<String>>,
+    boot_sync: watch::Sender<BootSync>,
 }
 
 impl CatchupCoordinator {
@@ -54,7 +99,7 @@ impl CatchupCoordinator {
                 queue: VecDeque::new(),
                 last_delivery_prune_at: None,
             }),
-            boot_pending: watch::Sender::new(BTreeSet::new()),
+            boot_sync: watch::Sender::default(),
         }
     }
 
@@ -63,11 +108,14 @@ impl CatchupCoordinator {
     }
 
     /// Queues the startup sync of `repos`, which ignores host pressure because commands wait for
-    /// it. The receiver holds the repositories whose startup sync has not ended.
-    pub(super) fn queue_boot(&self, repos: BTreeSet<String>) -> watch::Receiver<BTreeSet<String>> {
+    /// it.
+    pub(super) fn queue_boot(&self, repos: BTreeSet<String>) -> watch::Receiver<BootSync> {
         self.state().queue.extend(repos.iter().cloned());
-        self.boot_pending.send_replace(repos);
-        self.boot_pending.subscribe()
+        self.boot_sync.send_replace(BootSync {
+            pending: repos,
+            unsynced: BTreeMap::new(),
+        });
+        self.boot_sync.subscribe()
     }
 
     pub(super) fn spawn(
@@ -196,17 +244,17 @@ impl<'a> RunningSyncs<'a> {
         syncer: &Arc<DeltaSyncer>,
         queue: impl FnOnce(&mut CatchupState, bool),
     ) {
-        let boot_pending = &self.coordinator.boot_pending;
+        let boot_sync = &self.coordinator.boot_sync;
         let suppressed = self.ctx.core.governor.should_suppress_background_sync();
         let mut state = self.coordinator.state();
         let quota_paused = self.ctx.quota_pause.covers(state.detector.wall_unix());
         queue(&mut state, suppressed || quota_paused);
         if quota_paused {
-            boot_pending.send_if_modified(|pending| !std::mem::take(pending).is_empty());
+            boot_sync.send_if_modified(BootSync::pause_pending);
             return;
         }
         while let Some(repo) =
-            state.next_start(|repo| !suppressed || boot_pending.borrow().contains(repo))
+            state.next_start(|repo| !suppressed || boot_sync.borrow().is_pending(Some(repo)))
         {
             let (syncer, ctx, name) = (Arc::clone(syncer), Arc::clone(self.ctx), repo.clone());
             self.start(repo, async move { syncer.sync_repo(&ctx, &name).await });
@@ -237,9 +285,10 @@ impl<'a> RunningSyncs<'a> {
         if cut_short {
             self.ctx.owe_recovery(&repo);
         }
+        let error = result.as_ref().err().map(ToString::to_string);
         self.coordinator
-            .boot_pending
-            .send_if_modified(|pending| pending.remove(&repo));
+            .boot_sync
+            .send_if_modified(|boot| boot.finish(&repo, error));
         Some(result.map_err(|error| {
             warn!(repo, %error, "catch-up sync failed for repository");
             let error = error.to_string();
@@ -478,7 +527,7 @@ mod tests {
         ] {
             let time = HostTime::new();
             let coordinator = CatchupCoordinator::new(time.clone(), 60);
-            let boot_pending = coordinator.queue_boot(BTreeSet::from([name.to_owned()]));
+            let boot_sync = coordinator.queue_boot(BTreeSet::from([name.to_owned()]));
             let next = || coordinator.state().next_start(|_| true);
             let mut syncs = RunningSyncs::new(&coordinator, ctx);
             let sync = syncs.start(next().unwrap(), async move {
@@ -495,11 +544,12 @@ mod tests {
             let none = HashMap::new();
             coordinator.state().queue_due(&repos, &none, &none, false);
             assert_eq!(next(), None, "{name} would run twice");
-            assert!(boot_pending.borrow().contains(name));
+            assert!(boot_sync.borrow().is_pending(Some(name)));
 
             let ended = syncs.tasks.join_next_with_id().await.unwrap();
             assert_eq!(syncs.finish(ended).unwrap().unwrap_err().repo, name);
-            assert!(boot_pending.borrow().is_empty(), "{name}");
+            assert!(!boot_sync.borrow().is_pending(None), "{name}");
+            assert!(boot_sync.borrow().failure(Some(name)).is_some(), "{name}");
             let owed = ctx.recovery.retry_times().contains_key(name);
             assert_eq!(owed, panics, "{name}");
             assert_eq!(next().is_some(), repeats, "{name}");
@@ -592,7 +642,7 @@ mod tests {
         }
         let time = HostTime::new();
         let coordinator = CatchupCoordinator::new(time.clone(), 60);
-        let boot_pending = coordinator.queue_boot(names.map(str::to_owned).into());
+        let boot_sync = coordinator.queue_boot(names.map(str::to_owned).into());
         let mut syncs = RunningSyncs::new(&coordinator, ctx);
         let running = coordinator.state().next_start(|_| true).unwrap();
         let (wake, asleep) = oneshot::channel::<()>();
@@ -607,7 +657,10 @@ mod tests {
         time.wall.advance(99);
         syncs.start_queued(syncer);
         assert_eq!(syncs.tasks.len(), 1);
-        assert!(boot_pending.borrow().is_empty());
+        assert!(!boot_sync.borrow().is_pending(None));
+        for name in names {
+            assert!(boot_sync.borrow().failure(Some(name)).is_some(), "{name}");
+        }
 
         time.wall.advance(1);
         wake.send(()).unwrap();
@@ -617,6 +670,15 @@ mod tests {
             completed.insert(syncs.finish(ended).unwrap().unwrap().repo);
         }
         assert_eq!(completed, names.map(str::to_owned).into());
+        assert_eq!(boot_sync.borrow().failure(None), None);
+
+        let repeated = names[0].to_owned();
+        syncs.start(repeated, async {
+            Err(ForemandError::Broker("injected".into()))
+        });
+        let ended = syncs.tasks.join_next_with_id().await.unwrap();
+        assert!(syncs.finish(ended).unwrap().is_err());
+        assert_eq!(boot_sync.borrow().failure(None), None);
         drop(syncs);
         daemon.shutdown().await.unwrap();
     }

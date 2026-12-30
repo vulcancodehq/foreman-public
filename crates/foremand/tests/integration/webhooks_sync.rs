@@ -8411,6 +8411,32 @@ async fn each_sync_logs_what_no_webhook_had_reported_by_kind() {
         assert_eq!(logged["completed"], "true");
         assert_eq!(logged["recovering"], "false");
     }
+
+    for (checks, expected_changes) in [
+        (
+            vec![
+                commit_check("CI", "SUCCESS"),
+                commit_check("lint", "SUCCESS"),
+            ],
+            r#"{"main_health_changed": 1}"#,
+        ),
+        (
+            vec![
+                commit_check("lint", "SUCCESS"),
+                commit_check("CI", "SUCCESS"),
+            ],
+            "{}",
+        ),
+    ] {
+        rig.delta.0.lock().unwrap().main_commits = Some(vec![MainCommit {
+            oid: rig.remote.base_sha.clone(),
+            checks,
+        }]);
+        rig.advance(301);
+        assert_eq!(rig.tick().await, ["acme/app"]);
+        let logged = capture.take();
+        assert_eq!(&*logged["changes"], expected_changes);
+    }
     rig.daemon.shutdown().await.unwrap();
 }
 

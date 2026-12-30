@@ -4,6 +4,7 @@ mod relations;
 mod wire;
 mod workflows;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -21,6 +22,7 @@ use url::form_urlencoded;
 use crate::ControlPlaneTokenProvider;
 use crate::error::{ForemandError, ForemandResult};
 use crate::sidecar::MAX_MAIN_HEALTH_COMMITS;
+use crate::snapshot_builder::PAIR_REVIEW_CHECK;
 
 use self::pagination::DeltaPages;
 use self::wire::*;
@@ -130,6 +132,7 @@ impl GitHubDeltaClient {
             }
             page += 1;
         }
+        retain_latest_ordinary_check_runs(&mut checks);
 
         let statuses = self.read_commit_statuses(slug, &sha).await?.into_iter();
         checks.extend(statuses.map(|check| CommitCheck {
@@ -467,4 +470,42 @@ impl TrackerDeltaClient for GitHubDeltaClient {
             Ok(RepoConfigRead::Updated { yaml, sha })
         })
     }
+}
+
+/// Drops strictly lower check-run IDs among fully identified ordinary check runs sharing
+/// `(name, issuer, app_id)`. Independent monitored gates on one commit are assumed to have
+/// distinct names; highest-ID ties, ambiguous rows, commit statuses, and `Pair review` are kept.
+fn retain_latest_ordinary_check_runs(checks: &mut Vec<CommitCheck>) {
+    let mut latest: HashMap<(&str, &str, u64), u64> = HashMap::new();
+    for entry in checks.iter() {
+        if let Some((key, id)) = ordinary_check_run_key(entry) {
+            latest
+                .entry(key)
+                .and_modify(|max| *max = (*max).max(id))
+                .or_insert(id);
+        }
+    }
+    let keep: Vec<bool> = checks
+        .iter()
+        .map(|entry| {
+            ordinary_check_run_key(entry)
+                .is_none_or(|(key, id)| latest.get(&key).is_none_or(|&max| id >= max))
+        })
+        .collect();
+    let mut flags = keep.into_iter();
+    checks.retain(|_| flags.next().unwrap_or(true));
+}
+
+fn ordinary_check_run_key(entry: &CommitCheck) -> Option<((&str, &str, u64), u64)> {
+    if entry.check.name == PAIR_REVIEW_CHECK {
+        return None;
+    }
+    Some((
+        (
+            entry.check.name.as_str(),
+            entry.check.issuer.as_deref()?,
+            entry.app_id?,
+        ),
+        entry.check.job?,
+    ))
 }

@@ -7,14 +7,14 @@ use foreman_github::GitHubClient;
 use foreman_protocol::WatchEvent;
 use foreman_store::test_support::make_repo;
 use foreman_test_support::AtomicClock;
-use foremand::test_support::{WhClient, test_daemon_config as test_config};
+use foremand::test_support::{MockTrackerClient, WhClient, test_daemon_config as test_config};
 use foremand::{
     ForemandBuilder, GitHubDeltaClient, InMemoryBrokerClient, RepoConfigRead, TrackerDeltaClient,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 use crate::harness::{
@@ -388,5 +388,438 @@ async fn strict_pr_behind_uses_matching_github_evidence_and_deduplicates_ingress
         ingress_events(&daemon).await,
         [events[0].clone(), events[0].clone()]
     );
+    daemon.shutdown().await.unwrap();
+}
+
+fn check_run_json(
+    id: Option<u64>,
+    name: &str,
+    status: &str,
+    conclusion: Option<&str>,
+    app: &Value,
+) -> Value {
+    let mut obj = json!({
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "app": app,
+    });
+    if let Some(id) = id {
+        obj["id"] = json!(id);
+    }
+    obj
+}
+
+async fn mount_paged_check_runs(gh: &MockGh, commit: &str, all_runs: &[Value], page_size: usize) {
+    let runs_path = format!("/repos/acme/app/commits/{commit}/check-runs");
+    let status_path = format!("/repos/acme/app/commits/{commit}/status");
+    gh.0.reset().await;
+    gh.get("/repos/acme/app/commits", json!([{ "sha": commit }]))
+        .await;
+    gh.get(
+        &status_path,
+        json!({ "statuses": [{ "context": "deploy", "state": "success", "creator": { "login": "bot" } }] }),
+    )
+    .await;
+    let pages: Vec<&[Value]> = all_runs.chunks(page_size).collect();
+    for (idx, chunk) in pages.iter().enumerate() {
+        Mock::given(method("GET"))
+            .and(path(&runs_path))
+            .and(query_param("page", (idx + 1).to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": chunk })))
+            .mount(&gh.0)
+            .await;
+    }
+    if pages.last().is_some_and(|chunk| chunk.len() == page_size) {
+        Mock::given(method("GET"))
+            .and(path(&runs_path))
+            .and(query_param("page", (pages.len() + 1).to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+            .mount(&gh.0)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn fetched_check_runs_keep_only_the_latest_ordinary_attempt_across_pages() {
+    type ExpectedCheck<'a> = (Option<u64>, &'a str, &'a str);
+    let gh = MockGh::start().await;
+    let commit = "d".repeat(40);
+    let slug = RepoSlug::parse("acme/app").unwrap();
+    let http = GitHubClient::builder()
+        .api_base_url(gh.0.uri())
+        .build()
+        .unwrap();
+    let client =
+        GitHubDeltaClient::new(Arc::new(http), SecretString::from("fixture")).with_page_size(2);
+    let actions = json!({ "id": 15368, "slug": "github-actions" });
+    let zero_app = json!({ "id": 0, "slug": "github-actions" });
+    let other_app = json!({ "id": 99999, "slug": "github-actions" });
+    let reviewer = json!({ "id": 5678, "slug": "pair-reviewer" });
+    let cases: &[(&str, Vec<Value>, Vec<ExpectedCheck<'_>>)] = &[
+        (
+            "older failure then newer pass across pages",
+            vec![
+                check_run_json(Some(10), "check", "completed", Some("failure"), &actions),
+                check_run_json(Some(11), "lint", "completed", Some("success"), &actions),
+                check_run_json(Some(20), "check", "completed", Some("success"), &actions),
+            ],
+            vec![
+                (Some(11), "lint", "SUCCESS"),
+                (Some(20), "check", "SUCCESS"),
+                (None, "deploy", "SUCCESS"),
+            ],
+        ),
+        (
+            "newer pass then older cancelled across pages",
+            vec![
+                check_run_json(Some(20), "check", "completed", Some("success"), &actions),
+                check_run_json(Some(11), "lint", "completed", Some("success"), &actions),
+                check_run_json(Some(10), "check", "completed", Some("cancelled"), &actions),
+            ],
+            vec![
+                (Some(20), "check", "SUCCESS"),
+                (Some(11), "lint", "SUCCESS"),
+                (None, "deploy", "SUCCESS"),
+            ],
+        ),
+        (
+            "genuinely newer failure supersedes older pass",
+            vec![
+                check_run_json(Some(10), "check", "completed", Some("success"), &actions),
+                check_run_json(Some(20), "check", "completed", Some("failure"), &actions),
+            ],
+            vec![(Some(20), "check", "FAILURE"), (None, "deploy", "SUCCESS")],
+        ),
+        (
+            "newer pending rerun supersedes older failure",
+            vec![
+                check_run_json(Some(10), "check", "completed", Some("failure"), &actions),
+                check_run_json(Some(20), "check", "in_progress", None, &actions),
+            ],
+            vec![(Some(20), "check", "PENDING"), (None, "deploy", "SUCCESS")],
+        ),
+        (
+            "preserves ties, ambiguous rows, distinct apps, and Pair review",
+            vec![
+                check_run_json(Some(20), "check", "completed", Some("failure"), &actions),
+                check_run_json(Some(20), "check", "completed", Some("success"), &actions),
+                check_run_json(None, "check", "completed", Some("failure"), &actions),
+                check_run_json(Some(5), "check", "completed", Some("failure"), &zero_app),
+                check_run_json(Some(5), "check", "completed", Some("failure"), &other_app),
+                check_run_json(
+                    Some(50),
+                    "Pair review",
+                    "completed",
+                    Some("failure"),
+                    &reviewer,
+                ),
+                check_run_json(
+                    Some(60),
+                    "Pair review",
+                    "completed",
+                    Some("success"),
+                    &reviewer,
+                ),
+            ],
+            vec![
+                (Some(20), "check", "FAILURE"),
+                (Some(20), "check", "SUCCESS"),
+                (None, "check", "FAILURE"),
+                (Some(5), "check", "FAILURE"),
+                (Some(5), "check", "FAILURE"),
+                (Some(50), "Pair review", "FAILURE"),
+                (Some(60), "Pair review", "SUCCESS"),
+                (None, "deploy", "SUCCESS"),
+            ],
+        ),
+    ];
+
+    for (case, all_runs, expected) in cases {
+        mount_paged_check_runs(&gh, &commit, all_runs, 2).await;
+        let pr_checks = client
+            .fetch_pull_checks(&slug, &commit)
+            .await
+            .unwrap()
+            .unwrap();
+        let got_pr: Vec<_> = pr_checks
+            .iter()
+            .map(|c| (c.id, c.name.as_str(), c.state.as_str()))
+            .collect();
+        assert_eq!(got_pr, *expected, "pr checks: {case}");
+
+        let main = client
+            .fetch_default_branch_commits(&slug, "main", 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let got_main: Vec<_> = main[0]
+            .checks
+            .iter()
+            .map(|c| (c.job, c.name.as_str(), c.state.as_str()))
+            .collect();
+        assert_eq!(got_main, *expected, "main health: {case}");
+    }
+}
+
+async fn mount_dedup_repo(
+    gh: &MockGh,
+    cfg: &str,
+    (base, head, head2): (&str, &str, &str),
+    main_runs: Value,
+    pr_runs: Value,
+) {
+    let cfg_sha = "e".repeat(40);
+    let cfg_b64 = base64::engine::general_purpose::STANDARD.encode(cfg);
+    let updated = chrono::DateTime::from_timestamp(BOOT_NOW, 0)
+        .unwrap()
+        .to_rfc3339();
+    gh.0.reset().await;
+    gh.get(
+        "/repos/acme/app/contents/.github/foreman.yml",
+        json!({ "sha": cfg_sha, "encoding": "base64", "content": cfg_b64 }),
+    )
+    .await;
+    gh.get("/repos/acme/app/issues", json!([])).await;
+    gh.get(
+        "/repos/acme/app/pulls",
+        json!([{
+            "number": 17, "state": "open", "updated_at": updated,
+            "head": { "sha": head, "ref": "feat/17-synthetic" },
+            "base": { "sha": base, "ref": "main" }
+        }]),
+    )
+    .await;
+    for pr_num in [17, 18] {
+        gh.get(&format!("/repos/acme/app/pulls/{pr_num}/files"), json!([]))
+            .await;
+        gh.get(
+            &format!("/repos/acme/app/pulls/{pr_num}/reviews"),
+            json!([]),
+        )
+        .await;
+    }
+    gh.get(
+        "/repos/acme/app/git/ref/heads/main",
+        json!({ "object": { "sha": base } }),
+    )
+    .await;
+    gh.get("/repos/acme/app/commits", json!([{ "sha": base }]))
+        .await;
+    gh.get(
+        &format!("/repos/acme/app/commits/{base}/check-runs"),
+        json!({ "check_runs": main_runs }),
+    )
+    .await;
+    gh.get(
+        &format!("/repos/acme/app/commits/{base}/status"),
+        json!({ "statuses": [] }),
+    )
+    .await;
+    for pr_head in [head, head2] {
+        gh.get(
+            &format!("/repos/acme/app/commits/{pr_head}/check-runs"),
+            json!({ "check_runs": pr_runs }),
+        )
+        .await;
+        gh.get(
+            &format!("/repos/acme/app/commits/{pr_head}/status"),
+            json!({ "statuses": [] }),
+        )
+        .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("ForemanWorkflowFiles"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "repository": { "object": null } } })),
+        )
+        .mount(&gh.0)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("pullRequests"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": { "pullRequests": {
+                "nodes": [{
+                    "number": 17, "headRefOid": head, "baseRefOid": base, "mergeStateStatus": "CLEAN",
+                }],
+                "pageInfo": { "hasNextPage": false, "endCursor": null }
+            } } }
+        })))
+        .mount(&gh.0)
+        .await;
+}
+
+#[tokio::test]
+async fn catchup_deduplication_preserves_main_recovery_and_pr_checks_passed() {
+    let tmp = TempDir::new().unwrap();
+    let gh = MockGh::start().await;
+    let repo = "acme/app";
+    let (base, head, head2) = ("b".repeat(40), "a".repeat(40), "c".repeat(40));
+    let shas = (base.as_str(), head.as_str(), head2.as_str());
+    let cfg = "contract: 2\nareas: [core]\ncontrol_issue: 1\nmerge:\n  method: squash\n  required_checks: [CI, Pair review]\nhealth:\n  required_checks: [check]\n";
+    let clock = Arc::new(AtomicClock::new(BOOT_NOW));
+    let actions = json!({ "id": 15368, "slug": "github-actions" });
+    let reviewer = json!({ "id": 5678, "slug": "pair-reviewer" });
+    let pr_runs = json!([
+        check_run_json(Some(100), "CI", "completed", Some("failure"), &actions),
+        check_run_json(Some(200), "CI", "completed", Some("success"), &actions),
+        check_run_json(
+            Some(50),
+            "Pair review",
+            "completed",
+            Some("failure"),
+            &reviewer
+        ),
+        check_run_json(
+            Some(60),
+            "Pair review",
+            "completed",
+            Some("success"),
+            &reviewer
+        )
+    ]);
+
+    mount_dedup_repo(
+        &gh,
+        cfg,
+        shas,
+        json!([check_run_json(
+            Some(10),
+            "check",
+            "completed",
+            Some("failure"),
+            &actions
+        )]),
+        pr_runs.clone(),
+    )
+    .await;
+
+    let http = GitHubClient::builder()
+        .api_base_url(gh.0.uri())
+        .graphql_url(format!("{}/graphql", gh.0.uri()))
+        .build()
+        .unwrap();
+    let delta = Arc::new(GitHubDeltaClient::new(
+        Arc::new(http),
+        SecretString::from("fixture"),
+    ));
+    let writer = Arc::new(MockTrackerClient::new(100));
+    writer.state().reviewer_app_id = Some(5678);
+    let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
+        .with_broker(Arc::new(InMemoryBrokerClient::new()))
+        .with_clock(Arc::clone(&clock) as Arc<dyn foreman_ipc::Clock>)
+        .with_delta_client(delta)
+        .with_tracker_write(writer)
+        .start()
+        .await
+        .unwrap();
+    let mut record = make_repo(repo);
+    record.config_yaml = Some(cfg.into());
+    daemon.core().store.upsert_repo(record).await.unwrap();
+
+    sync_watch_repo(&daemon).await;
+    let pull = daemon
+        .core()
+        .store
+        .get_pull(repo, 17)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_checks: Value = serde_json::from_str(&pull.checks_json).unwrap();
+    let ci_states: Vec<_> = stored_checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"] == "CI")
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(ci_states, ["SUCCESS"]);
+
+    let wh = WhClient::new(daemon.webhook_addr().unwrap(), Some("ingress-secret"));
+    let mut pr18 = dated(
+        pr_ev("opened", 18, (&head2, &base), "feat/18-synthetic", false),
+        BOOT_NOW + 1,
+    );
+    pr18["pull_request"]["body"] = Value::Null;
+    wh.ok("pull_request", "pr18-open", pr18).await;
+    wh.ok(
+        "check_suite",
+        "pr18-suite",
+        json!({
+            "action": "completed",
+            "repository": { "full_name": repo },
+            "check_suite": { "head_sha": head2, "pull_requests": [{ "number": 18 }] }
+        }),
+    )
+    .await;
+    let after_pr = ingress_events(&daemon).await;
+    assert!(
+        after_pr
+            .iter()
+            .any(|e| matches!(e, WatchEvent::ChecksPassed { pr_number: 18, .. }))
+    );
+    assert!(!after_pr.iter().any(|e| matches!(
+        e,
+        WatchEvent::CheckFailed {
+            pr_number: Some(18),
+            ..
+        }
+    )));
+
+    wh.ok(
+        "check_run",
+        "main-recover",
+        json!({
+            "action": "completed",
+            "repository": { "full_name": repo },
+            "check_run": {
+                "id": 20, "name": "check", "head_sha": base,
+                "status": "completed", "conclusion": "success",
+                "app": actions, "pull_requests": []
+            }
+        }),
+    )
+    .await;
+    let after_recovery = ingress_events(&daemon).await;
+    let health_count = |evs: &[WatchEvent]| {
+        evs.iter()
+            .filter(|e| matches!(e, WatchEvent::HealthChanged { .. }))
+            .count()
+    };
+    assert_eq!(health_count(&after_recovery), 1, "{after_recovery:?}");
+
+    mount_dedup_repo(
+        &gh,
+        cfg,
+        shas,
+        json!([
+            check_run_json(Some(20), "check", "completed", Some("success"), &actions),
+            check_run_json(Some(10), "check", "completed", Some("failure"), &actions)
+        ]),
+        pr_runs.clone(),
+    )
+    .await;
+    clock.advance(301);
+    sync_watch_repo(&daemon).await;
+    assert_eq!(ingress_events(&daemon).await.len(), after_recovery.len());
+
+    mount_dedup_repo(
+        &gh,
+        cfg,
+        shas,
+        json!([
+            check_run_json(Some(30), "check", "completed", Some("failure"), &actions),
+            check_run_json(Some(20), "check", "completed", Some("success"), &actions),
+            check_run_json(Some(10), "check", "completed", Some("failure"), &actions)
+        ]),
+        pr_runs,
+    )
+    .await;
+    clock.advance(301);
+    sync_watch_repo(&daemon).await;
+    assert_eq!(health_count(&ingress_events(&daemon).await), 2);
     daemon.shutdown().await.unwrap();
 }

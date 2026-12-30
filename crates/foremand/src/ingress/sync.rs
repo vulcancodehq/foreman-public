@@ -409,7 +409,7 @@ impl DeltaSyncer {
     /// Skips a head read recently, unless the pass recovers. Webhooks report check changes sooner.
     async fn refresh_main_health(
         &self,
-        pass: &SyncPass<'_>,
+        pass: &mut SyncPass<'_>,
         default_branch: &str,
         head: Option<&str>,
     ) -> ForemandResult<()> {
@@ -428,6 +428,7 @@ impl DeltaSyncer {
         if recent && !pass.recovering {
             return Ok(());
         }
+        let mut recorded = false;
         for _ in 0..MAX_MAIN_HEALTH_READS {
             let read = core.store.begin_main_health_read(slug.as_str());
             let Some(commits) = self
@@ -438,7 +439,12 @@ impl DeltaSyncer {
                 return Ok(());
             };
             let fetched = main_commits_to_stored(commits);
-            if core.store.merge_main_health_read(read, fetched).await? {
+            let merged = core.store.merge_main_health_read(read, fetched).await?;
+            if merged.changed && !recorded {
+                recorded = true;
+                pass.found.add("main_health_changed", 1);
+            }
+            if merged.confirmed {
                 if let Some(head) = head.map(ToOwned::to_owned) {
                     let refresh = MainHealthRefresh { head, at: now };
                     refreshes().insert(slug.as_str().to_owned(), refresh);

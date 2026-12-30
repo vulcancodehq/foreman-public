@@ -64,6 +64,15 @@ pub struct StoredMainHealthCommit {
     pub checks: Vec<StoredCommitCheck>,
 }
 
+/// Outcome of merging a default-branch health read into SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainHealthMerge {
+    /// Whether GitHub confirmed the stored default-branch head.
+    pub confirmed: bool,
+    /// Whether the persisted commit window changed after webhook precedence and caps.
+    pub changed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRevocationRecord {
     pub cap_id: String,
@@ -491,6 +500,43 @@ impl MainHealthReads {
     }
 }
 
+/// Returns whether the effective persisted window (up to [`MAX_MAIN_HEALTH_COMMITS`]) differs,
+/// ignoring incidental check ordering within each commit.
+fn main_health_window_changed(
+    before: &[StoredMainHealthCommit],
+    after: &[StoredMainHealthCommit],
+) -> bool {
+    let mut left = before.iter().take(MAX_MAIN_HEALTH_COMMITS);
+    let mut right = after.iter().take(MAX_MAIN_HEALTH_COMMITS);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return false,
+            (Some(a), Some(b)) => {
+                if !a.oid.eq_ignore_ascii_case(&b.oid) || !same_commit_checks(&a.checks, &b.checks)
+                {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+}
+
+fn same_commit_checks(a: &[StoredCommitCheck], b: &[StoredCommitCheck]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let cmp = |x: &&StoredCommitCheck, y: &&StoredCommitCheck| {
+        (&x.name, &x.state, &x.issuer, x.run, x.job, &x.url)
+            .cmp(&(&y.name, &y.state, &y.issuer, y.run, y.job, &y.url))
+    };
+    let mut left: Vec<_> = a.iter().collect();
+    let mut right: Vec<_> = b.iter().collect();
+    left.sort_by(cmp);
+    right.sort_by(cmp);
+    left == right
+}
+
 /// Returns the merged commits, and whether GitHub confirms their head.
 fn merge_main_health(
     stored: Vec<StoredMainHealthCommit>,
@@ -846,19 +892,23 @@ impl Store {
 
     /// Stores the commits that `read` fetched, but keeps every check written since it began.
     ///
-    /// Returns `false` if a push arrived since then and GitHub's list has a different head. The
-    /// lists cannot show which head is newer, so the pushed order stays until another read.
+    /// `confirmed` is `false` if a push arrived since then and GitHub's list has a different head.
+    /// `changed` reports whether the effective persisted commit window changed.
     pub async fn merge_main_health_read(
         &self,
         read: MainHealthRead,
         fetched: Vec<StoredMainHealthCommit>,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<MainHealthMerge> {
         let fetched = normalize_main_health(fetched);
         self.write_tx(move |tx| {
             let stored = read_main_health_tx(tx, &read.repo)?;
-            let (merged, confirmed) = merge_main_health(stored, fetched, &lock(&read.writes));
-            write_main_health_tx(tx, &read.repo, &merged)?;
-            Ok(confirmed)
+            let (merged, confirmed) =
+                merge_main_health(stored.clone(), fetched, &lock(&read.writes));
+            let changed = main_health_window_changed(&stored, &merged);
+            if changed {
+                write_main_health_tx(tx, &read.repo, &merged)?;
+            }
+            Ok(MainHealthMerge { confirmed, changed })
         })
         .await
     }
@@ -1078,8 +1128,15 @@ mod tests {
     use Webhook::{Check, Push};
 
     /// Name, commits before the read, webhooks during it, fetched commits, merged commits, and
-    /// whether the head is confirmed.
-    type Case = (&'static str, Rows, &'static [Webhook], Rows, Rows, bool);
+    /// expected `(confirmed, changed)`.
+    type Case = (
+        &'static str,
+        Rows,
+        &'static [Webhook],
+        Rows,
+        Rows,
+        MainHealthMerge,
+    );
 
     fn check(check: &str) -> StoredCommitCheck {
         let (name, state) = check.split_once(':').unwrap();
@@ -1226,6 +1283,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_never_replaces_what_webhooks_wrote_while_it_ran() {
+        let outcome = |confirmed, changed| MainHealthMerge { confirmed, changed };
         let cases: &[Case] = &[
             (
                 "no webhook",
@@ -1233,7 +1291,7 @@ mod tests {
                 &[],
                 &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
                 &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
-                true,
+                outcome(true, true),
             ),
             (
                 "the branch was reset without a webhook",
@@ -1241,7 +1299,15 @@ mod tests {
                 &[],
                 &[("b", ""), ("a", "")],
                 &[("b", ""), ("a", "")],
-                true,
+                outcome(true, true),
+            ),
+            (
+                "same checks in another order are unchanged",
+                &[("b", "CI:SUCCESS lint:SUCCESS")],
+                &[],
+                &[("b", "lint:SUCCESS CI:SUCCESS")],
+                &[("b", "CI:SUCCESS lint:SUCCESS")],
+                outcome(true, false),
             ),
             (
                 "only the written check wins",
@@ -1249,7 +1315,7 @@ mod tests {
                 &[Check("b", "CI:SUCCESS")],
                 &[("b", "CI:FAILURE lint:SUCCESS")],
                 &[("b", "lint:SUCCESS CI:SUCCESS")],
-                true,
+                outcome(true, true),
             ),
             (
                 "the read lists the written check twice",
@@ -1257,7 +1323,7 @@ mod tests {
                 &[Check("b", "CI:SUCCESS")],
                 &[("b", "CI:FAILURE CI:FAILURE")],
                 &[("b", "CI:SUCCESS")],
-                true,
+                outcome(true, false),
             ),
             (
                 "a check goes back to its value before the read",
@@ -1265,7 +1331,7 @@ mod tests {
                 &[Check("b", "CI:SUCCESS"), Check("b", "CI:FAILURE")],
                 &[("b", "CI:SUCCESS")],
                 &[("b", "CI:FAILURE")],
-                true,
+                outcome(true, false),
             ),
             (
                 "the read saw the push",
@@ -1273,7 +1339,7 @@ mod tests {
                 &[Push("b"), Check("b", "CI:SUCCESS")],
                 &[("b", "CI:PENDING lint:SUCCESS"), ("a", "")],
                 &[("b", "lint:SUCCESS CI:SUCCESS"), ("a", "")],
-                true,
+                outcome(true, true),
             ),
             (
                 "the read saw only the first of two pushes",
@@ -1281,7 +1347,7 @@ mod tests {
                 &[Push("b"), Push("c")],
                 &[("b", "CI:FAILURE"), ("a", "CI:SUCCESS")],
                 &[("c", ""), ("b", "CI:FAILURE"), ("a", "CI:SUCCESS")],
-                false,
+                outcome(false, true),
             ),
             (
                 "a push arrives during the first read",
@@ -1289,7 +1355,7 @@ mod tests {
                 &[Push("c")],
                 &[("b", ""), ("a", "")],
                 &[("c", ""), ("b", ""), ("a", "")],
-                false,
+                outcome(false, true),
             ),
             (
                 "a forced push drops a commit that only the read saw",
@@ -1297,7 +1363,7 @@ mod tests {
                 &[Push("b")],
                 &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
                 &[("b", "CI:SUCCESS"), ("a", "")],
-                false,
+                outcome(false, true),
             ),
             (
                 "a forced push goes back to a stored commit",
@@ -1305,7 +1371,7 @@ mod tests {
                 &[Push("b")],
                 &[("c", ""), ("b", "CI:SUCCESS"), ("a", "")],
                 &[("b", "CI:SUCCESS"), ("c", ""), ("a", "")],
-                false,
+                outcome(false, true),
             ),
             (
                 "the branch moves away and back",
@@ -1313,7 +1379,7 @@ mod tests {
                 &[Push("c"), Push("b")],
                 &[("c", ""), ("b", ""), ("a", "")],
                 &[("b", ""), ("c", ""), ("a", "")],
-                false,
+                outcome(false, false),
             ),
             (
                 "five pushes, and the read saw a sixth",
@@ -1321,11 +1387,11 @@ mod tests {
                 &[Push("b"), Push("c"), Push("d"), Push("e"), Push("f")],
                 &[("g", ""), ("f", ""), ("e", ""), ("d", ""), ("c", "")],
                 &[("f", ""), ("e", ""), ("d", ""), ("c", ""), ("b", "")],
-                false,
+                outcome(false, false),
             ),
         ];
         let store = TempStore::open().unwrap();
-        for (case, before, webhooks, fetched, after, confirmed) in cases {
+        for (case, before, webhooks, fetched, after, expected) in cases {
             let repo = format!("org/{}", case.replace([' ', ','], "-"));
             store.upsert_repo(make_repo(&repo)).await.unwrap();
             let before = store.replace_main_health_commits(&repo, commits(before));
@@ -1345,15 +1411,25 @@ mod tests {
                 }
             }
             let merge = store.merge_main_health_read(read, commits(fetched));
-            assert_eq!(merge.await.unwrap(), *confirmed, "{case}");
+            assert_eq!(merge.await.unwrap(), *expected, "{case}");
             let stored = store.list_main_health_commits(&repo).await.unwrap();
             assert_eq!(stored, Some(commits(after)), "{case}");
 
             let read = store.begin_main_health_read(&repo);
-            let merge = store.merge_main_health_read(read, commits(fetched));
-            assert!(merge.await.unwrap(), "{case}: the next read is undisturbed");
+            let second = store
+                .merge_main_health_read(read, commits(fetched))
+                .await
+                .unwrap();
+            let expect_second_change =
+                main_health_window_changed(&commits(after), &commits(fetched));
+            assert_eq!(
+                second,
+                outcome(true, expect_second_change),
+                "{case}: the next read is undisturbed"
+            );
             let stored = store.list_main_health_commits(&repo).await.unwrap();
-            assert_eq!(stored, Some(commits(fetched)), "{case}");
+            let expected_after = if expect_second_change { fetched } else { after };
+            assert_eq!(stored, Some(commits(expected_after)), "{case}");
         }
     }
 }

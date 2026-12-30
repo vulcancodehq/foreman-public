@@ -19,6 +19,13 @@ use crate::pipeline::RawVisionFinding;
 /// Version of the corroboration rules recorded with each run. Runs without it trusted model claims.
 pub const DETERMINISTIC_ROUTING_VERSION: u32 = 1;
 
+pub(crate) fn has_current_routing_version(result_json: Option<&str>) -> bool {
+    result_json
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|result| result.get("deterministic_routing_version")?.as_u64())
+        == Some(u64::from(DETERMINISTIC_ROUTING_VERSION))
+}
+
 /// Visual QA assessment verdict for a screen or consolidated PR head.
 #[derive(
     Debug,

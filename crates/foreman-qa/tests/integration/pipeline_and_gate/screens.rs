@@ -3,7 +3,7 @@ use foreman_qa::{
     BoxFuture, CaptureOutput, CaptureRequest, CaptureWorkKind, QaResult, VisionAssessmentOutput,
     VisionAssessmentRequest, decode_png_rgba,
 };
-use foreman_store::{QaBaselineQuery, QaRunVerdict};
+use foreman_store::{QaBaselineQuery, QaRunRecord, QaRunStage, QaRunVerdict};
 use serde_json::json;
 
 #[tokio::test]
@@ -669,5 +669,123 @@ async fn non_blocking_routes_require_deterministic_evidence() {
         })
         .collect();
     assert_eq!(actual, expected);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn approved_design_pass_is_reused_without_vision_only_under_current_routing_rules() {
+    type EditPrior = fn(&mut QaRunRecord);
+    fn set_result(run: &mut QaRunRecord, result: &str) {
+        run.result_json = Some(result.to_owned());
+    }
+    fn set_version(run: &mut QaRunRecord, version: &str) {
+        set_result(
+            run,
+            &format!(r#"{{"deterministic_routing_version": {version}}}"#),
+        );
+    }
+    let cases: [(&str, EditPrior, bool); 11] = [
+        ("recorded-by-pipeline", |_| (), true),
+        ("no-result", |run| run.result_json = None, false),
+        ("malformed", |run| set_result(run, "{"), false),
+        ("non-object", |run| set_result(run, "[1]"), false),
+        ("no-version", |run| set_result(run, "{}"), false),
+        ("older-version", |run| set_version(run, "0"), false),
+        ("unknown-version", |run| set_version(run, "2"), false),
+        ("string-version", |run| set_version(run, r#""1""#), false),
+        ("boolean-version", |run| set_version(run, "true"), false),
+        ("float-version", |run| set_version(run, "1.0"), false),
+        (
+            "other-reference",
+            |run| run.reference_screenshot_sha256 = Some("0".repeat(64)),
+            false,
+        ),
+    ];
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("reuse.sqlite")).unwrap();
+    let mock_server = MockServer::start().await;
+    let capture = Arc::new(MockCapture::new(
+        cases
+            .iter()
+            .map(|(name, ..)| ((*name).to_owned(), changed_screen()))
+            .collect(),
+    ));
+    let vision = Arc::new(MockVision::new(
+        Vec::new(),
+        Arc::clone(&capture.active_captures),
+    ));
+    let pipeline = QaPipeline::new(
+        store.clone(),
+        Arc::new(test_github_client(&mock_server)),
+        capture,
+        Arc::clone(&vision) as Arc<dyn VisionAssessor>,
+    );
+    let first_head = PipelineConfig {
+        repo: "acme/app".to_owned(),
+        pr: 7,
+        head_sha: "a".repeat(40),
+        base_sha: "b".repeat(40),
+        dep_manifest_hash: "1".repeat(64),
+        recipe_revision: "v1".to_owned(),
+        policy_digest: "9".repeat(64),
+        evidence_repo: "acme/app-evidence".to_owned(),
+        app_identities: AppIdentities {
+            qa_app_id: 101,
+            reviewer_app_id: 202,
+            foreman_app_id: 303,
+        },
+        qa_app_slug: None,
+        capture_concurrency: 1,
+        vision_concurrency: 1,
+        upload_concurrency: 1,
+        now_unix: 1_700_000_000,
+        baselines_dir: None,
+    };
+    let second_head = PipelineConfig {
+        head_sha: "c".repeat(40),
+        now_unix: first_head.now_unix + 1,
+        ..first_head.clone()
+    };
+    let token = SecretString::from("token");
+
+    for (n, (name, edit_prior, reused)) in (1..).zip(cases) {
+        let id = format!("{n:064x}");
+        let screen = sample_screen_spec(name, id.clone(), id.clone(), plain_screen());
+        let run_on = async |config: &PipelineConfig| {
+            let calls_before = vision.calls.load(Ordering::SeqCst);
+            pipeline
+                .run(config, &token, &token, std::slice::from_ref(&screen))
+                .await
+                .expect_err("GitHub is not mounted");
+            let run = store
+                .list_qa_runs_for_pr_head(&config.repo, config.pr, &config.head_sha)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|run| run.review_id == id)
+                .unwrap();
+            (run, vision.calls.load(Ordering::SeqCst) - calls_before)
+        };
+
+        let (mut prior, first_calls) = run_on(&first_head).await;
+        assert_eq!(first_calls, 1, "{name}");
+        prior.stage = QaRunStage::Done;
+        edit_prior(&mut prior);
+        store.upsert_qa_run(prior.clone()).await.unwrap();
+
+        let (run, second_calls) = run_on(&second_head).await;
+        assert_eq!(second_calls, usize::from(!reused), "{name}");
+        assert_eq!(run.verdict, Some(QaRunVerdict::Passed), "{name}");
+        assert_eq!(
+            run.reused_from_run,
+            reused.then_some(prior.run_id),
+            "{name}"
+        );
+        let result: serde_json::Value =
+            serde_json::from_str(run.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result["vision_invoked"], !reused, "{name}");
+        assert_eq!(result.get("diagnostics").is_some(), !reused, "{name}");
+    }
     store.shutdown().await.unwrap();
 }

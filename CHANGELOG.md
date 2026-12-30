@@ -1,5 +1,353 @@
 # Changelog
 
+## 0.338.0 — 2026-12-30
+
+### fix(reviewerd): decode full performance decisions in merge plans
+
+#### What changed
+
+`reviewer.merge_plan` decodes the performance decisions that `foremand` publishes, including each obligation's workload, budget and observations. A passing decision can now arm a merge. Decisions that are malformed, for another head, from another issuer, superseded or not passing still block it.
+
+#### Why
+
+`foreman-reviewerd` accepted only a `verdict` on each obligation and rejected every other field, so every real decision with an obligation was reported as `decision-unreadable`.
+
+#### Decisions
+
+- `foreman-reviewerd` uses the `foreman-protocol` decision types instead of its own copies, so the producer and the reader share one shape.
+- A published decision must match the contract schema before it is decoded, so one with missing required fields is unreadable and blocks.
+- Locally stored obligations in the old shape are unreadable and block. No real decision could have been stored in that shape.
+
+### fix(upgrade): run service commands through /usr/bin/sudo
+
+#### What changed
+
+`foreman upgrade` runs its elevated service commands through `/usr/bin/sudo` instead of the first `sudo` on `PATH`.
+
+#### Why
+
+A `sudo` earlier on `PATH` could intercept the administrator's credentials. The other elevated commands already use the absolute path.
+
+### fix(cli): honour PAIR_RELAY_UID in relay-gh
+
+#### What changed
+
+`foreman relay-gh` reads `PAIR_RELAY_UID` as the expected UID of the relay socket peer. An empty, non-numeric or out-of-range value exits `2` before the CLI connects. When the variable is unset, the expected UID is resolved as before.
+
+#### Why
+
+`pair push` already honoured the override, so a relay on a custom `FOREMAN_RELAY_SOCKET` under another account worked for `pair push` and failed for `relay-gh` with a peer UID mismatch.
+
+#### Decisions
+
+`relay-gh` uses the same UID parser as `pair`. The error names the variable and does not repeat its value.
+
+### fix(handover): return newest goal findings and disclose truncation
+
+#### What changed
+
+`foreman handover` and `foreman recovery-prompt` select findings in the goal scope before applying the 200-finding cap, and list them newest first. When more findings match, JSON sets `findings_truncated: true` and the Markdown ends its findings section with a `- Truncated:` line.
+
+#### Why
+
+Handover read the 200 oldest findings in the repository and filtered them by goal afterwards. Once a repository held more than 200 findings, newer ones never reached handover or recovery prompts, and nothing said so.
+
+#### Decisions
+
+- `findings_truncated` is optional and omitted when false, so output format 2 is unchanged.
+- `foreman finding --list` keeps its ascending order.
+
+### fix(ingress): use one commit-status issuer across webhooks and sync
+
+#### What changed
+
+Status webhooks and delta sync now derive the issuer of a commit status with the same function: `status:<login>`, from the webhook `sender` or the REST `creator`. A missing or blank login leaves the issuer absent, which health reports as `unknown`.
+
+#### Why
+
+Webhooks preferred the commit author, so one commit status became two checks with different issuers. The stale one could hold up arming and main-health recovery.
+
+#### Decisions
+
+- An absent issuer is stored as no issuer, as it is for check runs, instead of the invented `status:github`.
+- Without an issuer, a check run and a commit status of the same name stay separate; the run id tells them apart.
+- A `{name, app}` health entry never matches a check without an issuer, even for an App named `unknown`.
+- Failures saved with `status:github` are read as `unknown`, so they still recover after an upgrade. Failures saved under a commit author are not remapped, because the author does not show who created the status.
+
+### fix(foremand): round scaled Visual QA references and validate gate markers
+
+#### What changed
+
+`foremand` rounds `viewport.width * scale` and `viewport.height * scale` before it compares them with the reference PNG, for viewport and full-page references. It rejects a PNG or an expected size with a zero side.
+
+It reads the Visual QA gate and classification payloads only from the line after a whole-line marker, with LF or CRLF line endings. It revokes an automatic pass only when the gate's `external_id` names a positive pull request number and the current head.
+
+#### Why
+
+A fractional scale such as 2.75, or a product such as 800 × 1.1, never equalled the integer size of a valid PNG, so every such screen was dropped. Marker parsing missed CRLF text and accepted quoted markers, and revocation accepted any `external_id`, unlike `foreman-qa`.
+
+#### Decisions
+
+`foremand` keeps its own small parsers rather than depending on `foreman-qa`, which would add `png` and `rayon` to its dependencies.
+
+### fix(diagd): keep the warm browser shim alive while replays use it
+
+#### What changed
+
+A replay that needs another Playwright or browser version now waits until every active tab and replay lease on the warm shim ends. Later requests queue behind the waiting switch. Cancellation, the replay deadline and daemon shutdown all end the wait.
+
+#### Why
+
+`foreman-diagd` shares one warm shim across concurrent replays. A replay pinned to another version used to kill the shim, which failed the tabs still open on it.
+
+#### Decisions
+
+Version switches are serialized over one shim instead of pooling shims, so memory use stays bounded. The timeout of a replay against a supplied `app_origin` now includes the wait for the browser.
+
+### fix(qa): require deterministic evidence for non-blocking Visual QA routes
+
+#### What changed
+
+Visual QA no longer copies the six non-blocking routing claims from the Vision response. A finding is pre-existing only when its region matches the merge-base pixels. Empty or out-of-bounds regions and unknown evidence make the assessment inconclusive. Claims that a finding is superseded, undeclared, tolerated or missed earlier keep it blocking. Each recorded run carries `deterministic_routing_version`.
+
+#### Why
+
+One wrong boolean from the model could turn a real UI regression into a passing verdict.
+
+#### Decisions
+
+The pipeline has no input that can prove the superseded, undeclared, tolerated or missed-earlier claims, so they fail closed until that evidence is available. A merge-base PNG that does not decode counts as missing and does not abort the assessment.
+
+### fix(git): prune unused base trees without racing their readers
+
+#### What changed
+
+`foreman-reviewerd` and `foreman-diagd` now keep the newest three base trees per repository. They prune at startup and then every minute. Pruning in all daemons also removes staging entries and digest records that an interrupted build or removal left.
+
+A base tree that a launch, a Pair config read, a review or a diagnostic job uses is pinned, and pruning never removes it. Visual refinement locks the tree that it reads, so its deletion waits.
+
+#### Why
+
+Every reviewed head and diagnosed commit left a full checkout under `bases/`, which grew until someone deleted it by hand. `foremand` already pruned after a pre-warm, but it could remove a tree between its build and its clone.
+
+#### Decisions
+
+- Pins live in the daemon's memory, because each daemon has its own bases root.
+- A cancelled provision keeps its pin until the clone that it queued has finished.
+- Maintenance renames what it removes to `.retired-<uuid>`, which a launch never deletes.
+- A failed or contended removal is logged and tried again at the next maintenance point. It fails no launch, review or startup.
+
+### refactor(foremand): drop the unused lane capability secret
+
+#### What changed
+
+`foremand` no longer accepts a capability signing secret, which only tests supplied. After a restart, an active lane still authenticates by the token digest stored in its row. Repeating `pair land --park-armed` succeeds only while the `foremand` process that parked the lane keeps running. After a restart it is refused with `forbidden`.
+
+#### Why
+
+The documentation promised park retries without that limit, but production never configured the secret that would have allowed them after a restart.
+
+#### Decisions
+
+- Park retries after a restart are not supported, by founder decision.
+- The `LaneLifecycle` model drops the signing-key path. A local revocation that is not persisted now leaves the stored digest in place, so the `#1832` mutation still fails on `RevokedCapFailClosed`.
+
+### refactor(contract): retire unported v1 features under contract 2
+
+#### What changed
+
+The contract now marks version 1 behaviour that was never ported as retired: the `lanes-payload`, `Status` and `Handover` results, `Plan.visual`, the command error `deferred` property, usage-limit continuation, the `run-diagnostic` registry and live `visualEvidence` hydration.
+
+`implementer.fallbacks[].min_credits_usd`, `budget.github_defer_percent` and `visual_qa.incremental_rounds` are deprecated. Files that contain them still pass lint, and Foreman ignores them. `foreman config --explain` no longer reports `budget.github_defer_percent`.
+
+A test now compiles every embedded contract schema, replacing a loop that discarded its results.
+
+#### Why
+
+The contract described behaviour that Foreman does not have, which blocked pruning the obsolete command result schemas.
+
+#### Decisions
+
+The contract stays at version 2. The retired command result definitions stay in their schemas until the output format version changes.
+
+### refactor(contract): bump command results to output format 2
+
+#### What changed
+
+`contract/schema/command-results.schema.json` is now `urn:foreman:output:2:command-results`. It drops 179 definitions that no live command uses, including `lanes-payload`, `Status`, `Handover` and `VisualPlan`, and the optional `visual` property on plans.
+
+The performance decision and the public part of a measure observation are now references to their own schemas instead of inline copies. A test compiles every remaining command result definition offline.
+
+#### Why
+
+The version 1 features these definitions described were retired in #2156. Removing them makes the schema match what Foreman emits.
+
+#### Decisions
+
+`command-error` stays at output format 1. Definitions still referenced by live commands stay until those commands are aligned.
+
+### docs(pane-bridge): document dynamic hc coordinator reparenting
+
+#### What changed
+
+Updated the Pane bridge section of `docs/unattended.md` to document dynamic `hc` coordinator reparenting for live non-coordinator panes (implemented in #2199), including `--parent` pinning, `--hc-space` top-level fallback semantics, and empty-history replacement on move.
+
+#### Why
+
+`docs/unattended.md` still stated that existing panes never move when a coordinator starts or ends; bringing it into sync completes the remaining documentation item for #2185.
+
+### feat(foremand): support PR-bound open-PR refinement and bounded resume_note
+
+#### What changed
+
+- `refine.brief` and `refine.apply` accept an optional `open_pr` with a PR number and head SHA. It waives the `open PR closes issue` refusal only for the issue's single open closing PR, when that PR is unarmed and at the named head. A running lane still refuses.
+- A live `refine.apply` with `open_pr` reads the PR from GitHub again, and reloads the stored lanes and PRs, right before it writes the issue.
+- `resume` accepts an optional `resume_note` of at most 512 bytes. `foremand` turns it into one plain line and adds it to the prompt of both reused and fresh conversations.
+
+#### Why
+
+The closed-loop performance cycle must refine an issue whose PR is already open, then resume its lane with the reason for the new cycle.
+
+#### Decisions
+
+- Requests without the new fields keep their previous wire form, so an older `foremand` still accepts them.
+- `refine.refresh` and `refine.next` stay closed to issues with an open PR.
+- A second closing PR that GitHub has but `foremand` has not yet synced is not seen by the recheck.
+
+### feat(coordinatord): add guarded bounded extra-check cycle controller and inspect history
+
+#### What changed
+
+- One entry of `extra_required_checks` can set `perf_cycles` with `max_cycles` from 1 to 4 (default 3). `foreman-coordinatord` then reads the receipt of `M4 Perf Proof`, drafts the specification of the open PR again if the improvement is missing or too small, and resumes the lane with a note about the measurement.
+- A receipt counts only for the current repository, PR, issue, case, base and head. A stale base is held once with `extra_check_stale_base`. Cycles that run out are held once with `extra_check_cycles_exhausted`.
+- `inspect` lists `extra_check_cycles` with their measurements.
+- A failed extra required check raises one alert instead of two. If ordinary checks failed too, the wake judge sees only those.
+
+#### Why
+
+A performance fix that fell short of its live measurement stopped at the founder after one attempt, although the measurement says where the time is spent.
+
+#### Decisions
+
+- Cycle state is one versioned `pending_work` row for each PR. There is no migration.
+- The review of pull requests only classifies a proof. Work starts under the same admission guards as every other lane.
+- After a draft is applied, the lane resumes in the next pass, so that pause, armed PRs and lane slots are read again.
+
+### feat(refine): add bound interactive verifier session continuation
+
+#### What changed
+
+`foreman refine verifier-session bind` records the drafter and verifier handles of a refinement draft beside its brief context. `foreman refine verifier-session check` returns the bound verifier handle only while the repository, issue, body revision, commit and host still match. The coordinator now continues that verifier after a correction, and the verifier assignment says what it must check again.
+
+#### Why
+
+Each correction started a cold verifier that repeated the whole check. Nothing in the CLI stopped a coordinator from continuing a drafter as the verifier.
+
+#### Decisions
+
+- Drafter handles accumulate and survive `--reset` and a new brief, so an agent that drafted can never be bound as the verifier of that draft.
+- Every brief publication drops the binding, even when its context is unchanged. `check` then reports `fresh`, as it does when nothing was bound.
+- `bind` refuses a record that contradicts its brief instead of repairing it.
+- Drafter reuse stays deferred.
+
+### feat(coordinatord): reuse in-loop verifier session across corrections
+
+#### What changed
+
+After a correction or a repair, `foreman-coordinatord` verifies the draft in the session of the earlier verification. The verifier gets the corrected draft and its own prior findings, and still returns a complete verdict with every touch and question.
+
+The session is reused only for the same issue revision, base commit, judge profile, harness and model. An answer counts only if the backend reports the requested session. Otherwise, or if the backend refuses to resume, the coordinator discards the answer and runs a full verification, which needs its own wake.
+
+#### Why
+
+Each verification after the first one read the issue and the code again from scratch.
+
+#### Decisions
+
+- The session is kept in memory for one refinement pass. A restart, a retry or a daily deferral verifies in full, so the stored work keeps its format and an older release can read it.
+- The judge runner reports a failed resume and never retries by itself, so each model process has one reserved job.
+
+### fix(refine): keep unresolved questions as findings in offline validation and daemon preview
+
+#### What changed
+
+An unresolved question in a refinement draft, under `## Open questions` or as an undecided `### Decision needed` heading, is now a finding instead of a parse error. `refine validate-draft` and the `refine apply` preview report it together with the structural, lane path, choice, coverage and lint findings. The preview returns the issue revision and records `draft_findings` or `draft_gaps` instead of `draft_malformed`.
+
+`refine apply` still refuses to write, and `refine patch-draft` still leaves the draft file unchanged, while a question is unresolved. Drafts with malformed sections, headings or fences remain parse failures and also keep the question finding.
+
+#### Why
+
+One open question stopped the first preview before every other check, so the remaining defects appeared only on a later attempt and the attempt was counted as malformed.
+
+### feat(refine): backfill live free capacity and retire closed writes in refine --next
+
+#### What changed
+
+`foreman refine --next` accepts `--tried`, `--written` and `--in-progress` without `--count`. It then fills the capacity that is free now, and reserves each in-progress or open written issue once. An explicit `--count` still caps the wake's total.
+
+A running lane or an earlier tracker write no longer ends the wake. A written issue stops reserving capacity when it closes.
+
+#### Why
+
+A wake stopped drafting when its first lane launched. It also stayed locked to its first count after merges freed slots, and a written issue that merged and closed took a free slot again.
+
+#### Decisions
+
+With an explicit `--count`, closed written issues still count towards the wake's total. Only the live capacity releases them.
+
+### feat(coordinator): enforce single-owner full-duplex event reader during refinement
+
+#### What changed
+
+The coordinator keeps one `foreman events` reader armed while refinement workers draft and verify. It handles an event batch or a worker completion, whichever comes first, and refills free slots with `foreman refine --next` without `--count`.
+
+The new offline command `foreman refine pass-state` records the pending reader, the event cursor and the `in_progress`, `tried` and `written` issues in one private file. It refuses a second pending reader, a cursor that goes back, and a reservation of an issue that is in progress or written. A new pass keeps active and open written issues and frees the rest.
+
+The coordinator fetches again only when a pinned commit is missing locally. On Codex, merge discovery still waits up to the poll interval while a worker runs, and the skill says so.
+
+#### Why
+
+The coordinator stopped reading events until its refinement pass ended, so merges waited minutes for the next draft. Reading during refinement needs a mechanical guard, because an event and a worker completion can both ask for the same candidate or reader.
+
+#### Decisions
+
+The command runs before the reader or draft starts, so a refusal prevents the duplicate. The state is local to one coordinator session, with no daemon or database change.
+
+### fix(brokerd): raise per-UID lane connection cap to 16
+
+#### What changed
+
+`foreman-brokerd` now admits 16 concurrent connections per lane UID by default instead of 4. The 17th is still refused. The global cap (64), the non-lane per-UID cap (16) and the enforcement logic are unchanged.
+
+#### Why
+
+Live v0.337.0 telemetry recorded 260 refused connections on the primary lane account at the cap of 4, and its peak connection count could not rise above that cap.
+
+### fix(brokerd): log expected inaccessible-repo qa_token 422s at debug level
+
+#### What changed
+
+`foreman-brokerd` logs a failed `broker.qa_token` request at debug level when GitHub answers HTTP 422 because the QA App cannot access the repository. The RPC error code and message are unchanged. Every other token minting failure is still logged as an error.
+
+#### Why
+
+`foreman-qad` asks for a QA token on repositories that do not use Visual QA and handles this refusal. The broker still logged `token minting failed` as an error each time.
+
+#### Decisions
+
+- The match covers only the two messages that `foreman-qad` treats as an unconfigured QA App, so permission and validation failures stay visible.
+- Failures are not cached, so installing the QA App takes effect on the next request.
+
+### fix(tests): split unclosed PEM opener prefixes in test fixtures
+
+#### What changed
+
+Test fixtures that open a PEM block without closing it on the same line now split the opener in source with `concat!`. Their runtime bytes are the same. A redaction test shows that a split source line stays visible while the evaluated fixture is still withheld.
+
+#### Why
+
+A lane that read one of these test files printed a contiguous PEM opener. The transcript redactor then withheld the rest of the lane's output.
+
 ## 0.337.0 — 2026-12-29
 
 ### feat(measure): align native reviewer workload capture and claim contract

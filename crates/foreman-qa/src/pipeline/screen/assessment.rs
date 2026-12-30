@@ -35,6 +35,17 @@ pub(super) struct Assessment {
     pub(super) diagnostics: Option<AssessmentDiagnostics>,
 }
 
+impl Assessment {
+    fn proven(verdict: QaVerdict) -> Self {
+        Self {
+            verdict,
+            findings: Vec::new(),
+            marked: None,
+            diagnostics: None,
+        }
+    }
+}
+
 pub(super) struct AssessmentDiagnostics {
     facts: AssessmentFacts,
 }
@@ -93,8 +104,12 @@ impl ScreenRun {
         screen: &ScreenSpec,
         images: ScreenImages,
         baseline: Option<Vec<u8>>,
-        can_short_circuit: bool,
+        reused_from_run: Option<&str>,
     ) -> QaResult<(ScreenImages, Assessment)> {
+        if reused_from_run.is_some() {
+            return Ok((images, Assessment::proven(QaVerdict::Passed)));
+        }
+        let can_short_circuit = screen.reference_is_passing_baseline;
         let scenario = VisionScenarioInput {
             scenario_id: screen.scenario_id.clone(),
             review_id: screen.review_id.clone(),
@@ -119,12 +134,7 @@ impl ScreenRun {
         })??;
 
         let assessment = match prepared {
-            Prepared::Proven(verdict) => Assessment {
-                verdict,
-                findings: Vec::new(),
-                marked: None,
-                diagnostics: None,
-            },
+            Prepared::Proven(verdict) => Assessment::proven(verdict),
             Prepared::Review { payload, pixels } => self.review(screen, payload, pixels).await?,
         };
         Ok((images, assessment))

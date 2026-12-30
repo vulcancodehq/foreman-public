@@ -14,7 +14,7 @@ use crate::error::QaResult;
 use crate::github_evidence::{blocking_findings_to_review_entries, map_verdict_to_store};
 use crate::pr_check::{CaptureExecutor, CaptureWorkKind};
 use crate::publish::{EvidenceImageInput, ReviewFindingEntry, ReviewRoundReceipt};
-use crate::vision::DETERMINISTIC_ROUTING_VERSION;
+use crate::vision::{DETERMINISTIC_ROUTING_VERSION, has_current_routing_version};
 use assessment::Assessment;
 use capture::BaselineCapture;
 
@@ -63,28 +63,15 @@ impl ScreenRun {
         let actual_sha = sha256_hex(&actual);
         let reference_sha = sha256_hex(&screen.reference_png);
         let reused_from_run = self
-            .store
-            .find_latest_passing_qa_run(PassReuseQuery {
-                repo: self.repo.clone(),
-                stable_id: screen.stable_id.clone(),
-                base_sha: self.base_sha.clone(),
-                viewport_key: screen.viewport_key.clone(),
-                dep_manifest_hash: self.config.dep_manifest_hash.clone(),
-                recipe_revision: self.config.recipe_revision.clone(),
-                actual_screenshot_sha256: actual_sha.clone(),
-                reference_screenshot_sha256: Some(reference_sha.clone()),
-            })
-            .await?
-            .map(|run| run.run_id);
-        let is_passing_reference =
-            screen.reference_is_passing_baseline || reused_from_run.is_some();
+            .reusable_pass(&screen, &actual_sha, &reference_sha)
+            .await;
         let reference = std::mem::take(&mut screen.reference_png);
         let ((reference, actual), assessment) = self
             .assess(
                 &screen,
                 (reference, actual),
                 baseline.png,
-                is_passing_reference,
+                reused_from_run.as_deref(),
             )
             .await?;
 
@@ -101,6 +88,36 @@ impl ScreenRun {
                 assessment,
             },
         )
+    }
+
+    async fn reusable_pass(
+        &self,
+        screen: &ScreenSpec,
+        actual_sha: &str,
+        reference_sha: &str,
+    ) -> Option<String> {
+        self.store
+            .find_latest_passing_qa_run(PassReuseQuery {
+                repo: self.repo.clone(),
+                stable_id: screen.stable_id.clone(),
+                base_sha: self.base_sha.clone(),
+                viewport_key: screen.viewport_key.clone(),
+                dep_manifest_hash: self.config.dep_manifest_hash.clone(),
+                recipe_revision: self.config.recipe_revision.clone(),
+                actual_screenshot_sha256: actual_sha.to_owned(),
+                reference_screenshot_sha256: Some(reference_sha.to_owned()),
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    repo = %self.repo, scenario_id = %screen.scenario_id,
+                    review_id = %screen.review_id, %error,
+                    "Visual QA pass reuse lookup failed; running a fresh assessment"
+                );
+                None
+            })
+            .filter(|run| has_current_routing_version(run.result_json.as_deref()))
+            .map(|run| run.run_id)
     }
 
     fn record(&self, screen: ScreenSpec, measured: AssessedScreen) -> QaResult<ScreenArtifacts> {
@@ -263,11 +280,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn screen_run_persists_diagnostics_only_when_vision_runs() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("qa.sqlite")).unwrap();
-        let png = make_qa_png(32, 32, [240, 240, 240, 255], None);
+    fn incomplete_vision_run(store: Store, png: Vec<u8>) -> ScreenRun {
         let config = PipelineConfig {
             repo: "acme/app".into(),
             pr: 1,
@@ -289,9 +302,9 @@ mod tests {
             now_unix: 1,
             baselines_dir: None,
         };
-        let run = ScreenRun {
-            store: store.clone(),
-            executor: Arc::new(MockCapture::new([("header".into(), png.clone())].into())),
+        ScreenRun {
+            store,
+            executor: Arc::new(MockCapture::new([("header".into(), png)].into())),
             assessor: Arc::new(IncompleteVision),
             assessment: None,
             recorder: ScreenRecorder::default(),
@@ -302,7 +315,15 @@ mod tests {
             head_sha: config.head_sha.clone(),
             base_sha: config.base_sha.clone(),
             config,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_run_persists_diagnostics_only_when_vision_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("qa.sqlite")).unwrap();
+        let png = make_qa_png(32, 32, [240, 240, 240, 255], None);
+        let run = incomplete_vision_run(store.clone(), png.clone());
         let diagnostics = json!({
             "answered": true, "blocked": false, "incomplete": true, "limitations": true,
             "unresolved_prior": false, "decision_requested": false,
@@ -341,5 +362,19 @@ mod tests {
             assert_eq!(result["deterministic_routing_version"], 1);
             assert_eq!(result.get("diagnostics"), expected_diagnostics);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_pass_reuse_lookup_runs_a_fresh_assessment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("qa.sqlite")).unwrap();
+        let png = make_qa_png(32, 32, [240, 240, 240, 255], None);
+        let run = incomplete_vision_run(store.clone(), png.clone());
+        store.shutdown().await.unwrap();
+        let id = "3".repeat(64);
+        let screen = sample_screen_spec("header", id.clone(), id, png);
+        let artifacts = run.run(screen, false).await.unwrap();
+        assert!(artifacts.summary.vision_invoked);
+        assert_eq!(artifacts.run_record.reused_from_run, None);
     }
 }

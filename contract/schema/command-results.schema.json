@@ -1211,87 +1211,6 @@
     "lanes": {
       "$ref": "#/$defs/v2-lanes"
     },
-    "Incident": {
-      "type": "object",
-      "properties": {
-        "fingerprint": {
-          "type": "string"
-        },
-        "repo": {
-          "type": "string"
-        },
-        "commit": {
-          "type": "string"
-        },
-        "kind": {
-          "enum": ["source", "infrastructure", "release"]
-        },
-        "checks": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/status-health-release-last_completed-incident-checks"
-          }
-        },
-        "truncated": {
-          "enum": [false, true]
-        }
-      },
-      "required": [
-        "fingerprint",
-        "repo",
-        "commit",
-        "kind",
-        "checks",
-        "truncated"
-      ],
-      "additionalProperties": false
-    },
-    "status-health-release-last_completed-incident-checks": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "issuer": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        },
-        "run": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "job": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "url": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        }
-      },
-      "required": ["name", "issuer", "state", "run", "job", "url"],
-      "additionalProperties": false
-    },
     "lint-payload": {
       "type": "object",
       "properties": {
@@ -2256,28 +2175,6 @@
     "hold": {
       "$ref": "#/$defs/HoldReport"
     },
-    "founder-notice-payload": {
-      "type": "object",
-      "properties": {
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "action": {
-          "const": "duplicate"
-        },
-        "causes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/NoticeEntry"
-          }
-        },
-        "authority": {
-          "$ref": "#/$defs/AuthorityDecision"
-        }
-      },
-      "required": ["dry_run", "action", "causes"],
-      "additionalProperties": false
-    },
     "NoticeEntry": {
       "type": "object",
       "properties": {
@@ -2393,233 +2290,74 @@
       ],
       "additionalProperties": false
     },
-    "founder-notice-payload-14": {
-      "type": "object",
-      "properties": {
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "action": {
-          "enum": ["recorded", "queued"]
-        },
-        "causes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/NoticeEntry"
-          }
-        },
-        "authority": {
-          "$ref": "#/$defs/AuthorityDecision"
-        }
-      },
-      "required": ["dry_run", "action", "causes"],
-      "additionalProperties": false
-    },
     "founder-notice": {
       "anyOf": [
-        { "$ref": "#/$defs/v2-founder-notice-record" },
-        { "$ref": "#/$defs/v2-founder-notice-list" },
-        { "$ref": "#/$defs/v2-notice-ack" },
         {
-          "$ref": "#/$defs/founder-notice-payload"
+          "$ref": "#/$defs/v2-founder-notice-record"
         },
         {
-          "$ref": "#/$defs/founder-notice-payload-14"
+          "$ref": "#/$defs/v2-founder-notice-list"
         },
         {
-          "type": "object",
-          "properties": {
-            "dry_run": {
-              "$ref": "#/$defs/dry_run"
-            },
-            "action": {
-              "const": "refused"
-            },
-            "reason": {
-              "type": "string"
-            },
-            "authority": {
-              "$ref": "#/$defs/AuthorityDecision"
-            },
-            "causes": {
-              "type": "array",
-              "maxItems": 0
-            }
-          },
-          "required": ["dry_run", "action", "reason", "authority", "causes"],
-          "additionalProperties": false
+          "$ref": "#/$defs/v2-notice-ack"
         }
       ]
     },
     "ResumeResult": {
       "type": "object",
       "properties": {
+        "attempt_id": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "enum": [
+            "conflict",
+            "check_failed",
+            "review_changes_requested",
+            "stalled",
+            "manual",
+            "retry"
+          ]
+        },
         "dry_run": {
           "$ref": "#/$defs/dry_run"
         },
-        "environment_changes": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "previous_state": {
+          "$ref": "#/$defs/v2-lane-state"
         },
-        "harness": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "codex"
-            },
-            {
-              "const": "claude"
-            },
-            {
-              "const": "agy"
-            }
-          ]
-        },
-        "issue": {
-          "type": "number"
-        },
-        "action": {
-          "enum": ["failed", "exited", "refused", "resumed"]
-        },
-        "reasons": {
-          "$ref": "#/$defs/reasons"
-        },
-        "evidence": {
-          "$ref": "#/$defs/ResumeEvidence"
-        },
-        "stopped": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "attempt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "max_attempts": {
-          "type": "number"
-        },
-        "prompt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "argv": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ]
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "artefacts": {
-          "$ref": "#/$defs/Artefacts"
-        },
-        "launcher": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-launcher"
-            }
-          ]
-        },
-        "archived": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ArchivedArtefact"
-          }
+        "new_state": {
+          "$ref": "#/$defs/v2-lane-state"
         },
         "pid": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
+          "type": ["integer", "null"],
+          "minimum": 0
         },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
+        "port_base": {
+          "type": ["integer", "null"],
+          "minimum": 0
         },
-        "status": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "route": {
-          "type": "string"
-        },
-        "route_environment": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "capability_id": {
+          "type": ["string", "null"]
         }
       },
       "required": [
-        "dry_run",
-        "harness",
+        "attempt_id",
+        "repo",
         "issue",
-        "action",
-        "reasons",
-        "evidence",
-        "stopped",
-        "attempt",
-        "max_attempts",
-        "prompt",
-        "argv",
-        "cwd",
-        "artefacts",
-        "launcher",
-        "archived",
+        "reason",
+        "dry_run",
+        "previous_state",
+        "new_state",
         "pid",
-        "thread_id",
-        "status",
-        "route",
-        "route_environment"
+        "port_base",
+        "capability_id"
       ],
       "additionalProperties": false
     },
@@ -3463,261 +3201,58 @@
     "VerifyResult": {
       "type": "object",
       "properties": {
+        "repo": {
+          "type": "string"
+        },
         "dry_run": {
           "$ref": "#/$defs/dry_run"
         },
-        "lanes": {
+        "verified": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/VerifyLane"
-          }
-        },
-        "abandoned": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/verify-abandoned"
-          }
-        },
-        "notices": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "findings": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "exit": {
-          "enum": [0, 1]
-        }
-      },
-      "required": [
-        "dry_run",
-        "lanes",
-        "abandoned",
-        "notices",
-        "findings",
-        "exit"
-      ],
-      "additionalProperties": false
-    },
-    "VerifyLane": {
-      "type": "object",
-      "properties": {
-        "dependents": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/MergedDependent"
-          }
-        },
-        "epic_walk": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/EpicStep"
-          }
-        },
-        "issue": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "pr": {
-          "type": "number"
-        },
-        "mergeCommit": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "ci": {
-          "enum": ["pending", "missing", "failed", "passed", "not applicable"]
-        },
-        "incident": {
-          "$ref": "#/$defs/Incident"
-        },
-        "release": {
-          "enum": ["none", "pending", "failed", "passed", "not configured"]
-        },
-        "closingIssues": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/verify-lanes-closingIssues"
-          }
-        },
-        "openIssues": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
-        },
-        "ledger": {
-          "enum": [
-            "running",
-            "failed",
-            "stopped",
-            "exited",
-            "handed_back",
-            "merged",
-            "abandoned",
-            "already merged",
-            "no record",
-            "changed"
-          ]
-        },
-        "removed": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "branch": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "findings": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "notices": {
-          "type": "array",
-          "items": {
-            "type": "string"
+            "$ref": "#/$defs/VerifiedLane"
           }
         }
       },
-      "required": [
-        "dependents",
-        "epic_walk",
-        "issue",
-        "pr",
-        "mergeCommit",
-        "ci",
-        "release",
-        "closingIssues",
-        "openIssues",
-        "ledger",
-        "removed",
-        "branch",
-        "findings",
-        "notices"
-      ],
+      "required": ["repo", "dry_run", "verified"],
       "additionalProperties": false
     },
-    "MergedDependent": {
+    "VerifiedLane": {
       "type": "object",
       "properties": {
-        "issue": {
-          "type": "number"
-        },
-        "status": {
-          "const": "running"
-        },
-        "started_at": {
+        "attempt_id": {
           "type": "string"
         },
-        "started_before_merge": {
-          "enum": [false, true]
+        "issue": {
+          "type": "integer",
+          "minimum": 1
         },
-        "blocked_by": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
+        "pr_number": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "previous_state": {
+          "$ref": "#/$defs/v2-lane-state"
+        },
+        "new_state": {
+          "$ref": "#/$defs/v2-lane-state"
+        },
+        "workspace_reclaimed": {
+          "type": "boolean"
+        },
+        "capability_revoked": {
+          "type": "boolean"
         }
       },
       "required": [
+        "attempt_id",
         "issue",
-        "status",
-        "started_at",
-        "started_before_merge",
-        "blocked_by"
+        "pr_number",
+        "previous_state",
+        "new_state",
+        "workspace_reclaimed",
+        "capability_revoked"
       ],
-      "additionalProperties": false
-    },
-    "EpicStep": {
-      "type": "object",
-      "properties": {
-        "issue": {
-          "type": "number"
-        },
-        "parent": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "action": {
-          "enum": [
-            "failed",
-            "refused",
-            "closed",
-            "already-closed",
-            "reported",
-            "uncertain"
-          ]
-        },
-        "reasons": {
-          "$ref": "#/$defs/reasons"
-        }
-      },
-      "required": ["issue", "parent", "action", "reasons"],
-      "additionalProperties": false
-    },
-    "verify-lanes-closingIssues": {
-      "type": "object",
-      "properties": {
-        "number": {
-          "type": "number"
-        },
-        "state": {
-          "enum": ["OPEN", "CLOSED"]
-        }
-      },
-      "required": ["number", "state"],
-      "additionalProperties": false
-    },
-    "verify-abandoned": {
-      "type": "object",
-      "properties": {
-        "issue": {
-          "type": "number"
-        },
-        "ledger": {
-          "enum": ["abandoned", "changed"]
-        },
-        "notices": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": ["issue", "ledger", "notices"],
       "additionalProperties": false
     },
     "verify": {
@@ -4269,289 +3804,101 @@
     "issue-write": {
       "$ref": "#/$defs/IssueWriteResult"
     },
-    "IntakeResult": {
+    "IssueIntakeResult": {
       "type": "object",
       "properties": {
         "dry_run": {
           "$ref": "#/$defs/dry_run"
         },
-        "source": {
-          "$ref": "#/$defs/issue-intake-source"
+        "source_repo": {
+          "type": "string"
+        },
+        "source_issue": {
+          "type": "integer",
+          "minimum": 1
         },
         "destination": {
           "type": "string"
         },
         "action": {
           "enum": [
-            "failed",
             "completed",
-            "partial",
+            "already-linked",
             "refused",
+            "partial",
             "uncertain",
-            "already-linked"
+            "failed"
           ]
         },
         "issue": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
+          "type": "integer",
+          "minimum": 1
         },
         "url": {
           "type": "string"
         },
         "authority": {
-          "$ref": "#/$defs/AuthorityDecision"
+          "$ref": "#/$defs/v2-authority-check"
         },
         "link_confirmed": {
-          "enum": [false, true]
+          "type": "boolean"
         },
         "creation": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "uncertain"
-            },
-            {
-              "const": "created"
-            },
-            {
-              "const": "planned"
-            },
-            {
-              "const": "reused"
-            }
-          ]
+          "enum": ["planned", "created", "reused", "uncertain"]
         },
         "reasons": {
-          "$ref": "#/$defs/reasons"
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "candidates": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/issue-intake-candidates"
+            "$ref": "#/$defs/IssueIntakeCandidate"
           }
         },
-        "argv": {
+        "planned_ops": {
           "type": "array",
           "items": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "type": "string"
           }
         },
-        "exit": {
+        "exit_code": {
           "enum": [0, 1, 2]
         }
       },
       "required": [
         "dry_run",
-        "source",
+        "source_repo",
+        "source_issue",
         "destination",
         "action",
-        "issue",
         "link_confirmed",
-        "creation",
         "reasons",
-        "exit"
+        "exit_code"
       ],
       "additionalProperties": false
     },
-    "issue-intake-source": {
-      "type": "object",
-      "properties": {
-        "repo": {
-          "type": "string"
-        },
-        "issue": {
-          "type": "number"
-        }
-      },
-      "required": ["repo", "issue"],
-      "additionalProperties": false
-    },
-    "AuthorityDecision": {
-      "type": "object",
-      "properties": {
-        "subject": {
-          "type": "number"
-        },
-        "decision": {
-          "enum": ["allow", "refuse"]
-        },
-        "reasons": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/issue-intake-authority-reasons"
-          }
-        },
-        "grant": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/Grant"
-            }
-          ]
-        },
-        "policy_revision": {
-          "type": "number"
-        },
-        "decision_id": {
-          "type": "string"
-        },
-        "repo": {
-          "type": "string"
-        },
-        "action": {
-          "enum": [
-            "acceptance-change",
-            "design-approval",
-            "design-adoption",
-            "visual-qa-override",
-            "pr-closure",
-            "implementation-choice",
-            "product-choice",
-            "issue-intake",
-            "organization-issue-intake",
-            "issue-closure",
-            "issue-closure-not-planned",
-            "issue-reclassification",
-            "recovery-followup",
-            "scope-amendment",
-            "retry-extension",
-            "main-revert",
-            "production-measurement",
-            "staged-verification",
-            "product",
-            "external",
-            "spend",
-            "credential"
-          ]
-        },
-        "destination": {
-          "type": "string"
-        },
-        "binding": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/authority-binding-cover"
-            }
-          ]
-        },
-        "intake_org": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "receipt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "environment": {
-          "type": "string"
-        },
-        "workload": {
-          "type": "string"
-        },
-        "staging_reason": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "decision",
-        "reasons",
-        "grant",
-        "policy_revision",
-        "decision_id",
-        "repo",
-        "action"
-      ],
-      "additionalProperties": false
-    },
-    "issue-intake-authority-reasons": {
-      "type": "object",
-      "properties": {
-        "grant": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "reason": {
-          "enum": [
-            "reserved-action",
-            "lane-boundary-missing",
-            "no-grant",
-            "wrong-repo",
-            "action-not-granted",
-            "expired",
-            "revoked",
-            "subject-required",
-            "outside-goal",
-            "destination-required",
-            "destination-unverified",
-            "outside-intake-org",
-            "source-not-issue",
-            "binding-expired",
-            "binding-revoked",
-            "role-not-granted",
-            "environment-required",
-            "workload-required",
-            "staging-reason-required",
-            "outside-environment",
-            "outside-workload",
-            "outside-staging-reason"
-          ]
-        }
-      },
-      "required": ["grant", "reason"],
-      "additionalProperties": false
-    },
-    "issue-intake-candidates": {
+    "IssueIntakeCandidate": {
       "type": "object",
       "properties": {
         "number": {
-          "type": "number"
+          "type": "integer",
+          "minimum": 1
         },
         "url": {
           "type": "string"
         },
         "state": {
-          "type": "string"
+          "enum": ["open", "closed"]
         }
       },
-      "required": ["number", "url", "state"],
+      "required": ["number", "state"],
       "additionalProperties": false
     },
     "issue-intake": {
-      "$ref": "#/$defs/IntakeResult"
+      "$ref": "#/$defs/IssueIntakeResult"
     },
     "DecideReport": {
       "type": "object",
@@ -5612,31 +4959,33 @@
         }
       ]
     },
-    "RecordedFinding": {
+    "FindingView": {
       "type": "object",
       "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "repo": {
+          "type": "string"
+        },
         "issue": {
           "type": "integer",
           "minimum": 1
         },
-        "source": {
-          "enum": ["lane", "coordinator"]
+        "category": {
+          "type": "string"
         },
-        "text": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 500,
-          "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+        "message": {
+          "type": "string"
         },
-        "at": {
-          "type": "string",
-          "format": "date-time"
+        "created_at": {
+          "type": "string"
         }
       },
-      "required": ["issue", "source", "text", "at"],
+      "required": ["id", "repo", "category", "message", "created_at"],
       "additionalProperties": false
     },
-    "finding": {
+    "FindingAddResult": {
       "type": "object",
       "properties": {
         "repo": {
@@ -5652,18 +5001,34 @@
           }
         },
         "finding": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecordedFinding"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/FindingView"
         }
       },
-      "required": ["repo", "action", "reasons", "finding"],
+      "required": ["repo", "action", "reasons"],
       "additionalProperties": false
+    },
+    "FindingListResult": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FindingView"
+          }
+        }
+      },
+      "required": ["findings"],
+      "additionalProperties": false
+    },
+    "finding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FindingAddResult"
+        },
+        {
+          "$ref": "#/$defs/FindingListResult"
+        }
+      ]
     },
     "CapacityResult": {
       "type": "object",
@@ -5807,14 +5172,89 @@
       },
       "required": ["repo", "key", "action", "dry_run"]
     },
-    "founder-approval": {
+    "ApprovalPushState": {
+      "type": "object",
+      "properties": {
+        "delivered_at": {
+          "type": "string"
+        },
+        "last_attempt_at": {
+          "type": "string"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["attempts"],
+      "additionalProperties": false
+    },
+    "ApprovalRequestView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": ["publish-required-status", "decided-step"]
+        },
+        "action": {
+          "$ref": "#/$defs/authority-payload-36/properties/action"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string"
+        },
+        "command": {
+          "$ref": "#/$defs/argv"
+        },
+        "state": {
+          "enum": ["pending", "authorized", "executed", "expired"]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "closed_at": {
+          "type": "string"
+        },
+        "push": {
+          "$ref": "#/$defs/ApprovalPushState"
+        }
+      },
+      "required": [
+        "id",
+        "repo",
+        "kind",
+        "action",
+        "command",
+        "state",
+        "created_at",
+        "expires_at",
+        "push"
+      ],
+      "additionalProperties": false
+    },
+    "FounderApprovalResult": {
       "type": "object",
       "properties": {
         "repo": {
           "type": "string"
         },
         "dry_run": {
-          "type": "boolean"
+          "$ref": "#/$defs/dry_run"
         },
         "action": {
           "enum": [
@@ -5829,123 +5269,49 @@
           ]
         },
         "reason": {
-          "type": ["string", "null"]
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/v2-authority-check"
         },
         "request": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string"
-                },
-                "kind": {
-                  "type": "string"
-                },
-                "issue": {
-                  "type": ["integer", "null"],
-                  "minimum": 1
-                },
-                "pr": {
-                  "type": ["integer", "null"],
-                  "minimum": 1
-                },
-                "head": {
-                  "type": ["string", "null"]
-                },
-                "context": {
-                  "type": ["string", "null"]
-                },
-                "command": {
-                  "$ref": "#/$defs/argv"
-                },
-                "created_at": {
-                  "type": "string"
-                },
-                "expires_at": {
-                  "type": "string"
-                },
-                "closed_at": {
-                  "type": ["string", "null"]
-                },
-                "state": {
-                  "enum": ["pending", "authorized", "executed", "expired"]
-                },
-                "push": {
-                  "type": "object",
-                  "properties": {
-                    "delivered_at": {
-                      "type": ["string", "null"]
-                    },
-                    "last_attempt_at": {
-                      "type": ["string", "null"]
-                    },
-                    "attempts": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  },
-                  "required": ["delivered_at", "last_attempt_at", "attempts"],
-                  "additionalProperties": false
-                }
-              },
-              "required": [
-                "id",
-                "kind",
-                "issue",
-                "pr",
-                "head",
-                "context",
-                "command",
-                "created_at",
-                "expires_at",
-                "closed_at",
-                "state",
-                "push"
-              ],
-              "additionalProperties": false
-            }
-          ]
+          "$ref": "#/$defs/ApprovalRequestView"
         },
         "command": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/argv"
-            }
-          ]
+          "$ref": "#/$defs/argv"
         },
         "retry_due": {
           "type": "boolean"
         },
         "push_key": {
-          "type": ["string", "null"]
-        },
-        "push_message": {
-          "type": "string",
-          "maxLength": 199
-        },
-        "authority": {
-          "$ref": "#/$defs/AuthorityDecision"
+          "type": "string"
         }
       },
-      "required": [
-        "repo",
-        "dry_run",
-        "action",
-        "reason",
-        "request",
-        "command",
-        "retry_due",
-        "push_key",
-        "push_message"
-      ],
+      "required": ["repo", "dry_run", "action", "retry_due"],
       "additionalProperties": false
+    },
+    "FounderApprovalListResult": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalRequestView"
+          }
+        }
+      },
+      "required": ["approvals"],
+      "additionalProperties": false
+    },
+    "founder-approval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FounderApprovalResult"
+        },
+        {
+          "$ref": "#/$defs/FounderApprovalListResult"
+        }
+      ]
     },
     "visual-attestation": {
       "type": "object",

@@ -5,6 +5,7 @@
 use std::fs;
 use std::sync::Arc;
 
+use foreman_contract::schema::validate_command_result;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR};
 use foreman_test_support::create_fifo;
 use foremand::test_support::{InProcessForemand, MockIssue, MockPull, MockTrackerClient};
@@ -388,8 +389,7 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_FINDINGS);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "refused"
-    );
+    let refused: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(refused["action"], "refused");
+    validate_command_result("issue-intake", &refused).unwrap();
 }

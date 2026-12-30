@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use foreman_contract::body::{compute_spec_hash, valid_foreman_block};
+use foreman_contract::schema::validate_command_result;
 use foreman_contract::sha256::sha256_hex;
 use foreman_github::GitHubError;
 use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
@@ -9,12 +10,12 @@ use foreman_protocol::{
     DecideBodyStep, DecideGateStep, DecideParams, DecideStatus, DesignAction, DesignEligibility,
     DesignMode, DesignParams, DisarmAction, DisarmParams, ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK,
     EXIT_USAGE_OR_ERROR, FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldStatus,
-    IssueCloseMode, IssueIntakeAction, IssueIntakeCreation, IssueIntakeParams, IssueIntakeTarget,
-    IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep,
-    IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState, LintParams,
-    MAX_CONTROL_FRAME_BYTES, MergeableLocal, PrCloseAction, PrCloseParams, PrReadyAction,
-    PrReadyParams, QuestionOwner, RearmAction, RearmParams, RetireAction, RetireParams,
-    TrackerKind,
+    IssueCloseMode, IssueIntakeAction, IssueIntakeCreation, IssueIntakeParams, IssueIntakeResult,
+    IssueIntakeTarget, IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteBodyStep,
+    IssueWriteGateStep, IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState,
+    LintParams, MAX_CONTROL_FRAME_BYTES, MergeableLocal, PrCloseAction, PrCloseParams,
+    PrReadyAction, PrReadyParams, QuestionOwner, RearmAction, RearmParams, RetireAction,
+    RetireParams, TrackerKind,
 };
 use foreman_runtime::{
     BoxFuture, LaneRuntime, PortAllocator, PortPoolConfig, ProcessIdentity, RuntimeError,
@@ -1079,6 +1080,13 @@ fn refuse_rearm_enable(
         };
         Some(Err(ForemandError::GitHub(error)))
     }));
+}
+
+async fn validated_intake(core: &DaemonCore, params: IssueIntakeParams) -> IssueIntakeResult {
+    let result = handle_issue_intake(core, params).await.unwrap();
+    validate_command_result("issue-intake", &serde_json::to_value(&result).unwrap())
+        .unwrap_or_else(|error| panic!("{result:?}: {error}"));
+    result
 }
 
 async fn grant(
@@ -2764,7 +2772,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
     assert_eq!(adopted.action, DesignAction::Adopted, "{adopted:?}");
     writer.assert_stored(&core.store, "acme/app", design).await;
 
-    let intake_denied = handle_issue_intake(
+    let intake_denied = validated_intake(
         &core,
         IssueIntakeParams {
             repo: "acme/app".into(),
@@ -2783,8 +2791,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             dry_run: false,
         },
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(intake_denied.action, IssueIntakeAction::Refused);
     assert_eq!(intake_denied.exit_code, EXIT_FINDINGS);
 
@@ -2796,7 +2803,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
         Some("acme"),
     )
     .await;
-    let intake_ok = handle_issue_intake(
+    let intake_ok = validated_intake(
         &core,
         IssueIntakeParams {
             repo: "acme/app".into(),
@@ -2815,14 +2822,13 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             dry_run: false,
         },
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(intake_ok.action, IssueIntakeAction::Completed);
     assert!(intake_ok.link_confirmed);
     assert_eq!(intake_ok.exit_code, EXIT_OK);
     let created_dest = intake_ok.issue.unwrap();
 
-    let intake_again = handle_issue_intake(
+    let intake_again = validated_intake(
         &core,
         IssueIntakeParams {
             repo: "acme/app".into(),
@@ -2836,8 +2842,7 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
             dry_run: false,
         },
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(intake_again.action, IssueIntakeAction::AlreadyLinked);
     assert!(intake_again.link_confirmed);
     assert_eq!(intake_again.exit_code, EXIT_OK);
@@ -3655,7 +3660,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
         (31, "closed-src", "Should refuse", Some("Task".into())),
         (1, "no-type", "Missing type", None),
     ] {
-        let refusal = handle_issue_intake(
+        let refusal = validated_intake(
             &core,
             IssueIntakeParams {
                 repo: "acme/app".into(),
@@ -3674,8 +3679,7 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
                 dry_run: true,
             },
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(refusal.action, IssueIntakeAction::Refused, "{key}");
         assert_eq!(refusal.exit_code, EXIT_FINDINGS, "{key}");
     }
@@ -3684,27 +3688,23 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
         matches!(call, RecordedCall::GraphqlMutation { query, .. }
         if query.contains("addBlockedBy"))
     });
-    let intake_partial = handle_issue_intake(
-        &core,
-        IssueIntakeParams {
-            repo: "acme/app".into(),
-            subject: 1,
-            destination: "acme/other".into(),
-            key: "partial-link".into(),
-            action: AuthorityAction::OrganizationIssueIntake,
-            target: IssueIntakeTarget::Create {
-                title: "Created before link fails".into(),
-                body: sample_body(),
-                issue_type: Some("Task".into()),
-                labels: vec!["area: core".into(), "priority: p1".into()],
-                milestone: None,
-                tracker: TrackerKind::Managed,
-            },
-            dry_run: false,
+    let partial_link = IssueIntakeParams {
+        repo: "acme/app".into(),
+        subject: 1,
+        destination: "acme/other".into(),
+        key: "partial-link".into(),
+        action: AuthorityAction::OrganizationIssueIntake,
+        target: IssueIntakeTarget::Create {
+            title: "Created before link fails".into(),
+            body: sample_body(),
+            issue_type: Some("Task".into()),
+            labels: vec!["area: core".into(), "priority: p1".into()],
+            milestone: None,
+            tracker: TrackerKind::Managed,
         },
-    )
-    .await
-    .unwrap();
+        dry_run: false,
+    };
+    let intake_partial = validated_intake(&core, partial_link.clone()).await;
     assert_eq!(intake_partial.action, IssueIntakeAction::Partial);
     assert_eq!(intake_partial.exit_code, EXIT_USAGE_OR_ERROR);
     assert_eq!(intake_partial.issue, Some(400));
@@ -3712,4 +3712,29 @@ async fn scope_amendment_slashes_prereq_resume_rearm_design_sweep_retire_and_int
     assert_eq!(intake_partial.creation, Some(IssueIntakeCreation::Created));
     assert!(!intake_partial.link_confirmed);
     writer.clear_faults();
+
+    let planned = validated_intake(
+        &core,
+        IssueIntakeParams {
+            key: "planned".into(),
+            dry_run: true,
+            ..partial_link.clone()
+        },
+    )
+    .await;
+    assert_eq!(planned.creation, Some(IssueIntakeCreation::Planned));
+    assert!(!planned.planned_ops.is_empty());
+
+    let marked = core.store.get_issue("acme/other", 400).await.unwrap();
+    core.store
+        .upsert_issue(IssueRecord {
+            number: 401,
+            state: "closed".into(),
+            ..marked.unwrap()
+        })
+        .await
+        .unwrap();
+    let ambiguous = validated_intake(&core, partial_link).await;
+    assert_eq!(ambiguous.action, IssueIntakeAction::Refused);
+    assert_eq!(ambiguous.candidates.len(), 2);
 }

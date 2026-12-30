@@ -462,53 +462,52 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         1
     );
 
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &[
-            "founder-notice",
-            "acme/app",
-            "--cause",
-            "blocked-step",
-            "--action",
-            "implementation-choice",
-            "--issue",
-            "1",
-            "--message",
-            "covered by role",
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_FINDINGS);
+    let validated = |args: &[&str], exit: i32| -> Value {
+        let (code, stdout, stderr) = run_cli(Some(sock), args);
+        assert_eq!(code, exit, "{args:?}: {stderr}");
+        let result = serde_json::from_str(&stdout).unwrap();
+        validate_command_result(args[0], &result)
+            .unwrap_or_else(|error| panic!("{args:?} emitted {result}: {error}"));
+        result
+    };
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
+        validated(
+            &[
+                "founder-notice",
+                "acme/app",
+                "--cause",
+                "blocked-step",
+                "--action",
+                "implementation-choice",
+                "--issue",
+                "1",
+                "--message",
+                "covered by role",
+                "--json",
+            ],
+            EXIT_FINDINGS
+        )["action"],
         "refused"
     );
 
-    let (code, stdout, stderr) = run_cli(
-        Some(sock),
-        &[
-            "founder-notice",
-            "acme/app",
-            "--cause",
-            "main-ci-advisory",
-            "--message",
-            "flaky job",
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK, "founder-notice failed: {stderr}");
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
+        validated(
+            &[
+                "founder-notice",
+                "acme/app",
+                "--cause",
+                "main-ci-advisory",
+                "--message",
+                "flaky job",
+                "--json",
+            ],
+            EXIT_OK
+        )["action"],
         "recorded"
     );
 
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &["founder-notice", "acme/app", "--list", "--json"],
-    );
-    assert_eq!(code, EXIT_OK);
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["notices"]
+        validated(&["founder-notice", "acme/app", "--list", "--json"], EXIT_OK)["notices"]
             .as_array()
             .unwrap()
             .len(),
@@ -546,8 +545,7 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         EXIT_USAGE_OR_ERROR
     );
 
-    let (code, stdout, stderr) = run_cli(
-        Some(sock),
+    let appr = validated(
         &[
             "founder-approval",
             "acme/app",
@@ -562,67 +560,30 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
             r#"["echo","ok"]"#,
             "--json",
         ],
+        EXIT_OK,
     );
-    assert_eq!(code, EXIT_OK, "approval request failed: {stderr}");
-    let appr: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(appr["action"], "requested");
     let appr_id = appr["request"]["id"].as_str().unwrap().to_owned();
 
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &[
-            "founder-approval",
-            "acme/app",
-            "--delivered",
-            &appr_id,
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "delivered"
-    );
+    for (mode, exit, action) in [
+        ("--check", EXIT_OK, "checked"),
+        ("--delivered", EXIT_OK, "delivered"),
+        ("--authorize", EXIT_OK, "authorized"),
+        ("--execute", EXIT_OK, "executed"),
+        ("--execute", EXIT_FINDINGS, "refused"),
+    ] {
+        let result = validated(
+            &["founder-approval", "acme/app", mode, &appr_id, "--json"],
+            exit,
+        );
+        assert_eq!(result["action"], action, "{mode}");
+    }
 
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &[
-            "founder-approval",
-            "acme/app",
-            "--authorize",
-            &appr_id,
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK);
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "authorized"
-    );
-
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &[
-            "founder-approval",
-            "acme/app",
-            "--execute",
-            &appr_id,
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "executed"
-    );
-
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &["founder-approval", "acme/app", "--list", "--json"],
-    );
-    assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["approvals"]
+        validated(
+            &["founder-approval", "acme/app", "--list", "--json"],
+            EXIT_OK
+        )["approvals"]
             .as_array()
             .unwrap()
             .len(),
@@ -695,46 +656,40 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         true
     );
 
-    let (code, stdout, stderr) = run_cli(
-        Some(sock),
-        &[
-            "finding",
-            "acme/app",
-            "--issue",
-            "1",
-            "--text",
-            "follow up on retry logic",
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_OK, "finding failed: {stderr}");
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
+        validated(
+            &[
+                "finding",
+                "acme/app",
+                "--issue",
+                "1",
+                "--text",
+                "follow up on retry logic",
+                "--json",
+            ],
+            EXIT_OK
+        )["action"],
         "recorded"
     );
 
-    let (code, stdout, _) = run_cli(
-        Some(sock),
-        &[
-            "finding",
-            "acme/app",
-            "--issue",
-            "1",
-            "--text",
-            "follow up on retry logic",
-            "--json",
-        ],
-    );
-    assert_eq!(code, EXIT_FINDINGS);
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
+        validated(
+            &[
+                "finding",
+                "acme/app",
+                "--issue",
+                "1",
+                "--text",
+                "follow up on retry logic",
+                "--json",
+            ],
+            EXIT_FINDINGS
+        )["action"],
         "refused"
     );
 
-    let (code, stdout, _) = run_cli(Some(sock), &["finding", "acme/app", "--list", "--json"]);
-    assert_eq!(code, EXIT_OK);
     assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["findings"]
+        validated(&["finding", "acme/app", "--list", "--json"], EXIT_OK)["findings"]
             .as_array()
             .unwrap()
             .len(),

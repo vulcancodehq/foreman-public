@@ -602,59 +602,31 @@
       ]
     },
     "verify": {
-      "dry_run": true,
-      "lanes": [
+      "repo": "fixture/repo",
+      "dry_run": false,
+      "verified": [
         {
-          "issue": null,
-          "pr": 9,
-          "mergeCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "ci": "passed",
-          "release": "not configured",
-          "closingIssues": [
-            {
-              "number": 4,
-              "state": "CLOSED"
-            }
-          ],
-          "openIssues": [],
-          "ledger": "no record",
-          "removed": [],
-          "branch": null,
-          "findings": [],
-          "notices": [],
-          "dependents": [
-            {
-              "issue": 6,
-              "status": "running",
-              "started_at": "2026-10-20T11:00:00Z",
-              "started_before_merge": true,
-              "blocked_by": [4]
-            }
-          ],
-          "epic_walk": [
-            {
-              "issue": 4,
-              "parent": 2,
-              "action": "closed",
-              "reasons": []
-            }
-          ]
+          "attempt_id": "11111111-2222-4333-8444-555555555555",
+          "issue": 4,
+          "pr_number": 9,
+          "previous_state": "parked_armed",
+          "new_state": "merged",
+          "workspace_reclaimed": true,
+          "capability_revoked": true
         }
-      ],
-      "abandoned": [],
-      "notices": [],
-      "findings": [],
-      "exit": 0
+      ]
     },
     "finding": {
       "repo": "fixture/repo",
       "action": "recorded",
       "reasons": [],
       "finding": {
+        "id": 1,
+        "repo": "fixture/repo",
         "issue": 4,
-        "source": "coordinator",
-        "text": "An unrelated cleanup can wait.",
-        "at": "2026-10-21T12:00:00Z"
+        "category": "general",
+        "message": "An unrelated cleanup can wait.",
+        "created_at": "2026-10-21T12:00:00Z"
       }
     },
     "capacity": {

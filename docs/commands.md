@@ -110,12 +110,6 @@ Rate-limit telemetry is tracked per bucket (`core`, `graphql`) and surfaced in `
 
 Every mutating command supporting `--dry-run` emits boolean `dry_run` on both preview (`true`) and live (`false`) JSON results.
 
-Contract lineage budgets and lane failure evidence use the following shared schema fields across lane/resume results:
-
-- `budget.host_failures` and `budget.host_limit`: cumulative uncharged host/transport failure count and cap (`host_failures` entries classify recognized exits such as `capacity`, `usage_limit`, `credits_exhausted`, `provider_rejected`, `not_logged_in`, `network`, `github_transient`, `relay_refusal`, `pair_helper`, and `relay_config`).
-- `evidence.host_failure.reset_at`: UTC ISO timestamp (or `null`) recording when a `usage_limit` cooldown resets.
-- `evidence.base_failure`: base-failure Bug exemption evidence (or `null`) on a lane resume.
-
 ---
 
 ### Setup & diagnostics
@@ -902,7 +896,7 @@ During daemon shutdown, exit watchers and any configured stop-on-shutdown operat
 foreman resume (--attempt-id <UUID> | <REPO> <ISSUE>) [--reason <conflict|check_failed|review_changes_requested|stalled|manual|retry>] [--command <PATH>] [--arg <ARG>...] [--env <KEY=VALUE>...] [goal selectors] [--dry-run] [--json]
 ```
 
-Wakes a `parked_armed` or `exited` lane (`parked_armed`/`exited` → `resuming` → `running`). `--reason` defaults to `manual`. Resume evidence distinguishes `capacity` host failures from `usage_limit` cooldowns (`evidence.host_failure.reset_at`) and base-failure exemptions (`evidence.base_failure`).
+Wakes a `parked_armed` or `exited` lane (`parked_armed`/`exited` → `resuming` → `running`). `--reason` defaults to `manual`.
 
 Native resume applies the recorded model and effort to the recorded harness, including when the roles file has changed or become unreadable. A different primary harness or a lane with no recorded selection uses the current roles file.
 

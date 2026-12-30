@@ -100,6 +100,7 @@ fn founder_notice_ack_supports_preview_json_and_human_output() {
         repeat,
         json!({"notice_id": id, "dry_run": false, "acknowledged": false})
     );
+    validate_command_result("founder-notice", &repeat).unwrap();
 }
 
 #[test]
@@ -365,6 +366,7 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
         (code, dry_resume["dry_run"].as_bool()),
         (EXIT_OK, Some(true))
     );
+    validate_command_result("resume", &dry_resume).unwrap();
     let (_, st_after_dry_resume) = run_cli_json(&sock, &["status", "acme/app", "--json"]);
     assert_eq!(
         st_after_dry_resume["lanes"]
@@ -396,6 +398,7 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
     assert_eq!(code, EXIT_OK);
     assert_eq!(resume_val["previous_state"], "parked_armed");
     assert_eq!(resume_val["new_state"], "running");
+    validate_command_result("resume", &resume_val).unwrap();
 
     let (code, dry_stop) = run_cli_json(
         &sock,
@@ -494,10 +497,12 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
         (EXIT_OK, Some(true))
     );
     assert_eq!(dry_verify["verified"], json!([]));
+    validate_command_result("verify", &dry_verify).unwrap();
 
     let (code, verify_val) = run_cli_json(&sock, &["verify", "acme/app", "--json"]);
     assert_eq!(code, EXIT_OK);
     assert_eq!(verify_val["verified"], json!([]));
+    validate_command_result("verify", &verify_val).unwrap();
 
     let out = foreman_cmd()
         .arg("--socket")

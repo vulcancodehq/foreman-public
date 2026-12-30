@@ -117,38 +117,6 @@ test("documentation index links every documentation page", () => {
     );
 });
 
-test("command reference schema fields exist in contract schemas", () => {
-  const commands = readFileSync(resolve(root, "docs/commands.md"), "utf8");
-  const schemas = readdirSync(resolve(root, "contract/schema")).map((file) =>
-    JSON.parse(readFileSync(resolve(root, "contract/schema", file), "utf8")),
-  );
-  const names = new Set<string>();
-
-  function collect(value: unknown): void {
-    if (!value || typeof value !== "object") return;
-    const node = value as Record<string, unknown>;
-    if (node.properties)
-      for (const key of Object.keys(node.properties)) names.add(key);
-    if (Array.isArray(node.enum))
-      for (const value of node.enum)
-        if (typeof value === "string") names.add(value);
-    for (const child of Object.values(node)) collect(child);
-  }
-
-  for (const schema of schemas) collect(schema);
-  for (const name of [
-    "host_limit",
-    "host_failures",
-    "usage_limit",
-    "evidence.host_failure.reset_at",
-    "evidence.base_failure",
-  ]) {
-    assert.ok(commands.includes(name), name);
-    for (const segment of name.split("."))
-      assert.ok(names.has(segment), segment);
-  }
-});
-
 test("doc CLI validator rejects unknown root flags, short flags, chains, and trailing flags", () => {
   for (const bad of [
     "foreman --bogus",

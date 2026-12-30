@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use foreman_contract::schema::{validate_watch_event, validate_watch_event_envelope};
+use foreman_contract::schema::{
+    validate_command_result, validate_watch_event, validate_watch_event_envelope,
+};
 use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_protocol::{
     BrokerPingGeneration, BrokerPingStatus, CapClaims, CapabilityAudience, CapabilitySecret,
@@ -955,6 +957,7 @@ async fn launch_git_cow_full_lifecycle_park_resume_verify_and_reconcile_tracked(
         json!({ "attempt_id": aid, "reason": "conflict" }),
     )
     .await;
+    validate_command_result("resume", &res).unwrap();
     let cap2 = juuid(&res, "capability_id");
     assert!(cap1 != cap2 && res["new_state"] == json!("running"));
     let sessions = transport.0.lock().unwrap().clone();
@@ -3760,6 +3763,7 @@ async fn verify_reconciles_unbound_lanes_on_closed_issues() {
             json!({"repo": "acme/app", "dry_run": dry_run}),
         )
         .await;
+        validate_command_result("verify", &result).unwrap();
         let mut verified: Vec<_> = result["verified"]
             .as_array()
             .unwrap()

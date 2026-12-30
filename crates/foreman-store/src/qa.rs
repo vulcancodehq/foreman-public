@@ -1,5 +1,5 @@
-//! Visual QA baselines, runs, obligations, PR checks, and measure decisions
-//! (`qa_baselines`, `qa_runs`, `qa_obligations`, `pr_checks`, `measure_pr_decisions`, `measure_tickets`).
+//! Visual QA baselines, runs, obligations, and measure decisions
+//! (`qa_baselines`, `qa_runs`, `qa_obligations`, `measure_pr_decisions`, `measure_tickets`).
 
 use foreman_protocol::wire_enum;
 pub use foreman_protocol::{
@@ -80,35 +80,6 @@ wire_enum!(
         Approved,
         ChangesRequested,
         Waived,
-    }
-);
-wire_enum!(
-    /// Execution state of a PR check run (`pr_checks.state`).
-    "snake_case",
-    pub enum PrCheckState {
-        Running,
-        Finished,
-        Interrupted,
-        Refused,
-    }
-);
-wire_enum!(
-    /// Check-run conclusion (`pr_checks.conclusion`).
-    "snake_case",
-    pub enum PrCheckConclusion {
-        Success,
-        Failure,
-        TimedOut,
-    }
-);
-wire_enum!(
-    /// Publication status of a PR check on GitHub (`pr_checks.pub_status`).
-    "snake_case",
-    pub enum PrCheckPubStatus {
-        None,
-        Pending,
-        InProgress,
-        Completed,
     }
 );
 wire_enum!(
@@ -296,79 +267,6 @@ impl QaObligationRecord {
     }
 }
 
-/// Single-pass PR check run record (`pr_checks` table).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrCheckRecord {
-    pub repo: String,
-    pub pr: u64,
-    pub head_sha: String,
-    pub name: String,
-    pub round: u32,
-    pub attempt: u32,
-    pub run_id: String,
-    pub state: PrCheckState,
-    pub conclusion: Option<PrCheckConclusion>,
-    pub verified: bool,
-    pub config_commit: String,
-    pub config_digest: String,
-    pub dep_manifest_hash: Option<String>,
-    pub check_run_id: Option<u64>,
-    pub pub_status: PrCheckPubStatus,
-    pub reasons_json: String,
-    pub result_json: Option<String>,
-    pub started_at: i64,
-    pub ended_at: Option<i64>,
-}
-
-impl PrCheckRecord {
-    fn from_row(row: &Row<'_>) -> StoreResult<Self> {
-        Ok(Self {
-            repo: row.get(0)?,
-            pr: row.get_u64(1, "pr_checks.pr")?,
-            head_sha: row.get(2)?,
-            name: row.get(3)?,
-            round: row.get_u32(4, "pr_checks.round")?,
-            attempt: row.get_u32(5, "pr_checks.attempt")?,
-            run_id: row.get(6)?,
-            state: row.get_enum(7)?,
-            conclusion: row.get_opt_enum(8)?,
-            verified: row.get_bool(9, "pr_checks.verified")?,
-            config_commit: row.get(10)?,
-            config_digest: row.get(11)?,
-            dep_manifest_hash: row.get(12)?,
-            check_run_id: row.get_opt_u64(13, "pr_checks.check_run_id")?,
-            pub_status: row.get_enum(14)?,
-            reasons_json: row.get(15)?,
-            result_json: row.get(16)?,
-            started_at: row.get(17)?,
-            ended_at: row.get(18)?,
-        })
-    }
-}
-
-/// Request payload for atomically claiming a `(repo, pr, head_sha)` PR check slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrCheckClaimRequest {
-    pub repo: String,
-    pub pr: u64,
-    pub head_sha: String,
-    pub name: String,
-    pub round: u32,
-    pub run_id: String,
-    pub config_commit: String,
-    pub config_digest: String,
-    pub dep_manifest_hash: Option<String>,
-    pub started_at: i64,
-}
-
-/// Discriminated outcome of [`Store::claim_pr_check`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrCheckClaimOutcome {
-    Claimed(PrCheckRecord),
-    AlreadyRunning(PrCheckRecord),
-    AlreadyVerified(PrCheckRecord),
-}
-
 /// Performance measurement decision record (`measure_pr_decisions` table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasureDecisionRecord {
@@ -497,13 +395,6 @@ SELECT repo, pr, head_sha, review_id, base_sha, classification, policy_digest,
        override_json, delegation_json, attestation_check_id, status, updated_at
 FROM qa_obligations";
 
-const PR_CHECK_SELECT: &str = "\
-SELECT repo, pr, head_sha, name, round, attempt, run_id, state,
-       conclusion, verified, config_commit, config_digest,
-       dep_manifest_hash, check_run_id, pub_status,
-       reasons_json, result_json, started_at, ended_at
-FROM pr_checks";
-
 #[cfg(any(test, feature = "test-support"))]
 const MEASURE_DECISION_SELECT: &str = "\
 SELECT repo, pr, head_sha, declaration_identity, verdict, decision_digest,
@@ -514,49 +405,6 @@ const MEASURE_TICKET_SELECT: &str = "\
 SELECT ticket_id, repo, pr, issue, head_sha, status, claimed_by,
        payload_json, created_at, updated_at
 FROM measure_tickets";
-
-fn upsert_pr_check_tx(tx: &Transaction<'_>, record: &PrCheckRecord) -> StoreResult<()> {
-    let pr_sql = u64_to_sql(record.pr, "pr_checks.pr")?;
-    let check_run_id = opt_u64_to_sql(record.check_run_id, "pr_checks.check_run_id")?;
-    tx.execute(
-        "INSERT INTO pr_checks (
-             repo, pr, head_sha, name, round, attempt, run_id, state,
-             conclusion, verified, config_commit, config_digest,
-             dep_manifest_hash, check_run_id, pub_status,
-             reasons_json, result_json, started_at, ended_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-         ON CONFLICT(repo, pr, head_sha) DO UPDATE SET
-             name=excluded.name, round=excluded.round, attempt=excluded.attempt,
-             run_id=excluded.run_id, state=excluded.state, conclusion=excluded.conclusion,
-             verified=excluded.verified, config_commit=excluded.config_commit,
-             config_digest=excluded.config_digest, dep_manifest_hash=excluded.dep_manifest_hash,
-             check_run_id=excluded.check_run_id, pub_status=excluded.pub_status,
-             reasons_json=excluded.reasons_json, result_json=excluded.result_json,
-             started_at=excluded.started_at, ended_at=excluded.ended_at",
-        params![
-            &record.repo,
-            pr_sql,
-            &record.head_sha,
-            &record.name,
-            i64::from(record.round),
-            i64::from(record.attempt),
-            &record.run_id,
-            record.state.as_str(),
-            record.conclusion.map(PrCheckConclusion::as_str),
-            bool_to_sql(record.verified),
-            &record.config_commit,
-            &record.config_digest,
-            &record.dep_manifest_hash,
-            check_run_id,
-            record.pub_status.as_str(),
-            &record.reasons_json,
-            &record.result_json,
-            record.started_at,
-            record.ended_at,
-        ],
-    )?;
-    Ok(())
-}
 
 fn check_qa_run_identity(tx: &Transaction<'_>, record: &QaRunRecord, pr: i64) -> StoreResult<()> {
     let existing_identity = query_opt(
@@ -988,144 +836,6 @@ impl Store {
                 ),
                 params![repo, pr_sql, head_sha],
                 QaObligationRecord::from_row,
-            )
-        })
-        .await
-    }
-
-    /// Atomically claims `(repo, pr, head_sha)` for a single-pass PR check inside a
-    /// `BEGIN IMMEDIATE` transaction, preventing duplicate concurrent executions while allowing
-    /// re-execution when `config_digest` or `name` changes.
-    pub async fn claim_pr_check(
-        &self,
-        mut req: PrCheckClaimRequest,
-    ) -> StoreResult<PrCheckClaimOutcome> {
-        req.repo = canonical_repo(&req.repo, "pr_checks.repo")?;
-        req.head_sha = canonical_sha(&req.head_sha, "pr_checks.head_sha")?;
-        req.config_commit = canonical_sha(&req.config_commit, "pr_checks.config_commit")?;
-        self.write_tx(move |tx| {
-            let pr_sql = u64_to_sql(req.pr, "pr_checks.pr")?;
-            let existing = query_opt(
-                tx,
-                &format!("{PR_CHECK_SELECT} WHERE repo = ?1 AND pr = ?2 AND head_sha = ?3"),
-                params![&req.repo, pr_sql, &req.head_sha],
-                PrCheckRecord::from_row,
-            )?;
-
-            let next_attempt = match existing {
-                Some(row) if row.state == PrCheckState::Running => {
-                    return Ok(PrCheckClaimOutcome::AlreadyRunning(row));
-                }
-                Some(row)
-                    if row.state == PrCheckState::Finished
-                        && row.verified
-                        && row.config_digest == req.config_digest
-                        && row.name == req.name =>
-                {
-                    return Ok(PrCheckClaimOutcome::AlreadyVerified(row));
-                }
-                Some(row) => row.attempt.saturating_add(1),
-                None => 1,
-            };
-
-            let record = PrCheckRecord {
-                repo: req.repo,
-                pr: req.pr,
-                head_sha: req.head_sha,
-                name: req.name,
-                round: req.round,
-                attempt: next_attempt,
-                run_id: req.run_id,
-                state: PrCheckState::Running,
-                conclusion: None,
-                verified: false,
-                config_commit: req.config_commit,
-                config_digest: req.config_digest,
-                dep_manifest_hash: req.dep_manifest_hash,
-                check_run_id: None,
-                pub_status: PrCheckPubStatus::Pending,
-                reasons_json: "[]".to_owned(),
-                result_json: None,
-                started_at: req.started_at,
-                ended_at: None,
-            };
-            upsert_pr_check_tx(tx, &record)?;
-            Ok(PrCheckClaimOutcome::Claimed(record))
-        })
-        .await
-    }
-
-    /// Fenced update for an owned `pr_checks` claim matching `(repo, pr, head_sha, run_id)`.
-    ///
-    /// Fails closed with [`StoreError::NotFound`] if the row no longer belongs to `record.run_id`
-    /// (preventing a stale worker from overwriting a newer attempt's claim).
-    pub async fn update_pr_check_for_run(&self, mut record: PrCheckRecord) -> StoreResult<()> {
-        record.repo = canonical_repo(&record.repo, "pr_checks.repo")?;
-        record.head_sha = canonical_sha(&record.head_sha, "pr_checks.head_sha")?;
-        record.config_commit = canonical_sha(&record.config_commit, "pr_checks.config_commit")?;
-        self.write_tx(move |tx| {
-            let pr_sql = u64_to_sql(record.pr, "pr_checks.pr")?;
-            let check_run_id = opt_u64_to_sql(record.check_run_id, "pr_checks.check_run_id")?;
-            let updated = tx.execute(
-                "UPDATE pr_checks SET
-                     name=?5, round=?6, attempt=?7, state=?8, conclusion=?9, verified=?10,
-                     config_commit=?11, config_digest=?12, dep_manifest_hash=?13,
-                     check_run_id=?14, pub_status=?15, reasons_json=?16, result_json=?17,
-                     started_at=?18, ended_at=?19
-                 WHERE repo = ?1 AND pr = ?2 AND head_sha = ?3 AND run_id = ?4",
-                params![
-                    &record.repo,
-                    pr_sql,
-                    &record.head_sha,
-                    &record.run_id,
-                    &record.name,
-                    i64::from(record.round),
-                    i64::from(record.attempt),
-                    record.state.as_str(),
-                    record.conclusion.map(PrCheckConclusion::as_str),
-                    bool_to_sql(record.verified),
-                    &record.config_commit,
-                    &record.config_digest,
-                    &record.dep_manifest_hash,
-                    check_run_id,
-                    record.pub_status.as_str(),
-                    &record.reasons_json,
-                    &record.result_json,
-                    record.started_at,
-                    record.ended_at,
-                ],
-            )?;
-            if updated == 0 {
-                return Err(StoreError::NotFound {
-                    entity: "pr_check",
-                    key: format!(
-                        "{}#{}@{} (run_id={})",
-                        record.repo, record.pr, record.head_sha, record.run_id
-                    ),
-                });
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    /// Fetches a PR check record by `(repo, pr, head_sha)`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn get_pr_check(
-        &self,
-        repo: &str,
-        pr: u64,
-        head_sha: &str,
-    ) -> StoreResult<Option<PrCheckRecord>> {
-        let repo = canonical_repo(repo, "pr_checks.repo")?;
-        let pr_sql = u64_to_sql(pr, "pr_checks.pr")?;
-        let head_sha = canonical_sha(head_sha, "pr_checks.head_sha")?;
-        self.read(move |conn| {
-            query_opt(
-                conn,
-                &format!("{PR_CHECK_SELECT} WHERE repo = ?1 AND pr = ?2 AND head_sha = ?3"),
-                params![repo, pr_sql, head_sha],
-                PrCheckRecord::from_row,
             )
         })
         .await

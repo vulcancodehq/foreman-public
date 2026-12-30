@@ -4,7 +4,7 @@
   "allowTypeComplexity": 0,
   "rustfmtSkip": 0,
   "fossilComments": 0,
-  "oversizedTestFns": 78,
+  "oversizedTestFns": 77,
   "shared": {},
   "platformDelta": {}
 }

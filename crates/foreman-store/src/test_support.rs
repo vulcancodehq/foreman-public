@@ -8,8 +8,8 @@ use foreman_protocol::{HarnessKind, IssueRelationKind, LaneAccount, LaneState, M
 use tempfile::TempDir;
 
 use crate::{
-    IssueRecord, IssueRelation, LaneRecord, NewLaneGeneration, PrCheckClaimRequest, PullRecord,
-    RepoRecord, SchemaProfile, Store, StoreConfig, StoreResult,
+    IssueRecord, IssueRelation, LaneRecord, NewLaneGeneration, PullRecord, RepoRecord,
+    SchemaProfile, Store, StoreConfig, StoreResult,
 };
 
 /// Owns a SQLite store and its temporary directory.
@@ -183,27 +183,5 @@ pub fn make_relation(
         parent_or_blocked,
         child_or_blocker,
         kind,
-    }
-}
-
-/// Standard [`PrCheckClaimRequest`] builder for QA PR-check claim/fencing tests.
-pub fn make_pr_check_claim(
-    repo: &str,
-    pr: u64,
-    head_sha: &str,
-    run_id: &str,
-    started_at: i64,
-) -> PrCheckClaimRequest {
-    PrCheckClaimRequest {
-        repo: repo.to_owned(),
-        pr,
-        head_sha: head_sha.to_owned(),
-        name: "Visual QA".to_owned(),
-        round: 1,
-        run_id: run_id.to_owned(),
-        config_commit: "c".repeat(40),
-        config_digest: "d".repeat(64),
-        dep_manifest_hash: None,
-        started_at,
     }
 }

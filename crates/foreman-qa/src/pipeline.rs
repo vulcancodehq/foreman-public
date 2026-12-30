@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::capture::CaptureExecutor;
 use crate::error::{QaError, QaResult};
 use crate::gate::{
     AppIdentities, EvidenceVerification, GateConclusion, GateEvaluation, GateEvaluationInput,
@@ -30,7 +31,6 @@ use crate::github_evidence::{
     GateChecksRequest, QaReviewAuthorPin, fetch_gate_checks_with, list_pr_reviews_paginated,
     validate_pr_head, validate_sha_field,
 };
-use crate::pr_check::CaptureExecutor;
 use crate::publish::{
     DEFAULT_UPLOAD_CONCURRENCY, EvidenceUploadOutcome, PublishEvidenceRequest,
     PublishReviewRequest, PublishedReview, is_hex_64, is_safe_run_name, plan_owned_evidence_images,

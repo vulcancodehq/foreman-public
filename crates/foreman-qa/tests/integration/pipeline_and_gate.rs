@@ -2,7 +2,6 @@ mod baseline_files;
 mod evidence;
 mod gate;
 mod history;
-mod pr_check;
 mod review;
 mod screens;
 
@@ -19,18 +18,14 @@ use foreman_qa::test_support::{
 use foreman_qa::{
     AppIdentities, CaptureExecutor, CodeRoleJobState, EvidenceImageInput, EvidenceVerification,
     GateCheckSnapshot, GateConclusion, LackReason, MAX_EVIDENCE_IMAGES_PER_HEAD,
-    PairReviewCheckSummary, PipelineConfig, PixelBox, PrCheckOutcome, PrCheckRequest,
-    PrCheckRunMode, PublishEvidenceRequest, PublishReviewRequest, QaError, QaPipeline,
-    QaReviewSummary, QaSeverity, QaVerdict, ReviewEvent, ReviewFindingEntry, ReviewFindingRegions,
-    ReviewRoundReceipt, RoleState, VisionAssessor, VisualAttestation, encode_png_rgba,
-    evaluate_qa_gate, evaluate_qa_status, format_qa_review_body, git_blob_sha1,
+    PairReviewCheckSummary, PipelineConfig, PixelBox, PublishEvidenceRequest, PublishReviewRequest,
+    QaError, QaPipeline, QaReviewSummary, QaSeverity, QaVerdict, ReviewEvent, ReviewFindingEntry,
+    ReviewFindingRegions, ReviewRoundReceipt, RoleState, VisionAssessor, VisualAttestation,
+    encode_png_rgba, evaluate_qa_gate, evaluate_qa_status, format_qa_review_body, git_blob_sha1,
     parse_qa_review_body, plan_evidence_images, publish_evidence_images_with, publish_pr_review,
-    run_pr_check, sha256_hex,
+    sha256_hex,
 };
-use foreman_store::{
-    PrCheckConclusion, PrCheckPubStatus, PrCheckState, QaBaselineRecord, QaClassification,
-    QaObligationStatus, Store,
-};
+use foreman_store::{QaBaselineRecord, QaClassification, QaObligationStatus, Store};
 use tempfile::tempdir;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};

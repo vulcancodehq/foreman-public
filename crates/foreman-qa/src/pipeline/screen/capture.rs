@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 
 use super::{ScreenRun, ScreenSpec};
 use crate::baseline::{BaselineKey, BaselineStore};
+use crate::capture::{CaptureOutput, CaptureRequest, CaptureWorkKind};
 use crate::diff::sha256_hex;
 use crate::error::{QaError, QaResult};
 use crate::pipeline::SanitizedDetail;
 use crate::pipeline::baseline_files::BaselineFile;
-use crate::pr_check::{CaptureOutput, CaptureRequest, CaptureWorkKind};
 
 /// Longest summary that `foreman-diagd` returns. It cuts off longer ones.
 const MAX_DIAGD_SUMMARY_BYTES: usize = 32 * 1024;
@@ -37,7 +37,7 @@ impl ScreenRun {
     ) -> QaResult<(Vec<u8>, CaptureOutput)> {
         let (label, sha, phase) = match kind {
             CaptureWorkKind::ScreenBase => ("base", &self.base_sha, ScreenPhase::CaptureBase),
-            _ => ("head", &self.head_sha, ScreenPhase::CaptureHead),
+            CaptureWorkKind::ScreenHead => ("head", &self.head_sha, ScreenPhase::CaptureHead),
         };
         let request = CaptureRequest {
             repo: self.repo.clone(),

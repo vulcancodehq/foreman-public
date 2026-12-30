@@ -1,9 +1,9 @@
 use foreman_ipc::transcript::TranscriptScope;
 use serde::Deserialize;
 
+use crate::capture::BoxFuture;
 use crate::diff::PixelBox;
 use crate::error::QaResult;
-use crate::pr_check::BoxFuture;
 use crate::vision::{
     AssessmentAccess, DiscrepancyKind, FindingCheckStatus, FindingDeclaration, FindingLifecycle,
     PriorFindings, QaSeverity, VisionPayload,

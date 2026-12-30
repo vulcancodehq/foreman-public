@@ -23,9 +23,9 @@ use tokio::time::Instant;
 
 use super::PinnedScreen;
 use super::screen::ScreenArtifacts;
+use crate::capture::CaptureOutput;
 use crate::error::{QaError, QaResult};
 use crate::github_evidence::map_verdict_to_store;
-use crate::pr_check::CaptureOutput;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Stage {

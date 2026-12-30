@@ -1045,15 +1045,6 @@ async fn founder_assess_six_screens_gate_contents_readback_and_lane_publish_anti
 async fn unix_diag_capture_executor_e2e_strict_wire_compat_and_timeout_clamp() {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct PrCheckWire {
-        repo: String,
-        pr: u64,
-        commit_sha: String,
-        command: Vec<String>,
-        timeout_secs: u64,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct ReplayWire {
         repo: String,
         pr: u64,
@@ -1125,17 +1116,6 @@ async fn unix_diag_capture_executor_e2e_strict_wire_compat_and_timeout_clamp() {
                         }),
                     )
                 }
-                "diag.pr_check" => {
-                    let w: PrCheckWire =
-                        serde_json::from_value(req.params).expect("strict diag.pr_check wire");
-                    assert_eq!(
-                        (w.repo.as_str(), w.pr, w.command.as_slice()),
-                        ("acme/app", 3, &["cmd".to_owned()][..])
-                    );
-                    assert_eq!(w.commit_sha.len(), 40);
-                    seen_srv.lock().unwrap().push((op, w.timeout_secs));
-                    RpcResponse::ok(req.id, json!({ "exit_code": 0, "stdout_summary": "green" }))
-                }
                 other => RpcResponse::err(req.id, RpcError::new("unknown_op", other)),
             };
             write_json_frame(&mut s, &resp, MAX_F).await.unwrap();
@@ -1194,10 +1174,10 @@ async fn unix_diag_capture_executor_e2e_strict_wire_compat_and_timeout_clamp() {
         );
     }
     let o2 = exec
-        .execute_capture(&mk("lint", CaptureWorkKind::PrCheck, 999))
+        .execute_capture(&mk("clamped", CaptureWorkKind::ScreenHead, 999))
         .await
         .unwrap();
-    assert_eq!((o2.exit_code, o2.stdout_summary.as_str()), (0, "green"));
+    assert_eq!((o2.exit_code, o2.stdout_summary.as_str()), (0, "ok"));
     let empty_err = exec
         .execute_capture(&mk("empty", CaptureWorkKind::ScreenBase, 10))
         .await;
@@ -1211,7 +1191,7 @@ async fn unix_diag_capture_executor_e2e_strict_wire_compat_and_timeout_clamp() {
             ("diag.replay".into(), 10),
             ("diag.replay".into(), 780),
             ("diag.replay".into(), 780),
-            ("diag.pr_check".into(), 885),
+            ("diag.replay".into(), 885),
             ("diag.replay".into(), 10)
         ]
     );

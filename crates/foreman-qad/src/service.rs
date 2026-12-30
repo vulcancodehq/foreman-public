@@ -221,8 +221,7 @@ impl QadService {
     }
 
     /// Runs startup crash recovery before accepting RPCs:
-    /// - Transitions `pr_checks` rows stuck in `state = 'running'` to `interrupted`/`failure`
-    ///   so subsequent `claim_pr_check` calls can proceed instead of returning `AlreadyRunning`.
+    /// - Transitions `pr_checks` rows stuck in `state = 'running'` to `interrupted`/`failure`.
     /// - Marks non-terminal `qa_runs` rows as `failed`/`inconclusive` with `ended_at = now`.
     /// - Ends running assessments and their unfinished screens as `interrupted`.
     /// - Sweeps orphaned `foreman-qa-vision-*` temporary directories owned by this user.

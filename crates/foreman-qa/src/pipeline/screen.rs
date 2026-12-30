@@ -9,10 +9,10 @@ use tokio::sync::Semaphore;
 
 use super::recorder::ScreenRecorder;
 use super::{AssessmentRecorder, PipelineConfig, ScreenRunSummary, ScreenSpec, VisionAssessor};
+use crate::capture::{CaptureExecutor, CaptureWorkKind};
 use crate::diff::sha256_hex;
 use crate::error::QaResult;
 use crate::github_evidence::{blocking_findings_to_review_entries, map_verdict_to_store};
-use crate::pr_check::{CaptureExecutor, CaptureWorkKind};
 use crate::publish::{EvidenceImageInput, ReviewFindingEntry, ReviewRoundReceipt};
 use crate::vision::{DETERMINISTIC_ROUTING_VERSION, has_current_routing_version};
 use assessment::Assessment;
@@ -253,8 +253,8 @@ fn evidence_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::BoxFuture;
     use crate::pipeline::{VisionAssessmentOutput, VisionAssessmentRequest};
-    use crate::pr_check::BoxFuture;
     use crate::test_support::{MockCapture, make_qa_png, sample_screen_spec};
     use crate::{AppIdentities, QaVerdict};
     use serde_json::{Value, json};

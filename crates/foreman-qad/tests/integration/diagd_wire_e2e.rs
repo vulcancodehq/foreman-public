@@ -40,8 +40,7 @@ use foreman_qad::rpc::{ERR_CANCELLED, ERR_FORBIDDEN};
 use foreman_qad::service::{QaAssessor, QadDependencies, QadServer, QadService};
 use foreman_qad::vision_backend::parse_vision_output;
 use foreman_store::{
-    PrCheckClaimOutcome, PrCheckClaimRequest, QaRunRecord, QaRunStage,
-    QaRunVerdict as StoreVerdict, SchemaProfile, Store, StoreConfig,
+    QaRunRecord, QaRunStage, QaRunVerdict as StoreVerdict, SchemaProfile, Store, StoreConfig,
 };
 use foreman_test_support::{FakeCapabilityBroker, FixedClock, SwitchPeerAuth, TestGitRepo};
 use secrecy::SecretString;
@@ -336,31 +335,6 @@ async fn qad_to_diagd_wire_threads_replay_persists_baseline_and_transfers_17mib_
         )
         .with_app_origin("http://127.0.0.1:4173"),
     );
-
-    let pr_out = exec
-        .execute_capture(&CaptureRequest {
-            repo: "acme/app".to_owned(),
-            pr: 7,
-            commit_sha: head1_sha.clone(),
-            scenario_id: "unit".to_owned(),
-            viewport_key: "desktop".to_owned(),
-            command: vec!["node".into(), "-e".into(), "process.exit(0)".into()],
-            timeout_secs: 20,
-            work_kind: CaptureWorkKind::PrCheck,
-            recipe_path: None,
-            recipe_revision: None,
-            check_id: None,
-            state: None,
-            steps: None,
-            viewport_width: None,
-            viewport_height: None,
-            device_scale_factor: None,
-            app_origin: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(pr_out.exit_code, 0);
-    assert!(!pr_out.timed_out);
 
     let gh_mock = MockServer::start().await;
     let gh_head = Arc::new(Mutex::new(head1_sha.clone()));
@@ -683,26 +657,19 @@ async fn qad_startup_crash_recovery_and_cancel_by_pr_work_end_to_end() {
 
     let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let base_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let claim_in = PrCheckClaimRequest {
-        repo: "acme/app".to_owned(),
-        pr: 42,
-        head_sha: head_sha.to_owned(),
-        name: "unit".to_owned(),
-        round: 1,
-        run_id: "stuck-run-1".to_owned(),
-        config_commit: head_sha.to_owned(),
-        config_digest: POLICY_DIGEST.to_owned(),
-        dep_manifest_hash: Some("dep-1".to_owned()),
-        started_at: 1_700_000_000,
-    };
-    assert!(matches!(
-        store.claim_pr_check(claim_in.clone()).await.unwrap(),
-        PrCheckClaimOutcome::Claimed(_)
-    ));
-    assert!(matches!(
-        store.claim_pr_check(claim_in.clone()).await.unwrap(),
-        PrCheckClaimOutcome::AlreadyRunning(_)
-    ));
+    store
+        .write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO pr_checks (repo, pr, head_sha, name, round, attempt, run_id, state, \
+                 config_commit, config_digest, pub_status, started_at) \
+                 VALUES ('acme/app', 42, ?1, 'unit', 1, 1, 'stuck-run-1', 'running', ?1, ?2, \
+                 'pending', 1700000000)",
+                [head_sha, POLICY_DIGEST],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     store
         .upsert_qa_run(QaRunRecord {
@@ -769,12 +736,35 @@ async fn qad_startup_crash_recovery_and_cancel_by_pr_work_end_to_end() {
     assert_eq!(rec.swept_vision_dirs, 1);
     assert!(!orphan_dir.exists());
 
-    let mut claim2 = claim_in;
-    claim2.run_id = "fresh-run-2".to_owned();
-    assert!(matches!(
-        store.claim_pr_check(claim2).await.unwrap(),
-        PrCheckClaimOutcome::Claimed(_)
-    ));
+    let recovered_check = store
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT state, conclusion, verified, reasons_json, ended_at FROM pr_checks \
+                 WHERE run_id = 'stuck-run-1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_check,
+        (
+            "interrupted".to_owned(),
+            Some("failure".to_owned()),
+            false,
+            r#"["daemon_restarted"]"#.to_owned(),
+            Some(1_700_000_500),
+        )
+    );
 
     let runs = store
         .list_qa_runs_for_pr_head("acme/app", 42, head_sha)

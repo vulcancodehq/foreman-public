@@ -1,10 +1,10 @@
 pub mod baseline;
+pub mod capture;
 pub mod diff;
 pub mod error;
 pub mod gate;
 pub mod github_evidence;
 pub mod pipeline;
-pub mod pr_check;
 pub mod publish;
 pub mod status;
 #[cfg(any(test, feature = "test-support"))]
@@ -14,6 +14,7 @@ pub mod vision;
 pub use foreman_protocol;
 
 pub use baseline::{BaselineKey, BaselineReuse, BaselineStore, ReusablePassDecision};
+pub use capture::{BoxFuture, CaptureExecutor, CaptureOutput, CaptureRequest, CaptureWorkKind};
 pub use diff::{
     BASELINE_MAX_CHANNEL_DIFF, BASELINE_MAX_VERTICAL_SHIFT, BaselineMatchResult, DiffReport,
     MAX_CROP_HEIGHT, MAX_DECODED_BYTES, MAX_DIFFERENCE_REGIONS, MAX_ENCODED_PNG_BYTES,
@@ -38,10 +39,6 @@ pub use pipeline::{
     DefaultFailure, DefaultOutcome, PipelineConfig, PipelineSummary, QaPipeline, RawVisionFinding,
     SanitizedDetail, ScreenRunSummary, ScreenSpec, VisionAssessmentOutput, VisionAssessmentRequest,
     VisionAssessor,
-};
-pub use pr_check::{
-    BoxFuture, CaptureExecutor, CaptureOutput, CaptureRequest, CaptureWorkKind, PrCheckOutcome,
-    PrCheckRequest, PrCheckRunMode, run_pr_check,
 };
 pub use publish::{
     DEFAULT_UPLOAD_CONCURRENCY, EvidenceImageInput, EvidenceUploadOutcome,

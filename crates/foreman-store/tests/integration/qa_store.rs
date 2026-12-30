@@ -1,12 +1,11 @@
-use foreman_store::test_support::{TempStore, make_pr_check_claim};
+use foreman_store::test_support::TempStore;
 use foreman_store::{
     BUILTIN_MIGRATIONS, MeasureConclusion, MeasureDecisionRecord, MeasureTicketClaimOutcome,
     MeasureTicketClaimRequest, MeasureTicketRecord, MeasureTicketStatus,
     MeasureTicketUpdateOutcome, MeasureTicketUpdateRequest, MeasureVerdict, PassReuseQuery,
-    PrCheckClaimOutcome, PrCheckConclusion, PrCheckPubStatus, PrCheckState, QaBaselineLimits,
-    QaBaselineQuery, QaBaselineRecord, QaClassification, QaObligationRecord, QaObligationStatus,
-    QaRunRecord, QaRunStage, QaRunVerdict, SchemaProfile, Store, StoreConfig, StoreError,
-    configure_writer_connection, format_rfc3339_utc, run_migrations,
+    QaBaselineLimits, QaBaselineQuery, QaBaselineRecord, QaClassification, QaObligationRecord,
+    QaObligationStatus, QaRunRecord, QaRunStage, QaRunVerdict, SchemaProfile, Store, StoreConfig,
+    StoreError, configure_writer_connection, format_rfc3339_utc, run_migrations,
 };
 use rusqlite::{Connection, OpenFlags};
 use tempfile::tempdir;
@@ -239,142 +238,6 @@ async fn qa_tables_crud_identity_guards_and_canonical_keys() {
             .conclusion,
         Some(MeasureConclusion::Success)
     );
-
-    store.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn claim_pr_check_contention_sha_normalization_config_digest_and_fencing() {
-    let store = TempStore::open().unwrap();
-    let head_lower = "a".repeat(40);
-    let head_upper = "A".repeat(40);
-
-    let claim = |repo: &str,
-                 head: &str,
-                 run_id: &str,
-                 cfg_commit: &str,
-                 cfg_dig: &str,
-                 dep: Option<String>,
-                 ts: i64| {
-        let mut req = make_pr_check_claim(repo, 17, head, run_id, ts);
-        req.name = "pair-pr-check".to_owned();
-        req.config_commit = cfg_commit.to_owned();
-        req.config_digest = cfg_dig.to_owned();
-        req.dep_manifest_hash = dep;
-        req
-    };
-
-    let mut handles = Vec::new();
-    for idx in 0..8usize {
-        let s = store.clone();
-        let req = claim(
-            if idx % 2 == 0 { "Org/App" } else { "org/app" },
-            if idx % 2 == 0 {
-                &head_lower
-            } else {
-                &head_upper
-            },
-            &format!("run-{idx}"),
-            &"B".repeat(40),
-            &"3".repeat(64),
-            Some("4".repeat(64)),
-            1_700_000_300 + idx as i64,
-        );
-        handles.push(tokio::spawn(
-            async move { s.claim_pr_check(req).await.unwrap() },
-        ));
-    }
-
-    let mut claimed = Vec::new();
-    let mut already_running = 0usize;
-    for handle in handles {
-        match handle.await.unwrap() {
-            PrCheckClaimOutcome::Claimed(rec) => claimed.push(rec),
-            PrCheckClaimOutcome::AlreadyRunning(_) => already_running += 1,
-            PrCheckClaimOutcome::AlreadyVerified(_) => panic!("unexpected verified state"),
-        }
-    }
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(already_running, 7);
-    assert_eq!(claimed[0].head_sha, head_lower);
-
-    let mut stale_worker_rec = claimed[0].clone();
-    stale_worker_rec.state = PrCheckState::Interrupted;
-    stale_worker_rec.ended_at = Some(1_700_000_350);
-    store
-        .update_pr_check_for_run(stale_worker_rec.clone())
-        .await
-        .unwrap();
-
-    let retry = store
-        .claim_pr_check(claim(
-            "org/app",
-            &head_upper,
-            "run-attempt-2",
-            &"b".repeat(40),
-            &"3".repeat(64),
-            Some("4".repeat(64)),
-            1_700_000_400,
-        ))
-        .await
-        .unwrap();
-    let mut active = match retry {
-        PrCheckClaimOutcome::Claimed(rec) => rec,
-        other => panic!("expected Claimed, got {other:?}"),
-    };
-    assert_eq!(active.attempt, 2);
-
-    let stale_err = store
-        .update_pr_check_for_run(stale_worker_rec)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        stale_err,
-        StoreError::NotFound {
-            entity: "pr_check",
-            ..
-        }
-    ));
-
-    active.state = PrCheckState::Finished;
-    active.conclusion = Some(PrCheckConclusion::Success);
-    active.verified = true;
-    active.pub_status = PrCheckPubStatus::Completed;
-    active.check_run_id = Some(12345);
-    active.ended_at = Some(1_700_000_450);
-    store.update_pr_check_for_run(active).await.unwrap();
-
-    let same_cfg = store
-        .claim_pr_check(claim(
-            "org/app",
-            &head_lower,
-            "run-after",
-            &"b".repeat(40),
-            &"3".repeat(64),
-            None,
-            1_700_000_500,
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(same_cfg, PrCheckClaimOutcome::AlreadyVerified(_)));
-
-    let new_cfg = store
-        .claim_pr_check(claim(
-            "org/app",
-            &head_lower,
-            "run-new-cfg",
-            &"b".repeat(40),
-            &"9".repeat(64),
-            None,
-            1_700_000_600,
-        ))
-        .await
-        .unwrap();
-    let claimed_new = match new_cfg {
-        PrCheckClaimOutcome::Claimed(rec) => rec,
-        other => panic!("expected re-claim on config_digest change, got {other:?}"),
-    };
-    assert_eq!(claimed_new.attempt, 3);
 
     store.shutdown().await.unwrap();
 }

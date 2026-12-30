@@ -25,7 +25,6 @@ pub(crate) const DIAG_CAPACITY_WAIT: &str = "diagnostic concurrency limit reache
 
 pub const fn diag_op_for_work_kind(kind: CaptureWorkKind) -> &'static str {
     match kind {
-        CaptureWorkKind::PrCheck => "diag.pr_check",
         CaptureWorkKind::ScreenHead | CaptureWorkKind::ScreenBase => "diag.replay",
     }
 }
@@ -111,7 +110,7 @@ impl UnixDiagCaptureExecutor {
 
     async fn invoke(&self, r: &CaptureRequest) -> QaResult<CaptureOutput> {
         let op = diag_op_for_work_kind(r.work_kind);
-        let rpc_grace = if op == "diag.replay" && self.app_origin(r).is_none() {
+        let rpc_grace = if self.app_origin(r).is_none() {
             self.rpc_grace.saturating_add(Duration::from_secs(30))
         } else {
             self.rpc_grace
@@ -154,57 +153,46 @@ impl UnixDiagCaptureExecutor {
     }
 
     fn capture_params(&self, r: &CaptureRequest, cmd_secs: u64) -> Value {
-        match r.work_kind {
-            CaptureWorkKind::PrCheck => json!({
-                "repo": r.repo,
-                "pr": r.pr,
-                "commit_sha": r.commit_sha,
-                "command": r.command,
-                "timeout_secs": cmd_secs,
-            }),
-            CaptureWorkKind::ScreenHead | CaptureWorkKind::ScreenBase => {
-                let mut map = Map::from_iter([
-                    ("repo".into(), json!(r.repo)),
-                    ("pr".into(), json!(r.pr)),
-                    ("commit_sha".into(), json!(r.commit_sha)),
-                    ("scenario_id".into(), json!(r.scenario_id)),
-                    ("viewport_key".into(), json!(r.viewport_key)),
-                    ("work_kind".into(), json!(r.work_kind)),
-                    ("timeout_secs".into(), json!(cmd_secs)),
-                ]);
-                if let Some(origin) = self.app_origin(r) {
-                    map.insert("app_origin".into(), json!(origin));
-                }
-                if let Some(ref rp) = r.recipe_path {
-                    map.insert("recipe_path".into(), json!(rp));
-                }
-                if let Some(ref rev) = r.recipe_revision
-                    && rev.len() == 40
-                    && rev.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    map.insert("recipe_revision".into(), json!(rev));
-                }
-                if let Some(ref steps) = r.steps {
-                    map.insert("steps".into(), json!(steps));
-                }
-                if let Some(ref id) = r.check_id {
-                    map.insert("check_id".into(), json!(id));
-                }
-                if let Some(ref state) = r.state {
-                    map.insert("state".into(), json!(state));
-                }
-                if let Some(w) = r.viewport_width {
-                    map.insert("viewport_width".into(), json!(w));
-                }
-                if let Some(h) = r.viewport_height {
-                    map.insert("viewport_height".into(), json!(h));
-                }
-                if let Some(dpr) = r.device_scale_factor {
-                    map.insert("device_scale_factor".into(), json!(dpr));
-                }
-                Value::Object(map)
-            }
+        let mut map = Map::from_iter([
+            ("repo".into(), json!(r.repo)),
+            ("pr".into(), json!(r.pr)),
+            ("commit_sha".into(), json!(r.commit_sha)),
+            ("scenario_id".into(), json!(r.scenario_id)),
+            ("viewport_key".into(), json!(r.viewport_key)),
+            ("work_kind".into(), json!(r.work_kind)),
+            ("timeout_secs".into(), json!(cmd_secs)),
+        ]);
+        if let Some(origin) = self.app_origin(r) {
+            map.insert("app_origin".into(), json!(origin));
         }
+        if let Some(ref rp) = r.recipe_path {
+            map.insert("recipe_path".into(), json!(rp));
+        }
+        if let Some(ref rev) = r.recipe_revision
+            && rev.len() == 40
+            && rev.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            map.insert("recipe_revision".into(), json!(rev));
+        }
+        if let Some(ref steps) = r.steps {
+            map.insert("steps".into(), json!(steps));
+        }
+        if let Some(ref id) = r.check_id {
+            map.insert("check_id".into(), json!(id));
+        }
+        if let Some(ref state) = r.state {
+            map.insert("state".into(), json!(state));
+        }
+        if let Some(w) = r.viewport_width {
+            map.insert("viewport_width".into(), json!(w));
+        }
+        if let Some(h) = r.viewport_height {
+            map.insert("viewport_height".into(), json!(h));
+        }
+        if let Some(dpr) = r.device_scale_factor {
+            map.insert("device_scale_factor".into(), json!(dpr));
+        }
+        Value::Object(map)
     }
 }
 

@@ -1,20 +1,10 @@
 //! The private lane log directory: trusted opens, tail repair and retention.
 
-use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
 
-use foreman_ipc::privilege::has_extended_acl;
-use foreman_ipc::{current_euid, ensure_private_dir, read_dir_names_at};
-use foreman_protocol::observability::lane_log_file_name;
+use foreman_ipc::transcript::{TranscriptDir, TranscriptFile, canonical_transcript_id};
 use foreman_store::LaneLogUse;
-use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat};
-use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -26,7 +16,6 @@ const LOG_TTL_MS: i64 = 14 * DAY_MS;
 const LOG_DIR_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const GENERATION_TTL_MS: i64 = 90 * DAY_MS;
 const PRUNE_BATCH: u32 = 1000;
-const REPAIR_BLOCK_BYTES: u64 = 64 * 1024;
 
 /// A stored log that retention can remove.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,156 +44,58 @@ pub trait LaneLogFile: Send {
 }
 
 /// [`LaneLogFiles`] in a `0700` directory that stays open.
-pub struct LaneLogDir {
-    path: PathBuf,
-    dir: Mutex<Option<Arc<OwnedFd>>>,
-}
+pub struct LaneLogDir(TranscriptDir);
 
 impl LaneLogDir {
     pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            dir: Mutex::default(),
-        }
+        Self(TranscriptDir::new(path).with_private_parent())
     }
+}
 
-    fn dir(&self) -> io::Result<Arc<OwnedFd>> {
-        let mut dir = self.dir.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(open) = &*dir {
-            return Ok(Arc::clone(open));
-        }
-        if let Some(parent) = self.path.parent()
-            && !parent.exists()
-        {
-            ensure_private_dir(parent).map_err(io::Error::other)?;
-        }
-        let open = Arc::new(ensure_private_dir(&self.path).map_err(io::Error::other)?);
-        *dir = Some(Arc::clone(&open));
-        Ok(open)
-    }
-
-    fn open_in(dir: &OwnedFd, name: &str) -> io::Result<Box<dyn LaneLogFile>> {
-        let flags = OFlag::O_CREAT
-            | OFlag::O_RDWR
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_CLOEXEC;
-        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
-        let file = File::from(openat(dir, name, flags, mode)?);
-        let stat = fstat(&file)?;
-        if !is_private_file(&stat) || has_extended_acl(&file)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{name} is not a private regular file with a single link"),
-            ));
-        }
-        let size = u64::try_from(stat.st_size).unwrap_or(0);
-        let complete = complete_len(&file, size)?;
-        if complete < size {
-            file.set_len(complete)?;
-        }
-        Ok(Box::new(OpenLog {
-            file,
-            size: complete,
-        }))
-    }
+fn attempt_id(name: &str) -> io::Result<Uuid> {
+    name.strip_suffix(".jsonl")
+        .and_then(canonical_transcript_id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name:?} is not a lane log file name"),
+            )
+        })
 }
 
 impl LaneLogFiles for LaneLogDir {
     fn open(&self, name: &str) -> io::Result<Box<dyn LaneLogFile>> {
-        match Self::open_in(self.dir()?.as_ref(), name) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                Self::open_in(self.dir()?.as_ref(), name)
-            }
-            opened => opened,
-        }
+        Ok(Box::new(self.0.open(attempt_id(name)?)?))
     }
 
     fn list(&self) -> io::Result<Vec<StoredLaneLog>> {
-        let dir = self.dir()?;
-        let names = read_dir_names_at(&dir, &self.path).map_err(io::Error::other)?;
-        let mut logs = Vec::with_capacity(names.len());
-        for name in names {
-            let Some(attempt_id) = name
-                .strip_suffix(".jsonl")
-                .and_then(|id| Uuid::try_parse(id).ok())
-                .filter(|&id| lane_log_file_name(id) == name)
-            else {
-                continue;
-            };
-            let stat = match fstatat(dir.as_ref(), name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                Err(Errno::ENOENT) => continue,
-                Err(err) => return Err(err.into()),
-            };
-            logs.push(StoredLaneLog {
-                attempt_id,
-                size: u64::try_from(stat.st_size).unwrap_or(0),
-                modified_ms: stat.st_mtime.saturating_mul(1000),
-            });
-        }
-        Ok(logs)
+        let stored = self.0.list()?;
+        Ok(stored
+            .into_iter()
+            .map(|log| StoredLaneLog {
+                attempt_id: log.id,
+                size: log.size,
+                modified_ms: log.modified_ms,
+            })
+            .collect())
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        match unlinkat(self.dir()?.as_ref(), name, UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(Errno::ENOENT) => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        self.0.remove(attempt_id(name)?)
     }
 }
 
-fn is_private_file(stat: &FileStat) -> bool {
-    let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-    let mode = Mode::from_bits_truncate(stat.st_mode);
-    kind == SFlag::S_IFREG
-        && mode == Mode::S_IRUSR | Mode::S_IWUSR
-        && stat.st_nlink == 1
-        && stat.st_uid == current_euid()
-}
-
-/// Length up to and including the last newline.
-fn complete_len(file: &File, size: u64) -> io::Result<u64> {
-    let mut end = size;
-    let mut block = Vec::new();
-    while end > 0 {
-        let start = end.saturating_sub(REPAIR_BLOCK_BYTES);
-        block.resize((end - start) as usize, 0);
-        file.read_exact_at(&mut block, start)?;
-        if let Some(at) = block.iter().rposition(|&b| b == b'\n') {
-            return Ok(start + at as u64 + 1);
-        }
-        end = start;
-    }
-    Ok(0)
-}
-
-struct OpenLog {
-    file: File,
-    size: u64,
-}
-
-impl LaneLogFile for OpenLog {
+impl LaneLogFile for TranscriptFile {
     fn size(&self) -> u64 {
-        self.size
+        TranscriptFile::size(self)
     }
 
     fn append(&mut self, record: &[u8]) -> io::Result<()> {
-        if let Err(error) = self.file.write_all_at(record, self.size) {
-            let _ = self.file.set_len(self.size);
-            return Err(error);
-        }
-        self.size += record.len() as u64;
-        Ok(())
+        TranscriptFile::append(self, record)
     }
 
     fn truncate(&mut self, size: u64) -> io::Result<()> {
-        if size < self.size {
-            self.file.set_len(size)?;
-            self.size = size;
-        }
-        Ok(())
+        TranscriptFile::truncate(self, size)
     }
 }
 
@@ -321,13 +212,15 @@ async fn blocking_io<T: Send + 'static>(
 mod tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::sync::Arc;
 
-    use foreman_protocol::observability::{CaptureStatus, GenerationExitCode};
+    use foreman_protocol::observability::{CaptureStatus, GenerationExitCode, lane_log_file_name};
     use foreman_runtime::LocalPosixRuntime;
     use foreman_store::lanes::{LaneCapability, SpawnedLaneActivation};
     use foreman_store::test_support::{TempStore, make_repo, new_generation, starting_lane};
     use foreman_store::{CaptureResult, GenerationExit, LaneTransition, PortLeaseRecord};
     use foreman_test_support::AtomicClock;
+    use nix::errno::Errno;
     use tempfile::TempDir;
 
     use super::*;
@@ -350,7 +243,7 @@ mod tests {
         let mode = |path: &PathBuf| fs::metadata(path).unwrap().mode() & 0o7777;
         assert_eq!((mode(&dir), mode(&dir.join(&name))), (0o700, 0o600));
 
-        let long = "x".repeat(REPAIR_BLOCK_BYTES as usize + 5);
+        let long = "x".repeat(64 * 1024 + 5);
         for (content, complete) in [
             ("one\ntwo\n".to_owned(), "one\ntwo\n"),
             ("one\n{\"cut".to_owned(), "one\n"),
@@ -419,17 +312,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_append_leaves_no_partial_record_behind() {
+    fn missing_parents_are_created_private_and_existing_ones_are_kept() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("log");
-        fs::write(&path, "one\n").unwrap();
-        let mut log = OpenLog {
-            file: File::open(&path).unwrap(),
-            size: 4,
-        };
-        assert!(log.append(b"two\n").is_err());
-        assert_eq!(log.size(), 4);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
+        let (logs, dir, name) = log_dir(&tmp);
+        let parent = dir.parent().unwrap();
+        let mode = || fs::metadata(parent).unwrap().mode() & 0o7777;
+        for _ in 0..2 {
+            logs.open(&name).unwrap();
+            assert_eq!(mode(), 0o700);
+            fs::remove_dir_all(parent).unwrap();
+        }
+        fs::create_dir(parent).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        logs.open(&name).unwrap();
+        assert_eq!(mode(), 0o755);
+    }
+
+    #[test]
+    fn only_canonical_log_names_are_opened_or_removed() {
+        let tmp = TempDir::new().unwrap();
+        let (logs, dir, _) = log_dir(&tmp);
+        let id = Uuid::from_u128(0xabc);
+        logs.open(&lane_log_file_name(id)).unwrap();
+        for name in [
+            id.to_string(),
+            format!("{}.jsonl", id.simple()),
+            format!("{}.jsonl", id.to_string().to_uppercase()),
+            format!("../{id}.jsonl"),
+            String::new(),
+        ] {
+            for refused in [logs.open(&name).map(drop), logs.remove(&name)] {
+                let kind = refused.unwrap_err().kind();
+                assert_eq!(kind, io::ErrorKind::InvalidInput, "{name}");
+            }
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]

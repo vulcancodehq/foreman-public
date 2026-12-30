@@ -40,6 +40,7 @@ pub struct StoredTranscript {
 #[derive(Debug)]
 pub struct TranscriptDir {
     path: PathBuf,
+    private_parent: bool,
     dir: Mutex<Option<Arc<OwnedFd>>>,
 }
 
@@ -47,14 +48,27 @@ impl TranscriptDir {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            private_parent: false,
             dir: Mutex::default(),
         }
+    }
+
+    /// Creates a missing parent at `0700` instead of `0755`. An existing one is left as it is.
+    pub fn with_private_parent(mut self) -> Self {
+        self.private_parent = true;
+        self
     }
 
     fn dir(&self) -> io::Result<Arc<OwnedFd>> {
         let mut dir = self.dir.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(open) = &*dir {
             return Ok(Arc::clone(open));
+        }
+        if self.private_parent
+            && let Some(parent) = self.path.parent()
+            && !parent.exists()
+        {
+            ensure_private_dir(parent).map_err(io::Error::other)?;
         }
         let open = Arc::new(ensure_private_dir(&self.path).map_err(io::Error::other)?);
         *dir = Some(Arc::clone(&open));
@@ -190,6 +204,15 @@ impl TranscriptFile {
             return Err(error);
         }
         self.size += record.len() as u64;
+        Ok(())
+    }
+
+    /// Cuts the transcript back to `size`, the end of an earlier record. Never extends it.
+    pub fn truncate(&mut self, size: u64) -> io::Result<()> {
+        if size < self.size {
+            self.file.set_len(size)?;
+            self.size = size;
+        }
         Ok(())
     }
 }

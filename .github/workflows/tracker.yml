@@ -60,6 +60,7 @@ jobs:
               kill "$pid" 2>/dev/null || true
               wait "$pid" 2>/dev/null || true
             fi
+            chmod -R -- u+w "$tmp" 2>/dev/null || true
             rm -rf "$tmp"
           }
           trap cleanup EXIT

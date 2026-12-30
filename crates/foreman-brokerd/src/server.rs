@@ -33,7 +33,8 @@ use crate::policy::{
 };
 use crate::secrets::BrokerSecrets;
 use crate::traits::{
-    GitHubTokenIssuer, RateLimitReporter, TokenIssueRequest, TokenIssuer, TokenKind,
+    GitHubTokenIssuer, RateLimitReporter, TokenIssueError, TokenIssueRequest, TokenIssuer,
+    TokenKind,
 };
 
 pub use foreman_protocol::{
@@ -531,12 +532,38 @@ fn map_app_error(error: ResolveAppError) -> RpcError {
     }
 }
 
+fn is_qa_repo_inaccessible(kind: TokenKind, error: &TokenIssueError) -> bool {
+    let (
+        TokenKind::Qa,
+        TokenIssueError::Upstream {
+            status: Some(422),
+            message,
+        },
+    ) = (kind, error)
+    else {
+        return false;
+    };
+    message
+        .strip_prefix("GitHub API error (HTTP 422): ")
+        .is_some_and(|reason| {
+            let reason = reason.trim().trim_end_matches('.');
+            reason.eq_ignore_ascii_case("repository not accessible")
+                || reason.eq_ignore_ascii_case(
+                    "There is at least one repository that does not exist or is not accessible to the parent installation",
+                )
+        })
+}
+
+fn log_qa_repo_inaccessible(repo: &str, message: &str) {
+    tracing::debug!(kind = TokenKind::Qa.as_str(), repo, error = %message, "token minting failed");
+}
+
 fn token_response(
     id: Uuid,
     kind: TokenKind,
     repo: &str,
     app_id: u64,
-    issued: Result<crate::traits::IssuedToken, crate::traits::TokenIssueError>,
+    issued: Result<crate::traits::IssuedToken, TokenIssueError>,
 ) -> RpcResponse {
     let token = match issued {
         Ok(token) => token,
@@ -546,7 +573,11 @@ fn token_response(
             } else {
                 error.to_string()
             };
-            tracing::error!(kind = kind.as_str(), repo, error = %message, "token minting failed");
+            if is_qa_repo_inaccessible(kind, &error) {
+                log_qa_repo_inaccessible(repo, &message);
+            } else {
+                tracing::error!(kind = kind.as_str(), repo, error = %message, "token minting failed");
+            }
             return RpcResponse::err(id, RpcError::new(ERR_TOKEN_ISSUE_FAILED, message));
         }
     };
@@ -833,6 +864,83 @@ impl From<BrokerServerLimits> for UnixRpcServerConfig {
             read_timeout: limits.frame_read_timeout,
             write_timeout: limits.frame_write_timeout,
             ..UnixRpcServerConfig::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct LevelLog(Arc<Mutex<Vec<Level>>>);
+
+    impl tracing::Subscriber for LevelLog {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "foreman_brokerd::server"
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn only_inaccessible_qa_repositories_are_logged_below_error() {
+        const NOT_ACCESSIBLE: &str = "Repository not accessible";
+        const NOT_IN_INSTALLATION: &str = "There is at least one repository that does not exist or is not accessible to the parent installation.";
+        const NOT_GRANTED: &str = "The permissions requested are not granted to this installation.";
+
+        for (kind, status, reason, level) in [
+            (TokenKind::Qa, 422, NOT_ACCESSIBLE, Level::DEBUG),
+            (TokenKind::Qa, 422, NOT_IN_INSTALLATION, Level::DEBUG),
+            (TokenKind::Qa, 422, NOT_GRANTED, Level::ERROR),
+            (TokenKind::Qa, 404, NOT_ACCESSIBLE, Level::ERROR),
+            (TokenKind::Qa, 500, "Server Error", Level::ERROR),
+            (TokenKind::Reviewer, 422, NOT_ACCESSIBLE, Level::ERROR),
+            (TokenKind::Lane, 422, NOT_IN_INSTALLATION, Level::ERROR),
+            (TokenKind::ControlPlane, 422, NOT_ACCESSIBLE, Level::ERROR),
+            (TokenKind::QaEvidenceRead, 422, NOT_ACCESSIBLE, Level::ERROR),
+        ] {
+            let issued = Err(TokenIssueError::Upstream {
+                status: Some(status),
+                message: GitHubError::Api {
+                    status,
+                    message: reason.to_owned(),
+                    body: None,
+                }
+                .to_string(),
+            });
+            let log = LevelLog::default();
+            let response = tracing::subscriber::with_default(log.clone(), || {
+                token_response(Uuid::nil(), kind, "acme/widgets", 1, issued)
+            });
+
+            let message = if kind == TokenKind::ControlPlane {
+                "control-plane token minting failed".to_owned()
+            } else {
+                format!(
+                    "upstream GitHub token minting failed (status Some({status})): GitHub API error (HTTP {status}): {reason}"
+                )
+            };
+            assert_eq!(
+                response.error(),
+                Some(&RpcError::new(ERR_TOKEN_ISSUE_FAILED, message))
+            );
+            assert_eq!(
+                *log.0.lock().unwrap(),
+                [level],
+                "{kind:?} {status} {reason}"
+            );
         }
     }
 }

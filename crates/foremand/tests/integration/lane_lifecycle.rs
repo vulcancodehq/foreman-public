@@ -1006,6 +1006,78 @@ async fn launch_git_cow_full_lifecycle_park_resume_verify_and_reconcile_tracked(
 }
 
 #[tokio::test]
+async fn git_cow_launch_ignores_an_inherited_git_repository_and_its_hooks() {
+    const ORIGIN: &str = "FOREMAN_TEST_INHERITED_GIT_ORIGIN";
+    const LAUNCHED: &str = "launched";
+    if let Some(origin) = std::env::var_os(ORIGIN) {
+        let origin = PathBuf::from(origin);
+        let sha = run_git(&origin, &["rev-parse", "main"]);
+        let tmp = TempDir::new().unwrap();
+        let (h, _, _) = start_env(tmp.path(), true, 50_000).await;
+        register_repo(h.socket_path(), origin.to_str(), &sha, CFG_YAML).await;
+        put_issue(&h, ready_issue(10, &sha, &["src/a.rs"])).await;
+        let lane = launch_one(h.socket_path(), 10).await;
+        let workspace = PathBuf::from(jstr(&lane, "workspace_path"));
+        assert_eq!(run_git(&workspace, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(run_git(&workspace, &["status", "--porcelain"]), "");
+        h.shutdown().await.unwrap();
+        fs::write(origin.with_file_name(LAUNCHED), "").unwrap();
+        return;
+    }
+
+    let (origin, _) = create_bare_origin();
+    let external = TestGitRepo::empty();
+    external.commit_file("external.txt", b"external\n", "external");
+    let git_dir = external.work_dir.join(".git");
+    let hook_ran = external.root().join("hook-ran");
+    external.write_exec_file(
+        ".git/hooks/reference-transaction",
+        format!("#!/bin/sh\n: > '{}'\n", hook_ran.display()).as_bytes(),
+    );
+    let template = external.root().join("template");
+    fs::create_dir(&template).unwrap();
+    std::os::unix::fs::symlink(git_dir.join("hooks"), template.join("hooks")).unwrap();
+    let state = || {
+        (
+            external.git(&["for-each-ref"]),
+            ["HEAD", "config", "index"].map(|file| fs::read(git_dir.join(file)).unwrap()),
+        )
+    };
+    let before = state();
+    let name = module_path!().split_once("::").unwrap().1;
+    let mut failures = Vec::new();
+    for inherited in [
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &external.work_dir)][..],
+        &[("GIT_TEMPLATE_DIR", &template)],
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{name}::git_cow_launch_ignores_an_inherited_git_repository_and_its_hooks"
+                ),
+            ])
+            .env(ORIGIN, &origin.bare_dir)
+            .envs(inherited.iter().copied())
+            .output()
+            .unwrap();
+        let variable = inherited[0].0;
+        let launched = fs::remove_file(origin.root().join(LAUNCHED)).is_ok();
+        if !output.status.success() || !launched {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            failures.push(format!("{variable}: launch failed: {stdout}"));
+        }
+        if hook_ran.exists() {
+            failures.push(format!("{variable}: an inherited hook ran"));
+        }
+        if state() != before {
+            failures.push(format!("{variable}: the external repository changed"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
 async fn watch_tick_reports_attempt_age_once_with_recent_duration_and_pr_evidence() {
     let tmp = TempDir::new().unwrap();
     let clock = AtomicClock::arc(T0);

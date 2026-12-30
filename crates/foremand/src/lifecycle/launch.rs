@@ -2120,21 +2120,32 @@ fn isolated_git(cwd: &Path, args: &[&str]) -> StdCommand {
     let mut command = StdCommand::new("git");
     command
         .current_dir(cwd)
+        .env_clear()
+        .envs(
+            ["PATH", "HOME", "TMPDIR"]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+        )
         .envs([
+            ("LC_ALL", "C"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_ATTR_NOSYSTEM", "1"),
             ("GIT_NO_REPLACE_OBJECTS", "1"),
             ("GIT_TERMINAL_PROMPT", "0"),
         ])
         .stdin(Stdio::null())
+        .args(["-c", "core.hooksPath=/dev/null"])
         .args(args);
     command
 }
 
 #[cfg(test)]
 mod tests {
+    use foreman_git::BaseTreeManager;
     use foreman_runtime::LocalPosixRuntime;
     use foreman_store::test_support::{TempStore, starting_lane};
-    use foreman_test_support::FixedClock;
+    use foreman_test_support::{FixedClock, TestGitRepo};
 
     use crate::{DaemonCore, InMemoryBrokerClient, LaneIdentityPolicy, SidecarEndpoints};
 
@@ -2268,5 +2279,60 @@ mod tests {
         let minted = lifecycle.mint_lane_cap(&lane, attempt_id).await.unwrap();
 
         assert_eq!(minted.claims.exp_unix, now + ttl_secs);
+    }
+
+    #[test]
+    fn isolated_git_skips_repository_hooks() {
+        let repo = TestGitRepo::empty();
+        repo.commit_file("README.md", b"base\n", "base");
+        repo.write_exec_file(
+            ".git/hooks/reference-transaction",
+            b"#!/bin/sh\n: > \"$0.ran\"\n",
+        );
+
+        let status = isolated_git(&repo.work_dir, &["update-ref", "refs/heads/probe", "HEAD"])
+            .status()
+            .unwrap();
+
+        assert!(status.success());
+        assert!(
+            !repo
+                .work_dir
+                .join(".git/hooks/reference-transaction.ran")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_launch_checkout_keeps_its_workspace_only_when_git_succeeds() {
+        let repo = TestGitRepo::empty();
+        let base_sha = repo.commit_file("README.md", b"base\n", "base");
+        repo.push_ref("main");
+        let root = repo.root().canonicalize().unwrap();
+        let base_tree = root.join("base");
+        let workspaces = root.join("workspaces");
+        fs::create_dir(&base_tree).unwrap();
+        fs::create_dir(&workspaces).unwrap();
+
+        for (name, sha, succeeds) in [("ready", base_sha, true), ("failed", "0".repeat(40), false)]
+        {
+            let context = GitCowContext {
+                mirror_path: root.join("origin.git"),
+                base_tree: base_tree.clone(),
+                _base_pin: BaseTreeManager::new(&root)
+                    .pin_base_tree(&RepoSlug::parse("acme/app").unwrap(), &sha)
+                    .unwrap(),
+                base_sha: sha,
+                origin_url: "https://github.com/acme/app.git".to_owned(),
+                base_cache_hit: true,
+                base_refresh: Duration::ZERO,
+            };
+            let workspace = workspaces.join(name);
+
+            let result = clone_launch_checkout(&context, &workspace, &workspaces);
+
+            assert_eq!(result.is_ok(), succeeds, "{name}: {result:?}");
+            assert_eq!(workspace.exists(), succeeds, "{name}");
+        }
     }
 }

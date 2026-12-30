@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use foreman_contract::config::parse_config;
@@ -11,7 +11,7 @@ use foreman_store::tracker::PullEffects;
 use foreman_store::{PullRecord, RepoRecord};
 use tracing::warn;
 
-use crate::error::ForemandResult;
+use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::GitHubGateway;
 use crate::snapshot_builder::{
     StoredReview, active_change_request, normalize_check_state, summarize_reviews,
@@ -353,19 +353,10 @@ impl ChecksUpdate {
             .find(|(_, required)| *required)
             .or_else(|| first.map(|check| (check.name.as_str(), false)))
             .map(|(name, required)| (name.to_owned(), required));
-        let gates_for = |checks: &[DeltaCheckRun]| {
-            required_verification_gates(
-                &required,
-                &pr.head_sha,
-                checks
-                    .iter()
-                    .map(|check| (check.name.as_str(), check.state.as_str())),
-            )
-        };
-        let current_gates = gates_for(&current);
+        let current_gates = required_gates(pr, &required, &current);
         let passed = !current_gates.is_empty()
             && all_gates_passed(&current_gates)
-            && !all_gates_passed(&gates_for(&previous));
+            && !all_gates_passed(&required_gates(pr, &required, &previous));
         Ok(Self {
             json: serde_json::to_string(&current)?,
             transitions: CheckTransitions {
@@ -376,6 +367,51 @@ impl ChecksUpdate {
             gates: current_gates,
         })
     }
+}
+
+fn required_gates(
+    pr: &PullRecord,
+    required: &[String],
+    checks: &[DeltaCheckRun],
+) -> Vec<GateStatus> {
+    required_verification_gates(
+        required,
+        &pr.head_sha,
+        checks
+            .iter()
+            .map(|check| (check.name.as_str(), check.state.as_str())),
+    )
+}
+
+fn failed_gate(pr: &PullRecord, check_name: &str) -> GateStatus {
+    GateStatus {
+        gate: VerificationGate::from_check_name(check_name),
+        head_sha: Some(pr.head_sha.clone()),
+        state: GateState::Failed,
+        lacks: Vec::new(),
+        artifacts_url: None,
+    }
+}
+
+/// The required gates of the stored head. Without configured required checks, only failed checks
+/// are returned, so an empty list never means that every check passed.
+pub(crate) fn pull_verification_gates(
+    pr: &PullRecord,
+    required: &[String],
+) -> ForemandResult<Vec<GateStatus>> {
+    let checks = decode_stored_checks(&pr.checks_json)?;
+    if !required.is_empty() {
+        return Ok(required_gates(pr, required, &checks));
+    }
+    let failed: BTreeSet<_> = checks
+        .iter()
+        .filter(|check| check_gate_state(&check.state) == GateState::Failed)
+        .map(|check| check.name.as_str())
+        .collect();
+    Ok(failed
+        .into_iter()
+        .map(|name| failed_gate(pr, name))
+        .collect())
 }
 
 fn passing_pair_review(check: &DeltaCheckRun) -> bool {
@@ -469,13 +505,7 @@ fn verification_events(
                 .iter()
                 .any(|status| status.gate.check_name == *check_name)
             {
-                gates.push(GateStatus {
-                    gate: VerificationGate::from_check_name(check_name),
-                    head_sha: Some(pr.head_sha.clone()),
-                    state: GateState::Failed,
-                    lacks: Vec::new(),
-                    artifacts_url: None,
-                });
+                gates.push(failed_gate(pr, check_name));
             }
             events.push(WatchEvent::CheckFailed {
                 repo: pr.repo.clone(),
@@ -517,17 +547,18 @@ fn verification_events(
     (events, wake_reasons)
 }
 
+fn decode_stored_checks(raw: &str) -> serde_json::Result<Vec<DeltaCheckRun>> {
+    serde_json::from_str(raw).map(normalize_checks)
+}
+
 fn parse_stored_checks(raw: &str) -> Vec<DeltaCheckRun> {
     if raw.trim().is_empty() {
         return Vec::new();
     }
-    match serde_json::from_str(raw) {
-        Ok(checks) => normalize_checks(checks),
-        Err(err) => {
-            warn!(error = %err, "failed to deserialize pulls.checks_json");
-            Vec::new()
-        }
-    }
+    decode_stored_checks(raw).unwrap_or_else(|err| {
+        warn!(error = %err, "failed to deserialize pulls.checks_json");
+        Vec::new()
+    })
 }
 
 fn normalize_checks(mut checks: Vec<DeltaCheckRun>) -> Vec<DeltaCheckRun> {
@@ -620,12 +651,17 @@ pub fn is_required_check(repo: &RepoRecord, name: &str) -> bool {
     check_required(&required_checks(repo), name)
 }
 
+pub(crate) fn decode_required_checks(repo: &RepoRecord) -> ForemandResult<Vec<String>> {
+    let raw = repo.config_yaml.as_deref().unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = parse_config(raw).map_err(|err| ForemandError::Plan(err.to_string()))?;
+    Ok(config.merge.required_checks)
+}
+
 pub(crate) fn required_checks(repo: &RepoRecord) -> Vec<String> {
-    repo.config_yaml
-        .as_deref()
-        .and_then(|raw| parse_config(raw).ok())
-        .map(|config| config.merge.required_checks)
-        .unwrap_or_default()
+    decode_required_checks(repo).unwrap_or_default()
 }
 
 fn check_required(required: &[String], name: &str) -> bool {

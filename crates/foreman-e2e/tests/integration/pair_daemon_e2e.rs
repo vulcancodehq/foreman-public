@@ -40,6 +40,8 @@ use foremand::RegisterRepoInput;
 use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::copy_bidirectional;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
@@ -1047,5 +1049,219 @@ fn land_cursor_anchoring_typed_events_and_lane_socket_against_real_foremand() {
             (EXIT_USAGE_OR_ERROR, Some(ERR_FORBIDDEN)),
             "`pair {cmdline}`: {err}"
         );
+    }
+}
+
+fn seed_pull(f: &InProcessForemand, number: u64, state: &str, head: &str, checks: &Value) {
+    let pull = serde_json::from_value(json!({
+        "repo": "acme/app", "number": number, "head_sha": head, "base_sha": "b".repeat(40),
+        "merge_base_sha": null, "branch": format!("fix/{number}"), "state": state,
+        "draft": false, "auto_merge": false, "mergeable_local": "unknown",
+        "conflicting_files": null, "checks_json": checks.to_string(), "reviews_json": "[]",
+        "closing_issues": [], "updated_at": f.now_unix(),
+    }))
+    .unwrap();
+    f.block_on(f.daemon().core().store.upsert_pull(pull))
+        .unwrap();
+}
+
+fn register_repo_requiring_ci(f: &InProcessForemand) {
+    f.block_on(f.daemon().core().register_repo(RegisterRepoInput {
+        repo: "acme/app".into(),
+        default_branch: Some("main".into()),
+        default_sha: Some("b".repeat(40)),
+        config_yaml: Some("contract: 2\nareas: [core]\nmerge:\n  required_checks: [CI]\n".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+}
+
+#[test]
+fn watch_without_since_seq_exits_immediately_when_the_head_is_already_settled() {
+    let f = InProcessForemand::start();
+    register_repo_requiring_ci(&f);
+    let head = "a".repeat(40);
+    let merge_sha = "c".repeat(40);
+    let ci = |state: &str| json!([{ "name": "CI", "state": state }]);
+    seed_pull(&f, 301, "open", &head, &ci("SUCCESS"));
+    seed_pull(&f, 302, "open", &head, &ci("FAILURE"));
+    seed_pull(&f, 303, "merged", &head, &ci("SUCCESS"));
+    seed_pull(&f, 304, "closed", &head, &ci("SUCCESS"));
+    seed_pull(&f, 305, "merged", &"d".repeat(40), &ci("SUCCESS"));
+    seed_pull(&f, 306, "open", &head, &json!([{ "name": "CI" }]));
+    seed_pull(&f, 307, "merged", &head, &ci("SUCCESS"));
+    emit_watch_events(
+        &f,
+        [(303, merge_sha.clone()), (307, head.to_uppercase())].map(|(pr_number, sha)| {
+            WatchEvent::PrMerged {
+                repo: "acme/app".into(),
+                issue: None,
+                pr_number,
+                merge_sha: Some(sha),
+                ts_unix: f.now_unix(),
+            }
+        }),
+    );
+    let env = [("FOREMAN_SOCKET", f.socket_path.to_str().unwrap())];
+    let merged = Some(merge_sha.as_str());
+    let failures: Vec<_> = [
+        ("wait-checks", 301, EXIT_OK, "passed", None),
+        ("wait-checks", 302, EXIT_FINDINGS, "checks_failed", None),
+        ("wait-checks", 303, EXIT_OK, "passed", merged),
+        ("wait-checks", 304, 9, "closed", None),
+        ("wait-checks", 305, 3, "head_changed", None),
+        ("wait-checks", 306, EXIT_USAGE_OR_ERROR, "", None),
+        ("land", 302, 5, "checks_failed", None),
+        ("land", 303, EXIT_OK, "merged", merged),
+        ("land", 304, 9, "closed", None),
+        ("land", 305, 6, "head_changed", None),
+        ("land", 307, EXIT_OK, "merged", None),
+    ]
+    .into_iter()
+    .filter_map(|(sub, pr, exit, outcome, merge_sha)| {
+        let cmdline =
+            format!("--json {sub} --repo acme/app --pr {pr} --head {head} --timeout-secs 1");
+        let (code, value, err) = run_pair_json(&cmdline, &[], &env);
+        let reported = value["outcome"].as_str().unwrap_or_default();
+        let settled = (code, reported, value["merge_sha"].as_str()) == (exit, outcome, merge_sha);
+        (!settled).then(|| format!("{sub} #{pr}: exit={code} {value} {err}"))
+    })
+    .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn watch_replays_a_transition_between_the_state_read_and_the_subscription() {
+    let f = InProcessForemand::start();
+    register_repo_requiring_ci(&f);
+    let head = "a".repeat(40);
+    let pending = json!([{ "name": "CI", "state": "PENDING" }]);
+    let tmp = TempDir::new().unwrap();
+    let transitions = [
+        (
+            "wait-checks",
+            311,
+            WatchEvent::ChecksPassed {
+                repo: "acme/app".into(),
+                pr_number: 311,
+                head_sha: head.clone(),
+                gates: Vec::new(),
+                ts_unix: f.now_unix(),
+            },
+            "passed",
+        ),
+        (
+            "land",
+            312,
+            WatchEvent::PrMerged {
+                repo: "acme/app".into(),
+                issue: None,
+                pr_number: 312,
+                merge_sha: None,
+                ts_unix: f.now_unix(),
+            },
+            "merged",
+        ),
+    ];
+    for (sub, pr, transition, outcome) in transitions {
+        seed_pull(&f, pr, "open", &head, &pending);
+        let proxy_path = tmp.path().join(format!("{pr}.sock"));
+        let cmdline =
+            format!("--json {sub} --repo acme/app --pr {pr} --head {head} --timeout-secs 10");
+        let out = f.block_on(async {
+            let listener = UnixListener::bind(&proxy_path).unwrap();
+            let proxy = async {
+                let mut transition = Some(transition);
+                for subscribing in [false, true] {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    if subscribing && let Some(event) = transition.take() {
+                        f.daemon().core().emit_event(event).await.unwrap();
+                    }
+                    let mut daemon = UnixStream::connect(&f.socket_path).await.unwrap();
+                    let _ = copy_bidirectional(&mut client, &mut daemon).await;
+                }
+                std::future::pending().await
+            };
+            let args = cmdline.clone();
+            let socket = proxy_path.to_str().unwrap().to_owned();
+            let pair = tokio::task::spawn_blocking(move || {
+                let args: Vec<_> = args.split_whitespace().collect();
+                run_pair(&args, &[("FOREMAN_SOCKET", &socket)])
+            });
+            tokio::select! {
+                out = pair => out.unwrap(),
+                () = proxy => unreachable!(),
+            }
+        });
+        let (code, value, err) = parse_pair_json(&cmdline, out);
+        assert_eq!(
+            (code, value["outcome"].as_str()),
+            (EXIT_OK, Some(outcome)),
+            "{sub}: {value} {err}"
+        );
+    }
+}
+
+#[test]
+fn explicit_since_seq_replays_only_later_events_despite_settled_state() {
+    let f = InProcessForemand::start();
+    register_repo_requiring_ci(&f);
+    let head = "a".repeat(40);
+    seed_pull(
+        &f,
+        321,
+        "open",
+        &head,
+        &json!([{ "name": "CI", "state": "FAILURE" }]),
+    );
+    let failed = WatchEvent::CheckFailed {
+        repo: "acme/app".into(),
+        pr_number: Some(321),
+        check_name: "CI".into(),
+        head_sha: head.clone(),
+        gates: Vec::new(),
+        ts_unix: f.now_unix(),
+    };
+    let seq = f
+        .block_on(f.daemon().core().emit_event(failed))
+        .unwrap()
+        .seq;
+    let env = [("FOREMAN_SOCKET", f.socket_path.to_str().unwrap())];
+    let (code, value, err) = run_pair_with_live_events(
+        &f,
+        &format!(
+            "--json wait-checks --repo acme/app --pr 321 --head {head} --since-seq {seq} --timeout-secs 20"
+        ),
+        &env,
+        [WatchEvent::ChecksPassed {
+            repo: "acme/app".into(),
+            pr_number: 321,
+            head_sha: head.clone(),
+            gates: Vec::new(),
+            ts_unix: f.now_unix(),
+        }],
+    );
+    assert_eq!(
+        (code, value["outcome"].as_str()),
+        (EXIT_OK, Some("passed")),
+        "{err}"
+    );
+}
+
+#[test]
+fn watch_never_subscribes_after_a_failed_or_malformed_state_read() {
+    for (sub, response) in [
+        ("wait-checks", Err(RpcError::new(ERR_FORBIDDEN, "refused"))),
+        ("land", Ok(json!({}))),
+    ] {
+        let server = MockRpcServer::start("foremand.sock", move |_, _| response.clone());
+        let env = [("FOREMAN_SOCKET", server.socket_path.to_str().unwrap())];
+        let cmdline = format!("--json {sub} --repo acme/app --pr 7 --timeout-secs 5");
+        let (code, value, err) = run_pair_json(&cmdline, &[], &env);
+        assert_eq!(code, EXIT_USAGE_OR_ERROR, "{sub}: {value} {err}");
+        let ops: Vec<_> = (server.captured.lock().unwrap().iter())
+            .map(|(op, _)| op.clone())
+            .collect();
+        assert_eq!(ops, ["pr.status"], "{sub}");
     }
 }

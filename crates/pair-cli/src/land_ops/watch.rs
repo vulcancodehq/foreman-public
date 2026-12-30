@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    EXIT_TIMEOUT, LandArgs, LandOutcome, PrWatchArgs, PrWatchCtx, WaitChecksArgs, WatchMode,
-    evaluate_pr_chunk,
+    EXIT_TIMEOUT, LandArgs, LandOutcome, PrStatus, PrWatchArgs, PrWatchCtx, WaitChecksArgs,
+    WatchMode, evaluate_pr_chunk,
 };
 use crate::local::launcher_limits;
 use crate::rpc_client::{SocketKind, StreamControl, map_rpc_error, trim_secret};
@@ -45,13 +45,35 @@ fn call_foremand_unary(
     cfg.call_secret(SocketKind::Foremand, op, Value::Object(params), cap)
 }
 
-fn query_event_cursor(cfg: &GlobalRpcConfig<'_>, repo: &str) -> Result<u64, CliError> {
+fn read_pr_status(cfg: &GlobalRpcConfig<'_>, ctx: &PrWatchCtx<'_>) -> Result<PrStatus, CliError> {
     let cap = optional_lane_cap();
-    let params = serde_json::Map::from_iter([("repo".into(), json!(repo))]);
-    let res = call_foremand_unary(cfg, "status", params, cap.as_ref())?;
-    res.get("event_cursor")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CliError::runtime("foremand status response missing valid event_cursor"))
+    let params = serde_json::Map::from_iter([
+        ("repo".into(), json!(ctx.repo)),
+        ("pr".into(), json!(ctx.pr)),
+    ]);
+    let res = call_foremand_unary(cfg, "pr.status", params, cap.as_ref())?;
+    PrStatus::parse(ctx, &res).map_err(|reason| {
+        CliError::runtime(format!("invalid foremand pr.status response: {reason}"))
+    })
+}
+
+fn watch_pr(
+    cfg: &GlobalRpcConfig<'_>,
+    ctx: PrWatchCtx<'_>,
+    since_seq: Option<u64>,
+    timeout: Duration,
+) -> Result<i32, CliError> {
+    let since_seq = match since_seq {
+        Some(seq) => seq,
+        None => {
+            let status = read_pr_status(cfg, &ctx)?;
+            if let Some(settled) = status.settled_outcome(&ctx) {
+                return emit_outcome(cfg, &settled);
+            }
+            status.event_cursor
+        }
+    };
+    watch_pr_events(cfg, ctx, since_seq, timeout)
 }
 
 fn watch_pr_events(
@@ -102,20 +124,24 @@ fn watch_pr_events(
         }
     };
 
-    let _ = emit_json_or(cfg.json, &final_outcome, || {
+    emit_outcome(cfg, &final_outcome)
+}
+
+fn emit_outcome(cfg: &GlobalRpcConfig<'_>, outcome: &LandOutcome) -> Result<i32, CliError> {
+    let _ = emit_json_or(cfg.json, outcome, || {
         let mut line = format!(
             "{} {}#{} (exit={})",
-            final_outcome.outcome, final_outcome.repo, final_outcome.pr, final_outcome.exit
+            outcome.outcome, outcome.repo, outcome.pr, outcome.exit
         );
-        if let Some(ref c) = final_outcome.failed_check {
+        if let Some(ref c) = outcome.failed_check {
             line.push_str(&format!(" check={c:?}"));
         }
-        if let Some(ref s) = final_outcome.merge_sha {
+        if let Some(ref s) = outcome.merge_sha {
             line.push_str(&format!(" merge_sha={s}"));
         }
         line
     })?;
-    Ok(final_outcome.exit)
+    Ok(outcome.exit)
 }
 
 fn validate_pr_target(t: &PrWatchArgs) -> Result<(Option<String>, Duration), CliError> {
@@ -142,10 +168,6 @@ pub fn run_land(cfg: &GlobalRpcConfig<'_>, args: &LandArgs) -> Result<i32, CliEr
             "--attempt-id and --issue require --park-armed",
         ));
     }
-    let since_seq = match t.since_seq {
-        Some(seq) => seq,
-        None => query_event_cursor(cfg, &t.repo)?,
-    };
     let ctx = PrWatchCtx {
         repo: &t.repo,
         pr: t.pr,
@@ -154,7 +176,7 @@ pub fn run_land(cfg: &GlobalRpcConfig<'_>, args: &LandArgs) -> Result<i32, CliEr
             expected_base_ref: args.base_ref.as_deref(),
         },
     };
-    watch_pr_events(cfg, ctx, since_seq, timeout)
+    watch_pr(cfg, ctx, t.since_seq, timeout)
 }
 
 fn run_park_armed(cfg: &GlobalRpcConfig<'_>, args: &LandArgs) -> Result<i32, CliError> {
@@ -213,15 +235,11 @@ fn run_park_armed(cfg: &GlobalRpcConfig<'_>, args: &LandArgs) -> Result<i32, Cli
 pub fn run_wait_checks(cfg: &GlobalRpcConfig<'_>, args: &WaitChecksArgs) -> Result<i32, CliError> {
     let t = &args.target;
     let (expected_head, timeout) = validate_pr_target(t)?;
-    let since_seq = match t.since_seq {
-        Some(seq) => seq,
-        None => query_event_cursor(cfg, &t.repo)?,
-    };
     let ctx = PrWatchCtx {
         repo: &t.repo,
         pr: t.pr,
         expected_head: expected_head.as_deref(),
         mode: WatchMode::WaitChecks,
     };
-    watch_pr_events(cfg, ctx, since_seq, timeout)
+    watch_pr(cfg, ctx, t.since_seq, timeout)
 }

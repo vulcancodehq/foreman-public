@@ -20,9 +20,9 @@ use foreman_protocol::{
     parse_empty_params, resolve_lane_selector,
 };
 use foreman_runtime::StopAction;
-use foreman_store::snapshots::{RepoSnapshot, StatusSnapshot};
+use foreman_store::snapshots::{PullStatusSnapshot, RepoSnapshot, StatusSnapshot};
 use foreman_store::{LaneRecord, NoticeRecord, RateLimitRecord, RepoRecord, is_active_lane_state};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::warn;
@@ -42,6 +42,7 @@ use crate::error::{
     ERR_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_NOT_IMPLEMENTED, ForemandError,
     ForemandResult,
 };
+use crate::ingress::{decode_required_checks, pull_verification_gates};
 use crate::lifecycle::{LaneLifecycle, ResumeLaneRequest};
 use crate::measure::dispatch_measure_unary;
 use crate::ops::dispatch_parity_unary;
@@ -444,6 +445,7 @@ async fn dispatch_by_namespace(
         "slot" => return handle_slot_unary(core, op, params, None).await,
         "quota" | "route" => return handle_governor_unary(core, op, params).await,
         "launch" => return handle_launch_queue(lifecycle, op, params).await,
+        "pr" => return handle_pr(core, op, params).await,
         "tracker" => dispatch_tracker_unary(core, lifecycle, op, params).await,
         "refine" => dispatch_refine(core, op, params).await,
         "measure" => Box::pin(dispatch_measure_unary(core, op, params)).await,
@@ -915,6 +917,56 @@ fn status_lanes(
             entry
         })
         .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrStatusParams {
+    repo: String,
+    pr: u64,
+}
+
+async fn handle_pr(core: &DaemonCore, op: &str, params: Value) -> Result<Value, RpcError> {
+    if op != "pr.status" {
+        return Err(unknown_op(op));
+    }
+    let p: PrStatusParams = parse(params)?;
+    let repo = norm_repo(&p.repo).map_err(map_err)?;
+    let snapshot = core
+        .store
+        .load_pull_status_snapshot_tx(&repo, p.pr, None)
+        .await
+        .map_err(|err| map_err(err.into()))?;
+    pr_status_json(&repo, p.pr, snapshot).map_err(map_err)
+}
+
+pub(super) fn pr_status_json(
+    repo: &str,
+    pr: u64,
+    snapshot: PullStatusSnapshot,
+) -> ForemandResult<Value> {
+    let required = decode_required_checks(&snapshot.repo)?;
+    let Some(pull) = snapshot.pull else {
+        return Ok(json!({
+            "found": false,
+            "repo": repo,
+            "pr": pr,
+            "event_cursor": snapshot.event_cursor,
+        }));
+    };
+    let mut status = json!({
+        "found": true,
+        "repo": repo,
+        "pr": pr,
+        "state": pull.state.to_ascii_lowercase(),
+        "head_sha": pull.head_sha,
+        "gates": pull_verification_gates(&pull, &required)?,
+        "event_cursor": snapshot.event_cursor,
+    });
+    if let Some(merge_sha) = snapshot.merge_sha {
+        status["merge_sha"] = json!(merge_sha);
+    }
+    Ok(status)
 }
 
 async fn handle_status(

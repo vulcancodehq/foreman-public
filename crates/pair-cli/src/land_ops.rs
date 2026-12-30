@@ -146,6 +146,126 @@ impl PrWatchCtx<'_> {
     }
 }
 
+#[derive(Deserialize)]
+struct PrStatusHeader {
+    repo: String,
+    pr: u64,
+    found: bool,
+    event_cursor: u64,
+}
+
+#[derive(Deserialize)]
+struct PullStatus {
+    state: PullState,
+    head_sha: String,
+    gates: Vec<GateStatus>,
+    #[serde(default)]
+    merge_sha: Option<String>,
+}
+
+impl PullStatus {
+    fn require_consistent_gate_heads(&self) -> Result<(), String> {
+        for status in &self.gates {
+            let consistent = match &status.head_sha {
+                Some(head) => head.eq_ignore_ascii_case(&self.head_sha),
+                None => {
+                    self.head_sha.is_empty()
+                        || matches!(status.state, GateState::Pending | GateState::Waived)
+                }
+            };
+            if !consistent {
+                return Err(format!(
+                    "{:?} gate {} is for head {:?}, not {:?}",
+                    status.state, status.gate.check_name, status.head_sha, self.head_sha
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PullState {
+    Open,
+    Closed,
+    Merged,
+}
+
+struct PrStatus {
+    event_cursor: u64,
+    pull: Option<PullStatus>,
+}
+
+impl PrStatus {
+    fn parse(ctx: &PrWatchCtx<'_>, response: &Value) -> Result<Self, String> {
+        let header = PrStatusHeader::deserialize(response).map_err(|err| err.to_string())?;
+        if !ctx.matches_pr(&header.repo, header.pr) {
+            return Err(format!("it describes {}#{}", header.repo, header.pr));
+        }
+        let pull = header
+            .found
+            .then(|| PullStatus::deserialize(response))
+            .transpose()
+            .map_err(|err| err.to_string())?;
+        if let Some(pull) = &pull {
+            pull.require_consistent_gate_heads()?;
+        }
+        Ok(Self {
+            event_cursor: header.event_cursor,
+            pull,
+        })
+    }
+
+    fn settled_outcome(&self, ctx: &PrWatchCtx<'_>) -> Option<LandOutcome> {
+        let pull = self.pull.as_ref()?;
+        let head = pull.head_sha.as_str();
+        if let Some(expected) = ctx.expected_head {
+            if head.is_empty() {
+                return None;
+            }
+            if !head.eq_ignore_ascii_case(expected) {
+                let reason = "PR head SHA changed".into();
+                return Some(ctx.head_changed(None, Some(head.to_owned()), reason));
+            }
+        }
+        match pull.state {
+            PullState::Merged => Some(merged_outcome(ctx, None, pull.merge_sha.clone())),
+            PullState::Closed => Some(closed_outcome(ctx, None, head)),
+            PullState::Open => failed_gate_outcome(ctx, None, head, &pull.gates).or_else(|| {
+                let passed = matches!(ctx.mode, WatchMode::WaitChecks)
+                    && !pull.gates.is_empty()
+                    && gates_passed(ctx.gate_head(head), &pull.gates);
+                passed.then(|| passed_outcome(ctx, None, head))
+            }),
+        }
+    }
+}
+
+fn passed_outcome(ctx: &PrWatchCtx<'_>, seq: Option<i64>, head: &str) -> LandOutcome {
+    ctx.out("passed", EXIT_OK, seq)
+        .with(Some(head.to_owned()), None)
+}
+
+fn merged_outcome(
+    ctx: &PrWatchCtx<'_>,
+    seq: Option<i64>,
+    merge_sha: Option<String>,
+) -> LandOutcome {
+    let name = match ctx.mode {
+        WatchMode::Land { .. } => "merged",
+        WatchMode::WaitChecks => "passed",
+    };
+    let mut outcome = ctx.out(name, EXIT_OK, seq);
+    outcome.merge_sha = merge_sha;
+    outcome
+}
+
+fn closed_outcome(ctx: &PrWatchCtx<'_>, seq: Option<i64>, head: &str) -> LandOutcome {
+    ctx.out("closed", EXIT_CLOSED, seq)
+        .with(Some(head.to_owned()), Some("PR closed unmerged".into()))
+}
+
 fn evaluate_pr_chunk(ctx: &PrWatchCtx<'_>, chunk: &Value) -> Option<LandOutcome> {
     let seq = chunk.get("seq").and_then(Value::as_i64);
     let event_json = chunk.get("event").unwrap_or(chunk);
@@ -175,10 +295,8 @@ fn evaluate_pr_chunk(ctx: &PrWatchCtx<'_>, chunk: &Value) -> Option<LandOutcome>
         } if matches!(ctx.mode, WatchMode::WaitChecks)
             && ctx.matches_head(repo, *pr_number, head_sha) =>
         {
-            (gates.is_empty() || gates_passed(ctx.gate_head(head_sha), gates)).then(|| {
-                ctx.out("passed", EXIT_OK, seq)
-                    .with(Some(head_sha.clone()), None)
-            })
+            (gates.is_empty() || gates_passed(ctx.gate_head(head_sha), gates))
+                .then(|| passed_outcome(ctx, seq, head_sha))
         }
         _ => evaluate_watch_event(ctx, seq, &event),
     }
@@ -252,14 +370,18 @@ fn evaluate_watch_event(
             pr_number,
             merge_sha,
             ..
-        } if ctx.matches_pr(repo, *pr_number) => {
-            let name = match ctx.mode {
-                WatchMode::Land { .. } => "merged",
-                WatchMode::WaitChecks => "passed",
-            };
-            let mut outcome = ctx.out(name, EXIT_OK, seq);
-            outcome.merge_sha = merge_sha.clone();
-            Some(outcome)
+        } if ctx.matches_pr(repo, *pr_number) => Some(merged_outcome(ctx, seq, merge_sha.clone())),
+        WatchEvent::PrClosed {
+            repo,
+            pr_number,
+            head_sha,
+            ..
+        } if ctx.matches_head(repo, *pr_number, head_sha)
+            && (matches!(ctx.mode, WatchMode::Land { .. })
+                || ctx.expected_head.is_none()
+                || !head_sha.is_empty()) =>
+        {
+            Some(closed_outcome(ctx, seq, head_sha))
         }
         WatchEvent::PrHeadChanged {
             repo,
@@ -291,15 +413,6 @@ fn evaluate_land_event(
     expected_base_ref: Option<&str>,
 ) -> Option<LandOutcome> {
     match event {
-        WatchEvent::PrClosed {
-            repo,
-            pr_number,
-            head_sha,
-            ..
-        } if ctx.matches_head(repo, *pr_number, head_sha) => Some(
-            ctx.out("closed", EXIT_CLOSED, seq)
-                .with(Some(head_sha.clone()), Some("PR closed unmerged".into())),
-        ),
         WatchEvent::PrBaseChanged {
             repo,
             pr_number,

@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::events::{handle_events_subscribe_conn, parse_subscribe_params};
+use super::founder::pr_status_json;
 use super::slots::{handle_slot_acquire_conn, handle_slot_unary};
 use super::{
     lane_ipc_server_config, map_err, map_serve_result, parse, respond, to_rpc_json,
@@ -64,6 +65,7 @@ impl RpcHandler for LaneRpcHandler {
             let result = match op {
                 "ping" => handle_ping(&self.core, params),
                 "status" => handle_status(lane, self.lifecycle.as_ref(), params).await,
+                "pr.status" => handle_pr_status(lane, params).await,
                 "events.subscribe" => match lane.subscribe_params(params).await {
                     Ok((params, capability)) => {
                         handle_events_subscribe_conn(
@@ -184,6 +186,25 @@ impl fmt::Debug for LaneStatusParams {
         f.debug_struct("LaneStatusParams")
             .field("capability", &"[REDACTED]")
             .field("repo", &self.repo)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LanePrStatusParams {
+    capability: SecretString,
+    #[serde(default)]
+    repo: Option<String>,
+    pr: u64,
+}
+
+impl fmt::Debug for LanePrStatusParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanePrStatusParams")
+            .field("capability", &"[REDACTED]")
+            .field("repo", &self.repo)
+            .field("pr", &self.pr)
             .finish()
     }
 }
@@ -336,6 +357,33 @@ async fn handle_status(
     Ok(status)
 }
 
+async fn handle_pr_status(lane: LanePeer<'_>, params: Value) -> Result<Value, RpcError> {
+    let p: LanePrStatusParams = parse(params)?;
+    let claims = lane.verify_capability(p.capability.expose_secret()).await?;
+    let bound_repo = capability_repo(&claims)?;
+    check_requested_repo(&bound_repo, p.repo.as_deref())?;
+    let attempt_id = claims.attempt_id.to_string();
+    let snapshot = lane
+        .core
+        .store
+        .load_pull_status_snapshot_tx(&bound_repo, p.pr, Some(&attempt_id))
+        .await
+        .map_err(|err| map_err(err.into()))?;
+    let record = snapshot
+        .lane
+        .as_ref()
+        .ok_or_else(|| RpcError::new(ERR_FORBIDDEN, "capability has no lane record"))?;
+    if let Some(bound_pr) = record.pr_number
+        && bound_pr != p.pr
+    {
+        return Err(RpcError::new(
+            ERR_FORBIDDEN,
+            format!("lane is bound to PR #{bound_pr}, not #{}", p.pr),
+        ));
+    }
+    pr_status_json(&bound_repo, p.pr, snapshot).map_err(map_err)
+}
+
 async fn handle_park_armed(
     lane: LanePeer<'_>,
     lifecycle: Option<&Arc<LaneLifecycle>>,
@@ -399,7 +447,12 @@ mod tests {
         let status: LaneStatusParams = parse(json!({ "capability": TOKEN })).unwrap();
         let park: LaneParkArmedParams =
             parse(json!({ "capability": TOKEN, "pr_number": 1 })).unwrap();
-        for debug in [format!("{status:?}"), format!("{park:?}")] {
+        let pr: LanePrStatusParams = parse(json!({ "capability": TOKEN, "pr": 1 })).unwrap();
+        for debug in [
+            format!("{status:?}"),
+            format!("{park:?}"),
+            format!("{pr:?}"),
+        ] {
             assert!(debug.contains("[REDACTED]"));
             assert!(!debug.contains(TOKEN));
         }

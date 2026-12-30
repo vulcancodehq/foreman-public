@@ -21,7 +21,8 @@ pub(super) use self::pulls::{
 pub use self::verification::is_required_check;
 pub(super) use self::verification::{CheckUpdate, PrHydrationUpdate, VerificationResult};
 pub(crate) use self::verification::{
-    required_checks, verification_blocks_parking, wake_still_applies,
+    decode_required_checks, pull_verification_gates, required_checks, verification_blocks_parking,
+    wake_still_applies,
 };
 
 pub(super) struct TrackerStateEngine<'a> {

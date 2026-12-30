@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::error::u64_to_sql;
+use crate::lanes::select_lane_tx;
 use crate::sidecar::{StoredPrFiles, read_attention_timestamps_tx};
 use crate::{
     IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PrAttentionTimestamp, PullRecord,
@@ -44,6 +46,14 @@ pub struct StatusSnapshot {
     pub repos: Vec<RepoRecord>,
     pub active_lanes: Vec<LaneRecord>,
     pub open_notices: Vec<NoticeRecord>,
+    pub event_cursor: i64,
+}
+
+pub struct PullStatusSnapshot {
+    pub lane: Option<LaneRecord>,
+    pub repo: RepoRecord,
+    pub pull: Option<PullRecord>,
+    pub merge_sha: Option<String>,
     pub event_cursor: i64,
 }
 
@@ -101,6 +111,53 @@ impl Store {
         })
         .await
     }
+
+    /// Reads one pull request, its repository's event cursor and the lane of `attempt_id`, when
+    /// given, at the same database revision.
+    pub async fn load_pull_status_snapshot_tx(
+        &self,
+        repo: &str,
+        pr: u64,
+        attempt_id: Option<&str>,
+    ) -> StoreResult<PullStatusSnapshot> {
+        let (repo, attempt_id) = (repo.to_owned(), attempt_id.map(str::to_owned));
+        self.read_tx(move |tx| {
+            let lane = match &attempt_id {
+                Some(attempt_id) => select_lane_tx(tx, attempt_id)?,
+                None => None,
+            };
+            let record = require_repo(tx, &repo)?;
+            let pull = Self::get_pull_on(tx, &repo, pr)?;
+            let merge_sha = match &pull {
+                Some(pull) if pull.state.eq_ignore_ascii_case("merged") => {
+                    latest_merge_sha(tx, &repo, pr)?
+                        .filter(|sha| !sha.eq_ignore_ascii_case(&pull.head_sha))
+                }
+                _ => None,
+            };
+            Ok(PullStatusSnapshot {
+                lane,
+                repo: record,
+                pull,
+                merge_sha,
+                event_cursor: Self::latest_event_cursor_for_repo_on(tx, Some(&repo))?,
+            })
+        })
+        .await
+    }
+}
+
+fn latest_merge_sha(conn: &Connection, repo: &str, pr: u64) -> StoreResult<Option<String>> {
+    let merge_sha: Option<Option<String>> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.merge_sha') FROM events
+             WHERE repo = ?1 AND pr = ?2 AND event_type = 'pr_merged'
+             ORDER BY seq DESC LIMIT 1",
+            params![repo, u64_to_sql(pr, "events.pr")?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(merge_sha.flatten())
 }
 
 fn require_repo(conn: &Connection, repo: &str) -> StoreResult<RepoRecord> {

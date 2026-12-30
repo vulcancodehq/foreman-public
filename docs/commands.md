@@ -1229,6 +1229,7 @@ The native Rust `pair` binary (`crates/pair-cli`) owns the implementer, reviewer
 - **Review & landing lifecycle (via `foreman-reviewerd`, `foreman-relayd`, and `foremand`):**
   - `pair ping`, `pair review`, `pair wait`, `pair status`, `pair result`, `pair respond`, `pair discuss`, `pair cancel`
   - `pair push`, `pair merge-plan`, `pair wait-checks`, `pair land`
+  - Without `--since-seq`, `pair wait-checks` and `pair land` first read the pull request's stored state and the event cursor together (`pr.status`). They exit at once if the requested head is already settled, or if the PR is at a different head. Otherwise they wait for events after that cursor. An error in this read, including unreadable stored checks or invalid repository configuration, exits `2`. With `--since-seq <seq>`, they skip the read and replay events after `<seq>`. Both commands exit `9` (`closed`) when the pull request is closed without merging.
 - **Visual QA & design mockups (via `foreman-qad`):**
   - `pair qa-ping`, `pair qa-assess`, `pair qa-publish`, `pair qa-gate`, `pair status-qa`
   - `pair qa-scenario validate`, `pair qa-mockup render`

@@ -44,7 +44,7 @@ Outside a Foreman lane (when `--park-armed` is not set), `pair land --repo <owne
 
 `pair land` and `pair wait-checks` use zero polling loops: both subscribe to `foremand`'s `events.subscribe` stream under a single `--timeout-secs <secs>` deadline (default 600, max 86400) and react immediately to pushed `WatchEvent` frames. `pair wait --job <id> [--timeout-ms <ms>]` waits on `foreman-reviewerd`'s `reviewer.wait` RPC (default 15 minutes, max 30 minutes).
 
-`pair wait-checks` ignores `Pair review` and waits for required checks to pass or fail on `foremand`'s event stream. Its `--json` output contains `{ outcome, exit, repo, pr, seq, head, merge_sha, failed_check, reason }`. It exits 0 (`passed`), 1 (`checks_failed`), 3 (`head_changed`), 8 (`timeout`), and 2 for usage/runtime errors.
+`pair wait-checks` ignores `Pair review` and waits for required checks to pass or fail on `foremand`'s event stream. Its `--json` output contains `{ outcome, exit, repo, pr, seq, head, merge_sha, failed_check, reason }`. It exits 0 (`passed`), 1 (`checks_failed`), 3 (`head_changed`), 8 (`timeout`), 9 (`closed`), and 2 for usage/runtime errors.
 
 | Exit | Outcome          | Meaning                                                                                  |
 | ---- | ---------------- | ---------------------------------------------------------------------------------------- |

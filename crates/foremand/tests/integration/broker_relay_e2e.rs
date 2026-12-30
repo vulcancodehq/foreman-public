@@ -665,7 +665,92 @@ async fn lane_status_and_subscription_share_the_bound_repo_cursor()
     let status = rpc_call(&lane_sock, "status", json!({"capability": token})).await;
     assert_eq!(status.result().map(|r| &r["event_cursor"]), Some(&json!(3)));
     assert_lane_replay(&lane_sock, &token, repo).await?;
+    assert_pr_status_scoped_to_lane(&core.store, &lane_sock, &token, &attempt_id.to_string())
+        .await?;
     daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn assert_pr_status_scoped_to_lane(
+    store: &foreman_store::Store,
+    lane_sock: &Path,
+    token: &str,
+    attempt_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let head = "a".repeat(40);
+    let checks = json!([
+        { "name": "lint", "state": "FAILURE" },
+        { "name": "lint", "state": "FAILURE" },
+        { "name": "unit", "state": "SUCCESS" },
+    ]);
+    store
+        .upsert_pull(foreman_store::PullRecord {
+            checks_json: checks.to_string(),
+            ..foreman_store::test_support::make_pull("acme/app", 70, &head, "b")
+        })
+        .await?;
+    let read = async |repo: &str, pr: u64| {
+        let params = json!({ "capability": token, "repo": repo, "pr": pr });
+        rpc_call(lane_sock, "pr.status", params).await
+    };
+    let found = read("acme/app", 70).await;
+    assert_eq!(
+        found.result(),
+        Some(&json!({
+            "found": true, "repo": "acme/app", "pr": 70, "state": "open", "head_sha": head,
+            "gates": [{
+                "gate_id": "check:lint", "check_name": "lint", "head_sha": head,
+                "state": "failed", "lacks": [], "artifacts_url": null,
+            }],
+            "event_cursor": 3,
+        }))
+    );
+    let missing = json!({ "found": false, "repo": "acme/app", "pr": 71, "event_cursor": 3 });
+    assert_eq!(read("acme/app", 71).await.result(), Some(&missing));
+    for (checks_json, readable) in [("[]", true), ("", false), (" ", false), ("{", false)] {
+        store
+            .upsert_pull(foreman_store::PullRecord {
+                checks_json: checks_json.into(),
+                ..foreman_store::test_support::make_pull("acme/app", 72, &head, "b")
+            })
+            .await?;
+        let status = read("acme/app", 72).await;
+        assert_eq!(status.is_ok(), readable, "checks_json {checks_json:?}");
+    }
+    for (config_yaml, readable) in [
+        (CFG_YAML, true),
+        (
+            "contract: 2\nareas: [core]\nmerge:\n  required_checks: []\n",
+            false,
+        ),
+        ("contract: 1\nareas: [core]\n", false),
+        ("merge: [", false),
+        ("", true),
+    ] {
+        store
+            .update_repo_config("acme/app", config_yaml, "config-sha")
+            .await?;
+        let statuses = [read("acme/app", 70).await, read("acme/app", 71).await];
+        assert_eq!(
+            statuses.map(|status| status.is_ok()),
+            [readable; 2],
+            "stored and missing PR, config_yaml {config_yaml:?}"
+        );
+    }
+    store.clear_repo_config("acme/app", "config-sha").await?;
+
+    assert!(store.bind_armed_lane_pr(attempt_id, 70).await?);
+    assert!(read("acme/app", 70).await.is_ok());
+    for (repo, pr) in [("acme/app", 71), ("acme/other", 70)] {
+        let refused = read(repo, pr).await;
+        assert_eq!(
+            refused.error().map(|e| e.code.as_str()),
+            Some("forbidden"),
+            "{repo}#{pr}"
+        );
+    }
+    let uncapped = json!({ "repo": "acme/app", "pr": 70 });
+    assert!(!rpc_call(lane_sock, "pr.status", uncapped).await.is_ok());
     Ok(())
 }
 

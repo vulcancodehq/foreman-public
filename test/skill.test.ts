@@ -10,7 +10,6 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import { parse } from "yaml";
-import startupPayloads from "./fixtures/startup-context.json" with { type: "json" };
 import {
   rustAuthorityActions,
   rustCliSpanFlags,
@@ -207,11 +206,10 @@ test("reconcile guides resolve within the rendered coordinator reference budget 
 
 test("rendered entry and coordinator startup stay within host budgets", (t) => {
   const hostBudgets = {
-    claude: { skillDirectory: ".claude/skills", coordinatorBytes: 4_500 },
-    codex: { skillDirectory: ".agents/skills", coordinatorBytes: 5_500 },
-    agy: { skillDirectory: ".gemini/config/skills", coordinatorBytes: 4_500 },
+    claude: { coordinatorBytes: 4_500, startupBytes: 14_349 },
+    codex: { coordinatorBytes: 5_500, startupBytes: 14_352 },
+    agy: { coordinatorBytes: 4_500, startupBytes: 14_281 },
   } as const;
-  const tokenLimit = 10_000;
   const overBudget: string[] = [];
   for (const host of ["claude", "codex", "agy"] as const) {
     const budget = hostBudgets[host];
@@ -225,28 +223,16 @@ test("rendered entry and coordinator startup stay within host budgets", (t) => {
       if (bytes > limit)
         overBudget.push(`${host}: ${file} is ${bytes} bytes (limit: ${limit})`);
     }
-    const skillBytes = [
+    const startupBytes = [
       entry,
       core,
       readSkill("references/launch-and-refine.md", host),
       readSkill("references/refine-once.md", host),
     ].reduce((bytes, text) => bytes + Buffer.byteLength(text), 0);
-    const payloadBytes = Object.values(startupPayloads).reduce(
-      (bytes, payload) => {
-        const stdout = JSON.stringify(payload)
-          .replaceAll("{host}", host)
-          .replaceAll("{skill-directory}", budget.skillDirectory)
-          .replaceAll("{skill-prefix}", host === "codex" ? "$" : "/");
-
-        return bytes + Buffer.byteLength(stdout) + 1;
-      },
-      0,
-    );
-    const estimatedTokens = (skillBytes + payloadBytes) / 2.75;
-    const estimate = `${host}: ${estimatedTokens.toFixed(1)} estimated tokens`;
-    t.diagnostic(estimate);
-    if (estimatedTokens >= tokenLimit)
-      overBudget.push(`${estimate} (must be under ${tokenLimit})`);
+    const measured = `${host}: ${startupBytes} rendered startup bytes`;
+    t.diagnostic(measured);
+    if (startupBytes >= budget.startupBytes)
+      overBudget.push(`${measured} (limit: <${budget.startupBytes})`);
 
     const startup = core.split("\n### Startup reads\n")[1]?.split("\n### ")[0];
     assert.ok(startup, `${host}: startup section`);

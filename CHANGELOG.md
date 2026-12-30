@@ -1,5 +1,318 @@
 # Changelog
 
+## 0.338.1 — 2026-12-30
+
+### fix(foremand): isolate launch checkouts from inherited Git state
+
+#### What changed
+
+When `foremand` sets up a workspace checkout as its own account, Git no longer sees inherited `GIT_*` variables or the user's global configuration, and repository hooks do not run.
+
+#### Why
+
+An inherited `GIT_DIR` or `GIT_WORK_TREE` could redirect the setup to another repository, and an inherited template directory could install and run hooks in the new checkout.
+
+### fix(foremand): settle stopped lanes whose macOS process group has exited
+
+#### What changed
+
+A `term` stop now settles a lane when macOS refuses to signal its process group because every member is a zombie or still exiting. The lane reaches `exited` and releases its build slots, port lease and temporary directory.
+
+#### Why
+
+macOS `killpg` returns `EPERM`, not `ESRCH`, for such a group. Foreman read every `EPERM` as a live survivor, so the lane stayed `running` and kept its resources.
+
+#### Decisions
+
+The check reuses `is_exited_group_denial` from `foreman-runtime`. A failed process-table scan, an invalid group or any live member still counts as a survivor. Linux behaviour is unchanged.
+
+### fix(qa): reuse unchanged approved_design passes without calling Vision
+
+#### What changed
+
+The native Visual QA screen pipeline now reuses a completed passing run as soon as the full reuse key matches. It no longer compares pixels or calls the Vision model, even when the approved design differs from the screenshot. Only runs that carry the current `deterministic_routing_version` qualify. A missing or different marker, or a failed lookup, leads to a fresh assessment.
+
+#### Why
+
+A reuse hit still went through the pixel comparison against the approved design. Designs rarely match a capture within tolerance, so unchanged screens cost another model call and could turn a pass into a failure.
+
+#### Decisions
+
+- The marker check reads the `result_json` that the lookup already returns, so the store, its schema and the reuse key are unchanged.
+- A failed lookup logs a warning and counts as a miss instead of stopping the run.
+
+### fix(pair): read settled PR state before watching events
+
+#### What changed
+
+Without `--since-seq`, `pair wait-checks` and `pair land` read the pull request's stored state and the event cursor together before they subscribe. They exit at once with the documented status code when the requested head has already settled, or when the pull request has a different head. Otherwise they wait for events after that cursor.
+
+`foremand` serves this read as `pr.status` on the founder and lane sockets. On the lane socket, the capability limits it to the lane's repository and, once the lane has a recorded pull request, to that pull request.
+
+#### Why
+
+Both commands started at the current event cursor without checking the current state. Check, merge and close events fire once, so a head that had already settled hung until the timeout.
+
+#### Decisions
+
+- One SQLite read transaction returns the lane's pull request binding, the state and the cursor, so no transition can fall between them.
+- An error or malformed response from `pr.status`, unreadable stored checks, or invalid stored repository configuration exits `2`. The commands never fall back to the event stream.
+- A stored merge or close settles only the requested head. If another head merged, the commands report `head_changed`.
+- `wait-checks` now exits `9` (`closed`) for a closed pull request and for a close event, as `land` does.
+
+### fix(foremand): keep late-conflict disarms from raising alerts
+
+#### What changed
+
+`foreman disarm --late-conflict` now stores the PR's head and the blocking issue before it switches auto-merge off on GitHub. While that head stands, the PR raises no `disarmed` or `clean-disarmed` alert. Alerts resume when the PR gets a new head, is armed again or closes, and when GitHub refuses the disarm.
+
+#### Why
+
+Foreman kept no record of a late-conflict disarm, so PRs held on purpose raised false alerts and misleading founder notices.
+
+#### Decisions
+
+- Markers live in `repo_watch_state` under `late-conflicts:<repo>`, so no migration is needed.
+- Storing a pull request clears its outdated marker in the same transaction.
+
+### fix(foremand): count only the reviewer App's Pair review checks
+
+#### What changed
+
+Webhooks and delta sync now store the numeric GitHub App ID of each check run. Everything in `foremand` that reads `Pair review` uses one rule: only runs named exactly `Pair review` from the configured Reviewer App count, and the one with the highest ID decides. This covers automatic arming, the `rearm` sweep, the direct merge of an already clean PR, `pr-ready`, `pr.status`, Visual QA, held acceptance gates, lane wakes, pull request attention, `reconcile` and the PR-only hand-back.
+
+#### Why
+
+The readers did not check who reported `Pair review` and disagreed on letter case and on which of several runs wins. A run from another App, or a stale one, could count as an approval or hide a real one.
+
+#### Decisions
+
+- An unknown Reviewer App, a run without an App ID and a run from another App never count, neither as an approval nor as a failure.
+- Runs that share the highest ID, or have none, must all pass. One pending run keeps the review pending, and any other result rejects it.
+- Checks stored before the upgrade have no App ID. A newer stored run of the same issuer keeps the review pending, because its result is unproven, and a stored approval counts again only after the next sync of that head's checks or a new `Pair review` delivery.
+- A webhook replaces a stored run only when the run ID matches, or when the name, issuer and App ID all match. A stored check without an App ID therefore stays until the next sync of that head's checks.
+- A fetched list of checks is discarded when another check update for that pull request was applied while the list was being read. Otherwise it replaces the stored list. A discarded list is fetched again, at most twice, and then left to a recovery sync.
+- Reviews fetched with a discarded list still apply, except when they would clear the last request for changes. Those wait for a list that applies, so that the pull request is never armed on outdated checks.
+- When `Pair review` is required, automatic arming checks the stored approval again right before it arms. A review requested again in the meantime stops it.
+- The snapshot schema is unchanged. The App ID is stored only in `foremand`'s own pull request row.
+
+### fix(cli): retain doctor output when a descendant holds pipes open
+
+#### What changed
+
+`foreman doctor` and `foreman upgrade` now run their bounded commands through `foreman_ipc::cmd::run_command_bounded`. Output already read is returned with the exit status when a descendant keeps stdout or stderr open after the command exits. The sanitized environment, timeout error and 256 KiB cap for each stream are unchanged.
+
+#### Why
+
+The previous reader threads discarded all captured output when a pipe stayed open for more than 500 ms after exit, so a successful command could appear to have printed nothing.
+
+#### Decisions
+
+- A zero timeout now fails without starting the command, and a pipe read error is returned instead of ignored. Both follow the shared helper.
+
+### fix(foremand): make lint wait for the startup sync and fail when it did not succeed
+
+#### What changed
+
+- `foreman lint <REPO>` waits for the repository's startup sync. It exits `2` if that sync failed or is paused because the GitHub quota is exhausted, until a later sync of the repository succeeds.
+- The Tracker workflow relies on that wait instead of searching the daemon log for a message that no longer exists. It prints the log and exits `2` on a runtime failure or a failed catch-up sync.
+
+#### Why
+
+The workflow linted an empty ledger while the startup sync was still running or after it had failed, so it reported a missing configuration instead of the tracker's findings or the sync failure.
+
+#### Decisions
+
+- `launch`, `launch.queue`, `bootstrap` and `bootstrap.startup` still continue after a failed or paused startup sync. Only `lint` refuses.
+- A sync that fails after the repository has synced since startup does not make `lint` refuse.
+
+### fix(foremand): keep test daemons off the host's sidecar sockets
+
+#### What changed
+
+In test builds, `ForemandBuilder` places sidecar sockets that a test does not configure in the test daemon's control directory. It refuses to start with `InvalidConfig` when a sidecar or broker socket resolves under `/var/run/foreman`, or cannot be resolved, unless the test calls `allow_system_sidecar_endpoints`. The new `SidecarEndpoints::in_dir` replaces the partly isolated endpoints that tests built from the system defaults.
+
+#### Why
+
+On a Mac with Foreman installed, tests that omitted some sidecar endpoints could poll the running sidecars or send them cancellation requests.
+
+#### Decisions
+
+- The default and the refusal exist only under `test` or the `test-support` feature. Release builds of `foremand` keep the system socket paths.
+- A test that sets its own `broker_socket_path` still reaches that broker without naming the other endpoints.
+- The refusal also compares directory identity, so another spelling of `/var/run/foreman` on a case-insensitive volume is refused. The shared path check that production clients use is unchanged.
+
+### refactor(contract): match verify, finding, resume and authority schemas to v2 output
+
+#### What changed
+
+The `verify`, `finding`, `resume`, `founder-notice`, `founder-approval` and `issue-intake` definitions in `contract/schema/command-results.schema.json` now describe the JSON that Foreman emits. Each one rejects unknown properties.
+
+The version 1 definitions that only those commands used are gone, including `AuthorityDecision`, `Incident` and `RecordedFinding`. The command reference no longer lists `budget.*` and `evidence.*` fields that `foreman resume` does not return.
+
+#### Why
+
+These commands still had version 1 schemas, so their real output failed validation. End-to-end and daemon tests now validate that output against the schemas.
+
+#### Decisions
+
+The output format stays at 2 because the emitted JSON is unchanged. `ResumeEvidence`, `resume-launcher` and `ArchivedArtefact` stay because `notify` still references them.
+
+### fix(contract): match nine more command schemas to v2 output
+
+#### What changed
+
+The output format 2 schemas for `alert`, `decide`, `hold`, `design`, `issue-write`, `pr-close`, `pr-ready`, `measure-claim` and `measure-import` now accept the JSON that Foreman v2 emits. They reject retired v1 fields such as `argv`, `reland` and the `founder in session` authority string. CLI end-to-end tests validate real output from all nine commands.
+
+#### Why
+
+The schemas still described v1 shapes, so consumers validating real command output would reject valid results.
+
+#### Decisions
+
+The four tracker commands that report authority share one `v2-tracker-authority` definition. CLI output is unchanged.
+
+### fix(contract): align the command error schema with live CLI errors
+
+#### What changed
+
+`contract/schema/command-error.schema.json` is now `urn:foreman:output:2:command-error`. It accepts `exit` 1 or 2 and an optional non-empty `code`, and no longer accepts the retired `deferred` property. Tests validate the JSON that the CLI prints for daemon errors, tracker conflicts, origin mismatches and lane `gh` wrapper findings.
+
+#### Why
+
+The schema allowed only `exit: 2` and rejected `code`, so real coded errors and exit 1 findings failed validation.
+
+#### Decisions
+
+`exit: 1` is not tied to a particular `code`, because some findings carry none. CLI output and exit statuses are unchanged.
+
+### refactor(qa): delete the dead PR check pipeline
+
+#### What changed
+
+- `foreman-qa` no longer has `run_pr_check`, its request and outcome types, or `CaptureWorkKind::PrCheck`. The live capture types moved to the `capture` module and keep their crate-root exports.
+- `foreman-store` no longer has the `PrCheck*` types or the `claim_pr_check`, `update_pr_check_for_run` and `get_pr_check` methods.
+- `foreman-qad` sends every capture as `diag.replay`.
+
+#### Why
+
+Nothing called this pipeline. `foremand` schedules PR checks and `foreman-diagd` runs them.
+
+#### Decisions
+
+- The `pr_checks` table, its migration and the startup recovery of its running rows stay, so existing databases behave as before.
+
+### refactor(github): delete the unused commit publisher
+
+#### What changed
+
+`foreman-github` no longer has the `commit` module, its `GitHubClient` wrappers or `GitHubError::HeadOidMismatch`. `foreman-reviewerd` drops the matching arm in `was_refused`.
+
+#### Why
+
+Nothing called the publisher. Lanes publish commits through `pair push` and the relay, which are unchanged.
+
+#### Decisions
+
+The tests for GHE GraphQL routing and for shared installation quota, mutation pacing and ETag isolation stay. They now call `graphql_mutation` directly, and the quota test moved to `rate_limit_governor.rs`.
+
+### refactor(coordinator): budget rendered startup skill bytes directly
+
+#### What changed
+
+The startup budget test compares the rendered startup skill and reference files with a byte ceiling for each host. `test/fixtures/startup-context.json` is deleted.
+
+#### Why
+
+Nothing validated the hand-maintained CLI payloads in the fixture, so they could drift from real output unnoticed.
+
+#### Decisions
+
+Each ceiling is the previous 27,500-byte total minus the fixture's rendered bytes for that host, so no host budget is relaxed. Live `bootstrap --startup` and `handover` output sizes are not measured by this test.
+
+### chore(pair): delete retired runner schemas
+
+#### What changed
+
+Pair no longer packages `skills/discussion.schema.json`, `skills/findings.schema.json` and `skills/verification.schema.json`. The provenance inventory, READMEs and distribution test no longer list them.
+
+#### Why
+
+The schemas belonged to the retired Node.js runner. `foreman-reviewerd` builds in its own output schemas, so nothing read these files.
+
+### refactor(pair): ignore the unused sudo-delegation settings
+
+#### What changed
+
+Pair ignores `reviewer_runner`, `reviewer_user`, `broker_runner`, `broker_user`, `qa_runner` and `qa_user` in saved config and launcher files, whatever their value. `pair config show` no longer lists them, and `pair config get`, `set` and `unset` refuse them as unknown keys. The config schema marks them as deprecated and no longer requires `qa_runner` and `qa_user` together.
+
+#### Why
+
+The native socket sidecars replaced sudo delegation, so nothing read these settings. Existing files that contain them still load.
+
+### refactor(reviewerd): delete the unused scrubbed env builder
+
+#### What changed
+
+`foreman-runtime` no longer has `ScrubbedEnvBuilder`, and `foreman-reviewerd` no longer has `build_scrubbed_backend_env`. Tests that only covered them are gone.
+
+#### Why
+
+Only tests called them. Reviewer backends build their environment through `build_scrubbed_backend_env_for`, which is unchanged.
+
+### refactor(foremand): store lane logs through TranscriptDir
+
+#### What changed
+
+`LaneLogDir` delegates opening, tail repair, listing and removal of lane logs to
+`foreman_ipc::transcript::TranscriptDir`. `TranscriptFile` gains a shrink-only `truncate`.
+
+#### Why
+
+Both types implemented the same private-file checks and tail repair.
+
+#### Decisions
+
+- `LaneLogDir` still creates a missing `logs/` parent at `0700`, through the opt-in
+  `TranscriptDir::with_private_parent`. `TranscriptDir` keeps its `0755` default for other callers.
+- `LaneLogDir` refuses a file name that is not a canonical `<uuid>.jsonl`.
+
+### refactor(foremand): default mirror authentication to a no-op provider
+
+#### What changed
+
+`LaneLifecycle` no longer reads `FOREMAN_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` from the process environment when no mirror authentication provider is supplied. It uses a no-op provider instead, so a private fetch without an explicit provider fails closed. `EnvMirrorAuthProvider` is removed.
+
+The `foremand` startup wiring is unchanged: the token named by `--github-token-env` (`FOREMAN_GITHUB_TOKEN` by default) and broker installation tokens still reach mirrors through `ControlPlaneTokenProvider`.
+
+#### Why
+
+The fallback was undocumented and hid which credential a mirror fetch used.
+
+### refactor(foremand): replace the workspace deleter trait with a test UID lookup
+
+#### What changed
+
+`OsRestrictedWorkspaceDeleter` is now used directly by the daemon builder, lane lifecycle and workspace reclaim. The `RestrictedWorkspaceDeleter` trait and its re-exports are gone. Tests inject UID results through a lookup hook that exists only with the `test-support` feature.
+
+#### Why
+
+The trait had one real implementation and existed so that one test could override user lookup.
+
+#### Decisions
+
+A test lookup makes startup UID verification run against the hook. Commands issued through an injected runner still skip the operating system lookup, so tests can keep using fake user names. Production lookup and ownership checks are unchanged.
+
+### refactor(ipc): share the verified pull request cache between sidecars
+
+#### What changed
+
+`foreman-qad` and `foreman-reviewerd` use one `VerifiedPulls` cache from `foreman-ipc`, behind the `async-server` feature. Named-head checks, the 512-entry bound and the observation fence are unchanged.
+
+#### Why
+
+Two near-identical copies of a security check could drift apart.
+
 ## 0.338.0 — 2026-12-30
 
 ### fix(reviewerd): decode full performance decisions in merge plans

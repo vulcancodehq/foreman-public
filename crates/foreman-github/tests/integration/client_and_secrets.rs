@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use common::{ManualClock, RecordingSleeper};
 use foreman_github::{
-    AppCredentials, AppRole, AppTokenCache, AuthScope, Clock, CreateCommitInput,
-    DEFAULT_API_VERSION, EtagCacheKey, FileAddition, GitHubClient, GitHubError, GovernorConfig,
-    InstallationToken, RequestOptions, SecretString, derive_graphql_url,
+    AppCredentials, AppRole, AppTokenCache, AuthScope, Clock, DEFAULT_API_VERSION, EtagCacheKey,
+    GitHubClient, GitHubError, GovernorConfig, InstallationToken, RequestOptions, SecretString,
+    derive_graphql_url,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -459,11 +459,7 @@ async fn graphql_endpoint_derives_ghe_api_graphql_separate_from_rest_api_v3() {
     Mock::given(method("POST"))
         .and(path("/api/graphql"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": {
-                "createCommitOnBranch": {
-                    "commit": { "oid": "1111111111111111111111111111111111111111" }
-                }
-            }
+            "data": { "updated": true }
         })))
         .expect(1)
         .mount(&server)
@@ -495,22 +491,16 @@ async fn graphql_endpoint_derives_ghe_api_graphql_separate_from_rest_api_v3() {
         .expect("GHE REST GET");
     assert_eq!(repo["name"], "foreman");
 
-    let oid = client
-        .create_commit_on_branch(
+    let data: Value = client
+        .graphql_mutation(
             &token,
-            &CreateCommitInput {
-                repo: "vulcancodehq/foreman".to_owned(),
-                branch: "main".to_owned(),
-                expected_head_oid: "0000000000000000000000000000000000000000".to_owned(),
-                headline: "chore: ghe commit".to_owned(),
-                body: None,
-                additions: vec![FileAddition::from_utf8("a.txt", "ok")],
-                deletions: vec![],
-            },
+            "mutation { updated }",
+            &json!({}),
+            RequestOptions::default(),
         )
         .await
-        .expect("GHE GraphQL commit");
-    assert_eq!(oid, "1111111111111111111111111111111111111111");
+        .expect("GHE GraphQL mutation");
+    assert_eq!(data, json!({ "updated": true }));
 }
 
 #[tokio::test]

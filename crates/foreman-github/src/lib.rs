@@ -1,10 +1,9 @@
 //! Pure native HTTP/2 GitHub API client, singleflight App token cache, conditional ETag cache,
-//! verified signed commit publisher, and priority rate-limit governor for Foreman v2.
+//! and priority rate-limit governor for Foreman v2.
 
 pub mod auth;
 pub mod client;
 pub mod clock;
-pub mod commit;
 pub mod error;
 pub mod etag;
 pub mod governor;
@@ -21,10 +20,6 @@ pub use client::{
     GitHubClientConfig, PaginatedGetRequest, RequestOptions, derive_graphql_url,
 };
 pub use clock::{Clock, Sleeper, SystemClock, TokioSleeper};
-pub use commit::{
-    CreateCommitInput, FileAddition, create_commit_on_branch, create_commit_on_branch_with_options,
-    create_commit_on_branch_with_priority,
-};
 pub use error::{GitHubError, GraphQlErrorItem, RateLimitReason, Result};
 pub use etag::{
     AuthScope, CacheOutcome, CachedResponse, DEFAULT_ETAG_MAX_BYTES, DEFAULT_ETAG_MAX_ENTRIES,

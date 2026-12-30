@@ -503,7 +503,6 @@ pub(crate) fn was_refused(error: &GitHubError) -> bool {
         | GitHubError::InvalidUrl(_)
         | GitHubError::RateLimited { .. }
         | GitHubError::SecondaryRateLimited { .. }
-        | GitHubError::HeadOidMismatch { .. }
         | GitHubError::Jwt(_) => true,
         GitHubError::Transport(_)
         | GitHubError::Json(_)

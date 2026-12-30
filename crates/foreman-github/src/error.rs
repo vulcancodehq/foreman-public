@@ -88,14 +88,6 @@ pub enum GitHubError {
     #[error("GitHub GraphQL response omitted `data`")]
     GraphQlEmptyData,
 
-    #[error("stale expectedHeadOid for {repo}@{branch} (expected {expected_head_oid}): {message}")]
-    HeadOidMismatch {
-        repo: String,
-        branch: String,
-        expected_head_oid: String,
-        message: String,
-    },
-
     #[error("GitHub App JWT signing error: {0}")]
     Jwt(String),
 

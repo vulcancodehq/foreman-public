@@ -15,7 +15,7 @@ use http::HeaderMap;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const NOW_TS: i64 = 1_800_000_000;
 
@@ -1267,6 +1267,229 @@ fn parse_retry_after_accepts_delta_seconds_and_all_rfc9110_http_date_formats() {
             RateLimitGovernor::parse_retry_after(&hdrs, now),
             expected,
             "raw={raw:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn installation_quota_and_pacing_are_shared_while_etag_cache_stays_isolated_across_explicit_and_minted_scopes()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use common::test_rsa_keypair;
+    use foreman_github::{
+        AppCredentials, AppRole, AppTokenCache, CacheOutcome, InstallationTokenScope,
+    };
+
+    struct MintPairResponder {
+        seq: AtomicUsize,
+        expires_at: String,
+    }
+    impl Respond for MintPairResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let tok = if self.seq.fetch_add(1, Ordering::SeqCst) == 0 {
+                "ghs_inst42_repo_a"
+            } else {
+                "ghs_inst42_repo_b"
+            };
+            ResponseTemplate::new(201)
+                .set_body_json(json!({ "token": tok, "expires_at": self.expires_at }))
+        }
+    }
+
+    struct RepoCheckResponder {
+        reset_ts: i64,
+    }
+    impl Respond for RepoCheckResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let auth = request
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let if_none_match = request
+                .headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok());
+            if auth == "Bearer ghs_inst42_repo_a" {
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"etag-a\"")
+                    .insert_header("x-ratelimit-resource", "core")
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "200")
+                    .insert_header("x-ratelimit-reset", format!("{}", self.reset_ts))
+                    .set_body_json(json!({ "repo": "repo-a" }))
+            } else {
+                assert_eq!(
+                    if_none_match, None,
+                    "EtagCache must stay isolated per bearer token even when installation quota is shared"
+                );
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"etag-b\"")
+                    .insert_header("x-ratelimit-resource", "core")
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "199")
+                    .insert_header("x-ratelimit-reset", format!("{}", self.reset_ts))
+                    .set_body_json(json!({ "repo": "repo-b" }))
+            }
+        }
+    }
+
+    let kp = test_rsa_keypair();
+    let now_ts = 1_800_000_000_i64;
+    let reset_ts = now_ts + 3600;
+
+    for explicit_scope in [true, false] {
+        let server = MockServer::start().await;
+        let clock = ManualClock::at(now_ts);
+        let sleeper = RecordingSleeper::advancing(Arc::clone(&clock));
+
+        Mock::given(method("GET"))
+            .and(path("/repos/vulcancodehq/shared"))
+            .respond_with(RepoCheckResponder { reset_ts })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/vulcancodehq/repo-a/dispatches"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(if explicit_scope { 2 } else { 1 })
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            GitHubClient::builder()
+                .api_base_url(server.uri())
+                .clock(Arc::clone(&clock) as Arc<dyn foreman_github::Clock>)
+                .sleeper(Arc::clone(&sleeper) as Arc<dyn foreman_github::Sleeper>)
+                .governor_config(GovernorConfig {
+                    mutation_spacing: Duration::from_secs(1),
+                    ..GovernorConfig::default()
+                })
+                .build()
+                .expect("build client"),
+        );
+
+        let (token_a, token_b, opts_norm, opts_crit) = if explicit_scope {
+            let scope = AuthScope::from_installation_id(42);
+            (
+                SecretString::from("ghs_inst42_repo_a"),
+                SecretString::from("ghs_inst42_repo_b"),
+                RequestOptions::with_priority(Priority::Normal).quota_scope(scope.clone()),
+                RequestOptions::with_priority(Priority::Critical).quota_scope(scope),
+            )
+        } else {
+            Mock::given(method("POST"))
+                .and(path("/app/installations/42/access_tokens"))
+                .respond_with(MintPairResponder {
+                    seq: AtomicUsize::new(0),
+                    expires_at: (clock.current() + chrono::Duration::hours(1)).to_rfc3339(),
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": { "updated": true }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let cache = AppTokenCache::new(Arc::clone(&client));
+            let creds = AppCredentials::new(AppRole::Lane, 303, kp.private_pem.clone());
+            let ta = cache
+                .get_token(
+                    &creds,
+                    42,
+                    &InstallationTokenScope::default().with_repositories(["repo-a"]),
+                )
+                .await
+                .unwrap()
+                .token;
+            let tb = cache
+                .get_token(
+                    &creds,
+                    42,
+                    &InstallationTokenScope::default().with_repositories(["repo-b"]),
+                )
+                .await
+                .unwrap()
+                .token;
+            (
+                ta,
+                tb,
+                RequestOptions::default(),
+                RequestOptions::with_priority(Priority::Critical),
+            )
+        };
+
+        let first: CacheOutcome<Value> = client
+            .get_conditional(&token_a, "/repos/vulcancodehq/shared", opts_norm.clone())
+            .await
+            .unwrap();
+        assert_eq!(first, CacheOutcome::Fresh(json!({ "repo": "repo-a" })));
+
+        let err = client
+            .get_conditional::<Value>(&token_b, "/repos/vulcancodehq/shared", opts_norm)
+            .await
+            .expect_err("token B must share installation 42 primary quota");
+        assert!(matches!(
+            err,
+            GitHubError::RateLimited {
+                bucket: RateLimitBucket::Core,
+                priority: Priority::Normal,
+                reason: RateLimitReason::ReserveThreshold {
+                    remaining: 200,
+                    reserve: 250
+                },
+                ..
+            }
+        ));
+
+        let second: CacheOutcome<Value> = client
+            .get_conditional(&token_b, "/repos/vulcancodehq/shared", opts_crit.clone())
+            .await
+            .unwrap();
+        assert_eq!(second, CacheOutcome::Fresh(json!({ "repo": "repo-b" })));
+
+        client
+            .post_no_content(
+                &token_a,
+                "/repos/vulcancodehq/repo-a/dispatches",
+                &json!({ "event_type": "a" }),
+                opts_crit.clone(),
+            )
+            .await
+            .unwrap();
+
+        if explicit_scope {
+            client
+                .post_no_content(
+                    &token_b,
+                    "/repos/vulcancodehq/repo-a/dispatches",
+                    &json!({ "event_type": "b" }),
+                    opts_crit,
+                )
+                .await
+                .unwrap();
+        } else {
+            let data: Value = client
+                .graphql_mutation(
+                    &token_b,
+                    "mutation { updated }",
+                    &json!({}),
+                    RequestOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(data, json!({ "updated": true }));
+        }
+        assert_eq!(
+            sleeper.recorded(),
+            vec![Duration::from_secs(1)],
+            "explicit_scope={explicit_scope}"
         );
     }
 }

@@ -62,15 +62,6 @@ async fn only_a_definite_refusal_means_that_nothing_was_posted() {
             },
             true,
         ),
-        (
-            GitHubError::HeadOidMismatch {
-                repo: "o/r".into(),
-                branch: "b".into(),
-                expected_head_oid: "0".into(),
-                message: String::new(),
-            },
-            true,
-        ),
         (GitHubError::Jwt("bad".into()), true),
         (GitHubError::GraphQl { errors: vec![] }, false),
         (GitHubError::InvalidTokenResponse("bad".into()), false),

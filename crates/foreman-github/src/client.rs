@@ -23,9 +23,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{AuthenticatedApp, InstallationToken, InstallationTokenScope};
 use crate::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
-use crate::commit::{
-    CreateCommitInput, create_commit_on_branch, create_commit_on_branch_with_options,
-};
 use crate::error::{GitHubError, GraphQlErrorItem, RateLimitReason, Result};
 use crate::etag::{
     AuthScope, CacheOutcome, DEFAULT_ETAG_MAX_BYTES, DEFAULT_ETAG_MAX_ENTRIES, EtagCache,
@@ -944,27 +941,6 @@ impl GitHubClient {
     ) -> Result<T> {
         self.graphql_inner(token, GraphQlRequest { query, variables }, opts, true)
             .await
-    }
-
-    /// Publishes a verified signed commit via GitHub's GraphQL `createCommitOnBranch` mutation
-    /// in a single HTTP/2 round-trip.
-    pub async fn create_commit_on_branch(
-        &self,
-        token: &SecretString,
-        input: &CreateCommitInput,
-    ) -> Result<String> {
-        create_commit_on_branch(self, token, input).await
-    }
-
-    /// Publishes a verified signed commit via GitHub's GraphQL `createCommitOnBranch` mutation
-    /// with explicit [`RequestOptions`].
-    pub async fn create_commit_on_branch_with_options(
-        &self,
-        token: &SecretString,
-        input: &CreateCommitInput,
-        opts: RequestOptions,
-    ) -> Result<String> {
-        create_commit_on_branch_with_options(self, token, input, opts).await
     }
 
     pub(crate) async fn get_authenticated_app_with_signer(

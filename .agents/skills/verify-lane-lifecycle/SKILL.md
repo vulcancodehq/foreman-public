@@ -1,7 +1,7 @@
 ---
 name: verify-lane-lifecycle
 description: Check and update Foreman's TLA+ model of lane supervision, PR auto-arm, and lane capability revocation when the covered Rust code changes.
-sync_commit: a3ca8425b6cdfb2086d5cccac6d23c2bd9bec994
+sync_commit: 8cf35b93cdebaf2365bb7fe99d12e8be2ff64008
 model: verification/tla/LaneLifecycle.tla
 config: verification/tla/LaneLifecycle.cfg
 statechart: verification/tla/LaneLifecycle.statechart.md
@@ -48,7 +48,7 @@ covered_files:
   crates/foremand/src/lifecycle/mod.rs: "1809b39062608b4ab12aa09579be4a0b56cb788d"
   crates/foremand/src/lifecycle/launch.rs: "cde44779481cb68994e202a4e4d8b740454fd0e4"
   crates/foremand/src/lifecycle/resume.rs: "2a1be505bb87a6c34beb0a0fd2c1a64aed947ad3"
-  crates/foremand/src/lifecycle/supervisor.rs: "ddd2b82c1159b6ef3a24f5fe18a6cfb904785047"
+  crates/foremand/src/lifecycle/supervisor.rs: "f45fdbf33370a6aa6c26f13b1910c76260f23841"
   crates/foremand/src/lifecycle/verify.rs: "0301710fde54eced5323755130afec0e9eadeef8"
   crates/foremand/src/github_gateway/pulls.rs: "d2c0bb87e6dc911cf856dc3ae38e9d6d63820d9d"
   crates/foremand/src/ingress/engine.rs: "4ea1d8f38966013c2712a23ebaf13383d8135fa4"

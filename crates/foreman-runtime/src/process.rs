@@ -181,7 +181,7 @@ mod darwin_proc {
     /// Darwin `SZOMB` state from `<sys/proc.h>`.
     pub const DARWIN_SZOMB: libc::c_char = 5;
     /// Darwin `P_WEXIT` flag from `<sys/proc.h>`, set while a process exits.
-    const DARWIN_P_WEXIT: libc::c_int = 0x2000;
+    pub const DARWIN_P_WEXIT: libc::c_int = 0x2000;
 
     /// ABI-compatible layout of 64-bit Darwin `struct kinfo_proc` (648 bytes).
     #[repr(C)]
@@ -205,7 +205,7 @@ mod darwin_proc {
             self.p_stat == DARWIN_SZOMB || self.p_flag & DARWIN_P_WEXIT != 0
         }
 
-        fn zeroed() -> Self {
+        pub fn zeroed() -> Self {
             Self {
                 p_starttime: libc::timeval {
                     tv_sec: 0,
@@ -625,17 +625,27 @@ fn signal_verified_group(identity: ProcessIdentity, signal: i32) -> Result<(), R
     signal_direct_pid_only(identity, signal)
 }
 
-/// macOS `killpg(2)` returns `EPERM`, not `ESRCH`, once every member of the group is a zombie or
-/// is still exiting (`P_WEXIT`).
+/// Returns `true` only when `err` is a macOS `killpg(2)` `EPERM` for a group with no live member.
+///
+/// macOS returns `EPERM`, not `ESRCH`, once every member of the group is a zombie or is still
+/// exiting (`P_WEXIT`). An invalid `pgid` or a failed process-table scan returns `false`, as does
+/// every other platform.
 #[cfg(target_os = "macos")]
-fn is_exited_group_denial(err: Errno, pgid: u32) -> bool {
+pub fn is_exited_group_denial(err: Errno, pgid: u32) -> bool {
     err == Errno::EPERM
-        && darwin_proc::query_pgrp(pgid)
-            .is_ok_and(|members| members.iter().all(darwin_proc::KinfoProcRaw::is_exiting))
+        && pgid > 1
+        && i32::try_from(pgid).is_ok()
+        && scan_shows_group_exited(darwin_proc::query_pgrp(pgid))
 }
 
+#[cfg(target_os = "macos")]
+fn scan_shows_group_exited(scan: Result<Vec<darwin_proc::KinfoProcRaw>, RuntimeError>) -> bool {
+    scan.is_ok_and(|members| members.iter().all(darwin_proc::KinfoProcRaw::is_exiting))
+}
+
+/// Returns `false`: only macOS reports an exited process group as `EPERM`.
 #[cfg(not(target_os = "macos"))]
-fn is_exited_group_denial(_: Errno, _: u32) -> bool {
+pub fn is_exited_group_denial(_: Errno, _: u32) -> bool {
     false
 }
 
@@ -1279,7 +1289,42 @@ mod tests {
         }
         assert_exited();
         assert!(!is_exited_group_denial(Errno::EINVAL, pid));
+        for invalid in [0, 1, u32::MAX] {
+            assert!(!is_exited_group_denial(Errno::EPERM, invalid));
+        }
         child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_group_scan_shows_exit_only_when_it_succeeds_and_every_member_is_exiting() {
+        use darwin_proc::{DARWIN_P_WEXIT, DARWIN_SZOMB, KinfoProcRaw};
+
+        const DARWIN_SRUN: libc::c_char = 2;
+        let member = |p_stat, p_flag| {
+            let mut entry = KinfoProcRaw::zeroed();
+            entry.p_stat = p_stat;
+            entry.p_flag = p_flag;
+            entry
+        };
+        let live = member(DARWIN_SRUN, 0);
+        let zombie = member(DARWIN_SZOMB, 0);
+        let exiting = member(DARWIN_SRUN, DARWIN_P_WEXIT);
+        for (case, scan, exited) in [
+            ("live", Ok(vec![live]), false),
+            ("zombie", Ok(vec![zombie]), true),
+            ("exiting", Ok(vec![exiting]), true),
+            ("zombie and exiting", Ok(vec![zombie, exiting]), true),
+            ("live among exited", Ok(vec![zombie, exiting, live]), false),
+            ("no members", Ok(Vec::new()), true),
+            (
+                "scan failure",
+                Err(RuntimeError::Io(Errno::ENOMEM.into())),
+                false,
+            ),
+        ] {
+            assert_eq!(scan_shows_group_exited(scan), exited, "{case}");
+        }
     }
 
     #[test]

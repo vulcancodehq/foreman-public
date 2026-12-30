@@ -49,10 +49,10 @@ pub use pressure::{
 #[cfg(feature = "async-runtime")]
 pub use process::{
     LinuxProcStat, SUDO_BIN_PATH, SignalTarget, build_clean_env, build_group_list,
-    build_sudo_once_argv, build_sudo_signal_argv, decode_wait_status, list_live_pgid_members,
-    parse_linux_proc_stat, parse_linux_proc_stat_starttime_ticks, process_live_start_time_ns,
-    process_start_time_ns, signal_name, signal_process_group, verify_process_identity,
-    verify_process_in_pgid,
+    build_sudo_once_argv, build_sudo_signal_argv, decode_wait_status, is_exited_group_denial,
+    list_live_pgid_members, parse_linux_proc_stat, parse_linux_proc_stat_starttime_ticks,
+    process_live_start_time_ns, process_start_time_ns, signal_name, signal_process_group,
+    verify_process_identity, verify_process_in_pgid,
 };
 #[cfg(feature = "async-runtime")]
 pub use runtime::{

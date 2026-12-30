@@ -2095,6 +2095,50 @@ async fn leader_exit_cleans_up_pgid_survivors_or_retains_stop_target_on_failure(
     h.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn term_stop_settles_a_lane_whose_process_group_is_an_unreaped_zombie() {
+    use std::os::unix::process::CommandExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let base = "a".repeat(40);
+    let (h, _, rt) = start_env(tmp.path(), false, 53_900).await;
+    let sock = h.socket_path();
+    register_repo(sock, None, &base, CFG_YAML).await;
+    put_issue(&h, ready_issue(1, &base, &["src/a.rs"])).await;
+    let mut child = std::process::Command::new("/bin/cat")
+        .process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let identity = ProcessIdentity {
+        pid,
+        pgid: pid,
+        start_time_ns: foreman_runtime::process_start_time_ns(pid).unwrap(),
+    };
+    let id = Uuid::new_v4().to_string();
+    let row = lane_row(&id, 1, LaneState::Running, Uuid::new_v4());
+    let base_port = rt.port_allocator().config().base_port;
+    persist_test_lane_process(&h, row, identity, 0, base_port).await;
+    drop(child.stdin.take());
+    while foreman_runtime::process_live_start_time_ns(pid).is_ok() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid as i32), None),
+        Err(nix::errno::Errno::EPERM)
+    );
+
+    let stopped = rpc_ok(sock, "stop", json!({ "attempt_id": id, "action": "term" })).await;
+
+    assert_eq!(stopped["new_state"], json!("exited"));
+    assert_eq!(get_lane(&h, &id).await.state, LaneState::Exited);
+    assert!(h.core().store.list_port_leases().await.unwrap().is_empty());
+    child.wait().unwrap();
+    h.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn lane_exit_ignores_historical_merges_and_prefers_an_open_pull() {
     let tmp = TempDir::new().unwrap();

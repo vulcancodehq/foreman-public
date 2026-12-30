@@ -11,7 +11,7 @@ use foreman_protocol::observability::{LiveOccupancy, StreamMetrics};
 use foreman_protocol::{HarnessKind, LaneAccount, LaneExitOutcome, LaneState, NoticeKind};
 use foreman_runtime::{
     OutputChunk, OutputStream, OutputTailBuffer, PortLease, ProcessIdentity, RuntimeError,
-    StopAction,
+    StopAction, is_exited_group_denial,
 };
 use foreman_store::{
     ExitCommit, ExitNotice, LaneRecord, LaneThreadIdUpdate, LaneTransition, NewFinding,
@@ -1990,10 +1990,11 @@ fn stop_target_state(lane: &LaneRecord) -> LaneState {
 fn pgid_has_survivors(id: ProcessIdentity) -> bool {
     i32::try_from(id.pgid).is_ok_and(|pgid| {
         pgid > 1
-            && matches!(
-                killpg(Pid::from_raw(pgid), None),
-                Ok(()) | Err(Errno::EPERM)
-            )
+            && match killpg(Pid::from_raw(pgid), None) {
+                Ok(()) => true,
+                Err(err @ Errno::EPERM) => !is_exited_group_denial(err, id.pgid),
+                Err(_) => false,
+            }
     })
 }
 

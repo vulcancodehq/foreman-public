@@ -5,7 +5,6 @@ use std::os::unix::net::UnixListener;
 use foreman_protocol::observability::ERR_PAGE_TOO_SMALL;
 use foreman_protocol::{ERR_FORBIDDEN, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 use crate::history_support::{
     ATTEMPT, Host, JOB, OTHER_ATTEMPT, assessment, generation, job, page, unknown_op,
@@ -442,7 +441,7 @@ fn an_export_file_is_never_created_through_a_link() {
     assert_eq!(fs::read_dir(target.join("inner")).unwrap().count(), 0);
     assert!(!host.home.join("e.jsonl").exists());
 
-    let system = TempDir::new_in("/tmp").unwrap();
+    let system = crate::history_support::system_temp_dir();
     let absolute = system.path().join("e.jsonl");
     for out in [absolute.to_str().unwrap(), "behind-linked/../e.jsonl"] {
         let (status, _, err) = host.run(&["telemetry", "export", "--out", out]);

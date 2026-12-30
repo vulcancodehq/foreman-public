@@ -4,7 +4,7 @@ use std::io::Read as _;
 use serde_json::{Value, json};
 use vps_observe::ObserveError;
 
-use crate::support::{ATTEMPT, FULL_POLICY, Host, qa_log, review_log};
+use crate::support::{ATTEMPT, FULL_POLICY, Host, qa_log, review_log, shell_quote};
 
 const REPO: &str = "vulcancodehq/prospector";
 const SIDECARS: &str = r#"{"verb":"foreman-sidecars"}"#;
@@ -12,7 +12,11 @@ const SIDECARS: &str = r#"{"verb":"foreman-sidecars"}"#;
 /// Prints lines on stdout and prose on stderr.
 fn print(lines: &[Value], code: i32) -> String {
     let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    format!("echo SECRET >&2\ncat <<'JSON'\n{lines}JSON\nexit {code}")
+    // Avoid /bin/sh heredocs: macOS /bin/sh writes heredoc temp files in /tmp, which Seatbelt denies.
+    format!(
+        "echo SECRET >&2\nprintf '%s' {}\nexit {code}",
+        shell_quote(&lines)
+    )
 }
 
 fn with(mut value: Value, changes: &Value) -> Value {
@@ -53,7 +57,7 @@ fn sidecars_show_known_fields_of_the_pinned_repository() {
         with(assessment(), &json!({"repo": null})),
         json!("SECRET"),
     ];
-    let body = print(&rows, 0).replace("cat <<", "echo '{'; cat <<");
+    let body = format!("echo '{{'\n{}", print(&rows, 0));
     host.tool("systemd-run", &body);
     let shown = json!({"job_id": ATTEMPT, "repo": REPO, "pr": 9, "kind": "review", "round": 2,
         "state": "running", "verdict": null, "model": "opus", "error_code": null,

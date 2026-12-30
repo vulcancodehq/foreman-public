@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use foreman_protocol::{ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, RpcError};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 use crate::history_support::{
     ASSESSMENT, ATTEMPT, Host, JOB, OTHER_ATTEMPT, assessment, generation, job, lane_detail,
@@ -571,7 +570,7 @@ fn a_bundle_is_never_created_through_a_link() {
     assert_eq!(fs::read_dir(target.join("inner")).unwrap().count(), 0);
     assert!(!host.home.join("new").exists());
 
-    let system = TempDir::new_in("/tmp").unwrap();
+    let system = crate::history_support::system_temp_dir();
     let absolute = system.path().join("new");
     for out in [
         absolute.to_str().unwrap(),

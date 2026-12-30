@@ -263,6 +263,15 @@ pub(crate) fn unknown_op(op: &str) -> Answer {
     Err(RpcError::new("unknown_op", op))
 }
 
+pub(crate) fn system_temp_dir() -> TempDir {
+    // macOS Seatbelt denies writes to /tmp; lanes write inside their private TMPDIR instead.
+    if cfg!(target_os = "macos") && std::env::var_os("FOREMAN_SEATBELT_ACTIVE").is_some() {
+        TempDir::new().unwrap()
+    } else {
+        TempDir::new_in("/tmp").unwrap()
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn dir_with_inherited_acl(host: &Host) -> PathBuf {
     let dir = host.home.join("shared");

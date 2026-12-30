@@ -122,3 +122,22 @@ pub(crate) fn incomplete(error: CliError, path: &Path) -> CliError {
         other => other,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn open_parent_accepts_system_tmp_alias_without_writing() {
+        let (dir, name) = open_parent(Path::new("/tmp/new-entry")).unwrap();
+        assert_eq!(name, OsStr::new("new-entry"));
+        let opened = dir.metadata().unwrap();
+        let expected = std::fs::metadata("/tmp").unwrap();
+        assert_eq!(
+            (opened.dev(), opened.ino()),
+            (expected.dev(), expected.ino())
+        );
+    }
+}

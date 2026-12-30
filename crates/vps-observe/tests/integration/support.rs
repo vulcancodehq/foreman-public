@@ -218,3 +218,7 @@ pub fn write_all(root: &Path, files: &[(&str, &str)]) {
         fs::write(path, text).unwrap();
     }
 }
+
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}

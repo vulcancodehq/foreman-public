@@ -3,12 +3,16 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vps_observe::ObserveError;
 
-use crate::support::{ATTEMPT, Host, write_all};
+use crate::support::{ATTEMPT, Host, shell_quote, write_all};
 
 const REPO: &str = "vulcancodehq/prospector";
 
 fn print(value: &Value) -> String {
-    format!("echo raw-stderr >&2\ncat <<'JSON'\n{value}\nJSON\n")
+    // Avoid /bin/sh heredocs: macOS /bin/sh writes heredoc temp files in /tmp, which Seatbelt denies.
+    format!(
+        "echo raw-stderr >&2\nprintf '%s\\n' {}\n",
+        shell_quote(&value.to_string())
+    )
 }
 
 #[test]

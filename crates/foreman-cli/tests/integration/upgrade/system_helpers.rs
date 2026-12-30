@@ -51,9 +51,13 @@ fn a_helper_is_replaced_unless_a_trusted_copy_reports_the_release_digest() {
         (SAME.to_owned(), Fault::Mode(0o775), true),
         (SAME.to_owned(), Fault::Mode(0o757), true),
         (SAME.to_owned(), Fault::Mode(0o700), true),
-        (SAME.to_owned(), Fault::Mode(0o4755), true),
+        (SAME.to_owned(), Fault::Mode(0o1755), true),
         (SAME.to_owned(), Fault::HardLink, true),
     ];
+    // macOS Seatbelt silently strips setuid bits on chmod(2) without returning an error.
+    if !(cfg!(target_os = "macos") && std::env::var_os("FOREMAN_SEATBELT_ACTIVE").is_some()) {
+        cases.push((SAME.to_owned(), Fault::Mode(0o4755), true));
+    }
     if cfg!(target_os = "macos") {
         cases.push((SAME.to_owned(), Fault::Acl, true));
     }

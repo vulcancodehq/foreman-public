@@ -4,7 +4,7 @@ use foreman_store::{RepoRecord, StoredCommitCheck};
 use serde_json::{Value, json};
 
 use crate::error::ForemandResult;
-use crate::snapshot_builder::{StoredReview, normalize_check_state};
+use crate::snapshot_builder::{StoredReview, check_run_issuer, normalize_check_state};
 
 use super::super::commit_status_issuer;
 use super::super::engine::{CheckUpdate, VerificationResult, is_required_check};
@@ -34,7 +34,7 @@ pub(super) async fn handle_check_run(
     }
     let check_name = non_empty_str(&obj.name.0).unwrap_or("check");
     let app = obj.app.0.as_ref();
-    let issuer = app.and_then(|a| non_empty_str(&a.slug.0).or_else(|| non_empty_str(&a.name.0)));
+    let issuer = app.and_then(|app| check_run_issuer(app.slug.0.as_deref(), app.name.0.as_deref()));
     let is_completed = action == Some("completed")
         || (action == Some("created")
             && obj

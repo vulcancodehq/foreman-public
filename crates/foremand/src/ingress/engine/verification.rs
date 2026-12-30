@@ -302,7 +302,7 @@ impl TrackerStateEngine<'_> {
                 let checked = run.head_sha.as_deref();
                 checked.is_some_and(|sha| sha.eq_ignore_ascii_case(&claim.head_sha))
             })
-            .filter_map(|run| run.app.filter(|app| app.id == app_id)?.slug)
+            .filter_map(|run| run.app.filter(|app| app.id == Some(app_id))?.slug)
             .any(|slug| claim.author.eq_ignore_ascii_case(&format!("{slug}[bot]")));
         Ok(by_reviewer.then_some(claim))
     }

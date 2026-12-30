@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::snapshot_builder::{
-    extract_closing_issues, normalize_check_run_state, normalize_check_state,
+    check_run_issuer, extract_closing_issues, normalize_check_run_state, normalize_check_state,
 };
 
 use super::super::commit_status_issuer;
@@ -197,8 +197,9 @@ pub(super) fn wire_check_to_commit_check(repo: &str, run: WireCheckRun) -> Commi
     let app_id = run.app.as_ref().and_then(|app| app.id);
     let issuer = run
         .app
-        .and_then(|a| a.slug.or(a.name))
-        .filter(|s| !s.trim().is_empty());
+        .as_ref()
+        .and_then(|app| check_run_issuer(app.slug.as_deref(), app.name.as_deref()))
+        .map(str::to_owned);
     let urls = [run.html_url.as_deref(), run.details_url.as_deref()];
     let CheckLocation { run: run_id, url } = check_location(repo, urls);
     CommitCheck {

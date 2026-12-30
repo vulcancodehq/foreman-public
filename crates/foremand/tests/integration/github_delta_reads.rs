@@ -73,6 +73,7 @@ async fn pull_checks_keep_the_app_of_a_check_run_and_the_creator_of_a_commit_sta
         json!({ "id": 5678, "slug": "pair" }),
         json!({ "id": 0, "slug": "pair" }),
         json!({ "slug": "pair" }),
+        json!({ "slug": "", "name": "pair" }),
         Value::Null,
     ]
     .map(|app| {
@@ -99,7 +100,7 @@ async fn pull_checks_keep_the_app_of_a_check_run_and_the_creator_of_a_commit_sta
     known["app_id"] = json!(5678);
     assert_eq!(
         checks,
-        json!([known, unknown, unknown,
+        json!([known, unknown, unknown, unknown,
             { "id": 1, "name": "Pair review", "state": "SUCCESS" },
             { "name": "deploy", "state": "SUCCESS", "issuer": "status:bot" }])
     );

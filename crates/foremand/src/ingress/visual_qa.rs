@@ -1189,7 +1189,7 @@ fn latest_check<'a>(
             run.name.as_deref() == Some(name)
                 && run.external_id.as_deref() == Some(external_id)
                 && run.head_sha.as_deref() == Some(head)
-                && run.app.as_ref().is_some_and(|app| app.id == app_id)
+                && run.app.as_ref().is_some_and(|app| app.id == Some(app_id))
         })
         .max_by_key(|run| run.id)
 }
@@ -1225,7 +1225,7 @@ fn gate_has_outcome(
 fn gate_run_pr(run: &CheckRun, head: &str, qa_app_id: u64) -> Option<u64> {
     if run.name.as_deref() != Some(GATE_CHECK)
         || !run.head_sha.as_deref()?.eq_ignore_ascii_case(head)
-        || run.app.as_ref()?.id != qa_app_id
+        || run.app.as_ref()?.id != Some(qa_app_id)
     {
         return None;
     }

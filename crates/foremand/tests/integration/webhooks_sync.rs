@@ -6565,12 +6565,11 @@ async fn configured_pr_check_publication_is_issuer_bound_and_retries_without_rer
         let live = Arc::new(Mutex::new(live_pull.clone()));
         let failed_patch = Arc::new(AtomicBool::new(false));
         github.state().file_at_ref.insert(format!("{pin}:.github/foreman.yml"), Some(config.clone()));
-        github.state().check_runs.extend([
-            json!({"id": 900, "app": {"id": issuer + 1}, "name": "Local validation", "head_sha": head,
-                "status": "in_progress", "external_id": check_id(50)}),
-            json!({"id": 901, "app": {"id": issuer}, "name": "Local validation", "head_sha": head,
-                "status": "in_progress", "external_id": "unrelated"}),
-        ]);
+        let apps = [(898, json!({"slug": "unknown"})), (899, json!({"id": 0})), (900, json!({"id": issuer + 1})), (901, json!({"id": issuer}))];
+        github.state().check_runs.extend(apps.map(|(id, app)| {
+            let external_id = if id == 901 { "unrelated".into() } else { check_id(50) };
+            json!({"id": id, "app": app, "name": "Local validation", "head_sha": head, "status": "in_progress", "external_id": external_id})
+        }));
         github.override_response(Arc::new({
             let (live, pin, failed_patch, retry_id) = (live.clone(), pin.clone(), failed_patch.clone(), check_id(58));
             move |_, _, call| match call {
@@ -6726,7 +6725,7 @@ async fn configured_pr_check_publication_is_issuer_bound_and_retries_without_rer
                 wait_for_check_history(&history, |row| row["publications"][head]["delivery"]["published_conclusion"] == "success").await;
             }
         }
-        assert!(github.state().check_runs.iter().filter(|run| matches!(run["id"].as_u64(), Some(900 | 901))).all(|run| run["output"].is_null()));
+        assert!(github.state().check_runs.iter().filter(|run| matches!(run["id"].as_u64(), Some(898..=901))).all(|run| run["output"].is_null()));
         daemon.shutdown().await.unwrap();
 
         let restarted = start().await.unwrap();

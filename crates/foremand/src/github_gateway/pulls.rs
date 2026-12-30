@@ -6,7 +6,7 @@ use foreman_contract::snapshot::{BaseComparison, ComparisonStatus};
 use foreman_github::GitHubError;
 use foreman_protocol::{MergeableLocal, is_zero_sha, validate_commit_sha};
 use foreman_store::parse_rfc3339_to_unix;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::error::{ForemandError, ForemandResult};
@@ -286,12 +286,16 @@ pub(crate) struct CheckRun {
 
 #[derive(Deserialize)]
 pub(crate) struct CheckRunApp {
-    #[serde(default, deserialize_with = "default_if_invalid")]
-    pub id: u64,
+    #[serde(default, deserialize_with = "known_app_id")]
+    pub id: Option<u64>,
     #[serde(default, deserialize_with = "default_if_invalid")]
     pub slug: Option<String>,
     #[serde(default, deserialize_with = "default_if_invalid")]
     pub name: Option<String>,
+}
+
+fn known_app_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(default_if_invalid::<_, Option<u64>>(deserializer)?.filter(|&id| id != 0))
 }
 
 #[derive(Default, Deserialize)]

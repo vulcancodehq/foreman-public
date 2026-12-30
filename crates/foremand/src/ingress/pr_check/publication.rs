@@ -155,9 +155,8 @@ impl<'a> Publisher<'a> {
         let competing_app = runs
             .iter()
             .filter(|run| run.name.as_deref() == Some(&check.name))
-            .filter_map(|run| run.app.as_ref())
-            .find(|app| app.id != check.app_id)
-            .map(|app| app.id);
+            .filter_map(|run| run.app.as_ref()?.id)
+            .find(|&id| id != check.app_id);
         let mut matching = runs
             .into_iter()
             .filter(|run| matches_identity(run, check, head, &external_id));
@@ -291,6 +290,9 @@ fn matches_identity(
     run.name.as_deref() == Some(&check.name)
         && run.head_sha.as_deref() == Some(head)
         && run.external_id.as_deref() == Some(external_id)
-        && run.app.as_ref().is_some_and(|app| app.id == check.app_id)
+        && run
+            .app
+            .as_ref()
+            .is_some_and(|app| app.id == Some(check.app_id))
         && run.id.is_some_and(|id| id > 0)
 }

@@ -42,7 +42,7 @@ pub(super) async fn fetch_pair_review_for_head(
                 && run
                     .app
                     .as_ref()
-                    .is_some_and(|identity| identity.id == reviewer_app_id)
+                    .is_some_and(|identity| identity.id == Some(reviewer_app_id))
         })
         .max_by_key(|run| run.id);
     let Some(latest) = latest else {

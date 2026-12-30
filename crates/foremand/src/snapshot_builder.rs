@@ -812,21 +812,25 @@ pub(crate) fn parse_pull_checks(raw: &str) -> Vec<DeltaCheckRun> {
     })
 }
 
+pub(crate) fn check_run_issuer<'a>(
+    slug: Option<&'a str>,
+    name: Option<&'a str>,
+) -> Option<&'a str> {
+    let named = |label: &&str| !label.trim().is_empty();
+    slug.filter(named).or_else(|| name.filter(named))
+}
+
 /// `None` for a run without a name.
 pub(crate) fn live_check_run(run: &CheckRun) -> Option<DeltaCheckRun> {
     let name = run.name.as_ref().filter(|name| !name.trim().is_empty())?;
     let app = run.app.as_ref();
-    let issuer = app.and_then(|app| {
-        let named = |label: &&String| !label.trim().is_empty();
-        let slug = app.slug.as_ref().filter(named);
-        slug.or_else(|| app.name.as_ref().filter(named))
-    });
+    let issuer = app.and_then(|app| check_run_issuer(app.slug.as_deref(), app.name.as_deref()));
     Some(DeltaCheckRun {
         name: name.clone(),
         state: normalize_check_run_state(run.status.as_deref(), run.conclusion.as_deref()),
-        issuer: issuer.cloned(),
+        issuer: issuer.map(str::to_owned),
         id: run.id,
-        app_id: app.map(|app| app.id).filter(|&id| id != 0),
+        app_id: app.and_then(|app| app.id),
     })
 }
 

@@ -22,6 +22,8 @@ pub mod capability_verifier;
 pub mod pool;
 #[cfg(feature = "async-server")]
 pub mod server;
+#[cfg(feature = "async-server")]
+pub mod verified_pulls;
 
 #[cfg(feature = "async-server")]
 pub use broker_client::BrokerRpcClient;
@@ -80,6 +82,8 @@ pub use sync_client::{
     SyncRpcConfig, SyncUnixRpcClient, read_frame_sync, read_json_frame_sync, write_frame_sync,
     write_json_frame_sync,
 };
+#[cfg(feature = "async-server")]
+pub use verified_pulls::{VerifiedPull, VerifiedPulls};
 
 #[cfg(test)]
 pub(crate) mod test_spawn_guard {

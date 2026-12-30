@@ -1,10 +1,10 @@
 //! Authorizes lane callers by capability and by ownership of the pull request or job they name.
 
-use std::collections::VecDeque;
 use std::sync::{MutexGuard, PoisonError};
 
 use foreman_github::GitHubError;
-use foreman_ipc::lane_account_for_role;
+pub(super) use foreman_ipc::VerifiedPulls;
+use foreman_ipc::{VerifiedPull, lane_account_for_role};
 use foreman_protocol::{
     CapClaims, CapabilityAudience, ExpectedBinding, LaneAccount, PeerRole, RpcError,
     is_issue_branch,
@@ -19,8 +19,6 @@ use crate::rpc::{
     ERR_STALE_PR, ReviewerOp,
 };
 use crate::store::JobOrigin;
-
-const MAX_VERIFIED_PULLS: usize = 512;
 
 pub(super) enum Caller {
     Founder,
@@ -94,57 +92,6 @@ struct JobScope {
     repo: String,
     pr: u64,
     origin_issue: Option<u64>,
-}
-
-struct VerifiedPull {
-    repo: String,
-    pr: u64,
-    head: String,
-    issue: u64,
-}
-
-impl VerifiedPull {
-    fn is(&self, repo: &str, pr: u64) -> bool {
-        self.pr == pr && self.repo.eq_ignore_ascii_case(repo)
-    }
-}
-
-/// The current head of each pull request whose issue GitHub confirmed, oldest first.
-#[derive(Default)]
-pub(super) struct VerifiedPulls {
-    pulls: VecDeque<VerifiedPull>,
-    observations: u64,
-}
-
-impl VerifiedPulls {
-    fn confirms(&self, target: PullTarget<'_>, issue: u64) -> bool {
-        self.pulls.iter().any(|known| {
-            known.issue == issue
-                && known.is(target.repo, target.pr)
-                && target
-                    .head
-                    .is_none_or(|head| known.head.eq_ignore_ascii_case(head))
-        })
-    }
-
-    fn observe(&mut self, repo: &str, pr: u64, head: &str) {
-        self.observations += 1;
-        self.pulls
-            .retain(|known| !known.is(repo, pr) || known.head.eq_ignore_ascii_case(head));
-    }
-
-    fn confirm(&mut self, pull: VerifiedPull, observations_before: u64) {
-        let overlapped_another_read = self.observations != observations_before;
-        self.observe(&pull.repo, pull.pr, &pull.head);
-        if overlapped_another_read {
-            return;
-        }
-        self.pulls.retain(|known| !known.is(&pull.repo, pull.pr));
-        if self.pulls.len() == MAX_VERIFIED_PULLS {
-            self.pulls.pop_front();
-        }
-        self.pulls.push_back(pull);
-    }
 }
 
 fn not_owned(what: &str) -> RpcError {
@@ -261,7 +208,7 @@ impl ReviewerService {
         if self.is_known_owner(claims.issue, target).await? {
             return Ok(());
         }
-        let observations_before = self.verified_pulls().observations;
+        let observations_before = self.verified_pulls().observations();
         let token = self
             .broker
             .reviewer_token(target.repo)
@@ -309,7 +256,9 @@ impl ReviewerService {
     }
 
     async fn is_known_owner(&self, issue: u64, target: PullTarget<'_>) -> Result<bool, RpcError> {
-        let confirmed = self.verified_pulls().confirms(target, issue);
+        let confirmed = self
+            .verified_pulls()
+            .confirms(target.repo, target.pr, target.head, issue);
         if confirmed || target.head.is_some() {
             return Ok(confirmed);
         }
@@ -317,82 +266,5 @@ impl ReviewerService {
             .has_job_from_issue((target.repo, target.pr), issue)
             .await
             .map_err(|error| RpcError::new(ERR_INTERNAL, error.to_string()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pull(repo: &str, pr: u64, head: &str) -> VerifiedPull {
-        VerifiedPull {
-            repo: repo.to_owned(),
-            pr,
-            head: head.to_owned(),
-            issue: 7,
-        }
-    }
-
-    fn target(pr: u64, head: Option<&str>) -> PullTarget<'_> {
-        PullTarget {
-            repo: "Acme/App",
-            pr,
-            head,
-        }
-    }
-
-    #[test]
-    fn confirmed_owners_are_bounded_and_match_the_named_head() {
-        let mut known = VerifiedPulls::default();
-        for pr in 1..=MAX_VERIFIED_PULLS as u64 + 1 {
-            for repo in ["acme/app", "ACME/app"] {
-                known.confirm(pull(repo, pr, "ab"), known.observations);
-            }
-        }
-        for (pr, head, issue, confirmed) in [
-            (1, None, 7, false),
-            (2, None, 7, true),
-            (2, Some("AB"), 7, true),
-            (2, Some("cd"), 7, false),
-            (2, Some("ab"), 8, false),
-        ] {
-            assert_eq!(
-                known.confirms(target(pr, head), issue),
-                confirmed,
-                "{pr} {head:?} {issue}"
-            );
-        }
-        assert_eq!(known.pulls.len(), MAX_VERIFIED_PULLS);
-    }
-
-    #[test]
-    fn overlapping_lookups_never_bring_a_displaced_head_back() {
-        for (first, second, third, trusted) in [
-            ("new", "old", "old", None),
-            ("old", "new", "new", None),
-            ("new", "new", "old", None),
-            ("new", "new", "new", Some("new")),
-        ] {
-            let mut known = VerifiedPulls::default();
-            known.confirm(pull("acme/other", 1, "old"), 0);
-            let before = known.observations;
-            for head in [first, second, third] {
-                known.confirm(pull("acme/app", 1, head), before);
-            }
-            for head in ["old", "new"] {
-                assert_eq!(
-                    known.confirms(target(1, Some(head)), 7),
-                    trusted == Some(head),
-                    "{first} {second} {third}: {head}"
-                );
-            }
-            let other = PullTarget {
-                repo: "acme/other",
-                ..target(1, Some("old"))
-            };
-            assert!(known.confirms(other, 7));
-            known.confirm(pull("acme/app", 1, "new"), known.observations);
-            assert!(known.confirms(target(1, Some("new")), 7));
-        }
     }
 }

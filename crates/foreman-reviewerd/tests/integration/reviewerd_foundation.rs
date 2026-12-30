@@ -12,8 +12,8 @@ use foreman_protocol::{HarnessKind, MeasureVerdictKind, PeerRole};
 use foreman_reviewerd::backend::{
     BackendError, OsReviewBackend, Question, ReviewBackend, ReviewBackendRequest, ReviewerAnswer,
     build_agy_readonly_settings, build_backend_argv, build_backend_stdin,
-    build_scrubbed_backend_env, build_scrubbed_backend_env_for, parse_backend_output_for,
-    review_output_json_schema, validate_session_id,
+    build_scrubbed_backend_env_for, parse_backend_output_for, review_output_json_schema,
+    validate_session_id,
 };
 use foreman_reviewerd::comparison::{
     ComparisonOutcome, JobComparisonAnchor, PERFORMANCE_CHECK_NAME, PERFORMANCE_DECISION_MARKER,
@@ -727,28 +727,6 @@ async fn backend_claude_isolation_codex_resume_env_allowlist_and_os_subprocess()
         )
         .is_err()
     );
-
-    let base_env = HashMap::from([
-        ("HOME".into(), "/var/root".into()),
-        ("PATH".into(), "/usr/bin:/bin".into()),
-        ("GH_TOKEN".into(), "ghs_leaked".into()),
-    ]);
-    let cred_env = HashMap::from([
-        ("OPENAI_API_KEY".into(), sec("sk-ok")),
-        ("LD_PRELOAD".into(), sec("/tmp/evil.so")),
-        ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), sec("0")),
-        ("ARBITRARY_VAR".into(), sec("nope")),
-    ]);
-    let scrubbed = build_scrubbed_backend_env(&base_env, &home, &cred_env);
-    assert_eq!(scrubbed["HOME"].expose_secret(), home.to_str().unwrap());
-    assert_eq!(scrubbed["OPENAI_API_KEY"].expose_secret(), "sk-ok");
-    assert_eq!(
-        scrubbed["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"].expose_secret(),
-        "1"
-    );
-    for stripped in ["LD_PRELOAD", "ARBITRARY_VAR", "GH_TOKEN"] {
-        assert!(!scrubbed.contains_key(stripped));
-    }
 
     let answer = r#"{"verdict":"approve","summary":"clean","findings":[],"resolutions":[]}"#;
     let script = tmp.path().join("fake-codex.sh");

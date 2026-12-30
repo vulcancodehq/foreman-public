@@ -27,8 +27,7 @@ use foreman_runtime::session::{
 };
 use foreman_runtime::subprocess::{
     ALLOWED_AI_CREDENTIAL_ENV, FORBIDDEN_PREFIXES, IsolatedSubprocessOptions, OutputDrainPolicy,
-    ScrubbedEnvBuilder, SubprocessOutcome, apply_secret_env,
-    is_allowed_credential_env_key as runtime_is_allowed_cred,
+    SubprocessOutcome, apply_secret_env, is_allowed_credential_env_key as runtime_is_allowed_cred,
     is_forbidden_env_key as runtime_is_forbidden_env,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -470,15 +469,6 @@ pub fn validate_session_id(sid: &str) -> Result<(), BackendError> {
         )));
     }
     Ok(())
-}
-
-/// Applies the union of provider allowlists when no harness is selected.
-pub fn build_scrubbed_backend_env(
-    base_env: &HashMap<String, String>,
-    reviewer_home: &std::path::Path,
-    credential_env: &HashMap<String, SecretString>,
-) -> BTreeMap<String, SecretString> {
-    ScrubbedEnvBuilder::ai_backend().build(base_env, reviewer_home, credential_env)
 }
 
 /// Builds the strictly scrubbed, provider-scoped environment for a specific reviewer backend,

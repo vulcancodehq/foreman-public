@@ -1,13 +1,11 @@
 //! Shared isolated subprocess primitives for sidecar daemons (`reviewerd`, `qad`, `diagd`):
 //! `setsid(2)`, drop-safe [`PgidKillGuard`], bounded EOF pipe draining, and scrubbed env.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use foreman_protocol::models::CLAUDE_CODE_TMPDIR_ENV;
 use nix::sys::signal::killpg;
 use nix::unistd::{Pid, setsid};
 use secrecy::{ExposeSecret, SecretString};
@@ -31,85 +29,6 @@ pub fn is_allowed_credential_env_key(
     forbidden_prefixes: &[&str],
 ) -> bool {
     allowed.contains(&key) && !is_forbidden_env_key(key, forbidden_prefixes)
-}
-
-/// Allowlist-based scrubbed subprocess environment builder.
-#[derive(Debug, Clone, Copy)]
-pub struct ScrubbedEnvBuilder<'a> {
-    pub base_allowlist: &'a [&'a str],
-    pub credential_allowlist: &'a [&'a str],
-    pub forbidden_prefixes: &'a [&'a str],
-    pub claude_env_scrub: bool,
-}
-
-impl ScrubbedEnvBuilder<'static> {
-    /// Standard allowlist for AI CLI backends (`claude` / `codex` / `agy`) in `reviewerd` and `qad`.
-    pub const fn ai_backend() -> Self {
-        Self {
-            base_allowlist: ALLOWED_BASE_ENV,
-            credential_allowlist: ALLOWED_AI_CREDENTIAL_ENV,
-            forbidden_prefixes: FORBIDDEN_PREFIXES,
-            claude_env_scrub: true,
-        }
-    }
-}
-
-impl ScrubbedEnvBuilder<'_> {
-    /// Copies `base_allowlist` keys, sets explicit `HOME`, merges allowlisted credentials,
-    /// and forces `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` last when enabled.
-    pub fn build(
-        &self,
-        base_env: &HashMap<String, String>,
-        home: &Path,
-        credential_env: &HashMap<String, SecretString>,
-    ) -> BTreeMap<String, SecretString> {
-        let mut env = BTreeMap::new();
-        for &key in self.base_allowlist {
-            if let Some(val) = base_env.get(key) {
-                env.insert(key.to_owned(), SecretString::from(val.clone()));
-            }
-        }
-        env.insert(
-            "HOME".to_owned(),
-            SecretString::from(home.to_string_lossy().into_owned()),
-        );
-        self.add_credentials(&mut env, credential_env);
-        if self.claude_env_scrub {
-            if let Some(tmpdir) = env.get("TMPDIR") {
-                env.insert(CLAUDE_CODE_TMPDIR_ENV.to_owned(), tmpdir.clone());
-            }
-            env.insert(
-                CLAUDE_SUBPROCESS_ENV_SCRUB_KEY.to_owned(),
-                SecretString::from("1".to_owned()),
-            );
-        }
-        env
-    }
-    fn add_credentials(
-        &self,
-        env: &mut BTreeMap<String, SecretString>,
-        credential_env: &HashMap<String, SecretString>,
-    ) {
-        for (key, value) in credential_env
-            .iter()
-            .filter(|(k, _)| self.allows_credential(k))
-        {
-            if value.expose_secret().trim().is_empty() {
-                tracing::debug!(%key, "skipped blank credential env value before subprocess spawn");
-                continue;
-            }
-            env.insert(key.clone(), value.clone());
-        }
-    }
-
-    fn allows_credential(&self, key: &str) -> bool {
-        let allowed =
-            is_allowed_credential_env_key(key, self.credential_allowlist, self.forbidden_prefixes);
-        if !allowed {
-            tracing::warn!(%key, "stripped non-allowlisted credential env key before subprocess spawn");
-        }
-        allowed
-    }
 }
 
 /// Applies `env_clear()` and injects every entry of a scrubbed secret env map.
@@ -555,48 +474,6 @@ mod tests {
             assert_eq!(truncated, expected_truncated, "limit {limit}");
             assert!(pipe.is_empty());
         }
-    }
-
-    #[test]
-    fn scrubbed_env_builder_allows_google_agy_credentials_and_blocks_forbidden_prefixes() {
-        let mut base = HashMap::new();
-        base.insert("PATH".into(), "/usr/bin".into());
-        base.insert("GITHUB_TOKEN".into(), "ghs_leaked".into());
-        base.insert("CLAUDE_CODE_TMPDIR".into(), "/spoofed-tmpdir".into());
-        let mut creds = HashMap::new();
-        for &key in ALLOWED_AI_CREDENTIAL_ENV {
-            creds.insert(key.to_owned(), SecretString::from(format!("val-{key}")));
-        }
-        creds.insert("GITHUB_TOKEN".into(), SecretString::from("bad"));
-        creds.insert("LD_PRELOAD".into(), SecretString::from("/tmp/x.so"));
-        creds.insert("UNKNOWN_SECRET".into(), SecretString::from("nope"));
-
-        let env = ScrubbedEnvBuilder::ai_backend().build(&base, Path::new("/tmp/reviewer"), &creds);
-        for &key in ALLOWED_AI_CREDENTIAL_ENV {
-            assert!(env.contains_key(key), "missing allowed key {key}");
-        }
-        let blank_creds = HashMap::from([
-            ("GEMINI_API_KEY".to_owned(), SecretString::from("   ")),
-            ("OPENAI_API_KEY".to_owned(), SecretString::from("")),
-        ]);
-        base.insert("TMPDIR".into(), "/private-tmpdir".into());
-        let blank_env =
-            ScrubbedEnvBuilder::ai_backend().build(&base, Path::new("/tmp/reviewer"), &blank_creds);
-        assert!(!blank_env.contains_key("GEMINI_API_KEY"));
-        assert!(!blank_env.contains_key("OPENAI_API_KEY"));
-        assert!(!env.contains_key("CLAUDE_CODE_TMPDIR"));
-        assert_eq!(
-            blank_env["CLAUDE_CODE_TMPDIR"].expose_secret(),
-            "/private-tmpdir"
-        );
-        assert!(!env.contains_key("GITHUB_TOKEN"));
-        assert!(!env.contains_key("LD_PRELOAD"));
-        assert!(!env.contains_key("UNKNOWN_SECRET"));
-        assert_eq!(
-            env.get(CLAUDE_SUBPROCESS_ENV_SCRUB_KEY)
-                .map(ExposeSecret::expose_secret),
-            Some("1")
-        );
     }
 
     #[test]

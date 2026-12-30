@@ -2,8 +2,10 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use foreman_contract::schema::validate_command_result;
 use foreman_protocol::{FOREMAN_DAEMON_UID_ENV, FOREMAN_LANE_CAP_ENV};
 use foreman_test_support::ChildGuard;
+use serde_json::Value;
 
 const CLI_ENV_TO_SCRUB: &[&str] = &[
     FOREMAN_LANE_CAP_ENV,
@@ -102,4 +104,40 @@ pub(super) fn run_pair(args: &[&str], envs: &[(&str, &str)]) -> Output {
         .envs(envs.iter().copied())
         .output()
         .expect("spawn pair binary")
+}
+
+pub(super) fn schema_result(command: &str, stdout: &str) -> Value {
+    let result = serde_json::from_str(stdout).unwrap();
+    validate_command_result(command, &result)
+        .unwrap_or_else(|error| panic!("{command} emitted {result}: {error}"));
+    result
+}
+
+pub(super) fn assert_schema_rejects(
+    command: &str,
+    valid: &Value,
+    required: &[&str],
+    malformed: &[(&str, Value)],
+) {
+    let removals = required.iter().map(|pointer| (*pointer, None));
+    let replacements = malformed
+        .iter()
+        .map(|(pointer, value)| (*pointer, Some(value.clone())));
+    for (pointer, replacement) in removals.chain(replacements) {
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let mut invalid = valid.clone();
+        let object = invalid
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+            .unwrap_or_else(|| panic!("{command} has no object at {parent:?}: {valid}"));
+        let previous = match replacement {
+            Some(value) => object.insert(key.to_owned(), value),
+            None => object.remove(key),
+        };
+        assert!(previous.is_some(), "{command} omitted {pointer}: {valid}");
+        assert!(
+            validate_command_result(command, &invalid).is_err(),
+            "{command} accepted invalid {pointer}: {invalid}"
+        );
+    }
 }

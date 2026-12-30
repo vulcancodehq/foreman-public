@@ -13,7 +13,7 @@ use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::support::run_cli;
+use super::support::{assert_schema_rejects, run_cli, schema_result};
 
 #[test]
 fn version_flag_supports_human_and_json_and_rejects_extra_flags() {
@@ -405,9 +405,17 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         ],
     );
     assert_eq!(code, EXIT_OK, "alert failed: {stderr}");
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "recorded"
+    let recorded = schema_result("alert", &stdout);
+    assert_eq!(recorded["action"], "recorded");
+    assert_schema_rejects(
+        "alert",
+        &recorded,
+        &["/repo", "/key", "/action", "/dry_run"],
+        &[
+            ("/action", json!("sent")),
+            ("/channel", json!("email")),
+            ("/sent_at", json!("today")),
+        ],
     );
 
     let (code, stdout, _) = run_cli(
@@ -415,10 +423,24 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         &["alert", "acme/app", "--key", "k1", "--check", "--json"],
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "duplicate"
+    assert_eq!(schema_result("alert", &stdout)["action"], "duplicate");
+
+    let (code, stdout, stderr) = run_cli(
+        Some(sock),
+        &[
+            "alert",
+            "acme/app",
+            "--key",
+            "k-delivered",
+            "--delivered",
+            "local",
+            "--json",
+        ],
     );
+    assert_eq!(code, EXIT_OK, "alert delivery failed: {stderr}");
+    let delivered = schema_result("alert", &stdout);
+    assert_eq!(delivered["action"], "delivered");
+    assert_eq!(delivered["channel"], "local");
 
     let big_file = tmp.path().join("huge.txt");
     fs::write(&big_file, vec![b'x'; 1024 * 1024 + 8]).unwrap();
@@ -454,12 +476,23 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
 
     let (code, stdout, _) = run_cli(Some(sock), &["alert", "acme/app", "--list", "--json"]);
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["alerts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let listed = schema_result("alert", &stdout);
+    assert_eq!(listed["alerts"].as_array().unwrap().len(), 2);
+    assert_schema_rejects(
+        "alert",
+        &listed,
+        &[
+            "/alerts",
+            "/alerts/0/repo",
+            "/alerts/0/key",
+            "/alerts/0/channel",
+            "/alerts/0/message",
+            "/alerts/0/sent_at",
+        ],
+        &[
+            ("/alerts/0/channel", json!("email")),
+            ("/alerts/0/sent_at", json!("today")),
+        ],
     );
 
     let validated = |args: &[&str], exit: i32| -> Value {

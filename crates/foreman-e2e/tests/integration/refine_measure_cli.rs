@@ -27,12 +27,15 @@ use foreman_reviewerd::store::{ReviewVerdict, ReviewerStore};
 use foreman_reviewerd::workspace::ReviewerWorkspaceManager;
 use foreman_test_support::{MockUnixRpcServer, TestGitRepo, create_fifo};
 use foremand::test_support::{InProcessForemand, MockIssue, MockPull, MockTrackerClient};
+use foremand::tracker_write::WriteMethod;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::support::{foreman_cmd, run_cli_with_stdin as run_cli};
+use super::support::{
+    assert_schema_rejects, foreman_cmd, run_cli_with_stdin as run_cli, schema_result,
+};
 
 fn check_brief_files(
     sock: &Path,
@@ -791,8 +794,17 @@ lane:
         None,
     );
     assert_eq!(code, EXIT_OK, "measure claim failed: {stderr}");
-    let claim_res: Value = serde_json::from_str(&stdout).unwrap();
+    let claim_res = schema_result("measure-claim", &stdout);
     assert_eq!(claim_res["action"], "claimed");
+    assert_schema_rejects(
+        "measure-claim",
+        &claim_res,
+        &["/repo", "/action", "/ticket", "/dry_run"],
+        &[
+            ("/ticket/claimed_by", Value::Null),
+            ("/ticket/claimed_at", json!("later")),
+        ],
+    );
     let claim_nonce = claim_res["environment"]["FOREMAN_MEASURE_CLAIM"]
         .as_str()
         .unwrap()
@@ -865,9 +877,19 @@ lane:
         code, EXIT_OK,
         "measure import --publish failed: stdout={stdout} stderr={stderr}"
     );
-    let import_res: Value = serde_json::from_str(&stdout).unwrap();
+    let import_res = schema_result("measure-import", &stdout);
     assert_eq!(import_res["action"], "imported");
     assert_eq!(import_res["decision"]["verdict"], "passed");
+    assert_schema_rejects(
+        "measure-import",
+        &import_res,
+        &["/repo", "/action", "/ticket", "/dry_run"],
+        &[
+            ("/action", json!("claimed")),
+            ("/dry_run", json!("false")),
+            ("/ticket/parameter_set/digest", json!("short")),
+        ],
+    );
     assert_eq!(writer.state().check_runs.len(), 1);
 
     let (code, stdout, stderr) = run_cli(
@@ -895,6 +917,28 @@ lane:
     assert_eq!(code, EXIT_FINDINGS);
     let ov_res: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(ov_res["action"], "refused");
+
+    writer.state().check_runs.clear();
+    writer.fail_rest(WriteMethod::Post, "check-runs");
+    let (code, stdout, stderr) = run_cli(
+        &server.socket_path,
+        &[
+            "measure",
+            "import",
+            "acme/app",
+            &ticket_id,
+            "--observation",
+            "-",
+            "--publish",
+            "--json",
+        ],
+        Some(obs_json.as_bytes()),
+    );
+    assert_eq!(code, EXIT_USAGE_OR_ERROR, "{stdout} {stderr}");
+    assert_eq!(
+        schema_result("measure-import", &stdout)["action"],
+        "partial"
+    );
 
     server.shutdown();
     Ok(())
@@ -1454,7 +1498,7 @@ fn claim_run_adapter_and_import(
         None,
     );
     assert_eq!(code, EXIT_OK, "measure claim failed: {stdout}\n{stderr}");
-    let claimed: Value = serde_json::from_str(&stdout)?;
+    let claimed = schema_result("measure-claim", &stdout);
     assert_eq!(claimed["action"], "claimed", "{claimed}");
     let claim_env = claimed["environment"].as_object().unwrap();
     for key in [
@@ -1523,7 +1567,7 @@ fn claim_run_adapter_and_import(
         None,
     );
     assert_eq!(code, EXIT_OK, "measure import failed: {stdout}\n{stderr}");
-    let imported: Value = serde_json::from_str(&stdout)?;
+    let imported = schema_result("measure-import", &stdout);
     assert_eq!(imported["action"], "imported", "{imported}");
     assert_eq!(imported["decision"]["verdict"], "passed", "{imported}");
     Ok(())
@@ -1576,7 +1620,7 @@ fn assert_tampered_parameters_refused(
         None,
     );
     assert_eq!(code, EXIT_FINDINGS, "{stdout}\n{stderr}");
-    let tampered: Value = serde_json::from_str(&stdout)?;
+    let tampered = schema_result("measure-claim", &stdout);
     assert_eq!(tampered["action"], "refused");
     assert!(
         tampered["reasons"]

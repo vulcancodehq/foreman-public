@@ -450,8 +450,8 @@
       "dry_run": true,
       "action": "closed",
       "reasons": [],
-      "authority": "founder in session",
-      "argv": ["gh", "pr", "close", "9", "--repo", "fixture/repo"]
+      "authority": { "kind": "founder-in-session" },
+      "disarmed": false
     },
     "disarm": [
       {
@@ -683,13 +683,15 @@
       "repo": "example/tasks",
       "product": 8,
       "action": "reported",
+      "dry_run": false,
+      "in_flight": false,
       "configured": true,
       "eligible": true,
       "reasons": [],
       "design_issues": [
         {
           "number": 9,
-          "state": "OPEN",
+          "state": "open",
           "blocks_product": false,
           "trusted": false
         }
@@ -698,10 +700,9 @@
       "scenarios": [],
       "would_create": {
         "title": "Design: Product screen",
-        "type": "Task",
+        "issue_type": "Task",
         "labels": ["area: app", "priority: p2", "spec: ready"],
         "milestone": "M1",
-        "parent": null,
         "lane": {
           "base": "abcdef0",
           "touches": [
@@ -741,7 +742,8 @@
       "repo": "synthetic/measure",
       "action": "refused",
       "ticket": null,
-      "reasons": ["unclaimed"]
+      "reasons": ["unclaimed"],
+      "dry_run": false
     },
     "measure-refresh": {
       "repo": "synthetic/measure",

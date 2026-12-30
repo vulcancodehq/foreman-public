@@ -12,7 +12,7 @@ use foremand::test_support::{InProcessForemand, MockIssue, MockPull, MockTracker
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::support::run_cli_with_stdin as run_cli;
+use super::support::{assert_schema_rejects, run_cli_with_stdin as run_cli, schema_result};
 
 #[test]
 fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
@@ -137,9 +137,16 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK, "dry-run create failed: {stdout} {stderr}");
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "created"
+    let preview = schema_result("issue-write", &stdout);
+    assert_eq!(preview["action"], "created");
+    assert_schema_rejects(
+        "issue-write",
+        &preview,
+        &["/dry_run", "/repo", "/action", "/reasons"],
+        &[
+            ("/action", json!("already-filed")),
+            ("/planned_ops", json!("gh issue create")),
+        ],
     );
     assert_eq!(writer.write_count(), 0);
 
@@ -166,7 +173,7 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         Some(valid_body.as_bytes()),
     );
     assert_eq!(code, EXIT_OK, "live create failed: {stdout} {stderr}");
-    let created_json: Value = serde_json::from_str(&stdout).unwrap();
+    let created_json = schema_result("issue-write", &stdout);
     assert_eq!(created_json["action"], "created");
     assert_eq!(created_json["issue"], 200);
     assert!(writer.write_count() > 0);
@@ -205,10 +212,18 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         Some(b"Should we pick option 1?"),
     );
     assert_eq!(code, EXIT_OK, "append-question failed: {stdout} {stderr}");
-    let rev = serde_json::from_str::<Value>(&stdout).unwrap()["revision_after"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let appended = schema_result("issue-write", &stdout);
+    assert_schema_rejects(
+        "issue-write",
+        &appended,
+        &["/steps/body", "/steps/gate"],
+        &[
+            ("/issue", Value::Null),
+            ("/steps/body", json!("appended")),
+            ("/steps/gate", json!("present")),
+        ],
+    );
+    let rev = appended["revision_after"].as_str().unwrap().to_owned();
 
     let (code, stdout, _) = run_cli(
         sock,
@@ -231,9 +246,16 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         Some(b"Option 1 works."),
     );
     assert_eq!(code, EXIT_FINDINGS);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["status"],
-        "refused"
+    let refused = schema_result("decide", &stdout);
+    assert_eq!(refused["status"], "refused");
+    assert_schema_rejects(
+        "decide",
+        &refused,
+        &["/authority/kind", "/authority/check"],
+        &[
+            ("/authority/kind", json!("founder-in-session")),
+            ("/authority/check", Value::Null),
+        ],
     );
 
     let (code, stdout, stderr) = run_cli(
@@ -256,9 +278,27 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         Some(b"Option 1 works."),
     );
     assert_eq!(code, EXIT_OK, "decide failed: {stdout} {stderr}");
-    let dec_json: Value = serde_json::from_str(&stdout).unwrap();
+    let dec_json = schema_result("decide", &stdout);
     assert_eq!(dec_json["status"], "answered");
     assert_eq!(dec_json["steps"]["gate"], "removed");
+    assert_schema_rejects(
+        "decide",
+        &dec_json,
+        &[
+            "/dry_run",
+            "/repo",
+            "/issue",
+            "/status",
+            "/steps",
+            "/remaining",
+            "/reasons",
+        ],
+        &[
+            ("/status", json!("decided")),
+            ("/heading", Value::Null),
+            ("/authority", json!("founder in session")),
+        ],
+    );
 
     let (code, stdout, _) = run_cli(
         sock,
@@ -276,9 +316,15 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["status"],
-        "held"
+    let held = schema_result("hold", &stdout);
+    assert_eq!(held["status"], "held");
+    assert_schema_rejects(
+        "hold",
+        &held,
+        &[
+            "/dry_run", "/repo", "/status", "/issue", "/until", "/steps", "/reasons",
+        ],
+        &[("/reason", Value::Null), ("/steps/link", json!("linked"))],
     );
 
     daemon.seed_exited_lane_and_pull(
@@ -297,9 +343,13 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "ready"
+    let ready = schema_result("pr-ready", &stdout);
+    assert_eq!(ready["action"], "ready");
+    assert_schema_rejects(
+        "pr-ready",
+        &ready,
+        &["/dry_run", "/repo", "/pr", "/action", "/reasons"],
+        &[("/planned_ops", json!([["gh", "pr", "ready"]]))],
     );
 
     let (code, stdout, _) = run_cli(
@@ -330,9 +380,23 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "closed"
+    let closed = schema_result("pr-close", &stdout);
+    assert_eq!(closed["action"], "closed");
+    assert_schema_rejects(
+        "pr-close",
+        &closed,
+        &[
+            "/dry_run",
+            "/repo",
+            "/pr",
+            "/action",
+            "/reasons",
+            "/disarmed",
+        ],
+        &[
+            ("/disarmed", json!("false")),
+            ("/authority", json!("founder in session")),
+        ],
     );
 
     let (code, stdout, stderr) = run_cli(
@@ -348,9 +412,29 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
 
     let (code, stdout, _) = run_cli(sock, &["design", "acme/app", "1", "--json"], None);
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "reported"
+    let design = schema_result("design", &stdout);
+    assert_eq!(design["action"], "reported");
+    assert_schema_rejects(
+        "design",
+        &design,
+        &[
+            "/version",
+            "/repo",
+            "/product",
+            "/action",
+            "/dry_run",
+            "/in_flight",
+            "/configured",
+            "/eligible",
+            "/reasons",
+            "/design_issues",
+            "/scenarios",
+        ],
+        &[
+            ("/in_flight", Value::Null),
+            ("/would_create/title", Value::Null),
+            ("/would_create/issue_type", Value::Null),
+        ],
     );
 
     let (code, _, _) = run_cli(
@@ -368,6 +452,29 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_USAGE_OR_ERROR);
+
+    let (code, stdout, stderr) = run_cli(
+        sock,
+        &[
+            "design",
+            "acme/app",
+            "1",
+            "--file",
+            "--founder",
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, EXIT_OK, "design file failed: {stdout} {stderr}");
+    let filed = schema_result("design", &stdout);
+    assert_eq!(filed["action"], "created");
+    assert_schema_rejects(
+        "design",
+        &filed,
+        &[],
+        &[("/planned_ops", json!([["gh", "issue", "create"]]))],
+    );
 
     let (code, stdout, _) = run_cli(
         sock,

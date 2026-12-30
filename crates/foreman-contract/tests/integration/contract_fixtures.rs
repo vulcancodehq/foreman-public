@@ -504,8 +504,56 @@ fn contract_examples_validate_against_embedded_schemas() {
         assert!(validate_watch_event_envelope(&envelope).is_err());
     }
     validate_command_error(&outputs["error"]).expect("output-formats.json error valid");
-    validate_command_error(&outputs["deferred_error"])
-        .expect("output-formats.json deferred_error valid");
+    for error in outputs["error_variants"]
+        .as_array()
+        .expect("error_variants array")
+    {
+        validate_command_error(error)
+            .unwrap_or_else(|e| panic!("output-formats.json error variant {error} failed: {e}"));
+    }
+    for (error, valid) in [
+        (json!({"error": "failed", "exit": 2}), true),
+        (
+            json!({"error": "failed", "exit": 2, "code": "rate_limited"}),
+            true,
+        ),
+        (
+            json!({"error": "failed", "exit": 1, "code": "conflict"}),
+            true,
+        ),
+        (
+            json!({"error": "failed", "exit": 1, "code": "origin_mismatch"}),
+            true,
+        ),
+        (json!({"error": "failed", "exit": 1}), true),
+        (json!({"error": "failed", "exit": 0}), false),
+        (json!({"error": "failed", "exit": 3}), false),
+        (json!({"error": "failed", "exit": "2"}), false),
+        (json!({"error": "failed"}), false),
+        (json!({"error": "failed", "exit": 2, "code": ""}), false),
+        (json!({"error": "failed", "exit": 2, "code": null}), false),
+        (json!({"error": "failed", "exit": 2, "code": 7}), false),
+        (json!({"error": "failed", "exit": 2, "extra": true}), false),
+        (
+            json!({
+                "error": "failed",
+                "exit": 2,
+                "deferred": {
+                    "reason": "github-budget",
+                    "credential": "operator",
+                    "bucket": "core",
+                    "remaining": 20,
+                    "limit": 100,
+                    "percent": 20,
+                    "retry_at": "2026-10-20T13:00:00Z"
+                }
+            }),
+            false,
+        ),
+    ] {
+        let result = validate_command_error(&error);
+        assert_eq!(result.is_ok(), valid, "{error}: {result:?}");
+    }
     for (idx, mode) in outputs["alert_modes"]
         .as_array()
         .expect("alert_modes array")

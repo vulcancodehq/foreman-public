@@ -892,17 +892,25 @@
       "sent_at": "2026-10-21T20:00:00Z"
     }
   ],
-  "deferred_error": {
-    "error": "GitHub operator core budget deferred until 2026-10-20T13:00:00Z",
-    "exit": 2,
-    "deferred": {
-      "reason": "github-budget",
-      "credential": "operator",
-      "bucket": "core",
-      "remaining": 20,
-      "limit": 100,
-      "percent": 20,
-      "retry_at": "2026-10-20T13:00:00Z"
+  "error_variants": [
+    {
+      "error": "GitHub request budget exhausted",
+      "exit": 2,
+      "code": "rate_limited"
+    },
+    {
+      "error": "issue changed since it was read",
+      "exit": 1,
+      "code": "conflict"
+    },
+    {
+      "error": "checkout origin is fixture/other, not fixture/repo",
+      "exit": 1,
+      "code": "origin_mismatch"
+    },
+    {
+      "error": "~/.local/bin/gh is missing",
+      "exit": 1
     }
-  }
+  ]
 }

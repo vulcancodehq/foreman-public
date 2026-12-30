@@ -106,7 +106,7 @@ Rate-limit telemetry is tracked per bucket (`core`, `graphql`) and surfaced in `
 
 ### Output formats
 
-[Output formats](../contract/CONTRACT.md#12-output-formats) are versioned independently of the tracker contract and snapshot format. The [command result schemas](../contract/schema/command-results.schema.json) define JSON results under `$defs`, the [v2 watch event schema](../contract/schema/watch-event.schema.json#/$defs/event-envelope) defines `events --json` NDJSON entries, and the [command error schema](../contract/schema/command-error.schema.json) defines runtime error envelopes (`{"error": "...", "exit": 2}`). Synthetic [examples](../contract/examples/output-formats.json) illustrate the shapes.
+[Output formats](../contract/CONTRACT.md#12-output-formats) are versioned independently of the tracker contract and snapshot format. The [command result schemas](../contract/schema/command-results.schema.json) define JSON results under `$defs`, the [v2 watch event schema](../contract/schema/watch-event.schema.json#/$defs/event-envelope) defines `events --json` NDJSON entries, and the [command error schema](../contract/schema/command-error.schema.json) defines error envelopes (`{"error": "...", "exit": 2, "code": "..."}`), where `exit` is `1` for a finding or conflict and `2` for a runtime failure, and `code` is optional. Synthetic [examples](../contract/examples/output-formats.json) illustrate the shapes.
 
 Every mutating command supporting `--dry-run` emits boolean `dry_run` on both preview (`true`) and live (`false`) JSON results.
 

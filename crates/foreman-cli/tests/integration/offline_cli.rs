@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use foreman_contract::schema::{validate_command_error, validate_command_result};
 use foreman_contract::sha256::sha256_hex;
 use foreman_protocol::{EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR};
-use foreman_test_support::MockUnixRpcServer;
+use foreman_test_support::{MockUnixRpcServer, TestGitRepo};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -296,6 +296,55 @@ fn runtime_errors_emit_command_error_json_on_stdout_while_usage_errors_stay_stde
         validate_command_error(&err_json).expect("conforms to command-error schema");
         assert_eq!(err_json["exit"], EXIT_USAGE_OR_ERROR);
         assert!(!out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn local_findings_emit_command_error_json_with_exit_1() {
+    let repo = TestGitRepo::empty();
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/acme/other.git",
+    ]);
+    let empty_home = TempDir::new().unwrap();
+    let home_without_wrapper = TempDir::new().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home_without_wrapper.path().join(".local/bin"))
+        .unwrap();
+    let checkout = repo.work_dir.to_str().unwrap();
+    let context = ["context", "--repo", "acme/app", "--cwd", checkout, "--json"];
+    let wrapper = [
+        "__foreman-lane-gh-wrapper",
+        "--check",
+        "--foreman-bin",
+        "/opt/foreman",
+        "--json",
+    ];
+    for (home, args, code) in [
+        (repo.root(), &context[..], Some("origin_mismatch")),
+        (empty_home.path(), &wrapper[..], None),
+        (home_without_wrapper.path(), &wrapper[..], None),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_foreman"))
+            .env("HOME", home)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_FINDINGS),
+            "args={args:?}: {stderr}"
+        );
+        let err_json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON error");
+        validate_command_error(&err_json).expect("conforms to command-error schema");
+        assert_eq!(err_json["exit"], EXIT_FINDINGS);
+        assert_eq!(err_json.get("code").and_then(Value::as_str), code);
+        assert!(!stderr.is_empty());
     }
 }
 

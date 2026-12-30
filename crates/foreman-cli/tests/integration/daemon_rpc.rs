@@ -539,6 +539,32 @@ fn protocol_errors_deadlines_and_missing_socket_env_exit_2_with_command_error_js
 }
 
 #[test]
+fn tracker_errors_emit_coded_command_error_json_with_the_matching_exit_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockUnixRpcServer::start("tracker-error.sock", |_, params| {
+        let code = params["repo"].as_str().unwrap().trim_start_matches("acme/");
+        Err(RpcError::new(code, "refused"))
+    });
+    for (code, exit) in [
+        ("conflict", EXIT_FINDINGS),
+        ("rate_limited", EXIT_USAGE_OR_ERROR),
+    ] {
+        let output = Command::new(foreman_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["rearm", &format!("acme/{code}"), "--json"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(exit), "{code}");
+        let body: Value = serde_json::from_slice(&output.stdout)?;
+        validate_command_error(&body)?;
+        assert_eq!(body["exit"], exit, "{code}");
+        assert_eq!(body["code"], code);
+        assert!(!output.stderr.is_empty(), "{code}");
+    }
+    Ok(())
+}
+
+#[test]
 fn launch_timeout_reports_unknown_outcome_and_the_lane_inspection_command()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, sock, release_tx, server) = spawn_mock_server(MockBehavior::HoldOpenUntilDrop);

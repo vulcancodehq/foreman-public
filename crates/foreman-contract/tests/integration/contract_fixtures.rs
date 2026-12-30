@@ -969,32 +969,119 @@ fn agy_fallback_schema_and_command_results_enforce_constraints_and_compat() {
             "expected agy fallback with `{bad_extra}` to fail schema validation"
         );
     }
+}
 
-    validate_command_result(
-        "CapacityResult",
-        &serde_json::json!({
-            "routes": [{ "route": "primary", "state": "available", "harness": "agy" }],
-            "selected": "primary"
-        }),
-    )
-    .expect("CapacityResult accepts agy harness");
-    validate_command_result(
-        "capacity-clear",
-        &serde_json::json!({
-            "route": "primary",
-            "role": "implementer",
-            "dry_run": true,
-            "cleared": true,
-            "mark": {
-                "until": null,
-                "at": "2026-12-13T18:00:00Z",
+#[test]
+fn stop_result_accepts_every_lane_exit_outcome() {
+    let stop = |exit: Value| {
+        validate_command_result(
+            "stop",
+            &json!({
+                "attempt_id": "attempt-1",
                 "repo": "example/app",
                 "issue": 1,
-                "harness": "agy"
-            }
-        }),
-    )
-    .expect("capacity-clear accepts agy harness");
+                "dry_run": false,
+                "previous_state": "running",
+                "new_state": "exited",
+                "capability_revoked": true,
+                "exit": exit
+            }),
+        )
+    };
+
+    for (exit, valid) in [
+        (json!(null), true),
+        (json!({ "outcome": "exited", "code": 0 }), true),
+        (json!({ "outcome": "signaled", "signal": 15 }), true),
+        (json!({ "outcome": "unknown" }), true),
+        (json!({ "outcome": "exited" }), false),
+        (json!({ "outcome": "signaled", "code": 15 }), false),
+        (json!({ "outcome": "unknown", "code": 0 }), false),
+    ] {
+        assert_eq!(stop(exit.clone()).is_ok(), valid, "exit={exit}");
+    }
+}
+
+#[test]
+fn command_results_reject_removed_v1_shapes() {
+    for (command, result) in [
+        (
+            "notify",
+            json!({
+                "dry_run": false,
+                "issue": 1,
+                "action": "recorded",
+                "reasons": [],
+                "causes": []
+            }),
+        ),
+        (
+            "notify",
+            json!({
+                "action": "refused",
+                "notice": null,
+                "max_notices": 2,
+                "status": null,
+                "stopped": null,
+                "issue": 1,
+                "harness": null,
+                "thread_id": null,
+                "dry_run": false,
+                "reasons": [],
+                "evidence": {
+                    "alive": false,
+                    "phase": "exited",
+                    "attempts": null,
+                    "lineage": { "root": 1, "issues": [1], "attempts": 1 },
+                    "thread_id": null,
+                    "outcome": null,
+                    "outcome_reasons": [],
+                    "pr": null,
+                    "last_event_at": null,
+                    "pushed_since_last_event": null,
+                    "command_since_last_event": null
+                },
+                "attempt": null,
+                "max_attempts": 2,
+                "prompt": null,
+                "argv": null,
+                "cwd": "/tmp/app",
+                "artefacts": {
+                    "launcher": "launcher.json",
+                    "jsonl": "lane.jsonl",
+                    "report": "report.md",
+                    "result": "result.json",
+                    "stderr": "stderr.log"
+                },
+                "launcher": null,
+                "archived": [],
+                "pid": null,
+                "route": "primary",
+                "route_environment": []
+            }),
+        ),
+        (
+            "capacity",
+            json!({
+                "routes": [{ "route": "primary", "state": "available" }],
+                "selected": "primary"
+            }),
+        ),
+        (
+            "capacity-clear",
+            json!({
+                "route": "primary",
+                "role": "implementer",
+                "dry_run": true,
+                "cleared": true
+            }),
+        ),
+    ] {
+        assert!(
+            validate_command_result(command, &result).is_err(),
+            "{command} accepted {result}"
+        );
+    }
 }
 
 #[test]

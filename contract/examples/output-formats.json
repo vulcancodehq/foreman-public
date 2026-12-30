@@ -512,12 +512,17 @@
       "warnings": []
     },
     "retire": {
+      "repo": "fixture/repo",
       "issue": 4,
       "action": "retired",
       "dry_run": true,
       "reasons": [],
-      "previous_status": "stopped",
-      "attempts": 1
+      "authority": {
+        "kind": "founder-in-session"
+      },
+      "previous_state": "exited",
+      "attempts": 1,
+      "stopped_active_lane": false
     },
     "pr-close": {
       "repo": "fixture/repo",
@@ -528,15 +533,20 @@
       "authority": { "kind": "founder-in-session" },
       "disarmed": false
     },
-    "disarm": [
-      {
-        "pr": 9,
-        "issue": 4,
-        "dry_run": true,
-        "action": "disarmed",
-        "reason": "needs: approval"
-      }
-    ],
+    "disarm": {
+      "repo": "fixture/repo",
+      "results": [
+        {
+          "dry_run": true,
+          "pr": 9,
+          "issue": 4,
+          "action": "disarmed",
+          "reason": "approval-gated closing issue",
+          "planned_op": "GRAPHQL disablePullRequestAutoMerge fixture/repo#9"
+        }
+      ],
+      "exit_code": 1
+    },
     "bootstrap-startup": {
       "repo": {
         "repo": "fixture/repo",
@@ -705,45 +715,55 @@
       }
     },
     "capacity": {
-      "routes": [
-        {
-          "route": "primary",
-          "state": "exhausted",
-          "until": "2026-10-25T13:09:00Z",
-          "reason": "exhausted until 2026-10-25T13:09:00Z"
+      "repo": "fixture/repo",
+      "governor": {
+        "pressure": {
+          "level": "normal",
+          "total_bytes": 38654705664,
+          "available_bytes": 19327352832,
+          "free_ratio": 0.5,
+          "swap_used_bytes": 0,
+          "raw_level": 1,
+          "sampled_at": "2026-10-21T12:00:00Z"
         },
+        "max_lanes": 4,
+        "active_lanes": 1,
+        "max_active_coding": 2,
+        "active_coding_lanes": 1,
+        "build_slots": {
+          "kind": "build",
+          "max_slots": 3,
+          "active_count": 0,
+          "available_count": 3,
+          "leases": []
+        }
+      },
+      "quotas": [
         {
-          "route": "fallback",
-          "state": "available",
-          "remaining_usd": 12
+          "repo": "fixture/repo",
+          "max_lanes": 4,
+          "max_builds": 2,
+          "weight": 1,
+          "updated_at": "2026-10-21T12:00:00Z"
         }
       ],
-      "selected": "fallback",
-      "designer": {
-        "routes": [
-          {
-            "route": "primary",
-            "state": "exhausted",
-            "harness": "claude",
-            "until": "2026-10-25T13:09:00Z",
-            "reason": "exhausted until 2026-10-25T13:09:00Z"
-          }
-        ],
-        "selected": null
-      }
+      "route_exhaustions": [
+        {
+          "role": "implementer",
+          "harness": "claude",
+          "route": "primary",
+          "reason": "429",
+          "reset_at": 1792933740,
+          "marked_at": 1792584000
+        }
+      ]
     },
     "capacity-clear": {
       "route": "primary",
       "role": "designer",
       "dry_run": false,
       "cleared": true,
-      "mark": {
-        "until": "2026-10-25T13:09:00Z",
-        "at": "2026-10-21T12:00:00Z",
-        "repo": "fixture/repo",
-        "issue": 2,
-        "harness": "claude"
-      }
+      "cleared_count": 1
     },
     "alert": {
       "repo": "fixture/repo",

@@ -7,7 +7,7 @@ pub const CONTRACT_VERSION: u64 = 2;
 pub const SNAPSHOT_FORMAT_VERSION: u64 = 1;
 
 /// Current supported output format version.
-pub const OUTPUT_FORMAT_VERSION: u64 = 1;
+pub const OUTPUT_FORMAT_VERSION: u64 = 2;
 
 /// Native GitHub issue types required by the contract.
 pub const ISSUE_TYPES: [&str; 4] = ["Task", "Bug", "Feature", "Epic"];

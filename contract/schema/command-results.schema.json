@@ -1323,108 +1323,6 @@
     "lint": {
       "$ref": "#/$defs/lint-payload"
     },
-    "Lineage": {
-      "type": "object",
-      "properties": {
-        "root": {
-          "type": "number"
-        },
-        "issues": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
-        },
-        "attempts": {
-          "type": "number"
-        },
-        "host_failures": {
-          "type": "number"
-        },
-        "base_failures": {
-          "type": "number"
-        }
-      },
-      "required": ["root", "issues", "attempts"],
-      "additionalProperties": false
-    },
-    "Artefacts": {
-      "type": "object",
-      "properties": {
-        "launcher": {
-          "type": "string"
-        },
-        "jsonl": {
-          "type": "string"
-        },
-        "report": {
-          "type": "string"
-        },
-        "result": {
-          "type": "string"
-        },
-        "stderr": {
-          "type": "string"
-        }
-      },
-      "required": ["launcher", "jsonl", "report", "result", "stderr"],
-      "additionalProperties": false
-    },
-    "LauncherFile": {
-      "type": "object",
-      "properties": {
-        "config": {
-          "$ref": "#/$defs/launch-launcher-file-config"
-        },
-        "implementer": {
-          "$ref": "#/$defs/LauncherImplementer"
-        }
-      },
-      "required": ["config"],
-      "additionalProperties": false
-    },
-    "launch-launcher-file-config": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": {
-        "$ref": "#/$defs/json"
-      }
-    },
-    "LauncherImplementer": {
-      "type": "object",
-      "properties": {
-        "model": {
-          "type": "string"
-        },
-        "effort": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "resolved_model": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "provider": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": ["model", "effort", "resolved_model"],
-      "additionalProperties": false
-    },
     "RefineOutput": {
       "type": "object",
       "properties": {
@@ -2153,121 +2051,6 @@
     "hold": {
       "$ref": "#/$defs/HoldReport"
     },
-    "NoticeEntry": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "enum": ["founder", "lane"]
-        },
-        "cause": {
-          "enum": [
-            "founder",
-            "regression",
-            "ruling",
-            "merged-dependency",
-            "rearm",
-            "pr-clean-disarmed",
-            "main-ci-advisory",
-            "main-incident-step",
-            "blocked-step"
-          ]
-        },
-        "issue": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "pr": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "head": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "subject": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "attempt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "message": {
-          "type": "string"
-        },
-        "state": {
-          "enum": ["queued", "delivered", "superseded"]
-        },
-        "queued_at": {
-          "type": "string"
-        },
-        "delivered_at": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "notice": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        }
-      },
-      "required": [
-        "kind",
-        "cause",
-        "issue",
-        "pr",
-        "head",
-        "subject",
-        "attempt",
-        "message",
-        "state",
-        "queued_at",
-        "delivered_at",
-        "notice"
-      ],
-      "additionalProperties": false
-    },
     "founder-notice": {
       "anyOf": [
         {
@@ -2339,800 +2122,106 @@
       ],
       "additionalProperties": false
     },
-    "ResumeEvidence": {
-      "type": "object",
-      "properties": {
-        "rung": {
-          "$ref": "#/$defs/RungEvidence"
-        },
-        "stall": {
-          "$ref": "#/$defs/StallEvidence"
-        },
-        "budget": {
-          "$ref": "#/$defs/AttemptBudget"
-        },
-        "base_failure": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/BaseFailureLink"
-            }
-          ]
-        },
-        "host_failure": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-evidence-host_failure"
-            }
-          ]
-        },
-        "alive": {
-          "enum": [false, true]
-        },
-        "phase": {
-          "enum": ["in_review", "exited", "implementing"]
-        },
-        "attempts": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "lineage": {
-          "$ref": "#/$defs/Lineage"
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "outcome": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "running"
-            },
-            {
-              "const": "failed"
-            },
-            {
-              "const": "handed_back"
-            },
-            {
-              "const": "merged"
-            },
-            {
-              "const": "in_review_armed"
-            },
-            {
-              "const": "in_review_disarmed"
-            },
-            {
-              "const": "ask_user"
-            },
-            {
-              "const": "not_actionable"
-            }
-          ]
-        },
-        "outcome_reasons": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "pr": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/ResumePull"
-            }
-          ]
-        },
-        "last_event_at": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "pushed_since_last_event": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": false
-            },
-            {
-              "const": true
-            }
-          ]
-        },
-        "command_since_last_event": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": false
-            },
-            {
-              "const": true
-            }
-          ]
-        },
-        "transport_failure": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-evidence-transport_failure"
-            }
-          ]
-        },
-        "background_wait": {
-          "type": "object",
-          "properties": {
-            "at": {
-              "type": "string",
-              "format": "date-time"
-            }
-          },
-          "required": ["at"],
-          "additionalProperties": false
-        },
-        "tooling_failure": {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": ["relay_refusal", "pair_helper"]
-            },
-            "rule": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]{0,63}$"
-            },
-            "at": {
-              "type": "string",
-              "format": "date-time"
-            }
-          },
-          "required": ["kind", "at"],
-          "additionalProperties": false
-        }
-      },
-      "required": [
-        "alive",
-        "phase",
-        "attempts",
-        "lineage",
-        "thread_id",
-        "outcome",
-        "outcome_reasons",
-        "pr",
-        "last_event_at",
-        "pushed_since_last_event",
-        "command_since_last_event"
-      ],
-      "additionalProperties": false
-    },
-    "RungEvidence": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "enum": [
-            "host_failure",
-            "unknown",
-            "repeated_cause",
-            "transport",
-            "diagnosed_fixable"
-          ]
-        },
-        "class": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "base_failure"
-            },
-            {
-              "const": "lane_load"
-            },
-            {
-              "const": "missing_environment"
-            },
-            {
-              "const": "spec_gap"
-            },
-            {
-              "const": "review_finding"
-            },
-            {
-              "const": "founder_step"
-            },
-            {
-              "const": "host_failure"
-            },
-            {
-              "const": "other"
-            },
-            {
-              "const": "unknown"
-            },
-            {
-              "const": "background_wait"
-            },
-            {
-              "const": "transport"
-            }
-          ]
-        },
-        "because": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "repeated_of": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-evidence-rung-repeated_of"
-            }
-          ]
-        },
-        "override": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-evidence-rung-override"
-            }
-          ]
-        }
-      },
-      "required": ["name", "class", "because", "repeated_of", "override"],
-      "additionalProperties": false
-    },
-    "resume-evidence-rung-repeated_of": {
-      "type": "object",
-      "properties": {
-        "attempt": {
-          "type": "number"
-        },
-        "class": {
-          "enum": [
-            "base_failure",
-            "lane_load",
-            "missing_environment",
-            "spec_gap",
-            "review_finding",
-            "founder_step",
-            "host_failure",
-            "other",
-            "unknown",
-            "transport",
-            "background_wait"
-          ]
-        }
-      },
-      "required": ["attempt", "class"],
-      "additionalProperties": false
-    },
-    "resume-evidence-rung-override": {
-      "type": "object",
-      "properties": {
-        "name": {
-          "enum": ["host_failure", "unknown", "transport", "diagnosed_fixable"]
-        },
-        "reason": {
-          "type": "string"
-        }
-      },
-      "required": ["name", "reason"],
-      "additionalProperties": false
-    },
-    "StallEvidence": {
-      "type": "object",
-      "properties": {
-        "stalled": {
-          "enum": [false, true]
-        },
-        "minutes": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "limit": {
-          "type": "number"
-        }
-      },
-      "required": ["stalled", "minutes", "limit"],
-      "additionalProperties": false
-    },
-    "BaseFailureLink": {
-      "type": "object",
-      "properties": {
-        "bug": {
-          "type": "number"
-        },
-        "attempt": {
-          "type": "number"
-        }
-      },
-      "required": ["bug", "attempt"],
-      "additionalProperties": false
-    },
-    "resume-evidence-host_failure": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "enum": [
-            "capacity",
-            "usage_limit",
-            "credits_exhausted",
-            "provider_rejected",
-            "not_logged_in"
-          ]
-        },
-        "at": {
-          "type": "string"
-        },
-        "reset_at": {
-          "type": ["string", "null"]
-        }
-      },
-      "required": ["kind", "at"],
-      "additionalProperties": false
-    },
-    "ResumePull": {
-      "type": "object",
-      "properties": {
-        "number": {
-          "type": "number"
-        },
-        "state": {
-          "enum": ["OPEN", "CLOSED", "MERGED"]
-        },
-        "draft": {
-          "enum": [false, true]
-        },
-        "armed": {
-          "enum": [false, true]
-        },
-        "merge_state": {
-          "type": "string"
-        },
-        "head_oid": {
-          "type": "string"
-        },
-        "head_committed_at": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "checks": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "pending"
-            },
-            {
-              "const": "success"
-            },
-            {
-              "const": "failure"
-            }
-          ]
-        }
-      },
-      "required": [
-        "number",
-        "state",
-        "draft",
-        "armed",
-        "merge_state",
-        "head_oid",
-        "head_committed_at",
-        "checks"
-      ],
-      "additionalProperties": false
-    },
-    "resume-launcher": {
-      "type": "object",
-      "properties": {
-        "variable": {
-          "const": "PAIR_LAUNCHER_FILE"
-        },
-        "path": {
-          "type": "string"
-        },
-        "file": {
-          "$ref": "#/$defs/LauncherFile"
-        }
-      },
-      "required": ["variable", "path", "file"],
-      "additionalProperties": false
-    },
-    "ArchivedArtefact": {
-      "type": "object",
-      "properties": {
-        "from": {
-          "type": "string"
-        },
-        "to": {
-          "type": "string"
-        }
-      },
-      "required": ["from", "to"],
-      "additionalProperties": false
-    },
     "resume": {
       "$ref": "#/$defs/ResumeResult"
     },
-    "notify-payload": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "enum": ["refused", "notified"]
-        },
-        "notice": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "max_notices": {
-          "type": "number"
-        },
-        "status": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "stopped": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "issue": {
-          "type": "number"
-        },
-        "harness": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "const": "codex"
-            },
-            {
-              "const": "claude"
-            },
-            {
-              "const": "agy"
-            }
-          ]
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "environment_changes": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "reasons": {
-          "$ref": "#/$defs/reasons"
-        },
-        "evidence": {
-          "$ref": "#/$defs/ResumeEvidence"
-        },
-        "attempt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "max_attempts": {
-          "type": "number"
-        },
-        "prompt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "argv": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ]
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "artefacts": {
-          "$ref": "#/$defs/Artefacts"
-        },
-        "launcher": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "$ref": "#/$defs/resume-launcher"
-            }
-          ]
-        },
-        "archived": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ArchivedArtefact"
-          }
-        },
-        "pid": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "causes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/NoticeEntry"
-          }
-        },
-        "route": {
-          "type": "string"
-        },
-        "route_environment": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "action",
-        "notice",
-        "max_notices",
-        "status",
-        "stopped",
-        "issue",
-        "harness",
-        "thread_id",
-        "dry_run",
-        "reasons",
-        "evidence",
-        "attempt",
-        "max_attempts",
-        "prompt",
-        "argv",
-        "cwd",
-        "artefacts",
-        "launcher",
-        "archived",
-        "pid",
-        "route",
-        "route_environment"
-      ],
-      "additionalProperties": false
-    },
-    "RecordedResult": {
-      "type": "object",
-      "properties": {
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "issue": {
-          "type": "number"
-        },
-        "action": {
-          "enum": ["recorded", "queued", "refused", "duplicate"]
-        },
-        "reasons": {
-          "$ref": "#/$defs/reasons"
-        },
-        "causes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/NoticeEntry"
-          }
-        }
-      },
-      "required": ["dry_run", "issue", "action", "reasons", "causes"],
-      "additionalProperties": false
-    },
     "notify": {
       "anyOf": [
-        { "$ref": "#/$defs/v2-notify" },
-        { "$ref": "#/$defs/v2-notice-ack" },
         {
-          "$ref": "#/$defs/notify-payload"
+          "$ref": "#/$defs/v2-notify"
         },
         {
-          "$ref": "#/$defs/RecordedResult"
+          "$ref": "#/$defs/v2-notice-ack"
         }
       ]
     },
-    "StopResult": {
+    "stop": {
       "type": "object",
       "properties": {
+        "attempt_id": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
         "dry_run": {
           "$ref": "#/$defs/dry_run"
         },
-        "issue": {
-          "type": "number"
+        "previous_state": {
+          "$ref": "#/$defs/v2-lane-state"
         },
-        "harness": {
-          "anyOf": [
+        "new_state": {
+          "$ref": "#/$defs/v2-lane-state"
+        },
+        "capability_revoked": {
+          "type": "boolean"
+        },
+        "exit": {
+          "oneOf": [
             {
               "type": "null"
             },
             {
-              "const": "codex"
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "exited"
+                },
+                "code": {
+                  "type": "integer"
+                }
+              },
+              "required": ["outcome", "code"],
+              "additionalProperties": false
             },
             {
-              "const": "claude"
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "signaled"
+                },
+                "signal": {
+                  "type": "integer"
+                }
+              },
+              "required": ["outcome", "signal"],
+              "additionalProperties": false
             },
             {
-              "const": "agy"
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "const": "unknown"
+                }
+              },
+              "required": ["outcome"],
+              "additionalProperties": false
             }
           ]
-        },
-        "action": {
-          "enum": ["stopped", "refused"]
-        },
-        "reasons": {
-          "$ref": "#/$defs/reasons"
-        },
-        "stopped": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "attempt": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        },
-        "thread_id": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "status": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "string"
-            }
-          ]
-        },
-        "cwd": {
-          "type": "string"
         }
       },
       "required": [
-        "dry_run",
+        "attempt_id",
+        "repo",
         "issue",
-        "harness",
-        "action",
-        "reasons",
-        "stopped",
-        "attempt",
-        "thread_id",
-        "status",
-        "cwd"
+        "dry_run",
+        "previous_state",
+        "new_state",
+        "capability_revoked",
+        "exit"
       ],
       "additionalProperties": false
-    },
-    "stop": {
-      "$ref": "#/$defs/StopResult"
     },
     "retire": {
       "type": "object",
       "properties": {
+        "repo": {
+          "type": "string"
+        },
         "issue": {
           "type": "integer",
           "minimum": 1
@@ -3144,35 +2233,29 @@
           "$ref": "#/$defs/dry_run"
         },
         "reasons": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/$defs/reasons"
         },
-        "previous_status": {
-          "enum": [
-            "running",
-            "stopped",
-            "exited",
-            "handed_back",
-            "merged",
-            "failed",
-            "abandoned",
-            null
-          ]
+        "authority": {
+          "$ref": "#/$defs/v2-tracker-authority"
+        },
+        "previous_state": {
+          "$ref": "#/$defs/v2-lane-state"
         },
         "attempts": {
-          "type": ["integer", "null"],
-          "minimum": 1
+          "type": "integer",
+          "minimum": 0
+        },
+        "stopped_active_lane": {
+          "type": "boolean"
         }
       },
       "required": [
+        "repo",
         "issue",
         "action",
         "dry_run",
         "reasons",
-        "previous_status",
-        "attempts"
+        "stopped_active_lane"
       ],
       "additionalProperties": false
     },
@@ -3236,84 +2319,95 @@
     "verify": {
       "$ref": "#/$defs/VerifyResult"
     },
-    "RearmResult": {
-      "type": "object",
-      "properties": {
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "action": {
-          "enum": ["skipped", "refused", "armed"]
-        },
-        "argv": {
-          "$ref": "#/$defs/argv"
-        },
-        "pr": {
-          "type": "number"
-        },
-        "reason": {
-          "type": "string"
-        },
-        "issue": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "type": "number"
-            }
-          ]
-        }
-      },
-      "required": ["dry_run", "action", "pr", "reason", "issue"],
-      "additionalProperties": false
-    },
     "rearm": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/RearmResult"
-      }
-    },
-    "DisarmResult": {
       "type": "object",
       "properties": {
-        "dry_run": {
-          "$ref": "#/$defs/dry_run"
-        },
-        "action": {
-          "enum": ["skipped", "refused", "disarmed"]
-        },
-        "blocker": {
-          "type": "number"
-        },
-        "argv": {
-          "$ref": "#/$defs/argv"
-        },
-        "pr": {
-          "type": "number"
-        },
-        "reason": {
+        "repo": {
           "type": "string"
         },
-        "issue": {
-          "anyOf": [
-            {
-              "type": "null"
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "dry_run": {
+                "$ref": "#/$defs/dry_run"
+              },
+              "pr": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "action": {
+                "enum": ["armed", "skipped", "refused"]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "planned_op": {
+                "type": "string"
+              }
             },
-            {
-              "type": "number"
-            }
-          ]
+            "required": ["dry_run", "pr", "action", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "exit_code": {
+          "enum": [0, 1, 2]
         }
       },
-      "required": ["dry_run", "action", "pr", "reason", "issue"],
+      "required": ["repo", "results", "exit_code"],
       "additionalProperties": false
     },
     "disarm": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/DisarmResult"
-      }
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "dry_run": {
+                "$ref": "#/$defs/dry_run"
+              },
+              "pr": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "blocker": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "action": {
+                "enum": ["disarmed", "skipped", "refused"]
+              },
+              "reason": {
+                "type": "string"
+              },
+              "planned_op": {
+                "type": "string"
+              }
+            },
+            "required": ["dry_run", "pr", "action", "reason"],
+            "additionalProperties": false
+          }
+        },
+        "exit_code": {
+          "enum": [0, 1, 2]
+        }
+      },
+      "required": ["repo", "results", "exit_code"],
+      "additionalProperties": false
     },
     "PrCloseResult": {
       "type": "object",
@@ -4834,70 +3928,6 @@
         }
       ]
     },
-    "CapacityResult": {
-      "type": "object",
-      "properties": {
-        "routes": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "route": {
-                "type": "string"
-              },
-              "state": {
-                "enum": [
-                  "available",
-                  "exhausted",
-                  "short_of_credits",
-                  "unavailable"
-                ]
-              },
-              "until": {
-                "type": "string",
-                "format": "date-time"
-              },
-              "remaining_usd": {
-                "type": "number"
-              },
-              "min_credits_usd": {
-                "type": "number",
-                "minimum": 0
-              },
-              "reason": {
-                "type": "string"
-              },
-              "harness": {
-                "enum": ["codex", "claude", "agy"]
-              }
-            },
-            "required": ["route", "state"],
-            "additionalProperties": false
-          }
-        },
-        "selected": {
-          "type": ["string", "null"]
-        },
-        "designer": {
-          "$ref": "#/$defs/RoleCapacity"
-        }
-      },
-      "required": ["routes", "selected"],
-      "additionalProperties": false
-    },
-    "RoleCapacity": {
-      "type": "object",
-      "properties": {
-        "routes": {
-          "$ref": "#/$defs/CapacityResult/properties/routes"
-        },
-        "selected": {
-          "type": ["string", "null"]
-        }
-      },
-      "required": ["routes", "selected"],
-      "additionalProperties": false
-    },
     "capacity-clear": {
       "type": "object",
       "properties": {
@@ -4906,46 +3936,24 @@
           "minLength": 1
         },
         "role": {
-          "enum": ["implementer", "designer"]
+          "enum": ["implementer", "designer", "all"]
         },
         "dry_run": {
-          "type": "boolean"
+          "$ref": "#/$defs/dry_run"
         },
         "cleared": {
           "type": "boolean"
         },
-        "mark": {
-          "type": "object",
-          "properties": {
-            "until": {
-              "type": ["string", "null"],
-              "format": "date-time"
-            },
-            "at": {
-              "type": "string",
-              "format": "date-time"
-            },
-            "repo": {
-              "type": "string",
-              "pattern": "^[\\w.-]+/[\\w.-]+$"
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "harness": {
-              "enum": ["codex", "claude", "agy"]
-            }
-          },
-          "required": ["until", "at", "repo", "issue"],
-          "additionalProperties": false
+        "cleared_count": {
+          "type": "integer",
+          "minimum": 0
         }
       },
-      "required": ["route", "role", "dry_run", "cleared"],
+      "required": ["route", "dry_run", "cleared", "cleared_count"],
       "additionalProperties": false
     },
     "capacity": {
-      "$ref": "#/$defs/CapacityResult"
+      "$ref": "#/$defs/v2-capacity"
     },
     "alert": {
       "anyOf": [
@@ -6236,19 +5244,6 @@
         "design_issues",
         "scenarios"
       ],
-      "additionalProperties": false
-    },
-    "resume-evidence-transport_failure": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "enum": ["network", "github_transient"]
-        },
-        "at": {
-          "type": "string"
-        }
-      },
-      "required": ["kind", "at"],
       "additionalProperties": false
     },
     "authority-binding-cover": {
@@ -8086,10 +7081,68 @@
     "v2-capacity": {
       "type": "object",
       "properties": {
-        "repo": { "type": ["string", "null"] },
-        "governor": { "$ref": "#/$defs/v2-governor-status" },
-        "quotas": { "type": "array", "items": { "type": "object" } },
-        "route_exhaustions": { "type": "array", "items": { "type": "object" } }
+        "repo": {
+          "type": "string"
+        },
+        "governor": {
+          "$ref": "#/$defs/v2-governor-status"
+        },
+        "quotas": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string"
+              },
+              "max_lanes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_builds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "weight": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "updated_at": {
+                "type": "string"
+              }
+            },
+            "required": ["repo", "weight", "updated_at"],
+            "additionalProperties": false
+          }
+        },
+        "route_exhaustions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "type": "string"
+              },
+              "harness": {
+                "type": "string"
+              },
+              "route": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "reset_at": {
+                "type": "integer"
+              },
+              "marked_at": {
+                "type": "integer"
+              }
+            },
+            "required": ["role", "harness", "route", "reason", "marked_at"],
+            "additionalProperties": false
+          }
+        }
       },
       "required": ["governor", "quotas", "route_exhaustions"],
       "additionalProperties": false

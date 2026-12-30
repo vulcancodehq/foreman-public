@@ -667,9 +667,33 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
 
     let (code, stdout, _) = run_cli(Some(sock), &["capacity", "acme/app", "--json"]);
     assert_eq!(code, EXIT_OK);
-    let cap: Value = serde_json::from_str(&stdout).unwrap();
+    let cap = schema_result("capacity", &stdout);
     assert_eq!(cap["route_exhaustions"].as_array().unwrap().len(), 1);
     assert_eq!(cap["quotas"].as_array().unwrap().len(), 1);
+    assert_schema_rejects(
+        "capacity",
+        &cap,
+        &[
+            "/governor",
+            "/quotas",
+            "/route_exhaustions",
+            "/quotas/0/repo",
+            "/quotas/0/weight",
+            "/quotas/0/updated_at",
+            "/route_exhaustions/0/role",
+            "/route_exhaustions/0/harness",
+            "/route_exhaustions/0/route",
+            "/route_exhaustions/0/reason",
+            "/route_exhaustions/0/marked_at",
+        ],
+        &[
+            ("/quotas/0/weight", json!("1")),
+            (
+                "/route_exhaustions/0/marked_at",
+                json!("2026-12-30T00:00:00Z"),
+            ),
+        ],
+    );
 
     let (code, stdout, _) = run_cli(
         Some(sock),
@@ -684,9 +708,17 @@ fn online_lint_authority_alert_notice_approval_capacity_quota_and_finding_e2e() 
         ],
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["cleared"],
-        true
+    let cleared = schema_result("capacity-clear", &stdout);
+    assert_eq!(cleared["cleared"], true);
+    assert_schema_rejects(
+        "capacity-clear",
+        &cleared,
+        &["/route", "/dry_run", "/cleared", "/cleared_count"],
+        &[
+            ("/route", json!("")),
+            ("/role", json!("reviewer")),
+            ("/cleared_count", json!(true)),
+        ],
     );
 
     assert_eq!(

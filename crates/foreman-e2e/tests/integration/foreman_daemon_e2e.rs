@@ -13,7 +13,7 @@ use foremand::test_support::{InProcessForemand, MockTrackerClient};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::support::{foreman_cmd, run_cli};
+use super::support::{assert_schema_rejects, foreman_cmd, run_cli};
 
 fn run_cli_json(sock: &Path, args: &[&str]) -> (i32, Value) {
     let (code, stdout, stderr) = run_cli(Some(sock), args);
@@ -405,6 +405,25 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
         &["stop", "--attempt-id", &attempt_11, "--dry-run", "--json"],
     );
     assert_eq!((code, dry_stop["dry_run"].as_bool()), (EXIT_OK, Some(true)));
+    validate_command_result("stop", &dry_stop).unwrap();
+    assert_schema_rejects(
+        "stop",
+        &dry_stop,
+        &[
+            "/attempt_id",
+            "/repo",
+            "/issue",
+            "/dry_run",
+            "/previous_state",
+            "/new_state",
+            "/capability_revoked",
+            "/exit",
+        ],
+        &[
+            ("/new_state", json!("stopped")),
+            ("/exit", json!({ "outcome": "exited" })),
+        ],
+    );
     let (_, st_after_dry_stop) = run_cli_json(&sock, &["status", "acme/app", "--json"]);
     assert_eq!(
         st_after_dry_stop["lanes"]
@@ -431,6 +450,8 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
         assert_eq!(code, EXIT_OK);
         assert_eq!(stop_val["new_state"], exp_state);
         assert_eq!(stop_val["capability_revoked"], true);
+        validate_command_result("stop", &stop_val)
+            .unwrap_or_else(|error| panic!("{args:?} emitted {stop_val}: {error}"));
     }
 
     let (code, dry_notify) = run_cli_json(
@@ -480,6 +501,27 @@ fn in_process_foremand_end_to_end_exercises_every_cli_rpc_op_json_and_smoke_huma
     assert_eq!(code, EXIT_OK);
     assert_eq!(notify_val["notice"]["pr"], 101);
     validate_command_result("notify", &notify_val).unwrap();
+    assert_schema_rejects(
+        "notify",
+        &notify_val,
+        &[
+            "/dry_run",
+            "/notice",
+            "/notice/notice_id",
+            "/notice/repo",
+            "/notice/kind",
+            "/notice/message",
+            "/notice/issue",
+            "/notice/pr",
+            "/notice/acknowledged",
+            "/notice/created_at",
+            "/notice/updated_at",
+        ],
+        &[
+            ("/notice/kind", json!("action-required")),
+            ("/notice", json!(1)),
+        ],
+    );
 
     let (code, reconcile_val) = run_cli_json(&sock, &["reconcile", "acme/app", "--json"]);
     assert_eq!(code, EXIT_FINDINGS);

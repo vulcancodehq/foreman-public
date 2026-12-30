@@ -361,9 +361,25 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_FINDINGS);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["results"][0]["action"],
-        "refused"
+    let rearmed = schema_result("rearm", &stdout);
+    assert_eq!(rearmed["results"][0]["action"], "refused");
+    assert_schema_rejects(
+        "rearm",
+        &rearmed,
+        &[
+            "/repo",
+            "/results",
+            "/exit_code",
+            "/results/0/dry_run",
+            "/results/0/pr",
+            "/results/0/action",
+            "/results/0/reason",
+        ],
+        &[
+            ("/results/0/action", json!("disarmed")),
+            ("/exit_code", json!("1")),
+            ("/exit_code", json!(99)),
+        ],
     );
 
     let (code, stdout, _) = run_cli(
@@ -372,9 +388,25 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["results"][0]["action"],
-        "skipped"
+    let disarmed = schema_result("disarm", &stdout);
+    assert_eq!(disarmed["results"][0]["action"], "skipped");
+    assert_schema_rejects(
+        "disarm",
+        &disarmed,
+        &[
+            "/repo",
+            "/results",
+            "/exit_code",
+            "/results/0/dry_run",
+            "/results/0/pr",
+            "/results/0/action",
+            "/results/0/reason",
+        ],
+        &[
+            ("/results/0/action", json!("armed")),
+            ("/exit_code", json!("0")),
+            ("/exit_code", json!(99)),
+        ],
     );
 
     let (code, stdout, _) = run_cli(
@@ -408,9 +440,23 @@ fn tracker_cli_body_file_guards_dry_run_json_and_exit_codes_e2e() {
         None,
     );
     assert_eq!(code, EXIT_OK, "retire failed: {stdout} {stderr}");
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap()["action"],
-        "retired"
+    let retired = schema_result("retire", &stdout);
+    assert_eq!(retired["action"], "retired");
+    assert_schema_rejects(
+        "retire",
+        &retired,
+        &[
+            "/repo",
+            "/issue",
+            "/action",
+            "/dry_run",
+            "/reasons",
+            "/stopped_active_lane",
+        ],
+        &[
+            ("/action", json!("skipped")),
+            ("/authority", json!("founder in session")),
+        ],
     );
 
     let (code, stdout, _) = run_cli(sock, &["design", "acme/app", "1", "--json"], None);

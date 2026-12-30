@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use foreman_contract::body::{ForemanBlockRead, read_foreman_block};
 use foreman_protocol::{IssueRelationKind, MergeableLocal};
 use foreman_store::tracker::IssueVersionWrite;
-use foreman_store::{IssueRecord, IssueRelation, PullRecord};
+use foreman_store::{IssueRecord, IssueRelation, LateConflictDisarmRecord, PullRecord};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
@@ -14,7 +14,7 @@ use crate::github_gateway::{
     store_issue_checked,
 };
 
-use super::{has_label, load_repo};
+use super::{has_label, is_open, load_repo, rearm_disarm::record_live_armed};
 
 const MAX_LIVE_READS: usize = 3;
 
@@ -168,19 +168,25 @@ pub(super) async fn lock_pull_for_write(
     if let Some((stored, live)) = stored.zip(live) {
         core.confirm_head(&stored, &live.head_sha, read_at);
     }
+    if !dry_run && is_open(&pull.state) && pull.auto_merge {
+        record_live_armed(core, &pull, read_at, None).await?;
+    }
     Ok((guard, Some((pull, read_at))))
 }
 
 /// Stores a change GitHub confirmed to `pull`, whose head GitHub returned at `read_at`. The caller
-/// holds the PR lock from before that read.
+/// holds the PR lock from before that read. `held` is a late-conflict disarm this change made.
 pub(super) async fn store_written_pull(
     core: &DaemonCore,
     pull: &mut PullRecord,
     read_at: i64,
     written: &PullWrite,
+    held: Option<LateConflictDisarmRecord>,
 ) -> ForemandResult<()> {
     pull.updated_at = pull.updated_at.max(written.updated_at);
-    core.store.upsert_pull(pull.clone()).await?;
+    core.store
+        .upsert_pull_with_late_conflict(pull.clone(), held)
+        .await?;
     core.record_head_observed(&pull.repo, pull.number, read_at);
     core.confirm_head(pull, &written.head_sha, written.updated_at);
     Ok(())

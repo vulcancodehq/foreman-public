@@ -16,8 +16,8 @@ use foreman_github::GitHubError;
 use foreman_protocol::{LaneState, MergeableLocal};
 use foreman_store::snapshots::{RepoPlanRows, RepoSnapshot};
 use foreman_store::{
-    GLOBAL_EVENT_REPO, IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PullRecord,
-    RepoRecord, can_transition_lane_state,
+    GLOBAL_EVENT_REPO, IssueRecord, IssueRelation, LaneRecord, LateConflictDisarmRecord,
+    NoticeRecord, PullRecord, RepoRecord, can_transition_lane_state,
 };
 
 use super::reconcile_guide::reconcile_action_entry;
@@ -153,6 +153,7 @@ pub(crate) struct LoadedRepoState {
     pub pr_timestamps: HashMap<u64, PrAttentionTimestamp>,
     pub base_comparisons: HashMap<String, BaseComparison>,
     pub main_commits: Option<Vec<MainCommit>>,
+    pub late_conflict_disarms: BTreeMap<u64, LateConflictDisarmRecord>,
     pub relation_completeness: RelationCompleteness,
     pub repo_catalog: Option<RepoCatalog>,
     pub now_utc: DateTime<Utc>,
@@ -264,6 +265,7 @@ impl LoadedRepoState {
             base_comparisons: (!self.base_comparisons.is_empty()).then_some(&self.base_comparisons),
             main_commits: self.main_commits.as_deref(),
             lanes: &self.lanes,
+            late_conflict_disarms: &self.late_conflict_disarms,
             goal,
             exclude_issues,
             today_override: today,
@@ -638,6 +640,7 @@ impl DaemonCore {
             lanes,
             pr_files: mut cached,
             main_commits,
+            late_conflict_disarms,
         } = rows;
         let pr_files: HashMap<u64, Vec<String>> = pulls
             .iter()
@@ -658,6 +661,7 @@ impl DaemonCore {
             pr_timestamps,
             base_comparisons: self.cached_base_comparisons(repo_rec),
             main_commits: main_commits.map(main_commits_from_stored),
+            late_conflict_disarms,
             relation_completeness: self.relation_completeness(&repo_rec.repo),
             repo_catalog: self.repo_catalog(&repo_rec.repo),
             now_utc: self.clock.now_utc(),

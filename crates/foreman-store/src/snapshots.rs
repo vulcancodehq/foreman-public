@@ -1,13 +1,14 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::u64_to_sql;
 use crate::lanes::select_lane_tx;
-use crate::sidecar::{StoredPrFiles, read_attention_timestamps_tx};
+use crate::sidecar::{StoredPrFiles, read_attention_timestamps_tx, read_late_conflict_disarms_on};
 use crate::{
-    IssueRecord, IssueRelation, LaneRecord, NoticeRecord, PrAttentionTimestamp, PullRecord,
-    RateLimitRecord, RepoRecord, Store, StoreError, StoreResult, StoredMainHealthCommit,
+    IssueRecord, IssueRelation, LaneRecord, LateConflictDisarmRecord, NoticeRecord,
+    PrAttentionTimestamp, PullRecord, RateLimitRecord, RepoRecord, Store, StoreError, StoreResult,
+    StoredMainHealthCommit,
 };
 
 pub struct RepoPlanRows {
@@ -17,6 +18,7 @@ pub struct RepoPlanRows {
     pub lanes: Vec<LaneRecord>,
     pub pr_files: HashMap<u64, StoredPrFiles>,
     pub main_commits: Option<Vec<StoredMainHealthCommit>>,
+    pub late_conflict_disarms: BTreeMap<u64, LateConflictDisarmRecord>,
 }
 
 impl RepoPlanRows {
@@ -28,6 +30,7 @@ impl RepoPlanRows {
             lanes: Store::list_lanes_for_repo_on(conn, repo)?,
             pr_files: Store::list_pr_files_for_repo_on(conn, repo)?,
             main_commits: Store::list_main_health_commits_on(conn, repo)?,
+            late_conflict_disarms: read_late_conflict_disarms_on(conn, repo)?,
         })
     }
 }

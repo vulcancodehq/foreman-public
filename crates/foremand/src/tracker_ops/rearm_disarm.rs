@@ -8,7 +8,9 @@ use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::gates::{all_gates_passed, blocking_gates};
 use foreman_protocol::{LaneExitOutcome, WatchEvent};
 use foreman_runtime::BoxFuture;
-use foreman_store::{EventRecord, PullRecord, format_rfc3339_utc};
+use foreman_store::{
+    EventRecord, LateConflictDisarmPhase, LateConflictDisarmRecord, PullRecord, format_rfc3339_utc,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -20,7 +22,10 @@ use crate::snapshot_builder::{
     summarize_reviews,
 };
 
-use super::write_tx::{apply_live_pull, store_written_pull};
+use super::{
+    is_open,
+    write_tx::{apply_live_pull, store_written_pull},
+};
 
 pub use disarm::handle_disarm;
 pub use rearm::handle_rearm;
@@ -185,11 +190,16 @@ async fn refresh_pull(
     let live = GitHubGateway::for_repo(core, &pull.repo)?
         .live_pull(pull.number)
         .await;
-    Ok(live.map(|live| {
-        core.confirm_head(pull, &live.head_sha, live.updated_at);
-        apply_live_pull(pull, &live);
-        live.updated_at
-    }))
+    let live = match live {
+        Ok(live) => live,
+        Err(error) => return Ok(Err(error)),
+    };
+    core.confirm_head(pull, &live.head_sha, live.updated_at);
+    apply_live_pull(pull, &live);
+    if is_open(&pull.state) && pull.auto_merge {
+        record_live_armed(core, pull, live.updated_at, None).await?;
+    }
+    Ok(Ok(live.updated_at))
 }
 
 pub(crate) enum AutoMerge {
@@ -197,7 +207,16 @@ pub(crate) enum AutoMerge {
         method: MergeMethod,
         required_checks: Vec<String>,
     },
-    Disable,
+    Disable {
+        /// The issue whose lane conflicts, when the disarm must not raise alerts.
+        late_conflict: Option<u64>,
+    },
+}
+
+impl AutoMerge {
+    pub(crate) const DISABLE: Self = Self::Disable {
+        late_conflict: None,
+    };
 }
 
 pub(crate) enum AutoMergeOutcome {
@@ -278,20 +297,91 @@ pub(crate) async fn change_auto_merge_while<'a>(
         AutoMerge::Enable {
             method,
             required_checks,
-        } => enable_or_merge(&github, pull, method, &required_checks, allowed).await,
-        AutoMerge::Disable => github
-            .disable_auto_merge(pull.number)
-            .await
-            .map(|written| (AutoMergeOutcome::Disabled, written))
-            .map_err(AutoMergeFailure::Undecided),
+        } => {
+            core.store
+                .clear_late_conflict_disarm(&pull.repo, pull.number, core.clock.now_unix())
+                .await?;
+            enable_or_merge(&github, pull, method, &required_checks, allowed)
+                .await
+                .map(|(outcome, written)| (outcome, written, None))
+        }
+        AutoMerge::Disable { late_conflict } => {
+            disable(core, &github, pull, read_at, late_conflict)
+                .await?
+                .map(|(written, held)| (AutoMergeOutcome::Disabled, written, held))
+        }
     };
-    let (outcome, written) = match result {
+    let (outcome, written, held) = match result {
         Ok(changed) => changed,
         Err(err) => return Ok(Err(err)),
     };
     pull.auto_merge = matches!(outcome, AutoMergeOutcome::Armed);
-    store_written_pull(core, pull, read_at, &written).await?;
+    store_written_pull(core, pull, read_at, &written, held).await?;
     Ok(Ok(outcome))
+}
+
+/// Stores that GitHub returned `pull` armed at `read_at`, which replaces an earlier late-conflict
+/// hold with `pending`. Keeps the rest of a stored row, so that ingress still sees a new head. The
+/// caller holds the PR lock from before that read.
+pub(crate) async fn record_live_armed(
+    core: &DaemonCore,
+    pull: &PullRecord,
+    read_at: i64,
+    pending: Option<LateConflictDisarmRecord>,
+) -> ForemandResult<()> {
+    let stored = core.store.get_pull(&pull.repo, pull.number).await?;
+    let armed = PullRecord {
+        auto_merge: true,
+        ..stored.unwrap_or_else(|| pull.clone())
+    };
+    core.store
+        .upsert_pull_with_late_conflict(armed.clone(), pending)
+        .await?;
+    core.confirm_head(&armed, &pull.head_sha, read_at);
+    Ok(())
+}
+
+/// Stores the pull as armed first, so that an earlier late-conflict hold cannot outlive the arming
+/// this ends. Returns the new hold if GitHub disabled auto-merge at the head it was meant for.
+async fn disable(
+    core: &DaemonCore,
+    github: &GitHubGateway<'_>,
+    pull: &PullRecord,
+    read_at: i64,
+    late_conflict: Option<u64>,
+) -> ForemandResult<Result<(PullWrite, Option<LateConflictDisarmRecord>), AutoMergeFailure>> {
+    let PullRecord { repo, number, .. } = pull;
+    let now = core.clock.now_unix();
+    let pending = late_conflict
+        .filter(|_| !pull.head_sha.is_empty())
+        .map(|blocker| LateConflictDisarmRecord {
+            head_sha: pull.head_sha.clone(),
+            blocker,
+            recorded_at: now,
+            phase: LateConflictDisarmPhase::Pending,
+        });
+    record_live_armed(core, pull, read_at, pending.clone()).await?;
+    match github.disable_auto_merge(*number).await {
+        Ok(written) => {
+            let held = pending
+                .filter(|disarm| disarm.head_sha.eq_ignore_ascii_case(&written.head_sha))
+                .map(|disarm| LateConflictDisarmRecord {
+                    phase: LateConflictDisarmPhase::Held,
+                    ..disarm
+                });
+            Ok(Ok((written, held)))
+        }
+        Err(failure) => {
+            if let Err(error) = core
+                .store
+                .clear_late_conflict_disarm(repo, *number, now)
+                .await
+            {
+                tracing::warn!(%repo, pr = number, %error, "could not clear the pending late-conflict disarm");
+            }
+            Ok(Err(AutoMergeFailure::Undecided(failure)))
+        }
+    }
 }
 
 async fn enable_or_merge<'a>(

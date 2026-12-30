@@ -57,7 +57,7 @@ pub async fn handle_pr_close(
             ));
             if !params.dry_run
                 && let Err(err) =
-                    change_auto_merge(core, &mut pull, read_at, AutoMerge::Disable).await?
+                    change_auto_merge(core, &mut pull, read_at, AutoMerge::DISABLE).await?
             {
                 res.action = PrCloseAction::Failed;
                 res.reasons.push(err.to_string());
@@ -89,7 +89,7 @@ pub async fn handle_pr_close(
         }
     };
     pull.state = "closed".to_owned();
-    store_written_pull(core, &mut pull, read_at, &written).await?;
+    store_written_pull(core, &mut pull, read_at, &written, None).await?;
     res.action = PrCloseAction::Closed;
     Ok(res)
 }
@@ -308,7 +308,7 @@ pub async fn handle_pr_ready(
         .mark_pull_ready(params.pr)
         .await?;
     pull.draft = false;
-    store_written_pull(core, &mut pull, read_at, &written).await?;
+    store_written_pull(core, &mut pull, read_at, &written, None).await?;
     res.action = PrReadyAction::Ready;
     Ok(res)
 }

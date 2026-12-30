@@ -68,8 +68,9 @@ pub use scheduler::{
     format_rfc3339_utc, parse_rfc3339_to_unix,
 };
 pub use sidecar::{
-    MAX_CHECKS_PER_COMMIT, MAX_MAIN_HEALTH_COMMITS, PendingRevocationRecord, PrAttentionTimestamp,
-    PrFilesUpdate, StoredCommitCheck, StoredMainHealthCommit, StoredPrFiles, normalize_check_state,
+    LateConflictDisarmPhase, LateConflictDisarmRecord, MAX_CHECKS_PER_COMMIT,
+    MAX_MAIN_HEALTH_COMMITS, PendingRevocationRecord, PrAttentionTimestamp, PrFilesUpdate,
+    StoredCommitCheck, StoredMainHealthCommit, StoredPrFiles, normalize_check_state,
 };
 pub use store::{
     BUSY_TIMEOUT_MS, DEFAULT_EVENT_MAX_ROWS, DEFAULT_EVENT_RETENTION_SECS,

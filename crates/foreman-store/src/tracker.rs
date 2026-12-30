@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreResult, bool_to_sql, u64_to_sql};
 use crate::events::commit_pull_events;
-use crate::sidecar::{OwedFollowUp, PullFollowUp, record_pull_ledger};
+use crate::sidecar::{
+    LateConflictDisarmPhase, LateConflictDisarmRecord, OwedFollowUp, PullFollowUp,
+    record_pull_ledger, update_late_conflict_disarm_on,
+};
 use crate::sql::{RowExt as _, query_opt, query_vec};
 use crate::store::Store;
 
@@ -725,7 +728,17 @@ impl Store {
 
     /// Inserts or updates a pull request row.
     pub async fn upsert_pull(&self, pull: PullRecord) -> StoreResult<()> {
-        self.write_tx(move |tx| Self::upsert_pull_on(tx, &pull))
+        self.upsert_pull_with_late_conflict(pull, None).await
+    }
+
+    /// Stores a pull request row together with `disarm`. Without one, an earlier disarm stays only
+    /// if GitHub confirmed it and the pull request is still open and disarmed at its head.
+    pub async fn upsert_pull_with_late_conflict(
+        &self,
+        pull: PullRecord,
+        disarm: Option<LateConflictDisarmRecord>,
+    ) -> StoreResult<()> {
+        self.write_tx(move |tx| Self::upsert_pull_on(tx, &pull, disarm))
             .await
     }
 
@@ -747,7 +760,7 @@ impl Store {
             base_ref,
         } = effects;
         self.write_tx(move |tx| {
-            Self::upsert_pull_on(tx, &pull)?;
+            Self::upsert_pull_on(tx, &pull, None)?;
             Ok(CommittedPullEffects {
                 events: commit_pull_events(tx, &pull.repo, events, now, retention)?,
                 follow_ups: record_pull_ledger(tx, &pull, follow_ups, base_ref, now)?,
@@ -756,7 +769,11 @@ impl Store {
         .await
     }
 
-    fn upsert_pull_on(tx: &Transaction<'_>, pull: &PullRecord) -> StoreResult<()> {
+    fn upsert_pull_on(
+        tx: &Transaction<'_>,
+        pull: &PullRecord,
+        late_conflict: Option<LateConflictDisarmRecord>,
+    ) -> StoreResult<()> {
         let number = u64_to_sql(pull.number, "pulls.number")?;
         let conflicting_files_json = pull
             .conflicting_files
@@ -775,6 +792,16 @@ impl Store {
                 Self::acknowledge_issue_notices_on(tx, &pull.repo, issue, pull.updated_at, merged)?;
             }
         }
+        update_late_conflict_disarm_on(tx, &pull.repo, pull.number, pull.updated_at, |stored| {
+            late_conflict.or_else(|| {
+                stored.filter(|disarm| {
+                    disarm.phase == LateConflictDisarmPhase::Held
+                        && pull.state.eq_ignore_ascii_case("open")
+                        && !pull.auto_merge
+                        && disarm.head_sha.eq_ignore_ascii_case(&pull.head_sha)
+                })
+            })
+        })?;
         tx.execute(
             "INSERT INTO pulls (
                  repo, number, head_sha, base_sha, merge_base_sha, branch, state,

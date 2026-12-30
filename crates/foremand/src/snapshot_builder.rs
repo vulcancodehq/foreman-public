@@ -11,7 +11,8 @@ use foreman_contract::health::WatchCheck;
 use foreman_contract::planner::state::{DerivedState, lane_spec, next_date_gate};
 use foreman_contract::planner::{AttemptBudget, Plan, PlanInputs, PlanLoad, plan_with_config};
 use foreman_contract::pr_attention::{
-    AttentionInput, LaneView, PrAttention, WatchPull, evaluate_pr_attention, next_attention_change,
+    AttentionInput, LaneView, LateConflictDisarm, PrAttention, WatchPull, evaluate_pr_attention,
+    next_attention_change,
 };
 use foreman_contract::schema::is_valid_calendar_date;
 use foreman_contract::snapshot::{
@@ -38,7 +39,10 @@ pub(crate) fn normalize_check_run_state(status: Option<&str>, conclusion: Option
     normalize_check_state(raw)
 }
 
-use foreman_store::{IssueRecord, IssueRelation, LaneRecord, PullRecord, RepoRecord};
+use foreman_store::{
+    IssueRecord, IssueRelation, LaneRecord, LateConflictDisarmPhase, LateConflictDisarmRecord,
+    PullRecord, RepoRecord,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -431,6 +435,7 @@ pub struct RepoPlanInput<'a> {
     pub base_comparisons: Option<&'a HashMap<String, BaseComparison>>,
     pub main_commits: Option<&'a [MainCommit]>,
     pub lanes: &'a [LaneRecord],
+    pub late_conflict_disarms: &'a BTreeMap<u64, LateConflictDisarmRecord>,
     pub goal: Option<&'a GoalInput>,
     pub exclude_issues: Option<&'a HashSet<u64>>,
     pub today_override: Option<&'a str>,
@@ -543,6 +548,7 @@ pub fn compute_repo_plan(input: RepoPlanInput<'_>) -> ForemandResult<ComputedRep
         pulls: input.pulls,
         lanes: input.lanes,
         timestamps: input.pr_timestamps,
+        late_conflict_disarms: input.late_conflict_disarms,
     });
     let next_timed_change = next_attention_change(&attention, &settings, now)
         .into_iter()
@@ -611,6 +617,7 @@ pub struct PrAttentionRows<'a> {
     pub pulls: &'a [PullRecord],
     pub lanes: &'a [LaneRecord],
     pub timestamps: &'a HashMap<u64, PrAttentionTimestamp>,
+    pub late_conflict_disarms: &'a BTreeMap<u64, LateConflictDisarmRecord>,
 }
 
 /// Evaluates [`PrAttention`] over persisted SQLite state using stable observed timestamps
@@ -649,12 +656,31 @@ fn attention_input(rows: PrAttentionRows<'_>) -> AttentionInput {
         .map(|pr| watch_pull(pr, rows.timestamps.get(&pr.number)))
         .collect();
 
+    let late_conflict_disarms = open_pulls
+        .iter()
+        .filter(|pr| {
+            !pr.head_oid.is_empty()
+                && rows
+                    .late_conflict_disarms
+                    .get(&pr.number)
+                    .is_some_and(|disarm| {
+                        disarm.phase == LateConflictDisarmPhase::Held
+                            && disarm.head_sha.eq_ignore_ascii_case(&pr.head_oid)
+                    })
+        })
+        .map(|pr| LateConflictDisarm {
+            pr: pr.number,
+            head: pr.head_oid.clone(),
+            held: false,
+        })
+        .collect();
+
     AttentionInput {
         open_pulls,
         lanes: lane_views,
         running,
         gates,
-        late_conflict_disarms: Vec::new(),
+        late_conflict_disarms,
     }
 }
 

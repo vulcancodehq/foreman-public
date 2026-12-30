@@ -1169,6 +1169,8 @@ Disables auto-merge on approval-gated or late-conflicting pull requests (`--late
 
 The PR stays disarmed after the gate or conflict clears. See [foreman rearm](#foreman-rearm).
 
+A `--late-conflict` disarm raises no `disarmed` or `clean-disarmed` alert until the PR gets a new head, is armed again or closes.
+
 #### foreman measure
 
 ```sh

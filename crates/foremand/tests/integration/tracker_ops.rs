@@ -8,14 +8,14 @@ use foreman_ipc::{SyncRpcConfig, SyncUnixRpcClient};
 use foreman_protocol::{
     AppendQuestionTarget, AuthorityAction, AuthorityBasis, AuthorityGrantParams, BlockerRef,
     DecideBodyStep, DecideGateStep, DecideParams, DecideStatus, DesignAction, DesignEligibility,
-    DesignMode, DesignParams, DisarmAction, DisarmParams, ERR_FORBIDDEN, EXIT_FINDINGS, EXIT_OK,
-    EXIT_USAGE_OR_ERROR, FilingBasis, HoldBodyStep, HoldLinkStep, HoldParams, HoldStatus,
-    IssueCloseMode, IssueIntakeAction, IssueIntakeCreation, IssueIntakeParams, IssueIntakeResult,
-    IssueIntakeTarget, IssueLinkage, IssueRelationKind, IssueWriteAction, IssueWriteBodyStep,
-    IssueWriteGateStep, IssueWriteOp, IssueWriteParams, LaneAccount, LaneExitOutcome, LaneState,
-    LintParams, MAX_CONTROL_FRAME_BYTES, MergeableLocal, PrCloseAction, PrCloseParams,
-    PrReadyAction, PrReadyParams, QuestionOwner, RearmAction, RearmParams, RetireAction,
-    RetireParams, TrackerKind,
+    DesignMode, DesignParams, DisarmAction, DisarmParams, DisarmResult, ERR_FORBIDDEN,
+    EXIT_FINDINGS, EXIT_OK, EXIT_USAGE_OR_ERROR, FilingBasis, HoldBodyStep, HoldLinkStep,
+    HoldParams, HoldStatus, IssueCloseMode, IssueIntakeAction, IssueIntakeCreation,
+    IssueIntakeParams, IssueIntakeResult, IssueIntakeTarget, IssueLinkage, IssueRelationKind,
+    IssueWriteAction, IssueWriteBodyStep, IssueWriteGateStep, IssueWriteOp, IssueWriteParams,
+    LaneAccount, LaneExitOutcome, LaneState, LintParams, MAX_CONTROL_FRAME_BYTES, MergeableLocal,
+    PrAttentionReason, PrCloseAction, PrCloseParams, PrReadyAction, PrReadyParams, QuestionOwner,
+    RearmAction, RearmParams, RetireAction, RetireParams, TrackerKind,
 };
 use foreman_runtime::{
     BoxFuture, LaneRuntime, PortAllocator, PortPoolConfig, ProcessIdentity, RuntimeError,
@@ -2369,6 +2369,44 @@ async fn hold_keeps_a_fresh_spec_ready_after_the_blocker_closes_and_preserves_ex
     core.shutdown().await.unwrap();
 }
 
+const DISARMED_ALERT_SECS: i64 = 31 * 60;
+
+async fn disarm_for_late_conflict(
+    core: &DaemonCore,
+    pr: u64,
+    blocker: u64,
+) -> Result<DisarmResult, ForemandError> {
+    let params = DisarmParams {
+        repo: "acme/app".into(),
+        pr: Some(pr),
+        late_conflict: Some(blocker),
+        dry_run: false,
+    };
+    handle_disarm(core, params).await
+}
+
+fn disables_auto_merge(call: &RecordedCall) -> bool {
+    matches!(call, RecordedCall::GraphqlMutation { query, .. }
+        if query.contains("disablePullRequestAutoMerge"))
+}
+
+async fn execute_sql(core: &DaemonCore, sql: String) {
+    let run = core.store.write_tx(move |tx| {
+        tx.execute(&sql, [])?;
+        Ok(())
+    });
+    run.await.unwrap();
+}
+
+async fn disarm_alerts(core: &DaemonCore, pr: u64) -> Vec<PrAttentionReason> {
+    let computed = core
+        .plan_repo("acme/app", None, Some("2026-12-10"))
+        .await
+        .unwrap();
+    let findings = computed.pr_attention.iter().filter(|found| found.pr == pr);
+    findings.map(|found| found.reason()).collect()
+}
+
 #[tokio::test]
 async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
     let dir = TempDir::new().unwrap();
@@ -2579,18 +2617,265 @@ async fn decide_hold_pr_close_pr_ready_rearm_disarm_retire_design_and_intake() {
         None,
     )
     .await;
-    let disarm = handle_disarm(
+    let alerting = [
+        PrAttentionReason::Disarmed,
+        PrAttentionReason::CleanDisarmed,
+    ];
+    let armed = PullRecord {
+        checks_json: r#"[{"name":"Pair review","state":"SUCCESS"}]"#.to_owned(),
+        ..core.store.get_pull("acme/app", 20).await.unwrap().unwrap()
+    };
+    let disarmed = PullRecord {
+        auto_merge: false,
+        ..armed.clone()
+    };
+    for (case, invalidating) in [
+        (
+            "new head",
+            PullRecord {
+                head_sha: "c".repeat(40),
+                ..disarmed.clone()
+            },
+        ),
+        ("re-arm", armed.clone()),
+        (
+            "close",
+            PullRecord {
+                state: "closed".to_owned(),
+                ..disarmed.clone()
+            },
+        ),
+    ] {
+        core.store.upsert_pull(armed.clone()).await.unwrap();
+        writer.arm_pull("acme/app", 20);
+        assert_eq!(disarm_alerts(&core, 20).await, [], "{case}");
+        let disarm = disarm_for_late_conflict(&core, 20, 11).await.unwrap();
+        assert_eq!(disarm.results[0].action, DisarmAction::Disarmed, "{case}");
+        assert_eq!(disarm_alerts(&core, 20).await, [], "{case}");
+        clock.advance(DISARMED_ALERT_SECS);
+        assert_eq!(disarm_alerts(&core, 20).await, [], "{case}");
+
+        core.store.upsert_pull(invalidating).await.unwrap();
+        core.store.upsert_pull(disarmed.clone()).await.unwrap();
+        assert_eq!(disarm_alerts(&core, 20).await, alerting, "{case}");
+    }
+
+    for refused_write in [
+        "UPDATE ON repo_watch_state WHEN 0",
+        "UPDATE ON repo_watch_state WHEN NEW.repo LIKE 'late-conflicts:%' AND NEW.state_json = '{}'",
+    ] {
+        core.store.upsert_pull(armed.clone()).await.unwrap();
+        writer.arm_pull("acme/app", 20);
+        disarm_alerts(&core, 20).await;
+        writer.fail_when(disables_auto_merge);
+        execute_sql(
+            &core,
+            format!(
+                "CREATE TRIGGER refuse_cleanup BEFORE {refused_write}
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            ),
+        )
+        .await;
+        assert!(disarm_for_late_conflict(&core, 20, 11).await.is_err());
+        execute_sql(&core, "DROP TRIGGER refuse_cleanup".to_owned()).await;
+        writer.clear_faults();
+        core.store.upsert_pull(disarmed.clone()).await.unwrap();
+        disarm_alerts(&core, 20).await;
+        clock.advance(DISARMED_ALERT_SECS);
+        assert_eq!(
+            disarm_alerts(&core, 20).await,
+            alerting,
+            "failed disable, {refused_write}"
+        );
+    }
+
+    let before_push = PullRecord {
+        mergeable_local: MergeableLocal::Conflicting,
+        conflicting_files: Some(vec!["src/lib.rs".to_owned()]),
+        ..armed.clone()
+    };
+    core.store.upsert_pull(before_push.clone()).await.unwrap();
+    writer.arm_pull("acme/app", 20);
+    writer.update_pull("acme/app", 20, |pull| {
+        pull["headRefOid"] = json!("e".repeat(40));
+    });
+    writer.fail_when(disables_auto_merge);
+    assert!(disarm_for_late_conflict(&core, 20, 11).await.is_err());
+    writer.clear_faults();
+    writer.update_pull("acme/app", 20, |pull| {
+        pull["headRefOid"] = json!(armed.head_sha);
+    });
+    assert_eq!(
+        core.store.get_pull("acme/app", 20).await.unwrap(),
+        Some(before_push),
+        "a refused disable must leave a pushed head for ingress to report"
+    );
+
+    core.store.upsert_pull(armed.clone()).await.unwrap();
+    writer.arm_pull("acme/app", 20);
+    disarm_alerts(&core, 20).await;
+    execute_sql(
         &core,
-        DisarmParams {
-            repo: "acme/app".into(),
-            pr: Some(20),
-            late_conflict: Some(11),
-            dry_run: false,
-        },
+        "CREATE TRIGGER refuse_hold BEFORE UPDATE ON repo_watch_state
+         WHEN NEW.repo LIKE 'late-conflicts:%' AND NEW.state_json LIKE '%\"held\"%'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            .to_owned(),
     )
-    .await
-    .unwrap();
-    assert_eq!(disarm.results[0].action, DisarmAction::Disarmed);
+    .await;
+    assert!(
+        disarm_for_late_conflict(&core, 20, 11).await.is_err(),
+        "a hold that was not stored must be reported"
+    );
+    execute_sql(&core, "DROP TRIGGER refuse_hold".to_owned()).await;
+    let stored = core.store.get_pull("acme/app", 20).await.unwrap().unwrap();
+    assert!(
+        stored.auto_merge,
+        "the disarmed pull is stored only with its hold"
+    );
+    writer.arm_pull("acme/app", 20);
+    writer.override_response(Arc::new(|_, _, call| {
+        disables_auto_merge(call).then(|| {
+            Ok(json!({ "disablePullRequestAutoMerge": { "pullRequest": {
+                "id": "PR_acme/app#20", "updatedAt": "2027-01-15T08:00:00Z",
+                "headRefOid": "d".repeat(40)
+            } } }))
+        })
+    }));
+    disarm_for_late_conflict(&core, 20, 11).await.unwrap();
+    writer.clear_faults();
+    disarm_alerts(&core, 20).await;
+    clock.advance(DISARMED_ALERT_SECS);
+    assert_eq!(
+        disarm_alerts(&core, 20).await,
+        alerting,
+        "a push right before GitHub disables auto-merge"
+    );
+    core.store.upsert_pull(armed).await.unwrap();
+    writer.arm_pull("acme/app", 20);
+    disarm_alerts(&core, 20).await;
+    disarm_for_late_conflict(&core, 20, 11).await.unwrap();
+    disarm_alerts(&core, 20).await;
+    clock.advance(DISARMED_ALERT_SECS);
+    writer.arm_pull("acme/app", 20);
+    let during_request = Arc::new(Mutex::new(None));
+    writer.delay_answers({
+        let (core, during_request) = (Arc::clone(&core), Arc::clone(&during_request));
+        move |call| {
+            let (core, during_request) = (Arc::clone(&core), Arc::clone(&during_request));
+            disables_auto_merge(call).then(|| {
+                Box::pin(async move {
+                    let alerts = disarm_alerts(&core, 20).await;
+                    *during_request.lock().unwrap() = Some(alerts);
+                }) as _
+            })
+        }
+    });
+    disarm_for_late_conflict(&core, 20, 11).await.unwrap();
+    writer.clear_faults();
+    assert_eq!(
+        during_request.lock().unwrap().take(),
+        Some(Vec::new()),
+        "a second disarm after an unobserved re-arm"
+    );
+    disarm_alerts(&core, 20).await;
+    writer.arm_pull("acme/app", 20);
+    let gated = ("Task", &["area: core", "needs: approval"][..]);
+    let ungated = ("Task", &["area: core"][..]);
+    let issue = ("acme/app", 12);
+    seed_issue(&core, Some(&writer), issue, gated, &sample_body()).await;
+    let gate_params = || DisarmParams {
+        repo: "acme/app".into(),
+        pr: Some(20),
+        late_conflict: None,
+        dry_run: false,
+    };
+    execute_sql(
+        &core,
+        "CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON repo_watch_state
+         WHEN NEW.repo LIKE 'late-conflicts:%'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            .to_owned(),
+    )
+    .await;
+    let writes = writer.write_count();
+    assert!(handle_disarm(&core, gate_params()).await.is_err());
+    assert_eq!(
+        writer.write_count(),
+        writes,
+        "GitHub must stay armed while the earlier hold cannot be dropped"
+    );
+    execute_sql(&core, "DROP TRIGGER refuse_cleanup".to_owned()).await;
+    let gate_disarm = handle_disarm(&core, gate_params()).await.unwrap();
+    assert_eq!(gate_disarm.results[0].action, DisarmAction::Disarmed);
+    seed_issue(&core, Some(&writer), issue, ungated, &sample_body()).await;
+    clock.advance(DISARMED_ALERT_SECS);
+    assert_eq!(
+        disarm_alerts(&core, 20).await,
+        alerting,
+        "an unobserved re-arm and an ordinary disarm"
+    );
+
+    let rearm = || RearmParams {
+        pr: Some(20),
+        dry_run: false,
+        ..rearm_params()
+    };
+    for observer in [
+        "skipped re-arm",
+        "skipped approval gate",
+        "refused late conflict",
+        "skipped ready",
+        "re-arm that is not stored",
+    ] {
+        writer.arm_pull("acme/app", 20);
+        disarm_for_late_conflict(&core, 20, 11).await.unwrap();
+        disarm_alerts(&core, 20).await;
+        clock.advance(DISARMED_ALERT_SECS);
+        assert_eq!(disarm_alerts(&core, 20).await, [], "{observer}");
+        if observer == "re-arm that is not stored" {
+            execute_sql(
+                &core,
+                "CREATE TRIGGER refuse_armed BEFORE UPDATE ON pulls WHEN NEW.auto_merge = 1
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                    .to_owned(),
+            )
+            .await;
+            let writes = writer.write_count();
+            assert!(handle_rearm(&core, rearm()).await.is_err());
+            assert_eq!(writer.write_count(), writes + 1, "GitHub armed the PR");
+            execute_sql(&core, "DROP TRIGGER refuse_armed".to_owned()).await;
+        } else {
+            writer.arm_pull("acme/app", 20);
+            match observer {
+                "skipped re-arm" => {
+                    let result = handle_rearm(&core, rearm()).await.unwrap();
+                    assert_eq!(result.results[0].action, RearmAction::Skipped);
+                }
+                "skipped approval gate" => {
+                    let result = handle_disarm(&core, gate_params()).await.unwrap();
+                    assert_eq!(result.results[0].action, DisarmAction::Skipped);
+                }
+                "refused late conflict" => {
+                    let result = disarm_for_late_conflict(&core, 20, 999).await.unwrap();
+                    assert_eq!(result.results[0].action, DisarmAction::Refused);
+                }
+                _ => {
+                    let params = PrReadyParams {
+                        repo: "acme/app".into(),
+                        pr: 20,
+                        dry_run: false,
+                    };
+                    let result = handle_pr_ready(&core, params).await.unwrap();
+                    assert_eq!(result.action, PrReadyAction::Skipped);
+                }
+            }
+            assert_eq!(disarm_alerts(&core, 20).await, [], "{observer}");
+        }
+        core.store.upsert_pull(disarmed.clone()).await.unwrap();
+        disarm_alerts(&core, 20).await;
+        clock.advance(DISARMED_ALERT_SECS);
+        assert_eq!(disarm_alerts(&core, 20).await, alerting, "{observer}");
+    }
 
     seed_pull(
         &core,

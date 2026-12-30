@@ -19,6 +19,7 @@ use crate::measure::{declaration_identity, spec_digest};
 use crate::tracker_body::branch_issue;
 use crate::tracker_ops::{
     ArmingGates, ArmingMode, AutoMerge, AutoMergeFailure, apply_live_pull, change_auto_merge_while,
+    record_live_armed,
 };
 
 pub(super) enum ArmOutcome {
@@ -243,6 +244,11 @@ async fn refresh_approval_pull(
     pull: &mut PullRecord,
 ) -> ForemandResult<Option<(LivePull, DisarmState)>> {
     let (live, disarm) = github.arming_pull(pull.number).await?;
+    if live.state == "open" && live.auto_merge {
+        let mut armed = pull.clone();
+        apply_live_pull(&mut armed, &live);
+        record_live_armed(core, &armed, live.updated_at, None).await?;
+    }
     if !is_current_open_pull(&live, &pull.head_sha) || !live.closing_issues_complete {
         debug!(
             repo = pull.repo,
@@ -493,12 +499,18 @@ mod tests {
             let mut live = MockPull::open(&branch, &head, vec![42]);
             live.node["body"] = json!(body);
             writer.seed_pull(repo, 7, live);
+            if !allowed {
+                writer.arm_pull(repo, 7);
+            }
             let plan = engine.approval_plan(&github, repo, 7, &head).await.unwrap();
             assert_eq!(plan.is_some(), allowed, "{body}");
             if let Some(plan) = plan {
                 let request = serde_json::to_value(plan.request).unwrap();
                 assert_eq!(request["evidence_repeat"], "once-per-pr");
                 assert!(request.get("pr_body").is_none());
+            } else {
+                let stored = core.store.get_pull(repo, 7).await.unwrap().unwrap();
+                assert!(stored.auto_merge, "an armed read must be stored");
             }
         }
         daemon.shutdown().await.unwrap();

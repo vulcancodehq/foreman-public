@@ -91,7 +91,10 @@ async fn disarm_late_conflict(
     if dry_run {
         result.planned_op = Some(disable_op(&pull));
     } else {
-        change_auto_merge(core, &mut pull, read_at, AutoMerge::Disable).await??;
+        let change = AutoMerge::Disable {
+            late_conflict: Some(blocker),
+        };
+        change_auto_merge(core, &mut pull, read_at, change).await??;
     }
     Ok(result)
 }
@@ -247,7 +250,7 @@ async fn disarm_approval_gate(
     );
     if dry_run {
         result.planned_op = Some(disable_op(&pull));
-    } else if let Err(err) = change_auto_merge(core, &mut pull, read_at, AutoMerge::Disable).await?
+    } else if let Err(err) = change_auto_merge(core, &mut pull, read_at, AutoMerge::DISABLE).await?
     {
         return Ok((entry(gated, DisarmAction::Refused, err.to_string()), true));
     }

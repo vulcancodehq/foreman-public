@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -26,8 +26,8 @@ use foreman_store::lanes::LaneReservation;
 use foreman_store::test_support::{make_issue, make_pull, make_relation, make_repo, starting_lane};
 use foreman_store::{
     GLOBAL_EVENT_REPO, IssueRecord, LaneRecord, LaneRetirement, LaneRoleSelection, LaneTransition,
-    NoticeRecord, PrFilesUpdate, PullRecord, RepoRecord, SchemaProfile, Store, StoreConfig,
-    StoredCommitCheck, StoredMainHealthCommit,
+    LateConflictDisarmPhase, LateConflictDisarmRecord, NoticeRecord, PrFilesUpdate, PullRecord,
+    RepoRecord, SchemaProfile, Store, StoreConfig, StoredCommitCheck, StoredMainHealthCommit,
 };
 use foreman_test_support::{
     AtomicClock, SwitchPeerAuth, rpc_call as rpc, rpc_ok, wait_until_async,
@@ -2814,10 +2814,50 @@ fn pr_attention_keeps_parked_owner_after_failed_provisioning() {
             pulls: &[pull],
             lanes: &[parked, failed],
             timestamps: &HashMap::new(),
+            late_conflict_disarms: &BTreeMap::new(),
         },
         DateTime::from_timestamp(1_700_000_010, 0).unwrap(),
     );
     assert_eq!(attention[0].owner.lane, OwnerLaneState::ParkedArmed);
+}
+
+#[test]
+fn late_conflict_disarm_silences_only_its_own_pull_and_head() {
+    use LateConflictDisarmPhase::{Held, Pending};
+    let head = "b".repeat(40);
+    let other_head = "c".repeat(40);
+    let upper_head = head.to_ascii_uppercase();
+    for (phase, marked_pr, marked_head, pull_head, silenced) in [
+        (Held, 10, &head, &head, true),
+        (Held, 10, &upper_head, &head, true),
+        (Held, 10, &other_head, &head, false),
+        (Held, 11, &head, &head, false),
+        (Held, 10, &String::new(), &String::new(), false),
+        (Pending, 10, &head, &head, false),
+    ] {
+        let disarm = LateConflictDisarmRecord {
+            head_sha: marked_head.clone(),
+            blocker: 4,
+            recorded_at: 1_700_000_000,
+            phase,
+        };
+        let attention = compute_pr_attention(
+            &parse_config(CFG_YAML).unwrap(),
+            PrAttentionRows {
+                issues: &[],
+                pulls: &[make_pull("acme/app", 10, pull_head, &"a".repeat(40))],
+                lanes: &[],
+                timestamps: &HashMap::new(),
+                late_conflict_disarms: &BTreeMap::from([(marked_pr, disarm)]),
+            },
+            DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        );
+        assert_eq!(
+            attention.is_empty(),
+            silenced,
+            "{phase:?} marker on #{marked_pr} at {marked_head:?}: {attention:?}"
+        );
+    }
 }
 
 #[test]
@@ -2860,6 +2900,7 @@ fn plan_treats_a_base_abbreviating_the_default_head_as_fresh() {
             base_comparisons: None,
             main_commits: Some(&main_commits),
             lanes: &[],
+            late_conflict_disarms: &BTreeMap::new(),
             goal: None,
             exclude_issues: None,
             today_override: Some("2026-12-10"),
@@ -2926,6 +2967,7 @@ fn plan_fails_closed_without_base_freshness_evidence_and_honors_base_comparisons
             base_comparisons,
             main_commits: Some(&main_commits),
             lanes: &[],
+            late_conflict_disarms: &BTreeMap::new(),
             goal: None,
             exclude_issues: None,
             today_override: Some("2026-12-10"),

@@ -21,7 +21,9 @@ use crate::tracker_ops::{
     load_repo, norm_repo, parse_repo_cfg, require_pos, trusted_design_block,
 };
 
-use super::{AutoMerge, AutoMergeOutcome, automatic_arming_refusal, change_auto_merge};
+use super::{
+    AutoMerge, AutoMergeOutcome, automatic_arming_refusal, change_auto_merge, record_live_armed,
+};
 
 const BLOCKING_GATES: [&str; 4] = [
     "needs: approval",
@@ -146,6 +148,11 @@ impl RearmSweep<'_> {
         let github = GitHubGateway::for_repo(core, &pull.repo)?;
         match self.read_pull(&github, number).await {
             Ok((live, disarm)) => {
+                core.confirm_head(pull, &live.head_sha, live.updated_at);
+                apply_live_pull(pull, &live);
+                if !self.params.dry_run && is_open(&pull.state) && pull.auto_merge {
+                    record_live_armed(core, pull, live.updated_at, None).await?;
+                }
                 if !live.closing_issues_complete {
                     let reason = format!(
                         "PR #{number} closing issue references are incomplete or truncated on GitHub"
@@ -155,8 +162,6 @@ impl RearmSweep<'_> {
                         false,
                     )));
                 }
-                core.confirm_head(pull, &live.head_sha, live.updated_at);
-                apply_live_pull(pull, &live);
                 Ok(Ok((live.body, live.updated_at, disarm)))
             }
             Err(err) => Ok(Err((

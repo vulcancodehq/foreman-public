@@ -1,6 +1,7 @@
 //! Atomic SQLite WAL CRUD for `foremand`'s daemon sidecar state (`0005_daemon_sidecar_state.sql`):
 //! `pr_files`, `pr_attention_timestamps`, `main_health_commits`, `pending_revocations`,
-//! and `revoked_capabilities`. Also the pull request ledger kept in `repo_watch_state`.
+//! and `revoked_capabilities`. Also the pull request ledger and late-conflict disarms
+//! kept in `repo_watch_state`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -151,6 +152,56 @@ fn update_ledger_on<T>(
     let updated = update(&mut ledger);
     write_watch_row(tx, &key, stored.as_deref(), &ledger, now)?;
     Ok(updated)
+}
+
+/// A pull request that `foreman disarm --late-conflict` disarms at one head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateConflictDisarmRecord {
+    pub head_sha: String,
+    pub blocker: u64,
+    pub recorded_at: i64,
+    pub phase: LateConflictDisarmPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LateConflictDisarmPhase {
+    /// GitHub has not confirmed the disarm, so no alert may be suppressed yet.
+    Pending,
+    Held,
+}
+
+type LateConflictDisarms = BTreeMap<u64, LateConflictDisarmRecord>;
+
+fn late_conflicts_key(repo: &str) -> String {
+    format!("late-conflicts:{}", canonical_repo(repo))
+}
+
+pub(crate) fn read_late_conflict_disarms_on(
+    conn: &Connection,
+    repo: &str,
+) -> StoreResult<LateConflictDisarms> {
+    let (_, disarms) = read_watch_row(conn, &late_conflicts_key(repo))?;
+    Ok(disarms.unwrap_or_default())
+}
+
+pub(crate) fn update_late_conflict_disarm_on(
+    tx: &Transaction<'_>,
+    repo: &str,
+    pr: u64,
+    now: i64,
+    update: impl FnOnce(Option<LateConflictDisarmRecord>) -> Option<LateConflictDisarmRecord>,
+) -> StoreResult<()> {
+    let key = late_conflicts_key(repo);
+    let (stored, disarms) = read_watch_row::<LateConflictDisarms>(tx, &key)?;
+    let mut disarms = disarms.unwrap_or_default();
+    let previous = disarms.remove(&pr);
+    let next = update(previous.clone());
+    if next == previous {
+        return Ok(());
+    }
+    disarms.extend(next.map(|disarm| (pr, disarm)));
+    write_watch_row(tx, &key, stored.as_deref(), &disarms, now)
 }
 
 pub(crate) fn record_pull_ledger(
@@ -654,6 +705,17 @@ impl Store {
             Ok(dropped)
         })
         .await
+    }
+
+    pub async fn clear_late_conflict_disarm(
+        &self,
+        repo: &str,
+        pr: u64,
+        now: i64,
+    ) -> StoreResult<()> {
+        let repo = repo.to_owned();
+        self.write_tx(move |tx| update_late_conflict_disarm_on(tx, &repo, pr, now, |_| None))
+            .await
     }
 
     /// Atomically observes open PRs for `repo`, preserving immutable `first_seen_at`, recording

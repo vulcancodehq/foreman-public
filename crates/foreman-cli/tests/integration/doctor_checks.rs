@@ -845,6 +845,41 @@ fn run_command_bounded_enforces_timeout_and_drains_large_stdout_without_sigpipe(
 }
 
 #[test]
+fn run_command_bounded_retains_output_while_a_descendant_holds_the_pipes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gate = tmp.path().join("gate");
+    let started = tmp.path().join("started");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    let result = run_command_bounded(
+        "/bin/sh",
+        &[
+            "-c",
+            r#"
+            (IFS= read -r line < "$1") &
+            printf '%s\n' "$!" > "$2"
+            printf '%s' stdout
+            printf '%s' stderr >&2
+            exit 0
+            "#,
+            "command",
+            gate.to_str().unwrap(),
+            started.to_str().unwrap(),
+        ],
+        Duration::from_secs(5),
+    );
+    if started.is_file() {
+        drop(fs::OpenOptions::new().write(true).open(&gate).unwrap());
+    }
+
+    let out = result.unwrap();
+    assert!(out.status_ok);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stdout, "stdout");
+    assert_eq!(out.stderr, "stderr");
+}
+
+#[test]
 fn funnel_parsers_require_allow_funnel_and_reject_serve_only() {
     let bind = "127.0.0.1:7432";
     let mount = "/foreman/webhooks";

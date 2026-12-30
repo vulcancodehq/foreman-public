@@ -143,6 +143,54 @@ fn config_layers_refuse_unknown_settings_and_validate_launcher_choices() {
 }
 
 #[test]
+fn saved_layers_ignore_retired_delegation_keys_and_the_cli_refuses_them() {
+    let path = Path::new("config.json");
+    for key in [
+        "reviewer_runner",
+        "reviewer_user",
+        "broker_runner",
+        "broker_user",
+        "qa_runner",
+        "qa_user",
+    ] {
+        for value in [json!("/legacy"), json!(42), Value::Null] {
+            let values = Map::from_iter([(key.to_owned(), value)]);
+            let layer = Some(ConfigLayer {
+                source: "test",
+                values: &values,
+            });
+            let resolved = resolve_pair_config(
+                path,
+                PairConfigLayers {
+                    system: layer,
+                    user: layer,
+                    repo: layer,
+                    foreman_yml: layer,
+                    launcher: layer,
+                    cli: None,
+                },
+            )
+            .unwrap();
+            assert!(!resolved.config.contains_key(key), "{key}");
+            assert!(!resolved.sources.contains_key(key), "{key}");
+            assert_eq!(resolved.leftover_role_keys, []);
+            assert!(
+                resolve_pair_config(
+                    path,
+                    PairConfigLayers {
+                        cli: layer,
+                        ..Default::default()
+                    }
+                )
+                .is_err(),
+                "{key}"
+            );
+        }
+        assert!(validate_config_key(key).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn user_writes_replace_the_inode_and_reject_symlinks_and_traversal() {
     let temp = tempdir().unwrap();
     let home = temp.path();

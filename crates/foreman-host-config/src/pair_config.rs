@@ -30,6 +30,13 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "review_mode",
     "split_min_lines",
     "evidence_repeat",
+];
+pub const LEGACY_KEYS: &[&str] = &["harness", "model", "effort", "single_verify"];
+pub const IGNORED_KEYS: &[&str] = &[
+    "triage",
+    "split_threshold",
+    "sweep_model",
+    "sweep_effort",
     "reviewer_runner",
     "reviewer_user",
     "broker_runner",
@@ -37,8 +44,6 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "qa_runner",
     "qa_user",
 ];
-pub const LEGACY_KEYS: &[&str] = &["harness", "model", "effort", "single_verify"];
-pub const IGNORED_KEYS: &[&str] = &["triage", "split_threshold", "sweep_model", "sweep_effort"];
 
 #[derive(Debug, Error)]
 pub enum PairConfigError {
@@ -139,15 +144,6 @@ fn choices(key: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn valid_user(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() <= 64
-        && matches!(bytes.first(), Some(b'a'..=b'z' | b'_'))
-        && bytes
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-}
-
 pub fn parse_config_value(key: &str, raw: &str) -> Result<Value, String> {
     validate_config_key(key)?;
     if PAIR_ROLE_KEYS.contains(&key) {
@@ -177,12 +173,6 @@ pub fn parse_config_value(key: &str, raw: &str) -> Result<Value, String> {
         {
             Ok(json!(raw))
         }
-        "reviewer_runner" | "broker_runner" | "qa_runner"
-            if raw.starts_with('/') && !raw.contains("..") =>
-        {
-            Ok(json!(raw))
-        }
-        "reviewer_user" | "broker_user" | "qa_user" if valid_user(raw) => Ok(json!(raw)),
         _ => Err(format!("invalid value for {key}")),
     }
 }
@@ -211,12 +201,6 @@ fn defaults(user_path: &Path) -> Map<String, Value> {
         ("review_mode", json!("single")),
         ("split_min_lines", Value::Null),
         ("evidence_repeat", json!("every-head")),
-        ("reviewer_runner", Value::Null),
-        ("reviewer_user", Value::Null),
-        ("broker_runner", json!("/usr/local/libexec/foreman/broker")),
-        ("broker_user", json!("foreman-broker")),
-        ("qa_runner", Value::Null),
-        ("qa_user", Value::Null),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

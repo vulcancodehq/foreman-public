@@ -256,3 +256,5 @@ Delegated reviewer (#774): `bin/pair.mjs` gains `serve` and the lane-side client
 - 2026-12-29 (sl-4a): `launcher.schema.json` accepts the optional `declaration_identity` hint. `skills/implement/SKILL.md`, `skills/implement/references/review-loop.md` and `skills/land/SKILL.md` omit `--declaration-identity`, name the required lane branch format and describe the evidence that parking needs. `hosts/claude/README.md` omits the flag and describes the hint.
 
 - 2026-12-30 (#2164): removes the imported reviewer output schemas (`discussion`, `findings` and `verification`) from `skills/`. They served the retired Node.js runner; `foreman-reviewerd` builds in its own output schemas. `README.md` and `hosts/claude/README.md` drop the references.
+
+- 2026-12-30 (#2165): `config.schema.json` deprecates `reviewer_runner`, `reviewer_user`, `broker_runner`, `broker_user`, `qa_runner` and `qa_user`, accepts any value for them and drops `dependentRequired`. `hosts/claude/README.md` lists them with the ignored keys.

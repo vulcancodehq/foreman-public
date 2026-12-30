@@ -429,28 +429,24 @@ or CLI layer supplies the setting. Schema `default` annotations do not insert
 settings into saved files. In particular, effective `null` values for omitted
 models, efforts, or App ID do **not** permit saved JSON `null`.
 
-| Key                       | Saved type and permitted values                                                | Fallback and purpose                                                                                                                                               |
-| ------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `reviewer_model`          | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set reviewer`.                                                                                                          |
-| `reviewer_effort`         | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set reviewer`.                                                                                                          |
-| `implementer_model`       | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set implementer`.                                                                                                       |
-| `implementer_effort`      | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set implementer`.                                                                                                       |
-| `designer_model`          | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set designer`.                                                                                                          |
-| `designer_effort`         | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set designer`.                                                                                                          |
-| `implementer_attribution` | String: `on`, `off`                                                            | `on`. Publish the implementer footer; `off` preserves PR body text and retains identity metadata.                                                                  |
-| `post_as`                 | String: `self`, `bot`                                                          | `self`: authenticated `gh` user posts COMMENT; `bot`: App can approve/request changes.                                                                             |
-| `app_id`                  | Nonempty string matching `^[1-9]\d*$` (numeric GitHub App ID, e.g. `"123456"`) | Unset (effective `null`). Used for bot posting; environment can override.                                                                                          |
-| `private_key_path`        | Nonempty string: absolute POSIX path or begins with `~/`                       | `github-app.pem` beside the **global** config. App key location; `~` expands at use time; environment can override.                                                |
-| `reviewer_runner`         | Nonempty string: absolute POSIX path                                           | Unset. Fixed helper that runs `serve` as the reviewer account; with `reviewer_user`, the lane's review commands forward to it. User config and launcher file only. |
-| `reviewer_user`           | String matching `^[a-z_][a-z0-9_-]*$`                                          | Unset. Reviewer account for `sudo -n -u`; must be set together with `reviewer_runner`. User config and launcher file only.                                         |
-| `broker_runner`           | Nonempty string: absolute POSIX path                                           | `/usr/local/libexec/foreman/broker`. Credential broker helper that `serve` calls. Serving user's config only.                                                      |
-| `broker_user`             | String matching `^[a-z_][a-z0-9_-]*$`                                          | `foreman-broker`. Broker account that `serve` calls through `sudo -n -u`. Serving user's config only.                                                              |
-| `max_rounds`              | Integer, 1–10 inclusive                                                        | `5`. Review loop cap, read at every admission.                                                                                                                     |
-| `qa_wait_seconds`         | Integer, 60–7200 inclusive                                                     | `1800`. Total Visual QA wait after approval; cannot be cleared. Separate from 600-second CI discovery and other-check waits.                                       |
-| `auto_merge`              | String: `off`, `squash`, `merge`, `rebase`                                     | `off`. Implementer policy for arming GitHub auto-merge with the selected method.                                                                                   |
-| `review_mode`             | String: `single`, `split`, `auto`                                              | `single`. One reviewer; three concern reviewers plus verifier; or strategy selected from labels or the line rule.                                                  |
-| `split_min_lines`         | Positive safe integer, 1–9007199254740991 inclusive, **or `null`**             | `null` (disabled). Changed-line floor for `review_mode=auto`; explicit `null` overrides an inherited floor. Ignored outside `auto`.                                |
-| `$schema`                 | Nonempty string: editor path or URI                                            | Omitted. Editor metadata only.                                                                                                                                     |
+| Key                       | Saved type and permitted values                                                | Fallback and purpose                                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `reviewer_model`          | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set reviewer`.                                                                           |
+| `reviewer_effort`         | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set reviewer`.                                                                           |
+| `implementer_model`       | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set implementer`.                                                                        |
+| `implementer_effort`      | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set implementer`.                                                                        |
+| `designer_model`          | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set designer`.                                                                           |
+| `designer_effort`         | Legacy role key                                                                | Ignored in saved files. Use `foreman roles set designer`.                                                                           |
+| `implementer_attribution` | String: `on`, `off`                                                            | `on`. Publish the implementer footer; `off` preserves PR body text and retains identity metadata.                                   |
+| `post_as`                 | String: `self`, `bot`                                                          | `self`: authenticated `gh` user posts COMMENT; `bot`: App can approve/request changes.                                              |
+| `app_id`                  | Nonempty string matching `^[1-9]\d*$` (numeric GitHub App ID, e.g. `"123456"`) | Unset (effective `null`). Used for bot posting; environment can override.                                                           |
+| `private_key_path`        | Nonempty string: absolute POSIX path or begins with `~/`                       | `github-app.pem` beside the **global** config. App key location; `~` expands at use time; environment can override.                 |
+| `max_rounds`              | Integer, 1–10 inclusive                                                        | `5`. Review loop cap, read at every admission.                                                                                      |
+| `qa_wait_seconds`         | Integer, 60–7200 inclusive                                                     | `1800`. Total Visual QA wait after approval; cannot be cleared. Separate from 600-second CI discovery and other-check waits.        |
+| `auto_merge`              | String: `off`, `squash`, `merge`, `rebase`                                     | `off`. Implementer policy for arming GitHub auto-merge with the selected method.                                                    |
+| `review_mode`             | String: `single`, `split`, `auto`                                              | `single`. One reviewer; three concern reviewers plus verifier; or strategy selected from labels or the line rule.                   |
+| `split_min_lines`         | Positive safe integer, 1–9007199254740991 inclusive, **or `null`**             | `null` (disabled). Changed-line floor for `review_mode=auto`; explicit `null` overrides an inherited floor. Ignored outside `auto`. |
+| `$schema`                 | Nonempty string: editor path or URI                                            | Omitted. Editor metadata only.                                                                                                      |
 
 `split_min_lines` accepts `null` to disable an inherited line floor. `pair config unset <key>` removes a key from the global user file, including the six retired role keys. For a repository override, remove the key from `.pair.json`. `pair config show` displays effective settings and sources.
 
@@ -460,9 +456,11 @@ App ID and a usable private key. These requirements can be fulfilled across
 layers and are not enforced as required keys by the schema or the `config`
 command.
 
-The keys `triage`, `split_threshold`, `sweep_model` and `sweep_effort` belong to
-removed features. Saved files that still contain them load with any value, and
-Pair ignores them; they are not `config` settings and are omitted from its output.
+The keys `triage`, `split_threshold`, `sweep_model`, `sweep_effort`,
+`reviewer_runner`, `reviewer_user`, `broker_runner`, `broker_user`, `qa_runner`
+and `qa_user` belong to removed features. Saved files that still contain them
+load with any value, and Pair ignores them; they are not `config` settings and
+are omitted from its output.
 
 ## Post as a GitHub App
 

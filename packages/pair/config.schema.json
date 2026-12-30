@@ -140,28 +140,20 @@
       "default": null
     },
     "reviewer_runner": {
-      "type": "string",
-      "description": "Absolute path of the fixed helper that runs the reviewer account's Pair serve mode. With reviewer_user, review, wait, status, result, respond, discuss and cancel forward to it through sudo -n -u reviewer_user. Read only from the user config and the launcher file, never from .pair.json. Omitted: run the commands directly. CLI reviewer_runner= deletes the global key.",
-      "minLength": 1,
-      "pattern": "^/"
+      "deprecated": true,
+      "description": "Removed reviewer delegation helper. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "reviewer_user": {
-      "type": "string",
-      "description": "User name of the reviewer account that serves delegated commands. Must be set together with reviewer_runner. Omitted: run the commands directly. CLI reviewer_user= deletes the global key.",
-      "pattern": "^[a-z_][a-z0-9_-]*$"
+      "deprecated": true,
+      "description": "Removed reviewer delegation account. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "broker_runner": {
-      "type": "string",
-      "description": "Absolute path of the credential broker helper that serve mode calls through sudo for reviewer tokens and the reviewer credential. Read only in the serving user's config. Omitted: inherit, otherwise /usr/local/libexec/foreman/broker.",
-      "minLength": 1,
-      "pattern": "^/",
-      "default": "/usr/local/libexec/foreman/broker"
+      "deprecated": true,
+      "description": "Removed broker delegation helper. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "broker_user": {
-      "type": "string",
-      "description": "User name of the credential broker account that serve mode calls. Read only in the serving user's config. Omitted: inherit, otherwise foreman-broker.",
-      "pattern": "^[a-z_][a-z0-9_-]*$",
-      "default": "foreman-broker"
+      "deprecated": true,
+      "description": "Removed broker delegation account. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "sweep_model": {
       "deprecated": true,
@@ -172,15 +164,12 @@
       "description": "Removed codebase sweep effort. Accepted with any value so existing files, including the machine file, keep loading, then ignored; not a CLI setting."
     },
     "qa_runner": {
-      "type": "string",
-      "pattern": "^/",
-      "minLength": 1,
-      "description": "Fixed protected QA helper. With qa_user, ping, publish and gate delegate through sudo; qa-assess run requires the founder hand-off. Read from launcher config only."
+      "deprecated": true,
+      "description": "Removed QA delegation helper. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "qa_user": {
-      "type": "string",
-      "pattern": "^[a-z_][a-z0-9_-]*$",
-      "description": "QA account user; set together with qa_runner."
+      "deprecated": true,
+      "description": "Removed QA delegation account. Accepted with any value so existing files keep loading, then ignored; not a CLI setting."
     },
     "qa_evidence_root": {
       "type": "string",
@@ -522,9 +511,5 @@
         }
       }
     }
-  ],
-  "dependentRequired": {
-    "qa_runner": ["qa_user"],
-    "qa_user": ["qa_runner"]
-  }
+  ]
 }

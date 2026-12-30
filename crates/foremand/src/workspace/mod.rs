@@ -16,9 +16,7 @@ mod staging;
 
 pub use checkout::RestrictedGitCheckout;
 pub(crate) use checkout::init_git_checkout_with;
-pub use deleter::{
-    OsRestrictedWorkspaceDeleter, RestrictedWorkspaceDeleter, validate_direct_trash_entry,
-};
+pub use deleter::{OsRestrictedWorkspaceDeleter, validate_direct_trash_entry};
 pub use lane_exec::{CredentialMode, exec_lane_harness};
 pub(crate) use lane_exec::{LaneCredentials, lane_exec_command};
 pub use lane_ops::{WorkspaceOpStatus, run_workspace_op, run_workspace_op_with_output};

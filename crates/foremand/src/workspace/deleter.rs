@@ -24,71 +24,18 @@ use super::runner::{
     CommandOutput, CommandRunner, MAX_COMMAND_STDOUT_BYTES, OsCommandRunner, workspace_argv,
 };
 
-/// Injectable authority for reclaiming workspaces a lane user owns: moving one into the lane's
-/// own stage directory, deleting staged entries, and deleting a lane-owned entry in `trash_root`.
-pub trait RestrictedWorkspaceDeleter: Send + Sync {
-    fn delete_trash_entry(
-        &self,
-        target_user: &str,
-        trash_root: &Path,
-        entry: &Path,
-    ) -> ForemandResult<()>;
-    /// Moves `ws` to `dest` inside `stage_dir` as `target_user`; `Ok(false)` when `ws` is absent.
-    fn stage_workspace(
-        &self,
-        target_user: &str,
-        stage_dir: &Path,
-        ws: &Path,
-        dest: &Path,
-    ) -> ForemandResult<bool>;
-    fn stage_workspace_and_read_file(
-        &self,
-        user: &str,
-        stage: &Path,
-        dest: &Path,
-        (ws, _filename): (&Path, &str),
-    ) -> ForemandResult<Option<LaneResultFile>> {
-        self.stage_workspace(user, stage, ws, dest)
-            .map(|staged| staged.then_some(LaneResultFile::Absent))
-    }
-    /// Moves entries matching `(dir, prefix, keep)` to `dest` inside `stage_dir` as `target_user`.
-    /// Names in `keep` are excluded from the prefix match. Returns `Ok(false)` if nothing moved.
-    fn stage_matching(
-        &self,
-        target_user: &str,
-        stage_dir: &Path,
-        dest: &Path,
-        entries: (&Path, &str, &[&str]),
-    ) -> ForemandResult<bool>;
-    fn delete_staged(&self, target_user: &str, entries: &[&Path]) -> ForemandResult<()>;
-    /// Deletes every entry inside `stage_dir` as `target_user`.
-    fn sweep_stage(&self, target_user: &str, stage_dir: &Path) -> ForemandResult<()>;
-    /// Synchronous deleters finish before staging is admitted. Deleters that
-    /// can outlive their caller must exclude this run's names inside the helper.
-    fn sweep_stage_excluding(
-        &self,
-        user: &str,
-        stage_dir: &Path,
-        _prefix: &str,
-    ) -> ForemandResult<()> {
-        self.sweep_stage(user, stage_dir)
-    }
-    /// Returns the members of `paths` that exist, as seen by `target_user`.
-    fn existing_paths(&self, target_user: &str, paths: &[&Path]) -> ForemandResult<Vec<PathBuf>>;
-    /// Resolves the identity whose staged entries this authority may reclaim.
-    fn resolve_user_uid(&self, user: &str) -> Result<Option<u32>, foreman_ipc::IpcError> {
-        foreman_ipc::resolve_user_uid(user)
-    }
-    fn skip_os_user_lookup(&self) -> bool {
-        false
-    }
-}
+#[cfg(feature = "test-support")]
+type UidLookup = dyn Fn(&str) -> Result<Option<u32>, foreman_ipc::IpcError> + Send + Sync;
 
-/// Production deleter running every command as the lane user through the documented sudoers rule.
+/// Reclaims workspaces a lane user owns: moves one into the lane's own stage directory, deletes
+/// staged entries, and deletes a lane-owned entry in `trash_root`. Every command runs as the lane
+/// user through the documented sudoers rule.
 #[derive(Clone)]
 pub struct OsRestrictedWorkspaceDeleter {
     runner: Arc<dyn CommandRunner>,
     skip_user_lookup_for_tests: bool,
+    #[cfg(feature = "test-support")]
+    uid_lookup: Option<Arc<UidLookup>>,
 }
 impl Default for OsRestrictedWorkspaceDeleter {
     fn default() -> Self {
@@ -100,6 +47,8 @@ impl OsRestrictedWorkspaceDeleter {
         Self {
             runner: Arc::new(OsCommandRunner::default()),
             skip_user_lookup_for_tests: false,
+            #[cfg(feature = "test-support")]
+            uid_lookup: None,
         }
     }
     /// Dependency-injection seam: constructs a deleter backed by an injectable [`CommandRunner`].
@@ -107,7 +56,36 @@ impl OsRestrictedWorkspaceDeleter {
         Self {
             runner,
             skip_user_lookup_for_tests: true,
+            #[cfg(feature = "test-support")]
+            uid_lookup: None,
         }
+    }
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_uid_lookup_for_tests(
+        mut self,
+        lookup: impl Fn(&str) -> Result<Option<u32>, foreman_ipc::IpcError> + Send + Sync + 'static,
+    ) -> Self {
+        self.uid_lookup = Some(Arc::new(lookup));
+        self
+    }
+    /// Resolves the identity whose staged entries this deleter may reclaim.
+    pub(super) fn resolve_user_uid(
+        &self,
+        user: &str,
+    ) -> Result<Option<u32>, foreman_ipc::IpcError> {
+        #[cfg(feature = "test-support")]
+        if let Some(lookup) = &self.uid_lookup {
+            return lookup(user);
+        }
+        foreman_ipc::resolve_user_uid(user)
+    }
+    pub(super) fn skip_os_user_lookup(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.uid_lookup.is_some() {
+            return false;
+        }
+        self.skip_user_lookup_for_tests
     }
     fn execute(&self, user: &str, args: &[&str]) -> ForemandResult<CommandOutput> {
         validate_restricted_target_user(user)?;
@@ -138,11 +116,8 @@ fn stage_name<'a>(stage: &Path, path: &'a Path) -> ForemandResult<&'a str> {
     )
 }
 
-impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
-    fn skip_os_user_lookup(&self) -> bool {
-        self.skip_user_lookup_for_tests
-    }
-    fn delete_trash_entry(
+impl OsRestrictedWorkspaceDeleter {
+    pub fn delete_trash_entry(
         &self,
         user: &str,
         trash_root: &Path,
@@ -194,7 +169,8 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
         }
     }
 
-    fn stage_workspace(
+    /// Moves `ws` to `dest` inside `stage_dir` as `user`; `Ok(false)` when `ws` is absent.
+    pub fn stage_workspace(
         &self,
         user: &str,
         stage_dir: &Path,
@@ -213,7 +189,7 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
         .map(|out| out.last_stdout_line() == Some("staged"))
     }
 
-    fn stage_workspace_and_read_file(
+    pub fn stage_workspace_and_read_file(
         &self,
         user: &str,
         stage_dir: &Path,
@@ -239,7 +215,9 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
         Ok(Some(serde_json::from_str(frame)?))
     }
 
-    fn stage_matching(
+    /// Moves entries matching `(dir, prefix, keep)` to `dest` inside `stage_dir` as `user`.
+    /// Names in `keep` are excluded from the prefix match. Returns `Ok(false)` if nothing moved.
+    pub fn stage_matching(
         &self,
         user: &str,
         stage_dir: &Path,
@@ -260,7 +238,7 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
             .map(|out| out.last_stdout_line() == Some("staged"))
     }
 
-    fn delete_staged(&self, user: &str, entries: &[&Path]) -> ForemandResult<()> {
+    pub fn delete_staged(&self, user: &str, entries: &[&Path]) -> ForemandResult<()> {
         let Some(entry) = entries.first() else {
             return Ok(());
         };
@@ -274,12 +252,14 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
         self.execute(user, &args).map(drop)
     }
 
-    fn sweep_stage(&self, user: &str, stage_dir: &Path) -> ForemandResult<()> {
+    /// Deletes every entry inside `stage_dir` as `user`.
+    pub fn sweep_stage(&self, user: &str, stage_dir: &Path) -> ForemandResult<()> {
         self.execute(user, &["sweep", clean_abs_utf8(stage_dir)?])
             .map(drop)
     }
 
-    fn sweep_stage_excluding(
+    /// Deletes entries inside `stage_dir` as `user`, except names starting with `prefix`.
+    pub fn sweep_stage_excluding(
         &self,
         user: &str,
         stage_dir: &Path,
@@ -296,7 +276,8 @@ impl RestrictedWorkspaceDeleter for OsRestrictedWorkspaceDeleter {
         .map(drop)
     }
 
-    fn existing_paths(&self, user: &str, paths: &[&Path]) -> ForemandResult<Vec<PathBuf>> {
+    /// Returns the members of `paths` that exist, as seen by `user`.
+    pub fn existing_paths(&self, user: &str, paths: &[&Path]) -> ForemandResult<Vec<PathBuf>> {
         let asked: HashSet<&str> = paths
             .iter()
             .filter_map(|p| clean_abs_utf8(p).ok())

@@ -25,8 +25,8 @@ use uuid::Uuid;
 use crate::core::{DaemonCore, WeakLockMap};
 use crate::error::{ForemandError, ForemandResult};
 use crate::workspace_access::{
-    OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer, RestrictedWorkspaceDeleter,
-    WorkspaceAccessPreparer, WorkspaceReclaimManager,
+    OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer, WorkspaceAccessPreparer,
+    WorkspaceReclaimManager,
 };
 
 use output_log::LaneLogs;
@@ -224,7 +224,7 @@ impl LaneLifecycle {
         core: Arc<DaemonCore>,
         runtime: Arc<dyn LaneRuntime>,
         workspace_access: Option<Arc<dyn WorkspaceAccessPreparer>>,
-        workspace_deleter: Option<Arc<dyn RestrictedWorkspaceDeleter>>,
+        workspace_deleter: Option<Arc<OsRestrictedWorkspaceDeleter>>,
         mirror_auth: Option<Arc<dyn MirrorAuthProvider>>,
     ) -> ForemandResult<Self> {
         let cfg = &core.config;

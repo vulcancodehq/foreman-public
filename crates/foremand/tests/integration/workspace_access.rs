@@ -26,8 +26,8 @@ use foremand::{
     CommandOutput, CommandRunner, ForemandBuilder, ForemandDaemon, ForemandError, ForemandResult,
     InMemoryBrokerClient, LaneIdentityPolicy, LaunchBatchResult, LaunchRequest, MirrorAuthProvider,
     OsCommandRunner, OsRestrictedWorkspaceDeleter, OsWorkspaceAccessPreparer,
-    RestrictedGitCheckout, RestrictedWorkspaceDeleter, WorkspaceAccessPreparer,
-    WorkspaceProvisioningMode, WorkspaceReclaimManager,
+    RestrictedGitCheckout, WorkspaceAccessPreparer, WorkspaceProvisioningMode,
+    WorkspaceReclaimManager,
 };
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::stat::{Mode, umask};
@@ -2586,63 +2586,6 @@ fn restricted_policy() -> LaneIdentityPolicy {
     }
 }
 
-struct LookupDeleter {
-    primary: Result<Option<u32>, ()>,
-    routed: Result<Option<u32>, ()>,
-    inner: OsRestrictedWorkspaceDeleter,
-}
-
-impl RestrictedWorkspaceDeleter for LookupDeleter {
-    fn resolve_user_uid(&self, user: &str) -> Result<Option<u32>, foreman_ipc::IpcError> {
-        match user {
-            "foreman-lane-a" => self.primary,
-            "foreman-lane-b" => self.routed,
-            _ => panic!("unexpected user {user}"),
-        }
-        .map_err(|()| foreman_ipc::IpcError::Io(io::Error::other("lookup failed")))
-    }
-
-    fn delete_trash_entry(&self, user: &str, root: &Path, entry: &Path) -> ForemandResult<()> {
-        self.inner.delete_trash_entry(user, root, entry)
-    }
-
-    fn stage_workspace(
-        &self,
-        user: &str,
-        stage: &Path,
-        ws: &Path,
-        dest: &Path,
-    ) -> ForemandResult<bool> {
-        self.inner.stage_workspace(user, stage, ws, dest)
-    }
-
-    fn stage_matching(
-        &self,
-        user: &str,
-        stage: &Path,
-        dest: &Path,
-        entries: (&Path, &str, &[&str]),
-    ) -> ForemandResult<bool> {
-        self.inner.stage_matching(user, stage, dest, entries)
-    }
-
-    fn delete_staged(&self, user: &str, entries: &[&Path]) -> ForemandResult<()> {
-        self.inner.delete_staged(user, entries)
-    }
-
-    fn sweep_stage(&self, user: &str, stage: &Path) -> ForemandResult<()> {
-        self.inner.sweep_stage(user, stage)
-    }
-
-    fn sweep_stage_excluding(&self, user: &str, stage: &Path, prefix: &str) -> ForemandResult<()> {
-        self.inner.sweep_stage_excluding(user, stage, prefix)
-    }
-
-    fn existing_paths(&self, user: &str, paths: &[&Path]) -> ForemandResult<Vec<PathBuf>> {
-        self.inner.existing_paths(user, paths)
-    }
-}
-
 #[tokio::test]
 async fn restricted_reclaimer_requires_only_primary_and_rejects_untrusted_accounts() {
     let founder = unistd::geteuid().as_raw();
@@ -2671,11 +2614,18 @@ async fn restricted_reclaimer_requires_only_primary_and_rejects_untrusted_accoun
             &root,
             &base.join("trash"),
             &restricted_policy(),
-            Arc::new(LookupDeleter {
-                primary,
-                routed,
-                inner: OsRestrictedWorkspaceDeleter::with_runner(shell.clone()),
-            }),
+            Arc::new(
+                OsRestrictedWorkspaceDeleter::with_runner(shell.clone()).with_uid_lookup_for_tests(
+                    move |user| {
+                        match user {
+                            "foreman-lane-a" => primary,
+                            "foreman-lane-b" => routed,
+                            _ => panic!("unexpected user {user}"),
+                        }
+                        .map_err(|()| foreman_ipc::IpcError::Io(io::Error::other("lookup failed")))
+                    },
+                ),
+            ),
         );
         if !allowed {
             assert!(

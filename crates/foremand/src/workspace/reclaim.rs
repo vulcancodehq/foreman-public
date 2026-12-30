@@ -19,7 +19,7 @@ use tracing::warn;
 use crate::config::LaneIdentityPolicy;
 use crate::error::{ForemandError, ForemandResult};
 
-use super::deleter::RestrictedWorkspaceDeleter;
+use super::deleter::OsRestrictedWorkspaceDeleter;
 use super::paths::{
     account_dir, grant_uid, io_path, is_lane_tmp_name, normalize_lexical, open_pinned_subpath,
     strip_from_roots, validate_restricted_target_user, ws_err,
@@ -47,7 +47,7 @@ struct RestrictedTrashHandler {
     users: Vec<LaneUser>,
     founder_euid: u32,
     workspaces_root: PathBuf,
-    deleter: Arc<dyn RestrictedWorkspaceDeleter>,
+    deleter: Arc<OsRestrictedWorkspaceDeleter>,
 }
 
 impl RestrictedTrashHandler {
@@ -166,7 +166,7 @@ async fn restricted_worker(
 }
 
 async fn reap_staged(
-    deleter: Arc<dyn RestrictedWorkspaceDeleter>,
+    deleter: Arc<OsRestrictedWorkspaceDeleter>,
     StagedEntry { user, path }: StagedEntry,
 ) {
     let task = tokio::task::spawn_blocking(move || {
@@ -199,7 +199,7 @@ impl WorkspaceReclaimManager {
         workspaces_root: &Path,
         trash_root: &Path,
         policy: &LaneIdentityPolicy,
-        deleter: Arc<dyn RestrictedWorkspaceDeleter>,
+        deleter: Arc<OsRestrictedWorkspaceDeleter>,
     ) -> ForemandResult<Self> {
         let allow_unverified_users = deleter.skip_os_user_lookup();
         let raw_ws = normalize_lexical(workspaces_root);
@@ -430,7 +430,7 @@ impl WorkspaceReclaimManager {
     ) -> ForemandResult<Option<T>>
     where
         T: Send + 'static,
-        F: FnOnce(&dyn RestrictedWorkspaceDeleter, &str, &Path, &Path) -> ForemandResult<Option<T>>
+        F: FnOnce(&OsRestrictedWorkspaceDeleter, &str, &Path, &Path) -> ForemandResult<Option<T>>
             + Send
             + 'static,
     {
@@ -594,7 +594,7 @@ impl WorkspaceReclaimManager {
 }
 
 async fn probe_lane_paths(
-    deleter: Arc<dyn RestrictedWorkspaceDeleter>,
+    deleter: Arc<OsRestrictedWorkspaceDeleter>,
     user: String,
     paths: Vec<PathBuf>,
 ) -> HashSet<PathBuf> {

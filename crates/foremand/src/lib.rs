@@ -119,7 +119,6 @@ pub use webhook::{
 };
 pub use workspace_access::{
     CommandOutput, CommandRunner, OsCommandRunner, OsRestrictedWorkspaceDeleter,
-    OsWorkspaceAccessPreparer, RestrictedGitCheckout, RestrictedWorkspaceDeleter,
-    WorkspaceAccessPreparer, WorkspaceReclaimManager, validate_direct_trash_entry,
-    validate_restricted_target_user,
+    OsWorkspaceAccessPreparer, RestrictedGitCheckout, WorkspaceAccessPreparer,
+    WorkspaceReclaimManager, validate_direct_trash_entry, validate_restricted_target_user,
 };

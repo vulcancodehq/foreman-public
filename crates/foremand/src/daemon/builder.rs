@@ -29,7 +29,7 @@ use crate::sync::{
 };
 use crate::tracker_write::TrackerWriteClient;
 use crate::webhook::WebhookServer;
-use crate::workspace_access::{RestrictedWorkspaceDeleter, WorkspaceAccessPreparer};
+use crate::workspace_access::{OsRestrictedWorkspaceDeleter, WorkspaceAccessPreparer};
 
 pub struct ForemandBuilder {
     config: DaemonConfig,
@@ -42,7 +42,7 @@ pub struct ForemandBuilder {
     session_transport: Option<Arc<dyn SessionTransport>>,
     lane_log_files: Option<Arc<dyn LaneLogFiles>>,
     workspace_access: Option<Arc<dyn WorkspaceAccessPreparer>>,
-    workspace_deleter: Option<Arc<dyn RestrictedWorkspaceDeleter>>,
+    workspace_deleter: Option<Arc<OsRestrictedWorkspaceDeleter>>,
     mirror_auth: Option<Arc<dyn MirrorAuthProvider>>,
     delta_client: Option<Arc<dyn TrackerDeltaClient>>,
     tracker_write: Option<Arc<dyn TrackerWriteClient>>,
@@ -137,7 +137,7 @@ impl ForemandBuilder {
         self
     }
 
-    pub fn with_workspace_deleter(mut self, deleter: Arc<dyn RestrictedWorkspaceDeleter>) -> Self {
+    pub fn with_workspace_deleter(mut self, deleter: Arc<OsRestrictedWorkspaceDeleter>) -> Self {
         self.workspace_deleter = Some(deleter);
         self
     }

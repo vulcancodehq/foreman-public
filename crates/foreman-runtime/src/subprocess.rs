@@ -18,19 +18,6 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::process::{child_exited_unreaped, posix_signal, process_group_is_idle};
 
-pub use foreman_protocol::ALLOWED_AI_CREDENTIAL_ENV;
-pub use foreman_protocol::models::{
-    ALLOWED_BASE_ENV, CLAUDE_SUBPROCESS_ENV_SCRUB_KEY, FORBIDDEN_PREFIXES, is_forbidden_env_key,
-};
-
-pub fn is_allowed_credential_env_key(
-    key: &str,
-    allowed: &[&str],
-    forbidden_prefixes: &[&str],
-) -> bool {
-    allowed.contains(&key) && !is_forbidden_env_key(key, forbidden_prefixes)
-}
-
 /// Applies `env_clear()` and injects every entry of a scrubbed secret env map.
 pub fn apply_secret_env(cmd: &mut Command, env: &BTreeMap<String, SecretString>) {
     cmd.env_clear();

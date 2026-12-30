@@ -22,8 +22,8 @@ pub mod workspace;
 pub use backend::{
     OsReviewBackend, Question, ReviewBackend, ReviewBackendOutput, ReviewBackendRequest,
     ReviewerAnswer, build_agy_readonly_settings, build_backend_argv, build_backend_stdin,
-    build_scrubbed_backend_env_for, is_allowed_credential_env_key, is_forbidden_backend_env_key,
-    parse_backend_output_for, review_output_json_schema, validate_session_id,
+    build_scrubbed_backend_env_for, parse_backend_output_for, review_output_json_schema,
+    validate_session_id,
 };
 pub use broker::{
     BrokerClientError, BrokerPingStatus, BrokerReviewerCredentials, BrokerReviewerToken,

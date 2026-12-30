@@ -13,7 +13,6 @@ workspace = true
 soak = [
     "dep:chrono",
     "dep:clap",
-    "dep:foreman-git",
     "dep:foreman-ipc",
     "dep:foreman-store",
     "dep:foreman-test-support",
@@ -36,7 +35,6 @@ required-features = ["soak"]
 foremand = { path = "../foremand", optional = true }
 foreman-protocol.workspace = true
 foreman-store = { workspace = true, optional = true }
-foreman-git = { workspace = true, optional = true }
 foreman-ipc = { workspace = true, features = ["async-server"], optional = true }
 foreman-runtime.workspace = true
 foreman-test-support = { workspace = true, optional = true }

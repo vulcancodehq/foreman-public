@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use foreman_git::{GitHttpAuth, RepoSlug};
 use foreman_ipc::{IpcError, UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::{
     ERR_CONCURRENCY_LIMIT, ERR_INTERNAL, FrameReader, GovernorStatusView, MAX_CONTROL_FRAME_BYTES,
@@ -24,9 +23,9 @@ use foreman_store::IssueRecord;
 use foreman_test_support::TestGitRepo;
 use foremand::test_support::MockTrackerClient;
 use foremand::{
-    ConflictCanceller, DaemonConfig, ForemandBuilder, ForemandDaemon, ForemandResult,
-    InMemoryBrokerClient, LaneIdentityPolicy, MirrorAuthProvider, PersistedWatchEvent,
-    WakeHandlingMode, WorkspaceProvisioningMode, compute_github_signature,
+    ConflictCanceller, DaemonConfig, ForemandBuilder, ForemandDaemon, InMemoryBrokerClient,
+    LaneIdentityPolicy, PersistedWatchEvent, WakeHandlingMode, WorkspaceProvisioningMode,
+    compute_github_signature,
 };
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
@@ -176,7 +175,6 @@ pub async fn run_soak(config: SoakConfig) -> Result<BenchReport, BenchError> {
         .with_broker(Arc::new(InMemoryBrokerClient::new()))
         .with_runtime(runtime)
         .with_tracker_write(MockTrackerClient::with_armed_pulls())
-        .with_mirror_auth(Arc::new(NoopMirrorAuth))
         .with_conflict_canceller(Arc::new(NoopConflictCanceller))
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
             foreman_protocol::PressureLevel::Normal,
@@ -1051,18 +1049,6 @@ async fn run_stage_f_sample_peak_and_teardown(
         leaked_ports,
         leaked_build_slots,
     })
-}
-
-struct NoopMirrorAuth;
-
-impl MirrorAuthProvider for NoopMirrorAuth {
-    fn http_auth_for(
-        &self,
-        _slug: &RepoSlug,
-        _url: &str,
-    ) -> BoxFuture<'_, ForemandResult<Option<GitHttpAuth>>> {
-        Box::pin(async { Ok(None) })
-    }
 }
 
 struct NoopConflictCanceller;

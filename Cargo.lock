@@ -602,7 +602,6 @@ dependencies = [
  "chrono",
  "clap",
  "foreman-bench",
- "foreman-git",
  "foreman-ipc",
  "foreman-protocol",
  "foreman-runtime",

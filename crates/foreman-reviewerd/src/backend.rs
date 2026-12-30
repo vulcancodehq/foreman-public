@@ -26,9 +26,7 @@ use foreman_runtime::session::{
     SessionTransport,
 };
 use foreman_runtime::subprocess::{
-    ALLOWED_AI_CREDENTIAL_ENV, FORBIDDEN_PREFIXES, IsolatedSubprocessOptions, OutputDrainPolicy,
-    SubprocessOutcome, apply_secret_env, is_allowed_credential_env_key as runtime_is_allowed_cred,
-    is_forbidden_env_key as runtime_is_forbidden_env,
+    IsolatedSubprocessOptions, OutputDrainPolicy, SubprocessOutcome, apply_secret_env,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -450,14 +448,6 @@ pub trait ReviewBackend: Send + Sync {
         request: ReviewBackendRequest,
         cancel_rx: watch::Receiver<Option<String>>,
     ) -> BoxFuture<'a, Result<ReviewBackendOutput, BackendError>>;
-}
-
-pub fn is_forbidden_backend_env_key(key: &str) -> bool {
-    runtime_is_forbidden_env(key, FORBIDDEN_PREFIXES)
-}
-
-pub fn is_allowed_credential_env_key(key: &str) -> bool {
-    runtime_is_allowed_cred(key, ALLOWED_AI_CREDENTIAL_ENV, FORBIDDEN_PREFIXES)
 }
 
 /// Validates an opaque backend `session_id` to prevent CLI option injection and path traversal

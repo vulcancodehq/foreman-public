@@ -6,10 +6,11 @@ use foreman_protocol::{DisplayLine, OutputStream};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::foreman::{FOREMAN, REPO, SUMMARY_SECS, guest, is_pinned, record_id};
+use super::foreman::{FOREMAN, SUMMARY_SECS, guest, is_pinned, record_id};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
-use crate::policy::{self, Transcript};
+use crate::host_config::TargetConfig;
+use crate::policy::Transcript;
 use crate::request::{RecordId, SidecarKind};
 use crate::session::Session;
 use crate::text::{Fields, Lines, Scrubber, name, push_record, word};
@@ -18,9 +19,9 @@ use crate::text::{Fields, Lines, Scrubber, name, push_record, word};
 const MAX_TRANSCRIPT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Serialize)]
-struct Review {
+struct Review<'a> {
     job_id: String,
-    repo: &'static str,
+    repo: &'a str,
     pr: u64,
     origin_issue: Option<u64>,
     corr_issue: Option<u64>,
@@ -37,9 +38,9 @@ struct Review {
 }
 
 #[derive(Serialize)]
-struct Assessment {
+struct Assessment<'a> {
     assessment_id: String,
-    repo: &'static str,
+    repo: &'a str,
     pr: Option<u64>,
     corr_issue: Option<u64>,
     status: AssessmentStatus,
@@ -55,16 +56,16 @@ struct Assessment {
 }
 
 #[derive(Serialize)]
-pub(super) struct Summary {
-    repo: &'static str,
-    reviews: Vec<Review>,
-    assessments: Vec<Assessment>,
+pub(super) struct Summary<'a> {
+    repo: &'a str,
+    reviews: Vec<Review<'a>>,
+    assessments: Vec<Assessment<'a>>,
 }
 
-fn review(row: Fields<'_>) -> Option<Review> {
+fn review<'a>(repo: &'a str, row: Fields<'_>) -> Option<Review<'a>> {
     Some(Review {
         job_id: record_id(row, "job_id")?,
-        repo: REPO,
+        repo,
         pr: row.unsigned("pr")?,
         origin_issue: row.unsigned("origin_issue"),
         corr_issue: row.unsigned("corr_issue"),
@@ -81,10 +82,10 @@ fn review(row: Fields<'_>) -> Option<Review> {
     })
 }
 
-fn assessment(row: Fields<'_>) -> Option<Assessment> {
+fn assessment<'a>(repo: &'a str, row: Fields<'_>) -> Option<Assessment<'a>> {
     Some(Assessment {
         assessment_id: record_id(row, "assessment_id")?,
-        repo: REPO,
+        repo,
         pr: row.unsigned("pr"),
         corr_issue: row.unsigned("corr_issue"),
         status: row.variant("status")?,
@@ -100,26 +101,28 @@ fn assessment(row: Fields<'_>) -> Option<Assessment> {
     })
 }
 
-pub(super) fn summary(
+pub(super) fn summary<'a>(
     config: &RuntimeConfig,
+    target: &'a TargetConfig,
     session: &mut Session<'_>,
-) -> Result<Summary, ObserveError> {
-    let args = ["telemetry", "export", "--repo", REPO, "--last", "50"];
-    let output = session.collect(guest(config, SUMMARY_SECS, FOREMAN, &args)?)?;
+) -> Result<Summary<'a>, ObserveError> {
+    let repo = target.repo.as_str();
+    let args = ["telemetry", "export", "--repo", repo, "--last", "50"];
+    let output = session.collect(guest(config, target, SUMMARY_SECS, FOREMAN, &args)?)?;
     let mut summary = Summary {
-        repo: REPO,
+        repo,
         reviews: Vec::new(),
         assessments: Vec::new(),
     };
     Lines::default().push(&output, |line| {
         let value: Value = serde_json::from_slice(line).unwrap_or_default();
         let row = Fields(&value);
-        if !is_pinned(row.text("repo")) {
+        if !is_pinned(repo, row.text("repo")) {
             return;
         }
         match row.text("kind") {
-            Some("review_job") => summary.reviews.extend(review(row)),
-            Some("qa_assessment") => summary.assessments.extend(assessment(row)),
+            Some("review_job") => summary.reviews.extend(review(repo, row)),
+            Some("qa_assessment") => summary.assessments.extend(assessment(repo, row)),
             _ => {}
         }
     });
@@ -196,20 +199,22 @@ impl Scrubbers {
 /// Sends the whole transcript. The policy counts before the read and during the delivery.
 pub(super) fn transcript(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     session: &mut Session<'_>,
     kind: SidecarKind,
     id: &RecordId,
 ) -> Result<(), ObserveError> {
-    let grant = Transcript::Sidecar(kind);
-    if !policy::grants(config, grant) {
+    let grant = Transcript::Sidecar(&target.name, kind);
+    if !session.grants(grant) {
         return Err(ObserveError::TranscriptDisabled);
     }
     let service = match kind {
         SidecarKind::Review => "review",
         SidecarKind::Qa => "qa",
     };
-    let args = ["logs", service, id.as_str(), "--repo", REPO, "--json"];
-    let source = guest(config, SUMMARY_SECS, FOREMAN, &args)?;
+    let repo = target.repo.as_str();
+    let args = ["logs", service, id.as_str(), "--repo", repo, "--json"];
+    let source = guest(config, target, SUMMARY_SECS, FOREMAN, &args)?;
     let (code, output) = session.collect_any(source, MAX_TRANSCRIPT_BYTES)?;
     let answer = match code {
         // `foreman logs` exits with 1 and prints only on stderr if it knows no such ID.
@@ -218,7 +223,7 @@ pub(super) fn transcript(
             capture_status: None,
             records: Vec::new(),
         },
-        Some(0 | 1) => project(kind, id, &output).ok_or(ObserveError::SourceInvalid)?,
+        Some(0 | 1) => project(repo, kind, id, &output).ok_or(ObserveError::SourceInvalid)?,
         _ => return Err(ObserveError::SourceFailed),
     };
     let mut record = Vec::new();
@@ -226,14 +231,14 @@ pub(super) fn transcript(
     session.send(&record, Some(grant))
 }
 
-fn project(kind: SidecarKind, id: &RecordId, output: &[u8]) -> Option<Answer> {
+fn project(repo: &str, kind: SidecarKind, id: &RecordId, output: &[u8]) -> Option<Answer> {
     let value: Value = serde_json::from_slice(output).ok()?;
     let answer = Fields(&value);
     let (owner, key) = match kind {
         SidecarKind::Review => (answer.object("job"), "job_id"),
         SidecarKind::Qa => (answer.object("assessment"), "assessment_id"),
     };
-    let is_wanted = is_pinned(owner.text("repo")) && owner.text(key) == Some(id.as_str());
+    let is_wanted = is_pinned(repo, owner.text("repo")) && owner.text(key) == Some(id.as_str());
     is_wanted.then_some(())?;
     let mut scrubbers = Scrubbers {
         stdout: Scrubber::new(OutputStream::Stdout),
@@ -255,6 +260,8 @@ mod tests {
 
     use super::*;
 
+    const REPO: &str = "acme/observed";
+
     #[test]
     fn every_stored_record_gives_exactly_one() {
         let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
@@ -265,7 +272,8 @@ mod tests {
             text("plain"),
         ]});
         let id = serde_json::from_value(json!(id)).unwrap();
-        let answer = project(SidecarKind::Review, &id, answer.to_string().as_bytes()).unwrap();
+        let answer = answer.to_string();
+        let answer = project(REPO, SidecarKind::Review, &id, answer.as_bytes()).unwrap();
         assert_eq!(
             serde_json::to_value(&answer.records).unwrap(),
             json!([
@@ -293,7 +301,8 @@ mod tests {
             let answer = json!({"job": {"job_id": id, "repo": REPO}, "status": "eof",
                 "records": [text("a"), malformed, text("b")]});
             let id = serde_json::from_value(json!(id)).unwrap();
-            let answer = project(SidecarKind::Review, &id, answer.to_string().as_bytes()).unwrap();
+            let answer = answer.to_string();
+            let answer = project(REPO, SidecarKind::Review, &id, answer.as_bytes()).unwrap();
             assert_eq!(
                 serde_json::to_value(&answer.records).unwrap(),
                 json!([

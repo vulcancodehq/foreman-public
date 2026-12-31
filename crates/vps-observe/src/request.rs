@@ -1,8 +1,8 @@
 use serde::Deserialize;
-use strum::IntoStaticStr;
 use uuid::{Uuid, Variant};
 
 use crate::error::ObserveError;
+use crate::host_config::TargetName;
 use crate::strict_json;
 
 const MAX_TAIL: u32 = 200;
@@ -12,62 +12,52 @@ const MAX_TAIL: u32 = 200;
 pub(crate) enum Request {
     DockerPs {},
     UnitStatus {},
-    HostHealth {},
-    CoordHealth {},
-    ForemanStatus {},
-    ForemanLanes {},
-    ForemanSidecars {},
+    HostHealth {
+        target: Option<TargetName>,
+    },
+    CoordHealth {
+        target: Option<TargetName>,
+    },
+    ForemanStatus {
+        target: Option<TargetName>,
+    },
+    ForemanLanes {
+        target: Option<TargetName>,
+    },
+    ForemanSidecars {
+        target: Option<TargetName>,
+    },
     ForemanEvents {
         #[serde(default)]
         since: Sequence,
+        target: Option<TargetName>,
     },
     DockerLogs {
-        container: Container,
+        container: String,
         #[serde(default)]
         tail: Tail,
     },
     UnitLogs {
-        unit: LogUnit,
+        unit: String,
         #[serde(default)]
         tail: Tail,
     },
     ForemanLogLane {
         attempt_id: RecordId,
+        target: Option<TargetName>,
     },
     ForemanLogReview {
         job_id: RecordId,
+        target: Option<TargetName>,
     },
     ForemanLogQa {
         assessment_id: RecordId,
+        target: Option<TargetName>,
     },
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Request, ObserveError> {
     strict_json::from_object(bytes).ok_or(ObserveError::InvalidRequest)
-}
-
-/// Monitoring services whose containers are shown and whose transcripts a policy can grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, IntoStaticStr, strum::VariantArray)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub(crate) enum Container {
-    ProspectorAlertBridge,
-    Vmalert,
-    Alertmanager,
-    Grafana,
-    Victoriametrics,
-    Caddy,
-}
-
-/// Units whose transcripts a policy can grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, IntoStaticStr)]
-pub(crate) enum LogUnit {
-    #[serde(rename = "foreman-tier4-viewer.service")]
-    #[strum(serialize = "foreman-tier4-viewer.service")]
-    Viewer,
-    #[serde(rename = "foreman-artifacts-tunnel.service")]
-    #[strum(serialize = "foreman-artifacts-tunnel.service")]
-    Tunnel,
 }
 
 /// Services beside `foremand` that keep a transcript of their own model calls.
@@ -171,6 +161,9 @@ mod tests {
             assert!(parse(bare.as_bytes()).is_ok(), "{verb}");
             let extra = format!(r#"{{"verb":"{verb}","path":"/etc/shadow"}}"#);
             assert!(parse(extra.as_bytes()).is_err(), "{verb}");
+            let aimed = format!(r#"{{"verb":"{verb}","target":"second"}}"#);
+            let is_host_wide = ["docker-ps", "unit-status"].contains(&verb);
+            assert_eq!(parse(aimed.as_bytes()).is_err(), is_host_wide, "{verb}");
         }
         for request in [
             r#"{"verb":"foreman-events","since":9223372036854775807}"#.to_owned(),
@@ -211,12 +204,10 @@ mod tests {
             r#"{"verb":"foreman-events","since":-1}"#.to_owned(),
             r#"{"verb":"foreman-events","since":9223372036854775808}"#.to_owned(),
             r#"{"verb":"foreman-lanes","repo":"acme/app"}"#.to_owned(),
+            r#"{"verb":"foreman-lanes","target":"--help"}"#.to_owned(),
+            r#"{"verb":"docker-logs","container":"caddy","target":"second"}"#.to_owned(),
             r#"{"verb":"docker-logs"}"#.to_owned(),
-            r#"{"verb":"docker-logs","container":"ovh-ci-runner"}"#.to_owned(),
-            r#"{"verb":"docker-logs","container":"--help"}"#.to_owned(),
             r#"{"verb":"docker-logs","container":"caddy","tail":201}"#.to_owned(),
-            r#"{"verb":"unit-logs","unit":"ovh-ci-launcher.service"}"#.to_owned(),
-            r#"{"verb":"unit-logs","unit":"foreman-tier4-runner.service"}"#.to_owned(),
             lane(&upper),
             lane(&ID.replace('-', "")),
             lane(&format!("{{{ID}}}")),

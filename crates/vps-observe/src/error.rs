@@ -15,6 +15,8 @@ pub enum ObserveError {
     RequestTooLarge,
     #[error("invalid_request: expected exactly one supported JSON request")]
     InvalidRequest,
+    #[error("host_config_unavailable: the host inventory is missing, unsafe or invalid")]
+    HostConfigUnavailable,
     #[error("transcript_disabled: the policy does not grant this transcript")]
     TranscriptDisabled,
     #[error("policy_revoked: the policy no longer grants this transcript")]

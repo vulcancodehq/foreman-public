@@ -3,7 +3,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vps_observe::ObserveError;
 
-use crate::support::{ATTEMPT, Host, shell_quote, write_all};
+use crate::support::{
+    ATTEMPT, FULL_POLICY, Host, lane_logs, qa_log, review_log, second, shell_quote, write_all,
+};
 
 const REPO: &str = "vulcancodehq/prospector";
 
@@ -104,6 +106,9 @@ fn host_health_is_numeric_and_needs_proc() {
             ("cgroup/memory.max", "max\n"),
             ("cgroup/cpu.stat", "usage_usec 77\nuser_usec 1\n"),
             ("cgroup/pids.current", "5\n"),
+            ("second/memory.current", "1\n"),
+            ("second/cpu.stat", "usage_usec 2\n"),
+            ("second/pids.current", "3\n"),
         ],
     );
     let mut answer = host.answer(request);
@@ -120,6 +125,8 @@ fn host_health_is_numeric_and_needs_proc() {
                 "cpu_usage_usec": 77, "pids_current": 5},
         })
     );
+    let guest = &host.answer(&second(request))["guest"];
+    assert_eq!(guest["pids_current"], 3);
     assert!(host.calls().is_empty());
 }
 
@@ -251,5 +258,44 @@ fn a_failed_source_shows_nothing() {
         let (result, output) = host.ask(request);
         assert_eq!((result, output.as_str()), (Err(error), ""), "{body}");
         assert!(host.stopped_unit().is_some(), "{body}");
+    }
+}
+
+#[test]
+fn a_named_target_selects_the_guest_and_the_repository() {
+    let host = Host::new();
+    let own = r#"{"foreman_log_lane":true,"foreman_log_review":true,"foreman_log_qa":true}"#;
+    host.policy(&FULL_POLICY.replace('}', &format!(r#","targets":{{"second":{own}}}}}"#)));
+    let owner = json!({"job_id": ATTEMPT, "assessment_id": ATTEMPT, "repo": "acme/app"});
+    let every_answer = json!({"repo": "acme/app", "lanes": [lane(REPO), lane("acme/app")],
+        "event_cursor": 1, "seq": 1, "event": {"type": "paused", "repo": "acme/app"},
+        "kind": "review_job", "job_id": ATTEMPT, "job_kind": "review", "round": 1, "pr": 9,
+        "state": "running", "job": owner, "assessment": owner, "status": "eof", "records": [],
+        "loop_heartbeat_at": 9, "draining": false, "emergency_stopped": false, "wakes_today": 0,
+        "open_judges": 0, "open_lanes": 0, "undelivered_alerts": 0, "uncertain_alerts": 0});
+    host.tool("systemd-run", &print(&every_answer));
+    let (lane, review, qa) = (lane_logs(), review_log(), qa_log());
+    for (request, command, rows) in [
+        (r#"{"verb":"foreman-status"}"#, "status --json", 1),
+        (r#"{"verb":"foreman-lanes"}"#, "lanes acme/app --json", 2),
+        (
+            r#"{"verb":"foreman-sidecars"}"#,
+            "--repo acme/app --last 50",
+            2,
+        ),
+        (r#"{"verb":"foreman-events"}"#, "events --since 0 --json", 1),
+        (r#"{"verb":"coord-health"}"#, "health.json", 0),
+        (&lane, "--repo acme/app --json --follow", 0),
+        (&review, "--repo acme/app --json", 0),
+        (&qa, "--repo acme/app --json", 0),
+    ] {
+        let (result, output) = host.ask(&second(request));
+        assert_eq!(result, Ok(()), "{request}");
+        assert_eq!(output.matches(r#""repo":"acme/app""#).count(), rows);
+        assert!(!output.contains(REPO), "{output}");
+        let calls = host.calls();
+        let (started, stopped) = (&calls[calls.len() - 2], &calls[calls.len() - 1]);
+        assert!(started.starts_with("systemd-run -M second-guest ") && started.ends_with(command));
+        assert!(stopped.starts_with("systemctl -M second-guest stop vps-obs-"));
     }
 }

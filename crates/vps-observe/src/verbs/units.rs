@@ -8,23 +8,14 @@ use crate::error::ObserveError;
 use crate::session::Session;
 use crate::text::{date, name};
 
-const UNITS: &[&str] = &[
-    "ovh-ci-launcher.service",
-    "foreman-tier4-runner.service",
-    "foreman-tier4-viewer.service",
-    "foreman-artifacts-tunnel.service",
-    "systemd-nspawn@prospector-foreman.service",
-    "prospector-foreman-watchdog.timer",
-];
-
 #[derive(Serialize)]
-pub(super) struct Summary {
-    units: Vec<Row>,
+pub(super) struct Summary<'a> {
+    units: Vec<Row<'a>>,
 }
 
 #[derive(Serialize)]
-struct Row {
-    unit: &'static str,
+struct Row<'a> {
+    unit: &'a str,
     load_state: Option<String>,
     active_state: Option<String>,
     sub_state: Option<String>,
@@ -33,11 +24,12 @@ struct Row {
     n_restarts: Option<u32>,
 }
 
-pub(super) fn status(
+pub(super) fn status<'a>(
     config: &RuntimeConfig,
+    units: &'a [String],
     session: &mut Session<'_>,
-) -> Result<Summary, ObserveError> {
-    let units = UNITS
+) -> Result<Summary<'a>, ObserveError> {
+    let units = units
         .iter()
         .map(|unit| {
             // systemctl prints properties in its own order, so `--value` would lose their names.
@@ -55,7 +47,7 @@ pub(super) fn status(
     Ok(Summary { units })
 }
 
-fn row(unit: &'static str, output: &[u8]) -> Result<Row, ObserveError> {
+fn row<'a>(unit: &'a str, output: &[u8]) -> Result<Row<'a>, ObserveError> {
     let output = std::str::from_utf8(output).map_err(|_| ObserveError::SourceInvalid)?;
     let properties: HashMap<&str, &str> = output
         .lines()

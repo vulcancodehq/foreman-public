@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::HostConfig;
 use crate::io::Streams;
 use crate::policy::{self, Transcript};
 use crate::request::{Request, SidecarKind};
@@ -20,13 +21,14 @@ use crate::text::push_record;
 /// Answers `request`. Summaries keep the admission slot, and streams trade it for a stream slot.
 pub(crate) fn answer(
     config: &RuntimeConfig,
+    host: &HostConfig,
     streams: &Streams<'_>,
     request: Request,
     admission: Slot,
 ) -> Result<(), ObserveError> {
-    let mut session = Session::new(config, streams)?;
-    let stream = |pool, transcript: Option<Transcript>| {
-        if transcript.is_some_and(|transcript| !policy::grants(config, transcript)) {
+    let mut session = Session::new(config, host, streams)?;
+    let stream = |pool, transcript: Option<Transcript<'_>>| {
+        if transcript.is_some_and(|transcript| !policy::grants(config, host, transcript)) {
             return Err(ObserveError::TranscriptDisabled);
         }
         let slot = slots::acquire(config, pool)?;
@@ -35,51 +37,68 @@ pub(crate) fn answer(
     };
     match request {
         Request::DockerPs {} => {
-            let containers = docker::list(config, &mut session)?;
+            let containers = docker::list(config, &host.docker.0, &mut session)?;
             reply(&mut session, &docker::Summary { containers })
         }
         Request::UnitStatus {} => {
-            let status = units::status(config, &mut session)?;
+            let status = units::status(config, &host.status_units, &mut session)?;
             reply(&mut session, &status)
         }
-        Request::HostHealth {} => reply(&mut session, &host::health(config)?),
-        Request::CoordHealth {} => {
-            let health = health::coordinator(config, &mut session)?;
+        Request::HostHealth { target } => {
+            let health = host::health(config, host.target(target.as_ref())?)?;
             reply(&mut session, &health)
         }
-        Request::ForemanStatus {} => {
-            let status = foreman::status(config, &mut session)?;
+        Request::CoordHealth { target } => {
+            let target = host.target(target.as_ref())?;
+            let health = health::coordinator(config, target, &mut session)?;
+            reply(&mut session, &health)
+        }
+        Request::ForemanStatus { target } => {
+            let target = host.target(target.as_ref())?;
+            let status = foreman::status(config, target, &mut session)?;
             reply(&mut session, &status)
         }
-        Request::ForemanLanes {} => {
-            let lanes = foreman::lanes(config, &mut session)?;
+        Request::ForemanLanes { target } => {
+            let target = host.target(target.as_ref())?;
+            let lanes = foreman::lanes(config, target, &mut session)?;
             reply(&mut session, &lanes)
         }
-        Request::ForemanSidecars {} => {
-            let sidecars = sidecar::summary(config, &mut session)?;
+        Request::ForemanSidecars { target } => {
+            let target = host.target(target.as_ref())?;
+            let sidecars = sidecar::summary(config, target, &mut session)?;
             reply(&mut session, &sidecars)
         }
-        Request::ForemanLogReview { job_id } => {
-            sidecar::transcript(config, &mut session, SidecarKind::Review, &job_id)
+        Request::ForemanLogReview { job_id, target } => {
+            let target = host.target(target.as_ref())?;
+            sidecar::transcript(config, target, &mut session, SidecarKind::Review, &job_id)
         }
-        Request::ForemanLogQa { assessment_id } => {
-            sidecar::transcript(config, &mut session, SidecarKind::Qa, &assessment_id)
+        Request::ForemanLogQa {
+            assessment_id,
+            target,
+        } => {
+            let target = host.target(target.as_ref())?;
+            let kind = SidecarKind::Qa;
+            sidecar::transcript(config, target, &mut session, kind, &assessment_id)
         }
-        Request::ForemanEvents { since } => {
+        Request::ForemanEvents { since, target } => {
+            let target = host.target(target.as_ref())?;
             let _slot = stream(Pool::Events, None)?;
-            foreman::events(config, &mut session, since)
+            foreman::events(config, target, &mut session, since)
         }
         Request::DockerLogs { container, tail } => {
-            let _slot = stream(Pool::Tails, Some(Transcript::Docker(container)))?;
-            transcript::docker_logs(config, &mut session, container, tail)
+            let container = host.container(&container)?;
+            let _slot = stream(Pool::Tails, Some(Transcript::Docker(&container.name)))?;
+            transcript::docker_logs(config, &host.docker.0, &mut session, container, tail)
         }
         Request::UnitLogs { unit, tail } => {
+            let unit = host.log_unit(&unit)?;
             let _slot = stream(Pool::Tails, Some(Transcript::Unit(unit)))?;
             transcript::unit_logs(config, &mut session, unit, tail)
         }
-        Request::ForemanLogLane { attempt_id } => {
-            let _slot = stream(Pool::Lane, Some(Transcript::Lane))?;
-            transcript::lane(config, &mut session, &attempt_id)
+        Request::ForemanLogLane { attempt_id, target } => {
+            let target = host.target(target.as_ref())?;
+            let _slot = stream(Pool::Lane, Some(Transcript::Lane(&target.name)))?;
+            transcript::lane(config, target, &mut session, &attempt_id)
         }
     }
 }

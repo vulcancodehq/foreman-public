@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::TargetConfig;
 
 #[derive(Serialize)]
 pub(super) struct Health {
@@ -53,11 +54,14 @@ struct Guest {
     pids_current: u64,
 }
 
-pub(super) fn health(config: &RuntimeConfig) -> Result<Health, ObserveError> {
-    read(config).ok_or(ObserveError::UnsupportedHost)
+pub(super) fn health(
+    config: &RuntimeConfig,
+    target: &TargetConfig,
+) -> Result<Health, ObserveError> {
+    read(config, target).ok_or(ObserveError::UnsupportedHost)
 }
 
-fn read(config: &RuntimeConfig) -> Option<Health> {
+fn read(config: &RuntimeConfig, target: &TargetConfig) -> Option<Health> {
     let proc = |name: &str| fs::read_to_string(config.proc_root.join(name)).ok();
     Some(Health {
         cpu: cpu(&proc("stat")?)?,
@@ -65,7 +69,7 @@ fn read(config: &RuntimeConfig) -> Option<Health> {
         load: load(&proc("loadavg")?)?,
         uptime_secs: proc("uptime")?.split_whitespace().next()?.parse().ok()?,
         disk: disk(&config.disk_root)?,
-        guest: guest(&config.guest_cgroup),
+        guest: guest(&target.guest_cgroup()),
     })
 }
 

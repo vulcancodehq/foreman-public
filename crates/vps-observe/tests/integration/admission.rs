@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use vps_observe::ObserveError;
 
-use crate::support::{FULL_POLICY, Host, UNIT_LOGS, lane_logs, qa_log, review_log};
+use crate::support::{FULL_POLICY, Host, UNIT_LOGS, lane_logs, qa_log, review_log, second};
 
 const DOCKER_PS: &str = r#"{"verb":"docker-ps"}"#;
 const DOCKER_LOGS: &str = r#"{"verb":"docker-logs","container":"vmalert"}"#;
@@ -111,7 +111,7 @@ fn starts_are_limited_per_slot() {
 
 #[test]
 fn every_defect_of_the_policy_disables_all_transcripts() {
-    let mut host = Host::new();
+    let host = Host::new();
     let lane = lane_logs();
     let (review, qa) = (review_log(), qa_log());
     let requests = [DOCKER_LOGS, UNIT_LOGS, &lane, &review, &qa];
@@ -132,6 +132,16 @@ fn every_defect_of_the_policy_disables_all_transcripts() {
         (r#""foreman_log_qa":true"#, r#""foreman_log_qa":1"#),
         (r#"["vmalert"]"#, r#"["vmalert","ovh-ci-runner"]"#),
         ("viewer.service", "runner.service"),
+        (r#""docker_logs":["vmalert"],"#, ""),
+        (
+            r#""docker_logs":["vmalert"],"#,
+            r#""targets":{"second":{}},"#,
+        ),
+        (r#""unit_logs":["foreman-tier4-viewer.service"],"#, ""),
+        (r#""foreman_log_lane":true,"#, ""),
+        ("}", r#","targets":{"second":[true]}}"#),
+        ("}", r#","targets":{"third":{}}}"#),
+        ("}", r#","targets":{"second":{"docker_logs":[]}}}"#),
         ("}", ""),
         ("}", "} x"),
     ] {
@@ -153,16 +163,13 @@ fn every_defect_of_the_policy_disables_all_transcripts() {
     fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();
     refuse_all(&host, "symbolic link");
-    host.policy(FULL_POLICY);
-    host.config.policy_uid += 1;
-    refuse_all(&host, "other owner");
     assert!(
         host.calls()
             .iter()
             .all(|call| call.starts_with("docker ps"))
     );
 
-    host.config.policy_uid -= 1;
+    host.policy(FULL_POLICY);
     assert_eq!(host.ask(UNIT_LOGS).0, Ok(()));
 }
 
@@ -185,4 +192,75 @@ fn an_earlier_policy_stays_valid_and_grants_no_sidecar_transcript() {
     assert_eq!(host.ask(&review_log()).0, Ok(()));
     assert_eq!(host.ask(&qa_log()).0, refused);
     assert_eq!(host.ask(&lane_logs()).0, refused);
+}
+
+#[test]
+fn every_defect_of_the_inventory_refuses_all_requests() {
+    let mut host = Host::new();
+    let path = host.config.host_path.clone();
+    let refuse_all = |host: &Host, defect: &str| {
+        for request in [DOCKER_PS, UNIT_LOGS, &lane_logs(), &second(&lane_logs())] {
+            let refused = Err(ObserveError::HostConfigUnavailable);
+            assert_eq!(host.ask(request).0, refused, "{defect}: {request}");
+        }
+    };
+    let text = host.read("etc/host.json");
+    let taken = text.replace("vmalert", "prospector-monitoring-alert-bridge-1");
+    for broken in ["", "{", &taken, &format!("{text} x")] {
+        fs::write(&path, broken).unwrap();
+        refuse_all(&host, broken);
+    }
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+    refuse_all(&host, "group-writable");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    host.config.policy_uid += 1;
+    refuse_all(&host, "other owner");
+    host.config.policy_uid -= 1;
+    let real = host.root.join("etc/real.json");
+    fs::rename(&path, &real).unwrap();
+    refuse_all(&host, "missing");
+    symlink(&real, &path).unwrap();
+    refuse_all(&host, "symbolic link");
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+fn a_name_outside_the_inventory_is_an_invalid_request() {
+    let host = Host::new();
+    host.policy(FULL_POLICY);
+    for request in [
+        DOCKER_LOGS.replace("vmalert", "ovh-ci-runner"),
+        DOCKER_LOGS.replace("vmalert", "alert-bridge"),
+        UNIT_LOGS.replace("viewer", "runner"),
+        second(&lane_logs()).replace("second", "third"),
+        r#"{"verb":"host-health","target":"third"}"#.to_owned(),
+    ] {
+        let result = host.ask(&request).0;
+        assert_eq!(result, Err(ObserveError::InvalidRequest), "{request}");
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+fn a_grant_belongs_to_one_target() {
+    let host = Host::new();
+    host.tool("systemd-run", "exit 1");
+    let refused = Err(ObserveError::TranscriptDisabled);
+    let requests = [lane_logs(), review_log(), qa_log()];
+    let keys = ["foreman_log_lane", "foreman_log_review", "foreman_log_qa"];
+    host.policy(FULL_POLICY);
+    for request in &requests {
+        assert_ne!(host.ask(request).0, refused, "{request}");
+        assert_eq!(host.ask(&second(request)).0, refused, "{request}");
+    }
+    for key in keys {
+        let own = format!(r#","targets":{{"prospector":{{}},"second":{{"{key}":true}}}}}}"#);
+        host.policy(&FULL_POLICY.replace('}', &own));
+        for (request, wanted) in requests.iter().zip(keys) {
+            assert_eq!(host.ask(request).0, refused, "{key}: {request}");
+            let is_refused = host.ask(&second(request)).0 == refused;
+            assert_eq!(is_refused, key != wanted, "{key}: {request}");
+        }
+    }
 }

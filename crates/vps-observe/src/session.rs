@@ -5,6 +5,7 @@ use nix::poll::{PollFd, PollFlags};
 use crate::child::{Pipe, Source};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::HostConfig;
 use crate::io::{Outbox, Streams, fired, wait};
 use crate::policy::{self, Transcript};
 
@@ -37,19 +38,19 @@ impl Sink for Collected {
 }
 
 /// What ends a source or a delivery besides its own end, the reader and a signal.
-enum Bound {
+enum Bound<'a> {
     Deadline(Instant),
     /// The policy must grant the transcript all the time.
     Grant {
-        transcript: Transcript,
+        transcript: Transcript<'a>,
         next_check: Instant,
     },
     Unbounded,
 }
 
-impl Bound {
+impl<'a> Bound<'a> {
     /// Checks the grant of a `transcript` at once and then at every policy interval.
-    fn granted(transcript: Option<Transcript>) -> Self {
+    fn granted(transcript: Option<Transcript<'a>>) -> Self {
         transcript.map_or(Self::Unbounded, |transcript| Self::Grant {
             transcript,
             next_check: Instant::now(),
@@ -63,7 +64,7 @@ impl Bound {
         }
     }
 
-    fn check(&mut self, config: &RuntimeConfig) -> Result<(), ObserveError> {
+    fn check(&mut self, config: &RuntimeConfig, host: &HostConfig) -> Result<(), ObserveError> {
         let now = Instant::now();
         match self {
             Self::Deadline(at) if now >= *at => Err(ObserveError::SourceTimeout),
@@ -72,7 +73,7 @@ impl Bound {
                 next_check,
             } if now >= *next_check => {
                 *next_check = now + config.limits.policy_interval;
-                if policy::grants(config, *transcript) {
+                if policy::grants(config, host, *transcript) {
                     Ok(())
                 } else {
                     Err(ObserveError::PolicyRevoked)
@@ -86,6 +87,7 @@ impl Bound {
 /// The reader of one request.
 pub(crate) struct Session<'a> {
     config: &'a RuntimeConfig,
+    host: &'a HostConfig,
     stop: std::os::fd::BorrowedFd<'a>,
     outbox: Outbox<'a>,
 }
@@ -93,13 +95,19 @@ pub(crate) struct Session<'a> {
 impl<'a> Session<'a> {
     pub(crate) fn new(
         config: &'a RuntimeConfig,
+        host: &'a HostConfig,
         streams: &Streams<'a>,
     ) -> Result<Self, ObserveError> {
         Ok(Self {
             config,
+            host,
             stop: streams.stop,
             outbox: Outbox::new(streams.stdout, &config.limits)?,
         })
+    }
+
+    pub(crate) fn grants(&self, transcript: Transcript<'_>) -> bool {
+        policy::grants(self.config, self.host, transcript)
     }
 
     /// Returns the whole stdout of a source that succeeds in time.
@@ -131,12 +139,12 @@ impl<'a> Session<'a> {
     pub(crate) fn send(
         &mut self,
         record: &[u8],
-        transcript: Option<Transcript>,
+        transcript: Option<Transcript<'_>>,
     ) -> Result<(), ObserveError> {
         let mut bound = Bound::granted(transcript);
         self.outbox.fill(|out| out.extend_from_slice(record));
         while !self.outbox.is_empty() {
-            bound.check(self.config)?;
+            bound.check(self.config, self.host)?;
             self.step(None, bound.wake())?;
         }
         Ok(())
@@ -147,7 +155,7 @@ impl<'a> Session<'a> {
         &mut self,
         mut source: Source,
         sink: &mut dyn Sink,
-        transcript: Option<Transcript>,
+        transcript: Option<Transcript<'_>>,
     ) -> Result<(), ObserveError> {
         let mut bound = Bound::granted(transcript);
         let relayed = self.pump(&mut source, sink, &mut bound).and_then(|()| {
@@ -174,10 +182,10 @@ impl<'a> Session<'a> {
         &mut self,
         source: &mut Source,
         sink: &mut dyn Sink,
-        bound: &mut Bound,
+        bound: &mut Bound<'_>,
     ) -> Result<(), ObserveError> {
         loop {
-            bound.check(self.config)?;
+            bound.check(self.config, self.host)?;
             if self.outbox.is_empty() && source.is_drained() {
                 return Ok(());
             }

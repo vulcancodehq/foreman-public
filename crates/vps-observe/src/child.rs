@@ -12,11 +12,11 @@ use nix::unistd::Pid;
 
 use crate::config::{Limits, RuntimeConfig};
 use crate::error::ObserveError;
+use crate::host_config::TargetConfig;
 use crate::io::{fired, wait};
 
 const READ_BYTES: usize = 16 * 1024;
 const EXIT_POLL: Duration = Duration::from_millis(10);
-pub(crate) const GUEST: &str = "prospector-foreman";
 
 /// Prepares a program with a clean environment, no stdin, no blocked signals and its own process
 /// group. On Linux it also ends if this process is killed.
@@ -58,19 +58,21 @@ fn exited_by(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
 /// A transient unit in the guest, which outlives the local client that started it.
 pub(crate) struct GuestUnit {
     pub(crate) name: String,
+    guest: String,
     systemctl: std::path::PathBuf,
 }
 
 impl GuestUnit {
-    pub(crate) fn new(config: &RuntimeConfig) -> Self {
+    pub(crate) fn new(config: &RuntimeConfig, target: &TargetConfig) -> Self {
         Self {
             name: format!("vps-obs-{}", uuid::Uuid::new_v4().simple()),
+            guest: target.guest.clone(),
             systemctl: config.tools.systemctl.clone(),
         }
     }
 
     fn stop(&self, deadline: Duration) -> bool {
-        let args = ["-M", GUEST, "stop", &self.name].map(str::to_owned);
+        let args = ["-M", &self.guest, "stop", &self.name].map(str::to_owned);
         let spawned = command(&self.systemctl, &args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

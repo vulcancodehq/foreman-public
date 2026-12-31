@@ -1,16 +1,13 @@
 use serde::Serialize;
 use serde_json::Value;
-use strum::VariantArray as _;
 
 use crate::child::Source;
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
-use crate::request::Container;
+use crate::host_config::{DockerConfig, DockerContainerSpec};
 use crate::session::Session;
 use crate::text::{Fields, bounded, date};
 
-const CI_PREFIX: &str = "ovh-vps4-";
-const COMPOSE_PREFIX: &str = "prospector-monitoring-";
 const STATES: &[&str] = &[
     "created",
     "running",
@@ -47,6 +44,7 @@ pub(super) struct Row {
 
 pub(super) fn list(
     config: &RuntimeConfig,
+    docker: &DockerConfig,
     session: &mut Session<'_>,
 ) -> Result<Vec<Row>, ObserveError> {
     let args = ["ps", "--all", "--format", "{{json .}}"].map(str::to_owned);
@@ -54,53 +52,42 @@ pub(super) fn list(
     let output = session.collect(source)?;
     Ok(output
         .split(|&byte| byte == b'\n')
-        .filter_map(row)
+        .filter_map(|line| row(docker, line))
         .collect())
 }
 
 /// Finds the container that now runs `container`, or else its newest one.
 pub(super) fn resolve(
     config: &RuntimeConfig,
+    docker: &DockerConfig,
     session: &mut Session<'_>,
-    container: Container,
+    container: &DockerContainerSpec,
 ) -> Result<String, ObserveError> {
-    let mut rows = list(config, session)?;
-    rows.retain(|row| row.group == Group::Monitoring && belongs_to(&row.name, container));
+    let mut rows = list(config, docker, session)?;
+    let names = container.docker_names(docker);
+    rows.retain(|row| names.contains(&row.name));
     let running = rows.iter().position(|row| row.state == Some("running"));
     let row = rows.into_iter().nth(running.unwrap_or(0));
     row.map(|row| row.id).ok_or(ObserveError::NotFound)
 }
 
-fn belongs_to(name: &str, container: Container) -> bool {
-    let service: &str = container.into();
-    let compose = name
-        .strip_prefix(COMPOSE_PREFIX)
-        .and_then(|rest| rest.strip_suffix("-1"));
-    name == service
-        || compose.is_some_and(|short| {
-            short == service || Some(short) == service.strip_prefix("prospector-")
-        })
-}
-
-fn group(name: &str) -> Option<Group> {
-    if Container::VARIANTS
-        .iter()
-        .any(|&container| belongs_to(name, container))
-    {
+fn group(docker: &DockerConfig, name: &str) -> Option<Group> {
+    let mut containers = docker.containers.iter().map(|one| &one.0);
+    if containers.any(|one| one.docker_names(docker).iter().any(|known| known == name)) {
         return Some(Group::Monitoring);
     }
-    let runner = name.strip_prefix(CI_PREFIX)?;
+    let runner = name.strip_prefix(docker.ci_prefix.as_deref()?)?;
     let valid = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     (!runner.is_empty() && name.len() <= 128 && runner.chars().all(valid)).then_some(Group::Ci)
 }
 
-fn row(line: &[u8]) -> Option<Row> {
+fn row(docker: &DockerConfig, line: &[u8]) -> Option<Row> {
     let value: Value = serde_json::from_slice(line).ok()?;
     let fields = Fields(&value);
     let (name, group) = fields
         .text("Names")?
         .split(',')
-        .find_map(|name| Some((name, group(name)?)))?;
+        .find_map(|name| Some((name, group(docker, name)?)))?;
     let state = fields.text("State");
     Some(Row {
         id: bounded(fields.text("ID")?, 64, |c| c.is_ascii_hexdigit())?,
@@ -130,29 +117,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_allowlisted_containers_have_a_group() {
+    fn only_configured_containers_have_a_group() {
+        let docker: DockerConfig = serde_json::from_str(
+            r#"{"ci_prefix":"ovh-vps4-","compose_prefix":"acme-monitoring-","containers":[
+                {"name":"acme-alert-bridge","aliases":["alert-bridge"]},
+                {"name":"vmalert"},{"name":"grafana"}]}"#,
+        )
+        .unwrap();
         for (name, expected) in [
             ("vmalert", Some(Group::Monitoring)),
-            ("prospector-alert-bridge", Some(Group::Monitoring)),
+            ("alert-bridge", None),
+            ("acme-alert-bridge", Some(Group::Monitoring)),
+            ("acme-monitoring-alert-bridge-1", Some(Group::Monitoring)),
             (
-                "prospector-monitoring-alert-bridge-1",
+                "acme-monitoring-acme-alert-bridge-1",
                 Some(Group::Monitoring),
             ),
-            (
-                "prospector-monitoring-prospector-alert-bridge-1",
-                Some(Group::Monitoring),
-            ),
-            ("prospector-monitoring-grafana-1", Some(Group::Monitoring)),
+            ("acme-monitoring-grafana-1", Some(Group::Monitoring)),
             ("ovh-vps4-Ab.1_x-2", Some(Group::Ci)),
-            ("prospector-monitoring-postgres-1", None),
-            ("prospector-monitoring-grafana-2", None),
+            ("acme-monitoring-postgres-1", None),
+            ("acme-monitoring-grafana-2", None),
             ("grafana2", None),
             ("ovh-ci-runner", None),
             ("ovh-vps4-", None),
             ("ovh-vps4-a b", None),
             ("x-ovh-vps4-a", None),
         ] {
-            assert_eq!(group(name), expected, "{name}");
+            assert_eq!(group(&docker, name), expected, "{name}");
+            assert_eq!(group(&DockerConfig::default(), name), None, "{name}");
         }
     }
 

@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{Read as _, Write as _, pipe};
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,12 +23,16 @@ const SOURCE: &str = concat!(
     "/tests/integration/fixtures/silent.pl' \"$dir\" ",
     r#"'{"seq":1,"repo":"vulcancodehq/prospector","event":{"type":"paused","repo":"vulcancodehq/prospector"}}'"#
 );
+const HOST: &str = r#"{"version":1,"default_target":"prospector","status_units":[],"log_units":[],
+    "targets":{"prospector":{"guest":"prospector-foreman","repo":"vulcancodehq/prospector"}}}"#;
 const GRACE: Duration = Duration::from_secs(15);
 
 /// Observes events in `root`, and reports through the exit status.
 fn observe(root: &Path) -> Result<(), ObserveError> {
     let tool = |name: &str| root.join(name);
     let mut config = RuntimeConfig {
+        host_path: root.join("host.json"),
+        policy_uid: fs::metadata(root).map_err(|_| ObserveError::Io)?.uid(),
         slot_dir: root.join("run/slots"),
         tools: Tools {
             docker: tool("docker"),
@@ -93,6 +97,7 @@ fn main() {
         symlink(TOOL, root.join(tool)).unwrap();
         fs::write(root.join(format!("{tool}.body")), body).unwrap();
     }
+    fs::write(root.join("host.json"), HOST).unwrap();
     let ended = || {
         fs::read_to_string(root.join("ended"))
             .unwrap()

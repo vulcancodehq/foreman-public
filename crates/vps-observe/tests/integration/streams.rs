@@ -5,7 +5,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vps_observe::ObserveError;
 
-use crate::support::{ATTEMPT, FULL_POLICY, Host, Observer, UNIT_LOGS, lane_logs, silent_source};
+use crate::support::{
+    ATTEMPT, FULL_POLICY, Host, Observer, UNIT_LOGS, lane_logs, second, silent_source,
+};
 
 const EVENT: &str = r#"{"seq":4,"repo":"vulcancodehq/prospector","event":{"type":"became_ready","repo":"vulcancodehq/prospector","issue":8,"ts_unix":1}}"#;
 const LANE_RECORD: &str = r#"{"v":1,"ts_ms":1,"gen":1,"seq":1,"stream":"stdout","text":"hi"}"#;
@@ -82,6 +84,28 @@ fn a_revoked_grant_ends_a_silent_transcript() {
             assert_ended(tool, &host);
         }
     }
+}
+
+#[test]
+fn a_grant_that_only_another_target_keeps_ends_a_transcript() {
+    let host = Host::new();
+    let policy = |default: bool, second: bool| {
+        host.policy(&format!(
+            r#"{{"version":1,"docker_logs":[],"unit_logs":[],"foreman_log_lane":{default},"targets":{{"second":{{"foreman_log_lane":{second}}}}}}}"#
+        ));
+    };
+    host.tool("systemd-run", &silent_source(LANE_RECORD));
+    for (request, default, second) in [
+        (lane_logs(), false, true),
+        (second(&lane_logs()), true, false),
+    ] {
+        policy(true, true);
+        let mut observer = host.start(request.as_bytes());
+        observer.read_line();
+        policy(default, second);
+        assert_eq!(observer.finish().0, Err(ObserveError::PolicyRevoked));
+    }
+    assert_eq!(host.read("ended"), "ended\nended\n");
 }
 
 #[test]
@@ -189,6 +213,7 @@ fn transcripts_scrub_both_pipes_and_events_drop_stderr() {
         &format!(
             r#"case $1 in
 ps) echo '{{"ID":"00aa","Names":"prospector-monitoring-vmalert-1","State":"exited"}}'
+    echo '{{"ID":"00cc","Names":"prospector-monitoring-alert-bridge-1"}}'
     echo '{{"ID":"00bb","Names":"vmalert","State":"running"}}' ;;
 logs) {hostile} ;;
 esac"#
@@ -203,6 +228,10 @@ esac"#
         host.calls().last().unwrap(),
         "docker logs --follow --timestamps --tail 7 -- 00bb"
     );
+    host.policy(&FULL_POLICY.replace("vmalert", "prospector-alert-bridge"));
+    let bridge = host.ask(&request.replace("vmalert", "prospector-alert-bridge"));
+    assert_eq!(bridge.0, Ok(()));
+    assert!(host.calls().last().unwrap().ends_with(" -- 00cc"));
 
     host.tool("journalctl", hostile);
     assert_eq!(records(&host.ask(UNIT_LOGS).1), [stderr("stderr")]);

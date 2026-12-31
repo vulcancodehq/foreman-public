@@ -33,14 +33,15 @@ pub struct Limits {
 /// Everything the observer takes from its host. The binary always uses [`Self::default`].
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Inventory of the guests, units and containers that a request can name.
+    pub host_path: PathBuf,
     pub policy_path: PathBuf,
-    /// Owner that the policy file and its directory must have.
+    /// Owner that the inventory, the policy and their directory must have.
     pub policy_uid: u32,
     pub slot_dir: PathBuf,
     pub tools: Tools,
     pub proc_root: PathBuf,
     pub disk_root: PathBuf,
-    pub guest_cgroup: PathBuf,
     pub limits: Limits,
     /// Milliseconds on a clock that restarts only when `slot_dir` is emptied.
     pub now_ms: fn() -> u64,
@@ -49,6 +50,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            host_path: "/etc/vps-observe/host.json".into(),
             policy_path: "/etc/vps-observe/policy.json".into(),
             policy_uid: 0,
             slot_dir: "/run/vps-observe/slots".into(),
@@ -60,8 +62,6 @@ impl Default for RuntimeConfig {
             },
             proc_root: "/proc".into(),
             disk_root: "/".into(),
-            guest_cgroup: "/sys/fs/cgroup/machine.slice/systemd-nspawn@prospector-foreman.service"
-                .into(),
             limits: Limits {
                 request_deadline: Duration::from_secs(2),
                 summary_deadline: Duration::from_secs(15),

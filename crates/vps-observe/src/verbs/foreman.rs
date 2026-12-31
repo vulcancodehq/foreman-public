@@ -7,14 +7,14 @@ use foreman_protocol::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::child::{GUEST, GuestUnit, Pipe, Source};
+use crate::child::{GuestUnit, Pipe, Source};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::TargetConfig;
 use crate::request::{RecordId, Sequence};
 use crate::session::{Session, Sink};
 use crate::text::{Fields, Lines, date, name, push_record, word};
 
-pub(super) const REPO: &str = "vulcancodehq/prospector";
 pub(super) const FOREMAN: &str = "/usr/local/bin/foreman";
 /// `RuntimeMaxSec` of a guest unit, which bounds it even if this process is killed.
 pub(super) const SUMMARY_SECS: u32 = 30;
@@ -23,14 +23,15 @@ pub(super) const STREAM_SECS: u32 = 3600;
 /// Starts `program` in the guest as the founder account.
 pub(super) fn guest(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     max_secs: u32,
     program: &str,
     args: &[&str],
 ) -> Result<Source, ObserveError> {
-    let unit = GuestUnit::new(config);
+    let unit = GuestUnit::new(config, target);
     let mut argv = vec![
         "-M".to_owned(),
-        GUEST.to_owned(),
+        target.guest.clone(),
         "--quiet".to_owned(),
         "--uid=foreman-founder".to_owned(),
         "--gid=foreman-founder".to_owned(),
@@ -64,21 +65,28 @@ pub(super) fn guest(
 
 fn query(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     session: &mut Session<'_>,
     args: &[&str],
 ) -> Result<Value, ObserveError> {
-    let source = guest(config, SUMMARY_SECS, FOREMAN, args)?;
+    let source = guest(config, target, SUMMARY_SECS, FOREMAN, args)?;
     let output = session.collect(source)?;
     serde_json::from_slice(&output).map_err(|_| ObserveError::SourceInvalid)
 }
 
-pub(super) fn is_pinned(repo: Option<&str>) -> bool {
-    repo.is_some_and(|repo| repo.eq_ignore_ascii_case(REPO))
+pub(super) fn is_pinned(pin: &str, repo: Option<&str>) -> bool {
+    repo.is_some_and(|repo| repo.eq_ignore_ascii_case(pin))
 }
 
 /// Reads the rows of the pinned repository. A row that names none belongs to no repository.
-fn pinned_rows<'a>(answer: Fields<'a>, key: &str) -> impl Iterator<Item = Fields<'a>> + use<'a> {
-    answer.rows(key).filter(|row| is_pinned(row.text("repo")))
+fn pinned_rows<'a>(
+    pin: &'a str,
+    answer: Fields<'a>,
+    key: &str,
+) -> impl Iterator<Item = Fields<'a>> + use<'a> {
+    answer
+        .rows(key)
+        .filter(move |row| is_pinned(pin, row.text("repo")))
 }
 
 fn attempt_id(fields: Fields<'_>) -> Option<String> {
@@ -104,9 +112,9 @@ fn time(fields: Fields<'_>, key: &str) -> Option<Time> {
 }
 
 #[derive(Serialize)]
-struct ActiveLane {
+struct ActiveLane<'a> {
     attempt_id: String,
-    repo: &'static str,
+    repo: &'a str,
     issue: u64,
     attempt_num: u64,
     state: LaneState,
@@ -126,10 +134,10 @@ fn skill(text: &str) -> Option<&'static str> {
     }
 }
 
-fn active_lane(row: Fields<'_>) -> Option<ActiveLane> {
+fn active_lane<'a>(repo: &'a str, row: Fields<'_>) -> Option<ActiveLane<'a>> {
     Some(ActiveLane {
         attempt_id: attempt_id(row)?,
-        repo: REPO,
+        repo,
         issue: row.unsigned("issue")?,
         attempt_num: row.unsigned("attempt_num")?,
         state: row.variant("state")?,
@@ -142,8 +150,8 @@ fn active_lane(row: Fields<'_>) -> Option<ActiveLane> {
 }
 
 #[derive(Serialize)]
-struct Repo {
-    repo: &'static str,
+struct Repo<'a> {
+    repo: &'a str,
     last_sync_at: Option<i64>,
 }
 
@@ -154,36 +162,38 @@ struct Sidecar {
 }
 
 #[derive(Serialize)]
-pub(super) struct Status {
+pub(super) struct Status<'a> {
     event_cursor: i64,
-    repos: Vec<Repo>,
-    lanes: Vec<ActiveLane>,
+    repos: Vec<Repo<'a>>,
+    lanes: Vec<ActiveLane<'a>>,
     open_notices: usize,
     pressure: Option<PressureLevel>,
     sidecars: Vec<Sidecar>,
 }
 
-pub(super) fn status(
+pub(super) fn status<'a>(
     config: &RuntimeConfig,
+    target: &'a TargetConfig,
     session: &mut Session<'_>,
-) -> Result<Status, ObserveError> {
-    let value = query(config, session, &["status", "--json"])?;
+) -> Result<Status<'a>, ObserveError> {
+    let repo = target.repo.as_str();
+    let value = query(config, target, session, &["status", "--json"])?;
     let status = Fields(&value);
     let pressure = status.object("governor").object("pressure");
     Ok(Status {
         event_cursor: status
             .signed("event_cursor")
             .ok_or(ObserveError::SourceInvalid)?,
-        repos: pinned_rows(status, "repos")
+        repos: pinned_rows(repo, status, "repos")
             .map(|row| Repo {
-                repo: REPO,
+                repo,
                 last_sync_at: row.signed("last_sync_at"),
             })
             .collect(),
-        lanes: pinned_rows(status, "lanes")
-            .filter_map(active_lane)
+        lanes: pinned_rows(repo, status, "lanes")
+            .filter_map(|row| active_lane(repo, row))
             .collect(),
-        open_notices: pinned_rows(status, "open_notices").count(),
+        open_notices: pinned_rows(repo, status, "open_notices").count(),
         pressure: pressure.variant("level"),
         sidecars: status
             .rows("sidecars")
@@ -198,37 +208,39 @@ pub(super) fn status(
 }
 
 #[derive(Serialize)]
-struct Lane {
+struct Lane<'a> {
     #[serde(flatten)]
-    lane: ActiveLane,
+    lane: ActiveLane<'a>,
     exit_cause: Option<String>,
     ended_at: Option<Time>,
 }
 
 #[derive(Serialize)]
-pub(super) struct Lanes {
-    repo: &'static str,
-    lanes: Vec<Lane>,
+pub(super) struct Lanes<'a> {
+    repo: &'a str,
+    lanes: Vec<Lane<'a>>,
 }
 
-pub(super) fn lanes(
+pub(super) fn lanes<'a>(
     config: &RuntimeConfig,
+    target: &'a TargetConfig,
     session: &mut Session<'_>,
-) -> Result<Lanes, ObserveError> {
-    let value = query(config, session, &["lanes", REPO, "--json"])?;
+) -> Result<Lanes<'a>, ObserveError> {
+    let repo = target.repo.as_str();
+    let value = query(config, target, session, &["lanes", repo, "--json"])?;
     let answer = Fields(&value);
-    if !is_pinned(answer.text("repo")) {
+    if !is_pinned(repo, answer.text("repo")) {
         return Err(ObserveError::SourceInvalid);
     }
-    let lanes = pinned_rows(answer, "lanes").filter_map(|row| {
+    let lanes = pinned_rows(repo, answer, "lanes").filter_map(|row| {
         Some(Lane {
-            lane: active_lane(row)?,
+            lane: active_lane(repo, row)?,
             exit_cause: row.text("exit_cause").and_then(exit_cause),
             ended_at: time(row, "ended_at"),
         })
     });
     Ok(Lanes {
-        repo: REPO,
+        repo,
         lanes: lanes.collect(),
     })
 }
@@ -258,9 +270,9 @@ fn exit_cause(text: &str) -> Option<String> {
 }
 
 #[derive(Serialize)]
-struct Event {
+struct Event<'a> {
     seq: u64,
-    repo: &'static str,
+    repo: &'a str,
     event_type: String,
     attempt_id: Option<String>,
     issue: Option<u64>,
@@ -272,16 +284,16 @@ struct Event {
     reason: Option<&'static str>,
 }
 
-fn event(line: &[u8]) -> Option<Event> {
+fn event<'a>(repo: &'a str, line: &[u8]) -> Option<Event<'a>> {
     let value: Value = serde_json::from_slice(line).ok()?;
     let envelope = Fields(&value);
     let event = envelope.object("event");
-    let pinned = is_pinned(envelope.text("repo")) && is_pinned(event.text("repo"));
+    let pinned = is_pinned(repo, envelope.text("repo")) && is_pinned(repo, event.text("repo"));
     pinned.then_some(())?;
     let process_outcome = || event.object("exit").text("outcome");
     Some(Event {
         seq: envelope.unsigned("seq")?,
-        repo: REPO,
+        repo,
         event_type: event.text("type").and_then(word)?,
         attempt_id: attempt_id(event),
         issue: event.unsigned("issue"),
@@ -304,14 +316,13 @@ fn reason(text: &str) -> Option<&'static str> {
     resumed.or_else(|_| attention()).ok()
 }
 
-#[derive(Default)]
-struct Events(Lines);
+struct Events<'a>(&'a str, Lines);
 
-impl Sink for Events {
+impl Sink for Events<'_> {
     fn accept(&mut self, pipe: Pipe, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ObserveError> {
         if pipe == Pipe::Stdout {
-            self.0.push(bytes, |line| {
-                if let Some(event) = event(line) {
+            self.1.push(bytes, |line| {
+                if let Some(event) = event(self.0, line) {
                     push_record(out, &event);
                 }
             });
@@ -322,18 +333,22 @@ impl Sink for Events {
 
 pub(super) fn events(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     session: &mut Session<'_>,
     since: Sequence,
 ) -> Result<(), ObserveError> {
     let since = since.get().to_string();
     let args = ["events", "--since", &since, "--json"];
-    let source = guest(config, STREAM_SECS, FOREMAN, &args)?;
-    session.relay(source, &mut Events::default(), None)
+    let source = guest(config, target, STREAM_SECS, FOREMAN, &args)?;
+    let mut events = Events(target.repo.as_str(), Lines::default());
+    session.relay(source, &mut events, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REPO: &str = "acme/observed";
 
     #[test]
     fn an_exit_cause_keeps_only_its_codes() {
@@ -363,7 +378,7 @@ mod tests {
         let line = format!(
             r#"{{"seq":7,"repo":"{REPO}","event":{{"type":"lane_exited","repo":"{REPO}","issue":3,"attempt_id":"{id}","exit":{{"outcome":"exited","code":0}},"outcome":"hand_back","pr":9,"cause":"founder_step","notes":"SECRET","questions":[{{"question":"SECRET"}}],"reason":"SECRET prose","ts_unix":1}}}}"#
         );
-        let shown = serde_json::to_value(event(line.as_bytes())).unwrap();
+        let shown = serde_json::to_value(event(REPO, line.as_bytes())).unwrap();
         assert_eq!(
             shown,
             serde_json::json!({
@@ -373,17 +388,17 @@ mod tests {
             })
         );
         let resumed = line.replace("SECRET prose", "review_changes_requested");
-        let shown = event(resumed.as_bytes()).unwrap();
+        let shown = event(REPO, resumed.as_bytes()).unwrap();
         assert_eq!(shown.reason, Some("review_changes_requested"));
         for (from, to) in [
             (REPO, "acme/app"),
             (
-                r#""event":{"type":"lane_exited","repo":"vulcancodehq/prospector""#,
+                r#""event":{"type":"lane_exited","repo":"acme/observed""#,
                 r#""event":{"type":"lane_exited","repo":"acme/app""#,
             ),
-            (r#""seq":7,"repo":"vulcancodehq/prospector""#, r#""seq":7"#),
+            (r#""seq":7,"repo":"acme/observed""#, r#""seq":7"#),
             (
-                r#""lane_exited","repo":"vulcancodehq/prospector""#,
+                r#""lane_exited","repo":"acme/observed""#,
                 r#""lane_exited","repo":null"#,
             ),
             (r#""seq":7"#, r#""seq":"7""#),
@@ -391,8 +406,8 @@ mod tests {
         ] {
             let refused = line.replacen(from, to, 1);
             assert_ne!(refused, line);
-            assert!(event(refused.as_bytes()).is_none(), "{refused}");
+            assert!(event(REPO, refused.as_bytes()).is_none(), "{refused}");
         }
-        assert!(event(&line.as_bytes()[..line.len() - 1]).is_none());
+        assert!(event(REPO, &line.as_bytes()[..line.len() - 1]).is_none());
     }
 }

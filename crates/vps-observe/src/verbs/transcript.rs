@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::docker;
-use super::foreman::{FOREMAN, REPO, STREAM_SECS, guest};
+use super::foreman::{FOREMAN, STREAM_SECS, guest};
 use crate::child::{Pipe, Source};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::{DockerConfig, DockerContainerSpec, TargetConfig};
 use crate::policy::Transcript;
-use crate::request::{Container, LogUnit, RecordId, Tail};
+use crate::request::{RecordId, Tail};
 use crate::session::{Session, Sink};
 use crate::text::{Fields, Lines, Scrubbed, Scrubber, model_id, push_record, word};
 
@@ -70,11 +71,12 @@ impl Sink for Text {
 
 pub(super) fn docker_logs(
     config: &RuntimeConfig,
+    docker: &DockerConfig,
     session: &mut Session<'_>,
-    container: Container,
+    container: &DockerContainerSpec,
     tail: Tail,
 ) -> Result<(), ObserveError> {
-    let id = docker::resolve(config, session, container)?;
+    let id = docker::resolve(config, docker, session, container)?;
     let tail = tail.get().to_string();
     let args = [
         "logs",
@@ -87,14 +89,14 @@ pub(super) fn docker_logs(
     ]
     .map(str::to_owned);
     let source = Source::spawn(config, &config.tools.docker, &args, None)?;
-    let transcript = Transcript::Docker(container);
+    let transcript = Transcript::Docker(&container.name);
     session.relay(source, &mut Text::new(), Some(transcript))
 }
 
 pub(super) fn unit_logs(
     config: &RuntimeConfig,
     session: &mut Session<'_>,
-    unit: LogUnit,
+    unit: &str,
     tail: Tail,
 ) -> Result<(), ObserveError> {
     let tail = tail.get().to_string();
@@ -105,7 +107,7 @@ pub(super) fn unit_logs(
         "-n",
         &tail,
         "-u",
-        unit.into(),
+        unit,
     ]
     .map(str::to_owned);
     let source = Source::spawn(config, &config.tools.journalctl, &args, None)?;
@@ -231,6 +233,7 @@ impl Sink for Lane {
 
 pub(super) fn lane(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     session: &mut Session<'_>,
     attempt_id: &RecordId,
 ) -> Result<(), ObserveError> {
@@ -239,12 +242,13 @@ pub(super) fn lane(
         "lane",
         attempt_id.as_str(),
         "--repo",
-        REPO,
+        target.repo.as_str(),
         "--json",
         "--follow",
     ];
-    let source = guest(config, STREAM_SECS, FOREMAN, &args)?;
-    session.relay(source, &mut Lane::new(), Some(Transcript::Lane))
+    let source = guest(config, target, STREAM_SECS, FOREMAN, &args)?;
+    let transcript = Transcript::Lane(&target.name);
+    session.relay(source, &mut Lane::new(), Some(transcript))
 }
 
 #[cfg(test)]

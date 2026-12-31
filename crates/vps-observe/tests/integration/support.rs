@@ -15,6 +15,16 @@ const TOOL: &str = concat!(
     "/tests/integration/fixtures/tool.sh"
 );
 
+/// `CGROUP` stands for the root of the host.
+const HOST: &str = r#"{"version":1,"default_target":"prospector","targets":{
+    "prospector":{"guest":"prospector-foreman","repo":"vulcancodehq/prospector","guest_cgroup":"CGROUP/cgroup"},
+    "second":{"guest":"second-guest","repo":"acme/app","guest_cgroup":"CGROUP/second"}},
+    "status_units":["ovh-ci-launcher.service","foreman-tier4-runner.service",
+        "foreman-tier4-viewer.service","foreman-artifacts-tunnel.service",
+        "systemd-nspawn@prospector-foreman.service","prospector-foreman-watchdog.timer"],
+    "log_units":["foreman-tier4-viewer.service","foreman-artifacts-tunnel.service"],
+    "docker":{"ci_prefix":"ovh-vps4-","compose_prefix":"prospector-monitoring-","containers":[
+        {"name":"prospector-alert-bridge","aliases":["alert-bridge"]},{"name":"vmalert"},{"name":"caddy"}]}}"#;
 pub const FULL_POLICY: &str = r#"{"version":1,"docker_logs":["vmalert"],
     "unit_logs":["foreman-tier4-viewer.service"],"foreman_log_lane":true,
     "foreman_log_review":true,"foreman_log_qa":true}"#;
@@ -45,6 +55,10 @@ pub fn qa_log() -> String {
     format!(r#"{{"verb":"foreman-log-qa","assessment_id":"{ATTEMPT}"}}"#)
 }
 
+pub fn second(request: &str) -> String {
+    request.replacen('}', r#","target":"second"}"#, 1)
+}
+
 /// A host whose programs are shell snippets in a private directory.
 pub struct Host {
     pub config: RuntimeConfig,
@@ -62,7 +76,10 @@ impl Host {
         }
         fs::write(root.join("calls"), "").unwrap();
         fs::create_dir(root.join("etc")).unwrap();
+        let inventory = HOST.replace("CGROUP", root.to_str().unwrap());
+        fs::write(root.join("etc/host.json"), inventory).unwrap();
         let mut config = RuntimeConfig {
+            host_path: root.join("etc/host.json"),
             policy_path: root.join("etc/policy.json"),
             policy_uid: fs::metadata(&root).unwrap().uid(),
             slot_dir: root.join("run/slots"),
@@ -74,7 +91,6 @@ impl Host {
             },
             proc_root: root.join("proc"),
             disk_root: root.clone(),
-            guest_cgroup: root.join("cgroup"),
             ..RuntimeConfig::default()
         };
         let limits = &mut config.limits;

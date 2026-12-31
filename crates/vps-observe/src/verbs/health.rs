@@ -4,6 +4,7 @@ use serde_json::Value;
 use super::foreman::{SUMMARY_SECS, guest};
 use crate::config::RuntimeConfig;
 use crate::error::ObserveError;
+use crate::host_config::TargetConfig;
 use crate::session::Session;
 use crate::text::{Fields, word};
 
@@ -35,11 +36,12 @@ struct Judge {
 
 pub(super) fn coordinator(
     config: &RuntimeConfig,
+    target: &TargetConfig,
     session: &mut Session<'_>,
 ) -> Result<Coordinator, ObserveError> {
     // The guest reads the file, so a symbolic link in the guest cannot name a file of the host.
     let args = ["-c", "65536", "--", HEALTH_PATH];
-    let source = guest(config, SUMMARY_SECS, "/usr/bin/head", &args)?;
+    let source = guest(config, target, SUMMARY_SECS, "/usr/bin/head", &args)?;
     let output = session.collect(source)?;
     let value: Value = serde_json::from_slice(&output).map_err(|_| ObserveError::SourceInvalid)?;
     project(Fields(&value)).ok_or(ObserveError::SourceInvalid)

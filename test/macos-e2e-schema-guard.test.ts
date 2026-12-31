@@ -73,6 +73,33 @@ test("a malformed output names its command, its schema and the broken rule", () 
     );
 });
 
+test("an authority decision is judged by the v2 schema", () => {
+  const guard = new SchemaGuard();
+  const args = ["authority", "check", "acme/app"];
+  const allowed = {
+    repo: "acme/app",
+    action: "visual-qa-override",
+    subject: 7,
+    decision: "allow",
+    grant_id: "role:acme/app",
+    role: "autonomous",
+    reasons: [],
+    policy_revision: 3,
+    decision_id: "decision-1",
+  };
+  assert.deepEqual(guard.parse(args, JSON.stringify(allowed)), allowed);
+  const { decision_id: _, ...undecided } = allowed;
+  for (const [output, rule] of [
+    [undecided, "/required"],
+    [{ ...allowed, grant: null }, "/additionalProperties"],
+    [{ ...allowed, decision: "maybe" }, "/enum"],
+  ] as const)
+    assert.throws(
+      () => guard.parse(args, JSON.stringify(output)),
+      refusal("authority check breaks #/$defs/v2-authority-check", rule),
+    );
+});
+
 test("a command is named by its subcommand, whatever flags surround it", () => {
   for (const [args, key] of [
     ["--json --socket /tmp/x status", "status"],
@@ -88,12 +115,15 @@ test("a command is named by its subcommand, whatever flags surround it", () => {
 test("commands without a schema are listed apart and never refused", () => {
   const guard = new SchemaGuard();
   const commands =
-    "logs lane a,config --explain,activity,telemetry export,logs";
+    "logs lane a,config --explain,activity,telemetry export,authority show,logs";
   for (const command of commands.split(","))
     guard.parse(command.split(" "), '{"anything":true}');
   guard.parse(["lanes"], JSON.stringify(LANES));
   const unmapped = [...guard.unmapped].join();
-  assert.equal(unmapped, "logs,config,activity,telemetry export");
+  assert.equal(
+    unmapped,
+    "logs,config,activity,telemetry export,authority show",
+  );
 });
 
 test("only the output of a command that succeeded is judged", async () => {

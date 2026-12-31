@@ -22,7 +22,7 @@ export const COMMAND_SCHEMAS: ReadonlyMap<string, string> = new Map([
   ["disarm", "disarm"],
   ["resume", "resume"],
   ["retire", "retire"],
-  ["authority show", "authority-show"],
+  ["authority check", "v2-authority-check"],
   ["reconcile", "v2-reconcile"],
 ]);
 

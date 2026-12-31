@@ -153,17 +153,25 @@ Use this only after the founder chooses it. Prepare the round as described in [P
 
 <!-- host:claude -->
 
-Use `Agent` with the model from `harnesses.claude.verifier` when one is set.
+Use `Agent` with `model` and `effort` from `harnesses.claude.verifier`, each only when set. Omit any parameter the tool rejects.
 
 <!-- /host -->
 <!-- host:codex -->
 
-Use `spawn_agent` with `fork_turns: "none"` and the model from `harnesses.codex.verifier` when one is set.
+Use `spawn_agent` with `fork_turns: "none"`. From `harnesses.codex.verifier`, pass `model` as `model` and `effort` as `reasoning_effort`, each only when set. Omit any parameter the tool rejects.
 
 <!-- /host -->
 <!-- host:agy -->
 
-Use `invoke_subagent` with `TypeName` `research` and the model from `harnesses.agy.verifier` when one is set.
+Use `invoke_subagent` with `TypeName` `research`. Build `Model` as `<Name> (<Effort>)` from the `model` and `effort` in `harnesses.agy.verifier`, for example `Gemini Neon (High)`:
+
+| `model`           | Name          | Supported `effort`               |
+| ----------------- | ------------- | -------------------------------- |
+| `gemini-4-neon`   | Gemini Neon   | `low`, `medium`, `high`, `xhigh` |
+| `gemini-4-carbon` | Gemini Carbon | `low`, `medium`, `high`          |
+| `gemini-helium`   | Gemini Helium | `low`, `medium`, `high`, `xhigh` |
+
+Write the effort as `Low`, `Medium`, `High` or `XHigh`. Omit `Model` when either value is unset or not in the table, or when the tool rejects the selector. Never pass the catalogue identifier itself.
 
 <!-- /host -->
 

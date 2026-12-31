@@ -30,6 +30,7 @@ pub mod schema;
 pub mod sha256;
 pub mod snapshot;
 pub mod vocab;
+pub mod workflow_gate;
 
 pub use closing_issues::extract_closing_issues;
 pub use closure::{

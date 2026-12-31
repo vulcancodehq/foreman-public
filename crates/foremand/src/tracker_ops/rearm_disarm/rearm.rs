@@ -22,7 +22,8 @@ use crate::tracker_ops::{
 };
 
 use super::{
-    AutoMerge, AutoMergeOutcome, automatic_arming_refusal, change_auto_merge, record_live_armed,
+    AutoMerge, AutoMergeFailure, AutoMergeOutcome, LandingRoute, automatic_arming_refusal,
+    change_auto_merge, record_live_armed,
 };
 
 const BLOCKING_GATES: [&str; 4] = [
@@ -217,14 +218,17 @@ impl RearmSweep<'_> {
         };
         let (issue, method) = (plan.lane.issue, plan.method);
 
+        let refused = |failure: &AutoMergeFailure| {
+            let reason = failure.to_string();
+            let entry = self.entry(number, Some(issue), RearmAction::Refused, reason);
+            (entry, matches!(failure, AutoMergeFailure::Undecided(_)))
+        };
         let mut entry = self.entry(number, Some(issue), RearmAction::Armed, "safe to re-arm");
         if self.params.dry_run {
-            entry.planned_op = Some(format!(
-                "GRAPHQL enablePullRequestAutoMerge {}#{number} method={} head={} (mergePullRequest if already CLEAN)",
-                pull.repo,
-                method.as_str(),
-                pull.head_sha
-            ));
+            match preview_landing(core, &pull, method).await {
+                Ok(op) => entry.planned_op = Some(op),
+                Err(failure) => return Ok(refused(&failure)),
+            }
         } else {
             match change_auto_merge(
                 core,
@@ -239,17 +243,29 @@ impl RearmSweep<'_> {
             {
                 Ok(AutoMergeOutcome::Merged) => entry.reason = "merged already-clean PR".into(),
                 Ok(_) => {}
-                Err(err) => {
-                    return Ok((
-                        self.entry(number, Some(issue), RearmAction::Refused, err.to_string()),
-                        true,
-                    ));
-                }
+                Err(failure) => return Ok(refused(&failure)),
             }
             bind_armed_pull(core, plan.lane, number).await;
         }
         Ok((entry, false))
     }
+}
+
+async fn preview_landing(
+    core: &DaemonCore,
+    pull: &PullRecord,
+    method: MergeMethod,
+) -> Result<String, AutoMergeFailure> {
+    let route = core.landing_route(pull).await?;
+    let (arm, merge) = match route.require_method(method)? {
+        LandingRoute::ControlPlane => ("GRAPHQL enablePullRequestAutoMerge", "mergePullRequest"),
+        LandingRoute::Relay => ("RPC relay.workflow_land enable_auto_merge", "merge_now"),
+    };
+    let (target, head) = (format!("{}#{}", pull.repo, pull.number), &pull.head_sha);
+    let method = method.as_str();
+    Ok(format!(
+        "{arm} {target} method={method} head={head} ({merge} if already CLEAN)"
+    ))
 }
 
 async fn bind_armed_pull(core: &DaemonCore, lane: &LaneRecord, number: u64) {

@@ -2463,6 +2463,7 @@ fn review_parking_arms_the_current_head_and_respects_merge_gates() {
             };
             let daemon = ForemandBuilder::new(test_config(tmp.path(), Some("ingress-secret")))
                 .with_sidecar_endpoints(endpoints)
+                .assume_no_workflow_changes()
                 .with_broker(Arc::new(InMemoryBrokerClient::new()))
                 .with_clock(Arc::new(AtomicClock::new(BOOT_NOW)))
                 .with_delta_client(delta.clone())
@@ -3451,7 +3452,8 @@ async fn sweep_core(
         AtomicClock::arc(BOOT_NOW + 1_000),
         SidecarEndpoints::in_dir(dir.path()),
     )
-    .unwrap();
+    .unwrap()
+    .assume_no_workflow_changes();
     if let Some(github) = github {
         core = core.with_tracker_write(github.clone());
     }
@@ -9467,6 +9469,7 @@ fn acceptance_only_pulls_publish_visual_qa_and_arm_after_pair_review_when_covere
                 qa_founder: qa.socket_path.clone(),
                 ..test_sidecars(&tmp)
             })
+            .assume_no_workflow_changes()
             .with_clock(AtomicClock::arc(BOOT_NOW))
             .with_delta_client(delta.clone())
             .with_tracker_write(github.clone())
@@ -10575,6 +10578,7 @@ impl QaIngressFixture {
         let daemon = ForemandBuilder::new(config)
             .with_broker(Arc::new(InMemoryBrokerClient::new()))
             .with_sidecar_endpoints(endpoints)
+            .assume_no_workflow_changes()
             .with_clock(AtomicClock::arc(BOOT_NOW))
             .with_delta_client(delta.clone())
             .with_tracker_write(github.clone())

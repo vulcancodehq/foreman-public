@@ -515,7 +515,8 @@ fn builder(
         qa_founder: d.join("qf.sock"),
         diag: d.join("d.sock"),
     };
-    ForemandBuilder::new(cfg)
+    let runs_relay = ep.relay.exists();
+    let builder = ForemandBuilder::new(cfg)
         .with_broker(broker as Arc<dyn BrokerClient>)
         .with_clock(Arc::new(FixedClock::new(ts)))
         .with_sidecar_endpoints(ep)
@@ -523,7 +524,12 @@ fn builder(
         .with_runtime(rt as Arc<dyn LaneRuntime>)
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
             PressureLevel::Normal,
-        )))
+        )));
+    if runs_relay {
+        builder
+    } else {
+        builder.assume_no_workflow_changes()
+    }
 }
 async fn start_env_with_provenance(
     d: &Path,

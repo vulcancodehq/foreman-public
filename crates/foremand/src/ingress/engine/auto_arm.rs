@@ -435,6 +435,9 @@ async fn arm_or_confirm(
             "auto-merge is no longer armed on the evaluated PR revision".into(),
         ));
     }
+    if let Err(failure) = core.landing_route(pull).await {
+        return failure.into_refusal().map(Err);
+    }
     apply_live_pull(pull, &live);
     core.store.upsert_pull(pull.clone()).await?;
     core.confirm_head(pull, &live.head_sha, live.updated_at);

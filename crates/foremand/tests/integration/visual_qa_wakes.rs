@@ -505,6 +505,7 @@ fn with_host_at<F: Future<Output = ()>>(
             diag: diag.socket_path.clone(),
             ..SidecarEndpoints::in_dir(tmp.path())
         })
+        .assume_no_workflow_changes()
         .with_clock(clock.clone())
         .with_pressure_probe(Arc::new(StaticPressureProbe::with_level(
             PressureLevel::Critical,

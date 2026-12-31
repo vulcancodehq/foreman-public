@@ -579,7 +579,7 @@ Batch completion (`batch_complete`) and idle expiry (`heartbeat_timeout`) both e
 
 The v2 envelope carries `seq`, `repo`, and `event`. The event payload supplies the `type` and `ts_unix` fields.
 
-- Lane and queue events include `lane_started`, `lane_exited`, `lane_parked_armed`, `lane_resumed`, `lane_stalled`, `lane_overdue`, `queued_launch_held`, and `queued_launch_fired`.
+- Lane and queue events include `lane_started`, `lane_exited`, `lane_parked_armed`, `lane_resumed`, `lane_stalled`, `lane_overdue`, `queued_launch_held`, `queued_launch_fired`, and `workflow_scope_decided`.
 - Pull request events include `pr_opened`, `pr_linked`, `pr_merged`, `pr_closed`, `pr_head_changed`, `pr_base_changed`, `pr_conflict_detected`, `pr_behind`, `pr_attention_changed`, and `approval_armed`. A `pr_behind` event reflects GitHub's reported `BEHIND` merge state.
 - Repository events include `gate_cleared`, `became_ready`, `refinable_changed`, `paused`, `resumed`, `health_changed`, and `release_changed`.
 - Verification events include `check_failed`, `checks_passed`, `review_changes_requested`, `pr_check_started`, `pr_check_held`, `visual_qa_started`, `visual_qa_result`, `visual_default_result`, `visual_qa_held`, and `acceptance_gate_held`.
@@ -1191,6 +1191,8 @@ Re-arms GitHub auto-merge on eligible open pull requests (`--environment-resolve
 Automatic PR binding, post-approval arming, and `foreman rearm` require positive local lane ownership: either the lane is already bound to that pull request, or local `foreman-reviewerd` has a capability-authenticated review job for `(repo, pr, head_sha)` whose `origin_attempt_id` matches the local lane attempt. Founder correlation hints do not count as ownership. Pass `--pr <PR> --confirm-unlinked` only when explicitly confirming an unlinked pull request.
 
 The manual sweep shares repository arming gates with post-approval arming and serializes changes to each PR with that path. If GitHub reports that the PR is already `CLEAN` when enabling auto-merge, Foreman reads live check runs and combined commit statuses on the evaluated head and tries to merge that head using the repository's configured merge method only when every required check passes. Missing, pending, failed, or unreadable required checks refuse the direct merge. GitHub rejects the merge if the head has changed. A successful direct merge returns `armed` with the reason `merged already-clean PR`. The merge webhook or catch-up sync records the merged state.
+
+Before it arms or merges a PR, or parks a lane because its PR is already armed, `foremand` asks `foreman-relayd` to classify the PR's workflow changes at that head. Without any, the PR lands as described here. Tier 1 changes land through the relay and need the `squash` method. Foreman refuses a PR whose changes need the founder. It also lands nothing if the relay is unreachable or cannot verify the changes. `--dry-run` applies the same verdict. `foreman rearm` exits `1` when a PR is refused and `2` when GitHub or the relay decided nothing. `foreman disarm` needs no classification.
 
 After a person or `foreman disarm` switches auto-merge off, Foreman does not arm or merge the PR on its own while its head stays the same. `foreman rearm` without `--pr` returns `skipped` for that PR with a reason that names the `--pr` command. Any of these ends the hold:
 

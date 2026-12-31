@@ -1,24 +1,32 @@
 //! Workflow publication grants: a launch intersects an issue's `touches` with the host's policy, and
-//! every mint intersects the stored result again, so a lane never exceeds its launch.
+//! every mint intersects the stored result again, so a lane never exceeds its launch. The relay also
+//! classifies each pull request before automation lands it, and lands those with workflow changes.
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Duration;
 
 use foreman_protocol::events::{WorkflowRefusal, WorkflowRefusalReason as Refusal};
-use foreman_protocol::relay::RelayWorkflowRepoPolicy;
+use foreman_protocol::relay::{
+    RELAY_CLASSIFY_WORKFLOW_PR_OP, RELAY_WORKFLOW_LAND_OP, RelayClassifyWorkflowPrParams,
+    RelayClassifyWorkflowPrResult, RelayWorkflowLandMode, RelayWorkflowLandParams,
+    RelayWorkflowLandResult, RelayWorkflowPrVerdict, RelayWorkflowRepoPolicy,
+};
 use foreman_protocol::{
     MAX_WORKFLOW_GRANTS, SocketEndpoint, WatchEvent, WorkflowFileGrant, WorkflowTier,
     is_workflow_grant_path,
 };
-use foreman_store::LaneRecord;
-use serde_json::Value;
+use foreman_store::{LaneRecord, PullRecord};
+use serde_json::{Value, json};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::DaemonCore;
-use super::pr_only::POLICY_TIMEOUT;
+use super::pr_only::{POLICY_TIMEOUT, SidecarCallError};
 use crate::error::ForemandResult;
 
+/// The relay reads the whole pull request from GitHub before it answers.
+const LANDING_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKFLOWS_DIR: &str = ".github/workflows/";
 
 /// What was decided about the workflow files that a lane asked for. Empty for an ordinary lane.
@@ -103,8 +111,62 @@ fn requested_paths(touches: Vec<String>) -> (BTreeSet<String>, WorkflowScope) {
 }
 
 impl DaemonCore {
+    /// Asks the relay whether automation may land `pull` at its head.
+    pub(crate) async fn classify_workflow_pr(
+        &self,
+        pull: &PullRecord,
+    ) -> Result<RelayWorkflowPrVerdict, SidecarCallError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.no_workflow_changes {
+            return Ok(RelayWorkflowPrVerdict::NoWorkflowChanges {});
+        }
+        let params = json!(RelayClassifyWorkflowPrParams {
+            repo: pull.repo.clone(),
+            pr_number: pull.number,
+            expected_head_oid: pull.head_sha.clone(),
+        });
+        let request = (RELAY_CLASSIFY_WORKFLOW_PR_OP, params);
+        let path = &self.sidecar_endpoints.relay;
+        let answer: RelayClassifyWorkflowPrResult = self
+            .sidecar_call(SocketEndpoint::Relay, path, request, LANDING_TIMEOUT)
+            .await?;
+        if !answer.head_oid.eq_ignore_ascii_case(&pull.head_sha) {
+            return Ok(RelayWorkflowPrVerdict::Unknown {
+                reason: "the relay classified another head commit".to_owned(),
+            });
+        }
+        Ok(answer.verdict)
+    }
+
+    /// Has the relay arm or merge `pull` at its head, and returns whether that merged it.
+    pub(crate) async fn land_workflow_pr(
+        &self,
+        pull: &PullRecord,
+        mode: RelayWorkflowLandMode,
+    ) -> Result<bool, SidecarCallError> {
+        let params = json!(RelayWorkflowLandParams {
+            repo: pull.repo.clone(),
+            pr_number: pull.number,
+            expected_head_oid: pull.head_sha.clone(),
+            mode,
+        });
+        let request = (RELAY_WORKFLOW_LAND_OP, params);
+        let path = &self.sidecar_endpoints.relay;
+        let landed: RelayWorkflowLandResult = self
+            .sidecar_call(SocketEndpoint::Relay, path, request, LANDING_TIMEOUT)
+            .await?;
+        let armed = mode == RelayWorkflowLandMode::EnableAutoMerge && landed.auto_merge_enabled;
+        if landed.mode != mode
+            || !landed.head_oid.eq_ignore_ascii_case(&pull.head_sha)
+            || !(landed.merged || armed)
+        {
+            return Err(SidecarCallError::Unconfirmed(RELAY_WORKFLOW_LAND_OP));
+        }
+        Ok(landed.merged)
+    }
+
     async fn accepts_claims(&self, sidecar: SocketEndpoint, path: &Path, op: &str) -> bool {
-        self.sidecar_call::<Value>(sidecar, path, op)
+        self.sidecar_call::<Value>(sidecar, path, (op, Value::Null), POLICY_TIMEOUT)
             .await
             .inspect_err(|error| warn!(%error, "a sidecar did not confirm workflow claims"))
             .is_ok_and(|ping| ping["workflow_claims_supported"] == true)

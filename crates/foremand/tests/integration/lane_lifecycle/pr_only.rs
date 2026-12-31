@@ -1,3 +1,5 @@
+mod workflow_landing;
+
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
@@ -6,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use foreman_github::GitHubError;
 use foreman_ipc::current_euid;
-use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION};
+use foreman_protocol::relay::{
+    RELAY_CLASSIFY_WORKFLOW_PR_OP, RELAY_POLICY_OP, RELAY_POLICY_VERSION,
+};
 use foreman_protocol::{
     ERR_PR_ONLY, HarnessKind, LaneState, MergeableLocal, NoticeKind, PeerRole, RearmAction,
     RearmParams, RpcError, WatchEvent,
@@ -55,7 +59,10 @@ fn enforcing() -> Result<Value, RpcError> {
 fn relay(dir: &Path) -> (MockUnixRpcServer, Policy) {
     let policy: Policy = Arc::new(Mutex::new(enforcing()));
     let answer = Arc::clone(&policy);
-    let server = MockUnixRpcServer::start_at(dir.join("r.sock"), move |op, _| {
+    let server = MockUnixRpcServer::start_at(dir.join("r.sock"), move |op, params| {
+        if op == RELAY_CLASSIFY_WORKFLOW_PR_OP {
+            return Ok(workflow_landing::classified("no_workflow_changes", params));
+        }
         assert_eq!(op, RELAY_POLICY_OP);
         answer.lock().unwrap().clone()
     });

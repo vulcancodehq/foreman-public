@@ -42,6 +42,7 @@ pub(crate) use auth::{
 };
 pub(crate) use foreman_runtime::WeakLockMap;
 pub(crate) use planning::{AdmissionTrigger, LoadedRepoState, RefinementProgress};
+pub(crate) use pr_only::SidecarCallError;
 pub(crate) use repositories::validate_checkout_path;
 pub use review_provenance::ReviewerProvenance;
 use review_provenance::UnixSidecarReviewerProvenance;
@@ -239,6 +240,8 @@ pub struct DaemonCore {
     reviewer_provenance: Arc<dyn ReviewerProvenance>,
     github_sync_configured: bool,
     sidecar_endpoints: SidecarEndpoints,
+    #[cfg(any(test, feature = "test-support"))]
+    no_workflow_changes: bool,
     auth: LaneAuth,
     relation_completeness: std::sync::Mutex<HashMap<String, RelationCompleteness>>,
     repo_catalog: std::sync::Mutex<planning::RepoCatalogCache>,
@@ -324,6 +327,8 @@ impl DaemonCore {
             reviewer_provenance,
             github_sync_configured: false,
             sidecar_endpoints,
+            #[cfg(any(test, feature = "test-support"))]
+            no_workflow_changes: false,
             auth,
             relation_completeness: std::sync::Mutex::new(HashMap::new()),
             repo_catalog: std::sync::Mutex::new(planning::RepoCatalogCache::default()),
@@ -354,6 +359,13 @@ impl DaemonCore {
 
     pub fn with_tracker_write(mut self, client: Arc<dyn TrackerWriteClient>) -> Self {
         self.tracker_write = Some(client);
+        self
+    }
+
+    /// Classifies every pull request as free of workflow changes, for tests that run no relay.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assume_no_workflow_changes(mut self) -> Self {
+        self.no_workflow_changes = true;
         self
     }
 

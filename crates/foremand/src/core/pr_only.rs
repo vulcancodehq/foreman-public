@@ -10,12 +10,13 @@ use foreman_contract::health::VISUAL_QA_CONTEXTS;
 use foreman_contract::pr_attention::PrAttention;
 use foreman_contract::pr_attention::{ArmedPullLive, ArmedPullObserved, armed_pull_linked_issues};
 use foreman_ipc::peer::resolve_sidecar_expected_peer_uid;
-use foreman_ipc::{UnixRpcPool, UnixRpcPoolConfig};
+use foreman_ipc::{IpcError, UnixRpcPool, UnixRpcPoolConfig};
 use foreman_protocol::relay::{RELAY_POLICY_OP, RELAY_POLICY_VERSION, RelayPolicy};
 use foreman_protocol::{LaneState, MergeableLocal, NoticeKind, PrAttentionReason, SocketEndpoint};
 use foreman_store::{LaneRecord, NoticeRecord, PullRecord, RepoRecord};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use thiserror::Error;
 
 use super::{DaemonCore, LoadedRepoState};
 use crate::config::VisualQaScope;
@@ -32,6 +33,17 @@ const RELAY_NOTICE: &str = "pr-only-relay:";
 const ARMED_NOTICE: &str = "pr-only-armed:";
 const HANDOFF_NOTICE: &str = "pr-only-handoff:";
 const UNMERGEABLE_NOTICE: &str = "visual-qa-unmergeable:";
+
+/// Why a sidecar gave no usable answer.
+#[derive(Debug, Error)]
+pub(crate) enum SidecarCallError {
+    #[error("its account is unknown: {0}")]
+    Account(String),
+    #[error("{op} failed: {error}")]
+    Call { op: String, error: IpcError },
+    #[error("{0} did not confirm the requested change")]
+    Unconfirmed(&'static str),
+}
 
 fn handoff_id(pull: &PullRecord) -> String {
     let PullRecord {
@@ -190,28 +202,36 @@ impl DaemonCore {
         &self,
         endpoint: SocketEndpoint,
         path: &Path,
-        op: &str,
-    ) -> Result<T, String> {
+        (op, params): (&str, Value),
+        timeout: Duration,
+    ) -> Result<T, SidecarCallError> {
         let uid = resolve_sidecar_expected_peer_uid(path, endpoint, None)
-            .map_err(|error| format!("its account is unknown: {error}"))?;
+            .map_err(|error| SidecarCallError::Account(error.to_string()))?;
         let pool = UnixRpcPool::new(
             path.to_path_buf(),
             UnixRpcPoolConfig {
                 max_idle: 1,
-                timeout: POLICY_TIMEOUT,
+                timeout,
                 expected_peer_uid: Some(uid),
                 ..UnixRpcPoolConfig::default()
             },
         );
-        pool.call_typed(op, Value::Null)
+        pool.call_typed(op, params)
             .await
-            .map_err(|error| format!("{op} failed: {error}"))
+            .map_err(|error| SidecarCallError::Call {
+                op: op.to_owned(),
+                error,
+            })
     }
 
     pub(super) async fn relay_policy(&self) -> Result<RelayPolicy, String> {
         let path = &self.sidecar_endpoints.relay;
         let relay = SocketEndpoint::Relay;
-        let policy: RelayPolicy = self.sidecar_call(relay, path, RELAY_POLICY_OP).await?;
+        let request = (RELAY_POLICY_OP, Value::Null);
+        let policy: RelayPolicy = self
+            .sidecar_call(relay, path, request, POLICY_TIMEOUT)
+            .await
+            .map_err(|error| error.to_string())?;
         if policy.policy_version != RELAY_POLICY_VERSION {
             return Err(format!(
                 "it reports policy version {} instead of {RELAY_POLICY_VERSION}",

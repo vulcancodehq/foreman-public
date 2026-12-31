@@ -4,8 +4,10 @@ mod rearm;
 use foreman_contract::config::MergeMethod;
 use foreman_contract::pr_attention::required_verification_gates;
 use foreman_github::{GitHubError, GraphQlErrorItem};
+use foreman_ipc::IpcError;
 use foreman_protocol::events::LaneExitDetails;
 use foreman_protocol::gates::{all_gates_passed, blocking_gates};
+use foreman_protocol::relay::{RelayWorkflowLandMode, RelayWorkflowPrVerdict};
 use foreman_protocol::{LaneExitOutcome, WatchEvent};
 use foreman_runtime::BoxFuture;
 use foreman_store::{
@@ -14,7 +16,7 @@ use foreman_store::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::core::DaemonCore;
+use crate::core::{DaemonCore, SidecarCallError};
 use crate::error::{ForemandError, ForemandResult};
 use crate::github_gateway::{Disarm, DisarmState, GitHubGateway, PullWrite};
 use crate::ingress::DeltaCheckRun;
@@ -265,6 +267,53 @@ impl From<AutoMergeFailure> for ForemandError {
     }
 }
 
+/// Who lands a pull request at the head that `foreman-relayd` classified.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandingRoute {
+    ControlPlane,
+    /// The pull request makes Tier 1 workflow changes, which only the relay may land.
+    Relay,
+}
+
+impl LandingRoute {
+    pub(crate) fn require_method(self, method: MergeMethod) -> Result<Self, AutoMergeFailure> {
+        if self == Self::Relay && method != MergeMethod::Squash {
+            return Err(AutoMergeFailure::Refused(ForemandError::Plan(format!(
+                "workflow changes land only by squash, but merge.method is {}",
+                method.as_str()
+            ))));
+        }
+        Ok(self)
+    }
+}
+
+impl DaemonCore {
+    /// Decides who may land `pull` at its head, or why automation may not. A failed or inconclusive
+    /// classification is undecided, so that an owed arm is tried again.
+    pub(crate) async fn landing_route(
+        &self,
+        pull: &PullRecord,
+    ) -> Result<LandingRoute, AutoMergeFailure> {
+        let number = pull.number;
+        let unverified = |reason: String| {
+            AutoMergeFailure::Undecided(ForemandError::Plan(format!(
+                "cannot verify the workflow changes of PR #{number}: {reason}"
+            )))
+        };
+        match self.classify_workflow_pr(pull).await {
+            Ok(RelayWorkflowPrVerdict::NoWorkflowChanges {}) => Ok(LandingRoute::ControlPlane),
+            Ok(RelayWorkflowPrVerdict::Tier1Eligible {}) => Ok(LandingRoute::Relay),
+            Ok(RelayWorkflowPrVerdict::FounderHold { reason }) => {
+                Err(AutoMergeFailure::Refused(ForemandError::Plan(format!(
+                    "the workflow changes of PR #{number} need the founder: {reason}"
+                ))))
+            }
+            Ok(RelayWorkflowPrVerdict::Unknown { reason }) => Err(unverified(reason)),
+            Err(error) => Err(unverified(format!("foreman-relayd: {error}"))),
+        }
+    }
+}
+
 /// Changes auto-merge on GitHub and records it. GitHub returned the head of `pull` at `read_at`,
 /// and the caller holds the PR lock from before that read.
 pub(crate) async fn change_auto_merge(
@@ -295,10 +344,22 @@ pub(crate) async fn change_auto_merge_while<'a>(
             method,
             required_checks,
         } => {
+            let route = core.landing_route(pull).await;
+            let route = match route.and_then(|route| route.require_method(method)) {
+                Ok(route) => route,
+                Err(failure) => return Ok(Err(failure)),
+            };
             core.store
                 .clear_late_conflict_disarm(&pull.repo, pull.number, core.clock.now_unix())
                 .await?;
-            enable_or_merge(&github, pull, method, &required_checks, allowed)
+            let landing = Landing {
+                core,
+                github: &github,
+                pull,
+                read_at,
+                method,
+            };
+            enable_or_merge(&landing, route, &required_checks, allowed)
                 .await
                 .map(|(outcome, written)| (outcome, written, None))
         }
@@ -381,31 +442,101 @@ async fn disable(
     }
 }
 
-async fn enable_or_merge<'a>(
-    github: &GitHubGateway<'_>,
-    pull: &PullRecord,
+struct Landing<'a> {
+    core: &'a DaemonCore,
+    github: &'a GitHubGateway<'a>,
+    pull: &'a PullRecord,
+    read_at: i64,
     method: MergeMethod,
+}
+
+struct LandingFailure {
+    /// GitHub cannot arm the pull request because it can be merged right away.
+    clean_status: bool,
+    failure: AutoMergeFailure,
+}
+
+type LandingResult = Result<(AutoMergeOutcome, PullWrite), LandingFailure>;
+
+impl Landing<'_> {
+    /// Lands through the control-plane App. `id` comes from [`GitHubGateway::pull_id`].
+    async fn by_control_plane(&self, id: &str, mode: RelayWorkflowLandMode) -> LandingResult {
+        let (github, head) = (self.github, &self.pull.head_sha);
+        let (outcome, landed) = match mode {
+            RelayWorkflowLandMode::EnableAutoMerge => {
+                let armed = github.enable_auto_merge(id, head, self.method).await;
+                (AutoMergeOutcome::Armed, armed)
+            }
+            RelayWorkflowLandMode::MergeNow => {
+                let merged = github.merge_pull(id, head, self.method).await;
+                (AutoMergeOutcome::Merged, merged)
+            }
+        };
+        let landed = landed.map(|written| (outcome, written));
+        landed.map_err(|error| LandingFailure {
+            clean_status: is_clean_status_error(&error),
+            failure: AutoMergeFailure::of_mutation(error),
+        })
+    }
+
+    /// Reads the time of the landing, which the relay does not return. A pull request that changed
+    /// again keeps the earlier time, so that ingress still sees that change.
+    async fn by_relay(&self, mode: RelayWorkflowLandMode) -> LandingResult {
+        let landed = self.core.land_workflow_pr(self.pull, mode).await;
+        let merged = landed.map_err(|error| LandingFailure {
+            clean_status: is_relayed_clean_status(&error),
+            failure: AutoMergeFailure::Undecided(ForemandError::Plan(format!(
+                "foreman-relayd: {error}"
+            ))),
+        })?;
+        let head_sha = self.pull.head_sha.clone();
+        let live = self.github.live_pull(self.pull.number).await.ok();
+        let live = live.filter(|live| {
+            live.auto_merge != merged && live.head_sha.eq_ignore_ascii_case(&head_sha)
+        });
+        let written = PullWrite {
+            updated_at: live.map_or(self.read_at, |live| live.updated_at),
+            head_sha,
+        };
+        if merged {
+            return Ok((AutoMergeOutcome::Merged, written));
+        }
+        Ok((AutoMergeOutcome::Armed, written))
+    }
+}
+
+async fn enable_or_merge<'a>(
+    landing: &Landing<'_>,
+    route: LandingRoute,
     required_checks: &[String],
     allowed: impl Fn() -> BoxFuture<'a, Result<(), AutoMergeFailure>>,
 ) -> Result<(AutoMergeOutcome, PullWrite), AutoMergeFailure> {
-    let id = github
-        .pull_id(pull.number)
-        .await
-        .map_err(AutoMergeFailure::Undecided)?;
-    allowed().await?;
-    match github.enable_auto_merge(&id, &pull.head_sha, method).await {
-        Ok(written) => Ok((AutoMergeOutcome::Armed, written)),
-        Err(error) if is_clean_status_error(&error) => {
-            require_passing_checks(github, &pull.head_sha, required_checks).await?;
-            allowed().await?;
-            github
-                .merge_pull(&id, &pull.head_sha, method)
-                .await
-                .map(|written| (AutoMergeOutcome::Merged, written))
-                .map_err(AutoMergeFailure::of_mutation)
+    let Landing { github, pull, .. } = landing;
+    let id = match route {
+        LandingRoute::ControlPlane => {
+            let id = github.pull_id(pull.number).await;
+            Some(id.map_err(AutoMergeFailure::Undecided)?)
         }
-        Err(error) => Err(AutoMergeFailure::of_mutation(error)),
+        LandingRoute::Relay => None,
+    };
+    let land = async |mode| {
+        allowed().await.map_err(|failure| LandingFailure {
+            clean_status: false,
+            failure,
+        })?;
+        match &id {
+            Some(id) => landing.by_control_plane(id, mode).await,
+            None => landing.by_relay(mode).await,
+        }
+    };
+    match land(RelayWorkflowLandMode::EnableAutoMerge).await {
+        Err(refused) if refused.clean_status => {
+            require_passing_checks(github, &pull.head_sha, required_checks).await?;
+            land(RelayWorkflowLandMode::MergeNow).await
+        }
+        landed => landed,
     }
+    .map_err(|refused| refused.failure)
 }
 
 async fn require_passing_checks(
@@ -462,6 +593,19 @@ fn graphql_errors(error: &ForemandError) -> &[GraphQlErrorItem] {
     }
 }
 
+/// The relay reports a GitHub refusal only by its message.
+fn is_relayed_clean_status(error: &SidecarCallError) -> bool {
+    match error {
+        SidecarCallError::Call {
+            error: IpcError::Remote { code, message, .. },
+            ..
+        } if code == "upstream_error" => message
+            .strip_prefix("GitHub refused the request: ")
+            .is_some_and(|message| has_clean_status_message(message.trim())),
+        _ => false,
+    }
+}
+
 fn is_clean_status_error(error: &ForemandError) -> bool {
     let [error] = graphql_errors(error) else {
         return false;
@@ -486,9 +630,82 @@ fn has_clean_status_message(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::MockTrackerClient;
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    use foreman_protocol::RpcError;
+    use foreman_store::test_support::make_pull;
+    use foreman_test_support::MockUnixRpcServer;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use crate::sidecar::SidecarEndpoints;
+    use crate::test_support::{MockPull, MockTrackerClient, test_daemon_config};
+    use crate::{ForemandBuilder, InMemoryBrokerClient};
 
     use super::*;
+
+    #[test]
+    fn authority_lost_after_classification_or_the_checks_stops_a_relay_landing() {
+        const CLEAN: &str = "GitHub refused the request: Pull request is in clean status";
+        let tmp = TempDir::new().unwrap();
+        let head = "b".repeat(40);
+        let classified = json!({
+            "verdict": { "verdict": "tier1_eligible" }, "head_oid": head,
+            "default_branch": "main", "workflow_paths": [],
+        });
+        let relay = MockUnixRpcServer::start("relay.sock", move |op, _| match op {
+            "relay.classify_workflow_pr" => Ok(classified.clone()),
+            _ => Err(RpcError::new("upstream_error", CLEAN)),
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let github = Arc::new(MockTrackerClient::new(1));
+            github.seed_pull("acme/app", 7, MockPull::open("feat/42-x", &head, vec![42]));
+            github.state().check_runs.push(json!({
+                "name": "CI", "head_sha": head, "status": "completed", "conclusion": "success",
+            }));
+            let daemon = ForemandBuilder::new(test_daemon_config(tmp.path(), None))
+                .with_broker(Arc::new(InMemoryBrokerClient::new()))
+                .with_sidecar_endpoints(SidecarEndpoints {
+                    relay: relay.socket_path.clone(),
+                    ..SidecarEndpoints::in_dir(tmp.path())
+                })
+                .with_tracker_write(github.clone())
+                .start()
+                .await
+                .unwrap();
+            for grants in [0, 1] {
+                relay.captured.lock().unwrap().clear();
+                let mut pull = make_pull("acme/app", 7, &head, &"a".repeat(40));
+                let left = Cell::new(grants);
+                let allowed = || -> BoxFuture<'_, _> {
+                    let lost = ForemandError::Forbidden("lost".into());
+                    let answer = match left.replace(left.get() - 1) {
+                        1.. => Ok(()),
+                        _ => Err(AutoMergeFailure::Refused(lost)),
+                    };
+                    Box::pin(async { answer })
+                };
+                let change = AutoMerge::Enable {
+                    method: MergeMethod::Squash,
+                    required_checks: vec!["CI".into()],
+                };
+                let core = daemon.core();
+                let result = change_auto_merge_while(core, &mut pull, 1, change, allowed).await;
+                let refused = result.unwrap().err().unwrap();
+                assert!(matches!(
+                    ForemandError::from(refused),
+                    ForemandError::Forbidden(_)
+                ));
+                let mut calls = relay.captured.lock().unwrap().clone();
+                calls.retain(|(op, _)| op == "relay.workflow_land");
+                assert_eq!(calls.len(), usize::from(grants == 1));
+            }
+            assert_eq!(github.write_count(), 0);
+            daemon.shutdown().await.unwrap();
+        });
+    }
 
     #[tokio::test]
     async fn clean_status_merge_refuses_an_empty_required_check_list() {

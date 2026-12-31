@@ -62,6 +62,8 @@ pub struct ForemandBuilder {
     enable_lifecycle: bool,
     #[cfg(any(test, feature = "test-support"))]
     allow_system_sidecar_endpoints: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    no_workflow_changes: bool,
 }
 
 impl ForemandBuilder {
@@ -91,6 +93,8 @@ impl ForemandBuilder {
             enable_lifecycle: true,
             #[cfg(any(test, feature = "test-support"))]
             allow_system_sidecar_endpoints: false,
+            #[cfg(any(test, feature = "test-support"))]
+            no_workflow_changes: false,
         }
     }
 
@@ -105,6 +109,14 @@ impl ForemandBuilder {
     #[cfg(any(test, feature = "test-support"))]
     pub fn allow_system_sidecar_endpoints(mut self) -> Self {
         self.allow_system_sidecar_endpoints = true;
+        self
+    }
+
+    /// Classifies every pull request as free of workflow changes. A test without sidecar endpoints
+    /// gets this by default.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assume_no_workflow_changes(mut self) -> Self {
+        self.no_workflow_changes = true;
         self
     }
 
@@ -308,6 +320,7 @@ impl ForemandBuilder {
         let endpoints = match self.sidecar_endpoints.take() {
             Some(endpoints) => endpoints,
             None => {
+                self.no_workflow_changes = true;
                 let dir = config
                     .socket_path
                     .parent()
@@ -383,6 +396,10 @@ impl ForemandBuilder {
             },
         )?
         .with_github_sync_configured(self.enable_lifecycle && self.delta_client.is_some());
+        #[cfg(any(test, feature = "test-support"))]
+        if self.no_workflow_changes {
+            core = core.assume_no_workflow_changes();
+        }
         if let Some(writer) = self.tracker_write.take() {
             core = core.with_tracker_write(writer);
         }
